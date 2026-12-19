@@ -35,7 +35,7 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
     const start = () => hb.wakeup(agentId, {source:"automation",triggerDetail:"system",reason:"issue_commented",
       payload:{issueId,commentId,mutation:"comment"}, requestedByActorType:"user", requestedByActorId:userId,
       contextSnapshot:{issueId,taskId:issueId,commentId,wakeCommentId:commentId,source:"issue.comment",wakeReason:"issue_commented"}});
-    let result!: Promise<unknown>;
+    let result!: Promise<PromiseSettledResult<unknown>[]>;
     try {
       await db.transaction(async tx => {
         // The wake reads the old active row under READ COMMITTED. Commit the
@@ -44,8 +44,8 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
         await tx.select({id:companies.id}).from(companies).where(eq(companies.id,companyId)).for("update");
         await tx.update(companies).set({status:"paused"}).where(eq(companies.id,companyId));
         let ended=false;
-        result=start().finally(()=>{ ended=true; });
-        void result.catch(() => {}); // joined after the lock is released
+        // Observe rejection immediately; join the wake after releasing the lock.
+        result = Promise.allSettled([start()]).finally(() => { ended = true; });
         const deadline=Date.now()+15_000;
         while (!ended && Date.now()<deadline) {
           const waiting=await db.execute(sql`select 1 from pg_stat_activity where datname=current_database()
@@ -55,14 +55,14 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
         }
         throw new Error("wake did not reach the locked company");
       });
-      await result;
+      const [wake] = await result;
+      if (wake!.status === "rejected") throw wake!.reason;
       const receipts=()=>db.select({status:agentWakeupRequests.status,runId:agentWakeupRequests.runId,
         comment:sql<string>`${agentWakeupRequests.payload}->>'commentId'`,
         trigger:sql<string>`${agentWakeupRequests.payload}->'executionWait'->>'trigger'`})
         .from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId,companyId));
       const runs=()=>db.select({id:heartbeatRuns.id}).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,companyId),ne(heartbeatRuns.id,priorId)));
       const held=await receipts();
-      console.info("late_pause", {receipts:held.map(r=>r.status),runs:(await runs()).length});
       expect(held).toMatchObject([{status:"deferred_issue_execution",runId:null,comment:commentId,trigger:"pause_lifted"}]);
       expect(await runs()).toHaveLength(0);
       await companyService(db).update(companyId,{status:"active"});
@@ -70,6 +70,9 @@ describe.skipIf(!support.supported)("company pause during comment admission", ()
       await hb.resumeDeferredExecutionReceipts({companyId});
       expect(await runs()).toHaveLength(1);
       expect((await receipts()).every(r=>r.status!=="deferred_issue_execution")).toBe(true);
-    } finally { await result; await hb.drainActiveRunExecutions(); }
+    } finally {
+      await result;
+      await hb.drainActiveRunExecutions();
+    }
   });
 });

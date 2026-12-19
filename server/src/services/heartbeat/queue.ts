@@ -4089,10 +4089,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // once that run is terminal; a run still stopping after a pause commits is
     // that run. A task that never ran has none: its message stays in the task,
     // and stranded-work recovery starts the task once the hold lifts.
-    const canSaveDeferredMessage = async () => {
+    const canSaveDeferredMessage = async (reader: Pick<Db, "select"> = db) => {
       if (executionWaitRequestId || durableRequest || !issueId || !isUuidLike(issueId) ||
           opts.requestedByActorType !== "user" || !wakeCommentId) return false;
-      const [latest] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      const [latest] = await reader.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
         .where(and(eq(heartbeatRuns.companyId, agent.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`))
         .limit(1);
       return Boolean(latest);
@@ -4100,22 +4100,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const publishQueuedCommentsUpdated = (issueId: string) => {
       publishLiveEvent({ companyId: agent.companyId, type: "issue.queued_comments.updated", payload: { issueId } });
     };
+    const insertDeferredMessage = async (
+      tx: Pick<Db, "insert" | "execute">, savedIssueId: string, refusal: string, message: string, details: Record<string, unknown>,
+    ) => {
+      const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
+      await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
+      await tx.insert(agentWakeupRequests).values({
+        companyId: agent.companyId, agentId, source, triggerDetail, reason,
+        payload: withQueuedCommentIdsInWakePayload({
+          ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
+        }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
+        status: "deferred_issue_execution",
+        requestedByActorType: opts.requestedByActorType ?? null,
+        requestedByActorId: opts.requestedByActorId ?? null,
+        idempotencyKey: opts.idempotencyKey ?? null,
+      });
+    };
     const saveDeferredMessage = async (refusal: string, message: string, details: Record<string, unknown> = {}) => {
       const savedIssueId = issueId!;
-      const condition = deferredWorkIntentWait(refusal, `${message} Your message is saved.`, details);
       await db.transaction(async tx => {
         await tx.execute(sql`select id from issues where id = ${savedIssueId} and company_id = ${agent.companyId} for update`);
-        await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
-        await tx.insert(agentWakeupRequests).values({
-          companyId: agent.companyId, agentId, source, triggerDetail, reason,
-          payload: withQueuedCommentIdsInWakePayload({
-            ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
-          }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
-          status: "deferred_issue_execution",
-          requestedByActorType: opts.requestedByActorType ?? null,
-          requestedByActorId: opts.requestedByActorId ?? null,
-          idempotencyKey: opts.idempotencyKey ?? null,
-        });
+        await insertDeferredMessage(tx, savedIssueId, refusal, message, details);
       });
       publishQueuedCommentsUpdated(savedIssueId);
       return new PersistedExecutionWaitRefusal(message, details);
@@ -4504,7 +4509,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       let newlyQueuedRun: typeof heartbeatRuns.$inferSelect | null = null;
 
       return recheckUsageWaitOnReply(await wakeQueue.admitIssueWake(
-        { companyId: agent.companyId, issueId, durableChatRequest: durableRequest },
+        {
+          companyId: agent.companyId, issueId, durableChatRequest: durableRequest,
+          async deferWhilePaused(tx, issue) {
+            if (receiptRequest || issue.assigneeAgentId !== agentId || !(await canSaveDeferredMessage(tx))) return false;
+            await insertDeferredMessage(tx, issue.id, "company.inactive", "Company is not active", { status: "paused" });
+            return true;
+          },
+        },
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];

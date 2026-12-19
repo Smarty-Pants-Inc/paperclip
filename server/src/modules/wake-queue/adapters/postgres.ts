@@ -1,5 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
-import { companyAdmitsRuns } from "../../../services/company-deletion-fence.js";
+import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
@@ -127,6 +127,7 @@ export type IssueAdmissionTarget = {
   companyId: string;
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
+  deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -1572,7 +1573,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1587,7 +1588,8 @@ export function createPostgresIssueWakeAdmission(db: Db) {
       return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
         // Archive locks the company before cancelling deferred receipts. Take
         // the same order here: promotion updates a receipt before run insertion.
-        if (!(await companyAdmitsRuns(tx, companyId))) return { kind: "skipped" as const };
+        const status = await lockCompanyForAdmission(tx, companyId);
+        if (status !== "active" && status !== "paused") return { kind: "skipped" as const };
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {
@@ -1596,7 +1598,13 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue = issue ?? null;
           return lockedIssue;
         };
-        await lockIssue();
+        const issue = await lockIssue();
+        if (status === "paused") {
+          // A temporary pause can win after preflight. Preserve the message
+          // in this transaction, without authorizing a run or promoting a wake.
+          if (issue && await deferWhilePaused?.(tx, issue)) return { kind: "deferred" as const };
+          return { kind: "skipped" as const };
+        }
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
           async updateWait({ requestId, agentId, condition, publications }) {
             const saved = await writeDeferredExecutionWait(tx as unknown as Db, {
