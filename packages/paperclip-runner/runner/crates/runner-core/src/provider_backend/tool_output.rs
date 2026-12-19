@@ -97,6 +97,39 @@ pub(crate) struct Admission {
     operation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) failed_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    publication: Option<Publication>,
+}
+
+/// Saved in the same provider checkpoint as completion. Bind all bytes of
+/// the unresolved envelope, including the original timestamp. A later closed
+/// turn is not evidence that delivery was detached when we took the cut.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Publication {
+    intent_id: String,
+    unresolved_sha256: String,
+    detached: bool,
+}
+
+fn record_identity(record: &Value) -> std::collections::BTreeMap<&'static str, &Value> {
+    [
+        "runId",
+        "normalizedSessionId",
+        "runnerInstanceId",
+        "turnId",
+        "itemId",
+        "sourceEventId",
+        "sourceEventType",
+        "callId",
+        "operationId",
+        "inputDigest",
+        "callEpoch",
+        "kind",
+    ]
+    .into_iter()
+    .map(|key| (key, &record[key]))
+    .collect()
 }
 
 impl Admission {
@@ -113,7 +146,42 @@ impl Admission {
             input_event_sha256: Some(semantic_value_digest(semantic)["sha256:".len()..].to_owned()),
             operation_id: call.operation_id.clone(),
             failed_command: None,
+            publication: None,
         }
+    }
+
+    pub(super) fn remember(&mut self, staged: &Staged, detached: bool) {
+        if let Staged::New {
+            seq,
+            unresolved_sha256,
+            ..
+        } = staged
+        {
+            self.publication = Some(Publication {
+                intent_id: seq.clone(),
+                unresolved_sha256: unresolved_sha256.clone(),
+                detached,
+            });
+        }
+    }
+
+    pub(super) fn finish_duplicate(
+        &self,
+        state: &Path,
+        kind: &'static str,
+    ) -> Result<(), DurableRunnerError> {
+        let Some(proof) = &self.publication else {
+            // Pre-publication-reference checkpoints and already published records.
+            return Ok(());
+        };
+        let disposition = if proof.detached {
+            "settled_after_turn"
+        } else {
+            "orphan"
+        };
+        proof
+            .reconcile(self, state, disposition)
+            .map_err(|_| failure().with_tool_output(kind, disposition))
     }
 
     pub(super) fn held_expiry(&self, call_id: &str) -> Option<Value> {
@@ -211,23 +279,7 @@ impl Admission {
         let base = root(state, &self.identity.normalized_session_id)?;
         let run_dir = private_child(&base, run).map_err(|_| failure())?;
         let pending = private_child(&run_dir, "pending");
-        let identity: std::collections::BTreeMap<_, _> = [
-            "runId",
-            "normalizedSessionId",
-            "runnerInstanceId",
-            "turnId",
-            "itemId",
-            "sourceEventId",
-            "sourceEventType",
-            "callId",
-            "operationId",
-            "inputDigest",
-            "callEpoch",
-            "kind",
-        ]
-        .into_iter()
-        .map(|key| (key, &record[key]))
-        .collect();
+        let identity = record_identity(&record);
         let canonical = serde_json::to_vec(&identity).map_err(|_| failure())?;
         let stem = format!("{:x}.{kind}", Sha256::digest(canonical));
         // Pick the immutable name before writing the intent. Another delivery
@@ -260,7 +312,7 @@ impl Admission {
         let destination = dir.join(name);
         // More calls can expire together than the state writer's temporary
         // name budget. Use a unique name for each unresolved admission.
-        let unresolved = dir.join(format!(".{}.unresolved", uuid::Uuid::new_v4()));
+        let unresolved = dir.join(format!(".{seq}.unresolved"));
         let mut create = fs::OpenOptions::new();
         #[cfg(unix)]
         {
@@ -280,9 +332,171 @@ impl Admission {
         Ok(Staged::New {
             seq,
             unresolved,
+            unresolved_sha256: format!("{:x}", Sha256::digest(&bytes)),
             destination,
             record,
         })
+    }
+}
+
+fn staged_line(seq: &str, bytes: &[u8]) -> Value {
+    json!({"intentId":seq,"state":"staged", "archivedJsonBytes":bytes.len(),
+        "archivedJsonSha256":format!("{:x}", Sha256::digest(bytes))})
+}
+
+fn complete(
+    parent: &Path,
+    seq: &str,
+    bytes: &[u8],
+    unresolved: &Path,
+) -> Result<(), DurableRunnerError> {
+    manifest(
+        parent.parent().ok_or_else(failure)?,
+        staged_line(seq, bytes),
+    )?;
+    // Only this duplicate temporary name is expendable. The immutable JSON
+    // and its staged line have both been synced. Never undo a provider send.
+    if let Err(error) = fs::remove_file(unresolved) {
+        if error.kind() != io::ErrorKind::NotFound {
+            eprintln!("paperclip-runnerd: tool_output_custody_extra_staging_copy");
+        }
+    }
+    Ok(())
+}
+
+fn private_bytes(path: &Path, limit: u64) -> Result<Vec<u8>, DurableRunnerError> {
+    let meta = fs::symlink_metadata(path).map_err(|_| failure())?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(failure());
+    }
+    let mut data = Vec::new();
+    let file = open_private_regular_file(path).map_err(|_| failure())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let stat = file.metadata().map_err(|_| failure())?;
+        if stat.nlink() != 1 || stat.mode() & 0o7777 != 0o600 {
+            return Err(failure());
+        }
+    }
+    file.take(limit + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| failure())?;
+    if data.len() as u64 != meta.len() {
+        return Err(failure());
+    }
+    Ok(data)
+}
+
+fn read_manifest(dir: &Path) -> Result<Vec<u8>, DurableRunnerError> {
+    let bytes = private_bytes(&dir.join("manifest-runner.jsonl"), 16 << 20)?;
+    if !bytes.ends_with(b"\n") {
+        return Err(failure());
+    }
+    Ok(bytes)
+}
+
+fn valid_disposition(record: &Value) -> bool {
+    matches!(
+        record["disposition"].as_str(),
+        Some("delivered" | "undelivered" | "settled_after_turn" | "orphan" | "replaced")
+    )
+}
+
+impl Publication {
+    /// Reconcile the original intent only. A crash after linking but before
+    /// appending `staged` must preserve the bytes (and known disposition)
+    /// already at the immutable name. Never call the provider on this path.
+    fn reconcile(
+        &self,
+        origin: &Admission,
+        state: &Path,
+        disposition: &str,
+    ) -> Result<(), DurableRunnerError> {
+        let run = &origin.identity.run_id;
+        if !crate::stable_identity::is_stable_id(
+            run,
+            crate::stable_identity::DURABLE_STABLE_ID_CHARS,
+        ) || run.contains(':')
+            || uuid::Uuid::parse_str(&self.intent_id).is_err()
+        {
+            return Err(failure());
+        }
+        let dir = root(state, &origin.identity.normalized_session_id)?.join(run);
+        let pending = dir.join("pending");
+        verify_private_directory(&dir).map_err(|_| failure())?;
+        verify_private_directory(&pending).map_err(|_| failure())?;
+        let journal = read_manifest(&dir)?;
+        let mut rows = Vec::new();
+        for line in journal
+            .split(|b| *b == b'\n')
+            .filter(|line| !line.is_empty())
+        {
+            let row: Value = serde_json::from_slice(line).map_err(|_| failure())?;
+            if row["intentId"] == self.intent_id {
+                if rows.len() == 2 {
+                    return Err(failure());
+                }
+                rows.push(row);
+            }
+        }
+        let start = rows.first().ok_or_else(failure)?;
+        let identity = &start["identity"];
+        let name = start["fileName"].as_str().ok_or_else(failure)?;
+        if start["state"] != "staging"
+            || identity["runId"] != *run
+            || identity["sourceEventId"] != origin.source_event_id
+            || name.starts_with('.')
+            || name.contains("..")
+            || !name.ends_with(".json")
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(failure());
+        }
+        let destination = pending.join(name);
+        let unresolved = pending.join(format!(".{}.unresolved", self.intent_id));
+        let linked = destination.try_exists().map_err(|_| failure())?;
+        let bytes = private_bytes(if linked { &destination } else { &unresolved }, 8 << 20)?;
+        let mut record: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+        if !record.is_object()
+            || (linked && !valid_disposition(&record))
+            || (!linked && record["disposition"] != "unresolved")
+            || *identity != json!(record_identity(&record))
+            || start["bodyBytes"] != record["bytes"]
+            || start["bodySha256"] != record["sha256"]
+            || start["inputEventSha256"] != record["inputEventSha256"]
+        {
+            return Err(failure());
+        }
+        record["disposition"] = json!("unresolved");
+        if format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&record).map_err(|_| failure())?)
+        ) != self.unresolved_sha256
+        {
+            return Err(failure());
+        }
+        if let Some(done) = rows.get(1) {
+            return if linked && *done == staged_line(&self.intent_id, &bytes) {
+                Ok(())
+            } else {
+                Err(failure())
+            };
+        }
+        if linked {
+            sync_dir(&pending).map_err(|_| failure())?;
+            return complete(&pending, &self.intent_id, &bytes, &unresolved);
+        }
+        Staged::New {
+            seq: self.intent_id.clone(),
+            unresolved,
+            unresolved_sha256: self.unresolved_sha256.clone(),
+            destination,
+            record,
+        }
+        .publish(disposition)
     }
 }
 
@@ -329,28 +543,74 @@ pub(super) enum Staged {
     New {
         seq: String,
         unresolved: PathBuf,
+        unresolved_sha256: String,
         destination: PathBuf,
         record: Value,
     },
 }
 
 fn same_record(path: &Path, record: &Value) -> Result<bool, DurableRunnerError> {
-    let meta = fs::symlink_metadata(path).map_err(|_| failure())?;
-    if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+    let bytes = private_bytes(path, 8 << 20)?;
+    let mut existing: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
+    if !valid_disposition(&existing) {
         return Err(failure());
     }
-    let mut bytes = Vec::new();
-    open_private_regular_file(path)
-        .and_then(|f| f.take(8 * 1024 * 1024).read_to_end(&mut bytes))
-        .map_err(|_| failure())?;
-    let mut existing: Value = serde_json::from_slice(&bytes).map_err(|_| failure())?;
     let fields = existing.as_object_mut().ok_or_else(failure)?;
     // A replay has the same original bytes even if this process saw the
     // terminal on a different side of the transport write.
     for key in ["recordedAt", "disposition"] {
         fields.insert(key.to_owned(), record[key].clone());
     }
-    Ok(existing == *record)
+    if existing != *record {
+        return Ok(false);
+    }
+    // The original marker and the rejected body are published *before* the
+    // provider checkpoint. After a crash the file can be visible without its
+    // staged line. Match its intent and commit those very bytes, not a new
+    // timestamp or an inferred delivery outcome.
+    let pending = path.parent().ok_or_else(failure)?;
+    let dir = pending.parent().ok_or_else(failure)?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(failure)?;
+    let mut intent = None;
+    let mut staged = false;
+    let journal = read_manifest(dir)?;
+    for line in journal
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let row: Value = serde_json::from_slice(line).map_err(|_| failure())?;
+        if row["state"] == "staging"
+            && row["fileName"] == name
+            && row["bodySha256"] == record["sha256"]
+        {
+            if intent.is_some()
+                || row["bodyBytes"] != record["bytes"]
+                || row["inputEventSha256"] != record["inputEventSha256"]
+                || row["identity"] != json!(record_identity(record))
+            {
+                return Err(failure());
+            }
+            let id = row["intentId"].as_str().ok_or_else(failure)?;
+            uuid::Uuid::parse_str(id).map_err(|_| failure())?;
+            intent = Some(id.to_owned());
+        } else if let Some(id) = intent.as_deref() {
+            if row["intentId"] == id {
+                if staged || row != staged_line(id, &bytes) {
+                    return Err(failure());
+                }
+                staged = true;
+            }
+        }
+    }
+    let id = intent.ok_or_else(failure)?;
+    if !staged {
+        sync_dir(pending).map_err(|_| failure())?;
+        manifest(dir, staged_line(&id, &bytes))?;
+    }
+    Ok(true)
 }
 
 impl Staged {
@@ -360,6 +620,7 @@ impl Staged {
             unresolved,
             destination,
             mut record,
+            ..
         } = self
         else {
             return Ok(());
@@ -381,14 +642,6 @@ impl Staged {
         fs::remove_file(temporary)
             .and_then(|_| sync_dir(parent))
             .map_err(|_| failure())?;
-        manifest(
-            parent.parent().unwrap(),
-            json!({"intentId":seq,"state":"staged",
-            "archivedJsonBytes":bytes.len(),"archivedJsonSha256":format!("{:x}",Sha256::digest(&bytes))}),
-        )?;
-        // Retire only redundant staging names after the immutable publication
-        // is durable. No pending .json record is removed, even on replay.
-        fs::remove_file(unresolved).map_err(|_| failure())?;
-        Ok(())
+        complete(parent, &seq, &bytes, &unresolved)
     }
 }

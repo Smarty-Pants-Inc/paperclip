@@ -1,5 +1,5 @@
 import { safeErrorCauseCode } from "./safe-error-cause.js";
-import { hasBoundToolOutputHold, mirrorCommittedHold, persistToolOutputHold, recordHeldExpiries } from "./tool-output-hold.js";
+import { hasBoundToolOutputHold, mirrorCommittedHold, persistToolOutputHold, recordHeldExpiries, type ToolOutputRefusal } from "./tool-output-hold.js";
 import { isNativeRunnerCheckpointOwnershipLossCode, nativeRunnerCheckpointError } from "./checkpoint-errors.js";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "../drivers/agent-observability.js";
 import { CERTIFICATE_ENVIRONMENT_KEYS, configuredEnvironment } from "../configured-environment.js";
@@ -3373,6 +3373,8 @@ export class DurablePrpControlPlane {
   readonly #authorityRunId: () => string | undefined;
   readonly #requireToolOutputAdmissions: boolean;
   #toolOutputAdmissions = false;
+  #controllerSourceEnabled = false;
+  #onToolOutputRefusal?: (refusal: ToolOutputRefusal) => Promise<void>;
   #onSemanticToolInput?: DurablePrpControlPlaneOptions["onSemanticToolInput"];
   #onCommittedEvent?: DurablePrpControlPlaneOptions["onCommittedEvent"];
   #recoverSemanticToolInput?: DurablePrpControlPlaneOptions["recoverSemanticToolInput"];
@@ -3893,7 +3895,8 @@ export class DurablePrpControlPlane {
   }
 
   setCheckpointPersistence(persist: (checkpoint: DurablePrpCheckpoint) => Promise<void>,
-    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null>; toolOutputAdmissions?: boolean }): void {
+    options?: { loadRecord?: (runId: string, part: string) => Promise<string | null>; toolOutputAdmissions?: boolean;
+      controllerSourceEnabled?: boolean; onToolOutputRefusal?: (refusal: ToolOutputRefusal) => Promise<void> }): void {
     if (this.#connections.size > 0 || this.#persistCheckpoint !== null) {
       throw new Error("runner_controller_persistence_already_active");
     }
@@ -3901,6 +3904,8 @@ export class DurablePrpControlPlane {
     this.#persistCheckpoint = persist;
     this.#loadPersistedRecord = options?.loadRecord ?? null;
     this.#toolOutputAdmissions = this.#requireToolOutputAdmissions && options?.toolOutputAdmissions === true;
+    this.#controllerSourceEnabled = options?.controllerSourceEnabled === true;
+    this.#onToolOutputRefusal = options?.onToolOutputRefusal;
     this.#publishedState = this.#captureCheckpointAndPublication().published;
     const core = this;
     this.#publishedStore = { path: this.#store.path, get state() { return core.#visibleState(); } };
@@ -3946,6 +3951,9 @@ export class DurablePrpControlPlane {
   }
 
   flushCheckpoint(): Promise<void> {
+    if (this.#protocolIntegrityError?.reason === "tool_output_custody_disposition_unmatched") {
+      return Promise.reject(this.#protocolIntegrityError);
+    }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
       return this.#persistenceTail;
@@ -4010,7 +4018,21 @@ export class DurablePrpControlPlane {
             if (!key.startsWith("command:") || (!text.includes('"toolOutputHold"') && !text.includes('"expiredAfterHold"'))) continue;
             const command = JSON.parse(text) as DurableRecoveryCoreCommand;
             if (command.toolOutputHold) mirrorCommittedHold(published.identity, command);
-            if (command.type === "run.attach") recordHeldExpiries(published.identity, command);
+            if (command.type === "run.attach") {
+              for (const refusal of recordHeldExpiries(published.identity, command, this.#controllerSourceEnabled)) {
+                try {
+                  if (!this.#onToolOutputRefusal) throw new Error(refusal.code);
+                  await this.#onToolOutputRefusal(refusal);
+                } catch {
+                  // A disconnect alone would leave the caller waiting for an
+                  // attachment whose checkpoint is already committed. Signal
+                  // the permanent stop before any acknowledgement or work.
+                  const error = new NativeSessionProtocolIntegrityError(refusal.code);
+                  this.#failProtocolIntegrity(this.#eventOwner, error);
+                  throw error;
+                }
+              }
+            }
           }
         }
         if (timed) timing.flushes.push({ startedAt, endedAt: Date.now() });
@@ -6424,7 +6446,7 @@ export class DurablePrpControlPlane {
   }
 
   #failProtocolIntegrity(
-    connection: AuthorityConnection,
+    connection: AuthorityConnection | null,
     error: NativeSessionProtocolIntegrityError,
   ): void {
     try {
@@ -6433,7 +6455,7 @@ export class DurablePrpControlPlane {
         this.#onProtocolIntegrityError?.(error);
       }
     } finally {
-      connection.close();
+      connection?.close();
     }
   }
 

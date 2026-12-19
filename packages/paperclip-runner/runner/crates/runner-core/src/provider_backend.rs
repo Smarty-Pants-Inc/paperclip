@@ -5675,7 +5675,9 @@ impl CodexCommandExecutor {
         // times out, and the call blocks every later turn and run.
         let mut undeliverable = None;
         if let Some(admission) = &origin {
-            admission.marker(&self.state_dir, &result, payload)?;
+            admission
+                .marker(&self.state_dir, &result, payload)
+                .map_err(|e| e.with_tool_output("error_result", "undelivered"))?;
         }
         let result = match next_state.tool_bridge.apply_result(result.clone()) {
             Ok(_) => result,
@@ -5692,6 +5694,11 @@ impl CodexCommandExecutor {
                         .tool_bridge
                         .is_settled_undeliverable_replay(&result)
                     {
+                        if let Some(admission) = &origin {
+                            admission
+                                .finish_duplicate(&self.state_dir, "bridge_result")
+                                .map_err(|e| e.with_tool_output("bridge_result", "replaced"))?;
+                        }
                         return Ok(CommandExecution {
                             result: json!({ "status": "duplicate", "callId": result.call_id }),
                             events: vec![(
@@ -5708,15 +5715,17 @@ impl CodexCommandExecutor {
                     if let Some(admission) = &origin {
                         let kind = next_state.tool_bridge.custody_kind(&result);
                         admission
-                            .stage(&self.state_dir, &result, kind)?
-                            .publish("undelivered")?;
+                            .stage(&self.state_dir, &result, kind)
+                            .and_then(|staged| staged.publish("undelivered"))
+                            .map_err(|e| e.with_tool_output(kind, "undelivered"))?;
                     }
                     return Err(rejected);
                 }
                 if let Some(admission) = &origin {
                     admission
-                        .stage(&self.state_dir, &result, "bridge_result")?
-                        .publish("replaced")?;
+                        .stage(&self.state_dir, &result, "bridge_result")
+                        .and_then(|staged| staged.publish("replaced"))
+                        .map_err(|e| e.with_tool_output("bridge_result", "replaced"))?;
                 }
                 match next_state.tool_bridge.settle_undeliverable_result(&result) {
                     Ok(Some(settlement)) => {
@@ -5732,7 +5741,11 @@ impl CodexCommandExecutor {
                 }
             }
         };
+        let kind = next_state.tool_bridge.custody_kind(&result);
         if was_completed {
+            if let Some(admission) = &origin {
+                admission.finish_duplicate(&self.state_dir, kind)?;
+            }
             return Ok(CommandExecution {
                 result: json!({ "status": "duplicate", "callId": result.call_id }),
                 events: vec![(
@@ -5760,16 +5773,30 @@ impl CodexCommandExecutor {
             admit_terminal_tool_authority(&mut next_state, &operation_id, &input, result.is_error)?;
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
-        let staged = origin
-            .as_ref()
-            .map(|admission| {
-                admission.stage(
-                    &self.state_dir,
-                    &result,
-                    next_state.tool_bridge.custody_kind(&result),
-                )
-            })
-            .transpose()?;
+        // The receipt digest always describes the original controller command,
+        // even if the bridge returned a synthesized error to the provider.
+        let replaced = undeliverable.is_some();
+        let custody_error = |error: DurableRunnerError, disposition| {
+            if replaced {
+                error.with_tool_output("bridge_result", "replaced")
+            } else {
+                error.with_tool_output(kind, disposition)
+            }
+        };
+        let staged = if origin.is_some() {
+            let admission = next_state
+                .tool_bridge
+                .output_admissions
+                .get_mut(&result.call_id)
+                .expect("admitted call retains its original identity");
+            let staged = admission
+                .stage(&self.state_dir, &result, kind)
+                .map_err(|e| custody_error(e, "undelivered"))?;
+            admission.remember(&staged, delivery_detached);
+            Some(staged)
+        } else {
+            None
+        };
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
         let diagnostics = undeliverable
@@ -5784,7 +5811,9 @@ impl CodexCommandExecutor {
             .collect::<Vec<_>>();
         if delivery_detached {
             if let Some(staged) = staged {
-                staged.publish("settled_after_turn")?;
+                staged
+                    .publish("settled_after_turn")
+                    .map_err(|e| custody_error(e, "settled_after_turn"))?;
             }
             return Ok(CommandExecution {
                 result: json!({
@@ -5811,11 +5840,14 @@ impl CodexCommandExecutor {
             })
         });
         if let Some(staged) = staged {
-            staged.publish(if delivery.is_ok() {
+            let disposition = if delivery.is_ok() {
                 "delivered"
             } else {
                 "undelivered"
-            })?;
+            };
+            staged
+                .publish(disposition)
+                .map_err(|e| custody_error(e, disposition))?;
         }
         delivery?;
         Ok(CommandExecution {
