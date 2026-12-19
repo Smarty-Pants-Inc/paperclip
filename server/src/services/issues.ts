@@ -306,6 +306,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -15034,14 +15035,14 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(21);
-        const comments = await enrichIssueComments(recent.slice(0, 20));
+          .limit(conversationCommentLimit);
+        const comments = await enrichIssueComments(recentReplyWindow(recent, true));
         return {
           conversation: true as const,
           comments,
           latestCommentId: comments[0]?.id ?? null,
           oldestCommentId: comments.at(-1)?.id ?? null,
-          hasMore: recent.length > 20,
+          hasMore: recent.length > comments.length,
         };
       }
 
@@ -15058,7 +15059,7 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(7),
+          .limit(taskCommentLimit),
         db
           .select(commentReadFields)
           .from(issueComments)
@@ -15076,7 +15077,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);
@@ -15085,7 +15086,7 @@ export function issueService(db: Db) {
         conversation: false as const,
         comments,
         latestCommentId: recent[0]?.id ?? null,
-        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+        hasMore: recent.some((comment) => !included.has(comment.id)),
       };
     },
 

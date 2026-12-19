@@ -123,8 +123,9 @@ export function TaskChatAnswerFooter({ runId, answerId, failed = false, cancelle
 export type TaskChatRunClock = { startedAtMs: number; finishedAtMs: number | null };
 
 /** The saved/native final's own seal, never the newest answer in its run. */
-export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false }: {
+export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runClock, endingOwnedByRun = false, actions }: {
   answer: TaskChatMessageItem;
+  actions?: ReactNode;
   runId?: string | null;
   startedAtMs: number | null;
   runClock?: TaskChatRunClock;
@@ -143,9 +144,9 @@ export function TaskChatSealedAnswerFooter({ answer, runId, startedAtMs, runCloc
     data-status-pending={!sealed && currentRunId === runId || undefined}>
     {sealed && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
       placedWithAnswer state={answerEndState({ duration })} duration={duration}
-      at={end} timestamp={answer.timestamp} copyText={answer.text} />
+      at={end} timestamp={answer.timestamp} copyText={answer.text} actions={actions} />
       : answer.nativeEndPending && !endingOwnedByRun ? <TaskChatAnswerFooter key={answer.id} answerId={answer.id} runId={runId}
         placedWithAnswer endPending state={answerEndState({})} at={answer.createdAtIso}
-        timestamp={answer.timestamp} copyText={answer.text} /> : null}
+        timestamp={answer.timestamp} copyText={answer.text} actions={actions} /> : !endingOwnedByRun ? actions : null}
   </div>;
 }

@@ -1854,6 +1854,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => observedRunIds.filter((id) => !loadedRecentRunIds.has(id)),
     [observedRunIds, loadedRecentRunIds],
   );
+  const includeCommentRuns = useMemo(() => !historyExpanded && (
+    conversationMode || comments.some(comment => comment.origin === "fast_response")
+  ), [historyExpanded, conversationMode, comments]);
   // Wait until both the recent run window and comment input facts have settled
   // so commentRuns never races ahead to fetch runs already in chat-bootstrap /
   // recent-window or splits into multiple `/runs?runIds=...` batches.
@@ -1861,7 +1864,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     [...queryKeys.issues.runs(issueQueryRef), "comment-window"],
     missingObservedRunIds,
     ids => activityApi.runsByIdsForIssue(issueQueryRef, ids),
-    !!issueId && !!conversationMode && !historyExpanded && linkedRunHistory !== undefined && !inputFacts.isPending,
+    !!issueId && includeCommentRuns && linkedRunHistory !== undefined && !inputFacts.isPending,
     { staleTime: ISSUE_CHAT_BOOTSTRAP_FRESH_MS },
   );
   // A run that a person's message started but that wrote no comment (a person-stopped turn, or a turn
@@ -1879,12 +1882,13 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   // inside the run it went into, so that run is fetched by ID as well. Input
   // facts keep earlier batches: only receipts of comments on the page count.
   const steeredRunIds = useMemo(() => {
-    if (conversationMode || historyExpanded) return [];
+    // The comment window already reads every targetRunId, including steers.
+    if (includeCommentRuns || historyExpanded) return [];
     const shown = new Set(comments.filter(comment => !comment.deletedAt).map(comment => comment.id));
     return [...new Set((inputFacts.data ?? []).flatMap(event => event.action === "issue.queued_comment_steered" &&
       typeof event.details?.commentId === "string" && shown.has(event.details.commentId) ? [event.details.targetRunId] : [],
     ).filter((id): id is string => typeof id === "string" && isUuidLike(id)))].sort();
-  }, [conversationMode, historyExpanded, comments, inputFacts.data]);
+  }, [includeCommentRuns, historyExpanded, comments, inputFacts.data]);
   const steeredRuns = useQuery({
     queryKey: [...queryKeys.issues.runs(issueQueryRef), "steered", steeredRunIds],
     queryFn: () => activityApi.runsByIdsForIssue(issueQueryRef, steeredRunIds),
@@ -1904,10 +1908,15 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
       return merged.size ? [...merged.values()] : rows.find(row => row.nativeAnswerCompletions)?.nativeAnswerCompletions;
     };
-    // Upstream: in a conversation, observed runs the recent window already knows join without a by-ID read.
+    // Observed runs already in the recent window join without a by-ID read.
     const observedSet = new Set(observedRunIds);
-    const matchedKnownRecent = conversationMode && !historyExpanded ? knownRecentRuns.filter(run => observedSet.has(run.runId)) : [];
-    for (const run of historyExpanded ? [] : conversationMode ? [...matchedKnownRecent, ...commentRuns.data, ...requestRuns.data] : steeredRunIds.length ? steeredRuns.data ?? [] : []) {
+    const additional = [
+      ...(includeCommentRuns ? knownRecentRuns.filter(run => observedSet.has(run.runId)) : []),
+      ...(includeCommentRuns ? commentRuns.data : []),
+      ...(conversationMode && !historyExpanded ? requestRuns.data : []),
+      ...(steeredRunIds.length ? steeredRuns.data ?? [] : []),
+    ];
+    for (const run of additional) {
       const polled = byId.get(run.runId);
       if (!polled) byId.set(run.runId, run);
       else if (isTerminalRunStatus(run.status) && !isTerminalRunStatus(polled.status)) {
@@ -1922,7 +1931,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       }
     }
     return [...byId.values()];
-  }, [linkedRunHistory, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
+  }, [linkedRunHistory, includeCommentRuns, conversationMode, historyExpanded, observedRunIds, knownRecentRuns, commentRuns.data, requestRuns.data, steeredRunIds.length, steeredRuns.data]);
   const earlierRun = Array.isArray(linkedRunHistory) ? undefined : linkedRunHistory?.earlierRun;
   const earlierNativeFailedRunId = linkedRunsPlaceholder
     ? queryClient.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(issueQueryRef))?.earlierNativeFailedRunId
@@ -3163,7 +3172,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               initialMetadataPending ||
               activityPending ||
               linkedRunsPending ||
-              (conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
+              (includeCommentRuns && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
               (conversationMode && requestCommentIds.length > 0 && requestRuns.isPending) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
@@ -3174,7 +3183,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityError ||
               (!historyExpanded && inputFacts.isError) ||
               linkedRunsError ||
-              (conversationMode && commentRuns.isError) ||
+              (includeCommentRuns && commentRuns.isError) ||
               (conversationMode && requestCommentIds.length > 0 && requestRuns.isError) ||
               (steeredRunIds.length > 0 && steeredRuns.isError) ||
               liveRunsError ||
@@ -3185,7 +3194,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               void refetchActivity();
               if (!historyExpanded && inputCommentIds.length) void inputFacts.refetch();
               void refetchLinkedRuns();
-              if (conversationMode && observedRunIds.length) void commentRuns.refetch();
+              if (includeCommentRuns && missingObservedRunIds.length) void commentRuns.refetch();
               if (conversationMode && requestCommentIds.length) void requestRuns.refetch();
               if (steeredRunIds.length) void steeredRuns.refetch();
               void refetchLiveRuns();

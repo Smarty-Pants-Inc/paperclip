@@ -79,6 +79,7 @@ interface TaskChatBubbleProps {
   attachedTurn?: ReactNode;
   /** New-runner Worked header, rendered above the durable final response. */
   beforeTurn?: ReactNode;
+  afterBody?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -234,6 +235,7 @@ function TaskChatBubbleContent({
   queuedLabel = "Queued",
   attachedTurn,
   beforeTurn,
+  afterBody,
   hideAgentIdentity = false,
   actions,
   footer,
@@ -509,8 +511,9 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
-      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
-      {footer !== undefined ? null : item.optimistic ? (
+      {afterBody && <div className="self-stretch">{afterBody}</div>}
+      {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
+      {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{item.optimistic === "queued" ? queuedLabel : "Sending…"}</span>
           {item.optimistic === "queued" ? queuedAction : null}
