@@ -15278,6 +15278,8 @@ export function issueService(db: Db) {
         createdAt?: Date | string | null;
         clientRequestId?: string;
         proactiveChatMessage?: { sourceTaskId: string; userId: string };
+        /** The headless route owns the locked cursor and request-key check, not run/body deduplication. */
+        headlessPeerComment?: { id: string; actorProfile: string | null; noSync: boolean };
         /** Server-only: authenticated Paperclip messages also belong in the Slack thread. */
         mirrorToSlack?: boolean;
       },
@@ -15384,6 +15386,7 @@ export function issueService(db: Db) {
         throw forbidden("Chat message provenance is server-owned");
       }
       const peerChatMessage = Boolean(issue.conversationAgentId && actor.agentId && issue.conversationAgentId !== actor.agentId);
+      if (options?.headlessPeerComment && !peerChatMessage) throw conflict("The conversation target changed");
       // Plugin tool calls carrying a run remain run-authored output and must
       // pass cancellation/session fences. Only run-less ingress is input.
       const conversationAgentInput = options?.allowConversationAgentInput === true
@@ -15563,7 +15566,7 @@ export function issueService(db: Db) {
             : (options?.metadata ?? null),
         );
       let comment: typeof issueComments.$inferSelect | null = null;
-      if (createdByRunId && !options?.proactiveChatMessage && !(actor.userId && options?.clientRequestId)) {
+      if (createdByRunId && !options?.proactiveChatMessage && !options?.headlessPeerComment && !(actor.userId && options?.clientRequestId)) {
         const existing = await dbOrTx
           .select()
           .from(issueComments)
@@ -15679,6 +15682,11 @@ export function issueService(db: Db) {
           authorType,
           createdByRunId,
           body: redactedBody,
+          ...(options?.headlessPeerComment ? {
+            id: options.headlessPeerComment.id,
+            actorProfile: options.headlessPeerComment.actorProfile,
+            noSync: options.headlessPeerComment.noSync,
+          } : {}),
           clientRequestId: options?.clientRequestId ?? null,
           presentation,
           metadata,
