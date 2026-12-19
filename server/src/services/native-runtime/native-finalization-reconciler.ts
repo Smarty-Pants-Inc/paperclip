@@ -121,12 +121,11 @@ export async function dispatchNativeSessionResumptions(input: {
   return claims;
 }
 
-// The per-run worker does not defer ineligible claims. A refused warm-owner waiter still
-// needs the sweep's 30-second recheck, even while the task is blocked or its lock has moved.
+// The per-run worker does not defer ineligible claims. A refused owner waiter still needs the sweep's 30-second
+// recheck, even while the task is blocked or its lock has moved: a warm-owner wait (it names its owner) and a
+// retained-owner wait (it waits on the source run's lease and names no owner) alike, so no wait is dropped.
 function isRefusedWarmOwnerWaiter(run: typeof heartbeatRuns.$inferSelect, coordinator: typeof nativeRunFinalizations.$inferSelect) {
-  const wait = record(record(coordinator.failureDetail).waitingForOwner);
-  return coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT && typeof wait.runId === "string"
-    && typeof wait.controllerBootId === "string" && !isNativeRunnerOwnershipHeld(run);
+  return coordinator.failureCode === NATIVE_RETAINED_OWNER_WAIT && !isNativeRunnerOwnershipHeld(run);
 }
 
 /** A refused waiter the claim could otherwise take (no live lease, no process, no result, due): past the bound of the
