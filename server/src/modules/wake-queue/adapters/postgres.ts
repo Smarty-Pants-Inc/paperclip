@@ -29,6 +29,7 @@ import type { WakeRecoveryAdmissionStore } from "../application/recovery-admissi
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
 import { nativeManualAdmissionHoldsExecution } from "../../../services/native-runtime/native-runner-ownership.js";
 import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-runtime/native-workspace-finalization-state.js";
+import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -1750,8 +1751,10 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (settledHoldWakeIds && !settledHoldWakeIds.length) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
+        // The no-turn receipt settles only the notification. Cleanup, ownership and Stop checks still apply.
+        const obsoleteStall = input.resumeStrandedQueue && await hasObsoleteStallReceipt(tx, run, contextIssueId);
         if (input.resumeStrandedQueue && run.runtimeMode === "native" && !agentRunSupersededByFreshContinuation(run)
-          && !settledHoldRelease) {
+          && !settledHoldRelease && !obsoleteStall) {
           const [finalized] = contextIssueId && run.nativeIssueId === contextIssueId
             ? await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
                 eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id),
@@ -1930,7 +1933,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // The fallback already decided this run's continuation; a reconciliation
         // incident would re-block the task it just released.
         const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
-          && !settledHoldRelease;
+          && !settledHoldRelease && !obsoleteStall;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
           Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
         if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {

@@ -410,6 +410,7 @@ import {
 import type { Db } from "@paperclipai/db";
 import {
   CHAT_PROVIDERS,
+  ISSUE_BLOCKER_STALLED_WAKE_REASON,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
   isEnvironmentDriverSupportedForAdapter,
 } from "@paperclipai/shared";
@@ -829,6 +830,8 @@ export function shouldAutoCheckoutIssueForWake(input: {
   if (isContextCompactionRun(input.contextSnapshot)) return false;
   const wakeReason = readNonEmptyString(input.contextSnapshot?.wakeReason);
   if (!wakeReason) return false;
+  // Losing the last explicit blocker during handover does not turn a child stall notice into a checkout.
+  if (wakeReason === ISSUE_BLOCKER_STALLED_WAKE_REASON && input.contextSnapshot?.dependencyBlockedInteraction === true) return false;
   if (wakeReason === "issue_comment_mentioned") return false;
   if (wakeReason === "source_scoped_recovery_action") return false;
   if (wakeReason.startsWith("execution_")) return false;

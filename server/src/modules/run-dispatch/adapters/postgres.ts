@@ -13,6 +13,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-wo
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
+import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
@@ -117,6 +118,13 @@ import { runContextWithRedactionHistory } from "../../../services/run-secret-red
 import { saveRefusedPersonMessages } from "./refused-person-messages.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
+
+// An uncorrelated board Stop commits executionCancellation before its
+// startup fence. Neither budget admission nor handoff may bridge that gap.
+function dispatchStopped(run: HeartbeatRun) {
+  return Boolean(run.resultJson?.cancellation || run.resultJson?.startupCancellation ||
+    (run.runtimeMode === "native" && run.resultJson?.executionCancellation));
+}
 type LoadGateFactsInput = {
   conversationContinuation: boolean;
   responsibleUserId: string | null;
@@ -1583,7 +1591,7 @@ export function createPostgresRunDispatchAdapter(
     };
     const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)) {
+      if (run.status !== input.expectedStatus || (dispatchStopped(run) && !stopRecovery)) {
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
       }
       if (!stopRecovery && input.enforceContinuationOwnership !== false) {
@@ -1678,7 +1686,7 @@ export function createPostgresRunDispatchAdapter(
       cancellation: { outcome: "lost_race" as const } }), async (tx, run) => {
       const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
       const stopRecovery = await readClaimedNativeStopRecovery(tx, run, input.recoveryLeaseOwner);
-      if (run.status !== input.expectedStatus || run.costAccountedAt || ((run.resultJson?.cancellation || run.resultJson?.startupCancellation) && !stopRecovery)
+      if (run.status !== input.expectedStatus || run.costAccountedAt || (dispatchStopped(run) && !stopRecovery)
         || claim.reservationId !== admission.claim.reservationId || claim.recoveryLeaseOwner !== admission.claim.recoveryLeaseOwner
         || claim.admittedAt !== admission.claim.admittedAt || claim.handedOffAt)
         return { dispatched: false as const, cancellation: { outcome: "lost_race" as const } };
@@ -1747,6 +1755,10 @@ export function createPostgresRunDispatchAdapter(
           eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
           eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
         if (!owner) return { dispatched: false as const, admissionBlockReason: "Native recovery no longer owns provider dispatch" };
+        // The budget wait can outlive the permission checked during preparation.
+        if (!stopRecovery && await savedStallNoticeDenied(tx, run)) {
+          return { dispatched: false as const, admissionBlockReason: "The saved notification is no longer permitted" };
+        }
       }
       await tx.update(heartbeatRuns).set({ usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb)
         || ${JSON.stringify({ budgetDispatch: { ...claim, handedOffAt: new Date().toISOString() } })}::jsonb` })
@@ -1768,7 +1780,7 @@ export function createPostgresRunDispatchAdapter(
     return withRunOwnershipLocks<AdmitReplacementRunnerLaunchOutcome>(input,
       () => ({ admitted: false as const, reason: "The run no longer exists" }), async (tx, run) => {
         const claim = parseObject(parseObject(run.usageJson).budgetDispatch);
-        if (run.status !== input.expectedStatus || run.costAccountedAt || !claim.handedOffAt
+        if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
         if (input.recoveryLeaseOwner) {
@@ -1776,6 +1788,9 @@ export function createPostgresRunDispatchAdapter(
             eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
             eq(nativeRunFinalizations.leaseOwner, input.recoveryLeaseOwner), sql`${nativeRunFinalizations.leaseExpiresAt} > clock_timestamp()`)) : [];
           if (!owner) return { admitted: false as const, reason: "Native recovery no longer owns provider dispatch" };
+          if (await savedStallNoticeDenied(tx, run)) {
+            return { admitted: false as const, reason: "The saved notification is no longer permitted" };
+          }
         }
         return { admitted: true as const };
       }, "ownership", undefined, input.configurationFence);

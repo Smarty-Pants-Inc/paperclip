@@ -38,6 +38,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
 import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
+import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
+import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
@@ -543,6 +545,11 @@ type ActiveNativeSession = {
   cancellationSettled?: Promise<void>;
   restartDetach?: Promise<void>;
 };
+
+const STALL_NOTICE_DENIED_ACTION = "The saved notification was withheld. Check access to its dependencies before requesting a new notification.";
+class StallNoticeDeniedError extends Error {
+  constructor() { super("The saved notification is no longer permitted"); }
+}
 
 class NativeResultPendingFinalizationError extends Error {
   constructor() {
@@ -11996,6 +12003,7 @@ export function nativeSessionFailureDisposition(
     // A same-run retry would meet the same unretired owner on the same sandbox;
     // the next run starts on a fresh one instead.
     sourceFailureCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+    sourceFailureCode === INTERACTION_DELIVERY_DENIED ||
     sourceFailureCode === "runner_task_admission_rejected" ||
     sourceFailureCode === "runner_ingress_access_rejected" ||
     sourceFailureCode === "native_provider_runtime_missing" ||
@@ -12266,6 +12274,7 @@ function classifyNativeSessionFailure(
   error: unknown,
 ):
   | typeof NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND
+  | typeof INTERACTION_DELIVERY_DENIED
   | "native_permission_declined"
   | typeof NATIVE_RUN_PAYLOAD_TOO_LARGE
   | "native_provider_output_without_result"
@@ -12340,6 +12349,7 @@ function classifyNativeSessionFailure(
   if (retryableWorkspaceCode) return retryableWorkspaceCode;
   const permanentWorkspaceCode = findPermanentWorkspaceProviderFailureCode(error);
   if (permanentWorkspaceCode) return permanentWorkspaceCode;
+  if (error instanceof StallNoticeDeniedError) return INTERACTION_DELIVERY_DENIED;
   if (error instanceof NativePermissionDeclinedError) return "native_permission_declined";
   // A saved connection its target cannot use: no provider work began, and a
   // retry would meet the same configuration.
@@ -15243,8 +15253,8 @@ async function executePaperclipNativeSessionAttempt(
           // before this claim. Never revive a terminal run or a settled startup.
           const stopRecovery = input.restartRecovery?.kind === "reattach_remote_runner"
             && await readClaimedNativeStopRecovery(tx as unknown as Db, { ...boundRun, id: input.execution.binding.runId }, leaseOwner);
-          if ((cleanupOnly && !stopRecovery) || boundRun.status !== "running" || (boundRun.resultJson?.startupCancellation && !stopRecovery) ||
-              coordinator.phase === "terminal_failure") {
+          if (boundRun.status !== "running" || coordinator.phase === "terminal_failure" ||
+              (!stopRecovery && (cleanupOnly || boundRun.resultJson?.startupCancellation || boundRun.resultJson?.executionCancellation))) {
             throw new NativeCancellationPendingRecoveryError();
           }
           const cancellationIntent = record(
@@ -17307,11 +17317,18 @@ async function executePaperclipNativeSessionAttempt(
                   eq(heartbeatRuns.id, binding.runId), eq(heartbeatRuns.companyId, binding.companyId),
                   eq(heartbeatRuns.agentId, binding.agentId), eq(heartbeatRuns.status, "running"),
                   sql`${heartbeatRuns.resultJson}->'startupCancellation' is null`,
+                  sql`${heartbeatRuns.resultJson}->'executionCancellation' is null`,
                   sql`${heartbeatRuns.resultJson}->'personStopHeld' is null`,
                   sql`(${heartbeatRuns.resultJson}->'personStop' is null or ${heartbeatRuns.resultJson}->'firstTurnDispatchCommitted' = 'true'::jsonb)`,
                   sql`not (coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,scope}', '') = 'run'
                     and coalesce(${heartbeatRuns.resultJson}#>>'{nativeCancellation,dispatchState}', '') in ('pending', 'acknowledged'))`,
                 )).returning({ id: heartbeatRuns.id });
+                // Opening the session can outlast a read grant. Reauthorize the
+                // saved prompt under the same locks, before committing delivery
+                // or consuming queued input. A denial rolls the reservation back.
+                if (reserved && run && await savedStallNoticeDenied(tx as unknown as Db, run)) {
+                  throw new StallNoticeDeniedError();
+                }
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
@@ -17814,7 +17831,7 @@ async function executePaperclipNativeSessionAttempt(
                   throw new NativeCancellationPendingRecoveryError();
                 }
                 if (!currentRun || currentRun.status !== "running" ||
-                    currentRun.resultJson?.startupCancellation ||
+                    currentRun.resultJson?.startupCancellation || currentRun.resultJson?.executionCancellation ||
                     (cancellation.scope === "run" &&
                       ["pending", "acknowledged"].includes(String(cancellation.dispatchState)))) {
                   if (input.restartRecovery?.kind === "reattach_remote_runner") {
@@ -18605,6 +18622,8 @@ async function executePaperclipNativeSessionAttempt(
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+                  : sourceFailureCode === INTERACTION_DELIVERY_DENIED
+                  ? STALL_NOTICE_DENIED_ACTION
                   : sourceFailureCode === "native_permission_declined"
                   ? "Provider permission was declined. Inspect the task and give explicit direction before starting further provider work. Automatic recovery is stopped."
                   : sourceFailureCode === "native_provider_approval_required"
@@ -18847,6 +18866,8 @@ async function executePaperclipNativeSessionAttempt(
               ? providerLimit.nextAction
               : sourceFailureCode === "native_provider_output_without_result"
               ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
+              : sourceFailureCode === INTERACTION_DELIVERY_DENIED
+              ? STALL_NOTICE_DENIED_ACTION
               : sourceFailureCode === "native_permission_declined"
               ? "Provider permission was declined. Inspect the task and give explicit direction before starting further provider work. Automatic recovery is stopped."
               : sourceFailureCode === "native_provider_approval_required"
