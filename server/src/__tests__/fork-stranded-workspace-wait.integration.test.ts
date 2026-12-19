@@ -364,12 +364,16 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
-  async function withheldNativeReviewer() {
-    const { f, executionState } = await reviewFixture();
+  async function withheldNativeReviewer(spent = false, prior?: Awaited<ReturnType<typeof reviewFixture>>) {
+    const { f, executionState, ownerId } = prior ?? await reviewFixture();
+    if (spent) await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({
+      executionRetryAccounting: { version: 1, failureRetries: BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS - 1, maxTurnContinuations: 0 },
+    })}::jsonb` }).where(eq(heartbeatRuns.id, f.retryId));
     const [agent] = await db.update(agents).set({ status: "running", adapterConfig: { provider: "codex" } }).where(eq(agents.id, f.agentId)).returning();
     const sweep = () => heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
     await sweep();
-    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    const [retry] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "scheduled_retry")));
     const gate = createRunDispatch(db);
     const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
     expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
@@ -415,11 +419,30 @@ describe("a stranded task waiting for a shared workspace", () => {
     await occupyAgent(f);
     const work = () => db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, parent: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
-    return { f, run, lease, executionState, work, sweep };
+    return { f, run, lease, executionState, ownerId, work, sweep };
   }
 
-  it.each(["resume", "stage changed", "turn started", "Stop"])("recovers a selected native workspace reviewer after approval and cleanup: %s", async scenario => {
-    const { f, run, lease, executionState, work, sweep } = await withheldNativeReviewer();
+  it("keeps a second selected native refusal bounded when another approval arrives", async () => {
+    const first = await withheldNativeReviewer();
+    const { f } = first;
+    const release = async (source: typeof first) => {
+      await db.update(approvals).set({ status: "approved" }).where(eq(approvals.companyId, f.companyId));
+      await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() }).where(eq(environmentLeases.id, source.lease.id));
+      await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
+        .where(eq(heartbeatRuns.id, source.run.id));
+    };
+    await release(first);
+    const second = await withheldNativeReviewer(false, first);
+    await release(second);
+    await second.sweep();
+    await second.sweep();
+    expect(await second.work()).toEqual([]);
+    expect(await db.select({ owner: issueRecoveryActions.ownerType }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId)))
+      .toEqual([{ owner: "board" }]);
+  }, 30_000);
+
+  it.each(["resume", "stage changed", "turn started", "Stop", "exhausted", "approval at lock", "holder Stop at lock"])("recovers a selected native workspace reviewer after approval and cleanup: %s", async scenario => {
+    const { f, run, lease, executionState, work, sweep } = await withheldNativeReviewer(scenario === "exhausted");
     await sweep();
     expect(await work()).toEqual([]);
     await db.update(approvals).set({ status: "approved" }).where(eq(approvals.companyId, f.companyId));
@@ -435,10 +458,43 @@ describe("a stranded task waiting for a shared workspace", () => {
     if (scenario === "Stop") await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({
       cancellation: requestedRunCancellation({ cancelledByActorType: "user" }, "Stop"),
     })}::jsonb` }).where(eq(heartbeatRuns.id, run.id));
+    if (scenario.endsWith("at lock")) {
+      const heartbeat = heartbeatService(db);
+      let reached = false;
+      const recovery = recoveryService(db, { enqueueWakeup: heartbeat.wakeup, scheduleRecoveryRetry: async (id, outcome, workspaceWait) => {
+        reached = true;
+        if (scenario === "approval at lock") await linkAfterScheduling(f, "revision_requested");
+        else await db.update(heartbeatRuns).set({ status: "failed", errorCode: "native_provider_terminal_failed",
+          resultJson: { cancellation: requestedRunCancellation({ cancelledByActorType: "user" }, "Stop") } }).where(eq(heartbeatRuns.id, f.holderId));
+        const options = { workspaceWait, now: new Date() };
+        const scheduled = await heartbeat.scheduleBoundedRetry(id, options);
+        if (outcome && "errorCode" in scheduled && scheduled.errorCode === "workspace_wait_changed") outcome.workspaceWaitChanged = true;
+        return scheduled.outcome === "scheduled" ? scheduled.run : null;
+      } });
+      await recovery.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+      expect(reached).toBe(true);
+    }
     await sweep();
     await sweep();
     expect(await work()).toEqual(scenario === "resume" ? [{ agentId: f.agentId, status: "scheduled_retry", parent: run.id }] : []);
-    expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
+    const actions = await db.select({ owner: issueRecoveryActions.ownerType }).from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(actions).toEqual(scenario === "exhausted" ? [{ owner: "board" }] : []);
+    if (scenario === "resume") {
+      const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      const gate = createRunDispatch(db);
+      const input = { companyId: f.companyId, runId: next.id, now: next.scheduledRetryAt! };
+      expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
+      expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, next.id));
+      const reservation = await reserveRunBudget(db, f.companyId, next.id, null);
+      let calls = 0;
+      const dispatch = () => gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
+        reservationId: reservation.id, dispatch: async () => { calls++; } });
+      const admitted = await dispatch();
+      if (admitted.dispatched) await admitted.resultPromise;
+      expect((await dispatch()).dispatched).toBe(false);
+      expect(calls).toBe(1);
+    }
   }, 30_000);
 
   it.each(["valid", "provider started", "untagged", "different task", "wrong version", "process", "turn"])("requires trusted pre-dispatch evidence to release a workspace review wait: %s", async scenario => {
