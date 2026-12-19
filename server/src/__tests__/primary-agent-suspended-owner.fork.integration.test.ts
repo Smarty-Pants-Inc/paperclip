@@ -19,6 +19,7 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
   const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
   const cookies = new Map<string, string>();
   let owner: string, member: string, admin: string;
+  const ownerName = `Owner Distinct ${randomUUID()}`;
   // What a signed-in member of a company holds by default on a real instance (read from a live one).
   const MEMBER_GRANTS = ["agents:create", "agents:configure", "skills:create", "environments:manage", "users:invite", "tasks:assign",
     "tools:manage_connections", "tools:manage_profiles", "tools:manage_runtime", "tools:use"];
@@ -28,7 +29,7 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     server = await startRunnerApiTestServer({ humanSessions: true, manualScheduledPosts: true });
     await instanceSettingsService(server.db).updateExperimental({ enableAgentChat: true });
     companyId = (await server.fixture({ connectionScenario: "fresh", disableWakeOnDemand: true })).companyId;
-    [owner, member, admin] = [await person("owner"), await person("member"), await person("admin", true)];
+    [owner, member, admin] = [await person("owner", false, ownerName), await person("member"), await person("admin", true)];
   }, 90_000);
   afterAll(async () => {
     await server?.close();
@@ -36,9 +37,9 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
   });
 
-  async function person(role: "owner" | "member" | "admin", isInstanceAdmin = false) {
+  async function person(role: "owner" | "member" | "admin", isInstanceAdmin = false, displayName = `${role} person`) {
     const id = `${role}-${randomUUID()}`;
-    await server.db.insert(authUsers).values({ id, name: `${role} person`, email: `${id}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+    await server.db.insert(authUsers).values({ id, name: displayName, email: `${id}@fixture.invalid`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
     await server.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: role === "admin" ? "admin" : "member" });
     await server.db.insert(principalPermissionGrants).values(MEMBER_GRANTS.map(permissionKey => ({ companyId, principalType: "user", principalId: id, permissionKey })));
     if (isInstanceAdmin) await server.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
@@ -63,11 +64,14 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     method, headers: { "Content-Type": "application/json", Cookie: cookies.get(userId)!, Origin: server.apiUrl },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  const status = async (userId: string, method: string, path: string, body?: unknown) => {
+  const respond = async (userId: string, method: string, path: string, body?: unknown) => {
     const response = await call(userId, method, path, body);
-    if (process.env.DEBUG_SUSPENDED) console.log(method, path.replace(/[0-9a-f-]{36}/g, ":id"), response.status, (await response.clone().text()).slice(0, 200));
-    return response.status;
+    const text = await response.text();
+    if (process.env.DEBUG_SUSPENDED) console.log(method, path.replace(/[0-9a-f-]{36}/g, ":id"), response.status, text.slice(0, 200));
+    return { status: response.status, text };
   };
+  const status = async (userId: string, method: string, path: string, body?: unknown) =>
+    (await respond(userId, method, path, body)).status;
   async function chatWith(userId: string, agentId: string) {
     const response = await call(userId, "POST", `/companies/${companyId}/chats/${agentId}`, {});
     expect(response.status, "a person can open their own chat").toBe(200);
@@ -91,8 +95,8 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     const agentToken = `pcp_${randomUUID()}`;
     await server.db.insert(agentApiKeys).values({ companyId, agentId: ownerAgent, name: "Acting for the owner",
       responsibleUserId: owner, scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(agentToken).digest("hex") });
-    const memberWrite = (title: string) => status(member, "PATCH", `/issues/${ownerChat}`, { title });
-    const ownerWrite = (title: string) => status(owner, "PATCH", `/issues/${ownerChat}`, { title });
+    const memberWrite = (title: string) => respond(member, "PATCH", `/issues/${ownerChat}`, { title });
+    const ownerWrite = (title: string) => respond(owner, "PATCH", `/issues/${ownerChat}`, { title });
     const ownerAgentPost = async () => {
       const response = await fetch(`${server.apiUrl}/api/issues/${memberChat}/comments`, {
         method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${agentToken}` },
@@ -108,7 +112,9 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     const t = await team();
     try {
       await setMembershipStatus(owner, "suspended");
-      expect.soft(await t.memberWrite("From another member while suspended"), "the member's write is refused").toBe(403);
+      const write = await t.memberWrite("From another member while suspended");
+      expect.soft(write.status, "the member's write is refused").toBe(403);
+      expect.soft(write.text, "the refusal does not disclose an inactive owner's name").not.toContain(ownerName);
       expect.soft([403, 404], "the owner's agent posting into another person's main-agent chat is refused").toContain(await t.ownerAgentPost());
     } finally {
       await setMembershipStatus(owner, "active");
@@ -119,7 +125,9 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     const t = await team();
     try {
       await setMembershipStatus(owner, "pending");
-      expect.soft(await t.memberWrite("From another member while pending"), "the member's write is refused").toBe(403);
+      const write = await t.memberWrite("From another member while pending");
+      expect.soft(write.status, "the member's write is refused").toBe(403);
+      expect.soft(write.text, "the refusal does not disclose an inactive owner's name").not.toContain(ownerName);
       expect.soft([403, 404], "the owner's agent posting into another person's main-agent chat is refused").toContain(await t.ownerAgentPost());
     } finally {
       await setMembershipStatus(owner, "active");
@@ -130,14 +138,16 @@ describe.skipIf(!support.supported)("a suspended or pending owner keeps their ma
     const t = await team();
     await setMembershipStatus(owner, "suspended");
     await setMembershipStatus(owner, "active");
-    expect.soft(await t.ownerWrite("From the owner after returning"), "the owner's write is allowed").toBe(200);
-    expect.soft(await t.memberWrite("From another member after the owner returned"), "the member's write is refused").toBe(403);
+    expect.soft((await t.ownerWrite("From the owner after returning")).status, "the owner's write is allowed").toBe(200);
+    expect.soft((await t.memberWrite("From another member after the owner returned")).status, "the member's write is refused").toBe(403);
     expect.soft([403, 404], "the owner's agent posting into another person's main-agent chat is refused").toContain(await t.ownerAgentPost());
   });
 
   it("(d) control: with the owner active throughout, the member's write is refused and the owner's is allowed", async () => {
     const t = await team();
-    expect.soft(await t.memberWrite("From another member while active"), "the member's write is refused").toBe(403);
-    expect.soft(await t.ownerWrite("From the active owner"), "the owner's write is allowed").toBe(200);
+    const write = await t.memberWrite("From another member while active");
+    expect.soft(write.status, "the member's write is refused").toBe(403);
+    expect.soft(write.text, "an active owner's name stays in the refusal").toContain(ownerName);
+    expect.soft((await t.ownerWrite("From the active owner")).status, "the owner's write is allowed").toBe(200);
   });
 });

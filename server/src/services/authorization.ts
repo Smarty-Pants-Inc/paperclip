@@ -811,13 +811,19 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
 }
 
 async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId: string, agentId: string, statuses: string[]) {
-  return db.select({ userId: userCompanyPreferences.userId, name: authUsers.name })
+  const rows = await db.select({
+    userId: userCompanyPreferences.userId,
+    name: authUsers.name,
+    status: companyMemberships.status,
+  })
     .from(userCompanyPreferences)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
       inArray(companyMemberships.status, statuses)))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+  // Only an active member's name may appear in a refusal; inactive owners keep their id for protection.
+  return rows.map(({ userId, name, status }) => ({ userId, name: status === "active" ? name : null }));
 }
 
 /** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
