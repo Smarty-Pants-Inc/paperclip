@@ -393,6 +393,38 @@ describe.skipIf(!recoveryPostgresSupport.supported)("primary agents acting for d
       .where(and(eq(agentTaskSessions.companyId, companyId), eq(agentTaskSessions.agentId, peer)))).toEqual([{ id: session }]);
   });
 
+  it.each([false, true])("keeps a legacy ACPX Codex peer on its provider with its session intact (configure grant=%s)", async granted => {
+    const { companyId, peer, chat, responseFor, agentId, sender } = await conversation("owner", "open");
+    const { db } = server;
+    if (granted) {
+      await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: agentId,
+        status: "active", membershipRole: "member" }).onConflictDoNothing();
+      for (const [principalType, principalId] of [["agent", agentId], ["user", sender]] as const) {
+        await db.insert(principalPermissionGrants).values({ companyId, principalType, principalId,
+          permissionKey: "agents:configure" }).onConflictDoNothing();
+      }
+    }
+    const session = randomUUID();
+    await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "codex", model: "gpt-5.4" } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, peer)));
+    await db.insert(agentTaskSessions).values({ id: session, companyId, agentId: peer, taskKey: chat,
+      adapterType: "paperclip_runner", sessionDisplayId: randomUUID() });
+    await db.execute(sql`create table if not exists test_keep_legacy_session (saved uuid references agent_task_sessions(id) on delete restrict)`);
+    await db.execute(sql`insert into test_keep_legacy_session values (${session})`);
+    for (const [method, path, body, expected] of [
+      ["POST", "/skills/sync", { desiredSkills: [], mode: "replace" }, 403],
+      ["PUT", "/instructions-bundle/file", { path: "AGENTS.md", content: "New instructions", baseRevisionId: null }, 403],
+    ] as const) {
+      const response = await responseFor(`/agents/${peer}${path}`, body, method);
+      expect.soft(response.status, `${method} ${path}`).toBe(expected);
+      await response.body?.cancel();
+    }
+    const [saved] = await db.select({ config: agents.adapterConfig }).from(agents).where(eq(agents.id, peer));
+    expect(saved?.config).toMatchObject({ provider: "acpx", acpxAgent: "codex" });
+    expect(await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(eq(agentTaskSessions.agentId, peer)))
+      .toEqual([{ id: session }]);
+  });
+
   it("does not extend company scope or open another person's private project", async () => {
     const { companyId, foreignCompanyId, person, call, chat } = await conversation("owner", "private");
     const projectId = randomUUID(), personal = randomUUID(), foreign = randomUUID();

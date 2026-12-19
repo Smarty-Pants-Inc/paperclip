@@ -2776,8 +2776,9 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       if (primaryAgentId) {
         // Ordinary configure grants, self-assignment and self-edits must still pass
         // the person's primary check. Waking oneself is still allowed.
-        const actor = input.action === "agent_config:update" || (primaryRuleActor.type === "agent"
-          && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake") ? input.actor : primaryRuleActor;
+        const actor = input.action === "agent_config:update" || input.action === "agent_instructions:update"
+          || (primaryRuleActor.type === "agent" && primaryRuleActor.agentId === primaryAgentId && input.action !== "agent:wake")
+          ? input.actor : primaryRuleActor;
         const denial = await decidePrimaryAgentControl({ actor, action: input.action, companyId, agentId: primaryAgentId });
         if (denial) return denial;
       }
