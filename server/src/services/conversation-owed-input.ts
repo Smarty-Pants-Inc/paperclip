@@ -167,11 +167,14 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
                 -- A reply after a steer cannot be credited to every message that run received.
-                -- An opening already answered before the steer keeps its original credit.
+                -- An opening already answered before the steer keeps its original credit. So does a message the run
+                -- carried in (an earlier turn's input it was handed, carriedQuestionCommentIds).
                 and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
                   where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
-                    or (answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                    or ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                        or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
+                          and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))
                       and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))
                   and not ${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
                     runId: sql`answer_run.id`, agentId: sql`issues.conversation_agent_id`, commentId: sql`ack.key`,
