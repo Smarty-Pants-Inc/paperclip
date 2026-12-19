@@ -198,7 +198,11 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       .from(chatDeliveries)
       .innerJoin(
         chatMessageLinks,
-        and(eq(chatMessageLinks.companyId, action.companyId), eq(chatMessageLinks.deliveryId, chatDeliveries.id)),
+        and(
+          eq(chatMessageLinks.deliveryId, chatDeliveries.id),
+          // Keep delivery_id as the index probe, not every comment in the company.
+          sql`${chatMessageLinks.companyId} is not distinct from ${chatDeliveries.companyId}`,
+        ),
       )
       .where(
         and(
