@@ -15,8 +15,8 @@ export const CHARACTER_STATES = ["rest", "idle", "listening", "thinking", "worki
 export type CharacterState = typeof CHARACTER_STATES[number];
 export const agentAppearanceSchema = z.object({
   schemaVersion: z.literal(1),
-  // A pack's default set is shown, never stored: the record keeps cap-v1, which a server without the pack reads.
-  characterVersion: z.enum(CHARACTER_VERSIONS).transform(version => version === PACK_CHARACTER_SETS.defaultVersion ? "cap-v1" : version),
+  // A pack's sets are shown, never stored: every write keeps cap-v1, which a server without the pack reads.
+  characterVersion: z.enum(CHARACTER_VERSIONS).transform((): string => "cap-v1"),
   paletteId: z.enum(AGENT_PALETTE_IDS),
   /** Company-scoped normalized image, set through the avatar upload service. */
   customAvatarAssetId: z.uuid().optional(),
