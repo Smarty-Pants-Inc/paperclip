@@ -1402,6 +1402,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
           requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
+          codeModeEnabled: input.config.codeModeEnabled === true,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;
