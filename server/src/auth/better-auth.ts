@@ -1,8 +1,11 @@
 import type { Request, RequestHandler } from "express";
 import type { IncomingHttpHeaders } from "node:http";
-import { betterAuth, type Auth } from "better-auth";
+import { betterAuth, type Auth, type BetterAuthOptions } from "better-auth";
+import { APIError, createAuthMiddleware } from "better-auth/api";
+import { genericOAuth } from "better-auth/plugins";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { toNodeHandler } from "better-auth/node";
+import { z } from "zod";
 import type { Db } from "@paperclipai/db";
 import {
   authAccounts,
@@ -11,6 +14,19 @@ import {
   authVerifications,
 } from "@paperclipai/db";
 import type { Config } from "../config.js";
+import {
+  domainRefusal,
+  emailIsInDomain,
+  isGoogleDiscoveryUrl,
+  oidcClientSecret,
+  ALL_PROVIDER_TOKENS_NULL,
+  genericRefusalLocation,
+  isOwnReturnTarget,
+  providerTokensCleared,
+  readLocation,
+  readVerifiedIdTokenClaims,
+  refuseUserCreateFromProviderSignIn,
+} from "./oidc-domain.js";
 import { resolvePaperclipInstanceId } from "../home-paths.js";
 import {
   workspaceLoginHandoffPlugin,
@@ -44,7 +60,19 @@ type BetterAuthSessionResolver = {
   api?: BetterAuthGetSessionApi;
 };
 
-type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver;
+type BetterAuthInstance = BetterAuthHandlerTarget & BetterAuthSessionResolver & Pick<Auth, "options" | "$context">;
+
+const OIDC_START_PATHS = new Set(["/sign-in/social", "/link-social", "/sign-in/oauth2", "/oauth2/link"]);
+
+type OidcUserInfo = { sub: string; email: string; emailVerified: boolean; name: string; image?: string };
+
+const oidcUserInfoSchema = z.object({
+  sub: z.string().min(1),
+  email: z.email(),
+  email_verified: z.boolean().optional(),
+  name: z.string().optional(),
+  picture: z.string().optional(),
+});
 
 const AUTH_COOKIE_PREFIX_FALLBACK = "default";
 const AUTH_COOKIE_PREFIX_INVALID_SEGMENTS_RE = /[^a-zA-Z0-9_-]+/g;
@@ -254,6 +282,20 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       "For local development, set BETTER_AUTH_SECRET=paperclip-dev-secret in your .env file.",
     );
   }
+  const oidc = config.authOidc;
+  // The application's own origin: where the sign-in may return to besides a path on it.
+  const ownOrigin = (() => {
+    try { return publicUrl ? new URL(publicUrl).origin : null; } catch { return null; }
+  })();
+  const oidcSecret = oidc ? oidcClientSecret(oidc) : undefined;
+  if (oidc && !oidcSecret) {
+    throw new Error("OIDC login requires a client secret in PAPERCLIP_AUTH_OIDC_CLIENT_SECRET");
+  }
+  // With an allowed domain, and with self sign-up closed, a person whose own email was never verified (no password
+  // user verifies it) may be linked once the provider has verified the same email in that domain. With sign-up open
+  // that would let someone register a victim's email first and keep the password after the victim signs in, so the
+  // library's local-verification rule stays.
+  const relaxLocalEmailVerification = Boolean(oidc?.allowedDomain) && config.authDisableSignUp === true;
   const disableSecureCookies = shouldDisableSecureAuthCookies({
     deploymentMode: config.deploymentMode,
     deploymentExposure: config.deploymentExposure,
@@ -262,7 +304,7 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     publicUrl,
   });
 
-  const authConfig = {
+  const authConfig: BetterAuthOptions = {
     baseURL: baseUrl,
     secret,
     trustedOrigins,
@@ -277,16 +319,75 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
     }),
     account: {
       additionalFields: {
-        issuer: { type: "string" as const, required: false, input: false, returned: false },
+        issuer: { type: "string", required: false, input: false, returned: false },
       },
+      ...(oidc ? { accountLinking: { enabled: true, requireLocalEmailVerified: !relaxLocalEmailVerification } } : {}),
+      // Belt and braces next to storing no provider token: anything of the kind that is stored is encrypted
+      // (better-auth oauth2/utils.mjs setTokenUtil). The ID token is not covered by it, hence the hooks below.
+      ...(oidc ? { encryptOAuthTokens: true } : {}),
     },
+    // The provider's own sign-in endpoints take an ID token in the request body and skip the authorization code, PKCE,
+    // state and nonce (better-auth api/routes/sign-in.mjs, account.mjs, core oauth2/verify-id-token.mjs:55). The plugin
+    // gives no way to switch that off for its providers (generic-oauth/index.mjs:295-299 does not pass
+    // `disableIdTokenSignIn` to the provider options that verify-id-token.mjs:71 reads), so it is refused here.
+    ...(oidc
+      ? {
+          hooks: {
+            before: createAuthMiddleware(async (ctx) => {
+              if ((ctx.path === "/sign-in/social" || ctx.path === "/link-social") && ctx.body && typeof ctx.body === "object" && "idToken" in ctx.body) {
+                throw new APIError("BAD_REQUEST", { message: "Sign in through the provider's own page" });
+              }
+              // The sign-in returns to the application itself, not to every origin of the trusted list.
+              if (OIDC_START_PATHS.has(ctx.path) && ctx.body && typeof ctx.body === "object") {
+                const body = ctx.body as Record<string, unknown>;
+                if (![body.callbackURL, body.errorCallbackURL, body.newUserCallbackURL].every((target) => isOwnReturnTarget(target, ownOrigin))) {
+                  throw new APIError("BAD_REQUEST", { message: "Invalid return address" });
+                }
+              }
+            }),
+            // One generic refusal code in the address the person returns to: not which check refused them.
+            after: createAuthMiddleware(async (ctx) => {
+              if (!/^\/(oauth2\/)?callback\//.test(ctx.path)) return;
+              // A redirect the endpoint threw reaches here as an error object with a 302 status and a Location header.
+              const returned = ctx.context.returned as { statusCode?: number; headers?: unknown } | undefined;
+              if (!returned || returned.statusCode !== 302) return;
+              const location = readLocation(returned.headers);
+              const generic = location ? genericRefusalLocation(location) : null;
+              if (generic) throw ctx.redirect(generic);
+            }),
+          },
+        }
+      : {}),
     databaseHooks: {
+      // An allowed domain makes this the organization's sign-in: it never creates a user, on any path.
+      ...(oidc?.allowedDomain ? { user: { create: { before: refuseUserCreateFromProviderSignIn } } } : {}),
       account: {
         create: {
-          before: async (account: { providerId: string; issuer?: unknown }) => ({
-            data: { ...account, issuer: legacyAccountIssuerForCreate(account) },
-          }),
+          before: async (account, context) => {
+            if (oidc && account.providerId === oidc.providerId) {
+              const user = await context?.context.internalAdapter.findUserById(account.userId);
+              if (!relaxLocalEmailVerification && user?.emailVerified !== true) return false;
+            }
+            return {
+              data: {
+                ...account,
+                issuer: legacyAccountIssuerForCreate(account),
+                // The sign-in uses the provider's tokens once and never again: none is stored.
+                ...(oidc && account.providerId === oidc.providerId ? providerTokensCleared(account) : {}),
+              },
+            };
+          },
         },
+        // A later refresh of the stored tokens keeps none either. A refresh update names no provider, so this does not depend on
+        // it: the only accounts of this instance besides this provider's are password ones, which hold no provider token, and
+        // every update nulls them, which also clears a value stored before.
+        ...(oidc
+          ? {
+              update: {
+                before: async (account: object) => ({ data: { ...account, ...ALL_PROVIDER_TOKENS_NULL } }),
+              },
+            }
+          : {}),
       },
     },
     emailAndPassword: {
@@ -324,8 +425,77 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
       : {}),
   };
 
+  if (oidc) {
+    const userInfoUrl = oidc.userInfoUrl;
+    const allowedDomain = oidc.allowedDomain;
+    const requireHostedDomainClaim = isGoogleDiscoveryUrl(oidc.discoveryUrl);
+    const fetchUserInfoFromEndpoint: ((tokens: { accessToken?: string }) => Promise<OidcUserInfo | null>) | undefined = userInfoUrl
+      ? async ({ accessToken }) => {
+          if (!accessToken) return null;
+          try {
+            const response = await fetch(userInfoUrl, {
+              headers: { Authorization: `Bearer ${accessToken}` },
+              redirect: "error",
+            });
+            if (!response.ok) return null;
+            const parsed = oidcUserInfoSchema.safeParse(await response.json());
+            if (!parsed.success) return null;
+            const { sub, email, email_verified, name, picture } = parsed.data;
+            return { sub, email, emailVerified: email_verified === true, name: name ?? email, image: picture };
+          } catch {
+            return null;
+          }
+        }
+      : undefined;
+    // With an allowed domain, the claims of the verified ID token decide. The plugin has already verified the token
+    // (signature, issuer, audience, nonce) when it calls this; a token it could not verify never gets here, and
+    // `requireIdTokenVerification` keeps the provider from being built without that verification.
+    const getUserInfo = allowedDomain
+      ? async (tokens: { idToken?: string; accessToken?: string }): Promise<OidcUserInfo | null> => {
+          const claims = readVerifiedIdTokenClaims(tokens.idToken);
+          if (!claims || typeof claims.sub !== "string" || typeof claims.email !== "string") return null;
+          if (domainRefusal(claims, { allowedDomain, requireHostedDomainClaim, clientId: oidc.clientId })) return null;
+          const fromEndpoint = fetchUserInfoFromEndpoint ? await fetchUserInfoFromEndpoint(tokens) : null;
+          if (fetchUserInfoFromEndpoint && (!fromEndpoint || fromEndpoint.email.toLowerCase() !== claims.email.toLowerCase())) return null;
+          if (fromEndpoint && (!fromEndpoint.emailVerified || !emailIsInDomain(fromEndpoint.email, allowedDomain))) return null;
+          return fromEndpoint
+            ? fromEndpoint
+            : {
+                sub: claims.sub,
+                email: claims.email,
+                emailVerified: true,
+                name: typeof claims.name === "string" ? claims.name : claims.email,
+                image: typeof claims.picture === "string" ? claims.picture : undefined,
+              };
+        }
+      : fetchUserInfoFromEndpoint;
+    const oidcPlugin = genericOAuth({
+      config: [
+        {
+          providerId: oidc.providerId,
+          discoveryUrl: oidc.discoveryUrl,
+          accountSubject: ({ profile }) => typeof profile.sub === "string" ? profile.sub : "",
+          ...(oidc.authorizationUrl ? { authorizationUrl: oidc.authorizationUrl } : {}),
+          ...(oidc.tokenUrl ? { tokenUrl: oidc.tokenUrl } : {}),
+          ...(getUserInfo ? { getUserInfo } : {}),
+          ...(!userInfoUrl || allowedDomain ? { requireIdTokenVerification: true } : {}),
+          // The hint only; the signed `hd` claim and the email are what is checked.
+          ...(allowedDomain && requireHostedDomainClaim
+            ? { authorizationUrlParams: { hd: allowedDomain }, prompt: "select_account" as const }
+            : {}),
+          clientId: oidc.clientId,
+          clientSecret: oidcSecret,
+          scopes: ["openid", "email", "profile"],
+          pkce: true,
+          disableSignUp: true,
+        },
+      ],
+    });
+    authConfig.plugins = [...(authConfig.plugins ?? []), oidcPlugin];
+  }
+
   if (!baseUrl) {
-    delete (authConfig as { baseURL?: string }).baseURL;
+    delete authConfig.baseURL;
   }
 
   const defaultAuth = betterAuth(authConfig);
@@ -353,6 +523,8 @@ export function createBetterAuthInstance(db: Db, config: Config, trustedOrigins:
   };
 
   return {
+    options: defaultAuth.options,
+    $context: defaultAuth.$context,
     handler: (request) => {
       const auth = shouldDisableSecureAuthCookies({
         ...cookieSecurityInput,

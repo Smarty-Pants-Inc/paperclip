@@ -27,6 +27,9 @@ export function AuthPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const errorId = "auth-error";
+  // The provider refused the person. One plain sentence for every refusal: it must not tell which of "no such account",
+  // "other domain" or "email not verified" it was.
+  const ssoRefused = searchParams.get("sso") === "refused";
 
   const nextPath = useMemo(
     () => tenantSignInReturnPath(searchParams.get("next") || getRememberedInvitePath() || "/"),
@@ -77,6 +80,13 @@ export function AuthPage() {
     },
   });
 
+  const oidcMutation = useMutation({
+    mutationFn: (providerId: string) => authApi.signInOidc({ providerId, callbackURL: nextPath }),
+    onError: (err) => {
+      setError(err instanceof Error ? err.message : "Authentication failed");
+    },
+  });
+
   const canSubmit =
     email.trim().length > 0 &&
     password.trim().length > 0 &&
@@ -110,6 +120,8 @@ export function AuthPage() {
   if (healthQuery.data?.cloud) {
     return <CloudSignIn cloud={healthQuery.data.cloud} returnTo={nextPath} />;
   }
+
+  const oidc = healthQuery.data?.oidc;
 
   return (
     <div className="fixed inset-0 flex bg-background">
@@ -197,6 +209,12 @@ export function AuthPage() {
                 aria-describedby={error ? errorId : undefined}
               />
             </div>
+            {ssoRefused && !error && (
+              <p role="alert" className="text-xs text-destructive">
+                Single sign-on could not sign you in. Use the account of your organization whose email is the one on your
+                account here, or sign in with your email and password.
+              </p>
+            )}
             {error && (
               <p id={errorId} role="alert" className="text-xs text-destructive">
                 {error}
@@ -215,6 +233,18 @@ export function AuthPage() {
                   : "Create Account"}
             </Button>
           </form>
+
+          {oidc && mode === "sign_in" && (
+            <Button
+              type="button"
+              variant="outline"
+              className="mt-3 w-full"
+              disabled={oidcMutation.isPending}
+              onClick={() => oidcMutation.mutate(oidc.providerId)}
+            >
+              Sign in with {oidc.displayName}
+            </Button>
+          )}
 
           <div className="mt-5 text-sm text-muted-foreground">
             {mode === "sign_in" ? "Need an account?" : "Already have an account?"}{" "}
