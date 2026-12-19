@@ -135,15 +135,19 @@ describeEmbeddedPostgres("admission during a warm close", () => {
               controllerLeaseExpiresAt: null, errorCode: idle ? "cancelled" : "agent_directory_busy", resultJson: idle ? { cancelledByActorType: "user" }
                 : { executionRecovery: { kind: "agent_directory_wait", providerWorkStarted: false } } })
               .where(eq(heartbeatRuns.id, next)).returning();
+            const other = randomUUID();
+            await db.insert(heartbeatRuns).values({ id: other, companyId, agentId, invocationSource: "assignment",
+              status: "cancelled", finishedAt: new Date(), runtimeMode: "legacy", contextSnapshot: { issueId } });
             const [borrowed, unrelated] = await db.insert(environmentLeases).values([providerLeaseId, randomUUID()].map(box => ({
-              companyId, issueId, environmentId, heartbeatRunId: next, provider: "test-only", providerLeaseId: box,
+              companyId, issueId, environmentId, heartbeatRunId: box === providerLeaseId ? next : other, provider: "test-only", providerLeaseId: box,
               leasePolicy: "reuse_by_environment", metadata: { driver: "sandbox", agentId, pluginId: randomUUID(),
                 sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: box } },
             }))).returning();
             const row = async (id: string) => (await db.select().from(environmentLeases).where(eq(environmentLeases.id, id)))[0]!;
             const teardown = () => runtime.releaseRunLeases(next, leaseReleaseStatusForRunStatus(cancelled!.status));
             await teardown();
-            expect((await row(unrelated!.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next });
+            await runtime.releaseRunLeases(other, "expired");
+            expect((await row(unrelated!.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: other });
             const held = await row(borrowed!.id);
             expect(held.metadata?.warmCloseOwed).toMatchObject({ leaseId: borrowed!.id });
             expect(held.status).toBe("active");
@@ -151,11 +155,20 @@ describeEmbeddedPostgres("admission during a warm close", () => {
             await teardown();
             expect((await row(held.id)).metadata?.warmCloseOwed).toEqual(held.metadata?.warmCloseOwed);
             const heartbeat = heartbeatService(db, { environmentRuntime: runtime });
-            const sweep = () => heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: held.id });
+            const deadlines: number[] = [];
+            const sweep = () => heartbeat.sweepOrphanedActiveLeases({ backoffMs: 0, companyId, leaseId: held.id,
+              onDeferredDeadline: at => deadlines.push(at) });
             await sweep();
+            expect(deadlines.length).toBeGreaterThan(0);
             expect((await row(held.id)).status).toBe("active");
             const expectStopOnly = async () => {
-              await teardown();
+              // Another boot cannot infer a finished close from an empty local registry.
+              await db.update(environmentLeases).set({ metadata: sql`jsonb_set(${environmentLeases.metadata},
+                '{warmCloseOwed,borrowedCloseBootId}', to_jsonb(${randomUUID()}::text))` }).where(eq(environmentLeases.id, held.id));
+              await sweep();
+              expect((await row(held.id)).status).toBe("active");
+              await db.update(environmentLeases).set({ metadata: held.metadata }).where(eq(environmentLeases.id, held.id));
+              await sweep();
               expect((await row(held.id)).metadata?.sandboxStopAndRetain).toMatchObject({ runId: next, providerLeaseId });
             };
             if (idle) {
