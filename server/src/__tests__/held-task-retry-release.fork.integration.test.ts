@@ -201,7 +201,7 @@ describe("Retry under a board pause", () => {
   it("recognizes the process dispatch and stop records without granting an automatic Retry", async () => {
     const { db } = ctx;
     const { issue, source, input, retry } = await pauseChild();
-    const stop = buildHeartbeatRunStopMetadata({ adapterType: "process", outcome: "failed", errorCode: "setup_failed" });
+    const stop = buildHeartbeatRunStopMetadata({ adapterType: "process", adapterConfig: {}, outcome: "failed", errorCode: "setup_failed" });
     await db.update(heartbeatRuns).set({ errorCode: "setup_failed", runnerProfileJson: { adapterDispatch: { adapterType: "process" } },
       resultJson: { ...source.resultJson, ...stop } }).where(eq(heartbeatRuns.id, source.id));
     await expect(requestTaskRetry({ ...input, initiatedBy: "restart_recovery" })).rejects.toMatchObject({
