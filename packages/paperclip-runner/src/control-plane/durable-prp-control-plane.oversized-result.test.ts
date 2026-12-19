@@ -63,7 +63,7 @@ interface Runner {
 
 // Synthetic runner process boundary; authentication and the encrypted wire are
 // real. Kept local to this file rather than exported from the controller.
-async function connectRunner(core: DurablePrpControlPlane, token: string, acknowledgedSourceSeq = 0): Promise<Runner> {
+async function connectRunner(core: DurablePrpControlPlane, token: string, acknowledgedSourceSeq = 0, origin = identity): Promise<Runner> {
   const credential = Buffer.from(token);
   const authKey = digest("paperclip-runner-auth-key-v1", [credential]);
   const credentialId = `sha256:${digest("paperclip-runner-credential-id-v1", [credential]).toString("hex")}`;
@@ -92,7 +92,7 @@ async function connectRunner(core: DurablePrpControlPlane, token: string, acknow
     credentialId, clientNonce: "client-nonce-oversized-result", protocolMin: 1, protocolMax: 1,
     warmTransitionVersion: 1, recoveryCursorVersion: 1,
     resume: { ackedSourceSeq: acknowledgedSourceSeq, nextSourceEventSeq: acknowledgedSourceSeq + 1 },
-    ...identity, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
+    ...origin, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
   } }));
   const challenge = (await nextRaw())!.payload as Frame;
   const { serverProof, ...challengeFields } = challenge;
@@ -246,6 +246,9 @@ describe("semantic tool output custody", () => {
       } });
       await writing.promise;
       expect(core.semanticToolResultsHeld?.(identity.runId) ?? false).toBe(false);
+      const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
+      const ledger = () => readFileSync(resolve(dir, "manifest-controller.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+      expect(ledger().map(line => line.state)).toEqual(["staging", "staged"]);
       release.resolve(); await core.flushCheckpoint();
       const pinned = JSON.parse(readFileSync(resolve(root, "stored.json"), "utf8"));
       const event = semanticInputEvent().payload as {payload: {semantic_tool: unknown}};
@@ -255,18 +258,51 @@ describe("semantic tool output custody", () => {
       expect(pinned.toolOutputHold).toMatchObject({ failure: "local_writer", runId: identity.runId, commandId: command.commandId,
         inputEventSha256, representation: "js_json_stringify_v1", runnerDigest, bodyBytes: originalBytes.length,
         bodySha256: createHash("sha256").update(originalBytes).digest("hex") });
-      const dir = resolve(root, "trace-custody/tool-outputs-v1", createHash("sha256").update(identity.normalizedSessionId).digest("hex"), identity.runId);
       const record = JSON.parse(readFileSync(resolve(dir,pinned.toolOutputHold.pendingPath),"utf8"));
       expect(Buffer.from(record.body,"base64").equals(originalBytes)).toBe(true);
       expect(record.inputEventSha256).toBe(inputEventSha256);
-      const manifest = readFileSync(resolve(dir,"manifest-controller.jsonl"),"utf8").trim().split("\n").map(line => JSON.parse(line));
+      const manifest = ledger();
       expect(manifest[0].inputEventSha256).toBe(inputEventSha256);
       expect(manifest[0].identity).not.toHaveProperty("inputEventSha256");
-      expect(manifest.map(line=>line.state)).toEqual(["staging","staged"]);
+      expect(manifest.map(line=>line.state)).toEqual(["staging","staged","pinned"]);
       expect(manifest.every(line=>line.intentId===pinned.toolOutputHold.intentId)).toBe(true);
       expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
       expect(core.semanticToolResultsHeld("another-run")).toBe(false);
       expect(core.semanticToolResultsSettled()).toBe(false);
+
+      // A cold successor has its own authority and no access to A's bearer.
+      const next = { ...identity, runId: "00000000-0000-4000-8000-000000000125", runnerInstanceId: "next-runner" };
+      const successor = new DurablePrpControlPlane({ stateDirectory: resolve(root, "next"), identity: next, expectedRunnerVersion, expectedRunnerDigest });
+      successor.setCheckpointPersistence(async cp => writeFileSync(resolve(root, "next-header"), cp.records.get("header")!));
+      let peer: Runner | undefined;
+      try {
+        await successor.start();
+        peer = await connectRunner(successor, successor.issueBootstrapTicket(), 0, next);
+        const expiry = { runId: identity.runId, commandId: command.commandId, sourceEventId: pinned.payload.sourceEventId,
+          callId: pinned.payload.callId, operationId: pinned.payload.operationId, disposition: "expired_after_hold" };
+        const attach = async (entries: Frame[], status = "completed") => {
+          const sent = successor.queueCommand("run.attach");
+          const wire = (await peer!.nextCommand())!.payload as Frame;
+          expect(wire.commandId).toBe(sent.commandId);
+          peer!.send({protocol:"paperclip.runner",version:1,kind:"command_result",payload:{
+            commandId: sent.commandId, commandType: sent.type, controllerSeq: sent.controllerSeq,
+            status, result:{expiredAfterHold:entries},
+          }});
+          await vi.waitFor(() => expect(successor.commandOutcome(sent.commandId)?.status).toBe(status));
+          await successor.flushCheckpoint();
+        };
+        await attach([expiry], "failed");
+        await attach([{ ...expiry, sourceEventId: "different" }]);
+        expect(ledger()).toEqual(manifest);
+        await attach([expiry, expiry]);
+        const disposition = ledger().slice(manifest.length);
+        expect(disposition).toHaveLength(1);
+        expect(disposition[0]).toEqual({state:"disposition",intentId:pinned.toolOutputHold.intentId,
+          runId:identity.runId,commandId:command.commandId,admissionKeySha256:pinned.toolOutputHold.admissionKeySha256,
+          disposition:"expired_after_hold",at:expect.any(String)});
+        expect(core.semanticToolResultsHeld(identity.runId)).toBe(true);
+        expect(core.semanticToolResultsSettled()).toBe(false);
+      } finally { peer?.close(); await successor.stop(); }
     } finally {
       release.resolve(); runner?.close(); await core.stop();
       if (before.home === undefined) delete process.env.PAPERCLIP_HOME; else process.env.PAPERCLIP_HOME=before.home;
