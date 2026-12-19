@@ -6192,12 +6192,14 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 continue;
               } catch (error) {
                 // Another request created this tag after the list above: reuse it as it is.
+                // Only a plain tag can stand in: a task's join to a key/value label is not shown
+                // as a tag, so reusing one would drop the tag while the import succeeds.
                 if (!(error instanceof HttpError) || error.status !== 409) throw error;
                 const current = await issues.listLabels(targetCompany.id);
-                existing = current.find((label) => label.name === name)
+                existing = current.find((label) => !label.labelValue && label.name === name)
                   ?? current.find((label) => !label.labelValue && effectiveLabelCatalogKey(label) === normalizeLabelNameToKvKey(name));
                 if (!existing) throw error;
-                if (!existing.labelValue) targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
+                targetTagByKey.set(effectiveLabelCatalogKey(existing), existing);
               }
             }
             labelIdByName.set(name, existing.id);
