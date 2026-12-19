@@ -939,6 +939,38 @@ suite("fresh-continuation fallback", () => {
     expect(delivered[0]).toMatchObject({ status: "queued" });
   }, 60_000);
 
+  // A wake admitted while the native run still ran became a run that the
+  // workspace-busy gate cancelled before it started; its retries were then
+  // cancelled at dispatch by the native run's hold. None of them continued the
+  // task, so the fallback must still continue it rather than count the
+  // cancelled run as a successor (live: a task left in progress, comments
+  // parked, and no run).
+  it.each([true, false])("continues a task whose only later runs were cancelled before they started (workspace-busy first: %s)", async busyFirst => {
+    const f = await unfinishedRun({ runtime: "native", errorCode: "native_restart_recovery_blocked" });
+    const source = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+    await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.issueId));
+    const busyAt = new Date(source.finishedAt!.getTime() - 5 * 60_000);
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+      runtimeMode: "legacy", status: "cancelled", errorCode: "workspace_busy", error: "workspace_busy",
+      createdAt: busyAt, finishedAt: new Date(busyAt.getTime() + 3_000), responsibleUserId: userId,
+      resultJson: { stopReason: "workspace_busy" },
+      contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" } }).returning();
+    let previous: typeof busy | undefined = busyFirst ? busy! : undefined;
+    if (!busyFirst) await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, busy!.id));
+    for (const [index, reason] of ["workspace_busy_retry", "transient_failure_retry", "transient_failure_retry"].entries()) {
+      const at = new Date(source.finishedAt!.getTime() + (index + 1) * 30_000);
+      [previous] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
+        runtimeMode: "legacy", status: "cancelled", errorCode: "execution_reconciliation_required", error: "The run stopped before it finished.",
+        retryOfRunId: previous?.id ?? null, scheduledRetryReason: reason, scheduledRetryAttempt: index + 1,
+        createdAt: at, finishedAt: at, responsibleUserId: userId,
+        resultJson: { stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate" },
+        contextSnapshot: { issueId: f.issueId, wakeReason: "issue_blockers_resolved" } }).returning();
+    }
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued" });
+    expect(await getExecutionBlocker(db, companyId, f.issueId)).toBeNull();
+  }, 60_000);
+
   it("still waits on a recorded successor that can run", async () => {
     const f = await unfinishedRun({ runtime: "native", errorCode: "native_provider_state_incompatible", hold: "settled_blocked" });
     const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, invocationSource: "automation", issueId: f.issueId,
