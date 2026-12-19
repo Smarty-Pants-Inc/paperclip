@@ -1,4 +1,5 @@
 import { lazy, useEffect, useRef, useState } from "react";
+import { loadOptionalChunk } from "@/lib/chunk-load-recovery";
 import { DeferredOverlay } from "./DeferredOverlay";
 import { useCompany } from "@/context/CompanyContext";
 import { useCloudTrialStatus } from "@/hooks/useCloudTrialStatus";
@@ -7,7 +8,7 @@ import {
   type CloudTrialInferenceStatusCompat,
 } from "@/lib/cloud-trial-gate";
 
-const CloudTrialExhaustedModal = lazy(() => import("./CloudTrialExhaustedModal").then(
+const CloudTrialExhaustedModal = lazy(() => loadOptionalChunk(() => import("./CloudTrialExhaustedModal")).then(
   (module) => ({ default: module.CloudTrialExhaustedModal }),
 ));
 

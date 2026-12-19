@@ -1,4 +1,5 @@
 import { lazy, Suspense, type ComponentProps } from "react";
+import { loadOptionalChunk } from "@/lib/chunk-load-recovery";
 import { Button } from "./ui/button";
 
 // Keep a missing setup chunk local to its card. The rest of the thread stays usable.
@@ -9,11 +10,11 @@ function ConnectionUnavailable() {
   </div>;
 }
 
-const GitRequest = lazy(() => import("./ProjectGitAuthorizationRequestCard").then(
+const GitRequest = lazy(() => loadOptionalChunk(() => import("./ProjectGitAuthorizationRequestCard")).then(
   (module) => ({ default: module.ProjectGitAuthorizationRequestCard }),
   () => ({ default: ConnectionUnavailable }),
 ));
-const Intent = lazy(() => import("@/features/connections/ConnectionIntentInteractionBody").then(
+const Intent = lazy(() => loadOptionalChunk(() => import("@/features/connections/ConnectionIntentInteractionBody")).then(
   (module) => ({ default: module.ConnectionIntentInteractionBody }),
   () => ({ default: ConnectionUnavailable }),
 ));
