@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -25,9 +25,7 @@ export async function deferManualPauseForAcceptedResult(db: Db, runId: string, r
   if (!row || !isLivePiRun(row.run) || row.agent.lifecycleState !== "pausing") return false;
   // pauseCause survives Resume removing the holds while the pause is stopping.
   // Current holds also fence a budget/company hold added after that snapshot.
-  const cause = row.agent.lifecycleOperation?.pauseCause;
-  if (cause?.holds.length !== 1 || cause.holds[0] !== "manual" || cause.companyPauseReason !== null ||
-      row.agent.lifecycleHolds.some(hold => hold !== "manual")) return false;
+  if (!manualOnly(row.agent)) return false;
   return stopPauseTurn(db, row.run);
 }
 
@@ -274,6 +272,12 @@ function stopsForOrdinaryCompanyPause(agent: PausingAgent, stop: StopInvocationO
     && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
 }
 
+function manualOnly(agent: PausingAgent) {
+  const cause = agent.lifecycleOperation?.pauseCause;
+  return cause?.holds.length === 1 && cause.holds[0] === "manual" && cause.companyPauseReason === null &&
+    agent.lifecycleHolds.every(hold => hold === "manual");
+}
+
 /** Queued and never started: no start, controller, process or execution stage. */
 function neverStarted(run: QueuedRun) {
   return run.status === "queued" && !run.startedAt && !run.controllerBootId && !run.controllerLeaseExpiresAt
@@ -281,35 +285,58 @@ function neverStarted(run: QueuedRun) {
 }
 
 /**
- * The queued runs an ordinary company pause's own stop keeps: never started, with no environment lease, of the agent
- * that pause stops. Dispatch refuses them while the agent is paused, and the agent's ready step starts
- * them again (`resumeQueuedRunsForAgent`). A run admitted just before the pause committed is one of them.
+ * An ordinary company pause keeps unstarted runs. A manual pause keeps only another person's promoted
+ * message after Stop. Neither takes a leased run. The ready step dispatches the same run on Resume.
  */
-async function queuedRunsKeptForCompanyPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions): Promise<Set<string>> {
-  if (!stop.preservePauseDeferred) return new Set();
+async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvocationOptions, direct = false): Promise<Set<string>> {
+  if (!direct && !stop.preservePauseDeferred) return new Set();
   const candidates = runs.filter(neverStarted);
   if (!candidates.length) return new Set();
   const pausing = await db.select({ id: agents.id, lifecycleState: agents.lifecycleState, lifecycleHolds: agents.lifecycleHolds,
     lifecycleOperation: agents.lifecycleOperation }).from(agents)
     .where(inArray(agents.id, [...new Set(candidates.map(run => run.agentId))]));
   const stopping = new Set(pausing.filter(agent => stopsForOrdinaryCompanyPause(agent, stop)).map(agent => agent.id));
-  const kept = candidates.filter(run => stopping.has(run.agentId));
+  const manual = new Set(pausing.filter(agent => {
+    // The worker can finish before the route begins its own sweep. The operation is gone then.
+    if (direct && agent.lifecycleState === "paused") return agent.lifecycleHolds.length === 1 && agent.lifecycleHolds[0] === "manual";
+    return agent.lifecycleState === "pausing" && manualOnly(agent) &&
+      (direct || (agent.lifecycleOperation?.id && stop.trigger === `lifecycle:${agent.lifecycleOperation.id}`));
+  }).map(agent => agent.id));
+  const check = candidates.filter(run => manual.has(run.agentId));
+  // This exact user wake was re-admitted by the interrupted run for someone other than the stopper.
+  // Its run owns the task and the next turn already; cancelling it would leave only periodic recovery.
+  const promoted = check.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
+      eq(agentWakeupRequests.runId, heartbeatRuns.id), eq(agentWakeupRequests.companyId, heartbeatRuns.companyId),
+      eq(agentWakeupRequests.agentId, heartbeatRuns.agentId)))
+    .innerJoin(issues, and(eq(issues.executionRunId, heartbeatRuns.id), eq(issues.companyId, heartbeatRuns.companyId),
+      eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
+    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), eq(heartbeatRuns.status, "queued"),
+      eq(agentWakeupRequests.reason, "issue_execution_promoted"), eq(agentWakeupRequests.requestedByActorType, "user"),
+      eq(agentWakeupRequests.status, "queued"), isNull(issues.hiddenAt), sql`${issues.status} not in ('done', 'cancelled')`,
+      sql`exists (select 1 from heartbeat_runs prior where prior.company_id = ${issues.companyId}
+        and prior.native_issue_id = ${issues.id} and prior.agent_id = ${heartbeatRuns.agentId}
+        and prior.result_json#>>'{personStop,userId}' <> ${agentWakeupRequests.requestedByActorId}
+        and prior.result_json->'personStopReadmitted'->>(${heartbeatRuns.contextSnapshot}->>'wakeCommentId') = ${agentWakeupRequests.id}::text)`)) : [];
+  const held = new Set(promoted.map(run => run.id));
+  const kept = candidates.filter(run => stopping.has(run.agentId) || held.has(run.id));
   if (!kept.length) return new Set();
   const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
     .where(inArray(environmentLeases.heartbeatRunId, kept.map(run => run.id)))).map(row => row.runId));
   return new Set(kept.filter(run => !leased.has(run.id)).map(run => run.id));
 }
 
-/** True leaves this run queued instead of cancelling it, for the lifecycle stop of its agent's own ordinary company pause. */
-export async function keepQueuedRunForCompanyPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
-  if (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred) return false;
+/** The route and the lifecycle worker must agree on which queued runs to leave in place. */
+export async function keepQueuedRunForPause(db: Db, runId: string, reason: string, stop: StopInvocationOptions = {}): Promise<boolean> {
+  const direct = reason === AGENT_PAUSE_STOP_REASON;
+  if (!direct && (reason !== AGENT_LIFECYCLE_STOP_REASON || !stop.preservePauseDeferred)) return false;
   const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-  return Boolean(run) && (await queuedRunsKeptForCompanyPause(db, [run!], stop)).has(runId);
+  return Boolean(run) && (await queuedRunsKeptForPause(db, [run!], stop, direct)).has(runId);
 }
 
-/** The runs a stop waits for, without the queued runs this stop, an ordinary company pause's own, keeps. */
+/** The runs a lifecycle stop waits for, without the queued runs this stop keeps. */
 export async function withoutQueuedRunsKeptForCompanyPause<T extends QueuedRun>(db: Db, runs: T[], stop: StopInvocationOptions = {}): Promise<T[]> {
-  const kept = await queuedRunsKeptForCompanyPause(db, runs, stop);
+  const kept = await queuedRunsKeptForPause(db, runs, stop);
   return kept.size ? runs.filter(run => !kept.has(run.id)) : runs;
 }
 

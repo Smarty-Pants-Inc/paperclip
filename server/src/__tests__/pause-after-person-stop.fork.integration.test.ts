@@ -8,6 +8,8 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
+import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { admitPersonStop, answerPersonStop, deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
@@ -154,7 +156,7 @@ describe("a manual Pause during a person's Stop", () => {
       } finally { await work.stop(); }
     });
 
-  it("keeps the promoted member's run and session through Pause with admission closed", async () => {
+  it.each(["route", "worker"])("keeps the promoted member's run and session with admission closed, %s first", async first => {
     const f = await stopped("returned");
     const heartbeat = heartbeatService(db);
     const session = randomUUID();
@@ -176,9 +178,10 @@ describe("a manual Pause during a person's Stop", () => {
     const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
     try {
       await lifecycle.pauseAgent(f.agentId);
-      await heartbeat.cancelActiveForAgent(f.agentId);
+      if (first === "route") await heartbeat.cancelActiveForAgent(f.agentId);
       await work.process(f.agentId);
       expect(await state()).toBe("paused");
+      if (first === "worker") await heartbeat.cancelActiveForAgent(f.agentId);
       expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
       await lifecycle.resumeAgent(f.agentId);
@@ -186,6 +189,31 @@ describe("a manual Pause during a person's Stop", () => {
       expect(await state()).toBe("ready");
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
         responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+      // Open admission on a new controller. Observe its first committed claim, before provider work.
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+      const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
+      registerRunStartHandover(starts);
+      const claims: unknown[] = [];
+      const worker = heartbeatService(db, { beforeRunAttempt: async id => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+        claims.push(run);
+        await heartbeat.cancelRun(id, "End the test at executor entry", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.member } });
+      } });
+      try {
+        await starts.ready;
+        await starts.begin();
+        expect(starts.isReady()).toBe(true);
+        resetProcessRunAdmissionForTests();
+        await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+        await worker.drainActiveRunExecutions();
+        expect(claims).toMatchObject([{ id: queued[0]!.id, status: "running", startedAt: expect.any(Date),
+          responsibleUserId: f.member, sessionIdBefore: session, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+      } finally {
+        closeProcessRunAdmission();
+        await starts.stop();
+        registerRunStartHandover(null);
+        await coordinator.stop();
+      }
     } finally { await work.stop(); }
   });
 
