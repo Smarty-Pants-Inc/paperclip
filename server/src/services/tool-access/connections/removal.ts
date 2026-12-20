@@ -52,6 +52,31 @@ function asRecord(value: unknown): Record<string, unknown> {
  */
 const CONNECTION_OWNED_SECRET_KEY_PREFIX = "tool_app.";
 
+/**
+ * Whether a company secret is one this connection does not own outright, by
+ * the two tests `classifyConnectionSecrets` applies before a removal destroys
+ * one: its key is outside the namespace only connection setup mints (an
+ * operator made it by hand), or something outside this connection names it.
+ * Writing such a secret changes what its other holders read. A secret that is
+ * not a company secret, or is missing, answers false.
+ */
+export async function companySecretHeldBeyondConnection(
+  db: Parameters<typeof findSecretConsumers>[0],
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId">,
+  secretId: string,
+): Promise<boolean> {
+  const [secret] = await db.select({ key: companySecrets.key, scope: companySecrets.scope })
+    .from(companySecrets)
+    .where(and(eq(companySecrets.companyId, connection.companyId), eq(companySecrets.id, secretId)))
+    .limit(1);
+  if (secret?.scope !== "company") return false;
+  if (!secret.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)) return true;
+  return (await findSecretConsumers(db, {
+    companyId: connection.companyId, connectionId: connection.id, secretIds: [secretId],
+    removingConnection: true, liveOnly: false,
+  })).has(secretId);
+}
+
 /** Token fields a legacy row may have inlined into `config.oauth`. */
 export const INLINE_OAUTH_TOKEN_FIELDS = [
   "access_token",
