@@ -28,6 +28,12 @@ backend. Spans are separate diagnostic records, not stdout/stderr or OpenTelemet
 exports. The option does not change existing log handling, run lifecycle, or
 retention.
 
+`PAPERCLIP_RUN_LOG_FLUSH_MS` sets how long the `s3_segments` writer may hold a
+dirty batch before publishing it, in whole milliseconds from 1000 to 10000.
+Unset or empty keeps the default of 1000 ms. A non-integer or out-of-range value
+refuses startup and names the variable. The 1 MiB segment-size trigger, the
+final flush at run finish, and the graceful-shutdown flush are unchanged.
+
 `PAPERCLIP_RUN_LOG_EXCERPTS_IN_S3=true` opts in to serving the two run output
 excerpts from the sealed `s3_segments` log of a successful run. Finalization
 compares the existing sanitized excerpts with the result of replaying a
@@ -129,7 +135,7 @@ Defaults and fixed safeguards:
 
 | Limit | Value |
 | --- | --- |
-| Dirty batch deadline | 1 second, configurable from 1 ms to 30 seconds |
+| Dirty batch deadline | 1 second by default; operator env accepts 1000–10000 ms (internal option 1 ms to 30 s) |
 | Segment target | 1 MiB |
 | Pending bytes per writer | 8 MiB |
 | Pending run-log bytes per process | 64 MiB |

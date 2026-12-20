@@ -10,6 +10,7 @@ import type { StorageProvider } from "../storage/types.js";
 import type { ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { createObjectRunLogStore } from "./object-run-log-store.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
+import { resolveRunLogFlushMs } from "./run-log-flush-interval.js";
 import type { RunLogExcerptReference } from "./run-log-excerpts.js";
 
 export type RunLogStoreType = "local_file" | "s3_segments" | "s3_archive";
@@ -733,8 +734,10 @@ export function getRunLogStore() {
   const basePath = process.env.RUN_LOG_BASE_PATH ?? path.resolve(resolvePaperclipInstanceRoot(), "data", "run-logs");
   const local = createDurableRunLogStore({ basePath, s3: resolveRunLogS3() });
   const s3 = resolveRunEvidenceStorage();
+  const flushMs = resolveRunLogFlushMs();
   const external = s3 ? createObjectRunLogStore({
     provider: s3.provider, keyPrefix: s3.keyPrefix || "run-logs",
+    flushMs,
     assertWriterAuthority: async input => {
       if (!input.assertWriterAuthority) throw new Error("Object run logs require admitted writer authority");
       await input.assertWriterAuthority();
