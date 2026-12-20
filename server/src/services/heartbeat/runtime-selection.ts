@@ -1,6 +1,7 @@
 import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
+import { readNativeWorkspaceRebind, type NativeWorkspaceRebind } from "../native-runtime/native-workspace-root-remap.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
@@ -1011,6 +1012,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         : (run.runnerInstanceId ?? randomUUID());
     let nativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId ?? randomUUID();
+    let workspaceRebind: NativeWorkspaceRebind | null = null;
     let nativeResumeCheckpoint: ReturnType<
       typeof rebindNativeSessionCheckpoint
     > = null;
@@ -1361,12 +1363,18 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
+      if (executionTarget?.kind === "remote" && executionTarget.transport === "sandbox") {
+        workspaceRebind = await readNativeWorkspaceRebind(db, { previousRun: previousNativeRun,
+          companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
+          remoteCwd: executionTarget.remoteCwd, leaseId: executionTarget.leaseId });
+      }
+      const resumeSource = previousNativeRun && workspaceRebind ? { ...previousNativeRun, workspaceRebind } : previousNativeRun;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
-        previousRun: previousNativeRun,
+        previousRun: resumeSource,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
@@ -1398,7 +1406,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
-          previousRun: previousNativeRun,
+          previousRun: resumeSource,
           normalizedSessionId: nativeSessionId,
           executionTargetKind: executionTarget?.kind ?? "local",
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
@@ -1582,6 +1590,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runnerProfileJson: {
               ...nativeRuntimeResolution.profile,
               ...lockedProfile,
+              ...(workspaceRebind && nativeResumeCheckpoint && !lockedProfile.sessionCheckpoint ? { workspaceRebind } : {}),
               ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
               ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
               nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

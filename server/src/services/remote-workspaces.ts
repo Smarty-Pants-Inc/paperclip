@@ -590,6 +590,7 @@ export async function prepareRemoteWorkspace(input: {
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
+  let restoredContent: { manifestDigest: string; sha256: string } | undefined;
   // This call made the standard folder (no repositories), so its first version is known without a capture.
   let createdStandardFolder = false;
   // Where the restore spent its time and the storage requests it sent.
@@ -642,6 +643,7 @@ export async function prepareRemoteWorkspace(input: {
             restorationIdentity: preparationIdentity, restorationEpoch: initial.epoch, allowEmptyRoot: migration !== null,
             allocationFiles: migration ? workspaceAllocationFiles(input.lease, remoteRoot) : [],
             replaceRetiredRoot }));
+          restoredContent = { manifestDigest: snapshot.manifestDigest, sha256: snapshot.sha256 };
         } finally { await rm(scratch, { recursive: true, force: true }).catch(() => undefined); }
       } catch (error) {
         // Cancellation keeps its own handling, as do lookup refusals.
@@ -840,7 +842,7 @@ export async function prepareRemoteWorkspace(input: {
       const [existing] = await tx.select().from(workspaceOperations).where(eq(workspaceOperations.id, restoredExport.operationId)).for("update");
       if (existing && (existing.companyId !== workspace.companyId || existing.executionWorkspaceId !== workspace.id
         || existing.heartbeatRunId !== input.runId || existing.phase !== "remote_workspace_restore")) throw new Error("remote_workspace_restore_receipt_changed");
-      const metadata = { epoch: authority.epoch, snapshotId: initial.snapshotId,
+      const metadata = { epoch: authority.epoch, snapshotId: initial.snapshotId, ...restoredContent,
         exportCleanup: { ...authority.location, stagingRoot: restoredExport.stagingRoot,
           state: restoredExport.cleanupPending ? "pending" : "cleaned" },
         restoreTiming: { schema: "paperclip.remote-workspace-restore-timing.v1", ...restoreTiming } };
@@ -1305,7 +1307,7 @@ export async function saveRemoteWorkspace(input: {
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
       await tx.update(workspaceOperations).set({ status: "succeeded", finishedAt: at, updatedAt: at,
-        metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256,
+        metadata: sql`coalesce(${workspaceOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({ snapshotId: saved.id, sha256: saved.sha256, manifestDigest: saved.manifestDigest,
           ...(unchanged ? { reusedSnapshotId: saved.id } : {}) })}::jsonb` })
         .where(eq(workspaceOperations.id, operation.id));
       await persistRunReference(tx, workspace.companyId, input.runId, reference(workspace.id, authority, boundary === "final" ? "saved" : "prepared"));

@@ -1,4 +1,5 @@
 import { liveAppContext, usesLiveApps } from "./app-tool-contract.js";
+import { type NativeWorkspaceRebind, unprovenWorkspaceMove } from "./native-workspace-root-remap.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { logger } from "../../middleware/logger.js";
@@ -1034,6 +1035,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     warnNativeCheckpointNotAccepted("fresh_execution", execution.binding.runId,
       input.previousRun?.nativeSessionId, "accepted", input.previousRun ? "rejected" : "missing");
   } catch { /* measuring only */ }
+  if (input.previousRun?.workspaceRebind) unprovenWorkspaceMove();
   // No bootstrap fallback for this delivery. The executor settles the missing rebind as a
   // permanent checkpoint refusal under its lease, before it dispatches to the provider.
   if (input.keptPiCrash !== undefined) return { execution, checkpoint: null, normalizedSessionId: input.normalizedSessionId };
@@ -1231,6 +1233,7 @@ export function rebindNativeSessionCheckpoint(input: {
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
     runnerProfileJson: unknown;
+    workspaceRebind?: NativeWorkspaceRebind | null;
   };
   currentExecution: NativeExecutionInput;
   executionTargetKind?: NativeToolExecutionTargetKind;
@@ -1424,38 +1427,33 @@ export function rebindNativeSessionCheckpoint(input: {
     rawGoal !== null &&
     rawGoal !== undefined &&
     record(rawGoal).status !== "complete";
-  // A managed workspace keeps its row when the server restores it into another
-  // remote root (an abandoned preparation epoch is never reused). The saved
-  // session's state stays under the old root, so the Runner can only refuse to
-  // resume it in the assigned one. The server already knows the root moved:
-  // start a fresh session now instead of failing a resume that cannot succeed.
-  // Both sides are the Runner's own paths: the checkpoint records the directory
-  // the provider ran in, and the caller names the one this run's Runner gets.
-  // The execution's workspace cwd is not compared: for a synced or migrated
-  // workspace it is the controller's path and differs while the root stays.
-  // Without two absolute Runner paths (a Runner task resolves its workspace
-  // itself and its target carries only ".") the selection is unchanged. An
-  // unfinished goal still requires its own session and keeps the Runner's
-  // named refusal.
-  const savedRoot = rawCheckpoint.workingDirectory;
-  const assignedRoot = input.assignedRemoteRoot;
-  if (input.executionTargetKind === "remote" && !hasUnfinishedGoal &&
-    typeof savedRoot === "string" && savedRoot.startsWith("/") &&
-    typeof assignedRoot === "string" && assignedRoot.startsWith("/") &&
-    savedRoot !== assignedRoot) {
-    // TEST build only (smarty-dev#4605): names the check, never a path.
-    try { warnRefusal("remote_workspace_root", "assigned", "moved"); } catch { /* measuring only */ }
-    return null;
-  }
-  const providerRecoveryPolicy = hasUnfinishedGoal || input.requireSameSession === true
+  // The Runner's two paths, not the controller cwd. A move must belong to this
+  // exact pair of runs; it cannot authorize a provider/session change.
+  const savedRoot = rawCheckpoint.workingDirectory, assignedRoot = input.assignedRemoteRoot;
+  const move = input.previousRun.workspaceRebind;
+  if (move && (move.companyId !== current.binding.companyId || move.agentId !== current.binding.agentId ||
+      move.issueId !== current.binding.issueId || move.runId !== current.binding.runId ||
+      move.sourceRunId !== input.previousRun.id || move.workspaceId !== current.binding.executionWorkspaceId ||
+      move.normalizedSessionId !== normalizedSessionId || move.providerSessionId !== rawCheckpoint.providerSessionId ||
+      move.old.workingDirectory !== savedRoot || move.next.workingDirectory !== assignedRoot ||
+      input.executionTargetKind !== "remote")) unprovenWorkspaceMove();
+  if (!move && input.executionTargetKind === "remote" && typeof savedRoot === "string" && savedRoot.startsWith("/") &&
+      typeof assignedRoot === "string" && assignedRoot.startsWith("/") && savedRoot !== assignedRoot) unprovenWorkspaceMove();
+  const providerRecoveryPolicy = move || hasUnfinishedGoal || input.requireSameSession === true
     ? ("same_session_only" as const)
     : !input.refreshTools && priorSemanticResult.reportedWorkDisposition === "yielded" &&
         priorContinuation.kind === "response_wake"
       ? ("allow_replacement_after_governed_wait" as const)
       : ("allow_replacement_after_resume_failure" as const);
 
+  const rebound = structuredClone(rawCheckpoint) as unknown as PersistedNativeSession;
+  if (move) {
+    rebound.workingDirectory = move.next.workingDirectory;
+    if (move.next.harnessStateDirectory) rebound.harnessStateDirectory = move.next.harnessStateDirectory;
+    if (rebound.providerIdentity && move.next.workspaceDigest) rebound.providerIdentity.workspaceDigest = move.next.workspaceDigest;
+  }
   return {
-    ...(structuredClone(rawCheckpoint) as unknown as PersistedNativeSession),
+    ...rebound,
     identity: {
       runId: current.binding.runId,
       sessionId: normalizedSessionId,

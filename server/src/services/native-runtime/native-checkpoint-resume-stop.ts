@@ -20,7 +20,8 @@ export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
   "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint before you retry: a Retry that cannot resume it may start a new conversation.";
 
 export type NativeCheckpointResumeRefusalReason =
-  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused";
+  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused"
+  | "workspace_rebind_unproven" | "pi_workspace_root_changed";
 
 /** The refusal keeps its original message, so its existing readers still find its words. */
 export class NativeCheckpointResumeRefusedError extends Error {
@@ -32,7 +33,7 @@ export class NativeCheckpointResumeRefusedError extends Error {
 }
 
 /** The Pi proxy names the driver's refusal by this providerCode (paperclip-pi-driver, Store 2026-12-14). */
-const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing"]);
+const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing", "pi_workspace_root_changed"]);
 
 /** The stable start of each refusal's own words. A wrapper may stringify the error, and the Pi
  * driver appends diagnostics after its prefix, so only these prefixes are matched. */
@@ -40,6 +41,7 @@ const REFUSAL_TEXT: ReadonlyArray<[RegExp, NativeCheckpointResumeRefusalReason]>
   [/native_event_replay_conflict: failover backup is behind the controller cursor/, "stale_backup"],
   [/\bpi_history_checkpoint_stale: session /, "pi_history_checkpoint_stale"],
   [/\bpi_history_checkpoint_missing: session /, "pi_history_checkpoint_missing"],
+  [/\bpi_workspace_root_changed: the workspace moved\./, "pi_workspace_root_changed"],
 ];
 
 export function nativeCheckpointRefusalInText(text: string | null | undefined): NativeCheckpointResumeRefusalReason | null {

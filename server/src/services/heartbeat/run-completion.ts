@@ -71,7 +71,7 @@ import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAG
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, NativeCheckpointResumeRefusedError } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -1847,7 +1847,11 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspacePreparationTimeout = !legacyAdapterEntered && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null && err instanceof RemoteWorkspacePreparationTimeoutError
       ? err : null;
+    // Workspace proof can refuse before there is a native coordinator to record the stop.
+    const workspaceRefused = err instanceof NativeCheckpointResumeRefusedError &&
+      (err.reason === "workspace_rebind_unproven" || err.reason === "pi_workspace_root_changed");
     const failureErrorCode =
+      (workspaceRefused ? NATIVE_CHECKPOINT_RESUME_REFUSED : null) ??
       (err instanceof NativeTurnPromptExceedsCommandBoundError ? err.code : null) ??
       (workspaceValidationFailure ? resolveWorkspaceValidationErrorCode(workspaceValidationFailure) : null) ??
       configurationIncompleteFailure?.code ??
@@ -2163,7 +2167,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // run's own wake asked for a fresh session.
         // A refused crash resume never opened a turn. Re-publishing the pointer
         // from preparation would undo a concurrent Reset Sessions or a new writer.
-        const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+        const sessionUntouched = workspaceRefused || (livenessRun.contextSnapshot?.requireSameSession === true &&
           nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
           && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
           && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));

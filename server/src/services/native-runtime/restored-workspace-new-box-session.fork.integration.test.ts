@@ -10,10 +10,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { readNativeWorkspaceRebind } from "./native-workspace-root-remap.js";
 import {
   agents, applyPendingMigrations, closeRegisteredClients, companies, createDb,
-  environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues,
+  environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, workspaceOperations,
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -127,7 +128,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     });
   }
 
-  it.each(["pi_rpc", "codex"] as const)("(d) restores the saved workspace under the new box and continues %s", async provider => {
+  it.each(["pi_rpc", "codex"] as const)("(d) restores under the new box and preserves the %s conversation", async provider => {
     const sessionId = randomUUID();
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
@@ -190,8 +191,19 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     });
     expect(selected?.id).toBe(ids.run);
 
+    const readMove = () => readNativeWorkspaceRebind(db, { previousRun: selected!, companyId: ids.company,
+      agentId: ids.agent, issueId: ids.issue, runId: currentRunId, remoteCwd: secondBox.remoteCwd, leaseId: secondLeaseId });
+    if (provider === "pi_rpc") {
+      await expect(readMove()).rejects.toMatchObject({ code: "native_checkpoint_resume_refused", reason: "pi_workspace_root_changed",
+        message: expect.stringContaining("conversation was kept") });
+      const [prior] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.run));
+      expect(prior!.runnerProfileJson!.sessionCheckpoint).toEqual(selected!.runnerProfileJson.sessionCheckpoint);
+      return;
+    }
+    const workspaceRebind = await readMove();
+    expect(workspaceRebind).toMatchObject({ snapshotId: saved.snapshotId, sourceRunId: ids.run, runId: currentRunId });
     const built = buildNativeExecutionWithCheckpoint({
-      previousRun: selected!,
+      previousRun: { ...selected!, workspaceRebind },
       normalizedSessionId: sessionId,
       executionTargetKind: "remote",
       assignedRemoteRoot: prepared.remoteRoot,
@@ -203,5 +215,10 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(built.checkpoint, "the restored workspace on a new box silently started a fresh native session").not.toBeNull();
     expect(built.normalizedSessionId).toBe(sessionId);
     expect(built.checkpoint).toMatchObject({ workingDirectory: expectedRoot, providerSessionId: sessionId, providerRecoveryPolicy: "same_session_only" });
+    const op = workspaceRebind!.saveOperationId;
+    for (const value of [sql`jsonb_set(metadata, '{manifestDigest}', to_jsonb(repeat('0',64)))`, sql`metadata - 'manifestDigest'`]) {
+      await db.update(workspaceOperations).set({ metadata: value }).where(eq(workspaceOperations.id, op));
+      await expect(readMove()).rejects.toMatchObject({ code: "native_checkpoint_resume_refused", reason: "workspace_rebind_unproven" });
+    }
   }, 120_000);
 });
