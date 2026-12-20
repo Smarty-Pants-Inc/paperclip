@@ -2498,8 +2498,9 @@ registry.registerPath({
 });
 
 for (const [action, summary] of [
-  ["admin-stop", "Stop one primary agent link half as an instance admin"],
-  ["admin-restart", "Clear an instance admin's stop of one primary agent link half"],
+  // The titles name no server-wide operation: a search for one finds that operation, not a link's half.
+  ["admin-stop", "Stop one primary agent link half as an admin"],
+  ["admin-restart", "Clear an admin's stop of one primary agent link half"],
 ] as const) {
   registry.registerPath({
     method: "post", path: `/api/companies/{companyId}/primary-agent-links/{linkId}/${action}`, tags: ["primary-agent-links"],
