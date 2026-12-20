@@ -110,7 +110,7 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { crashTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
+import { crashTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -12231,15 +12231,17 @@ export function nativeUnansweredRunnerReplacementDisposition(
 export function nativeSessionRecoveryProjection(input: {
   phase: "retryable_failure" | "terminal_failure";
   failureCode: string;
+  recoveryMode?: NativeRecoveryMode;
   agentId: string;
   /** Only a first crash with a saved Pi checkpoint can be continued. */
   sessionKeptOnContinuation?: boolean;
 }) {
   const exhausted = input.phase === "terminal_failure";
-  // The next run on the saved session resumes it (NATIVE_PROVIDER_PROCESS_CRASHED): the run ended, the work did not, and
-  // the system's own pass continues the task. So the hold stays the system's, and nobody is asked, until the same
-  // hand-off as any system-held native terminal hold (native-terminal-hold.ts) gives it to the board.
+  // Only the saved Pi session continues without blocking. An ambiguous interruption
+  // still blocks the task while the system recovers its saved work.
   const systemContinues = exhausted && input.failureCode === NATIVE_PROVIDER_PROCESS_CRASHED && input.sessionKeptOnContinuation === true;
+  const terminalOwner = systemContinues || isAmbiguousNativeInterruption(input.failureCode, input.recoveryMode)
+    ? "system" as const : "board" as const;
   return {
     exhausted,
     issueStatus:
@@ -12247,16 +12249,10 @@ export function nativeSessionRecoveryProjection(input: {
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: systemContinues
-      ? { kind: "agent" as const, agentId: input.agentId }
-      : exhausted
-      ? { kind: "board" as const }
+    recoveryOwner: exhausted && !systemContinues
+      ? { kind: terminalOwner }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: systemContinues
-      ? ("system" as const)
-      : exhausted
-      ? ("board" as const)
-      : ("agent" as const),
+    recoveryActionOwnerType: exhausted ? terminalOwner : ("agent" as const),
     recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
@@ -18873,6 +18869,7 @@ async function executePaperclipNativeSessionAttempt(
       const recoveryProjection = nativeSessionRecoveryProjection({
         phase,
         failureCode,
+        recoveryMode: recoveryEvidence.recoveryMode,
         agentId: input.execution.binding.agentId,
         sessionKeptOnContinuation: crashSession !== null,
       });
@@ -19262,7 +19259,8 @@ async function executePaperclipNativeSessionAttempt(
             const { publication } = await persistActivity(tx as unknown as Db, {
               companyId: input.execution.binding.companyId, actorType: "system", actorId: "execution-recovery",
               action: "issue.updated", entityType: "issue", entityId: input.execution.binding.issueId, runId: input.execution.binding.runId,
-              details: { status: "blocked", previousStatus: failureTask?.status ?? null, reason: failureCode, unblockOwner: "board" },
+              details: { status: "blocked", previousStatus: failureTask?.status ?? null, reason: failureCode,
+                unblockOwner: recoveryProjection.recoveryActionOwnerType },
             });
             failurePublications.push(publication);
           }
