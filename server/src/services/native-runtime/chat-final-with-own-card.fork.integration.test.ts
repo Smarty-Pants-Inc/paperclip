@@ -1363,6 +1363,41 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     for (const text of ["Should this move to billing?", "And also check billing."]) expect(close.task.prompt).not.toContain(text);
   }, 60_000);
 
+  // The person dismisses the card while it still waits (another tab can still cancel or withdraw it): the held messages come back on the
+  // dismissal's own wake, which carries no close (a dismissal has none). Then the person cancels or withdraws it. That close gives nothing back
+  // (nothing is left held), so the agent's wake for it is the close's own: an earlier restoration must not stand in for it.
+  it.each(["cancel", "withdraw"] as const)(
+    "the person dismisses the waiting card, then the card is closed by a %s: the messages come back once, and the close reaches the agent once",
+    async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))), errorHandler);
+    await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/dismiss`).send({}).expect(200);
+    const wakes = async () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
+    const carrying = (id: string) => (row: { payload: unknown }) => queuedCommentIdsFromWakePayload(row.payload).includes(id);
+    expect((await wakes()).filter(carrying(settled.openingId!)).length).toBe(1);
+    await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({}).expect(200);
+    const after = await wakes();
+    // The messages came back once, on the dismissal's wake.
+    expect(after.filter(carrying(settled.openingId!)).length).toBe(1);
+    expect(after.filter(carrying(settled.steerId!)).length).toBe(1);
+    // The close has one wake of its own, cancelled, as on the serving release, and it carries no message.
+    const closes = after.filter(row => {
+      const payload = (row.payload ?? {}) as Record<string, unknown>;
+      return payload.interactionId === settled.cardId && payload.interactionStatus === "cancelled";
+    });
+    expect(closes.map(row => queuedCommentIdsFromWakePayload(row.payload))).toEqual([[]]);
+    const responses = await materializeNativeInteractionResponses({ db, companyId: settled.companyId, issueId: settled.issueId, runId: randomUUID(),
+      agentId: settled.agentId, interactionIds: [settled.cardId!] });
+    expect(responses.map(item => [item.interactionId, item.response.status])).toEqual([[settled.cardId, "cancelled"]]);
+  }, 60_000);
+
   // The person sends a third message over HTTP and its run is live when they cancel or withdraw the card, so the held messages wait behind it on
   // one wake that carries the card's close; then the person stops that run. The Stop (returnQueuedStopInput, which both Stop routes use) gives the
   // person's waiting messages back to them, as it does today. The close is not one of them: on the serving release it had its own wake, which the
