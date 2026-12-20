@@ -237,6 +237,19 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       agentId: f.agentId, commentIds: [f.commentId] })).toEqual(new Set());
   });
 
+  function board(f: Awaited<ReturnType<typeof fixture>>) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), f.companyId)))));
+    app.use(errorHandler);
+    return request(app);
+  }
+
   it.each(["complete", "exhausted"] as const)("the retained-file writer leaves the return owner empty: %s", async state => {
     const f = await fixture("native_session_interrupted", 0, state);
     expect((await f.readAction()).returnOwnerAgentId).toBeNull();
@@ -252,6 +265,16 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     } else {
       expect(await f.runs()).toHaveLength(0);
       expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active" } }]);
+      const api = board(f);
+      const { body } = await api.get(`/api/issues/${f.issueId}`).expect(200);
+      expect(body).toMatchObject({ status: "in_progress", activeRecoveryAction: { id: f.actionId, evidence: { replayDisposition: { outcome: "blocked" } } },
+        executionBlocker: { recoveryActionId: f.actionId, runId: f.runId, canRecordWorkspaceRepair: true } });
+      await api.post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.actionId, outcome: "restored",
+        sourceIssueStatus: body.status, executionReconciliation: { runId: f.runId, providerStopped: true,
+          actionOutcome: "not_performed", outcomeEvidence: "No external writes were submitted.",
+          workspaceRepairEvidence: "Copied the retained files and checked the staged changes." } }).expect(200);
+      expect(await f.readAction()).toMatchObject({ status: "resolved", evidence: { continuationDelivery: "not_requested" } });
+      expect(await f.runs()).toHaveLength(0);
     }
     expect((await f.readAction()).returnOwnerAgentId).toBe(f.agentId);
   });
@@ -481,16 +504,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         replayDisposition: { outcome: "blocked", resolvedAt: prior.resolvedAt!.toISOString(), resolutionNote: prior.resolutionNote } } });
     expect(await h.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
       eq(activityLog.action, "issue.execution_recovery_handed_off"), sql`${activityLog.details}->>'reason' = ${code}`))).toHaveLength(1);
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: false,
-        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] };
-      next();
-    });
-    app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), f.companyId)))));
-    app.use(errorHandler);
-    await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.actionId,
+    const api = board(f);
+    const { body } = await api.get(`/api/issues/${f.issueId}`).expect(200);
+    expect(body).toMatchObject({ status: "in_progress", activeRecoveryAction: { id: f.actionId, evidence: { replayDisposition: { outcome: "blocked" } } },
+      executionBlocker: { recoveryActionId: f.actionId, runId: f.runId, agentId: f.agentId } });
+    await api.post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.actionId,
       outcome: "restored", sourceIssueStatus: "todo", executionReconciliation: { runId: f.runId, providerStopped: true,
         actionOutcome: "not_performed", outcomeEvidence: "The original provider stopped before submitting the action." } }).expect(200);
     await f.sweep(code === "cancelled");
