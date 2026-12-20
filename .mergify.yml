@@ -12,11 +12,16 @@
 # next serving build, so it takes only a fix that build's daily use needs; the label is set
 # by the line's merger after reading the PR's "Necessary for:" line. Other work targets future-line.
 queue_rules:
+  # checks_timeout is set, not left at `auto`: with no merge_conditions, `auto` sizes the timeout from this queue's
+  # own near-zero CI runtime (60 s), and a label event that re-runs a checked job (Migration snapshots kept)
+  # then dequeues the PR while that job is still running (#3057, 19:49Z Dec 20). 30 min covers a re-run with runner
+  # wait. https://docs.mergify.com/merge-queue/failed-checks/ (read Dec 20).
   # `size` is reported on each head but no longer required: fork-growth accounting does not hold a fix.
   # A revert opened by the after-landing step (label revert, GitHub's revert branch, a fleet write App)
   # lands on its own build and case, ahead of everything else.
   - name: fix-line-revert
     batch_size: 1
+    checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
       - base = fix-line
@@ -42,6 +47,7 @@ queue_rules:
   - name: fix-line-solo
     max_checks_retries: 1
     batch_size: 1
+    checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
       - base = fix-line
@@ -83,6 +89,7 @@ queue_rules:
   - name: fix-line-full
     max_checks_retries: 1
     batch_size: 1
+    checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
       - base = fix-line
@@ -129,6 +136,7 @@ queue_rules:
     merge_conditions: []
   - name: fix-line
     batch_size: 1
+    checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
       - base = fix-line
@@ -171,6 +179,7 @@ queue_rules:
   # rule does not require them. One rule serves every PR: review, and Paperclip Review when labelled v2-review.
   - name: future-line
     batch_size: 1
+    checks_timeout: 30 min
     merge_method: merge
     queue_conditions:
       - base = future-line
