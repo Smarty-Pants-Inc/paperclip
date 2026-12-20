@@ -1,9 +1,14 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, agents, documentAnnotationCommentReactions, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
-import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import {
+  DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload,
+} from "../lib/queued-comment-context.js";
 import { readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
+
+/** The idempotency key prefix of a saved wake that holds a stopped run's undelivered input for its author. */
+export const STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX = "stopped-pre-provider-input:";
 
 /** The server-owned marker of a run that holds a person's saved input (heartbeat/retries.ts sets it on a quota retry). */
 export const QUOTA_INPUT_HELD = { quotaInputHeld: true } as const;
@@ -84,18 +89,8 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
   const asker = text(question?.annotationReactionUserId);
   if (question && question.annotationReaction === "question" && asker && (!input.author || asker === input.author) &&
       isUuidLike(String(question.annotationCommentId)) && isUuidLike(String(question.annotationThreadId))) {
-    // The question is still asked: the person's reaction is live, and no completed run of this agent took it since.
-    const [live] = await db.select({ id: documentAnnotationCommentReactions.id }).from(documentAnnotationCommentReactions).where(and(
-      eq(documentAnnotationCommentReactions.companyId, run.companyId),
-      eq(documentAnnotationCommentReactions.commentId, String(question.annotationCommentId)),
-      eq(documentAnnotationCommentReactions.actorType, "user"), eq(documentAnnotationCommentReactions.actorId, asker),
-      eq(documentAnnotationCommentReactions.reaction, "question"), isNull(documentAnnotationCommentReactions.removedAt),
-      sql`not exists (select 1 from ${heartbeatRuns} answered where answered.company_id = ${run.companyId}
-        and answered.agent_id = ${run.agentId} and answered.status = 'succeeded'
-        and answered.context_snapshot->>'issueId' = ${issueId}
-        and answered.context_snapshot->>'annotationCommentId' = ${String(question.annotationCommentId)}
-        and answered.started_at > ${documentAnnotationCommentReactions.createdAt})`)).limit(1);
-    if (live) {
+    if (await questionStillAsked(db, { companyId: run.companyId, agentId: run.agentId, issueId,
+      annotationCommentId: String(question.annotationCommentId), asker })) {
       Object.assign(carried, { annotationCommentId: question.annotationCommentId, annotationThreadId: question.annotationThreadId,
         annotationReaction: "question", annotationReactionUserId: asker });
     }
@@ -104,9 +99,63 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
 }
 
 /**
+ * Whether a person's annotation question is still asked: their reaction is live (a withdrawn reaction is marked
+ * removed, and a deleted annotation comment takes its reactions with it), and no completed run of this agent on the
+ * task took the question since.
+ */
+async function questionStillAsked(db: Pick<Db, "select">, input: {
+  companyId: string; agentId: string; issueId: string; annotationCommentId: string; asker: string;
+}): Promise<boolean> {
+  const [live] = await db.select({ id: documentAnnotationCommentReactions.id }).from(documentAnnotationCommentReactions).where(and(
+    eq(documentAnnotationCommentReactions.companyId, input.companyId),
+    eq(documentAnnotationCommentReactions.commentId, input.annotationCommentId),
+    eq(documentAnnotationCommentReactions.actorType, "user"), eq(documentAnnotationCommentReactions.actorId, input.asker),
+    eq(documentAnnotationCommentReactions.reaction, "question"), isNull(documentAnnotationCommentReactions.removedAt),
+    sql`not exists (select 1 from ${heartbeatRuns} answered where answered.company_id = ${input.companyId}
+      and answered.agent_id = ${input.agentId} and answered.status = 'succeeded'
+      and answered.context_snapshot->>'issueId' = ${input.issueId}
+      and answered.context_snapshot->>'annotationCommentId' = ${input.annotationCommentId}
+      and answered.started_at > ${documentAnnotationCommentReactions.createdAt})`)).limit(1);
+  return Boolean(live);
+}
+
+/**
+ * A saved wake of a stopped run's input, rechecked when its turn comes. The person may have withdrawn the saved
+ * question while it waited: its payload without that question, or the same payload when the question is still asked
+ * or the wake carries none. Its comments are rechecked by the release drain's comment liveness, as for any saved wake.
+ */
+export async function withoutWithdrawnSavedQuestion(db: Pick<Db, "select">, input: {
+  companyId: string; agentId: string; issueId: string; payload: Record<string, unknown>;
+}): Promise<Record<string, unknown>> {
+  const context = object(input.payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  const annotationCommentId = text(context.annotationCommentId);
+  if (!annotationCommentId || context.annotationReaction !== "question") return input.payload;
+  const asker = text(context.annotationReactionUserId);
+  if (asker && isUuidLike(annotationCommentId) && await questionStillAsked(db, { companyId: input.companyId,
+    agentId: input.agentId, issueId: input.issueId, annotationCommentId, asker })) return input.payload;
+  const { annotationCommentId: _id, annotationThreadId: _thread, annotationReaction: _reaction, mutation: _mutation, ...payload } =
+    input.payload;
+  const { annotationCommentId: _cid, annotationThreadId: _tid, annotationReaction: _r, annotationReactionUserId: _asker, ...rest } =
+    context;
+  return { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: { ...rest, source: "issue.comment" } };
+}
+
+/** Comments and questions an earlier saved wake already carried for this task and agent: each is carried this way once. */
+async function carriedBefore(db: Pick<Db, "select">, run: StoppedRun, issueId: string): Promise<Set<string>> {
+  const earlier = await db.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    sql`${agentWakeupRequests.idempotencyKey} like ${`${STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX}%`}`,
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
+  return new Set(earlier.flatMap(({ payload }) => [...queuedCommentIdsFromWakePayload(payload),
+    ...[text(object(payload).annotationCommentId)].filter((id): id is string => id !== null)]));
+}
+
+/**
  * At release, when a saved wake from another person is promoted ahead of the stopped run, the person's undelivered
  * pre-provider input would go with the stopped run and never reach a turn. Keep each such person's input as its own
  * saved wake for that author behind the promoted run (never merged into it), so it gets exactly one later turn.
+ * Each comment or question is saved this way at most once: when the run its saved wake started is stopped too, it
+ * stays with that stopped run, as any stopped run's input does, so repeated stops cannot requeue it without end.
  */
 export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select" | "insert">, input: {
   run: StoppedRun; issueId: string; promotedByUserId: string | null; now: Date;
@@ -114,7 +163,8 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
   if (!input.promotedByUserId) return false;
   const carried = await undeliveredPreProviderInput(tx, { run: input.run, issueId: input.issueId });
   if (!carriesInput(carried)) return false;
-  const commentIds = queuedCommentIdsFromRunContext(carried);
+  const before = await carriedBefore(tx, input.run, input.issueId);
+  const commentIds = queuedCommentIdsFromRunContext(carried).filter(id => !before.has(id));
   const people = commentIds.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId })
     .from(issueComments).where(and(eq(issueComments.companyId, input.run.companyId), eq(issueComments.issueId, input.issueId),
       inArray(issueComments.id, commentIds))) : [];
@@ -127,7 +177,8 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
     byAuthor.set(author, ids);
   }
   const annotationAuthor = typeof carried.annotationReactionUserId === "string" ? carried.annotationReactionUserId : null;
-  const annotation = typeof carried.annotationCommentId === "string" && annotationAuthor ? carried : null;
+  const annotation = typeof carried.annotationCommentId === "string" && annotationAuthor && !before.has(carried.annotationCommentId)
+    ? carried : null;
   if (annotation && annotationAuthor && !byAuthor.has(annotationAuthor)) byAuthor.set(annotationAuthor, []);
   const authors = [...byAuthor.keys()];
   // The same person's promoted wake is not the other-person case; nothing to split out.
@@ -161,7 +212,7 @@ export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select"
       status: "deferred_issue_execution",
       requestedByActorType: "user",
       requestedByActorId: author,
-      idempotencyKey: `stopped-pre-provider-input:${input.run.id}:${author}:${[...ids,
+      idempotencyKey: `${STOPPED_PRE_PROVIDER_INPUT_KEY_PREFIX}${input.run.id}:${author}:${[...ids,
         ...(mine ? [String(mine.annotationCommentId)] : [])].join(",")}`,
       requestedAt: input.now,
       updatedAt: input.now,

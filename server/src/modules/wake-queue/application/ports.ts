@@ -162,6 +162,14 @@ export interface WakeQueueTransaction {
   handedBackInputRefusal?(input: {
     companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
   }): Promise<string | null>;
+  /**
+   * A saved wake that holds a stopped run's undelivered input for its author, rechecked as its turn comes: the
+   * candidate without a question the person withdrew while it waited, `"withdrawn"` when nothing else is left, or null
+   * when the row is no longer saved. The candidate itself for any other wake.
+   */
+  recheckSavedStoppedInput?(input: {
+    companyId: string; issueId: string; candidate: DeferredWakeCandidate; now: Date;
+  }): Promise<DeferredWakeCandidate | "withdrawn" | null>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;
