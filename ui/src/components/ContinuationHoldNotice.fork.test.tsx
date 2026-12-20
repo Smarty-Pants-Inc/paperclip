@@ -15,7 +15,7 @@ function task(repair: boolean) {
       ownerType: "board", cause: "native_continuation_requires_reconciliation", returnOwnerAgentId: "worker",
       evidence: { runId, replayDisposition: { outcome: "blocked" }, ...(repair ? { workspaceRestoreRecovery: {} } : {}) } },
     executionBlocker: { recoveryActionId: "hold", runId, runStatus: "failed", agentId: "worker",
-      workspaceRepairRequired: repair, canRecordWorkspaceRepair: repair }, interruption: { canRetry: false },
+      workspaceRepairRequired: repair, canRecordWorkspaceRepair: repair, canRetry: repair }, interruption: { canRetry: false },
   } as unknown as Issue;
 }
 
@@ -38,9 +38,25 @@ it.each([false, true])("a returned decision opens the board review for an in-pro
     expect(trigger?.textContent).toBe("Review outcome");
     await act(async () => { trigger!.click(); });
     const form = document.querySelector('[role="dialog"]')!;
-    expect(form.textContent).toContain(repair ? "Record repair" : "Record and continue");
-    expect(form.querySelectorAll("textarea")).toHaveLength(repair ? 2 : 1);
+    const record = [...form.querySelectorAll("button")].find(b => b.textContent === (repair ? "Record repair" : "Record and continue"));
+    expect(record?.disabled).toBe(true);
     expect(form.textContent).toContain("Keep on hold");
+    const fields = form.querySelectorAll("textarea");
+    expect(fields).toHaveLength(repair ? 2 : 1);
+    await act(async () => {
+      form.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+      const select = form.querySelector("select")!;
+      select.value = "not_performed";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    for (const field of fields) {
+      expect(record?.disabled).toBe(true);
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "I checked the run and verified its output.");
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    }
+    expect(record?.disabled).toBe(false);
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -49,6 +65,9 @@ it.each([false, true])("a returned decision opens the board review for an in-pro
 });
 
 it("does not replace an offered Retry or extend an unrelated board review", () => {
+  const files = task(true);
+  files.interruption!.canRetry = true;
+  expect(boardContinuationHold(files)).toBeNull();
   const issue = task(false);
   issue.interruption!.canRetry = true;
   expect(boardContinuationHold(issue)).toBeNull();
