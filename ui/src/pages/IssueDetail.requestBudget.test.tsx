@@ -812,7 +812,8 @@ describe("IssueDetail request budget, live-runs dedupe, quiet polling, and insta
     );
 
     await act(async () => { root.render(renderIssueRoutes()); });
-    await settleUi(6);
+    // Don't count cancellation of the previous task's unfinished read against the new task.
+    await vi.waitUntil(() => client.getQueryState(queryKeys.pluginChatEmbeds.list(firstIssue.id))?.status === "success");
 
     // Preload ISSUE_KEY 12s ago (inside 30s bootstrap window, outside old 5s window)
     seedEmptyBootstrap(ISSUE_KEY, BASE_ISSUE, Date.now() - 12_000);
