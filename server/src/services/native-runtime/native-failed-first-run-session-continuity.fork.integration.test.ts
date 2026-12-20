@@ -1,417 +1,245 @@
-// test-budget:allow-standalone-db: exercises real heartbeat claim, native run failure, and next-run session selection on a disposable Postgres database.
 import { randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
-import { describe, expect, it } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues } from "@paperclipai/db";
-import type { NativeRunIdentity, NativeSession, NativeSessionBackend, PrpEvent } from "@paperclipai/paperclip-runner";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { expect } from "vitest";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
+  nativeRunFinalizations } from "@paperclipai/db";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
-import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
+  type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
-import { instanceSettingsService } from "../instance-settings.js";
-import { requestTaskRetry } from "../task-retry.js";
-import { NativeProviderProcessCrashedError, NativeProviderStateIncompatibleError } from "../../vendor/paperclip-runner/index.js";
 
 const SCHEMA_VERSION = 1;
 
-type OpenedSession = { runId: string; kind: "open" | "recover"; sessionId: string };
+// Real heartbeat, runnerd, PRP, native finalization, status decision and run completion. The Pi command is the process
+// boundary: a proxy around the fake app server that can fail the first turn (`fail`: the turn ends failed after its
+// result was accepted) or kill the provider before the turn ends (`crash`), and that answers every later resume with
+// `resumeFault`. Triggers record the task session at the moments the product reads it, and stand in for a person's
+// Reset Sessions or a newer run's row, committed with the executor's release of the task.
+describeEmbeddedPostgres("failed first native run session continuity", () => {
+  const fixture = nativeRestartFixture();
 
-type BackendHooks = {
-  /** The attempt's turn completes and its session closes normally. */
-  succeeds?: (attempt: number) => boolean;
-  /** The attempt's turn fails with a failed result, and its session still closes normally. */
-  failsCleanly?: (attempt: number) => boolean;
-  /** This run's provider stream dies after the turn's parts, before any terminal event, with this error. */
-  diesMidTurn?: (runId: string) => Error | null;
-};
-
-function failingFirstTurnBackend(
-  db: ReturnType<typeof createDb>,
-  opened: OpenedSession[],
-  hooks: BackendHooks = {},
-): NonNullable<Parameters<typeof heartbeatService>[1]>["nativeSessionBackendFactory"] {
-  let attempt = 0;
-  return (execution) => {
-    const attemptNumber = ++attempt;
-    const succeeds = hooks.succeeds?.(attemptNumber) === true;
-    let identity!: NativeRunIdentity;
-    let resumed = false;
-    let sourceInstanceId = "";
-    const turnId = `turn-${attemptNumber}`;
-    const capabilities = {
-      resume: true,
-      typedEvents: true,
-      steering: false,
-      interruption: true,
-      structuredResult: true,
-    };
-    const failedResult = {
-      result: {
-        schema: `paperclip.run_result.v${SCHEMA_VERSION}` as const,
-        reportedWorkDisposition: "done" as const,
-        summary: "failed",
-        completionClaim: {
-          contractRevision: "1",
-          objectiveSatisfied: true,
-          criteria: [{ criterionId: "objective", status: "satisfied" as const, evidenceRefs: [] }],
-          remainingWork: [],
-        },
-        evidence: [],
-        verification: [],
-        attentionRequests: [],
-        artifacts: [],
-      },
-      terminal: {
-        schema: `paperclip.prp.terminal.v${SCHEMA_VERSION}` as const,
-        turnTerminalState: "failed" as const,
-        runTerminalState: "failed" as const,
-        reportedWorkDisposition: "blocked" as const,
-      },
-      turnId,
-    };
-    const succeededResult = {
-      result: { ...failedResult.result, summary: "done" },
-      terminal: {
-        schema: `paperclip.prp.terminal.v${SCHEMA_VERSION}` as const,
-        turnTerminalState: "completed" as const,
-        runTerminalState: "succeeded" as const,
-        reportedWorkDisposition: "done" as const,
-      },
-      turnId,
-    };
-    const session: NativeSession = {
-      identity: () => identity,
-      capabilities: async () => capabilities,
-      attachRun: async (input) => { identity = input.identity; },
-      startTurn: async () => ({ turnId }),
-      async *events() {
-        const streamDeath = hooks.diesMidTurn?.(identity.runId) ?? null;
-        // A resumed session whose stream keeps dying has nothing new to send: it dies again at once.
-        if (streamDeath && resumed) throw streamDeath;
-        const event = (sourceSeq: number, eventType: PrpEvent["eventType"], payload: Record<string, unknown>): PrpEvent => ({
-          schema: `paperclip.prp.event.v${SCHEMA_VERSION}` as const,
-          sourceKind: "runner",
-          sourceInstanceId,
-          sourceEventId: `${sourceInstanceId}:${identity.runId}:${sourceSeq}`,
-          sourceSeq,
-          runId: identity.runId,
-          normalizedSessionId: identity.sessionId,
-          turnId,
-          schemaVersion: 1,
-          priority: 0,
-          emittedAt: new Date().toISOString(),
-          eventType,
-          payload,
+  async function firstRun(firstTurn: "fail" | "crash" | "stale", resumeFault: "ok" | "exit" = "ok") {
+    const { companyId, runtimeRoot, temporary } = fixture.current;
+    const db = createDb(temporary.connectionString);
+    const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
+    const root = join(runtimeRoot, issueId), proxy = join(root, "pi-proxy"), report = join(root, "reply.json");
+    const calls = join(root, "calls"), mode = join(root, "mode"), resumeMode = join(root, "resume-mode");
+    await mkdir(root);
+    await writeFile(calls, "");
+    await writeFile(mode, firstTurn);
+    await writeFile(resumeMode, resumeFault);
+    await writeFile(proxy, `#!${process.execPath}
+const { spawn } = require('node:child_process');
+const { appendFileSync, readFileSync, writeFileSync } = require('node:fs');
+const { createInterface } = require('node:readline');
+const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
+  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+const requests = new Map();
+const firstTurn = () => readFileSync(${JSON.stringify(mode)}, 'utf8');
+createInterface({input:child.stdout}).on('line', line => {
+  const frame = JSON.parse(line);
+  if (frame.method === 'turn/completed' && firstTurn() === 'crash') {
+    appendFileSync(${JSON.stringify(calls)}, 'crash\\n');
+    child.stdin.end(); process.exit(1);
+  }
+  if (frame.method === 'turn/completed' && firstTurn() === 'fail') {
+    frame.params.turn.status = 'failed';
+    writeFileSync(${JSON.stringify(mode)}, 'ok');
+    appendFileSync(${JSON.stringify(calls)}, 'fail\\n');
+  }
+  const request = requests.get(frame.id);
+  requests.delete(frame.id);
+  if (frame.result && request) {
+    const {method, params} = request;
+    if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
+    if (method === 'thread/start' || method === 'thread/resume') {
+      const id = frame.result.thread.id;
+      frame.result = { thread: { id, sessionId: id, cwd: params.cwd }, model: params.model };
+    }
+    if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
+  }
+  process.stdout.write(JSON.stringify(frame)+'\\n');
+});
+createInterface({input:process.stdin}).on('line', line => {
+  const {id, method, params} = JSON.parse(line);
+  if (id !== undefined) requests.set(id, {method, params});
+  if (method === 'turn/start' && firstTurn() === 'stale') {
+    // The Pi driver refuses the session's history: the driver's own typed refusal.
+    writeFileSync(${JSON.stringify(mode)}, 'ok');
+    const message = 'pi_history_checkpoint_stale: session ' + params.threadId + ' history is behind its checkpoint';
+    const providerFailure = { schema: 'paperclip.provider-failure.v' + ${SCHEMA_VERSION}, provider: 'pi_rpc', phase: 'turn', category: 'unknown',
+      retryability: 'unknown', message, providerCode: 'pi_history_checkpoint_stale' };
+    process.stdout.write(JSON.stringify({ id, error: { code: -32000, message, data: { providerFailure } } })+'\\n');
+    return;
+  }
+  if (method === 'thread/start' || method === 'thread/resume') {
+    appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
+    if (method === 'thread/resume' && readFileSync(${JSON.stringify(resumeMode)}, 'utf8') === 'exit') { child.stdin.end(); process.exit(1); }
+  }
+  child.stdin.write(line+'\\n');
+});
+process.stdin.on('end', () => child.stdin.end());
+child.on('exit', code => process.exit(code ?? 0));
+`, { mode: 0o700 });
+    await db.insert(authUsers).values({ id: owner, name: "Owner", email: `${owner}@example.test`, emailVerified: true,
+      createdAt: new Date(), updatedAt: new Date() });
+    await db.update(companies).set({ defaultResponsibleUserId: owner }).where(eq(companies.id, companyId));
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" });
+    const model = "example/model";
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
+      assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
+    // The task session as the status decision and the task's release found it.
+    await db.execute(sql.raw(`
+      create table if not exists first_run_pointer_probe (seq bigserial primary key, issue_id uuid, moment text, session_id text, fingerprint boolean);
+      create or replace function first_run_pointer_probe_record(issue uuid, moment text) returns void language sql as $$
+        insert into first_run_pointer_probe(issue_id, moment, session_id, fingerprint)
+        select issue, moment, (select session_params_json->>'sessionId' from agent_task_sessions where task_key = issue::text),
+          coalesce((select session_params_json ? '__paperclipConfigFingerprint' from agent_task_sessions where task_key = issue::text), false) $$;
+      create or replace function first_run_pointer_probe_decision() returns trigger language plpgsql as $$ begin
+        perform first_run_pointer_probe_record(new.issue_id, 'decision:' || new.reason_code); return new; end $$;
+      drop trigger if exists first_run_pointer_probe_decision on status_decisions;
+      create trigger first_run_pointer_probe_decision after insert on status_decisions for each row execute function first_run_pointer_probe_decision();
+      create or replace function first_run_pointer_probe_release() returns trigger language plpgsql as $$ begin
+        perform first_run_pointer_probe_record(new.id, 'release'); return new; end $$;
+      drop trigger if exists first_run_pointer_probe_release on issues;
+      create trigger first_run_pointer_probe_release after update of execution_run_id on issues for each row
+        when (old.execution_run_id is not null and new.execution_run_id is null) execute function first_run_pointer_probe_release();`));
+    const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    async function driver(execution: NativeExecutionInput) {
+      const { runId } = execution.binding;
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const contract = execution.completionContract.contract;
+      await writeFile(report, JSON.stringify({ schema: `paperclip.run_result.v${SCHEMA_VERSION}`, reportedWorkDisposition: "done", summary: "March checked.",
+        completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
+          criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+        evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+      return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+        const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [],
+          stateDirectory: join(root, execution.session.normalizedSessionId!),
+          lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
+          providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+          prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
+            normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+          controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
         });
-        yield event(1, "turn.started", {});
-        yield event(2, "item.completed", { kind: "agentMessage", channel: "final", text: "Working on the task." });
-        if (streamDeath) throw streamDeath;
-        yield succeeds
-          ? event(3, "turn.completed", { status: "completed" })
-          : event(3, "turn.failed", { status: "failed" });
-      },
-      result: async () => (succeeds ? succeededResult : failedResult),
-      snapshot: async () => ({
-        backendKind: "mock",
-        sessionId: identity.sessionId,
-        identity,
-        providerSessionId: `provider-thread-${attemptNumber}`,
-        cursor: "3",
-        activeTurnId: null,
-        pendingRuntimeRequests: [],
-        lineage: [],
-      }),
-      // The provider turn and its failed result were accepted, then close
-      // fails outside the recoverable-suspension classification. This makes
-      // the heartbeat fail the run as adapter_failed without writing a session.
-      close: (succeeds || hooks.failsCleanly?.(attemptNumber)
-        ? async () => undefined
-        : () => { throw new Error("Native session failed"); }) as unknown as NativeSession["close"],
-    };
-    const backend: NativeSessionBackend = {
-      descriptor: async () => {
-        const [run] = await db
-          .select({ runnerInstanceId: heartbeatRuns.runnerInstanceId })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, execution.binding.runId));
-        sourceInstanceId = run!.runnerInstanceId!;
-        return {
-          kind: "runner",
-          name: "pi_rpc",
-          version: "1",
-          capabilities,
-          runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" },
-        };
-      },
-      openSession: async (input) => {
-        identity = input.identity;
-        opened.push({ runId: input.identity.runId, kind: "open", sessionId: input.identity.sessionId });
-        return session;
-      },
-      recoverSession: async (snapshot) => {
-        identity = snapshot.identity;
-        resumed = true;
-        opened.push({ runId: snapshot.identity.runId, kind: "recover", sessionId: snapshot.identity.sessionId });
-        return { recovered: true, session };
-      },
-    };
-    return backend;
-  };
-}
-
-/** A company, its owner, one native pi worker and one in-progress task assigned to it. */
-async function seedTask(db: ReturnType<typeof createDb>) {
-  const companyId = randomUUID();
-  const agentId = randomUUID();
-  const ownerId = randomUUID();
-  const issueId = randomUUID();
-  await db.insert(authUsers).values({
-    id: ownerId,
-    name: "Owner",
-    email: `${ownerId}@example.test`,
-    emailVerified: true,
-    createdAt: new Date(),
-    updatedAt: new Date(),
-  });
-  await db.insert(companies).values({
-    id: companyId,
-    name: "Failed First Session",
-    issuePrefix: `FF${companyId.slice(0, 6)}`,
-    defaultResponsibleUserId: ownerId,
-  });
-  await db.insert(companyMemberships).values({
-    companyId,
-    principalId: ownerId,
-    principalType: "user",
-    status: "active",
-    membershipRole: "owner",
-  });
-  await db.insert(agents).values({
-    id: agentId,
-    companyId,
-    name: "Worker",
-    role: "engineer",
-    status: "active",
-    adapterType: "paperclip_runner",
-    adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" },
-    runtimeConfig: {},
-    permissions: {},
-  });
-  await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true });
-  await db.insert(issues).values({
-    id: issueId,
-    companyId,
-    title: "First task",
-    status: "in_progress",
-    priority: "medium",
-    assigneeAgentId: agentId,
-    responsibleUserId: ownerId,
-  });
-  return { companyId, agentId, issueId, ownerId };
-}
-
-function wakeFor(heartbeat: ReturnType<typeof heartbeatService>, agentId: string, issueId: string) {
-  return (idempotencyKey: string) => heartbeat.wakeup(agentId, {
-    source: "on_demand",
-    triggerDetail: "manual",
-    reason: "manual",
-    idempotencyKey,
-    payload: { issueId },
-    contextSnapshot: { issueId, taskId: issueId },
-  });
-}
-
-describe("failed first native run session continuity", () => {
-  it("continues the first run's native session on the task's next run", async () => {
-    const temporary = await startEmbeddedPostgresTestDatabase("failed-first-native-session-");
-    const db = createDb(temporary.connectionString);
-    try {
-      const { companyId, agentId, issueId } = await seedTask(db);
-
-      const opened: OpenedSession[] = [];
-      const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: failingFirstTurnBackend(db, opened) });
-      const wake = (idempotencyKey: string) => heartbeat.wakeup(agentId, {
-        source: "on_demand",
-        triggerDetail: "manual",
-        reason: "manual",
-        idempotencyKey,
-        payload: { issueId },
-        contextSnapshot: { issueId, taskId: issueId },
-      });
-
-      await wake("first-run");
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
-
-      const afterFirst = await db
-        .select()
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
-        .orderBy(asc(heartbeatRuns.createdAt));
-      expect(afterFirst).toHaveLength(1);
-      expect(afterFirst[0]).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
-      const firstRunId = afterFirst[0]!.id;
-      const firstSession = opened.find((entry) => entry.runId === firstRunId);
-      expect(firstSession).toMatchObject({ kind: "open" });
-
-      await wake("second-run");
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
-
-      const runs = await db
-        .select()
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
-        .orderBy(asc(heartbeatRuns.createdAt));
-      expect(runs).toHaveLength(2);
-      expect(runs[1]).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
-      const secondRunId = runs[1]!.id;
-      const secondSession = opened.find((entry) => entry.runId === secondRunId);
-      expect(secondSession).toBeDefined();
-      expect(secondSession?.sessionId).toBe(firstSession?.sessionId);
-    } finally {
-      await db.$client.end();
-      await temporary.cleanup();
+        transports.push(bundle);
+        return bundle.transport;
+      } });
     }
-  }, 90_000);
-
-  it("a first run that ends normally releases its task and saves its session", async () => {
-    const temporary = await startEmbeddedPostgresTestDatabase("normal-first-native-session-");
-    const db = createDb(temporary.connectionString);
-    try {
-      const { companyId, agentId, issueId } = await seedTask(db);
-      const opened: OpenedSession[] = [];
-      const heartbeat = heartbeatService(db, {
-        nativeSessionBackendFactory: failingFirstTurnBackend(db, opened, { succeeds: () => true }),
-      });
-
-      await wakeFor(heartbeat, agentId, issueId)("first-run");
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+      const backend = driver(execution);
+      return {
+        descriptor: async () => (await backend).descriptor(),
+        openSession: async input => (await backend).openSession(input),
+        recoverSession: async (session, options) => (await backend).recoverSession!(session, options),
+      };
+    } });
+    const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
+      .orderBy(asc(heartbeatRuns.createdAt));
+    async function drain() {
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
-
-      const runs = await db
-        .select()
-        .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)));
-      expect(runs).toHaveLength(1);
-      expect(runs[0]).toMatchObject({ status: "succeeded" });
-      const firstSession = opened.find((entry) => entry.runId === runs[0]!.id);
-      expect(firstSession).toMatchObject({ kind: "open" });
-      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-      expect(issue?.executionRunId).toBeNull();
-      const [pointer] = await db
-        .select()
-        .from(agentTaskSessions)
-        .where(and(eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId)));
-      expect(pointer).toMatchObject({ lastRunId: runs[0]!.id, sessionParamsJson: { sessionId: firstSession?.sessionId } });
-    } finally {
-      await db.$client.end();
-      await temporary.cleanup();
+      // A provider killed mid-turn leaves a transport that cannot suspend; the run already failed on it.
+      for (const bundle of transports.splice(0)) await bundle.transport.close().catch(() => undefined);
+      return runs();
     }
-  }, 90_000);
+    const pointer = async () => (await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.agentId, agentId),
+      eq(agentTaskSessions.taskKey, issueId))))[0] ?? null;
+    const probes = async () => [...await db.execute<{ moment: string; session_id: string | null; fingerprint: boolean }>(
+      sql`select moment, session_id, fingerprint from first_run_pointer_probe where issue_id = ${issueId} order by seq`)];
+    const coordinator = async (runId: string) => (await db.select().from(nativeRunFinalizations)
+      .where(eq(nativeRunFinalizations.runId, runId)))[0] ?? null;
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
+      contextSnapshot: { issueId, taskId: issueId } });
+    return { db, heartbeat, agentId, issueId, drain, runs, pointer, probes, coordinator,
 
-  /** The task's first run dies mid-turn with `death`; every later run completes. */
-  async function interruptedFirstRun(db: ReturnType<typeof createDb>, death: () => Error) {
-    const seeded = await seedTask(db);
-    const opened: OpenedSession[] = [];
-    let firstRunId: string | null = null;
-    const heartbeat = heartbeatService(db, {
-      nativeSessionBackendFactory: failingFirstTurnBackend(db, opened, {
-        diesMidTurn: (runId) => { firstRunId ??= runId; return runId === firstRunId ? death() : null; },
-        succeeds: () => true,
-      }),
-    });
-    await wakeFor(heartbeat, seeded.agentId, seeded.issueId)("first-run");
-    await heartbeat.resumeQueuedRuns();
-    await heartbeat.drainActiveRunExecutions();
-    const [first] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, seeded.agentId));
-    const [pointer] = await db.select().from(agentTaskSessions)
-      .where(and(eq(agentTaskSessions.agentId, seeded.agentId), eq(agentTaskSessions.taskKey, seeded.issueId)));
-    return { ...seeded, heartbeat, opened, first: first!, pointer };
+      opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
 
-  /** One pass of the recovery the server runs on its own: due resumes, settlements, stranded tasks and queued runs. */
-  async function recoveryPass(db: ReturnType<typeof createDb>, heartbeat: ReturnType<typeof heartbeatService>) {
-    await advanceStoredTime(db, 31_000);
-    await heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
-    await heartbeat.drainActiveRunExecutions();
-    await settleUnrecoverableExecutions(db);
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
-    await heartbeat.reconcileStrandedAssignedIssues();
-    await heartbeat.resumeQueuedRuns();
-    await heartbeat.drainActiveRunExecutions();
+  type FirstRun = Awaited<ReturnType<typeof firstRun>>;
+
+  /** Run the interrupted first run's timed resumes until its executor ends it (each resume dies with the provider). */
+  async function exhaustResumes(t: FirstRun, runId: string) {
+    for (let attempt = 0; attempt < 4 && (await t.coordinator(runId))?.phase !== "terminal_failure"; attempt += 1) {
+      await advanceStoredTime(t.db, 31_000);
+      await t.heartbeat.reapOrphanedRuns({ staleThresholdMs: 0 });
+      await t.heartbeat.reconcileStrandedAssignedIssues();
+      await t.drain();
+    }
+    expect(await t.coordinator(runId)).toMatchObject({ phase: "terminal_failure", failureCode: "native_session_retry_exhausted" });
   }
 
-  it("continues the session of a first Pi run whose provider process crashed mid-turn", async () => {
-    const temporary = await startEmbeddedPostgresTestDatabase("crashed-first-native-session-");
-    const db = createDb(temporary.connectionString);
-    try {
-      const f = await interruptedFirstRun(db, () => new NativeProviderProcessCrashedError("the provider process was killed by SIGKILL", null));
-      expect(f.first).toMatchObject({ status: "failed", errorCode: "native_provider_process_crashed" });
-      const firstSession = f.opened.find((entry) => entry.runId === f.first.id);
-      expect(firstSession).toMatchObject({ kind: "open" });
-      const nextRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, f.agentId)))
-        .find((run) => run.id !== f.first.id);
-      // Recovery either continues the task itself or leaves it to a person, who then presses Retry.
-      // Whichever run comes next must continue the first run's conversation.
-      for (let pass = 0; pass < 3 && !(await nextRun()); pass += 1) await recoveryPass(db, f.heartbeat);
-      if (!(await nextRun())) {
-        const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: f.ownerId,
-          actorSource: "session", idempotencyKey: randomUUID(), observedRunId: f.first.id });
-        expect(receipt).toMatchObject({ accepted: true });
-        await f.heartbeat.resumeTaskRetry(f.companyId, receipt.requestId!);
-        await f.heartbeat.resumeQueuedRuns();
-        await f.heartbeat.drainActiveRunExecutions();
-      }
-      const next = await nextRun();
-      expect(next).toBeDefined();
-      expect(f.opened.find((entry) => entry.runId === next!.id)?.sessionId).toBe(firstSession?.sessionId);
-    } finally {
-      await db.$client.end();
-      await temporary.cleanup();
-    }
+  /** As if this happened in the commit in which the native executor ends the run and releases its task. */
+  async function atTerminalRelease(t: FirstRun, statement: string) {
+    const name = `first_run_at_release_${t.issueId.replaceAll("-", "")}`;
+    await t.db.execute(sql.raw(`
+      create or replace function ${name}() returns trigger language plpgsql as $$ begin ${statement}; return new; end $$;
+      create trigger ${name} after update of phase on native_run_finalizations for each row
+        when (new.issue_id = '${t.issueId}' and new.phase = 'terminal_failure' and old.phase is distinct from new.phase)
+        execute function ${name}();`));
+  }
+
+  realProcessIt("a native status retry continues the session of a first run whose accepted result failed", async () => {
+    const t = await firstRun("fail");
+    const [first, retry] = await t.drain();
+    expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
+    expect(await t.coordinator(first!.id)).toMatchObject({ phase: "committed" });
+    // The status decision keeps the work and schedules the task's retry from the failed run's own commit. A retry
+    // may be admitted from that moment, long before the failed run's completion saves anything.
+    const decided = (await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved");
+    expect(decided).toEqual({ moment: "decision:run_failed_partial_evidence_preserved", session_id: first!.nativeSessionId,
+      fingerprint: true });
+    expect((await t.probes()).find(probe => probe.moment === "release")).toMatchObject({ session_id: first!.nativeSessionId });
+    expect(first!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published", runId: first!.id });
+    expect(retry!.contextSnapshot).toMatchObject({ wakeReason: "issue_status_changed" });
+    expect(retry!.contextSnapshot).toHaveProperty("nativeStatusRetry");
+    expect(retry).toMatchObject({ status: "succeeded", nativeSessionId: first!.nativeSessionId });
+    expect(retry!.resultJson?.configFreshness).toMatchObject({ session: { reset: false, taskSessionReused: true } });
+    expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
   }, 120_000);
 
-  it("continues the session of a first run whose failed result the status decision retries", async () => {
-    const temporary = await startEmbeddedPostgresTestDatabase("failed-result-first-native-retry-");
-    const db = createDb(temporary.connectionString);
-    try {
-      const { companyId, agentId, issueId } = await seedTask(db);
-      const opened: OpenedSession[] = [];
-      // The first run's turn fails with an accepted failed result after its parts and its session closes normally:
-      // the status decision keeps the work and schedules an automatic retry of the task.
-      const heartbeat = heartbeatService(db, {
-        nativeSessionBackendFactory: failingFirstTurnBackend(db, opened, {
-          failsCleanly: (attempt) => attempt === 1, succeeds: (attempt) => attempt > 1 }),
-      });
-      await wakeFor(heartbeat, agentId, issueId)("first-run");
-      await heartbeat.resumeQueuedRuns();
-      await heartbeat.drainActiveRunExecutions();
-      const runs = await db.select().from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
-        .orderBy(asc(heartbeatRuns.createdAt));
-      expect(runs).toHaveLength(2);
-      expect(runs[0]).toMatchObject({ status: "failed", errorCode: "adapter_failed" });
-      expect(runs[1]!.contextSnapshot).toMatchObject({ wakeReason: "issue_status_changed" });
-      expect(runs[1]!.contextSnapshot).toHaveProperty("nativeStatusRetry");
-      const firstSession = opened.find((entry) => entry.runId === runs[0]!.id);
-      expect(opened.find((entry) => entry.runId === runs[1]!.id)?.sessionId).toBe(firstSession?.sessionId);
-    } finally {
-      await db.$client.end();
-      await temporary.cleanup();
-    }
-  }, 90_000);
+  realProcessIt("a first run that the executor ends after its resumes are used up saves its own session", async () => {
+    const t = await firstRun("crash", "exit");
+    const [first] = await t.drain();
+    expect(first).toMatchObject({ status: "failed" });
+    await exhaustResumes(t, first!.id);
+    expect(await t.pointer()).toMatchObject({ lastRunId: first!.id, sessionParamsJson: expect.objectContaining({
+      sessionId: first!.nativeSessionId, __paperclipConfigFingerprint: expect.any(String) }) });
+  }, 120_000);
 
-  it("a first run whose session cannot be resumed leaves no session for the task", async () => {
-    const temporary = await startEmbeddedPostgresTestDatabase("unresumable-first-native-session-");
-    const db = createDb(temporary.connectionString);
-    try {
-      const f = await interruptedFirstRun(db, () => new NativeProviderStateIncompatibleError("saved provider state is not restorable"));
-      expect(f.first).toMatchObject({ status: "failed", errorCode: "native_provider_state_incompatible" });
-      expect(f.pointer?.sessionParamsJson?.sessionId ?? null).toBeNull();
-    } finally {
-      await db.$client.end();
-      await temporary.cleanup();
-    }
-  }, 90_000);
+  realProcessIt("failure completion does not recreate a task session reset after the executor released the task", async () => {
+    const t = await firstRun("crash", "exit");
+    const [first] = await t.drain();
+    await atTerminalRelease(t, `delete from agent_task_sessions where task_key = '${t.issueId}'`);
+    await exhaustResumes(t, first!.id);
+    expect(await t.pointer()).toBeNull();
+  }, 120_000);
+
+  realProcessIt("failure completion does not replace a newer run's task session", async () => {
+    const t = await firstRun("crash", "exit");
+    const [first] = await t.drain();
+    const newer = `newer-runner:${randomUUID()}`;
+    await atTerminalRelease(t, `update agent_task_sessions set goal_source_id = '${newer}',
+      session_params_json = '{"sessionId": "newer-session"}'::jsonb where task_key = '${t.issueId}'`);
+    await exhaustResumes(t, first!.id);
+    expect(await t.pointer()).toMatchObject({ goalSourceId: newer, lastRunId: null, sessionParamsJson: { sessionId: "newer-session" } });
+  }, 120_000);
+
+  realProcessIt("a first run whose session history the Pi driver refuses saves no session", async () => {
+    // Nothing asked this run to keep its session (no requireSameSession), and it checkpointed the session it opened.
+    const t = await firstRun("stale");
+    const [first] = await t.drain();
+    expect(first).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+    expect((first!.runnerProfileJson?.sessionCheckpoint as { identity?: { runId?: string } } | undefined)?.identity?.runId).toBe(first!.id);
+    expect(await t.coordinator(first!.id)).toMatchObject({ phase: "terminal_failure", failureCode: "native_checkpoint_resume_refused" });
+    expect((await t.runs())[0]!.contextSnapshot?.requireSameSession).toBeUndefined();
+    expect((await t.pointer())?.sessionParamsJson?.sessionId ?? null).toBeNull();
+  }, 120_000);
 });
