@@ -1,3 +1,4 @@
+import { persistToolOutputAdmissions, type AdmissionCheckpoint } from "./native-tool-output-admission.fork.js";
 import { readNativeCheckpointRetirement } from "./native-runner-checkpoint-retirement.js";
 import { NATIVE_PREPARATION_FENCING_VERSION } from "./native-active-runs.js";
 import { notifyLiveRunRecovery } from "../live-run-recovery-notifications.js";
@@ -370,11 +371,11 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
   const persistenceDb = checkpointDb(db);
   let previousWork = new Set<string>();
   let leaseExpiredOrSettled = false;
-  return async (checkpoint: DurablePrpCheckpoint): Promise<void> => {
+  return async (checkpoint: AdmissionCheckpoint): Promise<void> => {
     if (checkpoint.runId !== owner.runId) throw nativeRunnerCheckpointError("native_runner_checkpoint_binding_mismatch");
     const changed = await encryptParts(owner, checkpoint.changedRecords);
     const hasNewWork = checkpoint.workCommandIds.some(id => !previousWork.has(id));
-    if (!leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
+    if (!checkpoint.toolOutputAdmissions?.length && !leaseExpiredOrSettled && changed.length > 0 && !checkpoint.reset && checkpoint.removedRecords.length === 0
       && !checkpoint.changedRecords.has("header") && !checkpoint.predecessor && owner.runId === owner.authorityRunId) {
       const [saved] = await persistenceDb.$client.unsafe<{ owned: number; written: number }[]>(ROUTINE_CHECKPOINT_SAVE_SQL, [
         owner.companyId, owner.issueId, owner.authorityRunId, owner.bootId, String(owner.generation), owner.leaseOwner, owner.runId,
@@ -391,6 +392,7 @@ export function nativeRunnerCheckpointWriter(db: Db, owner: NativeRunnerCheckpoi
         await assertNativeSourceCheckpointConsumer(tx, owner, checkpoint);
       }
       const locked = await lockNativeRunnerCheckpointOwner(tx, owner);
+      if (checkpoint.toolOutputAdmissions?.length) await persistToolOutputAdmissions(tx, owner, checkpoint);
       const activeOwner = owner.leaseOwner !== null && locked.leaseOwner === owner.leaseOwner
         && locked.leaseExpiresAt !== null && locked.leaseExpiresAt > new Date(locked.now);
       if (!activeOwner) leaseExpiredOrSettled = true;
@@ -572,6 +574,7 @@ export async function registerNativeRunnerCheckpoint(input: {
       if (!writer) throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost");
       await writer.write(snapshot);
     }, {
+      ...(process.env.PAPERCLIP_TOOL_OUTPUT_CUSTODY === "1" ? { toolOutputAdmissions: true } : {}),
       // The control plane keeps an acknowledged tool answer as a digest in memory and rewrites the whole record from here.
       loadRecord: async (runId, part) => {
         const writer = boundWriters.get(runId);
