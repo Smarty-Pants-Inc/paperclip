@@ -33,7 +33,7 @@ function requireBoardUserId(req: Request, res: Response): string | null {
  * member may change their own list without write access to company data, so
  * viewers keep Recents too.
  */
-function assertPersonalCompanyAccess(req: Request, companyId: string) {
+export function assertPersonalCompanyAccess(req: Request, companyId: string) {
   // API keys keep the full company rules, including scoped-key restrictions.
   if (req.actor.type === "board" && req.actor.source === "board_key") {
     assertCompanyAccess(req, companyId);

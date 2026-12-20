@@ -34,6 +34,8 @@ export function isNavigationPin(pin: string): boolean {
 
 export const upsertSidebarNavigationPinsSchema = z.object({
   pins: z.array(z.string().refine(isNavigationPin, "Not a navigation pin")).max(SIDEBAR_NAVIGATION_PINS_MAX),
+  /** The list this change was made on (null: never saved). When given, the save happens only if the stored list is still that one. */
+  expected: z.array(z.string().max(SIDEBAR_NAVIGATION_PIN_MAX_LENGTH)).max(SIDEBAR_NAVIGATION_PINS_MAX).nullable().optional(),
 });
 
 export type UpsertSidebarNavigationPins = z.infer<typeof upsertSidebarNavigationPinsSchema>;

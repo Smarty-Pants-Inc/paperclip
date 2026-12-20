@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyUserSidebarPreferences,
@@ -29,6 +29,17 @@ function toPreference(orderedIds: unknown, updatedAt: Date | null): SidebarOrder
 }
 
 export function sidebarPreferenceService(db: Db) {
+  async function getNavigationPins(companyId: string, userId: string): Promise<SidebarNavigationPins> {
+    const row = await db.query.companyUserSidebarPreferences.findFirst({
+      where: and(
+        eq(companyUserSidebarPreferences.companyId, companyId),
+        eq(companyUserSidebarPreferences.userId, userId),
+      ),
+    });
+    const pins = row?.navigationPins;
+    return { pins: pins == null ? null : normalizeOrderedIds(pins), updatedAt: pins == null ? null : row!.updatedAt };
+  }
+
   return {
     async getCompanyOrder(userId: string): Promise<SidebarOrderPreference> {
       const row = await db.query.userSidebarPreferences.findFirst({
@@ -94,28 +105,47 @@ export function sidebarPreferenceService(db: Db) {
       return toPreference(row?.projectOrder ?? normalized, row?.updatedAt ?? now);
     },
 
-    async getNavigationPins(companyId: string, userId: string): Promise<SidebarNavigationPins> {
-      const row = await db.query.companyUserSidebarPreferences.findFirst({
-        where: and(
+    getNavigationPins: (companyId: string, userId: string) => getNavigationPins(companyId, userId),
+
+    /**
+     * Saves a person's pins. With `expected`, it saves only while the stored list is still exactly that list
+     * (null: never saved), in one statement, so a client that made its change on an older list cannot erase
+     * another client's change; it then gets the stored list back to apply its change to.
+     */
+    async upsertNavigationPins(
+      companyId: string,
+      userId: string,
+      pins: string[],
+      expected?: string[] | null,
+    ): Promise<{ saved: true; value: SidebarNavigationPins } | { saved: false; current: SidebarNavigationPins }> {
+      const now = new Date();
+      const value = { pins: normalizeOrderedIds(pins), updatedAt: now };
+      const target = [companyUserSidebarPreferences.companyId, companyUserSidebarPreferences.userId];
+      const row = { companyId, userId, navigationPins: value.pins, updatedAt: now };
+      if (expected === undefined) {
+        await db.insert(companyUserSidebarPreferences).values(row)
+          .onConflictDoUpdate({ target, set: { navigationPins: value.pins, updatedAt: now } });
+        return { saved: true, value };
+      }
+      const column = companyUserSidebarPreferences.navigationPins;
+      const unchanged = expected === null
+        ? isNull(column)
+        : sql`${column} = ${JSON.stringify(normalizeOrderedIds(expected))}::jsonb`;
+      const updated = await db.update(companyUserSidebarPreferences)
+        .set({ navigationPins: value.pins, updatedAt: now })
+        .where(and(
           eq(companyUserSidebarPreferences.companyId, companyId),
           eq(companyUserSidebarPreferences.userId, userId),
-        ),
-      });
-      const pins = row?.navigationPins;
-      return { pins: pins == null ? null : normalizeOrderedIds(pins), updatedAt: pins == null ? null : row!.updatedAt };
-    },
-
-    async upsertNavigationPins(companyId: string, userId: string, pins: string[]): Promise<SidebarNavigationPins> {
-      const now = new Date();
-      const normalized = normalizeOrderedIds(pins);
-      await db
-        .insert(companyUserSidebarPreferences)
-        .values({ companyId, userId, navigationPins: normalized, updatedAt: now })
-        .onConflictDoUpdate({
-          target: [companyUserSidebarPreferences.companyId, companyUserSidebarPreferences.userId],
-          set: { navigationPins: normalized, updatedAt: now },
-        });
-      return { pins: normalized, updatedAt: now };
+          unchanged,
+        ))
+        .returning({ id: companyUserSidebarPreferences.id });
+      if (updated.length > 0) return { saved: true, value };
+      if (expected === null) {
+        const inserted = await db.insert(companyUserSidebarPreferences).values(row)
+          .onConflictDoNothing({ target }).returning({ id: companyUserSidebarPreferences.id });
+        if (inserted.length > 0) return { saved: true, value };
+      }
+      return { saved: false, current: await getNavigationPins(companyId, userId) };
     },
   };
 }

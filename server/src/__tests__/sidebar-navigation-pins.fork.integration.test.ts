@@ -86,4 +86,38 @@ describeEmbeddedPostgres("a person's sidebar pins are kept on the server, per pe
     expect(details.sort((x, y) => x.userId.localeCompare(y.userId)))
       .toEqual([{ userId: a.userId, count: 2 }, { userId: otherUserId, count: 1 }].sort((x, y) => x.userId.localeCompare(y.userId)));
   });
+  it("saves a change only on the list it was made on, so a second client cannot erase the first one's pin", async () => {
+    const a = await seedCompanyWithBoardAccess(ctx.db, "Pins A");
+    const app = appFor(a.actor);
+    await request(app).put(path(a.companyId)).send({ pins: ["/apps"], expected: null }).expect(200);
+    // Client 1 pins Routines on the list it read.
+    await request(app).put(path(a.companyId)).send({ pins: ["/apps", "/routines"], expected: ["/apps"] }).expect(200);
+    // Client 2 still holds the older list, and pins Skills on it.
+    const stale = await request(app).put(path(a.companyId)).send({ pins: ["/apps", "/skills"], expected: ["/apps"] });
+    expect(stale.status).toBe(409);
+    expect(stale.body.current.pins).toEqual(["/apps", "/routines"]);
+    expect(await storedPins(a.companyId, a.userId)).toEqual(["/apps", "/routines"]);
+    // Made again on the list the server returned, the change keeps both pins.
+    await request(app).put(path(a.companyId)).send({ pins: ["/apps", "/routines", "/skills"], expected: stale.body.current.pins }).expect(200);
+    expect(await storedPins(a.companyId, a.userId)).toEqual(["/apps", "/routines", "/skills"]);
+  });
+
+  it("imports a browser's list only while nothing was saved", async () => {
+    const a = await seedCompanyWithBoardAccess(ctx.db, "Pins A");
+    const app = appFor(a.actor);
+    await request(app).put(path(a.companyId)).send({ pins: ["new-task", "/projects"], expected: null }).expect(200);
+    const late = await request(app).put(path(a.companyId)).send({ pins: ["new-task", "/issues", "/decisions", "/apps"], expected: null });
+    expect(late.status).toBe(409);
+    expect(await storedPins(a.companyId, a.userId)).toEqual(["new-task", "/projects"]);
+  });
+
+  it("lets a viewer keep their own pins, as with Recents", async () => {
+    const a = await seedCompanyWithBoardAccess(ctx.db, "Pins A");
+    const viewerId = `user-${randomUUID()}`;
+    const viewer = { ...a.actor, userId: viewerId, memberships: [{ companyId: a.companyId, membershipRole: "viewer", status: "active" }] };
+    const app = appFor(viewer as typeof a.actor);
+    await request(app).put(path(a.companyId)).send({ pins: ["/issues", "/apps"], expected: null }).expect(200);
+    expect((await request(app).get(path(a.companyId))).body.pins).toEqual(["/issues", "/apps"]);
+    expect(await storedPins(a.companyId, viewerId)).toEqual(["/issues", "/apps"]);
+  });
 });

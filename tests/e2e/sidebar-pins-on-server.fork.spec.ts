@@ -81,3 +81,64 @@ test("pins and their order hold after a reload and in another browser, and Tasks
     await f.restore();
   }
 });
+
+test("two open browsers that pin at the same moment keep both pins", async ({ page, request, browser }) => {
+  const f = await setup(request);
+  const prefix = f.company.issuePrefix;
+  const elsewhere = await browser.newContext({ baseURL: test.info().project.use.baseURL });
+  const second = await elsewhere.newPage();
+  try {
+    await open(page, prefix);
+    await open(second, prefix);
+    // Each browser opens More, then both pin at once: each change is made on the list its browser shows.
+    for (const view of [page, second]) await view.getByRole("button", { name: "More workspace pages" }).click();
+    await Promise.all([
+      page.getByRole("button", { name: "Pin Routines", exact: true }).click(),
+      second.getByRole("button", { name: "Pin Skills", exact: true }).click(),
+    ]);
+    const saved = () => request.get(`/api/companies/${f.company.id}/sidebar-preferences/me/navigation-pins`).then(json);
+    await expect.poll(async () => [...(await saved()).pins].sort())
+      .toEqual(["/apps", "/decisions", "/issues", "/routines", "/skills", "new-task"]);
+    for (const view of [page, second]) {
+      await view.reload();
+      await expect(handles(view).first()).toBeVisible();
+      await expect.poll(async () => [...await pinned(view)].sort()).toEqual(["Inbox", "New task", "Plugins", "Routines", "Skills", "Tasks"]);
+    }
+  } finally {
+    await elsewhere.close();
+    await f.restore();
+  }
+});
+
+/** Pins that an older version kept in this browser: `count` of them, after nothing on the server. */
+async function seedBrowserPins(page: Page, count: number) {
+  const old = Array.from({ length: count }, (_, index) => `/old-page-${index}`);
+  await page.addInitScript(value => localStorage.setItem("paperclip.coordinator.pinned-nav.v1:local-board", value), JSON.stringify(old));
+  return old;
+}
+
+test("a browser's old pins are saved whole when they fit, with New task, Tasks and Inbox first", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const old = await seedBrowserPins(page, 97);
+    await open(page, f.company.issuePrefix);
+    const saved = () => request.get(`/api/companies/${f.company.id}/sidebar-preferences/me/navigation-pins`).then(json);
+    await expect.poll(async () => (await saved()).pins).toEqual(["new-task", "/issues", "/decisions", ...old]);
+  } finally { await f.restore(); }
+});
+
+test("a browser's old pins that do not fit are not cut: nothing is saved until one is unpinned, then all the rest are", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const old = await seedBrowserPins(page, 98);
+    await open(page, f.company.issuePrefix);
+    await expect(page.getByRole("alert")).toContainText("101 items are pinned");
+    const saved = () => request.get(`/api/companies/${f.company.id}/sidebar-preferences/me/navigation-pins`).then(json);
+    expect((await saved()).pins).toBeNull();
+    const tasksRow = nav(page).locator(".design-sidebar-pinned-row", { has: page.getByRole("link", { name: "Tasks", exact: true }) });
+    await tasksRow.hover();
+    await tasksRow.getByRole("button", { name: "Unpin Tasks" }).click();
+    await expect.poll(async () => (await saved()).pins).toEqual(["new-task", "/decisions", ...old]);
+    await expect(page.getByRole("alert")).toHaveCount(0);
+  } finally { await f.restore(); }
+});

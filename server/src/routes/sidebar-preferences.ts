@@ -6,9 +6,10 @@ import {
   upsertSidebarOrderPreferenceSchema,
 } from "@paperclipai/shared";
 import { badRequest } from "../errors.js";
+import { assertPersonalCompanyAccess } from "./recent-tasks.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 function requireBoardUserId(req: Request, res: Response): string | null {
   assertBoard(req);
@@ -73,9 +74,15 @@ export function sidebarPreferenceRoutes(db: Db) {
     },
   );
 
+  // Pins are personal navigation state, like Recents: an active member, a viewer too, keeps their own list.
+  const assertPinsAccess = (req: Request, companyId: string) => {
+    assertAuthenticated(req);
+    assertPersonalCompanyAccess(req, companyId);
+  };
+
   router.get("/companies/:companyId/sidebar-preferences/me/navigation-pins", async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertCompanyAccess(req, companyId);
+    assertPinsAccess(req, companyId);
     const userId = requireBoardUserId(req, res);
     if (!userId) return;
     res.json(await svc.getNavigationPins(companyId, userId));
@@ -86,7 +93,7 @@ export function sidebarPreferenceRoutes(db: Db) {
     validate(upsertSidebarNavigationPinsSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      assertPinsAccess(req, companyId);
       const userId = requireBoardUserId(req, res);
       if (!userId) return;
       const pins = req.body.pins as string[];
@@ -96,9 +103,13 @@ export function sidebarPreferenceRoutes(db: Db) {
       });
       if (foreign) throw badRequest("A pin names another company", { pin: foreign });
 
-      const result = await svc.upsertNavigationPins(companyId, userId, pins);
-      await logChange(req, companyId, "sidebar_preferences.navigation_pins_updated", { userId, count: result.pins?.length ?? 0 });
-      res.json(result);
+      const result = await svc.upsertNavigationPins(companyId, userId, pins, req.body.expected as string[] | null | undefined);
+      if (!result.saved) {
+        res.status(409).json({ error: "The pins changed since this list was read", current: result.current });
+        return;
+      }
+      await logChange(req, companyId, "sidebar_preferences.navigation_pins_updated", { userId, count: result.value.pins?.length ?? 0 });
+      res.json(result.value);
     },
   );
 

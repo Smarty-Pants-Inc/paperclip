@@ -7813,12 +7813,14 @@ registry.registerPath({
   path: "/api/companies/{companyId}/sidebar-preferences/me/navigation-pins",
   tags: ["sidebar"],
   summary: "Replace your pinned sidebar items for a company",
-  description: "Each pin is new-task, a route starting with /, or an agent-chat:, task: or project: key of this company. At most 100 pins of 200 characters.",
+  description: "Each pin is new-task, a route starting with /, or an agent-chat:, task: or project: key of this company. At most 100 pins of 200 characters. "
+    + "With expected (the list the change was made on, or null for never saved), the list is saved only if the stored list is still that one; "
+    + "otherwise 409 returns the stored list as current. A viewer keeps their own pins too.",
   request: {
     params: z.object({ companyId: z.string() }),
     body: jsonBody(upsertSidebarNavigationPinsSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
 registry.registerPath({
