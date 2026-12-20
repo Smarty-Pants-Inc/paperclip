@@ -341,7 +341,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     ) return undefined;
     const headerRefs = connection.credentialRefs.filter((ref) => ref.placement === "header");
     if (headerRefs.length === 0) return undefined;
-    const headers = await resolveCredentialHeaders(connection, actor);
     const [grant] = await db.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId),
       eq(connectionGrants.connectionId, connection.id),
@@ -349,12 +348,24 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       eq(connectionGrants.isDefault, true),
       eq(connectionGrants.status, "active"),
     )).limit(1);
-    if (grant && headerRefs.some((ref) => !connectionGrantCredentialRef(grant, ref))) {
+    if (!grant) return resolveCredentialHeaders(connection, actor);
+    if (headerRefs.some((ref) => !connectionGrantCredentialRef(grant, ref))) {
+      // A credential of the connection's own that cannot be resolved is
+      // reported first, as it was before the grant was read.
+      await resolveCredentialHeaders(connection, actor);
       throw unprocessable("A configured credential secret could not be resolved.", {
         code: "mcp_remote_missing_secret", connectionId: connection.id,
       });
     }
-    return headers;
+    // An agent call sends the secret and the version the grant's ref at each
+    // header's path selects, so this reader sends the same ones.
+    return resolveCredentialHeaders({
+      ...connection,
+      credentialRefs: connection.credentialRefs.map((ref) => {
+        const grantRef = ref.placement === "header" ? connectionGrantCredentialRef(grant, ref) : undefined;
+        return grantRef ? { ...ref, secretId: grantRef.secretId, version: grantRef.versionSelector ?? "latest" } : ref;
+      }),
+    }, actor);
   }
 
   async function resolvedRemoteEndpoint(

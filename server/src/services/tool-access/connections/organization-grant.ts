@@ -229,15 +229,22 @@ type SharedCredentialRefs = {
  *
  * `chosen` is the list this write names. Where the two lists name different
  * secrets, or different versions of one secret, at one path, the chosen list's
- * secret and version are current and the other list follows them. A header or
- * URL credential whose path has no secret ref gets one. Only a company secret
- * is made current here: an organization grant never carries a personal one.
+ * secret and version are current and the other list follows them. A secret
+ * ref at one path with a header or URL credential, by its bare name or its
+ * qualified path, is stored at the credential's path, the one every reader
+ * matches. A header or URL credential whose path has no secret ref gets one:
+ * the ref `locked` (the connection's secret refs as the write read them) holds
+ * at that path for the same secret, so a pinned version an edit left out
+ * stays pinned, or else one at the credential's own version. Only a company
+ * secret is made current here: an organization grant never carries a personal
+ * one.
  */
 export async function alignSharedCredentialRefs(
   dbClient: Pick<Db, "select">,
   companyId: string,
   refs: SharedCredentialRefs,
   chosen: keyof SharedCredentialRefs,
+  locked: ToolCredentialSecretRef[] = [],
 ): Promise<SharedCredentialRefs> {
   const placed = refs.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url");
   if (placed.length === 0) return refs;
@@ -253,14 +260,20 @@ export async function alignSharedCredentialRefs(
   const credentialRefs = refs.credentialRefs.map((ref) => {
     if (ref.placement !== "header" && ref.placement !== "url") return ref;
     const configPath = connectionCredentialConfigPath(ref);
-    // The readers' rule: a secret ref names this credential at its config
-    // path or at the credential's own name.
-    const index = credentialSecretRefs.findIndex((candidate) =>
-      candidate.configPath === configPath || candidate.configPath === ref.name);
+    // A secret ref names this credential at its config path or at a bare
+    // form of it; it is stored at the config path, which the readers match.
+    const index = credentialSecretRefs.findIndex((candidate) => samePath(candidate.configPath) === configPath);
+    const found = credentialSecretRefs[index];
+    if (found && found.configPath !== configPath) credentialSecretRefs[index] = { ...found, configPath };
     const secretRef = credentialSecretRefs[index];
     if (!secretRef) {
-      if (companyScoped.has(ref.secretId))
-        credentialSecretRefs.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
+      if (!companyScoped.has(ref.secretId)) return ref;
+      const kept = locked.find((candidate) => samePath(candidate.configPath) === configPath && candidate.secretId === ref.secretId);
+      if (kept) {
+        credentialSecretRefs.push({ ...kept, configPath });
+        return { ...ref, version: kept.versionSelector ?? "latest" };
+      }
+      credentialSecretRefs.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
       return ref;
     }
     if (secretRef.secretId === ref.secretId

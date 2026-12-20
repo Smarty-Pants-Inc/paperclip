@@ -5097,11 +5097,16 @@ export function toolAccessService(
       }
       const credentialPolicy = input.credentialPolicy ??
         (input.authKind === "oauth" ? "per_user" : "shared");
+      // A new connection has made no secret yet, so no ref it is given
+      // carries the mark of one.
       const requestedCredentials = {
         credentialRefs: input.credentialRefs ?? [],
-        credentialSecretRefs: input.credentialSecretRefs ?? [],
+        credentialSecretRefs: keepConnectionMadeMarks(input.credentialSecretRefs ?? [], []),
       };
-      const { credentialRefs, credentialSecretRefs } = credentialPolicy === "shared"
+      // The default organization grant created below copies these refs, and
+      // a per_user_with_fallback connection's agent calls without a personal
+      // grant read it as a shared one's do.
+      const { credentialRefs, credentialSecretRefs } = credentialPolicy === "shared" || credentialPolicy === "per_user_with_fallback"
         ? await alignSharedCredentialRefs(db, companyId, requestedCredentials, "credentialSecretRefs")
         : requestedCredentials;
       await actor?.managementContext?.reauthorize();
@@ -5250,7 +5255,7 @@ export function toolAccessService(
         // The list this edit names decides which secret is current at a path.
         return alignsCredentials
           ? alignSharedCredentialRefs(database, existing.companyId, requestedCredentials,
-            input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs")
+            input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs", current.credentialSecretRefs)
           : requestedCredentials;
       };
       const write = async (database: Db) => {
