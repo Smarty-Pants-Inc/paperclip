@@ -2,9 +2,9 @@ import { DEVICE_STORAGE_KEYS } from "./device-storage";
 
 function readLegacyUi() {
   try {
-    return window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyUi) === "true";
+    return window.localStorage.getItem(DEVICE_STORAGE_KEYS.legacyUi) !== "false";
   } catch {
-    return false;
+    return true;
   }
 }
 
