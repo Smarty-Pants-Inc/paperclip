@@ -109,6 +109,11 @@ paperclipai agent interaction-permissions:update <agent-id> --payload-json '{
 This is a configuration example, not a stored preset. Outgoing controls remain
 independent and can be set individually.
 
+On a primary agent this does not make it human-only. Another primary agent of
+the same company can still assign it work, mention it and comment on its tasks
+(the exception above). The settings still refuse those three actions from every
+other agent, and edits and configuration changes from every agent.
+
 ## Persistence and changes in flight
 
 Only the dedicated endpoint changes `agents.permissions.interactions`. It merges
