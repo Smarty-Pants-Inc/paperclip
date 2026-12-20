@@ -18771,7 +18771,9 @@ async function executePaperclipNativeSessionAttempt(
       const sandboxUploadFailedBeforeTurn = sourceFailureCode === "native_session_interrupted"
         && turnStartedAtMs === null && input.runnerExecutionTarget?.kind === "remote"
         && input.runnerExecutionTarget.transport === "sandbox" && error instanceof Error
-        && /^Boat signed upload failed(?:: (?:the transfer was refused|deadline reached|HTTP [45]\d{2}))?$/.test(error.message);
+        && (error.message === "Boat signed upload failed"
+          || error.message === "Boat signed upload failed: the transfer was refused"
+          || error.message === "Boat signed upload failed: deadline reached");
       const recoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
