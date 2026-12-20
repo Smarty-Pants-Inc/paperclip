@@ -254,7 +254,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { isHeartbeatWakeOnDemandEnabled, supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isAgentStatusInvokable, isUuidLike } from "@paperclipai/shared";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON, isAgentStatusInvokable, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -4567,7 +4567,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         opts.idempotencyKey !== museRequest.idempotencyKey)) {
       throw conflict("Muse work request does not match its admission authority.");
     }
-    const receiptRequest = durableRequest ?? dotRequest ?? museRequest;
+    const linkRequest = opts.durablePrimaryAgentLinkRequest;
+    if (linkRequest && (durableRequest || dotRequest || museRequest || linkRequest.agentId !== agentId ||
+        linkRequest.companyId !== agent.companyId || linkRequest.issueId !== issueId ||
+        payload?.linkId !== linkRequest.linkId || payload?.messageId !== linkRequest.messageId ||
+        source !== "automation" || reason !== PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON ||
+        opts.requestedByActorType !== "system" || opts.idempotencyKey !== linkRequest.idempotencyKey)) {
+      throw conflict("Primary agent link wake does not match its delivered message.");
+    }
+    const receiptRequest = durableRequest ?? dotRequest ?? museRequest ?? linkRequest;
     const durableReceiptFields = receiptRequest
       ? { id: receiptRequest.id, requestedAt: receiptRequest.requestedAt }
       : {};
@@ -4586,6 +4594,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           receipt.idempotencyKey !== dotRequest.idempotencyKey || receipt.payload?.issueId !== dotRequest.issueId ||
           receipt.payload?.dotRequestId !== dotRequest.requestId)) {
         throw conflict("requestId was reused for another task.");
+      }
+      if (receipt && linkRequest && (receipt.companyId !== linkRequest.companyId ||
+          receipt.agentId !== linkRequest.agentId || receipt.source !== "automation" ||
+          receipt.idempotencyKey !== linkRequest.idempotencyKey || receipt.payload?.issueId !== linkRequest.issueId ||
+          receipt.payload?.linkId !== linkRequest.linkId || receipt.payload?.messageId !== linkRequest.messageId)) {
+        throw conflict("Primary agent link wake receipt was reused for another message.");
       }
       if (receipt && museRequest && (receipt.companyId !== museRequest.companyId ||
           receipt.agentId !== museRequest.agentId || receipt.source !== "assignment" ||

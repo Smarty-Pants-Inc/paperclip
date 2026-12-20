@@ -824,6 +824,20 @@ export interface WakeupOptions {
     idempotencyKey: string;
     requestedAt: Date;
   };
+  /**
+   * Server-owned receipt of the one wake a delivered primary agent link message owes its primary agent; never
+   * accepted from API payloads. Its id is derived from the link and the message, so asking again makes no second wake.
+   */
+  durablePrimaryAgentLinkRequest?: {
+    id: string;
+    companyId: string;
+    agentId: string;
+    issueId: string;
+    linkId: string;
+    messageId: string;
+    idempotencyKey: string;
+    requestedAt: Date;
+  };
   /** Server-owned Muse admission receipt; never accepted from API payloads. */
   durableMuseRequest?: NonNullable<WakeupOptions["durableDotRequest"]> & {
     bindingId: string;

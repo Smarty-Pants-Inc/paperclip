@@ -19,6 +19,7 @@ import {
   type PrimaryAgentLinkEndedReason,
   type PrimaryAgentLinkForPerson,
   type PrimaryAgentLinkPeerRefusal,
+  type PrimaryAgentLinkRunningWork,
   type PrimaryAgentLinkState,
   type PrimaryAgentLinkStopKind,
 } from "@paperclipai/shared";
@@ -329,6 +330,16 @@ function adminView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLink {
     madeAt: link.madeAt.toISOString(),
     updatedAt: link.updatedAt.toISOString(),
   };
+}
+
+/**
+ * What a link's messages started here, for the person's own view (the messaging layer registers it): local runs
+ * woken by a link message, by half. Never anything about the other company's work.
+ */
+export type PrimaryAgentLinkRunningWorkReader = (db: Db, linkIds: string[]) => Promise<Map<string, PrimaryAgentLinkRunningWork[]>>;
+let runningWorkReader: PrimaryAgentLinkRunningWorkReader | null = null;
+export function registerPrimaryAgentLinkRunningWorkReader(reader: PrimaryAgentLinkRunningWorkReader) {
+  runningWorkReader = reader;
 }
 
 function personView(evaluation: PrimaryAgentLinkEvaluation): PrimaryAgentLinkForPerson {
@@ -798,7 +809,8 @@ export function primaryAgentLinkService(db: Db) {
       const settings = await readLinkSettings(db);
       const links: PrimaryAgentLinkForPerson[] = [];
       for (const row of rows) links.push(personView(await evaluateRow(db, row, { record: false, settings })));
-      return links;
+      const running = runningWorkReader ? await runningWorkReader(db, links.map((link) => link.id)) : null;
+      return running ? links.map((link) => ({ ...link, runningWork: running.get(link.id) ?? [] })) : links;
     },
 
     async get(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {

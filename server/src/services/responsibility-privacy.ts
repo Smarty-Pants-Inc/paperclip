@@ -10,6 +10,8 @@ const conversationKinds = [
   "responsibility_status_update",
   "automation_conversation",
   "onboarding_chat",
+  // The private thread of a person's primary agent link: only the person and the primary agent assigned to it read it.
+  "primary_agent_link",
 ] as const;
 export function isPersonalDashboardConversation(kind: string | null) {
   return kind !== null && (conversationKinds as readonly string[]).includes(kind);

@@ -77,6 +77,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkMessageSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -1862,6 +1863,7 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -6736,6 +6738,25 @@ registry.registerPath({
   summary: "Send a task message to the agent's own chat",
   description: "Requires the assigned agent's active standard task run, standard credentials and an active responsible human. Resolves or creates that agent's conversation automatically. Company visibility, task permissions, Stop and the shared cross-issue run cap apply. Equivalent retries do not spend another slot. Does not wake the chat agent or change task status.",
   request: { body: jsonBody(sendChatMessageSchema) },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns that person's links in this company: the link id, the label the instance admin gave the other company, the state and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/messages", tags: ["agents"],
+  summary: "Send a message to your person's primary agent in another company",
+  description: "Text only, at most 20,000 characters. The same live-run, person and credential checks as the list, plus: the source task is public, the person's own chat with you, or this link's thread (403 source_private otherwise); the run's responsible person is the link's person (403 responsible_person_mismatch). The message is saved in the person's private thread here, then sent once; the receipt says delivered, refused, cancelled, undelivered or not_confirmed (the other server has not answered yet; it is retried). The same idempotencyKey from the same task returns the same message id and tries a waiting one again; with other text it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped or link_paused.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkMessageSchema),
+  },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
 });

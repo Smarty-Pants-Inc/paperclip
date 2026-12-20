@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { Agent, PrimaryAgentLinkForPerson } from "@paperclipai/shared";
+import { Link } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { QueryView } from "@/components/QueryView";
 import { primaryAgentApi } from "@/api/primaryAgent";
@@ -80,6 +81,12 @@ export function PrimaryAgentLinks({ agent }: { agent: Agent }) {
                     <div className="mt-1 text-xs text-muted-foreground" data-testid="primary-agent-link-running-work">
                       {link.runningWork.length === 1 ? "1 run still going" : `${link.runningWork.length} runs still going`}
                     </div>
+                  ) : null}
+                  {link.threadIssueId ? (
+                    <Link to={`/issues/${link.threadIssueId}`} className="mt-1 inline-block text-xs text-primary hover:underline"
+                      data-testid="primary-agent-link-thread">
+                      Open thread
+                    </Link>
                   ) : null}
                 </div>
                 {link.canRestart ? (
