@@ -303,7 +303,38 @@ export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
       and message.id::text = heartbeat_runs.context_snapshot->>'wakeCommentId'
       and message.author_type = 'user' and message.author_user_id = w.requested_by_actor_id and message.deleted_at is null
       and prior.result_json#>>'{personStop,requestedAt}' is not null
-      and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
+      and not (coalesce(prior.result_json#>>'{personStop,userId}', '') = message.author_user_id
+        or exists (
+          select 1 from jsonb_array_elements(
+            case when jsonb_typeof(prior.result_json->'personStopPresses') = 'array'
+                or jsonb_typeof(prior.result_json->'personStop'->'presses') = 'array'
+              then (case when jsonb_typeof(prior.result_json->'personStopPresses') = 'array'
+                  then prior.result_json->'personStopPresses' else '[]'::jsonb end)
+                || (case when jsonb_typeof(prior.result_json->'personStop'->'presses') = 'array'
+                  then prior.result_json->'personStop'->'presses' else '[]'::jsonb end)
+              else '[]'::jsonb end
+          ) press
+          where jsonb_typeof(press) = 'object'
+            and press->>'userId' = message.author_user_id
+            and (
+              press->>'target' in ('startup', 'finalization')
+              or (press->>'target' in ('turn', 'hold') and not exists (
+                select 1 from (
+                  select attempt
+                  from jsonb_array_elements(case when jsonb_typeof(prior.result_json->'personStopAttempts') = 'array'
+                    then prior.result_json->'personStopAttempts' else '[]'::jsonb end) attempt
+                  union all
+                  select attempt
+                  from jsonb_array_elements(case when jsonb_typeof(prior.result_json->'personStop'->'attempts') = 'array'
+                    then prior.result_json->'personStop'->'attempts' else '[]'::jsonb end) attempt
+                  union all
+                  select prior.result_json->'personStop'->'interrupt'
+                  where jsonb_typeof(prior.result_json->'personStop'->'interrupt') = 'object'
+                ) found
+                where found.attempt->>'attemptId' = press->>'attemptId' and found.attempt->>'state' = 'no_turn'
+              ))
+            )
+        ))
       and (prior.id::text = w.payload->>'promotedAfterPersonStopRunId'
         or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text))`;
 
