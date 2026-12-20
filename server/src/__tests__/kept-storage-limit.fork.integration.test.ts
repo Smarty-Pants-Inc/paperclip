@@ -1,7 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { gunzipSync } from "node:zlib";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -941,7 +942,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("after restoring a backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
+  /**
+   * Restores a backup taken while a company deletion's teardown and an attachment removal committed, with the backup
+   * engine `engine`: "javascript" (rows read as INSERTs) or "auto" with a transform, which reads rows with COPY.
+   */
+  async function restoreAcrossTeardown(engine: "javascript" | "copy") {
     // Company A's DELETE is held after its claim (30 bytes reserved), as above. A JavaScript backup is then stopped by a
     // lock on person_stop_receipts, which it reads after companies and kept_storage_usage and before
     // stored_object_deletions. While it waits, A's teardown finishes (its 30 bytes move from reserved to kept) and an
@@ -991,22 +996,24 @@ describe("what is kept while connection content deletion is off, and its limit, 
 
       await backupHolder`begin`;
       await backupHolder`lock table person_stop_receipts in access exclusive mode`;
+      // "auto" with a transform cannot use pg_dump, so it reads each table with COPY. The table it leaves out,
+      // verification, is empty here.
       backup = runDatabaseBackup({
-        connectionString: database.connectionString, backupDir, backupEngine: "javascript",
-        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        ...(engine === "javascript" ? { backupEngine: "javascript" as const } : { backupEngine: "auto" as const, excludeTables: ["verification"] }),
       });
       const deadline = Date.now() + DEADLINE_MS;
-      let waiting = "";
-      while (!waiting) {
-        if (Date.now() > deadline) throw new Error("The backup did not reach person_stop_receipts by the deadline");
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      // The backup's own wait: its row count of person_stop_receipts, which it reads after companies and the usage row.
+      const countQuery = 'SELECT count(*)::int AS n FROM "public"."person_stop_receipts"';
+      for (;;) {
         // Read outside the holder's transaction: within one, pg_stat_activity keeps its first snapshot.
-        waiting = (await db.execute(sql`select a.query from pg_locks l join pg_stat_activity a on a.pid = l.pid
+        const waiting = (await db.execute(sql`select a.query from pg_locks l join pg_stat_activity a on a.pid = l.pid
           where l.relation = 'person_stop_receipts'::regclass and not l.granted`) as unknown as Array<{ query: unknown }>)
-          .map((row) => String(row.query)).join("\n");
+          .map((row) => String(row.query));
+        if (waiting.includes(countQuery)) break;
+        if (Date.now() > deadline) throw new Error("The backup did not wait at person_stop_receipts' row count by the deadline");
+        await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      expect(waiting, "the backup waits while it reads rows, past companies and the usage row")
-        .toContain("SELECT count(*)::int AS n FROM \"public\".\"person_stop_receipts\"");
 
       release();
       await teardownHolder;
@@ -1022,6 +1029,24 @@ describe("what is kept while connection content deletion is off, and its limit, 
       held = false;
 
       const { backupFile } = await backup;
+      if (engine === "copy") {
+        // A COPY archive is restored with psql, which Boat does not have: its rows are read from the archive instead.
+        // A's company row carries its 30-byte reservation, and the queue's rows hold neither A's object nor the
+        // removal's: the instance as it was when the backup began.
+        const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
+        // The rows of one table, or none: the backup leaves out a table that has no rows.
+        const tableRows = (table: string) => {
+          const start = archive.indexOf(`COPY "public"."${table}" (`);
+          return start < 0 ? "" : archive.slice(start, archive.indexOf("\n\\.\n", start));
+        };
+        const companyRow = tableRows("companies").split("\n").find((line) => line.startsWith(`${a.companyId}\t`));
+        expect(companyRow, "A's company row is in the archive").toBeDefined();
+        expect(companyRow!.split("\t").filter((field) => /^\{"[0-9a-f-]{36}": 30\}$/.test(field))).toHaveLength(1);
+        const queueRows = tableRows("stored_object_deletions");
+        expect(queueRows.includes(savedA.objectKey)).toBe(false);
+        expect(queueRows.includes(response.objectKey)).toBe(false);
+        return;
+      }
       await db.execute(sql.raw(`create database "${restoredName}" template template0`));
       await runDatabaseRestore({ connectionString: restoredUrl, backupFile });
       restoredDb = createDb(restoredUrl);
@@ -1042,9 +1067,19 @@ describe("what is kept while connection content deletion is off, and its limit, 
           .toBe(Number(read.body.keptBytes) + Number(read.body.reservedByCompanyDeletions?.bytes));
         return read.body;
       };
+      const restored = await restoredReport();
+      expect(restored.keptBytes).toBe(before.keptBytes);
+      expect(restored.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes);
+
+      // No teardown of A runs on the restored instance. Its 30 bytes stay counted, as reserved, until a deletion of A
+      // finishes. Deleting A again there is charged nothing for its own reservation, queues A's 30 bytes and clears it.
+      const retried = await restoredServer.api("DELETE", `/companies/${a.companyId}`);
+      expect(retried.status, JSON.stringify(retried.body)).toBe(200);
+      expect(await restoredDb.select({ objectKey: storedObjectDeletions.objectKey, byteSize: storedObjectDeletions.byteSize })
+        .from(storedObjectDeletions).where(eq(storedObjectDeletions.objectKey, savedA.objectKey))).toEqual([{ objectKey: savedA.objectKey, byteSize: 30 }]);
       const first = await restoredReport();
-      expect(first.keptBytes).toBe(before.keptBytes);
-      expect(first.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes);
+      expect(first.keptBytes).toBe(before.keptBytes + 30);
+      expect(first.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes - 30);
 
       // Filled to the limit by what the restored database counts, the next one-byte removal is refused.
       await restoredDb.insert(storedObjectDeletions).values({
@@ -1087,5 +1122,13 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await rm(restoredHome, { recursive: true, force: true });
       await rm(backupDir, { recursive: true, force: true });
     }
+  }
+
+  it("after restoring a JavaScript backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
+    await restoreAcrossTeardown("javascript");
+  }, 600_000);
+
+  it("after restoring a COPY backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
+    await restoreAcrossTeardown("copy");
   }, 600_000);
 });

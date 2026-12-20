@@ -69,9 +69,9 @@ async function keptUsage(tx: Tx) {
 /**
  * Sets the usage row to the sums it stands for: the kept queue rows' recorded bytes and each company's largest reserved
  * entry, through the same SQL functions as the triggers (migration 0590). The server runs it at startup, before it
- * listens. A database restored from a backup can hold a usage row copied at another moment than the queue and the
- * reservations (the JavaScript backup reads each table on its own, while removals commit), and a restore's data load
- * fires no trigger; without this, the limit would be checked against that stale row.
+ * listens, and the demo reseed before it claims. A restored dump can hold a usage row copied at another moment than the
+ * queue and the reservations (one made table by table, as the JavaScript backup was before it read one snapshot), and
+ * a restore's data load fires no trigger; without this, the limit would be checked against that stale row.
  * Safe while other servers write: it takes the usage row's lock first, which every writing transaction's trigger needs
  * at its commit. The sums, read after the lock, include every commit before it; a transaction still open then adds its
  * own change to the corrected row when it commits. It deletes nothing, and returns the row before and after.
