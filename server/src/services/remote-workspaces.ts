@@ -36,7 +36,7 @@ import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
   captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
-  RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, hasRemoteRecoveryAttachment,
+  RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
   initialWorkspaceSeedEnabled, materializeInitialWorkspaceSeed, peekStandardInitialSeed, readInitialWorkspaceSeed, type InitialWorkspaceSeed,
@@ -930,7 +930,8 @@ export async function prepareRemoteWorkspace(input: {
             if (error instanceof Error && error.name === "AbortError") throw error;
             await input.assertOwned?.();
             await reportPendingRepository(input, recovering, initial.epoch);
-            throw new Error("Additional repository pending. Check the branch and access, then retry.");
+            throw new Error("Additional repository pending. Check the branch and access, then retry.",
+              { cause: pendingRepositoryCause(error) });
           }
         }
         if (input.runtimeProvisionCommand?.trim()) await provision([null, input.runtimeProvisionCommand]);

@@ -177,6 +177,14 @@ export class RemoteWorkspaceOperationError extends Error {
   }
 }
 
+/** Keep the setup decision, not a checkout path, original error chain or Git output. */
+export function pendingRepositoryCause(error: unknown): RemoteWorkspaceOperationError | undefined {
+  const reason = isRemoteWorkspaceGitAuthFailedError(error) ? "git=auth_failed"
+    : isRemoteWorkspaceSandboxDiskFullError(error) ? "disk=full"
+    : isRemoteWorkspaceGitNetworkFailedError(error) ? "git=network" : null;
+  return reason ? new RemoteWorkspaceOperationError(`remote_workspace_repository_failed: stage=acquire ${reason}`) : undefined;
+}
+
 /**
  * The server-built diagnostic for a remote workspace failure, or null when the
  * error text is not one of these redacted forms and must stay off the record.

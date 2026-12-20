@@ -530,7 +530,8 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin", "addition offline",
+    "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
+    "addition offline", "addition missing ref",
     "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
@@ -538,7 +539,8 @@ describe("first save of a new repository workspace", () => {
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
     const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
-    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin" || scenario === "addition offline";
+    const recordFailure = scenario === "addition offline" || scenario === "addition missing ref";
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin" || recordFailure;
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
       : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
@@ -623,7 +625,7 @@ describe("first save of a new repository workspace", () => {
       const [project] = await db.insert(projects).values({ companyId, name: "Later" }).returning();
       await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Later",
         sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: scenario === "authorized tag" ? "release"
-          : missingBranch ? "requested" : "main" });
+          : missingBranch ? "requested" : scenario === "addition missing ref" ? "private-missing-ref" : "main" });
       await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board",
         body: `Also use [@Later](${buildProjectMentionHref(project!.id)}).` });
       const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId, responsibleUserId: null,
@@ -644,7 +646,7 @@ describe("first save of a new repository workspace", () => {
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand, runtimeProvisionCommand });
-    if (scenario === "addition offline") {
+    if (recordFailure) {
       // Let a real local heartbeat execute the recovery during workspace realization.
       // Its setup catch owns the terminal run, event, and bounded retry writes.
       const userId = randomUUID();
@@ -666,13 +668,16 @@ describe("first save of a new repository workspace", () => {
         payload: { issueId: task!.id }, contextSnapshot: { issueId: task!.id, taskId: task!.id } });
       await heartbeat.drainActiveRunExecutions();
       const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
-      const errors = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, wake!.id), eq(heartbeatRunEvents.eventType, "error")));
+      const events = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, wake!.id));
       expect(failed?.error).toContain("Additional repository pending");
-      expect(errors.map(event => event.message)).toContain(failed!.error);
-      expect(JSON.stringify([failed!.error, failed!.resultJson, errors])).not.toMatch(/private-checkout|\.paperclip-repositories|git:\/\/|fatal:|Connection refused/i);
-      expect.soft(failed?.errorCode).toBe("provider_transport_failed");
+      expect(events.filter(event => event.eventType === "error").map(event => event.message)).toContain(failed!.error);
+      const persisted = JSON.stringify([failed!.error, failed!.resultJson, events]);
+      expect(persisted).not.toContain(path.basename(requested.repositories!.at(-1)!.relativePath));
+      expect(persisted).not.toMatch(/private-checkout|private-missing-ref|\.paperclip-repositories|git:\/\/|fatal:|Connection refused|pathspec/i);
+      const offline = scenario === "addition offline";
+      expect.soft(failed?.errorCode).toBe(offline ? "provider_transport_failed" : "setup_failed");
       const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
-      expect(retries.map(row => row.status)).toEqual(["scheduled_retry"]);
+      expect(retries.map(row => row.status)).toEqual(offline ? ["scheduled_retry"] : []);
       return;
     }
     if (scenario === "addition moves pin") {
