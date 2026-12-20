@@ -84,6 +84,8 @@ export interface UpdateAgentOptions {
   expectedConfigurationRevision?: string;
   expectedConfiguration?: Pick<AgentConfigurationRecord, "adapterType" | "adapterConfig" | "runtimeConfig" | "defaultEnvironmentId">;
   recordRevision?: RevisionMetadata;
+  /** Explicit consent to delete saved task sessions when a change resets conversations. */
+  confirmResetConversations?: boolean;
   allowBuiltInAgentMetadata?: boolean;
   allowPendingApprovalConfigUpdate?: boolean;
   /** Instruction writer already classified bytes; managed-path adoption is not new input. */

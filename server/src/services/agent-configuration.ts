@@ -196,11 +196,24 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
+  // A Paperclip Runner model change no longer resets saved conversations: the
+  // run-start freshness path already accepts it when the session pointer survives.
+  // Adapter type, provider and acpxAgent changes still reset them, and now need
+  // explicit confirmation when saved task sessions would be removed.
   const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
+    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent"].some(
       (key) => priorAdapterConfig[key] !== afterConfig[key],
     ));
   if (changedExecution) {
+    const savedSessionCount = await txDb.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
+      .where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)))
+      .then(rows => rows.length);
+    if (savedSessionCount > 0 && !options?.confirmResetConversations) {
+      throw conflict(
+        `This change resets conversations for this agent and would remove ${savedSessionCount} saved task session${savedSessionCount === 1 ? "" : "s"}. Send confirmResetConversations: true to reset them.`,
+        { code: "agent_config_change_resets_conversations", savedSessionCount },
+      );
+    }
     await notifyExternalConversationSettlement(txDb, { companyId: existing.companyId });
     await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
     await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
