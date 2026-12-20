@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { expect, test, type APIRequestContext, type Page } from "@playwright/test";
 import { longChatFixture } from "./agent-chat-fixture";
 
 for (const kind of ["reply", "card"] as const) {
@@ -10,8 +10,8 @@ for (const kind of ["reply", "card"] as const) {
 
 async function checkLateMount(
   kind: "reply" | "card",
-  page: import("@playwright/test").Page,
-  request: import("@playwright/test").APIRequestContext,
+  page: Page,
+  request: APIRequestContext,
   project: string,
 ) {
   const databaseUrl = process.env.PAPERCLIP_CHAT_PERF_DATABASE_URL;

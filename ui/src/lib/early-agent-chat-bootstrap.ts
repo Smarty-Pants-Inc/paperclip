@@ -1,5 +1,6 @@
-import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import type { QueryClient, QueryKey } from "@tanstack/react-query";
+import type { Agent, Issue, IssueRecentComments } from "@paperclipai/shared";
+import { issuesApi } from "@/api/issues";
 import { refKey } from "@/lib/issue-alias-cache";
 import { EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS, type IssueChatBootstrapEntry } from "@/lib/issueChatBootstrapCache";
@@ -204,6 +205,72 @@ export function readAdoptedEarlyAgentChatBootstrap(
     settled: adopted.settledAt !== undefined,
     promise: adopted.promise,
   };
+}
+
+/**
+ * The socket refreshes active queries. A late chat mount can still see the
+ * document's inactive seed, and events before subscription aren't replayed.
+ * Check only that seed's comments and cards, once for both issue aliases.
+ */
+export async function reconcileEarlyAgentChat(
+  client: QueryClient,
+  companyId: string,
+  isCurrentSocket: () => boolean,
+) {
+  const early = adoptedAgentChatBootstrap;
+  if (!early || Date.now() - early.startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return;
+  const payload = early.payload ?? await early.promise;
+  if (!payload?.chat || payload.companyId !== companyId) return;
+  const { chat, bootstrap, userId } = payload;
+  if (bootstrap?.issue?.id !== chat.id || bootstrap.issue.companyId !== companyId) return;
+  const ownsOpening = () => isCurrentSocket() && adoptedAgentChatBootstrap === early &&
+    sessionAccount(client) === userId && agentChatBootstrapOwnerMatches(early, userId);
+  if (!ownsOpening()) return;
+
+  const refs = chat.identifier ? [chat.id, chat.identifier] : [chat.id];
+  const check = async <T>(key: (ref: string) => QueryKey, read: () => Promise<T | undefined>) => {
+    const queries = refs.map(ref => client.getQueryCache().find({ queryKey: key(ref), exact: true }));
+    if (queries.some(query => query?.isActive())) return;
+    const seeds = queries.flatMap(query => {
+      const state = query?.state;
+      return query && state?.data !== undefined && state.dataUpdatedAt === early.startedAt &&
+        !state.isInvalidated && state.fetchStatus === "idle" ? [{ query, state }] : [];
+    });
+    if (!seeds.length) return;
+    try {
+      const result = await read();
+      if (!ownsOpening() || result === undefined) return;
+      for (const { query, state } of seeds) {
+        // Don't resurrect an evicted query or replace a newer read or live update.
+        if (client.getQueryState(query.queryKey) === state) client.setQueryData(query.queryKey, result);
+      }
+    } catch {
+      if (!ownsOpening()) return;
+      // Leave a failed check to the normal mount/focus read, not another bootstrap.
+      for (const { query, state } of seeds) {
+        if (client.getQueryState(query.queryKey) === state) query.invalidate();
+      }
+    }
+  };
+
+  await Promise.all([
+    check<IssueRecentComments>(ref => [...queryKeys.issues.comments(ref), "recent"], async () => {
+      const recent = bootstrap.recentComments;
+      if (!recent) return;
+      const added = await issuesApi.listComments(chat.id, {
+        after: recent.latestCommentId ?? undefined, order: "asc",
+      }, { fresh: true, cache: "no-store" });
+      if (!added.length) return;
+      return {
+        ...recent,
+        oldestCommentId: recent.oldestCommentId ?? recent.comments[0]?.id ?? added[0].id,
+        latestCommentId: added[added.length - 1].id,
+        comments: [...recent.comments, ...added],
+      };
+    }),
+    // Interactions have no cursor: read this one conversation's list.
+    check(queryKeys.issues.interactions, () => issuesApi.listInteractions(chat.id)),
+  ]);
 }
 
 /**
