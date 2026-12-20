@@ -183,14 +183,17 @@ function reusedFinalCoversInput() {
   const opening = sql`stopped.context_snapshot->>'wakeCommentId' = ${id}`;
   const ack = sql`stopped.result_json->'queuedSteeringAcknowledgements'->(${id})`;
   return sql`exists (select 1 from lateral (
-    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id, e.payload#>>'{prpEvent,itemId}' item_id,
+    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id,
       e.payload#>>'{prpEvent,payload,text}' body, e.payload#>'{prpEvent,payload,answers}' answers
     from heartbeat_run_events e where e.company_id = stopped.company_id and e.run_id = stopped.id
       and e.agent_id = stopped.agent_id and e.event_type = 'item.completed'
       and e.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and e.payload#>>'{prpEvent,payload,channel}' = 'final'
       and e.payload#>>'{prpEvent,turnId}' = stopped.result_json#>>'{personStop,interrupt,turnId}'
+      -- A Stop can append its own final after the answer. It cannot replace or prove one.
+      and coalesce(e.payload#>>'{prpEvent,itemId}', '') not like '%:stopped'
+      and btrim(e.payload#>>'{prpEvent,payload,text}') !~ 'Stopped[.]$'
     order by e.seq desc limit 1
-  ) final where coalesce(final.item_id, '') not like '%:stopped' and btrim(final.body) <> ''
+  ) final where btrim(final.body) <> ''
     and strpos(chr(10) || btrim(reply.body) || chr(10), chr(10) || btrim(final.body) || chr(10)) > 0
     and (case when final.answers is null or final.answers = '[]'::jsonb then
       ${opening} and not exists (select 1 from jsonb_each(stopped.result_json->'queuedSteeringAcknowledgements') a
