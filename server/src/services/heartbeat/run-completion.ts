@@ -2182,9 +2182,14 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
           // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
           // refused) saves no pointer: the next run must not try it again.
+          // A refused checkpoint resume is one of them whatever the wake asked for.
           const nativeOpened = (SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
+            || [livenessRun.errorCode, failureErrorCode, nativeTerminalFailureCode].includes(NATIVE_CHECKPOINT_RESUME_REFUSED)
             || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined)
             ? null : openedNativeSession(livenessRun, agent);
+          // That session is this run's own: it is saved only over the stub this run's turns created. The native
+          // executor may have released the task already, so a Reset Sessions or a newer run's row is not replaced.
+          const nativeSessionOnly = nativeOpened !== null && !goalCheckpointSession.current && !previousSessionParams;
           const sessionParams = goalCheckpointSession.current?.params ??
             previousSessionParams ??
             (nativeOpened ? { sessionId: nativeOpened.sessionId } : null);
@@ -2203,6 +2208,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               taskKey,
               ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
                 ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
+              ...(nativeSessionOnly ? { ownedStubOf: { runId: failedRun.id, startedAt: livenessRun.startedAt } } : {}),
               // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
               sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
                 sessionParams,
