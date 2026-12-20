@@ -22,6 +22,7 @@ import type { ToolAccessAudit } from "../audit.js";
 import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import { toConnection } from "../connections/projection.js";
+import { projectedConnectionHeaders } from "../connection-methods.js";
 import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
 import { healthFailureHttpStatus, isCallerAuthorizationFailure, sanitizeHttpFailure, unreachableServerRemediation, UNSUPPORTED_TOOL_CONNECTION_TRANSPORT_MESSAGE, unsupportedToolConnectionTransport } from "./failures.js";
 
@@ -141,13 +142,14 @@ type HealthDependencies = {
   discovery: ToolCatalogDiscovery;
   setupPolicy: ConnectionSetupPolicy;
   resolveCredentialHeaders: ConnectionCredentialAccess["resolveCredentialHeaders"];
+  resolveCredentialHeadersHeldByGrant: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
   refreshManagedGitHubGrantAccess: ReturnType<typeof createGitHubGrantContinuity>["refreshManagedGitHubGrantAccess"];
   ensureRuntimeSlot: ReturnType<typeof createToolRuntimeSlots>["ensureRuntimeSlot"];
   stdioTemplateId(companyId: string, config: Record<string, unknown>): Promise<string>;
 };
 
-export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, discovery, setupPolicy, resolveCredentialHeaders, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
+export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, discovery, setupPolicy, resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
   const { discoverTools, remoteTools, validateAgentMailConnection, validateCogneeConnection } = discovery;
   const { assertConnectorConnectionSetupEnabled } = setupPolicy;
   async function updateConnectionHealth(
@@ -253,7 +255,8 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         || connection.transport === "plugin") {
         // A plugin-served connector is healthy when its tools can be listed
         // and its plugin's worker is running to serve them.
-        await discoverTools(connection, undefined, actor);
+        await discoverTools(connection,
+          restConnectorFor(connection) ? await resolveCredentialHeadersHeldByGrant(connection, actor) : undefined, actor);
         if (connection.transport === "plugin") {
           try {
             await assertPluginConnectionWorker(db, connection);
@@ -279,7 +282,8 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
               })
             : canProbeWithoutAuthorization
               ? {}
-              : undefined;
+              : await resolveCredentialHeadersHeldByGrant(connection, actor)
+                .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers });
         // A health check must reach the server, never a cached tool list.
         await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, { live: true });
       } else if (connection.transport === "local_stdio") {
