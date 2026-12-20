@@ -906,11 +906,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
     });
 
-  it.each(["workspace delivery", "workspace admission", "fresh insert", "operator", "reserved"])(
+  it.each(["workspace delivery", "workspace admission", "fresh insert", "other adjudication", "operator", "prior operator", "reserved"])(
     "cap predecessor decides a successor without a fresh marker: %s", async route => {
       const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(route);
       await release(runId);
-      const allowed = route === "operator" || route === "reserved";
+      const allowed = route === "operator" || route === "prior operator" || route === "reserved";
       if (cap) {
         expect(await due()).toMatchObject({ outcome: "promoted" });
         await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: issueId,
@@ -926,6 +926,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
             runId: cap.id, continuationDelivery: "pending", executionReconciliation: { ...decision,
               actorId: "workspace-recovery", recordedAt: new Date().toISOString() } } }).returning();
         if (route === "operator") await markExecutionReconciliation(db, hold!, decision, userId);
+        if (route === "prior operator" || route === "other adjudication") {
+          // On older records the coordinator marker is run-wide. Only an
+          // adjudication by a board identity on this action has authority.
+          await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: cap.id, phase: "terminal_failure",
+            failureDetail: { replacementDenied: "operator_reconciled" } });
+          if (route === "prior operator") await db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
+            executionReconciliation: { ...decision, actorId: userId, recordedAt: new Date().toISOString() } } })
+            .where(eq(issueRecoveryActions.id, hold!.id));
+        }
         const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
         const payload = { issueId, recoveryActionId: hold!.id };
         const reason = "issue_recovery_action_restored", idempotencyKey = `execution-reconciliation:${hold!.id}`;

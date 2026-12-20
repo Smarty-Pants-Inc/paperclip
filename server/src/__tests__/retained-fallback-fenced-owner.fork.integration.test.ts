@@ -9,6 +9,8 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
 import { readRemoteWorkspaceAuthority } from "../services/remote-workspaces.js";
@@ -169,7 +171,14 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     expect.soft(after.hold.evidence.continuationDelivery).toBe(reserved ? "pending" : "not_requested");
     expect.soft(after.task).toMatchObject(reserved ? { status: "todo" } : { status: "blocked", unblockDescriptor: { owner: "board", action },
       blockedTransitionAt: before.task.blockedTransitionAt, statusVersion: before.task.statusVersion });
-    expect((await ledger(f)).phase === "queued").toBe(reserved);
+    expect.soft((await ledger(f)).phase === "queued").toBe(reserved);
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    expect.soft(successors.map(row => row.status)).toEqual(reserved ? ["queued"] : []);
+    expect(wakes.map(row => row.runId)).toEqual(successors.map(row => row.id));
   });
 
   it.each(["unreserved", "reserved"])("a sibling save settles the same cap attempt: %s", async order => {
