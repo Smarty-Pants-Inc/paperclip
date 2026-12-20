@@ -4,7 +4,7 @@ import base from "../issue-detail/playwright.config";
 export default defineConfig({
   ...base,
   testDir: ".",
-  testMatch: "agent-chat-startup.spec.ts",
+  testMatch: ["agent-chat-startup.spec.ts", "agent-chat-late-reply.fork.spec.ts"],
   timeout: 60_000,
   workers: 1,
   use: { ...base.use, serviceWorkers: "block" },
