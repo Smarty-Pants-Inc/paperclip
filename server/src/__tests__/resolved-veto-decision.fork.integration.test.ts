@@ -156,7 +156,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     return { ...scope, actionId, agentId, userId, sender, commentId, runId, attemptId, readAction, heartbeat, submit, intent, peer, wakes, runs, approve, sweep, cards };
   }
 
-  function board(f: Awaited<ReturnType<typeof fixture>>) {
+  function board(f: { companyId: string; userId: string }) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -318,6 +318,82 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
+  function stopRun(userId: string, runId: string) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId }; next(); });
+    app.use("/api", agentRoutes(h.db));
+    app.use(errorHandler);
+    return request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).expect(200);
+  }
+
+  it.each(["preselected Resume", "later drain", "ordinary Resume"])(
+    "a paused message needs a new Send if another person adopted it and pressed Stop: %s", async order => {
+      const { companyId, workerId: agentId } = await h.seedCompany();
+      const a = randomUUID(), b = randomUUID(), now = new Date();
+      for (const id of [a, b]) {
+        await h.db.insert(authUsers).values({ id, name: "Board", email: `${id}@example.test`, createdAt: now, updatedAt: now });
+        await h.db.insert(companyMemberships).values({ companyId, principalId: id, principalType: "user", status: "active", membershipRole: "owner" });
+      }
+      await h.db.update(agents).set({ status: "paused", adapterType: "process", adapterConfig: { command: process.execPath,
+        args: ["-e", "console.log('continued')"], cwd: process.cwd() }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, agentId));
+      const issueId = await h.insertIssue({ companyId, assigneeAgentId: agentId, responsibleUserId: b,
+        identifier: "ATN-1", title: "Finish the task", status: "in_progress" });
+      // Pause saves new input for a task with an existing execution history.
+      const previous = randomUUID();
+      await h.db.insert(heartbeatRuns).values({ id: previous, companyId, agentId, issueId, invocationSource: "assignment",
+        status: "succeeded", startedAt: now, finishedAt: now, contextSnapshot: { issueId } });
+      const heartbeat = heartbeatService(h.db);
+      const send = async (userId: string, body: string): Promise<string> => (await board({ companyId, userId })
+        .post(`/api/issues/${issueId}/comments`).send({ body }).expect(201)).body.id;
+      const receipt = async () => (await h.db.select().from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.requestedByActorId, a))))[0]!;
+      const runs = () => h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, previous)));
+      closeProcessRunAdmission();
+      try {
+        const first = await send(a, "Please check the figures.");
+        await waitForReal(async () => expect(await receipt()).toMatchObject({ status: "deferred_issue_execution",
+          payload: { commentId: first, executionWait: { trigger: "pause_lifted" } } }));
+        await h.db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+        // Resume selects before admission takes the issue lock. Keep that snapshot across the intervening Send and Stop.
+        const saved = await receipt();
+        const drain = () => heartbeat.resumeDeferredExecutionReceipts({ companyId, onError: e => { throw e; } });
+        if (order === "ordinary Resume") {
+          await drain();
+          expect(await runs()).toMatchObject([{ status: "queued", contextSnapshot: { wakeCommentIds: [first] } }]);
+          return;
+        }
+        const withdrawn = await send(b, "Hold on.");
+        await waitForReal(async () => expect(await receipt()).toMatchObject({ status: "coalesced" }));
+        const [turn] = await runs();
+        expect(turn!.contextSnapshot?.wakeCommentIds).toEqual([first, withdrawn]);
+        await stopRun(b, turn!.id);
+        expect(await receipt()).toMatchObject({ id: saved.id, status: "deferred_issue_execution", runId: null,
+          payload: { preDispatchInputOnly: true, preDispatchSourceRunId: turn!.id } });
+        if (order === "preselected Resume") {
+          const { executionWait: _wait, _paperclipWakeContext: context, ...payload } = saved.payload!;
+          await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+            payload, contextSnapshot: context as Record<string, unknown>, requestedByActorType: "user", requestedByActorId: a,
+            executionWaitRequestId: saved.id });
+          expect(await runs()).toHaveLength(1);
+        }
+        await drain();
+        expect(await runs()).toMatchObject([{ status: "cancelled", resultJson: { personStop: { returned: [withdrawn] } } }]);
+        expect(await receipt()).toMatchObject({ id: saved.id, requestedByActorId: a, status: "deferred_issue_execution", runId: null });
+        const next = await send(b, "Go ahead now.");
+        await waitForReal(async () => expect(await receipt()).toMatchObject({ status: "coalesced" }));
+        const fresh = (await runs()).find(r => r.id !== turn!.id)!;
+        expect(fresh.contextSnapshot?.wakeCommentIds).toEqual([first, next]);
+        resetProcessRunAdmissionForTests();
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        await drain();
+        expect(await deliveredQueuedCommentIds(h.db, { companyId, issueId, agentId, commentIds: [first, withdrawn, next] })).toEqual(new Set([first, next]));
+        const openings = (await runs()).flatMap(t => (t.contextSnapshot?.paperclipWake as { comments?: { id: string }[] })?.comments ?? []);
+        expect(openings.filter(c => c.id === first)).toHaveLength(1);
+      } finally { resetProcessRunAdmissionForTests(); }
+    });
+
   it.each(["message", "Retry", "file evidence then Continue", "person only", "already received", "system cancellation", "two peers", "repeat Stop", "peer joins queued run"])(
     "Stop before the first turn preserves each other author's input once: %s", async route => {
       const files = route === "Retry" || route === "file evidence then Continue";
@@ -387,12 +463,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
               wakeCommentIds: [f.commentId] }, invocationSource: "assignment" });
           expect(await deliveredQueuedCommentIds(h.db, { ...f, commentIds: [f.commentId] })).toEqual(new Set([f.commentId]));
         }
-        const app = express();
-        app.use(express.json());
-        app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.userId }; next(); });
-        app.use("/api", agentRoutes(h.db));
-        app.use(errorHandler);
-        const stop = () => request(app).post(`/api/heartbeat-runs/${turn!.id}/cancel`).send({}).expect(200);
+        const stop = () => stopRun(f.userId, turn!.id);
         await stop();
         if (route === "repeat Stop") await stop();
         await f.sweep(true);
