@@ -5,7 +5,8 @@ import { describeMaintenanceDatabase, maintenanceTest } from "./helpers/maintena
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
 import { startMaintenanceServer } from "./helpers/maintenance/server-harness.js";
 
-// Two real servers. The request process cannot start runs. The first controller pass
+// test-budget:allow-standalone-db: isolate two real server boots and their controller leases.
+// The request process cannot start runs. The first controller pass
 // has an empty run queue, but a paused agent's saved messages to reconcile.
 describeMaintenanceDatabase("queued dispatch during controller startup", () => {
   beforeAll(prepareMaintenanceRuntime, 150_000);
@@ -36,7 +37,7 @@ describeMaintenanceDatabase("queued dispatch during controller startup", () => {
         createdAt: finished, startedAt: finished, finishedAt: finished, updatedAt: finished });
       const saved = new Date(Date.now() - 60_000);
       const ids = Array.from({ length: 600 }, () => randomUUID());
-      await db.insert(issueComments).values(ids.map(id => ({ companyId, issueId: oldIssue, id, authorType: "user",
+      await db.insert(issueComments).values(ids.map(id => ({ companyId, issueId: oldIssue, id, authorType: "user" as const,
         authorUserId: user, body: "Saved while paused", createdAt: saved, updatedAt: saved })));
       await db.insert(agentWakeupRequests).values(ids.map(commentId => ({
         companyId, agentId: paused, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
@@ -55,12 +56,13 @@ describeMaintenanceDatabase("queued dispatch during controller startup", () => {
       await expect.poll(async () => {
         const [row] = await db.$client`select exists (select 1 from controller_instances
           where dispatching_at <= clock_timestamp() - interval '2 seconds' and dispatch_lease_expires_at > clock_timestamp())
-          and exists (select 1 from agent_wakeup_requests where agent_id = ${paused} and updated_at > ${saved.toISOString()}::timestamptz) as ready`;
+          and exists (select 1 from agent_wakeup_requests where company_id = ${companyId} and agent_id = ${paused}
+            and updated_at > ${saved.toISOString()}::timestamptz) as ready`;
         return row?.ready;
       }, { timeout: 15_000 }).toBe(true);
       const runs = async () => [...await db.$client`select r.status, r.started_at is not null as claimed,
           extract(epoch from r.started_at - r.created_at) < 5 as timely, w.payload->>'commentId' as comment
-        from heartbeat_runs r join agent_wakeup_requests w on w.id = r.wakeup_request_id
+        from heartbeat_runs r join agent_wakeup_requests w on w.company_id = r.company_id and w.id = r.wakeup_request_id
         where r.company_id = ${companyId} and r.issue_id = ${fresh}`];
       expect(await runs()).toEqual([]);
       const comment = await api.api<{ id: string }>("POST", `/issues/${fresh}/comments`, { body: "Start now" });
