@@ -1,4 +1,4 @@
-import { and, desc, eq, exists, inArray, ne, notExists, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db } from "@paperclipai/db";
 import { nativeCancelledTerminalCondition } from "./native-accepted-outcome.js";
 import { HELD_RECOVERY_BOUND_MS } from "../held-recovery-stop-at.js";
@@ -131,6 +131,13 @@ export function systemHeldProviderCrashCondition() {
     eq(issueRecoveryActions.status, "active"), eq(issueRecoveryActions.kind, "active_run_watchdog"))!;
 }
 
+// Neither the failure code nor the recovery mode alone implies a system wait.
+const INTERRUPTION = "native_session_interrupted";
+const AMBIGUOUS = "ambiguous_state";
+export function isAmbiguousNativeInterruption(cause: string, recoveryMode: unknown) {
+  return cause === INTERRUPTION && recoveryMode === AMBIGUOUS;
+}
+
 /**
  * The fallback's own longest wait: saved-work recovery that is still advancing keeps this window before the fresh
  * continuation gives up. A shorter bound would ask a person to act while the system may still rescue the work.
@@ -143,10 +150,17 @@ export const NATIVE_TERMINAL_HOLD_HANDOFF_MS = HELD_RECOVERY_BOUND_MS;
  */
 export function systemHeldNativeTerminalHoldCondition() {
   return and(
-    eq(issueRecoveryActions.status, "active"),
     eq(issueRecoveryActions.ownerType, "system"),
     eq(issueRecoveryActions.kind, "active_run_watchdog"),
-    inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES),
+    or(
+      and(eq(issueRecoveryActions.status, "active"), inArray(issueRecoveryActions.cause, NATIVE_HANDOFF_CAUSES)),
+      // A third attempt can escalate the same interruption after two retryable bootstrap failures.
+      and(
+        inArray(issueRecoveryActions.status, ["active", "escalated"]),
+        eq(issueRecoveryActions.cause, INTERRUPTION),
+        sql`${issueRecoveryActions.evidence}->>'recoveryMode' = ${AMBIGUOUS}`,
+      ),
+    ),
     sql`not (${issueRecoveryActions.evidence} ? 'systemRecovery')`,
   )!;
 }
