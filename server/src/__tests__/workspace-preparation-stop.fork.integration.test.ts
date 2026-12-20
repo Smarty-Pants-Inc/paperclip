@@ -1,12 +1,17 @@
 import { randomUUID } from "node:crypto";
+import { mkdtemp } from "node:fs/promises";
+import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, environmentLeases, environments, executionWorkspaces,
+  heartbeatRuns, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { prepareSandboxStopAndRetain } from "../services/sandbox-stop-and-retain.js";
 import { withIndependentWorkspaceSourceLocks } from "../services/workspace-source-lock.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
@@ -58,11 +63,49 @@ describeAttentionEmbeddedPostgres("workspace preparation waiting for a source", 
     });
   }
 
-  it("a board Stop before native selection frees the waiting backend within 2 s, before the holder releases", async () => {
+  async function pendingStop(source: { id: string; companyId: string }, agentId: string) {
+    const { db } = h;
+    const { companyId, id: issueId } = source;
+    const [env] = await db.insert(environments).values({ name: randomUUID(), driver: "sandbox",
+      config: { provider: "directory-lease", reuseLease: true } }).returning();
+    await db.update(agents).set({ defaultEnvironmentId: env!.id }).where(eq(agents.id, agentId));
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId, sourceIssueId: issueId,
+      name: "Source", mode: "shared_workspace", strategyType: "project_primary",
+      cwd: await mkdtemp(join(process.env.PAPERCLIP_HOME!, "source-")) }).returning();
+    await db.update(issues).set({ executionWorkspaceId: workspace!.id, executionWorkspacePreference: "reuse_existing",
+      executionWorkspaceSettings: { mode: "shared_workspace" } }).where(eq(issues.id, issueId));
+    const [prior] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, scopeKind: "issue",
+      status: "succeeded", finishedAt: new Date() }).returning();
+    const [lease] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: prior!.id,
+      environmentId: env!.id, executionWorkspaceId: workspace!.id, provider: "directory-lease", providerLeaseId: randomUUID(),
+      leasePolicy: "reuse_by_environment", metadata: { agentId, pluginId: randomUUID(), driver: "sandbox" } }).returning();
+    await prepareSandboxStopAndRetain(db, lease!);
+    const runtime = environmentRuntimeService(db);
+    const claim = await runtime.claimPredecessorStopOnly({ companyId, leaseId: lease!.id, heartbeatRunId: prior!.id });
+    expect(claim).not.toBeNull();
+    return async (phase: string) => {
+      if (phase === "claim") await runtime.abandonClaimedStopOnly(claim!);
+      else await db.update(environmentLeases).set({ status: "released", metadata: lease!.metadata })
+        .where(eq(environmentLeases.id, lease!.id));
+    };
+  }
+
+  it.each(["initial", "claim", "resume"] as const)("a board Stop during the %s wait frees the backend within 2 s", async phase => {
     const { app, heartbeat, start, source, workerId } = await setup(true);
+    let read!: Awaited<ReturnType<typeof start>>;
     try {
+      const endAttempt = phase === "initial" ? null : await pendingStop(source, workerId);
+      if (endAttempt) {
+        // Let preparation take the first lock. It releases it to observe the prior run's pending stop.
+        await withHeldSource(source, async waiter => {
+          read = await start(workerId, source.id);
+          await expect.poll(waiter, { timeout: 10_000 }).not.toBeNull();
+        });
+      }
       await withHeldSource(source, async waiter => {
-        const read = await start(workerId, source.id);
+        // Both a missed stop and a released lease require preparation to take a fresh source lock.
+        if (endAttempt) await endAttempt(phase);
+        else read = await start(workerId, source.id);
         await expect.poll(waiter, { timeout: 10_000 }).not.toBeNull();
         const pid = await waiter();
         expect(pid).not.toBeNull();
