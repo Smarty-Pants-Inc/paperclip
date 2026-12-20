@@ -1366,9 +1366,9 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
   // The person dismisses the card while it still waits (another tab can still cancel or withdraw it): the held messages come back on the
   // dismissal's own wake, which carries no close (a dismissal has none). Then the person cancels or withdraws it. That close gives nothing back
   // (nothing is left held), so the agent's wake for it is the close's own: an earlier restoration must not stand in for it.
-  it.each(["cancel", "withdraw"] as const)(
-    "the person dismisses the waiting card, then the card is closed by a %s: the messages come back once, and the close reaches the agent once",
-    async how => {
+  it.each([["cancel", false], ["withdraw", false], ["cancel", true], ["withdraw", true]] as const)(
+    "the person dismisses the waiting card, then the card is closed by a %s (a later run live: %s): the messages come back once, and the close reaches the agent once",
+    async (how, laterLive) => {
     const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
     await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
     await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
@@ -1378,6 +1378,12 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       next();
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))), errorHandler);
+    if (laterLive) {
+      // A later run of the chat holds it, so what comes back waits behind that run.
+      const [later] = await db.insert(heartbeatRuns).values({ companyId: settled.companyId, agentId: settled.agentId, nativeIssueId: settled.issueId,
+        status: "running", invocationSource: "on_demand", startedAt: new Date(), contextSnapshot: { issueId: settled.issueId } }).returning();
+      await db.update(issues).set({ executionRunId: later!.id, executionLockedAt: new Date() }).where(eq(issues.id, settled.issueId));
+    }
     await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/dismiss`).send({}).expect(200);
     const wakes = async () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId));
     const carrying = (id: string) => (row: { payload: unknown }) => queuedCommentIdsFromWakePayload(row.payload).includes(id);
