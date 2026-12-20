@@ -135,10 +135,28 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               -- own reply from before the first ACK, unless that reply has its own exact attribution.
               when answer_run.context_snapshot->>'wakeCommentId' = person.id::text
                 and answer_run.agent_id = issues.conversation_agent_id and reply.author_agent_id = answer_run.agent_id
-                and reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
+                and (reply.created_at < (select min(coalesce((ack.value->>'acknowledgedAt')::timestamptz, '-infinity'::timestamptz))
                   from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
                   where ack.value->>'status' = 'acknowledged')
+                  -- A presented final is saved when the run ends, after any ACK. By the run's own events, the final
+                  -- it presents was written before any steered message entered the turn: the opening's own reply.
+                  or (answer_run.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
+                    and answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text
+                    and exists (select 1 from heartbeat_run_events final_event
+                      where final_event.company_id = answer_run.company_id and final_event.run_id = answer_run.id
+                        and final_event.source_event_id = answer_run.result_json#>>'{presentationDecision,sourceEventId}'
+                        and final_event.event_type = 'item.completed'
+                        and final_event.payload#>>'{prpEvent,payload,kind}' = 'agentMessage'
+                        and final_event.payload#>>'{prpEvent,payload,channel}' = 'final'
+                        and not exists (select 1 from heartbeat_run_events entered
+                          cross join lateral jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
+                            then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) steered
+                          where entered.company_id = answer_run.company_id and entered.run_id = answer_run.id
+                            and entered.seq < final_event.seq and entered.event_type = 'item.started'
+                            and entered.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+                            and steered.value->>'status' = 'acknowledged'
+                            and entered.payload#>>'{prpEvent,itemId}' like '%:input:' || steered.key))))
                 and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'continuousReplies') = 'object'
                     then answer_run.result_json->'continuousReplies' else '{}'::jsonb end) receipt
                   where receipt.value->>'commentId' = reply.id::text) then true
@@ -149,11 +167,14 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
               else ((not coalesce(answer_run.result_json ? 'presentationDecision', false)
                 or answer_run.result_json#>>'{presentationDecision,commentId}' = reply.id::text)
                 -- A reply after a steer cannot be credited to every message that run received.
-                -- An opening already answered before the steer keeps its original credit.
+                -- An opening already answered before the steer keeps its original credit. So does a message the run
+                -- carried in (an earlier turn's input it was handed, carriedQuestionCommentIds).
                 and not exists (select 1 from jsonb_each(case when jsonb_typeof(answer_run.result_json->'queuedSteeringAcknowledgements') = 'object'
                     then answer_run.result_json->'queuedSteeringAcknowledgements' else '{}'::jsonb end) ack
                   where ack.value->>'status' = 'acknowledged' and (ack.key = person.id::text
-                    or (answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                    or ((answer_run.context_snapshot->>'wakeCommentId' = person.id::text
+                        or coalesce(jsonb_typeof(answer_run.context_snapshot->'carriedQuestionCommentIds') = 'array'
+                          and answer_run.context_snapshot->'carriedQuestionCommentIds' ? person.id::text, false))
                       and coalesce(reply.created_at > (ack.value->>'acknowledgedAt')::timestamptz, true)))
                   and not ${steeredReplyCoversSql({ companyId: sql`answer_run.company_id`, issueId: sql`person.issue_id`,
                     runId: sql`answer_run.id`, agentId: sql`issues.conversation_agent_id`, commentId: sql`ack.key`,
