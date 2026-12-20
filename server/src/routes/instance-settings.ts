@@ -32,7 +32,8 @@ import {
 } from "../services/index.js";
 import { environmentService } from "../services/environments.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
-import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertBoardOrgAccess, assertInstanceAdmin, getActorInfo } from "./authz.js";
+import { keptStorageReport } from "../services/tool-access/connections/kept-storage.js";
 
 function sameJsonValue(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -148,6 +149,13 @@ export function instanceSettingsRoutes(
   router.get("/instance/settings", async (req, res) => {
     assertBoardOrgAccess(req);
     res.json(await svc.get());
+  });
+
+  // What stays in storage while connection content deletion is off, and its limit (kept-storage.ts).
+  router.get("/instance/kept-storage", async (req, res) => {
+    assertInstanceAdmin(req);
+    res.set("Cache-Control", "no-store");
+    res.json(await keptStorageReport(db));
   });
 
   router.patch(
