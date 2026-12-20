@@ -977,9 +977,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
     });
 
-  async function passOverAndSweep(worker: string, issueId: string, queuedId: string) {
+  async function passOverAndSweep(worker: string, issueId: string, queuedId: string, sourceId?: string) {
     // The oldest queued run was passed over by five non-person starts after aging.
     const ago = (ms: number) => new Date(Date.now() - ms);
+    if (sourceId) {
+      await db.update(issues).set({ createdByUserId: null, createdByAgentId: agentId }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ createdAt: ago(7_300_000), finishedAt: ago(7_200_000) }).where(eq(heartbeatRuns.id, sourceId));
+    }
     await db.update(heartbeatRuns).set({ createdAt: ago(6_000_000) }).where(eq(heartbeatRuns.id, queuedId));
     await db.insert(heartbeatRuns).values(Array.from({ length: 5 }, () => ({ companyId, agentId: worker, status: "succeeded",
       createdAt: ago(40_000), startedAt: ago(30_000), finishedAt: ago(20_000), contextSnapshot: {} })));
@@ -1009,12 +1013,9 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await release(runId);
     if (cap) {
       expect(await due()).toMatchObject({ outcome: "promoted" });
-      await db.update(issues).set({ createdByUserId: null, createdByAgentId: agentId }).where(eq(issues.id, issueId));
-      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 7_300_000), finishedAt: new Date(Date.now() - 7_200_000) })
-        .where(eq(heartbeatRuns.id, runId));
       if (order === "reserved") await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } })
         .where(eq(heartbeatRuns.id, cap.id));
-      const outcome = await passOverAndSweep(worker, issueId, cap.id);
+      const outcome = await passOverAndSweep(worker, issueId, cap.id, runId);
       const replacements = (await runs()).filter(r => r.id !== runId && r.id !== cap.id);
       if (order === "reserved") {
         expect(outcome).toBe("replaced_stalled_run");
@@ -1043,14 +1044,12 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await release(runId);
     if (cap && !later) {
       expect(await due()).toMatchObject({ outcome: "promoted" });
-      await db.update(issues).set({ createdByUserId: null, createdByAgentId: agentId }).where(eq(issues.id, issueId));
-      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 7_300_000), finishedAt: new Date(Date.now() - 7_200_000) })
-        .where(eq(heartbeatRuns.id, runId));
-      expect(await passOverAndSweep(worker, issueId, cap.id)).toBe("enqueue_refused");
+      expect(await passOverAndSweep(worker, issueId, cap.id, runId)).toBe("enqueue_refused");
     }
     const [blocked] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(blocked).toMatchObject({ status: "blocked", assigneeAgentId: worker, executionRunId: null, checkoutRunId: null,
       unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+    expect.soft(blocked!.statusVersion).toBe(1);
     expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeGreaterThanOrEqual(decision!.createdAt.getTime());
     expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeLessThanOrEqual(decision!.appliedAt!.getTime());
     expect.soft(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId),
