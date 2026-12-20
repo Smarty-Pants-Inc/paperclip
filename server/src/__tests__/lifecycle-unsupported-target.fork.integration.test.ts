@@ -4,14 +4,13 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, companies, createDb, type Db } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
 // A lifecycle operation on a paused process agent that is verifying fails with
 // environment_target_unsupported because its target can never accept that
-// harness. Each failed lease must not be re-leased forever: three 10-minute
-// worker cycles today record attempts 1, 2, 3.
+// harness. A later sweep must wait for a configuration change or Retry now.
 (support.supported ? describe : describe.skip)("an unsupported verification target stops being re-leased", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
@@ -54,6 +53,18 @@ const support = await getEmbeddedPostgresTestSupport();
       attempts.push((await current()).lifecycleOperation?.attempts ?? 0);
     }
     expect(attempts[0], "the first worker cycle claims and attempts the verifying op").toBe(1);
-    expect(attempts.at(-1), `attempts after three 10-minute cycles: ${attempts.join(",")}`).toBeLessThanOrEqual(1);
+    expect(attempts.at(-1), `attempts after three cycles: ${attempts.join(",")}`).toBeLessThanOrEqual(1);
+    const held = await current();
+    expect(held.lifecycleOperation).toMatchObject({ retryRequired: true, environmentCheck: "environment_target_unsupported" });
+    expect(held.lifecycleOperation).not.toHaveProperty("retryAt");
+    expect(held.lifecycleError).toContain("does not allow this agent's harness");
+    expect(held.lifecycleError).toContain("Automatic verification is paused. Update Configuration or choose Retry now.");
+    expect(held.lifecycleError).not.toContain("will retry automatically");
+
+    await createAgentLifecycle(db).retry(agent!.id);
+    const retried = await current();
+    expect(retried.lifecycleError).toBeNull();
+    expect(retried.lifecycleOperation).not.toHaveProperty("retryRequired");
+    expect(retried.lifecycleOperation).not.toHaveProperty("environmentCheck");
   }, 120_000);
 });
