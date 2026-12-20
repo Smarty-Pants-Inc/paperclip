@@ -109,6 +109,7 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
     expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/provider refused the task.s text.*change .*text or .*model.*fresh session/i);
     expect(task!.unblockDescriptor?.action ?? "").not.toMatch(/retry/i);
     const feed = await attentionService(db).list(companyId, { userId, view: "all" });
-    expect(feed.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention")).toHaveLength(1);
+    expect(feed.items.filter(item => item.subject.id === issueId && item.sourceKind === "blocker_attention" &&
+      item.dedupKey.startsWith("blocked-owner:"))).toMatchObject([{ whyNow: task!.unblockDescriptor?.action }]);
   });
 });
