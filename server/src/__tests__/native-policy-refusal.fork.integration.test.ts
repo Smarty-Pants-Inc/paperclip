@@ -11,6 +11,7 @@ import { admitPersonStop } from "../services/native-runtime/native-person-stop-d
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
+import type { PrpEvent } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 
@@ -33,7 +34,9 @@ const failures = {
 
 describeEmbeddedPostgres("a provider refused the first task turn", () => {
   const fixture = nativeRestartFixture();
-  it.each(["policy", "ordinary", "overload", "model", "other turn", "new owner", "board block", "Stop"] as const)("commits one decision: %s", async scenario => {
+  const continues = ["after output", "second call", "after tool", "after text", "reasoning", "usage report", "incomplete usage",
+    "ordinary", "overload", "other turn"] as const;
+  it.each(["policy", "zero output", "earlier turn", ...continues, "model", "new owner", "board block", "Stop"] as const)("commits one decision: %s", async scenario => {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const { db, issueId, runId, native, preparedProfile } = await fixture.seedRun(randomUUID());
     const userId = randomUUID();
@@ -56,13 +59,40 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() });
     await port.openRun({ identity, backendKind: "runner", sourceInstanceId });
     const error = scenario === "ordinary" || scenario === "overload" || scenario === "model" ? failures[scenario] : failures.policy;
-    for (const sourceSeq of [1, 2]) {
+    let sourceSeq = 0;
+    const append = async (eventType: PrpEvent["eventType"], payload: Record<string, unknown>,
+      eventTurn = scenario === "other turn" ? "other" : turnId) => {
+      sourceSeq++;
       expect((await port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", sourceInstanceId,
-        runId, normalizedSessionId: sessionId, turnId: scenario === "other turn" ? "other" : turnId,
+        runId, normalizedSessionId: sessionId, turnId: eventTurn, eventType, payload,
         sourceSeq, sourceEventId: `${sourceInstanceId}:${runId}:${sourceSeq}`, priority: 0, emittedAt: new Date().toISOString(),
-        eventType: sourceSeq === 1 ? "turn.started" : "turn.failed", payload: sourceSeq === 1 ? {} : { status: "failed", error },
       })).disposition).toBe("committed");
+    };
+    // The proxy reports totals so far in this turn, not the last call's tokens.
+    const usage = (requests: number, outputTokens: number, eventTurn = turnId) => {
+      const runDelta = { requests, inputTokens: 128 * requests, outputTokens, cacheReadTokens: 0, cacheWriteTokens: 0,
+        activeSeconds: 0, providerCostUsd: 0 };
+      if (scenario === "usage report") return append("usage.reported", { provider: "pi_rpc", model: "fixture/model", cumulative: runDelta, runDelta, runDeltaAvailable: true }, eventTurn);
+      return append("item.completed", { kind: "usage", usage: { total: runDelta, runDelta, runDeltaComplete: scenario !== "incomplete usage" } }, eventTurn);
+    };
+    if (scenario === "earlier turn") {
+      await append("turn.started", {}, "earlier");
+      await usage(1, 12, "earlier");
+      await append("turn.completed", {}, "earlier");
     }
+    await append("turn.started", {});
+    if (scenario === "after output" || scenario === "usage report") await usage(1, 5_246);
+    if (scenario === "zero output" || scenario === "incomplete usage") await usage(1, 0);
+    if (scenario === "second call") await usage(2, 0);
+    if (scenario === "reasoning") await append("item.delta", { kind: "reasoning", channel: "summary", text: "Checking" });
+    if (scenario === "after text") await append("item.completed", { kind: "agentMessage", text: "Started the report.", channel: "progress" });
+    if (scenario === "after tool") {
+      const tool = { schema: "paperclip.tool.execution.v1", executionId: randomUUID(), transport: "builtin", operation: "read", name: "read",
+        output: null, outputBytes: 0, outputTruncated: false, outputDigest: null };
+      await append("tool.execution.started", { ...tool, status: "running" });
+      await append("tool.execution.completed", { ...tool, status: "completed" });
+    }
+    await append("turn.failed", { status: "failed", error });
     await port.completeRun({ turnId, callerResultId: randomUUID(), result: { ...CONTROL_PLANE_CONFORMANCE_RESULT,
       reportedWorkDisposition: "needs_review", summary: "The first turn failed.", evidence: [], verification: [], attentionRequests: [],
       completionClaim: { contractRevision: native.completionContract.revision, objectiveSatisfied: false,
@@ -87,10 +117,15 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
     const retries = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.idempotencyKey, `native-status:${decision.id}:retry`)));
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-    if (["ordinary", "overload", "other turn"].includes(scenario)) {
+    if (continues.some(name => name === scenario)) {
       expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
       expect(retries).toHaveLength(1);
       expect(task!.status).toBe("in_progress");
+      if (scenario === "after output") {
+        expect(retries[0]?.payload).toMatchObject({ retryCause: "native_run_failed" });
+        const [blocked] = await db.update(issues).set({ status: "blocked", unblockDescriptor: board }).where(eq(issues.id, issueId)).returning();
+        expect(await taskInterruptionPresentation(db, blocked!)).toMatchObject({ canRetry: true });
+      }
       return;
     }
     expect.soft(retries.map(row => row.reason)).toEqual([]);
