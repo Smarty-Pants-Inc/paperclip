@@ -42,6 +42,21 @@ export async function replayAdmission(tx: Db, task: Task, agentId: string, sourc
   return { ...replayTurn(task), sourceRunId, kind: "comment", wait: { reason: "replay_continuation" } } satisfies Omit<SavedDecision, "wakeId">;
 }
 
+/** A newer decision can win after admission but before the provider handoff.
+ * Return only the passive inputs of the cancelled turn, never its authority. */
+export async function returnReplayInputs(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, now: Date) {
+  const actionId = run.contextSnapshot?.recoveryActionId;
+  if (typeof actionId !== "string" || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null,
+    updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{replayInputOnlyAt}', to_jsonb(${now.getTime()}::bigint))`,
+  }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`,
+    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb and ${agentWakeupRequests.payload} ? 'replayInputOnlyAt'`));
+  return null;
+}
+
 /** The exact hold's inputs may ride an admitted turn but never start one.
  * Fence at the decision, before a repair or a later invalidation can open
  * either the ordinary release drain or the settled-hold resumer. */

@@ -53,6 +53,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
+import { returnReplayInputs } from "../../../services/replay-held-obligation.js";
 import { restoreSavedReceipt, savedDecision, savedReceiptCurrent, savedRunCurrent } from "../../../services/saved-receipt-authority.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
@@ -1356,7 +1357,8 @@ export function createPostgresRunDispatchAdapter(
 
       // A recovery turn borrows the saved-input fence, not the right to
       // turn its own system request into a deferred person message.
-      const restored = savedDecision(row)?.wait?.reason === "replay_continuation" ? null : await restoreSavedReceipt(tx, row, now);
+      const restored = savedDecision(row)?.wait?.reason === "replay_continuation"
+        ? await returnReplayInputs(tx, row, issueId, now) : await restoreSavedReceipt(tx, row, now);
       if (restored) {
         await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));
