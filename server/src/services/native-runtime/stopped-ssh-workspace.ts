@@ -15,10 +15,30 @@ import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 
 // A detached tool can outlive Runner. Inspect from outside the task directory;
 // never return process data to the controller. An incomplete view is not proof.
+// Only this check's own ancestors may live under the owner's account: any other
+// live process could open, write and close a task file between two samples.
+// The digest covers each saved entry's identity, size, mode and change times.
 const CHECK_DIRECTORY = String.raw`
 const fs = require('node:fs');
 const root = process.argv[1];
 function busy() { process.exit(1); }
+function files() {
+  const digest = require('node:crypto').createHash('sha256');
+  const add = (path, s) => digest.update(JSON.stringify([path, s.dev, s.ino, s.mode, s.nlink, s.uid, s.gid, s.size,
+    s.mtimeNs, s.ctimeNs].map(String)) + '\n');
+  add('', fs.lstatSync(root, { bigint: true }));
+  const walk = relative => {
+    for (const name of fs.readdirSync(relative ? root + '/' + relative : root).sort()) {
+      const path = relative ? relative + '/' + name : name;
+      if (path === '.paperclip-runtime') continue;
+      const s = fs.lstatSync(root + '/' + path, { bigint: true });
+      add(path, s);
+      if (s.isDirectory()) walk(path);
+    }
+  };
+  walk('');
+  return digest.digest('hex');
+}
 function inspect() {
   if (process.platform !== 'linux' || root === '/' || fs.realpathSync(root) !== root ||
       !fs.statSync(root).isDirectory() || !fs.existsSync('/proc/self/fd') ||
@@ -27,9 +47,20 @@ function inspect() {
         return mount === '/proc' && type === 'proc' && !options.includes('hidepid');
       })) busy();
   const inside = name => name === root || name.startsWith(root + '/');
+  const owners = new Set([fs.statSync(root).uid, process.getuid()]);
+  const chain = new Set();
+  for (let pid = process.pid; pid > 0 && !chain.has(pid);) {
+    chain.add(pid);
+    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    pid = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+  }
   for (const pid of fs.readdirSync('/proc').filter(p => /^\d+$/.test(p))) {
     const dir = '/proc/' + pid;
     try {
+      const status = fs.readFileSync(dir + '/status', 'utf8');
+      if (/^State:\s+[ZX]/m.test(status)) continue;
+      const ids = (/^Uid:\s+(.*)$/m.exec(status)?.[1] ?? '').trim().split(/\s+/);
+      if (ids.length !== 4 || !chain.has(Number(pid)) && ids.some(id => owners.has(Number(id)))) busy();
       if (inside(fs.readlinkSync(dir + '/cwd'))) busy();
       for (const fd of fs.readdirSync(dir + '/fd')) {
         try { if (inside(fs.readlinkSync(dir + '/fd/' + fd))) busy(); }
@@ -47,7 +78,7 @@ function inspect() {
       catch (again) { if (again.code !== 'ENOENT' && again.code !== 'ESRCH') busy(); }
     }
   }
-  process.stdout.write('quiet');
+  process.stdout.write('quiet ' + files());
 }
 try { inspect(); } catch { busy(); }`;
 
@@ -214,14 +245,17 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
       const runner = createNativeSshCommandRunner({ spec: target.spec, defaultCwd: "/" });
       const stateDirectory = posix.join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
         createHash("sha256").update(nativeSessionId).digest("hex"), "runner");
+      // The second check must see the same files as the first: nothing changed them around the capture.
+      let firstFiles: string | undefined;
       const assertQuiet = async () => {
         const witness = await inspectSandboxSessionRunner({ runner, stateDirectory });
         if (!witness?.procfs || witness.unreadableProcesses !== 0 || !witness.markerPid || !witness.markerRunnerIdMatchesState
           || witness.state?.runnerInstanceId !== runnerInstanceId || witness.state.runId !== runId
           || witness.state.normalizedSessionId !== nativeSessionId || witness.state.lifecycle !== "suspended"
           || !witness.state.settled || witness.processes.some(p => p.carriesRunnerId)) throw new Error("ssh_runner_not_stopped");
-        const check = await runner.execute({ command: "node", args: ["-e", CHECK_DIRECTORY, remoteCwd], cwd: "/", timeoutMs: 5_000 });
-        if (check.timedOut || check.exitCode !== 0 || check.stdout !== "quiet") throw new Error("ssh_writer_not_stopped");
+        const check = await runner.execute({ command: "node", args: ["-e", CHECK_DIRECTORY, remoteCwd], cwd: "/", timeoutMs: 60_000 });
+        const quiet = /^quiet ([0-9a-f]{64})$/.exec(check.stdout);
+        if (check.timedOut || check.exitCode !== 0 || !quiet || (firstFiles ??= quiet[1]) !== quiet[1]) throw new Error("ssh_writer_not_stopped");
       };
       await ownership.assertHeld();
       await assertQuiet();
@@ -229,8 +263,10 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
         stoppedWriter: { assertQuiet, assertBinding } });
     } catch (error) {
       // Never copy command output, connection parameters or host errors into the task.
-      const reason = error instanceof Error && ["ssh_runner_not_stopped", "ssh_writer_not_stopped", "ssh_workspace_binding_changed"].includes(error.message)
-        ? error.message : "capture_unverified";
+      const known: Record<string, string> = { ssh_runner_not_stopped: "ssh_runner_not_stopped",
+        ssh_writer_not_stopped: "ssh_writer_not_stopped", ssh_workspace_binding_changed: "ssh_workspace_binding_changed",
+        remote_workspace_stopped_upload_unpublished: "upload_unpublished" };
+      const reason = error instanceof Error && Object.hasOwn(known, error.message) ? known[error.message]! : "capture_unverified";
       await recordRepair(db, source, reason);
     }
   });

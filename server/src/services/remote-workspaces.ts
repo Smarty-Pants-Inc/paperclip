@@ -1020,6 +1020,9 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
+    // A stopped writer's upload is trusted only within the save that checked the files on both sides of it.
+    // An earlier save that uploaded but did not publish was rejected or abandoned: never publish it later.
+    if (input.stoppedWriter && snapshot.status === "uploaded") throw new Error("remote_workspace_stopped_upload_unpublished");
     const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;

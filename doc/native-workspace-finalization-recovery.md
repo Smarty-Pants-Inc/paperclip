@@ -50,12 +50,22 @@ A person's Stop on SSH is different: releasing an SSH lease only updates a
 record. It does not stop the computer, prove the writer exited, or save any
 files. Before releasing a stopped native writer without an accepted result,
 Paperclip checks the original SSH binding, the suspended Runner and the host's
-process view. A detached tool using the directory also prevents a save. Only
-a verified writer can publish under the finalizer lock; publication checks
-the same owner, source, lease and workspace generation before waking waiters.
+process view. A detached tool using the directory also prevents a save. So
+does any other live process of the directory owner's or the SSH account: only
+the check's own ancestors are allowed, because a loop elsewhere can open,
+write and close a task file between two samples. The check runs before the
+capture and again after the upload; each records the size, mode and change
+times of every saved entry, and any difference prevents publication. Only a
+verified writer can publish under the finalizer lock; publication checks the
+same owner, source, lease and workspace generation before waking waiters. A
+later pass never publishes an upload from an earlier stopped save that did
+not publish; it records the repair instead.
 
-If the host cannot be checked completely, capture fails, or the conversation
-seal is unverified, the next message waits on a board repair. This includes
+If the host cannot be checked completely, any other process of those accounts
+is alive, capture fails, or the conversation seal is unverified, the next
+message waits on a board repair. A host whose SSH account also runs a service
+manager, other sessions or other tasks therefore always gets the repair. A
+process started after the second check, such as a timer, is not covered. This includes
 Pi over SSH: this path has no proof of the final history receipt. The repair
 identifies the source run, lease, host, directory and session. Have the host
 operator verify the writer stopped and copy that directory to a separate
