@@ -10,6 +10,7 @@ import { buildSshEnvLabFixtureConfig, runSshCommand, shellQuote, startSshEnvLabF
 import { aiConnectionService } from "../services/ai-connections.js";
 import { collectEnvironmentSecretRefs, normalizeEnvironmentConfigForPersistence } from "../services/environment-config.js";
 import { secretService } from "../services/secrets.js";
+import { nativeWorkspaceFinalizationLockKey } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { maintenanceTest } from "./helpers/maintenance/routes-test-harness.js";
 import { prepareMaintenanceRuntime } from "./helpers/maintenance/runtime-build.js";
@@ -42,7 +43,7 @@ async function startHost(root: string) {
 // test-budget:allow-standalone-db: the API and controller are separate processes sharing real leases.
 describe("a person stops a native writer on SSH", () => {
   beforeAll(prepareMaintenanceRuntime, 150_000);
-  for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history"] as const)
+  for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history", "busy finalizer"] as const)
   maintenanceTest(`Stop then a new comment: ${scenario}`, async ({ databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
     const { home: root, cleanup } = createIsolatedTestHome();
@@ -142,11 +143,20 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             // Refuse new SSH connections without removing the workspace or the running transport.
             await writeFile(host!.authorizedKeysPath, "");
           }
+          const deferred = async () => [...await db.$client`select status, released_at is null as pending,
+            metadata#>>'{releaseDeferral,reason}' as reason from environment_leases where heartbeat_run_id=${first!.id}`];
+          if (scenario === "busy finalizer") {
+            await db.$client.begin(async tx => {
+              await tx`select pg_advisory_xact_lock(hashtextextended(${nativeWorkspaceFinalizationLockKey(companyId, first!.id)}, 0))`;
+              await stop(first!.id);
+              await expect.poll(async () => (await deferred())[0]?.reason, { timeout: 30_000 }).toBeTruthy();
+              expect(await deferred()).toEqual([{ status: "active", pending: true, reason: "workspace_owner_active" }]);
+            });
+            return;
+          }
           await stop(first!.id);
           if (scenario === "repair refused") {
-            await expect.poll(async () => [...await db.$client`select status, released_at is null as pending,
-              metadata#>>'{releaseDeferral,reason}' as reason from environment_leases where heartbeat_run_id=${first!.id}`],
-              { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
+            await expect.poll(deferred, { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
             expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
             return;
           }
@@ -154,9 +164,10 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           await stop(first!.id);
           const followUp = await comment("Read the note.");
           if (scenario !== "quiet") {
-            const repair = await db.$client`select owner_type, next_action, evidence#>>'{sshWorkspaceRepair,reason}' as reason
+            const repair = await db.$client`select owner_type, status, outcome, next_action, evidence#>>'{automaticRecovery,replay}' as replay
               from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`;
-            expect([...repair]).toMatchObject([{ owner_type: "board", next_action: expect.stringContaining("Your next message will wait") }]);
+            expect([...repair]).toMatchObject([{ owner_type: "board", status: "resolved", outcome: "blocked", replay: "blocked",
+              next_action: expect.stringContaining("Your next message will wait") }]);
             if (scenario === "unverified history") expect(repair[0]!.next_action).toContain("Pi conversation seal not verified");
             const view = await api.api<{ executionBlocker?: { nextAction?: string } }>("GET", `/issues/${issueId}`);
             expect(view.executionBlocker?.nextAction).toContain("Your next message will wait");

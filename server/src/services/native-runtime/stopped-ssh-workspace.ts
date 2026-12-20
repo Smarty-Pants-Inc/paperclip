@@ -10,7 +10,7 @@ import { environmentService } from "../environments.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { saveRemoteWorkspace } from "../remote-workspaces.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
-import { withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import { NativeWorkspaceFinalizationBusyError, withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 
 // A detached tool can outlive Runner. Inspect from outside the task directory;
@@ -110,7 +110,7 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
   const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
     eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.issueId, issueId)));
   if (coordinator?.resultId) return; // An accepted result has its own finalization and repair policy.
-  if (coordinator?.leaseOwner) throw new Error("ssh_workspace_owner_active");
+  if (coordinator?.leaseOwner) throw new NativeWorkspaceFinalizationBusyError();
   // A session checkpoint is not a sealed history receipt. Never infer a
   // non-Pi execution from an absent or stale driver field.
   const execution = run.runnerProfileJson?.nativeExecutionInput as { provider?: { kind?: string } } | undefined;
@@ -190,5 +190,5 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
       await recordRepair(db, source, reason);
     }
   });
-  if (!result.acquired) throw new Error("ssh_workspace_finalizer_busy");
+  if (!result.acquired) throw new NativeWorkspaceFinalizationBusyError();
 }
