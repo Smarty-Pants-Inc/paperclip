@@ -641,8 +641,11 @@ async function validateGovernanceGate(
   return approval.id;
 }
 
-/** Compare line edges only. Never rewrite the post or collapse spaces inside a line or blank lines between paragraphs. */
+/** Compare without rewriting either post. A fence or an indented paragraph can contain code:
+ * keep leading whitespace throughout that answer rather than guess where the code ends. */
 function boardReplyForComparison(body: string): string {
+  const mayContainCode = /```|~~~|(?:^|\n[ \t]*\r?\n)(?: {4}| {0,3}\t)/.test(body);
+  if (mayContainCode) return body.trimEnd().split(/\r?\n/).map(line => line.trimEnd()).join("\n");
   return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
 }
 
