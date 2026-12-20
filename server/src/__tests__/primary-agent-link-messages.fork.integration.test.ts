@@ -16,7 +16,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentApiKeys, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns,
-  instanceUserRoles, issueComments, issues, primaryAgentLinks, userCompanyPreferences, type Db,
+  instanceUserRoles, issueAccessGrants, issueComments, issues, primaryAgentLinks, userCompanyPreferences, type Db,
 } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -474,8 +474,11 @@ const support = await getEmbeddedPostgresTestSupport();
       task: { responsibleUserId: w.ben1 } });
     // Dee shares Ada's primary agent; a run for Dee cannot use Ada's link.
     const forDee = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.dee1, keyUserId: w.dee1 });
+    // A private task of Ada's that Ada also shared with Ben: its work is not hers alone, so it stays here.
     const privateTask = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1,
       task: { visibility: "private" } });
+    await s1.db.insert(issueAccessGrants).values({ issueId: privateTask.issueId, subjectType: "user", subjectId: w.ben1,
+      source: "explicit", grantedByUserId: w.ada1 });
     expect({
       workerForAda: await attempt(workerForAda),
       workerForBen: await attempt(workerForBen),
