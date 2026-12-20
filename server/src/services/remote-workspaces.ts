@@ -1046,6 +1046,8 @@ export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
+  /** Check physical exit outside the transaction, then the exact Stop binding under the publication locks. */
+  stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
 }) {
@@ -1074,9 +1076,10 @@ export async function saveRemoteWorkspace(input: {
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== expected.epoch || (current.writerRunId !== input.runId && current.dirty)) throw new Error("remote_workspace_authority_changed");
+    await input.stoppedWriter?.assertBinding(tx as unknown as Db);
     // A writer that ended without changing its files keeps its saved version.
-    // No capture runs; a repeated call returns the same version.
-    if (boundary === "final") {
+    // A stopped SSH writer that reached the provider always needs the full capture.
+    if (boundary === "final" && !input.stoppedWriter) {
       const baseline = readUnchangedBaseline(workspace.metadata);
       const replayed = baseline?.releasedAt && baseline.runId === input.runId && baseline.epoch === current.epoch
         && baseline.snapshotId === current.snapshotId && !current.dirty && current.writerRunId === null;
@@ -1202,6 +1205,9 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
+    // A stopped writer's upload is trusted only within the save that checked the files on both sides of it.
+    // An earlier save that uploaded but did not publish was rejected or abandoned: never publish it later.
+    if (input.stoppedWriter && snapshot.status === "uploaded") throw new Error("remote_workspace_stopped_upload_unpublished");
     const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;
@@ -1241,11 +1247,16 @@ export async function saveRemoteWorkspace(input: {
       await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
     }
     const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    if (input.stoppedWriter) {
+      await input.stoppedWriter.assertQuiet();
+      await input.assertOwned();
+    }
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
       const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
       const current = readRemoteWorkspaceAuthority(workspace.metadata);
+      await input.stoppedWriter?.assertBinding(tx as unknown as Db);
       if (unchanged) {
         const [published] = await tx.select().from(workspaceOperations).where(and(eq(workspaceOperations.id, operation.id),
           eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
