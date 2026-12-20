@@ -9,6 +9,7 @@ import { tryLockNativeWorkspaceFinalization } from "./native-runtime/native-work
 import { readNativeWorkspaceSyncReference } from "./native-runtime/native-workspace-sync.js";
 import { inspectWorkspaceRecoverySource, WorkspaceSourceInspectionLimit, workspaceExportCauses } from "./workspace-recovery-source.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
+import { isAmbiguousNativeInterruption } from "./native-runtime/native-terminal-hold.js";
 import { readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { matchPreparedRemoteWorkspaceSource } from "./remote-workspace-lifecycle.js";
@@ -234,7 +235,9 @@ export async function inspectOnlineLegacyWorkspaceRecoveryHold(db: ReadDb, input
     && ["runner_remote_provider_artifact_incompatible", "native_session_interrupted"].includes(recovery.cause) && settled.run.status === "failed"
     && settled.owner.phase === "terminal_failure" && settled.owner.nextAttemptAt === null && settled.owner.resultId === null
     && settled.owner.failureCode === recovery.cause && recovery.sourceIssueId === settled.run.nativeIssueId
-    && recovery.ownerType === "board" && recovery.ownerAgentId === null && recovery.returnOwnerAgentId === settled.run.agentId
+    && (recovery.ownerType === "board" || (recovery.ownerType === "system"
+      && isAmbiguousNativeInterruption(recovery.cause, recovery.evidence.recoveryMode)))
+    && recovery.ownerAgentId === null && recovery.returnOwnerAgentId === settled.run.agentId
     && recovery.wakePolicy === null && recovery.evidence.sourceFailureCode === recovery.cause
     && recovery.evidence.recoveryDisposition === recovery.cause
     && (recovery.cause === "native_session_interrupted"

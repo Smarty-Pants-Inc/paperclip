@@ -9,9 +9,8 @@ import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
-import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
-import { Fragment, useLayoutEffect, useRef, type ReactNode } from "react";
+import { Fragment, lazy, Suspense, useLayoutEffect, useRef, type ReactNode } from "react";
 import type { ExecutionProjection, RunStartupStage } from "@paperclipai/shared";
 import { RUN_STARTUP_STAGE_LABELS, runStartupStageLabel, useHeldLabel } from "./run-startup-stage";
 import { useSecondTick } from "@/hooks/useSecondTick";
@@ -32,12 +31,26 @@ import { formatTaskChatTimestamp } from "./task-chat-adapter";
 import { TaskChatRunnerActivityGroup } from "./TaskChatRunnerActivityGroup";
 import { TaskChatSubagentTree } from "./TaskChatSubagentCard";
 import { TaskChatRunHealthBanner, partitionRunHealthItems } from "./TaskChatRunHealthBanner";
-import { TaskChatProtocolCard } from "./TaskChatProtocolCard";
 import { TaskChatPlanPreviewCard } from "./TaskChatPlanPreviewCard";
 import { CoordinatorChatTaskHandoff } from "../coordinator/CoordinatorChatTaskHandoffs";
-import { TaskChatTaskCreatedCard } from "./TaskChatTaskCreatedCard";
 import { TaskChatMarker } from "./TaskChatMarker";
 import { TaskChatShimmerScope, useTaskChatShimmer } from "./TaskChatShimmer";
+
+const LazyPluginChatTurnEmbeds = lazy(() =>
+  import("@/components/plugin-chat-embed/PluginChatTurnEmbeds").then((m) => ({
+    default: m.PluginChatTurnEmbeds,
+  })),
+);
+const LazyTaskChatTaskCreatedCard = lazy(() =>
+  import("./TaskChatTaskCreatedCard").then((m) => ({
+    default: m.TaskChatTaskCreatedCard,
+  })),
+);
+const LazyTaskChatProtocolCard = lazy(() =>
+  import("./TaskChatProtocolCard").then((m) => ({
+    default: m.TaskChatProtocolCard,
+  })),
+);
 import {
   buildTurnTimelineRows,
   isTerminalRunStatus,
@@ -515,10 +528,14 @@ function RunnerTurnContent({
       : row.kind === "plan_document" ? <TaskChatPlanPreviewCard source={{ kind: "saved", document: row.document }}
         testId={row.placement === "fallback" ? "task-chat-plan-preview-fallback" : "task-chat-plan-preview"} />
       : row.kind === "task_handoff" ? <CoordinatorChatTaskHandoff handoff={row.handoff} animateEntry={row.animateEntry} />
-      : row.kind === "task_created" ? <TaskChatTaskCreatedCard item={row} />
+      : row.kind === "task_created" ? <Suspense fallback={null}><LazyTaskChatTaskCreatedCard item={row} /></Suspense>
       : row.kind === "marker" ? <TaskChatMarker item={row} />
       : row.kind === "subagent_group" ? <TaskChatSubagentTree subagents={row.subagents} />
-      : row.kind === "protocol" ? <TaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} /> : null;
+      : row.kind === "protocol" ? (
+        <Suspense fallback={null}>
+          <LazyTaskChatProtocolCard item={row} onRuntimeRequestDecision={onRuntimeRequestDecision} />
+        </Suspense>
+      ) : null;
 
   const renderRow = (row: (typeof timelineRows)[number], history?: typeof workHistory) => {
     const disclosureRow = row.kind === "activity_phase" || row.kind === "subagent_group";
@@ -728,7 +745,9 @@ function RunnerTurnContent({
         parts={parts} renderParts={renderParts}
       />
       {footer}
-      <PluginChatTurnEmbeds runId={runId} />
+      <Suspense fallback={null}>
+        <LazyPluginChatTurnEmbeds runId={runId} />
+      </Suspense>
       {stopReturnNotice ? <p className="px-1 pt-1 text-xs text-muted-foreground" data-testid="task-chat-stop-returned">{stopReturnNotice}</p> : null}
       {!final && !parts.some(part => part.key === "current-activity")
         ? <McpAppTurnViews runId={runId} refreshKey={mcpAppRunRefreshKey(turnItems, status)} /> : null}

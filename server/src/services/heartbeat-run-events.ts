@@ -62,8 +62,8 @@ export interface AppendHeartbeatRunEventInput {
   /**
    * Cross-process work, a remote run: the controller writing its events. A native source event then
    * commits only while the run's coordinator still names this boot and generation; a takeover
-   * rewrites both. The append locks that row FOR SHARE in its own statement, so a takeover either
-   * waits for the append or commits first and refuses it. A refused append writes nothing and fails
+   * rewrites both. The append pins that identity FOR KEY SHARE, so a takeover either waits for
+   * the append or commits first and refuses it. A refused append writes nothing and fails
    * with native_session_lease_lost.
    */
   owner?: RunEventOwner;
@@ -72,11 +72,13 @@ export interface AppendHeartbeatRunEventInput {
 /** A null boot: the coordinator named no boot when the writer read it, and must still name none. */
 export type RunEventOwner = { authorityRunId: string; bootId: string | null; generation: number };
 
+// A renewal can change the deadline under KEY SHARE. Boot and generation are not key
+// columns: every writer that changes either must first lock the coordinator FOR UPDATE.
 function ownerHeldSql({ owner, companyId }: AppendHeartbeatRunEventInput): SQL {
   return owner ? sql` and exists (select 1 from native_run_finalizations owner_row
     where owner_row.run_id = ${owner.authorityRunId}::uuid and owner_row.company_id = ${companyId}::uuid
       and ${ownerBootHeldSql(owner.bootId)}
-      and owner_row.controller_generation = ${owner.generation}::integer for share)` : sql.empty();
+      and owner_row.controller_generation = ${owner.generation}::integer for key share)` : sql.empty();
 }
 
 /** An owned append the run's coordinator refused: another controller holds the run. */
@@ -469,7 +471,7 @@ function withOwnerHeld(statement: string, firstParameter: number): string {
   return statement.replace(anchor, `
       and exists (select 1 from native_run_finalizations owner_row where owner_row.run_id = ${run}::uuid
         and owner_row.company_id = $2::uuid and owner_row.controller_boot_id = ${boot}::text
-        and owner_row.controller_generation = ${generation}::integer for share)${anchor}`);
+        and owner_row.controller_generation = ${generation}::integer for key share)${anchor}`);
 }
 const APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, 10);
 const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, 12);
@@ -601,8 +603,9 @@ async function appendNativeSourceEvent(
     if (existing) {
       const row = decodeRunEventRow(existing);
       if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
-      return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor ?? await contiguousCursor(tx, input.runId,
-        source.sourceInstanceId, await retainedSourceRange(tx, input.runId, source.sourceInstanceId)) };
+      return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor
+        ?? (!await firstSourceEventStored(tx, input.runId, source.sourceInstanceId) ? 0 : await contiguousCursor(tx, input.runId,
+          source.sourceInstanceId, await retainedSourceRange(tx, input.runId, source.sourceInstanceId), true)) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
     if (progress) await notifyChatNativeProgress(tx, { companyId: run.company_id, issueId: progress });
@@ -613,6 +616,12 @@ async function appendNativeSourceEvent(
   // `existing` and `retained` read the snapshot from before this statement's
   // own insert. A replayed event reserves no sequence and inserts nothing.
   const counted = source.sourceSeq >= 1 ? 1 : 0;
+  // Nothing is contiguous from 1 while the source's first event is not stored (a run attached to a warm
+  // session, for one, continues the session's numbering above 1). Then the recount reads no event: one
+  // index probe decides it. This statement starts after the lock read returned, so its snapshot holds a
+  // first event that another writer committed before it released the run.
+  const firstEventProbe = inOrderCursor === null && source.sourceSeq > 1;
+  const sourceScope = sql`run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId}`;
   const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
   // An in-order event keeps the cursor without reading other events. Any
   // other event recounts the source: it stores the cursor when the source has
@@ -629,10 +638,16 @@ async function appendNativeSourceEvent(
   const [result] = await tx.execute<Record<string, unknown>>(sql`
     with existing as (
       select * from heartbeat_run_events where ${replayed} limit 1
-    )${inOrderCursor !== null ? sql.empty() : sql`, retained as (
+    )${inOrderCursor !== null ? sql.empty() : firstEventProbe ? sql`, first_event as (
+      select exists (select 1 from heartbeat_run_events where ${sourceScope} and source_seq = 1) as first_stored
+    ), retained as (
+      select count(*) as retained_count, max(source_seq) as retained_max, (select first_stored from first_event) as first_stored
+      from heartbeat_run_events
+      where ${sourceScope} and source_seq >= 1 and (select first_stored from first_event)
+    )` : sql`, retained as (
       select count(*) as retained_count, max(source_seq) as retained_max
       from heartbeat_run_events
-      where run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId} and source_seq >= 1
+      where ${sourceScope} and source_seq >= 1
     )`}, allocated as (
       update heartbeat_runs
       set next_event_seq = next_event_seq + 1,
@@ -667,6 +682,8 @@ async function appendNativeSourceEvent(
   if (inOrderCursor !== null) {
     return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: inOrderCursor };
   }
+  // Without its first event the source counted nothing, and the cursor update removed its cursor.
+  if (result.first_stored === false) return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: 0 };
   const countedHere = appended && counted === 1;
   return {
     row,
@@ -674,7 +691,7 @@ async function appendNativeSourceEvent(
     highestContiguousSourceSeq: await contiguousCursor(tx, input.runId, source.sourceInstanceId, {
       count: Number(result.retained_count) + (countedHere ? 1 : 0),
       max: Math.max(Number(result.retained_max ?? 0), countedHere ? source.sourceSeq : 0),
-    }),
+    }, result.first_stored === true),
   };
 }
 
@@ -765,6 +782,16 @@ const sourceEvents = (runId: string, sourceInstanceId: string) => and(
   sql`${heartbeatRunEvents.sourceSeq} >= 1`,
 );
 
+/** Whether a run stores the first event of one source: one probe of the run's source sequence index. */
+async function firstSourceEventStored(db: Db, runId: string, sourceInstanceId: string): Promise<boolean> {
+  const [first] = await db
+    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
+    .from(heartbeatRunEvents)
+    .where(and(sourceEvents(runId, sourceInstanceId), eq(heartbeatRunEvents.sourceSeq, 1)))
+    .limit(1);
+  return Boolean(first);
+}
+
 /** How many events of one source a run retains, and the highest source sequence among them. */
 async function retainedSourceRange(db: Db, runId: string, sourceInstanceId: string) {
   const [range] = await db
@@ -786,16 +813,12 @@ async function contiguousCursor(
   runId: string,
   sourceInstanceId: string,
   range: { count: number; max: number },
+  firstStored = false,
 ): Promise<number> {
   if (!range.count) return 0;
   if (range.max === range.count) return range.count;
   const scope = sourceEvents(runId, sourceInstanceId);
-  const [first] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(scope, eq(heartbeatRunEvents.sourceSeq, 1)))
-    .limit(1);
-  if (!first) return 0;
+  if (!firstStored && !await firstSourceEventStored(db, runId, sourceInstanceId)) return 0;
   const [last] = await db
     .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
     .from(heartbeatRunEvents)

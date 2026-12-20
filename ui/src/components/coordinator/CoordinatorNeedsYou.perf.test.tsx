@@ -17,6 +17,8 @@ import { CoordinatorNeedsYou } from "./CoordinatorNeedsYou";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+
 const mocks = vi.hoisted(() => ({
   coordinatorEnabled: true,
   attentionList: vi.fn(),

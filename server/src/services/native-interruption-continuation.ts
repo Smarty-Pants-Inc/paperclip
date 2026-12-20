@@ -10,8 +10,8 @@ import { issueService } from "./issues.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
-import { crashDecisionCurrent, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
-  systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
+import { crashDecisionCurrent, isAmbiguousNativeInterruption, isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE,
+  systemHeldNativeTerminalHoldCondition, systemHeldProviderCrashCondition } from "./native-runtime/native-terminal-hold.js";
 
 export function nativeInterruptionHold() {
   return and(
@@ -97,6 +97,7 @@ export async function continueNativeInterruption(tx: Db, input: {
   action: typeof issueRecoveryActions.$inferSelect;
   run: typeof heartbeatRuns.$inferSelect;
   coordinator: typeof nativeRunFinalizations.$inferSelect | undefined;
+  current: boolean;
   now: Date;
 }): Promise<boolean> {
   const { action, run, coordinator, now } = input;
@@ -112,6 +113,17 @@ export async function continueNativeInterruption(tx: Db, input: {
     return true;
   }
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
+  // A changed task can itself cause a refusal. Only hand off a hold the
+  // stopped run still owns, under the disposition pass's task and run locks.
+  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode) &&
+      (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
+    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+      .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();
+    if (assigned) {
+      await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
+      await logRecoveryAssignment(tx, assigned, action, "recovery_refused");
+    }
+  }
   return true;
 }
 
@@ -122,7 +134,7 @@ export async function nextNativeInterruptionCheckAt(db: Db): Promise<number | nu
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
     .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
       eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
-    .where(and(inArray(issueRecoveryActions.status, ["active", "escalated"]), eq(issueRecoveryActions.kind, "active_run_watchdog"),
+    .where(and(sql`${issueRecoveryActions.status} in ('active', 'escalated')`, eq(issueRecoveryActions.kind, "active_run_watchdog"),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
       inArray(heartbeatRuns.status, ["failed", "timed_out", "interrupted", "cancelled"]),
       isNull(nativeRunFinalizations.leaseOwner), isNull(nativeRunFinalizations.resultId), nativeInterruptionHold()));
