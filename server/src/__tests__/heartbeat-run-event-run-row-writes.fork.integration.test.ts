@@ -2,14 +2,14 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
+import { publishRunSpanBatches } from "../services/heartbeat/run-span-index.js";
 import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../services/run-activity-clock.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // A streamed answer reaches the server as batches of output events (the control plane flushes every
-// 250 ms or 100 events). Each batch's append also rewrites the wide, indexed heartbeat_runs row. Ten
-// batches of 20 deltas, with no turn boundary, are appended through the product's batch append on one
-// prepared connection, and the run row versions they wrote are read from pg_stat_user_tables
-// (n_tup_upd counts HOT updates too).
+// 250 ms or 100 events). Each batch's append also updates the wide heartbeat_runs row, and updated_at is
+// a key of two of its indexes. A running native run's output moves updated_at at most every
+// RUN_ACTIVITY_TOUCH_INTERVAL_MS; run changes, turn ends, legacy runs and other statuses move it every time.
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
@@ -64,25 +64,47 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
     }
   });
 
-  it("ten non-boundary output batches update the run row at most once", async () => {
-    const before = await counters();
-    const started = process.hrtime.bigint();
-    for (let batch = 0; batch < BATCHES; batch += 1) {
-      const first = 2 + batch * BATCH;
-      const receipts = await appendHeartbeatRunEventBatch(writer,
-        Array.from({ length: BATCH }, (_, index) => nativeEvent(first + index)));
-      expect(receipts.map(receipt => receipt.highestContiguousSourceSeq)).toEqual(Array.from({ length: BATCH }, (_, index) => first + index));
-    }
-    const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
-    const after = await counters();
-    const [wal] = await writer.execute<{ bytes: string }>(sql`select pg_wal_lsn_diff(${after.lsn}::pg_lsn, ${before.lsn}::pg_lsn)::text as bytes`);
-    const updates = after.upd - before.upd, hot = after.hot - before.hot;
-    const run = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
-    console.log(`[run-row-writes] ${JSON.stringify({ batches: BATCHES, eventsPerBatch: BATCH, runRowUpdates: updates,
-      hotUpdates: hot, nonHotUpdates: updates - hot, hotShare: updates ? hot / updates : null,
-      walBytes: Number(wal!.bytes), elapsedMs: Math.round(elapsedMs) })}`);
-    expect(run).toMatchObject({ nextEventSeq: 2 + BATCHES * BATCH, nativeSourceCursors: { [SOURCE]: 1 + BATCHES * BATCH } });
-    expect(updates).toBeLessThanOrEqual(1);
+  it("moves a running native run's updated_at from its output at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS, and at once on a turn end", async () => {
+    const start = Date.now();
+    await db.update(heartbeatRuns).set({ updatedAt: new Date(start) }).where(eq(heartbeatRuns.id, runId));
+    const stamp = async () => (await db.select({ at: heartbeatRuns.updatedAt }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId)))[0]!.at.getTime();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      const before = await counters();
+      const started = process.hrtime.bigint();
+      // Ten batches inside the interval, the last one at its very end: updated_at stays where it was.
+      for (let batch = 0; batch < BATCHES; batch += 1) {
+        vi.setSystemTime(start + Math.round((batch + 1) * RUN_ACTIVITY_TOUCH_INTERVAL_MS / BATCHES));
+        const first = 2 + batch * BATCH;
+        const receipts = await appendHeartbeatRunEventBatch(writer,
+          Array.from({ length: BATCH }, (_, index) => nativeEvent(first + index)));
+        expect(receipts.map(receipt => receipt.highestContiguousSourceSeq)).toEqual(Array.from({ length: BATCH }, (_, index) => first + index));
+        expect(await stamp()).toBe(start);
+      }
+      const elapsedMs = Number(process.hrtime.bigint() - started) / 1e6;
+      const after = await counters();
+      const [wal] = await writer.execute<{ bytes: string }>(sql`select pg_wal_lsn_diff(${after.lsn}::pg_lsn, ${before.lsn}::pg_lsn)::text as bytes`);
+      const updates = after.upd - before.upd, hot = after.hot - before.hot;
+      console.log(`[run-row-writes] ${JSON.stringify({ batches: BATCHES, eventsPerBatch: BATCH, runRowUpdates: updates,
+        hotUpdates: hot, nonHotUpdates: updates - hot, hotShare: updates ? hot / updates : null,
+        walBytes: Number(wal!.bytes), elapsedMs: Math.round(elapsedMs) })}`);
+      // One run-row version a batch: the sequence and the cursor still move with every append.
+      expect(updates).toBe(BATCHES);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+        .toMatchObject({ nextEventSeq: 2 + BATCHES * BATCH, nativeSourceCursors: { [SOURCE]: 1 + BATCHES * BATCH } });
+      // Past the interval, output moves it again.
+      const next = 2 + BATCHES * BATCH;
+      vi.setSystemTime(start + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 1);
+      await appendHeartbeatRunEventBatch(writer, [nativeEvent(next)]);
+      expect(await stamp()).toBe(start + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 1);
+      // A turn end moves it at once, inside the interval.
+      vi.setSystemTime(start + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 2);
+      await appendHeartbeatRunEventBatch(writer, [{ ...nativeEvent(next + 1), eventType: "turn.completed" }]);
+      expect(await stamp()).toBe(start + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 2);
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0])
+        .toMatchObject({ nextEventSeq: next + 2, nativeSourceCursors: { [SOURCE]: next + 1 } });
+    } finally { vi.useRealTimers(); }
   });
 
   it("never moves updated_at back when two appends commit out of the order of their stamps", async () => {
@@ -92,12 +114,19 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
     await appendHeartbeatRunEventBatch(writer, [nativeEvent(1, raced)]);
     const start = Date.now();
     await db.update(heartbeatRuns).set({ updatedAt: new Date(start - 60_000) }).where(eq(heartbeatRuns.id, raced));
+    let holderPid = 0;
+    /**
+     * Waits until `count` backends wait behind the holder: on its row lock, or queued behind an earlier waiter for it.
+     * Date is faked below, so the deadline reads performance.now().
+     */
     const waiting = async (count: number) => {
-      for (const deadline = Date.now() + 15_000; ;) {
-        const [row] = await db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
-          where datname = current_database() and wait_event_type = 'Lock' and query like '%heartbeat_runs%'`);
+      for (const deadline = performance.now() + 15_000; ;) {
+        const [row] = await db.execute<{ waiting: number }>(sql`with recursive behind(pid) as (
+            select pid from pg_stat_activity where ${holderPid}::int = any(pg_blocking_pids(pid))
+            union select activity.pid from pg_stat_activity activity join behind on behind.pid = any(pg_blocking_pids(activity.pid)))
+          select count(*)::int as waiting from behind`);
         if (Number(row!.waiting) >= count) return;
-        if (Date.now() > deadline) throw new Error(`fewer than ${count} appends waited for the run row`);
+        if (performance.now() > deadline) throw new Error(`fewer than ${count} appends waited for the run row`);
         await new Promise(resolve => setTimeout(resolve, 10));
       }
     };
@@ -105,7 +134,8 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
     const released = new Promise<void>(resolve => { release = resolve; });
     const holding = new Promise<void>(resolve => { held = resolve; });
     const holder = db.transaction(async tx => {
-      await tx.execute(sql`select id from heartbeat_runs where id = ${raced} for update`);
+      const [locked] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid from heartbeat_runs where id = ${raced} for update`);
+      holderPid = Number(locked!.pid);
       held();
       await released;
     });
@@ -157,4 +187,46 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
         expect(versions).toEqual(stamps);
       } finally { vi.useRealTimers(); }
     });
+
+  describe("span ranges", () => {
+    const handle = { store: "s3_segments" as const, logRef: "run-row-writes/spans", attemptId: "attempt-1" };
+    const spanRun = async (id: string, runtimeMode: "native" | "legacy", updatedAt: Date) => {
+      await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running", runtimeMode, startedAt: new Date(),
+        logStore: "s3_segments", logRef: handle.logRef, logSpanIndex: { attemptId: handle.attemptId, ranges: [] } as never, updatedAt });
+      return { id, companyId, agentId };
+    };
+    const updatedAt = async (id: string) => (await db.select({ at: heartbeatRuns.updatedAt }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, id)))[0]!.at.getTime();
+    const batch = (offset: number) => [{ offset, length: 10, count: 2, ts: new Date().toISOString() }];
+
+    it("stamp a legacy run as before: the later of updated_at and the database's now(), and not on a repeated range", async () => {
+      const run = await spanRun("50000000-0000-4000-8000-000000000007", "legacy", new Date(Date.now() - 1_000));
+      const before = Date.now();
+      await publishRunSpanBatches(db, run, handle, batch(0));
+      const stamped = await updatedAt(run.id);
+      expect(stamped).toBeGreaterThanOrEqual(before - 1_000);
+      expect(stamped).toBeLessThanOrEqual(Date.now());
+      // The same range again publishes nothing and leaves the run row alone.
+      await publishRunSpanBatches(db, run, handle, batch(0));
+      expect(await updatedAt(run.id)).toBe(stamped);
+      // A later updated_at is never moved back.
+      const ahead = Date.now() + 60_000;
+      await db.update(heartbeatRuns).set({ updatedAt: new Date(ahead) }).where(eq(heartbeatRuns.id, run.id));
+      await publishRunSpanBatches(db, run, handle, batch(10));
+      expect(await updatedAt(run.id)).toBe(ahead);
+    });
+
+    it("leave a running native run's updated_at inside the interval, and move it with the database's now() past it", async () => {
+      const recent = Date.now() - 1_000;
+      const run = await spanRun("50000000-0000-4000-8000-000000000008", "native", new Date(recent));
+      await publishRunSpanBatches(db, run, handle, batch(0));
+      expect(await updatedAt(run.id)).toBe(recent);
+      await db.update(heartbeatRuns).set({ updatedAt: new Date(recent - RUN_ACTIVITY_TOUCH_INTERVAL_MS) }).where(eq(heartbeatRuns.id, run.id));
+      const before = Date.now();
+      await publishRunSpanBatches(db, run, handle, batch(10));
+      const stamped = await updatedAt(run.id);
+      expect(stamped).toBeGreaterThanOrEqual(before - 1_000);
+      expect(stamped).toBeLessThanOrEqual(Date.now());
+    });
+  });
 });

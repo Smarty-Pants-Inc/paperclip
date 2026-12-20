@@ -79,7 +79,7 @@ export async function publishRunSpanBatches(
     ), published as (
       update ${heartbeatRuns}
       set next_event_seq = prepared.first_seq + ${count}::bigint,
-          updated_at = ${runActivityTouch(new Date(), "latest")},
+          updated_at = ${runActivityTouch(sql`now()`, "latest")},
           log_span_index = ${heartbeatRuns.logSpanIndex} || jsonb_build_object(
             'ranges', prepared.prior_ranges || prepared.indexed_ranges,
             'spanCount', ${runSpanCountSql} + ${count}::bigint,
