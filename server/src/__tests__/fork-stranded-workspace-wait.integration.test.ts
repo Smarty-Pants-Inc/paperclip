@@ -609,6 +609,53 @@ describe("a stranded task waiting for a shared workspace", () => {
       expect(starts).toEqual(blocked ? [] : [retry.id]);
     });
 
+  it("sees the Retry that already held the issue when the queued gate took its snapshot", async () => {
+    const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
+    await occupyAgent(f);
+    await saveBoardCheck(f);
+    const idempotencyKey = randomUUID();
+    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey });
+    await db.execute(sql`create function pause_workspace_retry() returns trigger language plpgsql as $$begin
+      perform pg_advisory_xact_lock(285504); return new; end$$`);
+    await db.execute(sql`create trigger pause_workspace_retry before insert on agent_wakeup_requests for each row
+      when (new.reason = 'task_retry') execute function pause_workspace_retry()`);
+    let response: Promise<number> | undefined, claim: ReturnType<typeof gate.cancelStaleQueuedRun> | undefined;
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(285504)`);
+        response = click().then(res => res.status);
+        const blocked = async (on: number | null) => (await tx.execute<{ pid: number }>(sql`select pid from pg_stat_activity
+          where datname = current_database() and coalesce(${on}::int, pg_backend_pid()) = any(pg_blocking_pids(pid))`))[0]?.pid;
+        await expect.poll(() => blocked(null), { timeout: 5000 }).toBeDefined();
+        const owner = await blocked(null);
+        claim = gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
+        await expect.poll(() => blocked(owner!), { timeout: 5000 }).toBeDefined();
+      });
+      expect(await response).toBe(202);
+      expect((await claim)?.outcome).toBe("not_stale");
+    } finally {
+      await Promise.allSettled([response, claim]);
+      await db.execute(sql`drop trigger pause_workspace_retry on agent_wakeup_requests`);
+      await db.execute(sql`drop function pause_workspace_retry()`);
+    }
+  });
+
+  it.each(["plain", "ownership"] as const)("honors the joined Retry at the last provider gate: %s", async mode => {
+    const { f, gate, input, run } = await selectedWorkspace(false, undefined, "assignee");
+    await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issueId));
+    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
+    const idempotencyKey = randomUUID();
+    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: run.id, idempotencyKey }).expect(202);
+    const first = await click();
+    let calls = 0;
+    const dispatch = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: mode === "ownership",
+      configurationFence: async (_tx, _issue, lock) => { await saveBoardCheck(f); await lock(); },
+      reservationId: budget.id, dispatch: async () => { calls++; } });
+    if (dispatch.dispatched) await dispatch.resultPromise;
+    expect((await click()).body).toMatchObject({ accepted: true, requestId: first.body.requestId });
+    expect(calls).toBe(1);
+  });
+
   it("keeps the queued fresh reviewer when a board check is saved and cleared before startup", async () => {
     const { f, stages, executionState, gate, input, retry, sweep } = await queuedWorkspace(false, undefined, "fresh reviewer");
     expect(retry).toMatchObject({ runtimeMode: "legacy", startedAt: null });
