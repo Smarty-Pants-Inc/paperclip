@@ -44,6 +44,7 @@ import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./n
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
+import { INSTRUCTION_ENTRY_MISSING_REASON, isInstructionEntryMissingFailure } from "./configuration-incomplete.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import {
   FRESH_CONTINUATION_SCHEMA,
@@ -520,6 +521,7 @@ export function sourceRunPersonOwnedReason(run: Pick<typeof heartbeatRuns.$infer
   options: { skipFailureCode?: boolean } = {}): string | null {
   if (!options.skipFailureCode && (isPersonOwnedFailureCode(run.errorCode) || (run.errorCode && !continuationCauseIsSystemOwned(run))))
     return run.errorCode!;
+  if (isInstructionEntryMissingFailure(run)) return INSTRUCTION_ENTRY_MISSING_REASON;
   // A Stop a person (or an agent acting on the task) asked for is never undone.
   const cancellation = readRunCancellation(run.resultJson);
   if ((cancellation && ["user", "agent"].includes(cancellation.initiator.type))

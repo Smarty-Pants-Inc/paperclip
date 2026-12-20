@@ -123,6 +123,7 @@ import { chatDeliveryForSend, chatManualSteeringAllowed, readAgentChatDelivery }
 import { deliverConversationComments, heldConversationComments, isConversation, isConversationReset } from "../services/agent-conversations.js";
 import { assertOnboardingFirstTaskDependenciesAllowed } from "../services/onboarding-first-task-admission.js";
 import { resolveChatTaskAssignment } from "../services/chat-task-assignment.js";
+import { instructionSetupUnchangedSinceRun } from "../services/instruction-setup-digest.js";
 import { issueRecoveryActionReadModel } from "../services/issue-recovery-actions.js";
 import { inspectWorkspaceSource } from "../services/workspace-source-inspection.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -12087,6 +12088,35 @@ export function issueRoutes(
           && activeRecoveryAction.evidence.reason === "controller_process_space_unverified"
           && (!executionReconciliation?.controllerStopped || !executionReconciliation.controllerAuthorityDigest))
           throw conflict("Confirm the original controller and provider stopped and review their action outcomes before resolving this hold.");
+        if (
+          outcome === "restored" &&
+          sourceIssueStatus === "todo" &&
+          activeRecoveryAction.cause === "configuration_incomplete" &&
+          lockedIssue.assigneeAgentId &&
+          typeof activeRecoveryAction.evidence.latestRunId === "string"
+        ) {
+          const [sourceRun] = await tx
+            .select({
+              error: heartbeatRuns.error,
+              errorCode: heartbeatRuns.errorCode,
+              resultJson: heartbeatRuns.resultJson,
+            })
+            .from(heartbeatRuns)
+            .where(and(
+              eq(heartbeatRuns.companyId, lockedIssue.companyId),
+              eq(heartbeatRuns.id, activeRecoveryAction.evidence.latestRunId),
+            ));
+          if (sourceRun && await instructionSetupUnchangedSinceRun(tx as unknown as Db, {
+            companyId: lockedIssue.companyId,
+            agentId: lockedIssue.assigneeAgentId,
+            run: sourceRun,
+          })) {
+            throw conflict(
+              "Fix the agent's instruction entry setup before retrying this task.",
+              { code: "instruction_setup_unchanged" },
+            );
+          }
+        }
         const workspaceRetry = outcome === "restored" && sourceIssueStatus === "todo"
           ? await prepareRestrictedWorkspaceRetry(tx as unknown as Db, lockedIssue, activeRecoveryAction)
           : null;
