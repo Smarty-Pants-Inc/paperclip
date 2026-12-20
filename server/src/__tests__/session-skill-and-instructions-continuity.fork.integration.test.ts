@@ -340,7 +340,9 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           });
           if (!selection.selected || !selection.nativeExecution) throw new Error("No native selection");
           const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-          expect(saved!.runnerProfileJson?.nativeToolContractFingerprint).toBe(nativeToolContractFingerprintForTarget("local", "pi_rpc", { codeModeEnabled }));
+          expect(saved!.runnerProfileJson?.nativeToolContractFingerprint).toBe(
+            nativeToolContractFingerprintForTarget("local", "pi_rpc", { codeModeEnabled, liveApps: true }),
+          );
           return { run: saved!, session, execution: selection.nativeExecution };
         };
         const first = await selectTurn();
