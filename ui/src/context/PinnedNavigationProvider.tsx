@@ -62,6 +62,8 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     retry: retryTransientOnly(0),
     placeholderData: () => enabled ? cachedPins(cacheKey) : undefined,
   });
+  // A failed refresh keeps the last list visible, but only a successful read allows edits.
+  const pins = query.data ?? (query.error ? defaults : undefined);
   const canPin = enabled && query.isSuccess && !query.isPlaceholderData;
   useEffect(() => {
     if (canPin && query.data && !client.isMutating({ mutationKey: queryKey })) cachePins(cacheKey, query.data);
@@ -93,7 +95,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
 
   return <PinnedNavigationContext.Provider value={{
     userId,
-    pins: !enabled ? undefined : query.isError ? defaults : query.data,
+    pins: enabled ? pins : undefined,
     canPin,
     read: () => canPin ? client.getQueryData<string[]>(queryKey) : undefined,
     save: pins => {
@@ -102,7 +104,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
       client.setQueryData(queryKey, pins);
       mutation.mutate(pins);
     },
-    error: query.isError ? "Couldn’t load pinned items. Reload to try again."
-      : mutation.isError ? "Couldn’t save pinned items. Check your connection and try again." : null,
+    error: query.error ? "Couldn’t load pinned items. Reload to try again."
+      : mutation.error ? "Couldn’t save pinned items. Check your connection and try again." : null,
   }}>{children}</PinnedNavigationContext.Provider>;
 }
