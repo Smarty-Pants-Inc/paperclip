@@ -134,11 +134,18 @@ export function recentInterruptionSourceSql(now: Date) {
     sourceRunId: heldRunIdSql() });
   // The late request is reason to surface a decision, not permission to
   // retry an old provider failure. Keep the existing automatic window.
-  return sql`(${recent} or ${personAsked} or (${lateReplayWait()} and exists (
+  const terminalRefusal = sql`exists (
     select 1 from ${heartbeatRuns} refused where refused.company_id = ${issueRecoveryActions.companyId}
       and refused.id = ${sourceRunKey(heldRunIdSql())} and refused.runtime_mode = 'native'
       and (refused.error_code in ('cancelled', 'provider_tool_definition_invalid')
-        or ${issueRecoveryActions.evidence}#>>'{retainedSourceFallbackCheck,reason}' = 'workspace_authority_changed'))))`;
+        or ${issueRecoveryActions.evidence}#>>'{retainedSourceFallbackCheck,reason}' = 'workspace_authority_changed'
+        or exists (select 1 from ${heartbeatRuns} held where held.company_id = refused.company_id
+          and ${runOfTask("held", sql`${issueRecoveryActions.sourceIssueId}`)} and held.agent_id = refused.agent_id
+          and (held.created_at, held.id) > (refused.created_at, refused.id)
+          and held.status = 'cancelled' and held.started_at is not null and held.finished_at is not null
+          and held.error_code in ('workspace_busy', 'cancelled')
+          and (held.usage_json is not null or not ${endedBeforeStartingWorkSql("held")}))))`;
+  return sql`(${recent} or ${personAsked} or (${lateReplayWait()} and ${terminalRefusal}))`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],

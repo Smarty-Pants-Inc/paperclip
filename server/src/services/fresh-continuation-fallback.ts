@@ -651,6 +651,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(heartbeatRuns.status, "cancelled"), isNull(heartbeatRuns.startedAt), eq(heartbeatRuns.errorCode, "execution_reconciliation_required")))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
   let personAsked = false;
+  let decisionOnly = false;
   // A person's authorized Retry whose own save of a Git-state rest was refused
   // again (R53): the person asked, and the extra save already happened. It
   // ends the bounded wait like an elapsed bound, at any age of the source.
@@ -665,7 +666,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
     personAsked = decision?.person === true;
-    if (!personAsked && !gitStateRetry && decision?.recent !== true) return { kind: "person_owned", reason: "retry_needed" };
+    if (!personAsked && !gitStateRetry && decision?.recent !== true) {
+      if (!held) return { kind: "person_owned", reason: "retry_needed" };
+      // Expiry prevents a new turn, not the handoff of a verified refusal.
+      decisionOnly = true;
+    }
   }
 
   // Every wait is bounded in time: about 10 minutes from the first pending
@@ -824,15 +829,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const { hasRequestedStopMark, isUnrequestedNativeCancellation } = await import("./explicit-native-continuation.js");
     if (hasRequestedStopMark(run)) return { kind: "person_owned", reason: "stopped_on_request" };
     // A started attempt without the pre-provider proof, or one with usage,
-    // may have done work. Only a confirmed system cancellation with cleanup
-    // finished permits offering the decision, never an automatic start.
+    // may have done work. A terminal system or unattributed cancellation
+    // permits only a question. A recorded Stop doesn't even ask.
     if (newer) {
       const [attempt] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.id, newer.id), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "cancelled"),
         inArray(heartbeatRuns.errorCode, ["workspace_busy", "cancelled"]))).for("update", { skipLocked: true });
       const cancellation = readRunCancellation(attempt?.resultJson);
+      const unattributed = attempt?.errorCode === "cancelled" && attempt.resultJson?.cancellation == null;
       if (!attempt?.startedAt || !attempt.finishedAt || hasRequestedStopMark(attempt)
-        || cancellation?.initiator.type !== "system" || (attempt.controllerLeaseExpiresAt && attempt.controllerLeaseExpiresAt > now)
+        || (!unattributed && cancellation?.initiator.type !== "system") || (attempt.controllerLeaseExpiresAt && attempt.controllerLeaseExpiresAt > now)
         || adapterExecutionControls.has(attempt.id) || await hasPendingRunCleanup(tx, companyId, attempt.id)) return { kind: "successor_exists" };
     }
     if (newer || saveRefused || personOwnedReason === "provider_tool_definition_invalid" || (personOwnedReason === "cancelled"
@@ -844,6 +850,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       return handBackReplayDecision(tx, held, newer ? "later_run_cancelled" : saveRefused ? "workspace_authority_changed" : personOwnedReason!, now);
     }
   }
+  if (decisionOnly) return { kind: "person_owned", reason: "retry_needed" };
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
   // A task in review waits for its reviewer.
   if (issue.status === "in_review") return { kind: "person_owned", reason: "in_review" };
