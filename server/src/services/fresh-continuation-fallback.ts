@@ -1,4 +1,4 @@
-import { foldReplayReadiness, replayStopped, replayTurn } from "./replay-held-obligation.js";
+import { parkReplayInputs, replayStopped, replayTurn } from "./replay-held-obligation.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -1106,8 +1106,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
-  if (held && delivery === "recorded") await foldReplayReadiness(tx, {
-    companyId, issueId: issue.id, agentId: run.agentId, runId: run.id, actionId: held.id,
+  if (held && delivery === "recorded") await parkReplayInputs(tx, {
+    companyId, issueId: issue.id, agentId: run.agentId, actionId: held.id,
   }, now);
   const settleCoordinator = Boolean(
     coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),

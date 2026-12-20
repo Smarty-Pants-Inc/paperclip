@@ -42,18 +42,21 @@ export async function replayAdmission(tx: Db, task: Task, agentId: string, sourc
   return { ...replayTurn(task), sourceRunId, kind: "comment", wait: { reason: "replay_continuation" } } satisfies Omit<SavedDecision, "wakeId">;
 }
 
-/** A recorded turn owns the same hold's level-triggered readiness, not any
- * saved messages. Admission still adopts those with their original authors. */
-export async function foldReplayReadiness(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; runId: string; actionId: string;
+/** The exact hold's inputs may ride an admitted turn but never start one.
+ * Fence at the decision, before a repair or a later invalidation can open
+ * either the ordinary release drain or the settled-hold resumer. */
+export async function parkReplayInputs(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; actionId: string;
 }, now: Date) {
-  await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
-    payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ coalescedIntoFreshContinuationOf: input.runId })}::jsonb` })
+  await tx.update(agentWakeupRequests).set({ updatedAt: now,
+    payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ preDispatchInputOnly: true, replayInputOnlyAt: now.getTime() })}::jsonb` })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      eq(agentWakeupRequests.reason, "issue_blockers_resolved"), eq(agentWakeupRequests.requestedByActorType, "system"),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${input.actionId}`,
       sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`,
-      sql`${agentWakeupRequests.requestedByActorId} = 'native-status-wake-dispatch:' || (${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusWakeIntentId}')`));
+      sql`not (${agentWakeupRequests.payload} ? 'preDispatchInputOnly')`,
+      or(and(eq(agentWakeupRequests.reason, "issue_commented"), eq(agentWakeupRequests.requestedByActorType, "agent")),
+        and(eq(agentWakeupRequests.reason, "issue_blockers_resolved"), eq(agentWakeupRequests.requestedByActorType, "system"),
+          sql`${agentWakeupRequests.requestedByActorId} = 'native-status-wake-dispatch:' || (${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusWakeIntentId}')`))));
 }

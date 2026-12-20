@@ -6655,6 +6655,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
             replayDecision: replay,
+            replayGrant: replay && reconciledRecoveryActionId ? { actionId: reconciledRecoveryActionId }
+              : opts.requestedByActorType === "user" && opts.requestedByActorId && !personRetryQuestionSource?.automatic
+                && (taskRetryActorId || opts.failedRunId || reason === "issue_status_changed" ||
+                  (wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment")))
+                ? { requestedAt: incomingRequestedAt.getTime() } : null,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,

@@ -69,6 +69,7 @@ type FreshIssueRunInput = {
   /** Keep the person's original request as the run's only primary receipt. */
   savedPersonId?: string;
   replayDecision?: Record<string, unknown> | null;
+  replayGrant?: { actionId: string } | { requestedAt: number } | null;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -127,11 +128,13 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     }
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
+    const allComments = canCoalesceComments || Boolean(executionWaitRequestId && input.boardRetryReceiptId);
+    const grant = !handoffRunId && !issue.isConversation && !durableChatReceiptId && !input.retryOnlySource ? input.replayGrant : null;
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
       handoffRunId,
-      receiptScope: !input.retryOnlySource && (canCoalesceComments || (executionWaitRequestId && input.boardRetryReceiptId))
+      receiptScope: !input.retryOnlySource && (allComments || grant)
         ? { kind: "all" }
         : exactWakeId ? { kind: "exact", wakeId: exactWakeId } : null,
       checkExecutionBlocker: !input.ownsReconstructionContinuation,
@@ -151,9 +154,22 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
-    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
-      wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+    // Input saved behind a replay veto needs this hold's recorded turn or a
+    // new request from a person. A different sweep cannot claim it.
+    const replayComments: string[] = [];
+    const adopted = candidates.filter(wake => {
+      if (wake.id === savedId) return false;
+      const data = parseObject(wake.payload);
+      if (data.preDispatchInputOnly === true && typeof data.replayInputOnlyAt === "number") {
+        const wait = parseObject(data.executionWait);
+        if (!grant || wait.reason !== "execution_recovery" || ("actionId" in grant
+          ? wait.recoveryActionId !== grant.actionId : grant.requestedAt < data.replayInputOnlyAt)) return false;
+        replayComments.push(...queuedCommentIdsFromWakePayload(data));
+        return true;
+      }
+      return wake.id === executionWaitRequestId || wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
+        wake.id === input.boardRetryReceiptId || (allComments && !input.retryOnlySource && isOrdinaryBoardComment(wake));
+    });
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
@@ -165,6 +181,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
       commentIds = await store.readUndeliveredLegacyCommentIds(issue.id, agentId, commentIds);
+      // That filter only knows user authors. These unbound receipts can
+      // also carry a peer's original message, never a newly authored copy.
+      if (replayComments.length) commentIds = [...new Set([...commentIds, ...replayComments])];
     }
     // Delivery to a failed attempt is not an answer. Preserve the Retry's
     // independently validated owed-question attribution after legacy filtering.
