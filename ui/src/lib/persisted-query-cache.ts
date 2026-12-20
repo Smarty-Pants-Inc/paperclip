@@ -16,6 +16,7 @@ import {
   PERSISTED_INFINITE_PAGE_LIMIT,
   QUERY_CACHE_MAX_AGE,
   QUERY_CACHE_MAX_ISSUES,
+  QUERY_CACHE_SHAPE_VERSION,
   SAVED_TASK_CHAT_MAX_BYTES,
   SAVED_TASK_CHAT_MAX_COMMENTS,
   SAVED_TASK_CHAT_MAX_COMMENTS_BYTES,
@@ -50,7 +51,7 @@ const controllers = new WeakMap<QueryClient, {
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
 type CacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
-type Envelope = { version: 1; userId: string; companyId: string | null; buildId: string; revision: string | null; savedAt: number; state: DehydratedState; visits?: Record<string, number> };
+type Envelope = { version: 1; shapeVersion: number; userId: string; companyId: string | null; buildId: string; revision: string | null; savedAt: number; state: DehydratedState; visits?: Record<string, number> };
 const object = (value: unknown): Record<string, unknown> | null => value != null && typeof value === "object" ? value as Record<string, unknown> : null;
 const userIdOf = (value: unknown) => {
   const id = object(object(value)?.user)?.id;
@@ -445,7 +446,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       if (!raw) return null;
       const entry = JSON.parse(raw) as Envelope;
       if (raw.length > MAX_RECORD_BYTES || entry.version !== 1 || entry.userId !== userId || entry.companyId !== companyId
-        || entry.buildId !== buildId || (entry.revision ?? null) !== revisionFor(userId) || !Number.isFinite(entry.savedAt) || now() - entry.savedAt < 0
+        || entry.shapeVersion !== QUERY_CACHE_SHAPE_VERSION || (entry.revision ?? null) !== revisionFor(userId) || !Number.isFinite(entry.savedAt) || now() - entry.savedAt < 0
         || now() - entry.savedAt > QUERY_CACHE_MAX_AGE || !Array.isArray(entry.state?.queries)) {
         storage.removeItem(key);
         return null;
@@ -659,7 +660,7 @@ export function startPersistedQueryCache(client: QueryClient, options: {
             const at = visits.get(identity);
             return at === undefined ? [] : [[identity, at]];
           }));
-          const envelope = (savedAt: number) => JSON.stringify({ version: 1, userId, companyId, buildId, revision: ownerRevision, savedAt,
+          const envelope = (savedAt: number) => JSON.stringify({ version: 1, shapeVersion: QUERY_CACHE_SHAPE_VERSION, userId, companyId, buildId, revision: ownerRevision, savedAt,
             state: { mutations: [], queries: records }, visits: savedVisits } satisfies Envelope);
           const previous = entries.find(entry => entry.companyId === companyId);
           if (previous && now() - previous.savedAt < UNCHANGED_RECORD_REFRESH) {
