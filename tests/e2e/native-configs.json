@@ -28,6 +28,10 @@
       "mode": "strict"
     },
     {
+      "config": "playwright-reasoning-display.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-composer-stop.config.ts",
       "mode": "report",
       "native": true,
