@@ -222,11 +222,12 @@ export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.
   // Do not let an old cancellation revoke a newer Continue, including one
   // promoted from behind the cancelled run in this same release transaction.
   const a = issueRecoveryActions;
-  await tx.update(a).set({ evidence: sql`${a.evidence} || ${JSON.stringify({ replayWithdrawnRunId: run.id })}::jsonb` })
+  const [withdrawnGrant] = await tx.update(a).set({ evidence: sql`${a.evidence} || ${JSON.stringify({ replayWithdrawnRunId: run.id })}::jsonb` })
     .where(and(eq(a.id, actionId), eq(a.companyId, run.companyId), eq(a.sourceIssueId, issueId),
       eq(a.returnOwnerAgentId, run.agentId), eq(a.status, "resolved"),
-      sql`coalesce(${a.evidence}->>'replayReleasedByRunId', ${a.evidence}->>'continuationRunId') = ${run.id}`));
-  if (parked.some(row => row.reason === "issue_children_completed")) {
+      sql`coalesce(${a.evidence}->>'replayReleasedByRunId', ${a.evidence}->>'continuationRunId') = ${run.id}`))
+    .returning({ id: a.id });
+  if (withdrawnGrant || parked.some(row => row.reason === "issue_children_completed")) {
     const { upsertParkedAgentMessageNotice } = await import("./deferred-execution-wait.js");
     await upsertParkedAgentMessageNotice(tx, { companyId: run.companyId, issueId });
   }

@@ -1,5 +1,6 @@
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { returnReplayInputs } from "../../../services/replay-held-obligation.js";
+import { upsertParkedAgentMessageNotice } from "../../../services/deferred-execution-wait.js";
 import { savedDecision } from "../../../services/saved-receipt-authority.js";
 import { assertAgentInteraction } from "../../../services/agent-interaction-policy.js";
 import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js";
@@ -146,9 +147,11 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
         // The primary's ordered list is not the only owner: retire this
         // comment's own rider too, so a later Block cannot put it back.
         const w = agentWakeupRequests, now = new Date();
-        await tx.update(w).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(and(
+        const actionId = savedDecision(replayRun)?.wait?.recoveryActionId ?? replayRun.contextSnapshot?.recoveryActionId;
+        if (typeof actionId === "string") await tx.update(w).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(and(
           eq(w.companyId, companyId), eq(w.agentId, wakeAgentId), eq(w.runId, replayRun.id), eq(w.status, "coalesced"),
-          sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload} ? 'replayInputOnlyAt' and ${w.payload}->>'commentId' = ${commentId}`));
+          sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload} ? 'replayInputOnlyAt' and ${w.payload}->>'commentId' = ${commentId}
+            and ${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`));
       }
       return row ? (row as IssueComment) : null;
     },
@@ -172,10 +175,12 @@ function buildTransaction(tx: Db, companyId: string, issueId: string, deps: Queu
       }
       await notifyStrandedAgentStatus(tx, { companyId, agentId: wakeAgentId });
       await notifyChatInboundWakeNotices(tx, { companyId, issueId });
-      await tx
+      const [discarded] = await tx
         .update(agentWakeupRequests)
         .set({ status: "cancelled", finishedAt: now, error: reason, updatedAt: now })
-        .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)));
+        .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId)))
+        .returning({ passive: sql<boolean>`${agentWakeupRequests.payload} ? 'replayInputOnlyAt'` });
+      if (discarded?.passive) await upsertParkedAgentMessageNotice(tx, { companyId, issueId });
     },
 
     async cancelQueueRun({ queueRunId, reason, now }) {

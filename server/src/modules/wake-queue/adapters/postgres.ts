@@ -941,6 +941,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // null` guard only protects against writing the link twice.
       if (typeof grant === "string") {
         await recordReplayGrant(tx, input.companyId, input.issue.id, input.deferredAgent.id, grant, newRun.id);
+        if (!adopted) await upsertParkedAgentMessageNotice(tx, { companyId: input.companyId, issueId: input.issue.id });
       }
       if (adopted && store) await store.bindReceipts({ wakeId: input.wakeId, runId: newRun.id, adopted });
       else await tx
