@@ -669,6 +669,14 @@ fn send_runtime_request_flood(
     Ok(())
 }
 
+fn send_terminal_result(thread_id: &str, turn_id: &str, result: &Value) -> io::Result<()> {
+    send(json!({
+        "id": "terminal-result-request", "method": "item/tool/call",
+        "params": { "threadId": thread_id, "turnId": turn_id,
+            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
+    }))
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     let state_path = if args
@@ -767,6 +775,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
         })
         .transpose()?;
+    let resume_chat_result = argument(&args, "--resume-chat-result-file");
     let replay_completed_tool_call = args
         .iter()
         .any(|value| value == "--replay-completed-tool-call");
@@ -1153,6 +1162,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             continue;
         }
+        if let Some(path) = resume_chat_result.as_ref().filter(|_| {
+            message.get("method").is_none()
+                && message.get("id") == Some(&json!("wake-comments-request"))
+        }) {
+            let text = message
+                .pointer("/result/contentItems/0/text")
+                .and_then(Value::as_str)
+                .ok_or("wake comments response omitted content")?;
+            let page: Value = serde_json::from_str(text)?;
+            if message.pointer("/result/success") != Some(&json!(true))
+                || page.get("complete") != Some(&json!(true))
+            {
+                return Err("expected one complete page of wake comments".into());
+            }
+            log_call(call_log.as_deref(), "wake-comments:complete")?;
+            let turn_id = state
+                .active_turn_id
+                .as_deref()
+                .ok_or("no active chat turn")?;
+            let result = serde_json::from_slice(&fs::read(path)?)?;
+            send_terminal_result(&state.thread_id, turn_id, &result)?;
+            continue;
+        }
         if message.get("method").is_none()
             && message.get("id") == Some(&json!("terminal-result-request"))
         {
@@ -1501,6 +1533,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     send(json!({"method": "turn/completed", "params": {
                         "threadId": "descendant-299", "turnId": "child-turn", "status": "completed"
                     }}))?;
+                }
+                // Finish the previous process's active chat turn only after reading its wake.
+                if resume_chat_result.is_some() {
+                    send(json!({
+                        "id": "wake-comments-request", "method": "item/tool/call",
+                        "params": { "threadId": state.thread_id, "turnId": state.active_turn_id,
+                            "callId": "wake-comments-call", "tool": "read_current_wake_comments", "arguments": {} }
+                    }))?;
                 }
                 if emit_tool_call_on_resume {
                     if let Some(turn_id) = state.active_turn_id.as_deref() {
@@ -2283,11 +2323,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else if let Some(result) =
                     terminal_result.as_ref().filter(|_| tool_burst_count == 0)
                 {
-                    send(json!({
-                        "id": "terminal-result-request", "method": "item/tool/call",
-                        "params": { "threadId": state.thread_id, "turnId": provider_turn_id,
-                            "callId": "terminal-result-call", "tool": "paperclip_finish", "arguments": result }
-                    }))?;
+                    send_terminal_result(&state.thread_id, &provider_turn_id, result)?;
                 } else if emit_tool_call {
                     send(json!({
                         "id": "tool-request-1",
