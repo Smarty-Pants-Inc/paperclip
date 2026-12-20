@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { replayAdmission } from "../replay-held-obligation.js";
+import { parkReplayInputs, personReplayGrant, replayAdmission, replayTurn, replayWait } from "../replay-held-obligation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -5834,6 +5834,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
+          const waiting = !executionReconciliationWake && issue.assigneeAgentId === agentId && !isConversation(issue)
+            ? await replayWait(tx as unknown as Db, issue, agentId) : null;
+          if (waiting) {
+            // A pending continuation can ride this wake, but cannot lend it a
+            // way past a newer board decision. Check before busy coalescing.
+            if (continuationToDeliver?.recoveryActionId === waiting.id) {
+              const current = await replayAdmission(tx as unknown as Db, issue, agentId, continuationToDeliver.sourceRunId, waiting.evidence);
+              if (!current) return { kind: "skipped" as const };
+              replay = current;
+            } else if (opts.requestedByActorType === "user" && opts.requestedByActorId && !personRetryQuestionSource?.automatic &&
+                await personReplayGrant(tx as unknown as Db, issue, waiting.evidence, { actorId: opts.requestedByActorId,
+                  requestedAt: incomingRequestedAt, reason, retry: Boolean(taskRetryActorId || opts.failedRunId), commentId: wakeCommentId })) {
+              replay = { ...replayTurn(issue), kind: "comment", sourceRunId: null,
+                wait: { reason: "replay_continuation", recoveryActionId: waiting.id } };
+            } else if (waiting.repair || !["todo", "in_progress"].includes(issue.status)) {
+              if (opts.requestedByActorType === "agent" && reason === "issue_commented" && wakeCommentId) {
+                const deferred = await deferBlockedExecution({ recoveryActionId: waiting.id, cause: "native_continuation_requires_reconciliation",
+                  nextAction: "Wait for the board to continue this task." });
+                await parkReplayInputs(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, actionId: waiting.id }, new Date());
+                return deferred;
+              }
+              return { kind: "skipped" as const };
+            }
+          }
           if (continuationToDeliver) {
             Object.assign(enrichedContextSnapshot, undeliveredContinuationContext(continuationToDeliver, enrichedContextSnapshot));
             // Move Forward and run-detail Retry both request fresh implicitly. Never withdraw /new.
@@ -7145,11 +7169,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
             replayDecision: replay,
-            replayGrant: replay && reconciledRecoveryActionId ? { actionId: reconciledRecoveryActionId }
-              : opts.requestedByActorType === "user" && opts.requestedByActorId && !personRetryQuestionSource?.automatic
-                && (taskRetryActorId || opts.failedRunId || reason === "issue_status_changed" ||
-                  (wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment")))
-                ? { requestedAt: incomingRequestedAt.getTime() } : null,
+            replayActionId: replay ? reconciledRecoveryActionId ?? waiting?.id : null,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
@@ -7179,6 +7199,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : undefined,
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
+              if (waiting?.repair && replay) {
+                await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
+                  || ${JSON.stringify({ replayReleasedByRunId: runId })}::jsonb` }).where(eq(issueRecoveryActions.id, waiting.id));
+              }
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
               if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({

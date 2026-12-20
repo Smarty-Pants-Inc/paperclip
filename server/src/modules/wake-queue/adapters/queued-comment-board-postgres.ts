@@ -513,6 +513,9 @@ export async function findAutomaticSteeringHead(
   const steerAnswers = includeAnswers && !crossProcessWorkEnabled();
   if (steerAnswers && !issue.conversationAgentId && await findPendingManualSteer(executor, issue, activeRun, wakes)) return null;
   for (const wake of wakes) {
+    // A replay-fenced comment waits for a person's direction. Unlike ordinary
+    // parked input, it cannot join an unrelated live turn by itself.
+    if (mode === "automatic" && wake.payload?.preDispatchInputOnly === true && typeof wake.payload.replayInputOnlyAt === "number") continue;
     if (steerAnswers && isInteractionWake(wake)) {
       const id = queuedInteractionId(wake.payload);
       if (id && !claimed.has(id) && !skip?.has(id)) {

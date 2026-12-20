@@ -70,7 +70,7 @@ type FreshIssueRunInput = {
   /** Keep the person's original request as the run's only primary receipt. */
   savedPersonId?: string;
   replayDecision?: Record<string, unknown> | null;
-  replayGrant?: { actionId: string } | { requestedAt: number } | null;
+  replayActionId?: string | null;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -131,7 +131,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const requiredReceiptId = isPromotedDurableChat ? null : rawRequiredReceiptId;
     const exactWakeId = executionWaitRequestId ?? requiredReceiptId;
     const allComments = canCoalesceComments || Boolean(executionWaitRequestId && input.boardRetryReceiptId);
-    const grant = !handoffRunId && !issue.isConversation && !durableChatReceiptId && !input.retryOnlySource ? input.replayGrant : null;
+    const grant = !handoffRunId && !issue.isConversation && !durableChatReceiptId && !input.retryOnlySource ? input.replayActionId : null;
     const readCandidates = () => store.readCommentCandidates({
       issueId: issue.id,
       agentId,
@@ -164,8 +164,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       const data = parseObject(wake.payload);
       if (data.preDispatchInputOnly === true && typeof data.replayInputOnlyAt === "number") {
         const wait = parseObject(data.executionWait);
-        if (!grant || wait.reason !== "execution_recovery" || ("actionId" in grant
-          ? wait.recoveryActionId !== grant.actionId : grant.requestedAt < data.replayInputOnlyAt)) return false;
+        if (!grant || wait.reason !== "execution_recovery" || wait.recoveryActionId !== grant) return false;
         replayComments.push(...queuedCommentIdsFromWakePayload(data));
         return true;
       }
