@@ -141,4 +141,34 @@ describe("agent hire with an instructions entry in an unlisted folder (fork)", (
     const companyAgentsDir = path.join(resolvePaperclipInstanceRoot(), "companies", companyId, "agents");
     await expect(fs.stat(companyAgentsDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
+
+  it("refuses an unlisted entry in a reserved folder before the hire", async () => {
+    const companyId = await seedCompany();
+    const name = `Reserved folder entry ${randomUUID().slice(0, 8)}`;
+    const response = await hire(companyId, name, {
+      entryFile: ".paperclip-runtime/entry.md",
+      files: { "AGENTS.md": "# Reserved folder control\n" },
+    });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain(".paperclip-runtime/entry.md");
+    expect(response.body.error).toContain("reserved");
+    expect(await hiredAgent(companyId, name)).toBeUndefined();
+    const companyAgentsDir = path.join(resolvePaperclipInstanceRoot(), "companies", companyId, "agents");
+    await expect(fs.stat(companyAgentsDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("refuses the reserved legacy prompt name as an unlisted entry before the hire", async () => {
+    const companyId = await seedCompany();
+    const name = `Reserved legacy entry ${randomUUID().slice(0, 8)}`;
+    const response = await hire(companyId, name, {
+      entryFile: "promptTemplate.legacy.md",
+      files: { "AGENTS.md": "# Reserved legacy control\n" },
+    });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.error).toContain("promptTemplate.legacy.md");
+    expect(response.body.error).toContain("reserved");
+    expect(await hiredAgent(companyId, name)).toBeUndefined();
+  });
 });
