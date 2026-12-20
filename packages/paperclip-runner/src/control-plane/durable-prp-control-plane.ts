@@ -1344,7 +1344,8 @@ export interface RunnerProcessHandle {
   isExitConfirmed?(): boolean;
   /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
   requestExitVerification?(exitCommitted?: boolean, resultsIntact?: () => boolean): void;
-  beforeMonitorReconnect?(): Promise<void> | undefined;
+  /** A pending monitor read may be superseded only by this connection's completed admission. */
+  beforeMonitorReconnect?(): Promise<{ isCurrent(): boolean; authenticated(): void }> | undefined;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -5790,8 +5791,8 @@ export class DurablePrpControlPlane {
       return;
     }
     const reconnect = this.#beforeMonitorReconnect?.();
+    const monitor = reconnect && await reconnect;
     if (this.#beforeAuthenticatedConnection || reconnect) {
-      if (reconnect) await reconnect;
       await this.#beforeAuthenticatedConnection?.({
         identity: structuredClone(
           pending.requestedIdentity ?? pending.authorization.identity,
@@ -5811,7 +5812,7 @@ export class DurablePrpControlPlane {
       )
         return;
       authorization = this.#reauthorizePendingChallenge(pending, Date.now());
-      if (authorization === null) {
+      if (authorization === null || (monitor && !monitor.isCurrent())) {
         connection.close();
         return;
       }
@@ -5962,6 +5963,7 @@ export class DurablePrpControlPlane {
         active.close();
     }
     this.#welcome(connection, leaseToken);
+    monitor?.authenticated();
   }
 
   #welcome(connection: AuthorityConnection, leaseToken: string | null): void {

@@ -22499,7 +22499,7 @@ export function createRemoteRunnerProcessLauncher(input: {
     let disconnected: { deadline: number; resultsIntact: () => boolean } | undefined;
     const sandbox = input.target.transport === "sandbox" ? input.target : null;
     const providerLeaseId = sandbox?.sandboxLeaseAcquisition?.providerLeaseId;
-    let checkReconnect: (() => Promise<void>) | undefined;
+    let checkReconnect: RunnerProcessHandle["beforeMonitorReconnect"];
     const requestExitVerification = (committed?: boolean, resultsIntact?: () => boolean) => {
       // Only the loss of an authenticated connection to this handle supplies the result check.
       if (resultsIntact) disconnected = { deadline: Date.now() + DISCONNECTED_MONITOR_GRACE_MS, resultsIntact };
@@ -22769,7 +22769,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (!relaunch) reserve?.hold();
 
       let supervisionUnknownSince: number | null = null;
-      let grace: { deadline: number; error: unknown; refused: boolean } | undefined;
+      let grace: { deadline: number; error: unknown; refused: boolean; reconnected: Promise<null> } | undefined;
       const endGrace = (outcome: "reconnected" | "expired") => {
         if (!grace) return;
         if (outcome === "reconnected") checkReconnect = undefined;
@@ -22788,7 +22788,7 @@ export function createRemoteRunnerProcessLauncher(input: {
           }
           if (spec.isRunnerConnected?.()) endGrace("reconnected");
         }
-        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
+        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>> | null;
         verificationRequested = false;
         try {
           const budget = input.target.transport === "ssh" ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS;
@@ -22821,7 +22821,9 @@ export function createRemoteRunnerProcessLauncher(input: {
             const { deadline, error } = grace;
             let timer: ReturnType<typeof setTimeout> | undefined;
             try {
-              observed = await Promise.race([probe, new Promise<never>((_, reject) => {
+              // A timely authenticated reconnect supersedes this read. A late monitor
+              // reply cannot cancel a live turn or hold up its next verification.
+              observed = await Promise.race([probe, grace.reconnected, new Promise<never>((_, reject) => {
                 timer = setTimeout(() => reject(error), deadline - Date.now());
               })]);
             } finally {
@@ -22850,7 +22852,9 @@ export function createRemoteRunnerProcessLauncher(input: {
             }
             if (!grace) {
               if (!sandbox || !providerLeaseId || !sandbox.readRunnerProviderLeaseId) throw error;
-              const window = { deadline: disconnected.deadline, error, refused: false };
+              let wakeMonitor!: (value: null) => void;
+              const reconnected = new Promise<null>(resolve => { wakeMonitor = resolve; });
+              const window = { deadline: disconnected.deadline, error, refused: false, reconnected };
               const inspect = monitorLeaseRead(window.deadline, async () => sandbox.inspectRunnerAllocation?.()).then(box => {
                 if (!box) return "unknown";
                 if (box.providerLeaseId !== providerLeaseId) return "different";
@@ -22868,6 +22872,15 @@ export function createRemoteRunnerProcessLauncher(input: {
                   requestExitVerification();
                   throw error;
                 }
+                return {
+                  // Another admission check may have awaited durable ownership since the lease read.
+                  isCurrent: () => grace === window && !window.refused && Date.now() < window.deadline
+                    && disconnected?.resultsIntact() === true,
+                  authenticated: () => {
+                    endGrace("reconnected");
+                    wakeMonitor(null);
+                  },
+                };
               };
               const state = await inspect;
               if (state === "stopped" || state === "different" || Date.now() >= window.deadline || !disconnected.resultsIntact()) {
@@ -22886,7 +22899,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         }
         supervisionUnknownSince = null;
         if (grace && spec.isRunnerConnected?.()) endGrace("reconnected");
-        if (observed.exitCode === 0 && !observed.timedOut) {
+        if (observed === null || (observed.exitCode === 0 && !observed.timedOut)) {
           // A connected Runner reports its own end, so it is not probed again
           // until its last connection closes, its exit result is committed or
           // it is signalled. While it cannot report, each interval ends in the
