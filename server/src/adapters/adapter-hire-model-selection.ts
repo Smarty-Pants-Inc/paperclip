@@ -6,6 +6,17 @@ import { assertPiHireModelPolicy } from "./pi-model-selection.js";
 
 const nativeEffortKeys = ["modelReasoningEffort", "reasoningEffort", "effort"];
 
+/** Antigravity names the effort in its model ID (for example gemini-4-neon-xhigh); it has no separate effort field. */
+const ANTIGRAVITY_EFFORT_SUFFIXES: ReadonlyArray<readonly [string, string]> = [
+  ["-extra_high", "xhigh"], ["-xhigh", "xhigh"], ["-high", "high"], ["-medium", "medium"], ["-low", "low"],
+];
+
+function antigravityModelEffort(model: unknown): string | undefined {
+  if (typeof model !== "string") return undefined;
+  const id = model.trim();
+  return ANTIGRAVITY_EFFORT_SUFFIXES.find(([suffix]) => id.endsWith(suffix))?.[1];
+}
+
 export function hasHireModelChoice(config: Record<string, unknown> | undefined): boolean {
   return config !== undefined && ["model", "thinking", "piThinkingLevel", "piRpcThinkingLevel", "variant", ...ACPX_THINKING_EFFORT_KEYS]
     .some(key => config[key] != null);
@@ -38,6 +49,13 @@ export function assertAdapterHireModelPolicy(role: string, adapterType: string, 
   agentId?: string | null, packageKey?: string): void {
   const config = adapterType === "paperclip_runner" ? normalizeLegacyRunnerProvider(adapterConfig) : adapterConfig;
   if (adapterType === "paperclip_runner" && config.provider === "pi_rpc") return assertPiHireModelPolicy(role, config, agentId, packageKey);
+  if (adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "antigravity") {
+    // The effort is read from the model ID, and only a Google pick can run here.
+    const policy = loadModelPolicy();
+    if (!policy) return;
+    return assertModelPolicy(policy, { point: "hire", role, agentId, packageKey, model: config.model, adapterModelId: true,
+      thinkingField: "model", thinking: antigravityModelEffort(config.model), providerFamily: "google" });
+  }
   const claudeAcp = adapterType === "claude_local" && resolveClaudeExecutionEngine(config).engine === "acp";
   const keys = effortKeys(adapterType, config, claudeAcp);
   // Opaque integrations without a model or reasoning choice are outside this policy. A named model with no

@@ -1,8 +1,9 @@
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { assertModelPolicy, loadModelPolicy, modelPolicyDigest, type ModelPolicy } from "./model-policy.js";
+import { assertAdapterHireModelPolicy } from "../adapters/adapter-hire-model-selection.js";
 
 /**
  * Fork: a policy row may admit a Google (Gemini) connection's pick. Before, a 'google' pick made the whole pinned
@@ -63,6 +64,35 @@ describe("model policy with a Google pick", () => {
     expect(() => assertModelPolicy(policy, {
       point: "task_create", role: "designer", providerFamily: "anthropic", model: googlePick.model, thinking: "xhigh",
     })).toThrow(expect.objectContaining({ status: 422 }));
+  });
+
+  describe("an Antigravity hire, whose effort is in its model ID", () => {
+    afterEach(() => vi.unstubAllEnvs());
+    const pinBareGoogle = (name: string) => {
+      const body = { version: 1 as const, rows: [{
+        class: "designer", v1_roles: [], v2_roles: ["designer"], v2_agents: [], v2_points: ["hire"],
+        allowed: [{ model: "gemini-made-up-xhigh", thinking: "xhigh", provider_family: "google" }, anthropicPick],
+        reviewer_provider_differs_from_writer: false, workload: { id: "designer-work", text: "Made-up design work." },
+      }], exceptions: [], floors: { "*": "low" } };
+      const table = { ...body, sha256: modelPolicyDigest(body) };
+      const file = join(root, name);
+      writeFileSync(file, JSON.stringify(table));
+      vi.stubEnv("PAPERCLIP_MODEL_POLICY_FILE", file);
+      vi.stubEnv("PAPERCLIP_MODEL_POLICY_SHA256", table.sha256);
+    };
+    const hire = (model: string) => assertAdapterHireModelPolicy("designer", "paperclip_runner",
+      { provider: "acpx", acpxAgent: "antigravity", model });
+
+    it("admits the table's Google pick, reading xhigh from the model ID", () => {
+      pinBareGoogle("antigravity-admit.json");
+      expect(() => hire("gemini-made-up-xhigh")).not.toThrow();
+    });
+
+    it("refuses another effort of the same model, and another provider's pick", () => {
+      pinBareGoogle("antigravity-refuse.json");
+      expect(() => hire("gemini-made-up-high")).toThrow(expect.objectContaining({ status: 422 }));
+      expect(() => hire(anthropicPick.model)).toThrow(expect.objectContaining({ status: 422 }));
+    });
   });
 
   it("still refuses a pick naming a provider the table does not know", () => {
