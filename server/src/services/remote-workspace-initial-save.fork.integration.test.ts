@@ -706,7 +706,19 @@ describe("first save of a new repository workspace", () => {
       for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
         expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
       }
-      expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
+      const addedHead = await git(source.paths[3]!, "rev-parse", "requested");
+      expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
+      // The next writer must publish the completed checkout, not just prepare it on disk.
+      const retried = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: workspace.id,
+        snapshotId: next.reference.snapshotId! });
+      try {
+        expect.soft(next.reference.snapshotId).not.toBe(settled.snapshotId);
+        expect(await heads(retried.root)).toEqual(before);
+        expect(await git(path.join(retried.root, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
+        for (const dir of [...checkouts(retried.root), path.join(retried.root, extra.relativePath)]) {
+          expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
+        }
+      } finally { await retried.cleanup(); }
       expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
         throw new Error("the replacement already saved its originals");
       })).toBeNull();
