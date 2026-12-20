@@ -25,11 +25,13 @@ import {
 import { claimNativeSessionResumptions } from "./native-finalization-reconciler.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
-import { executePaperclipNativeSession } from "./native-session-executor.js";
+import { executePaperclipNativeSession, stageRemoteRunnerDirectory } from "./native-session-executor.js";
+import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
+import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-const SANDBOX_STORAGE_UPLOAD_ERROR = "Boat signed upload failed: the transfer was refused";
+const SANDBOX_STORAGE_UPLOAD_ERROR = "Boat signed upload failed";
 
 describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure (fork)", () => {
   const fixture = nativeRestartFixture();
@@ -144,23 +146,37 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
       leaseId,
       remoteCwd,
       runner: {
-        execute: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: new Date() }),
+        execute: async () => ({ exitCode: 0, signal: null, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: null }),
       },
     };
     const attempt = async (leaseOwner?: string, message = failure) => {
       let opens = 0;
+      let transfers = 0;
+      const runner = { ...target.runner, syncIn: async () => { transfers++; throw new Error(message); } };
+      const packPath = `${remoteCwd}/provider-pack`;
       await expect(executePaperclipNativeSession({
         db,
         execution,
         runnerInstanceId: seeded.native.runnerInstanceId,
         useRunnerd: false,
         leaseOwner,
-        runnerExecutionTarget: target as never,
+        runnerExecutionTarget: { ...target, runner } as never,
         backend: {
-          descriptor: async () => { throw new Error(message); },
+          descriptor: async () => {
+            await uploadVerifiedProviderPack({
+              root: localCwd, sourceDigest: "same", expectedDigest: "same", runner,
+              cwd: remoteCwd, targetPath: packPath, reuseRoots: [],
+              verifyDirectory: () => {},
+              stageDirectory: sourcePath => stageRemoteRunnerDirectory({
+                target: target as never, runner, sourcePath, targetPath: packPath, mode: 0o700,
+              }),
+              verifyUploaded: async () => { throw new Error("failed upload cannot be verified"); },
+            });
+          },
           openSession: async () => { opens++; throw new Error("replacement provider session must not be opened"); },
         } as never,
       })).rejects.toThrow(message);
+      expect(transfers).toBe(1);
       expect(opens).toBe(0);
     };
     const finalization = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
@@ -170,6 +186,10 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
 
   it("retries a sandbox storage upload failure before provider work on a carried checkpoint and ends attempt 3 at a visible card", async () => {
     const f = await seedContinuation("STORAGE-UPLOAD-CARRIED");
+    await f.db.insert(heartbeatRunEvents).values({
+      companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 1,
+      eventType: "error", stream: "system", message: SANDBOX_STORAGE_UPLOAD_ERROR,
+    });
     await f.attempt();
     const first = await f.finalization();
     expect(first).toMatchObject({
@@ -199,7 +219,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
       onError: error => { throw error; },
     });
     expect(claims).toMatchObject([{ runId: f.runId, attempt: 1 }]);
-    await f.attempt(claims[0]!.leaseOwner, "Boat signed upload failed");
+    await f.attempt(claims[0]!.leaseOwner, "Boat signed upload failed: the transfer was refused");
     const second = await f.finalization();
     expect(second).toMatchObject({
       phase: "retryable_failure",
@@ -251,6 +271,19 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
     const cards = (await attentionService(f.db).list(f.companyId, { userId, view: "company" })).items
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === f.issueId);
     expect(cards).toMatchObject([{ subject: { id: card!.id } }]);
+  }, 120_000);
+
+  it("does not resume a failed run after a fresh continuation has superseded it", async () => {
+    const f = await seedContinuation("STORAGE-SUPERSEDED");
+    await f.attempt();
+    const now = new Date(Date.now() + 16 * 60_000);
+    expect(await ensureFreshContinuation(f.db, { companyId: f.companyId, runId: f.runId, trigger: "held_recovery", now }))
+      .toMatchObject({ kind: "continued" });
+    const [run] = await f.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+    expect(run!.resultJson).toMatchObject({ freshContinuationSupersededAt: now.toISOString() });
+    expect(run!.resultJson?.providerFailure).toBeUndefined();
+    expect(await claimNativeSessionResumptions({ db: f.db, runIds: [f.runId], now,
+      runnerInstanceId: f.seeded.native.runnerInstanceId, onError: error => { throw error; } })).toEqual([]);
   }, 120_000);
 
   it.each([
