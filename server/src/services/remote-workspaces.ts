@@ -278,6 +278,21 @@ export async function reserveRemoteWorkspace(input: {
     let selected = input.fresh
       ? input.fresh.attemptId
       : (bindIssueWorkspace ? (input.existingWorkspaceId ?? issue.executionWorkspaceId) : input.existingWorkspaceId);
+    // Retry can request a fresh checkout when preparation failed before publishing a run
+    // reference. That is not a request to discard the bound task's only restore point.
+    // A deliberate change of workspace clears or replaces the binding before reservation.
+    if (input.fresh && bindIssueWorkspace && issue.executionWorkspaceId && issue.executionWorkspaceId !== selected) {
+      const previous = await currentWorkspace(tx, input.companyId, issue.executionWorkspaceId);
+      const prior = readRemoteWorkspaceAuthority(previous.metadata);
+      const recipe = prior && !prior.snapshotId ? initialRecipe(previous) : null;
+      if (recipe?.sealedAt && !recipe.publication && recipe.issueId === issue.id) {
+        // Keep the normal writer/epoch checks below. Only a fenced epoch can start a
+        // replacement; an unsaved live allocation must not be reused as a fresh one.
+        if (!prior || prior.epoch <= recipe.epoch || prior.location || prior.dirty || previous.sourceIssueId !== issue.id
+          || previous.projectWorkspaceId !== input.projectWorkspaceId) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+        selected = previous.id;
+      }
+    }
     // Without a workspace chosen by the caller, a task still bound to a retired
     // workspace gets a new one. The retired row and its snapshot stay unchanged.
     if (!input.fresh && !input.existingWorkspaceId && selected) {
@@ -673,12 +688,13 @@ export async function prepareRemoteWorkspace(input: {
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
         // descriptors still follow normal acquisition and origin verification.
+        const pin = recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
-          restoreBranch: recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath)?.branch,
+          restoreBranch: pin?.branch,
           savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
           resolveGitAuth }).catch(error => {
-            if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
+            if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
             throw error;
           });
       }
@@ -737,7 +753,7 @@ export async function prepareRemoteWorkspace(input: {
     && !initial.snapshotId && !priorRecipe && !migration && !recoveredFiles.length && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
     && input.workspace.metadata?.workspaceFilesUnavailable === undefined;
   const checked = eligible || recovering
-    ? await inspectInitialRepositories(target, remoteRoot, source, input.workspace.projectWorkspaceId) : null;
+    ? await inspectInitialRepositories(target, remoteRoot, source, input.workspace.projectWorkspaceId, recovering) : null;
   if (recovering) {
     const mismatch = checkoutMismatch(recovering, checked);
     if (mismatch) return refuseInitialRecovery(input, recovering, initial.epoch, { path: mismatch.path });

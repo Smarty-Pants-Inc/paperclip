@@ -104,8 +104,11 @@ const exec = require('node:util').promisify(require('node:child_process').execFi
 })().catch(() => { process.exitCode = 1; });`;
 
 async function inspectRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
-  primaryId: string | null, phase: "checkout" | "provisioned") {
-  const expected = repositories(source, primaryId);
+  primaryId: string | null, phase: "checkout" | "provisioned", recipe?: InitialRecipe | null) {
+  // A later authorized checkout uses normal repository acquisition. It need not be
+  // eligible as an initial restore point (e.g. a tag outside the remote branches).
+  const expected = repositories(source, primaryId).filter(repo => !recipe || recipe.repositories.some(
+    pin => pin.path === repo.path && pin.repositoryId === repo.repositoryId));
   if (!expected.length || expected.some(repo => !networkOrigin(repo.repoUrl))) return null;
   try {
     const result = await target.runner!.execute({ command: "node", args: ["-e", INSPECT, root, JSON.stringify(expected), phase],
@@ -117,8 +120,8 @@ async function inspectRepositories(target: RemoteWorkspaceTarget, root: string, 
 }
 
 export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, root: string, source: RemoteWorkspaceSource,
-  primaryId: string | null) {
-  const checked = await inspectRepositories(target, root, source, primaryId, "checkout");
+  primaryId: string | null, recipe?: InitialRecipe | null) {
+  const checked = await inspectRepositories(target, root, source, primaryId, "checkout", recipe);
   return checked?.map(repo => ({ ...repo, clean: true as const })) ?? null;
 }
 
@@ -126,7 +129,7 @@ export async function inspectInitialRepositories(target: RemoteWorkspaceTarget, 
 // HEAD, branch and origin again after the last command, not only when the clone was clean.
 export async function provisionedCheckoutMismatch(recipe: InitialRecipe, target: RemoteWorkspaceTarget, root: string,
   source: RemoteWorkspaceSource, primaryId: string | null) {
-  return checkoutMismatch(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned"));
+  return checkoutMismatch(recipe, await inspectRepositories(target, root, source, primaryId, "provisioned", recipe));
 }
 
 export function newInitialRecipe(workspace: Workspace, issueId: string, authority: RemoteWorkspaceAuthority,
@@ -192,20 +195,27 @@ export function pinnedInitialSource(recipe: InitialRecipe, source: RemoteWorkspa
   primaryId: string | null): RemoteWorkspaceSource {
   const requested = provisions(commands);
   if (!recipe.sealedAt || recipe.publication || requested.length !== recipe.provisions.length ||
-    recipe.provisions.some((p, i) => p.exitCode !== 0 || requested[i]?.index !== p.index || requested[i]?.digest !== p.digest) ||
-    repositories(source, primaryId).length !== recipe.repositories.length) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
-  const pin = (path: string, repoUrl: string, id: string | null) => {
-    const origin = recipeOrigin(repoUrl);
-    const match = recipe.repositories.find(repo => repo.path === path && repo.repositoryId === id && repo.repoUrl === origin);
-    if (!match) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
-    return match.commit;
-  };
+    recipe.provisions.some((p, i) => p.exitCode !== 0 || requested[i]?.index !== p.index || requested[i]?.digest !== p.digest)) {
+    throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  }
+  // Follow-up mentions may add authorized checkouts. They must neither replace a
+  // recorded repository nor inherit its pin by reusing just its path or id.
+  const current = repositories(source, primaryId);
+  const pins = new Map(recipe.repositories.map(pin => [pin.path, pin]));
+  if (pins.size !== recipe.repositories.length || pins.has(".") !== (source.kind === "git")
+    || new Set(current.map(repo => repo.path)).size !== current.length
+    || new Set(current.map(repo => repo.repositoryId)).size !== current.length) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  for (const pin of recipe.repositories) {
+    const repo = current.find(r => r.path === pin.path && r.repositoryId === pin.repositoryId);
+    if (!repo || recipeOrigin(repo.repoUrl) !== pin.repoUrl) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+  }
   const nested = source.repositories?.map(repo => {
-    const commit = pin(repo.relativePath, repo.repoUrl, repo.id);
-    return { ...repo, ref: commit, pinnedCommit: commit };
+    const pin = pins.get(repo.relativePath);
+    return pin ? { ...repo, ref: pin.commit, pinnedCommit: pin.commit } : repo;
   });
-  return source.kind === "git" ? { ...source, branchMode: "create", ref: pin(".", source.repoUrl, primaryId),
-    branchName: recipe.repositories.find(repo => repo.path === ".")?.branch, repositories: nested }
+  const primary = pins.get(".");
+  return source.kind === "git" ? { ...source, branchMode: "create", ref: primary!.commit,
+    branchName: primary!.branch, repositories: nested }
     : { ...source, repositories: nested };
 }
 

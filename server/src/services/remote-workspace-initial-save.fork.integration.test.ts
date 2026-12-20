@@ -141,7 +141,7 @@ describe("first save of a new repository workspace", () => {
       identities: await db.select().from(runIdentityContexts).where(eq(runIdentityContexts.companyId, companyId)),
       runs: await db.select({ id: heartbeatRuns.id, session: heartbeatRuns.nativeSessionId, owner: heartbeatRuns.responsibleUserId,
         identity: heartbeatRuns.activeIdentityContextId, before: heartbeatRuns.sessionIdBefore, after: heartbeatRuns.sessionIdAfter,
-      }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)),
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId)).orderBy(heartbeatRuns.id),
       wakes: await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId)) };
   }
 
@@ -526,7 +526,7 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "retry missing"] as const)(
+    "authorized addition", "authorized tag", "retry missing"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
@@ -589,10 +589,16 @@ describe("first save of a new repository workspace", () => {
     const binding = { companyId, issueId, agentId, projectId: input.workspace.projectId,
       projectWorkspaceId: input.workspace.projectWorkspaceId };
     let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
-    if (scenario === "authorized addition") {
+    const adding = scenario === "authorized addition" || scenario === "authorized tag";
+    if (adding) {
+      if (scenario === "authorized tag") {
+        // A newly requested tag can be outside the origin's branches. It is not an original pin.
+        await git(source.paths[3]!, "tag", "release");
+        await git(source.paths[3]!, "reset", "--hard", "HEAD^");
+      }
       const [project] = await db.insert(projects).values({ companyId, name: "Later" }).returning();
       await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Later",
-        sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: "main" });
+        sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: scenario === "authorized tag" ? "release" : "main" });
       await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board",
         body: `Also use [@Later](${buildProjectMentionHref(project!.id)}).` });
       const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId, responsibleUserId: null,
@@ -614,7 +620,7 @@ describe("first save of a new repository workspace", () => {
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
     const restore = recover();
-    const succeeds = scenario === "detached" || scenario === "configured branches" || scenario === "authorized addition";
+    const succeeds = scenario === "detached" || scenario === "configured branches" || adding;
     if (succeeds) {
       const { remoteRoot, reference, workspace: restored } = await restore;
       // The replacement's blocking copy must already be committed before dispatch.
@@ -627,9 +633,9 @@ describe("first save of a new repository workspace", () => {
       try {
         expect(await heads(saved.root)).toEqual(before);
         expect(await branches(saved.root)).toEqual(originalBranches);
-        if (scenario === "authorized addition") {
+        if (adding) {
           const added = requested.repositories!.at(-1)!;
-          const head = await git(source.paths[3]!, "rev-parse", "HEAD");
+          const head = await git(source.paths[3]!, "rev-parse", added.ref!);
           for (const root of [remoteRoot, saved.root]) expect(await git(path.join(root, added.relativePath), "rev-parse", "HEAD")).toBe(head);
         }
       } finally { await saved.cleanup(); }
