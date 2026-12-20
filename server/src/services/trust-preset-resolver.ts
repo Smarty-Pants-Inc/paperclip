@@ -355,6 +355,18 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   };
 }
 
+/**
+ * The one low-trust classification for stored agent permissions, using the same
+ * resolver the product's native trust code uses. A malformed or incomplete
+ * low-trust policy resolves to "denied" and stays fail-closed as low trust.
+ */
+export function agentPermissionsAreLowTrust(companyId: string | null | undefined, permissions: unknown): boolean {
+  return resolveCoreTrustPreset({
+    companyId: companyId ?? "",
+    agent: { companyId: companyId ?? null, permissions },
+  }).kind !== "standard";
+}
+
 /** An exact issue grant does not grant its project's files. A root grant does. */
 export function isProjectWithinLowTrustBoundary(
   boundary: LowTrustBoundary & { companyId: string },

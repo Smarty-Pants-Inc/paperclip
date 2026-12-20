@@ -33,7 +33,11 @@ export async function grantConnectionAgentTools(db: Db, input: {
       runContext: context ?? {},
       request: { connectionId: connection.id, catalogEntryId: tool.id, toolName: tool.toolName, arguments: {} },
     });
-    if (decision.decision === "deny" && decision.reasonCode !== "deny_default") {
+    // A default deny only says no policy grants this tool yet; the grant below supplies the scoped profile and
+    // approval. Explicit blocks and other policy denials still reject the grant. A low-trust agent gets
+    // low_trust_default_deny instead of deny_default for an ungranted company-wide tool.
+    const defaultDeny = decision.reasonCode === "deny_default" || decision.reasonCode === "low_trust_default_deny";
+    if (decision.decision === "deny" && !defaultDeny) {
       throw conflict("An existing policy blocks this tool. Review the connection's permissions before granting access.");
     }
   }
