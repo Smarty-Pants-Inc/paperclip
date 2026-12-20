@@ -16,6 +16,15 @@ function errorText(error: unknown): string {
   return String(error);
 }
 
+function leafErrorMessages(error: unknown): string[] {
+  if (error === undefined) return [];
+  if (error instanceof AggregateError) {
+    const inner = error.errors.flatMap(leafErrorMessages);
+    return inner.length ? inner : [error.message];
+  }
+  return [error instanceof Error ? error.message : String(error)];
+}
+
 describeMaintenanceDatabase("skill package archive abort at maintenance shutdown", () => {
   beforeAll(async () => {
     await prepareMaintenanceRuntime();
@@ -84,9 +93,17 @@ describeMaintenanceDatabase("skill package archive abort at maintenance shutdown
       stoppedChild = true;
 
       const shutdownReport = `${stopError === undefined ? "" : errorText(stopError)}\n${server.output}`;
+      expect({
+        exitCode: server.exitCode,
+        signalCode: server.signalCode,
+        forcedKill: server.forcedKill,
+      }).toEqual({ exitCode: 0, signalCode: null, forcedKill: false });
       expect(shutdownReport).not.toMatch(
-        /uncaught|unhandled|Emitted 'error' event|AbortError: The operation was aborted|Maintenance child exited \((?!0\/null)[^)]+\)/i,
+        /uncaught|unhandled|Emitted 'error' event|AbortError: The operation was aborted|Maintenance child shutdown timed out|Maintenance child did not exit after shutdown|Maintenance child exited \((?!0\/null)[^)]+\)/i,
       );
+      const stopErrors = leafErrorMessages(stopError);
+      expect(stopErrors.length).toBeLessThanOrEqual(1);
+      expect(stopErrors.filter(message => !/^Maintenance child exited \(0\/null\)(?::|$)/.test(message))).toEqual([]);
     } finally {
       if (!stoppedChild) await server.stop().catch(() => {});
       await fixture.$client.end({ timeout: 1 });
