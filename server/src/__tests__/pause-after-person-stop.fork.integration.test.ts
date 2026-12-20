@@ -8,6 +8,8 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
+import { issueService } from "../services/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -36,7 +38,7 @@ describe("a manual Pause during a person's Stop", () => {
     await temporary?.cleanup();
   });
 
-  async function stopped(extra: "queued" | "returned" | "steer" | "both" | "own" | "none" = "none") {
+  async function stopped(extra: "queued" | "returned" | "steer" | "both" | "own" | "none" = "none", scenario = "") {
     const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     const owner = randomUUID(), member = randomUUID(), boot = randomUUID();
     const startedAt = new Date(Date.now() - 10_000);
@@ -88,8 +90,28 @@ describe("a manual Pause during a person's Stop", () => {
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3, sourceEventId: "only-other", eventType: "item.completed",
         payload: { prpEvent: { turnId: "turn-1", payload: { kind: "agentMessage", channel: "final", answers: [other] } } } });
     }
+    if (scenario.startsWith("explicit")) {
+      const writer = issueService(db);
+      const posted = await writer.addComment(issueId, scenario === "explicit marker" ? "Stopped." : "The answer is blue.", { agentId, runId });
+      const latest = scenario === "explicit earlier" ? await writer.addComment(issueId, "A later note.", { agentId, runId }) : posted;
+      const { decision } = resolveHeartbeatRunResponse({ resultJson: null, nativeFinalAnswer: true, existingComment: latest,
+        runComments: [latest, posted], finalAgentMessage: { channel: "final", sourceEventId: "final", text: posted.body } });
+      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id });
+      if (scenario === "explicit earlier") expect(decision.reasonCodes).toContain("run_comment_holds_final_answer");
+      const semanticToolReceipts = scenario === "explicit progress" ? { note: { operationId: "report_progress", result: { commentId: posted.id } } } : {};
+      await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: decision, semanticToolReceipts } }).where(eq(heartbeatRuns.id, runId));
+    }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
+    let later: string | undefined;
+    if (scenario.startsWith("joined")) {
+      const joined = await admitPersonStop(db, await readRun(), { userId: member, pressedAt: new Date().toISOString(), requestId: null });
+      expect(joined).toMatchObject({ kind: "turn", attemptId: admitted.attemptId });
+      if (scenario === "joined later") {
+        later = (await issueService(db).addComment(issueId, "This is a new question.", { userId: member })).id;
+        await wake(later, member);
+      }
+    }
     // The provider interruption is durable before the owner settles its attempt. The run is still live.
     await event(4, "turn.interrupted");
     setNativeExecutionActive(runId, true);
@@ -97,7 +119,7 @@ describe("a manual Pause during a person's Stop", () => {
     finally { setNativeExecutionActive(runId, false); }
     expect(await answerPersonStop(db, companyId, runId, admitted)).toEqual({ turnId: "turn-1" });
     if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
-    return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun };
+    return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun, later };
   }
 
   it("does not replace an acknowledged Stop with a run cancellation on a different controller", async () => {
@@ -116,9 +138,10 @@ describe("a manual Pause during a person's Stop", () => {
     expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(false);
   }, 60_000);
 
-  it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only"] as const)(
+  it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
+    "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "joined", "joined later"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
-      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario === "steer only" ? "both" : "none");
+      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario === "steer only" ? "both" : "none", scenario);
       const lifecycle = createAgentLifecycle(db);
       await lifecycle.pauseAgent(f.agentId);
       const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
@@ -151,7 +174,7 @@ describe("a manual Pause during a person's Stop", () => {
         await work.process(f.agentId);
         const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
         expect(await state()).toBe("paused");
-        const owed = ["opening", "steer", "stopped marker", "steer only"].includes(scenario);
+        const owed = ["opening", "steer", "stopped marker", "steer only", "explicit marker", "explicit progress", "joined later"].includes(scenario);
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
         expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
@@ -166,7 +189,7 @@ describe("a manual Pause during a person's Stop", () => {
         }
         const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
         expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
-          contextSnapshot: { wakeCommentIds: [scenario === "steer" ? f.other : f.opening] } }] : []);
+          contextSnapshot: { wakeCommentIds: [f.later ?? (scenario === "steer" ? f.other : f.opening)] } }] : []);
       } finally { await work.stop(); }
     });
 
