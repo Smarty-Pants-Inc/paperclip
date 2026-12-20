@@ -102,6 +102,12 @@ Restoration requires the exact bootstrap failure, no execution or allocation,
 current chat authority, unchanged board input and no prior delivery. It records
 an audit event and retains the failed run and original skipped receipts.
 
+A person's answer to a question can wait behind a recovery hold without a
+separate comment. After that hold resolves, the queue checks the saved answer,
+its author, the current assignee and any Stop before it promotes the original
+`question-response` receipt. It does not create a second request. The normal
+task and dispatch rules still apply.
+
 Several retained recovery holds can describe the same failed execution. A
 historical hold without a system recovery record uses the current exact Retry's
 workspace strategy for that run. It does not borrow another run's strategy or

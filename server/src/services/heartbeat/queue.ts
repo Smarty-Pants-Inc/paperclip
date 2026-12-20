@@ -65,6 +65,8 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
+import { personStopOutcome } from "../person-stop-result.js";
+import { canonicalExecutionUuid } from "../execution-identity.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
@@ -2853,6 +2855,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       .orderBy(...wakeDispatchOrder).limit(50);
   }
 
+  // A typed answer has no comment to re-read. Recheck the receipt's own hold and Stop
+  // boundary under the task lock: the resumer's hint can belong to a later request.
+  async function canResumeHeldAnswer(tx: Db, wake: typeof agentWakeupRequests.$inferSelect, issueId: string) {
+    const wait = parseObject(wake.payload?.executionWait);
+    const holdId = readNonEmptyString(wait.recoveryActionId);
+    if (wait.reason !== "execution_recovery" || !holdId || !isUuidLike(holdId)) return false;
+    const [source] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+      resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
+        'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+      eq(heartbeatRuns.companyId, wake.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)),
+    )).where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.id, holdId), eq(issueRecoveryActions.status, "resolved"))).for("share");
+    if (!source?.finishedAt || (recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!)) return false;
+    const stop = personStopOutcome(source.resultJson);
+    const pressed = readNonEmptyString(parseObject(source.resultJson.personStop).requestedAt);
+    if (stop && (!pressed || !(wake.requestedAt.getTime() > Date.parse(pressed)))) return false;
+    const answer = await readQueuedInteractionResponse(tx, wake.companyId, issueId, wake.payload);
+    return answer?.source.interactionKind === "ask_user_questions" && answer.comment.authorUserId === wake.requestedByActorId;
+  }
+
   /** The resolved-hold resumer's choice for one hint, or null when it sends nothing: the owner's oldest saved person
    * request on the task with undelivered input, and whether it is older than a person's Stop of the hint hold's run. */
   async function resolvedHoldPersonPick(hinted: typeof agentWakeupRequests.$inferSelect, action: typeof issueRecoveryActions.$inferSelect) {
@@ -4551,6 +4574,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         async (tx, { lockedIssue, lockIssue, prepareRecovery }) => {
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
+          let heldAnswerId: string | undefined;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
@@ -4571,7 +4595,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);
-            if (!pending || (!opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
+            if (pending && opts.queuedCommentRequestId === pending.id && !wakeCommentId && isPersonAnswer()) {
+              if (pending.runId || pending.reason !== "issue_commented" || pending.requestedByActorType !== "user" || !pending.requestedByActorId ||
+                pending.requestedByActorId !== opts.requestedByActorId || pending.idempotencyKey !== opts.idempotencyKey ||
+                pending.idempotencyKey !== `question-response:${pending.payload?.interactionId}` || pending.payload?.queuedCommentInterrupt ||
+                pending.payload?.interactionId !== enrichedContextSnapshot.interactionId || pending.payload?.interactionStatus !== "answered" ||
+                enrichedContextSnapshot.interactionStatus !== "answered" || enrichedContextSnapshot.interactionKind !== "ask_user_questions" ||
+                lockedIssue?.assigneeAgentId !== agentId || lockedIssue.assigneeUserId || ["done", "cancelled"].includes(lockedIssue.status) ||
+                (isConversation(lockedIssue) && lockedIssue.conversationUserId !== pending.requestedByActorId) ||
+                !await canResumeHeldAnswer(tx as unknown as Db, pending, issueId)) return { kind: "deferred" as const };
+              heldAnswerId = pending.id;
+              if (payload) delete payload.executionWait;
+            }
+            if (!pending || (!heldAnswerId && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
@@ -4629,7 +4665,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 Object.assign(enrichedContextSnapshot, wakeFields.contextSnapshot);
               }
             }
-            if (opts.queuedCommentRequestId) {
+            if (opts.queuedCommentRequestId && !heldAnswerId) {
               const ids = await undeliveredLegacyUserCommentIds(tx as unknown as Db,
                 agent.companyId, issueId, agentId, queuedCommentIdsFromWakePayload(pending.payload));
               if (!wakeCommentId || !ids.includes(wakeCommentId)) return { kind: "deferred" as const };
@@ -6505,6 +6541,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
+            heldAnswerId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
