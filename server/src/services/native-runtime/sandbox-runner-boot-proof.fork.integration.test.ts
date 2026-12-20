@@ -24,6 +24,9 @@ import { sandboxRunnerLineageEnded, sandboxRunnersEndedByNewBoot } from "./sandb
 const describeWithRunnerd = process.platform === "linux" && existsSync(defaultCapabilityRunnerdBinary()) ? describe : describe.skip;
 
 const exec = promisify(execFile);
+/** The mark this suite's sandboxes put in the environment of every process they start. */
+const SANDBOX_MARK_NAME = "PAPERCLIP_TEST_SANDBOX";
+const SANDBOX_MARK = randomUUID();
 
 describe("a reopened sandbox proves its Runners ended before their files are saved (fork)", () => {
   let root: string;
@@ -43,11 +46,13 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
     await fs.rm(root, { recursive: true, force: true });
   });
 
-  /** The sandbox's command runner: commands run in the sandbox directory, as on the remote allocation. */
+  /** The sandbox's command runner: commands run in the sandbox directory, as on the remote allocation. Every process
+   * the sandbox starts carries the sandbox's mark in its environment, wherever it later works. */
   const runner: CommandManagedRuntimeRunner = {
     execute: async input => {
       try {
-        const result = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? root, env: { ...process.env, ...input.env },
+        const result = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? root,
+          env: { ...process.env, ...input.env, [SANDBOX_MARK_NAME]: SANDBOX_MARK },
           timeout: input.timeoutMs, maxBuffer: 4 * 1024 * 1024 });
         return { exitCode: 0, stdout: result.stdout, stderr: result.stderr, timedOut: false, signal: null, pid: process.pid,
           startedAt: new Date().toISOString() };
@@ -176,7 +181,7 @@ describe("a reopened sandbox proves its Runners ended before their files are sav
       try {
         const text = readFileSync(`/proc/${pid}/stat`, "utf8");
         const fields = text.slice(text.lastIndexOf(") ") + 2).split(" ");
-        return { state: fields[0]!, ppid: Number(fields[1]) };
+        return { state: fields[0]!, ppid: Number(fields[1]), started: Number(fields[19]) };
       } catch { return null; }
     };
     const alive = (pid: number) => { const stat = statOf(pid); return stat !== null && stat.state !== "Z" && stat.state !== "X"; };
@@ -218,7 +223,7 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       const runnerInstanceId = randomUUID();
       const init = spawn("python3", ["-c", INIT, process.execPath, "-e", RUNNER, mode, path.join(root, "notes.txt"),
         "--runner-id", runnerInstanceId],
-        { stdio: ["ignore", "pipe", "inherit"] });
+        { stdio: ["ignore", "pipe", "inherit"], env: { ...process.env, [SANDBOX_MARK_NAME]: SANDBOX_MARK } });
       inits.push(init.pid!);
       const lines = createInterface({ input: init.stdout! })[Symbol.asyncIterator]();
       const [, pid, ticks] = (await lines.next()).value!.split(" ");
@@ -251,28 +256,50 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     }
     /** The clock tick a process starting now gets: a live Runner's sampler reads the table up to the moment it writes. */
     const ticksNow = async () => Number((await exec("sh", ["-c", "cut -d ' ' -f 22 /proc/self/stat"])).stdout.trim());
-    /** Moves a journal's last sample to now, as a live Runner's sampler does each time it reads the process table. */
-    async function sampleJournalAgain(directory: string) {
-      const now = await ticksNow();
+    /** Moves a journal's last sample just past the named processes, and no further: a live Runner's sampler reads each
+     * process it moves past and finds it outside the lineage, and here only the named processes were read that way.
+     * It never moves past an orphan of a sandbox here: then it moves nothing and answers false. */
+    async function sampleJournalAgain(directory: string, foreign: number[], own: { has: (pid: number) => boolean }) {
+      const seen = foreign.flatMap(pid => { const stat = statOf(pid); return stat ? [stat.started] : []; });
+      if (!seen.length) return true;
+      // The reap counts an orphan that started at or after the last sample, so the sample moves one tick past them.
+      const through = Math.max(...seen) + 1;
+      const records: Array<[string, { sampled_through: number }]> = [];
       for (const name of await fs.readdir(directory).catch(() => [] as string[])) {
         if (!/^lineage-.*\.json$/.test(name)) continue;
-        const record = JSON.parse(await fs.readFile(path.join(directory, name), "utf8"));
-        await fs.writeFile(path.join(directory, name), JSON.stringify({ ...record, sampled_through: now }));
+        records.push([name, JSON.parse(await fs.readFile(path.join(directory, name), "utf8"))]);
       }
+      const from = Math.min(through, ...records.map(([, record]) => record.sampled_through));
+      for (const entry of readdirSync("/proc")) {
+        if (!/^[1-9][0-9]*$/.test(entry)) continue;
+        const pid = Number(entry), stat = statOf(pid);
+        if (!stat || stat.state === "Z" || stat.started < from || stat.started >= through) continue;
+        if ((stat.ppid === 1 || !alive(stat.ppid)) && own.has(pid)) return false;
+      }
+      for (const [name, record] of records) if (through > record.sampled_through) {
+        await fs.writeFile(path.join(directory, name), JSON.stringify({ ...record, sampled_through: through }));
+      }
+      return true;
     }
     /** The version of runnerd's lineage journal and writer marker schemas. */
     const JOURNAL_VERSION = 1;
-    /** Every process of this case's sandboxes: each init and every process under it, and any process working in the
-     * sandbox directory, where the sandbox's commands run (an orphan the sandbox started is no longer under its init). */
+    /** Every process of this suite's sandboxes: each init and every process under it, any process carrying the
+     * sandbox's mark in its environment (an orphan the sandbox started is no longer under its init, and it may work
+     * in another directory), and any process working in the sandbox directory. A live process whose environment
+     * cannot be read counts as the sandbox's. */
     const sandboxProcesses = () => {
       const under = new Set(inits.flatMap(init => [init, ...tree(init)]));
       const directory = realpathSync(root);
+      const mark = `${SANDBOX_MARK_NAME}=${SANDBOX_MARK}`;
       return { has: (pid: number) => {
         if (under.has(pid)) return true;
         try {
+          if (readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(mark)) return true;
+        } catch { return alive(pid); }
+        try {
           const cwd = readlinkSync(`/proc/${pid}/cwd`);
           return cwd === directory || cwd.startsWith(directory + path.sep);
-        } catch { return false; }
+        } catch { return alive(pid); }
       } };
     };
     /** How many times this case's runner ran a reap, retries included. */
@@ -284,10 +311,11 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
     // on the host leave them all the time: each launch detaches the Runner's stderr trimmer (a double fork), an orphan
     // that loops every 15 s while its Runner lives. The journal here is written by hand at the start of a case, so it
     // stops sampling there, and every such orphan born later counts. A real Runner's sampler keeps reading the table
-    // until the Runner is stopped, which moves its last sample past the processes that are not in its lineage. So a
-    // refusal that names only processes outside this case's sandboxes is the machine's, not the sandbox's: the
-    // sandbox's runner samples the journal again, as that sampler would, and runs the reap again, at most six times.
-    // Any other refusal, or one that names a process of this sandbox, is returned as it is.
+    // until the Runner is stopped, which moves its last sample past the processes it read and found outside its
+    // lineage. So a refusal that names only processes outside this suite's sandboxes is the machine's, not the
+    // sandbox's: the sandbox's runner moves the journal's last sample past those named processes, and only those, as
+    // that sampler would, and runs the reap again, at most six times. Any other refusal, or one that names a process
+    // of a sandbox here, is returned as it is.
     const sandboxRunner: CommandManagedRuntimeRunner = { execute: async input => {
       for (let attempt = 1; ; attempt++) {
         const result = await runner.execute(input);
@@ -300,7 +328,7 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
         const own = sandboxProcesses();
         if (report.reason !== "unattributed_orphan" || !remaining.length || remaining.some(pid => own.has(pid))) return result;
         // The reap's journal directory: the Runner's state (a reap) or the kept copy it replays from.
-        await sampleJournalAgain(path.join(input.args[4]!, "process-lineage"));
+        if (!await sampleJournalAgain(path.join(input.args[4]!, "process-lineage"), remaining, own)) return result;
       }
     } };
     const lineageEnded = (companyId: string) => sandboxRunnerLineageEnded({ db, companyId, runner: sandboxRunner, runtimeRoot });
@@ -437,6 +465,43 @@ if(mode==="tool_then_exit")process.exit(0);setInterval(()=>{},1000)`;
       } finally {
         warn.mockRestore();
         try { process.kill(orphan, "SIGKILL"); } catch { /* already gone */ }
+      }
+    });
+
+    it("returns the refusal for a sandbox writer working from another directory on the first reap, while it writes", async () => {
+      const box = await sandbox("idle");
+      const { companyId, runId } = await run("succeeded");
+      await recordRunnerWithJournal(box, runId);
+      // The sandbox starts a writer after the Runner's last sample, which moves to a directory outside the sandbox's,
+      // leaves the sandbox's command orphaned, and keeps changing a file there.
+      const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), "boot-proof-elsewhere-"));
+      const file = path.join(elsewhere, "notes.txt");
+      const started = await runner.execute({ command: "sh", args: ["-c",
+        `cd "$1" && { "$2" -e "setInterval(()=>require('fs').appendFileSync(process.argv[1],'line\\n'),20)" "$3" >/dev/null 2>&1 & echo $!; }`,
+        "sh", elsewhere, process.execPath, file] });
+      const writer = Number(started.stdout.trim());
+      const journal = readdirSync(path.join(runtimeRoot, "sessions"), { recursive: true, encoding: "utf8" })
+        .find(entry => /process-lineage\/lineage-1\.json$/.test(entry))!;
+      const sampled = () => JSON.parse(readFileSync(path.join(runtimeRoot, "sessions", journal), "utf8")).sampled_through;
+      const before = sampled();
+      reapAttempts = 0;
+      const warn = vi.spyOn(logger, "warn");
+      try {
+        expect(readlinkSync(`/proc/${writer}/cwd`)).toBe(realpathSync(elsewhere));
+        expect(await lineageEnded(companyId)).toBe(false);
+        expect(reapAttempts).toBe(1);
+        expect(sampled()).toBe(before);
+        expect(warn.mock.calls.map(call => call[0])).toContainEqual(expect.objectContaining({
+          step: "reap_refused", runId, reason: "unattributed_orphan", remaining: expect.arrayContaining([writer]) }));
+        // The writer is never signalled, and it is still changing its file.
+        expect(alive(writer)).toBe(true);
+        const size = (await fs.stat(file)).size;
+        await new Promise(done => setTimeout(done, 200));
+        expect((await fs.stat(file)).size).toBeGreaterThan(size);
+      } finally {
+        warn.mockRestore();
+        try { process.kill(writer, "SIGKILL"); } catch { /* already gone */ }
+        await fs.rm(elsewhere, { recursive: true, force: true });
       }
     });
 
