@@ -14,7 +14,7 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
+import { and, count, eq } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
 import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
@@ -196,26 +196,25 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
-  // A Paperclip Runner model change no longer resets saved conversations: the
-  // run-start freshness path already accepts it when the session pointer survives.
-  // Adapter type, provider and acpxAgent changes still reset them, and now need
-  // explicit confirmation when saved task sessions would be removed.
+  // PATCH leaves model changes to run-start freshness. Other writers (rollback,
+  // import, managed reset) omit the flag and keep their original reset rules.
+  const confirmation = options?.confirmResetConversations;
+  const resetKeys = confirmation === undefined ? ["provider", "acpxAgent", "model"] : ["provider", "acpxAgent"];
   const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent"].some(
-      (key) => priorAdapterConfig[key] !== afterConfig[key],
-    ));
+    || (updated.adapterType === "paperclip_runner" && resetKeys.some(key => priorAdapterConfig[key] !== afterConfig[key]));
   if (changedExecution) {
-    const savedSessionCount = await txDb.select({ id: agentTaskSessions.id }).from(agentTaskSessions)
-      .where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)))
-      .then(rows => rows.length);
-    if (savedSessionCount > 0 && !options?.confirmResetConversations) {
-      throw conflict(
-        `This change resets conversations for this agent and would remove ${savedSessionCount} saved task session${savedSessionCount === 1 ? "" : "s"}. Send confirmResetConversations: true to reset them.`,
-        { code: "agent_config_change_resets_conversations", savedSessionCount },
-      );
+    const sessions = and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id));
+    if (confirmation === false) {
+      const [{ savedSessionCount }] = await txDb.select({ savedSessionCount: count() }).from(agentTaskSessions).where(sessions);
+      if (savedSessionCount > 0) {
+        throw conflict(
+          `This change would reset ${savedSessionCount} saved conversation${savedSessionCount === 1 ? "" : "s"}. Send confirmResetConversations: true to continue.`,
+          { code: "agent_config_change_resets_conversations", savedSessionCount },
+        );
+      }
     }
     await notifyExternalConversationSettlement(txDb, { companyId: existing.companyId });
-    await txDb.delete(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, existing.companyId), eq(agentTaskSessions.agentId, id)));
+    if (confirmation !== false) await txDb.delete(agentTaskSessions).where(sessions);
     await txDb.update(agentRuntimeState).set({ adapterType: updated.adapterType, sessionId: null, stateJson: {}, updatedAt: new Date() })
       .where(and(eq(agentRuntimeState.companyId, existing.companyId), eq(agentRuntimeState.agentId, id)));
   }
