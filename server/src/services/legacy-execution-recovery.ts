@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { invalidatePendingPreparationContinuationCache } from "./deferred-execution-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -22,7 +23,7 @@ import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { preservePersonStopResultSql } from "./person-stop-result.js";
 import { claimedAdapterType, CONVERSATION_ADAPTER_TYPES, CONVERSATION_CONTINUATION_POLICY, hasConversationContinuationPolicy } from "./conversation-continuation.js";
-import { legacyControllerBootId, proveLegacyController } from "./legacy-controller-lease.js";
+import { LEGACY_PREPARATION_WAIT, legacyControllerBootId, proveLegacyController } from "./legacy-controller-lease.js";
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
@@ -52,6 +53,10 @@ type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
   + "They are kept where they were and are not applied. Press Retry to continue from the last saved version in a new workspace.";
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
+
+export function isLegacyPreparationWait(action: Pick<typeof issueRecoveryActions.$inferSelect, "cause" | "evidence">) {
+  return action.cause === LEGACY_RECOVERY_CAUSE && action.evidence.adapterRecovery === LEGACY_PREPARATION_WAIT;
+}
 
 /** `restore_failed` is also what a conservative retention records while a stopped run's files are still in its
  * sandbox. Every other code is a classified copy-back failure, so the files really were not put back. */
@@ -364,8 +369,11 @@ export async function terminalizeLegacyExecution(input: {
         return updated;
       const now = new Date();
       const notPutBack = filesNotPutBack(updated, input.filesNotPutBack || existing?.evidence.filesNotPutBack === true);
+      // A preparation wait does not make the system the owner of a later file failure.
+      const preparationWait = existing && isLegacyPreparationWait(existing);
       const evidence = {
         ...existing?.evidence,
+        ...(preparationWait ? { adapterRecovery: undefined } : {}),
         runId: run.id,
         ...(notPutBack ? { filesNotPutBack: true } : {}),
         originalFailureCode: updated.errorCode,
@@ -376,7 +384,7 @@ export async function terminalizeLegacyExecution(input: {
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: run.id, replay: "blocked",
           actionOutcome: "unknown", recordedAt: now.toISOString() },
       };
-      const values = { status: "resolved", outcome: "blocked", ownerType: existing?.ownerType === "system" ? "system" : "board",
+      const values = { status: "resolved", outcome: "blocked", ownerType: existing?.ownerType === "system" && !preparationWait ? "system" : "board",
         ownerAgentId: null, ownerUserId: null, returnOwnerAgentId: null, evidence, resolvedAt: now, updatedAt: now,
         wakePolicy: null, monitorPolicy: null,
         nextAction: await workspaceRecoveryNextAction(tx, updated, notPutBack),
@@ -404,27 +412,39 @@ export async function terminalizeLegacyExecution(input: {
       // retained user intent remains authoritative after that successor finishes.
       const reconciled = await findRecordedLegacyDecision(tx as unknown as Db, run, task.id, updated.resultJson);
       if (reconciled) return updated;
-      await issueRecoveryActionService(tx as unknown as Db).upsertSourceScoped({
+      // The preparer still owns cleanup. Keep the admission fence for Retry and
+      // new messages without asking the board or the parent to intervene.
+      // Only the task binding the disposition worker can find can wait for it.
+      const settling = updated.contextSnapshot?.issueId === task.id && await operatorStoppedBeforeSelection(tx as unknown as Db, updated);
+      const actions = issueRecoveryActionService(tx);
+      const fingerprint = `legacy-execution:${run.id}`;
+      if (settling) {
+        // A revisit is not another attempt. Escalation wakes the parent too.
+        const wait = await actions.getActiveForIssue(run.companyId, task.id);
+        if (wait?.fingerprint === fingerprint && wait.evidence.runId === run.id && isLegacyPreparationWait(wait)) return updated;
+      }
+      await actions.upsertSourceScoped({
         companyId: run.companyId,
         sourceIssueId: task.id,
         kind: "active_run_watchdog",
-        ownerType: "board",
+        ownerType: settling ? "system" : "board",
         returnOwnerAgentId: task.assigneeAgentId,
         cause: LEGACY_RECOVERY_CAUSE,
-        fingerprint: `legacy-execution:${run.id}`,
+        fingerprint,
         evidence: {
           runId: run.id,
           ...(isCurrentReviewer ? { reviewParticipantAgentId: run.agentId } : {}),
           originalFailureCode: updated.errorCode,
           ...(hasWorkspaceRestoreFailure(updated.resultJson) ? { workspaceRestoreFailure: updated.resultJson!.workspaceRestoreFailure } : {}),
           ...(hasRequiredWorkspaceRecovery(updated.resultJson) ? { workspaceRestoreRecovery: updated.resultJson!.workspaceRestoreRecovery } : {}),
-          adapterRecovery: "unsupported_or_unknown",
+          adapterRecovery: settling ? LEGACY_PREPARATION_WAIT : "unsupported_or_unknown",
           attempt: executionFailureRetryCount(run) + 1,
         },
-        nextAction: hasRequiredWorkspaceRecovery(updated.resultJson)
-          || hasWorkspaceRestoreFailure(updated.resultJson) ? await workspaceRecoveryNextAction(tx, updated, input.filesNotPutBack)
-          : "The run stopped before it finished, and Paperclip cannot tell which of its last actions took effect. "
-            + "Press Retry to continue the task in a fresh run; the agent checks those actions before repeating any.",
+        nextAction: settling ? "The run was stopped before it started work. Paperclip is finishing cleanup."
+          : hasRequiredWorkspaceRecovery(updated.resultJson) || hasWorkspaceRestoreFailure(updated.resultJson)
+            ? await workspaceRecoveryNextAction(tx, updated, input.filesNotPutBack)
+            : "The run stopped before it finished, and Paperclip cannot tell which of its last actions took effect. "
+              + "Press Retry to continue the task in a fresh run; the agent checks those actions before repeating any.",
         maxAttempts: 3,
         wakePolicy: null,
         supersedeOnIdentityChange: true,
@@ -487,6 +507,7 @@ export async function settleInterruptedNativeBootstrap(
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
     }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (holds.length) {
+      invalidatePendingPreparationContinuationCache(task.companyId);
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     }
@@ -523,6 +544,7 @@ export async function recordInterruptedPreparationContinuation(db: Db, run: Pick
       !["delivered", "delegated", "exhausted", "blocked"].includes(String(action.evidence.bootstrapPreparationContinuation))
       && action.evidence.bootstrapPreparationContinuation !== state);
     if (!pending.length) return;
+    invalidatePendingPreparationContinuationCache(run.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     for (const action of pending) await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), evidence: {
       ...action.evidence, bootstrapPreparationContinuation: state,
@@ -647,15 +669,9 @@ export async function settleCancelledLegacyPreparation(
  * before it calls the adapter. Both writes require `status = 'running'`, so a
  * cancelled run still at `preparing` with no process, session, native or
  * execution record never reached provider work (the same proof as
- * legacy-shutdown-before-dispatch.ts). The run's preparer must also be unable
- * to unwind: either this boot's executor of the claim has not started, or the
- * claim's lease has expired and its owner is `ownerBootId`, which the caller
- * found to be this boot (with nothing running it here) or proved gone with the
- * shared prover. Without `ownerBootId` the owner is not checked (the first read).
- * Conversation-adapter runs are left at `preparing`: the stop check accepts
- * that shape for them, not `settled`.
+ * legacy-shutdown-before-dispatch.ts). This does not prove cleanup finished.
  */
-function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerBootId?: string) {
+function cancelledBeforeDispatchCondition() {
   return and(
     eq(heartbeatRuns.runtimeMode, "legacy"), eq(heartbeatRuns.status, "cancelled"),
     sql`${heartbeatRuns.startedAt} is not null`, eq(heartbeatRuns.executionStage, "preparing"),
@@ -674,6 +690,29 @@ function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_ex
     sql`not exists (select 1 from ${heartbeatRunEvents}
       where ${and(eq(heartbeatRunEvents.companyId, heartbeatRuns.companyId),
         eq(heartbeatRunEvents.runId, heartbeatRuns.id), executionStartedEventPredicate())})`,
+  )!;
+}
+
+/** Called with the terminal run locked. A marker alone cannot overrule a dispatch. */
+async function operatorStoppedBeforeSelection(tx: Db, run: Run) {
+  const startup = run.resultJson?.startupCancellation as Record<string, unknown> | undefined;
+  if (startup?.beforeNativeSelection !== true || run.status !== "cancelled" || run.errorCode !== "cancelled"
+    || !run.finishedAt || run.runtimeModeResolvedAt || claimedAdapterType(run) !== "paperclip_runner"
+    || run.resultJson?.executionRecovery !== undefined || run.resultJson?.firstTurnDispatchCommitted) return false;
+  const stop = readRunCancellation(run.resultJson);
+  if (stop?.source !== "operator" || !stop.expected || stop.initiator.type !== "user") return false;
+  const [proof] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id), cancelledBeforeDispatchCondition(),
+  ));
+  return Boolean(proof);
+}
+
+/** Settlement also needs an executor that cannot unwind: an unstarted claim
+ * on this boot or an expired lease whose owner is proved gone after the first read.
+ * Conversation adapters need `preparing`, not `settled`, for their own Stop check. */
+function unstartedCancelledLegacyCondition(owner: { bootId: string } | "lease_expired", ownerBootId?: string) {
+  return and(
+    cancelledBeforeDispatchCondition(),
     owner === "lease_expired"
       ? and(sql`${heartbeatRuns.controllerLeaseExpiresAt} <= clock_timestamp()`,
         sql`${heartbeatRuns.resultJson}->'cancellation'->'expected' = 'true'::jsonb`,

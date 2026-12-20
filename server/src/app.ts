@@ -1,4 +1,5 @@
 import { authorizationReadScope } from "./services/authorization-read-scope.js";
+import { registerDbPluginWorkerManager } from "./services/plugin-worker-registry.js";
 import type { IdleDeadlineOwners } from "./services/idle-deadline-types.js";
 import { startMcpClientMirrorSync } from "./services/public-mcp/client-mirror-sync.js";
 import { registerIdleMcpOwners } from "./services/public-mcp/idle-sleep-proof.js";
@@ -117,7 +118,6 @@ import { cloudRuntimeIdentityMiddleware } from "./middleware/cloud-runtime-ident
 import { runtimeCanonicalOrigin } from "./services/cloud-runtime-identity.js";
 import { cloudControlMiddleware } from "./middleware/cloud-control.js";
 import { runnerCallOutcomeMiddleware } from "./middleware/runner-call-outcome.js";
-import { cloudRoutes } from "./routes/cloud.js";
 import { cloudInferenceInternalProxyRoutes, cloudInferenceRoutes } from "./routes/cloud-inference.js";
 import { onboardingTelemetryRoutes } from "./routes/onboarding-telemetry.js";
 import {
@@ -197,7 +197,6 @@ import {
   chatChannelRoutes,
   chatWebhookRoutes,
 } from "./routes/chat-channels.js";
-import { smokeLabRoutes } from "./routes/smoke-lab.js";
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
@@ -229,7 +228,6 @@ import {
 import { llmRoutes } from "./routes/llms.js";
 import { authRoutes } from "./routes/auth.js";
 import { isPasswordAuthDisabled, passwordAuthGuard } from "./auth/password-auth-policy.js";
-import { resolvePostHogProxyMount } from "./routes/posthog-proxy.js";
 import { assetRoutes } from "./routes/assets.js";
 import { accessRoutes } from "./routes/access.js";
 import { pluginRoutes } from "./routes/plugins.js";
@@ -610,11 +608,6 @@ export async function createApp(
     (req as unknown as { rawBody: Buffer }).rawBody = buf;
   };
 
-  // Browser analytics on Paperclip Cloud only. Mounted before every body
-  // parser so PostHog payloads stream through unread; see routes/posthog-proxy.ts.
-  const posthogProxy = resolvePostHogProxyMount(process.env);
-  if (posthogProxy) app.use(posthogProxy.path, posthogProxy.router);
-
   app.use(
     COMPANY_IMPORT_API_PATH,
     express.json({
@@ -693,6 +686,7 @@ export async function createApp(
   const agentAvatars = agentAvatarRoutes();
   app.use("/api", agentAvatars.router);
   const workerManager = opts.pluginWorkerManager ?? createPluginWorkerManager();
+  registerDbPluginWorkerManager(db, workerManager);
   app.use("/api/customer-success/v1", customerSuccessRoutes(db, opts.storageService, {
     pluginWorkerManager: workerManager,
   }));
@@ -868,7 +862,6 @@ export async function createApp(
   const primaryPolicy = primaryAgentPolicy(db);
   api.use("/health", health);
   api.use(openApiRoutes({ deploymentMode: opts.deploymentMode }));
-  api.use("/cloud", cloudRoutes());
   api.use(cloudInferenceRoutes(db, cloudTrialInferenceController));
   api.use(onboardingTelemetryRoutes());
   const headlessHeartbeat = heartbeatService(db, { pluginWorkerManager: workerManager });
@@ -893,7 +886,7 @@ export async function createApp(
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));
   api.use(recordRoutes(db, opts.storageService));
-  api.use(coordinationRoutes(db));
+  api.use(coordinationRoutes(db, { heartbeat: headlessHeartbeat }));
   api.use(teamsCatalogRoutes(db));
   // The setup-token login session service. The router builds it and hands it
   // back through the callback below, so the shutdown hook can cancel every live
@@ -1148,12 +1141,6 @@ export async function createApp(
     }),
   );
   api.use(connectionIntentBoardRoutes(db, connectionIntentHeartbeat));
-  api.use(
-    smokeLabRoutes(db, {
-      deploymentMode: opts.deploymentMode,
-      deploymentExposure: opts.deploymentExposure,
-    }),
-  );
   const jobCoordinator = createPluginJobCoordinator({
     db,
     lifecycle,
@@ -1578,7 +1565,7 @@ export async function createApp(
   deliveryWork.register(DELIVERY_QUEUES.scheduledBoardPosts, createScheduledBoardPostsWorker(db, { deploymentMode: opts.deploymentMode }).deliveryTask);
   deliveryWork.register(
     DELIVERY_QUEUES.managedChannelPools,
-    createManagedChannelPoolWorker(db, heartbeatService(db)).deliveryTask,
+    createManagedChannelPoolWorker(db, heartbeatService(db, { pluginWorkerManager: workerManager })).deliveryTask,
   );
 
 

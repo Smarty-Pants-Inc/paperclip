@@ -1,9 +1,10 @@
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { hasPendingPersonQuestion } from "./issue-question-context.js";
 import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access-denial.js";
-import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -15,16 +16,61 @@ export type BlockedRootProbeRow = {
 
 export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
 
+/** A resolved no-replay decision can still owe a file save. Only the system's
+ * current adoption of that same source covers the task, not the historical
+ * decision itself or an exhausted generation returned to the board. */
+function savingFiles() {
+  const { status, outcome, ownerType, evidence } = issueRecoveryActions;
+  return sql<boolean>`(${status} = 'resolved' and ${outcome} = 'blocked' and ${ownerType} = 'system'
+    and ${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
+    and ${evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
+    and ${evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+    and ${evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+    and ${evidence}#>>'{automaticRecovery,runId}' = ${evidence}->>'runId'
+    and ${evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+    and ${evidence}#>>'{systemRecovery,sourceRunId}' = ${evidence}->>'runId'
+    and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
+}
+
+export function blockerHoldCondition() {
+  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
+}
+
+/** Only fetch runs for file holds in this graph. Use the sweep's source and
+ * start bound: a scheduled save may have no attempt and no deadline. */
+export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionIds: string[]) {
+  // The recovery services themselves import the issue reader.
+  const { savedWorkRecoveryPending } = await import("./recovery/assigned-work-invariant.js");
+  const { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } = await import("./workspace-recovery-source.js");
+  const { evidence } = issueRecoveryActions;
+  const rows = await db.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id,
+    runId: heartbeatRuns.id, sourceFinishedAt: heartbeatRuns.finishedAt,
+    state: sql<"scheduled" | "running">`${evidence}#>>'{systemRecovery,state}'`,
+    nextAttemptAt: sql<unknown>`${evidence}#>'{systemRecovery,nextAttemptAt}'`,
+    activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
+  }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+    eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
+    // The old run can still owe files after reassignment, but it cannot do the new owner's work.
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId),
+      eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
+    .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
+      savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
+  const now = new Date();
+  const epoch = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
+  return rows.filter(row => savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
+    .map(row => row.issueId);
+}
+
 // The summary projection and the direct probe need only existence. The graph
 // reads the actual owner and checks provider resumption before counting a hold.
 export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
-  return sql<boolean>`exists (select 1 from ${issueRecoveryActions} h where h.company_id = ${companyId}
-    and h.source_issue_id = ${issueId} and h.status in ('active', 'escalated'))`;
+  return sql<boolean>`exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
+    and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${blockerHoldCondition()})`;
 }
 
 export function blockerHoldFields() {
   return {
-    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()} or ${savingFiles()}, false)`,
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
       eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),

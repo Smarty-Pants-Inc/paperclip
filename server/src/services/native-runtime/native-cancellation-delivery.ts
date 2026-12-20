@@ -8,7 +8,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
-import { CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_TTL_MS, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
+import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
@@ -65,7 +65,7 @@ async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string
     if (!(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(named).for("update")).length) return false;
     return (await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(named,
       sql`${nativeRunFinalizations.updatedAt} < clock_timestamp()
-        - (${CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond')`))).length > 0;
+        - (${effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs()} * interval '1 millisecond')`))).length > 0;
   });
 }
 
