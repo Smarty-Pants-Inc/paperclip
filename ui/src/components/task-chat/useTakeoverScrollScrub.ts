@@ -337,6 +337,8 @@ export function useTakeoverScrollScrub({
       rafId = requestAnimationFrame(() => {
         scheduled = false;
         rafId = null;
+        // A pending scroll can arrive before the replacement's first resize.
+        if (firstMeasure) return measureDock();
         const delta = scroller.scrollTop - lastScrollTop;
         lastScrollTop = scroller.scrollTop;
         syncFromScroll(delta);
@@ -411,10 +413,11 @@ export function useTakeoverScrollScrub({
       // A hidden conversation is parked at the top, not at a reader's place.
       const restore = firstMeasure && resizeOnScroll && !scroller.closest("[inert]");
       firstMeasure = false;
-      const distance = restore ? distanceToBottom() : 0;
       if (restore) lastScrollTop = scroller.scrollTop;
       if (!optsRef.current.manualCollapsed && progressRef.current <= 0.01) measureResting();
       else updateLiveDockHeight();
+      // The previous card's folded padding understates the distance until the spacer is restored.
+      const distance = restore ? distanceToBottom() : 0;
       if (distance > 48) syncFromScroll(0, distance);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
