@@ -5,6 +5,7 @@ import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { instanceSettingsApi } from "@/api/instanceSettings";
+import { primaryAgentApi } from "@/api/primaryAgent";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
 import { useRecentTasks } from "@/hooks/useRecentTasks";
@@ -21,6 +22,7 @@ import {
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, cn, projectRouteRef } from "@/lib/utils";
+import { useQueryView } from "./QueryView";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -180,11 +182,30 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const primaryPresentation = usePrimaryAgentPresentation(companyId);
   const ownPrimaryAgentId = primaryPresentation?.primaryAgentId ?? null;
   const otherPrimaryAgents = useOtherPrimaryAgents(companyId, userId).data;
-  // Every agent shown in the primary-agents section stays out of Recents and out of the pins.
-  const primaryAgentIdsShown = useMemo(() => [...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []), ...(otherPrimaryAgents ?? []).map(entry => entry.agentId)], [ownPrimaryAgentId, otherPrimaryAgents]);
-  const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, agentList, destinations,
-    pinnedTasks, session.isSuccess ? projectList : undefined, new Set(primaryAgentIdsShown)),
-    [pinnedNavigation.pins, agentList, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown]);
+  const principals = useQuery({
+    queryKey: queryKeys.primaryAgent.principals(companyId ?? "__none__", userId ?? "__none__"),
+    queryFn: () => primaryAgentApi.listPrincipals(companyId!),
+    enabled: !!companyId && !!userId,
+    gcTime: 0,
+  });
+  const filterView = useQueryView(principals);
+  const markedIds = filterView.data?.agentIds;
+  const filterFailed = filterView.kind === "error";
+  const chatAgents = useMemo(() => {
+    // Keep the last successful filter across refresh failures. Only a failed
+    // initial read falls back to the ordinary roster; pending rows must not flash.
+    if (markedIds === undefined) return filterFailed ? agentList : NO_AGENTS;
+    if (markedIds === null) return agentList;
+    const marked = new Set(markedIds);
+    return agentList.filter(agent => marked.has(agent.id));
+  }, [agentList, markedIds, filterFailed]);
+  const primaryAgentIdsShown = useMemo(() => new Set([
+    ...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []),
+    ...(otherPrimaryAgents ?? []).map(entry => entry.agentId),
+  ]), [ownPrimaryAgentId, otherPrimaryAgents]);
+  const orderedPins = useMemo(() => buildPinnedNavigationItems(pinnedNavigation.pins, chatAgents, destinations,
+    pinnedTasks, session.isSuccess ? projectList : undefined, primaryAgentIdsShown),
+    [pinnedNavigation.pins, chatAgents, destinations, pinnedTasks, projectList, session.isSuccess, primaryAgentIdsShown]);
   // Only project IDs and activity timestamps are kept in memory. Labels and task lists
   // always come from the authorized API, scoped to the current person/company.
   const scope = `${companyId}:${userId}`;
@@ -197,8 +218,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }, [location.pathname, projectList, scope]);
   // An unread chat is marked once: on the person's own row in the agents section, else on its pin, else in Recents.
   // Another person's main agent has a read-only row that opens its details, never this person's chat, so that row
-  // is never marked; as every agent shown in the agents section also stays out of the pins and Recents, such a chat
-  // is counted in the link below.
+  // is never marked; as every agent shown in the agents section (and every agent the operator does not mark) also stays
+  // out of the pins and Recents, such a chat is counted in the link below.
   const ownRowMarks = Boolean(primaryPresentation?.primaryAgent) && smartiesOpen;
   const pinnedItems = useMemo(() => orderedPins.map(item => {
     const agentId = item.key.startsWith(`agent-chat:${companyId}:`) ? item.key.slice(`agent-chat:${companyId}:`.length) : null;
@@ -208,14 +229,14 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   const pinnedChatAgentIds = useMemo(() => new Set(pinnedItems.flatMap(item => item.key.startsWith(`agent-chat:${companyId}:`)
     ? [item.key.slice(`agent-chat:${companyId}:`.length)] : [])), [pinnedItems, companyId]);
   const recents = useMemo(() => buildCoordinatorRecents({
-    agents: agentList,
+    agents: chatAgents,
     chats: chatList,
     recentTasks,
     projects: projectList,
     projectVisits,
     scope,
     excludeAgentIds: primaryAgentIdsShown,
-  }), [agentList, chatList, recentTasks, projectList, projectVisits, scope, primaryAgentIdsShown]);
+  }), [chatAgents, chatList, recentTasks, projectList, projectVisits, scope, primaryAgentIdsShown]);
   // The unread chats that no row marks (a digest from another person's main agent, or a mark inside a collapsed
   // section) are counted once, as a link to the person's chat list.
   const recentsMark = session.isSuccess && recentTasksSettled && recentsOpen;
@@ -271,6 +292,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         </Flyout>
       </div>
       </SidebarSection>
+      {filterFailed && <p role="alert" className="px-4 py-2 text-xs text-destructive">
+        Couldn't load the chat filter. <button type="button" className="underline" disabled={filterView.isFetching} onClick={filterView.retry}>Retry</button>
+      </p>}
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
         <RecentNavigationList>
