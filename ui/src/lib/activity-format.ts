@@ -133,6 +133,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "tool_connection.grant_delegation_revoked": "revoked credential delegation for",
   "tool_connection.content_deletion_requested": "asked to delete stored content from",
   "tool_connection.content_deletion_queued": "queued deletion of stored content from",
+  "tool_connection.content_deletion_case_raised": "raised a stored content deletion case for",
   "tool_connection.content_deletion_started": "started deleting stored content from",
   "tool_connection.content_deleted": "deleted stored content from",
   "issue.connection_content_deleted": "deleted connected app content from",

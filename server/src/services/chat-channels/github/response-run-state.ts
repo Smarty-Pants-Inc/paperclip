@@ -6,20 +6,32 @@ import { continuesAutomaticallySql } from "../../continuation-cause.js";
 import { canonicalExecutionUuid } from "../../execution-identity.js";
 import type { DbOrTransaction } from "../runtime-types.js";
 
+type WakeKey = string | ReturnType<typeof sql.placeholder>;
+
+/** Without a delivery ID this is only a prefilter: absence rules out a closed
+ * request, but a match still requires checking the exact inbound delivery. */
+export function closedInboundWakeQuery(db: DbOrTransaction, input: {
+  companyId: WakeKey; endpointId: WakeKey; issueId: WakeKey; agentId: WakeKey; deliveryId?: string;
+}) {
+  return db.select({ id: agentWakeupRequests.id }).from(chatActions)
+    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
+      eq(agentWakeupRequests.id, chatActions.id)))
+    .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.endpointId, input.endpointId),
+      input.deliveryId === undefined ? undefined : eq(chatActions.deliveryId, input.deliveryId),
+      sql`${chatActions.kind} = 'inbound_wakeup'`, eq(chatActions.status, "processed"),
+      sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, eq(agentWakeupRequests.agentId, input.agentId),
+      sql`${agentWakeupRequests.payload}->>'silentSettlement' is distinct from 'true'`,
+      eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.error, "task_closed"), isNull(agentWakeupRequests.runId)))
+    .limit(1);
+}
+
 /** A task can have many requests, even on the same head. Only the exact
  * inbound delivery whose receipt was settled without a run is finished. */
 export async function closedBeforeRun(db: DbOrTransaction, input: {
   companyId: string; endpointId: string; issueId: string; deliveryId: string; agentId: string;
 }) {
-  const [wake] = await db.select({ id: agentWakeupRequests.id }).from(chatActions)
-    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.companyId, chatActions.companyId),
-      eq(agentWakeupRequests.id, chatActions.id)))
-    .where(and(eq(chatActions.companyId, input.companyId), eq(chatActions.endpointId, input.endpointId),
-      eq(chatActions.deliveryId, input.deliveryId), eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
-      sql`${chatActions.payload}->>'issueId' = ${input.issueId}`, eq(agentWakeupRequests.agentId, input.agentId),
-      sql`${agentWakeupRequests.payload}->>'silentSettlement' is distinct from 'true'`,
-      eq(agentWakeupRequests.status, "skipped"), eq(agentWakeupRequests.error, "task_closed"), isNull(agentWakeupRequests.runId)))
-    .limit(1);
+  if (!input.deliveryId) return false;
+  const [wake] = await closedInboundWakeQuery(db, input);
   return Boolean(wake);
 }
 

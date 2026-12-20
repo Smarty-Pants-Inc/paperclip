@@ -29,6 +29,7 @@ import {
   savedResultRetryPendingJoinedSql,
 } from "./native-runtime/exhausted-finalization-retry.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
+import { CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } from "./native-runtime/native-tool-call-limit.js";
 import type { PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
@@ -155,13 +156,17 @@ export async function loadLatestInterruptionRuns(
   const selectedRunStatus = sql<string>`coalesce(${ownerRun.status}, ${legacyCandidate.status}, ${firstClassCandidate.status}, ${nativeCandidate.status})`;
   const activeSelectedRunId = sql<string | null>`case when ${requestedIsActive} then ${selectedRunId} else null end`;
 
-  const confirmedNativePersonStop = confirmedNativePersonStopSql({
+  const stopEvidence = confirmedNativePersonStopSql({
     companyId: heartbeatRuns.companyId,
     runId: heartbeatRuns.id,
     status: heartbeatRuns.status,
     runtimeMode: heartbeatRuns.runtimeMode,
     resultJson: heartbeatRuns.resultJson,
   });
+  // OFFSET 0 keeps PostgreSQL from inlining the same event lookup into
+  // each projection. This lateral SELECT always returns one boolean per run.
+  const stopTable = sql`lateral (select ${stopEvidence} as confirmed offset 0) as selected_stop`;
+  const confirmedNativePersonStop = sql<boolean>`selected_stop.confirmed`;
   const needsResultJson = sql`(${heartbeatRuns.id} is not null and (${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop}))`;
   const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
     "cancellation" jsonb,
@@ -206,7 +211,7 @@ export async function loadLatestInterruptionRuns(
       eq(statusDecisions.companyId, heartbeatRuns.companyId),
       eq(statusDecisions.issueId, reqIssue.id),
       eq(statusDecisions.runId, heartbeatRuns.id),
-      eq(statusDecisions.reasonCode, NATIVE_AGENT_BLOCKER_HANDOFF_CODE),
+      inArray(statusDecisions.reasonCode, [NATIVE_AGENT_BLOCKER_HANDOFF_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, CAP_START_REFUSED]),
       sql`${statusDecisions.applicationState} = 'applied'`,
     ))
     .limit(1)
@@ -292,10 +297,11 @@ export async function loadLatestInterruptionRuns(
         requestedUuid,
         requestedIssueId,
         issueStatus: reqIssue.status,
+        confirmedPersonStop: confirmedNativePersonStop,
       }),
       confirmedPersonStop: confirmedNativePersonStop,
-      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid }),
-      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(),
+      stoppedRunPostedComment: stoppedRunPostedCommentSql({ requestedUuid, confirmedPersonStop: confirmedNativePersonStop }),
+      stoppedRunCommittedToolAction: stoppedRunCommittedToolActionSql(confirmedNativePersonStop),
       nativeStopBeforeProviderTurn: sql<boolean>`coalesce(${rjCol("nativeCancellation")}->'beforeProviderTurn' = 'true'::jsonb, false)`,
       // The terminal attempt's own typed refusal (pi-chat-model-retry.ts); the run row keeps the first attempt's.
       piChatTerminalAttempt: sql<PiChatTerminalAttempt | null>`case when ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
@@ -419,6 +425,7 @@ export async function loadLatestInterruptionRuns(
         eq(predecessorRun.id, heartbeatRuns.retryOfRunId),
       ),
     )
+    .leftJoin(stopTable, sql`true`)
     .leftJoin(sql`lateral ${rjTable}`, sql`true`)
     .leftJoin(sql`lateral ${predRjTable}`, sql`true`)
     .leftJoinLateral(agentBlockerDecision, sql`true`)

@@ -34,6 +34,14 @@ const hasRegisteredSecretRedactions = sql<boolean>`case
   else false
 end`;
 
+// PostgreSQL can't infer the partial indexes' predicate from the CASE above,
+// or push it through the UNION. Match it literally at each issue lookup so
+// a run with no registered values never needs its prompt read for filtering.
+function registeredIssueRun(snapshot: SQL | typeof heartbeatRuns.contextSnapshot) {
+  return sql<boolean>`jsonb_typeof(${snapshot} -> 'paperclipSecretRedactions') = 'array'
+    and ${snapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`;
+}
+
 // A task notification's bounded registry read (see notificationValuesForIssue).
 const NOTIFICATION_MAX_RUNS = 128;
 const NOTIFICATION_MAX_VALUES = 64;
@@ -57,6 +65,7 @@ export function chatPreviewRegistryLateral(db: Db, companyId: string, issueIdCol
       eq(heartbeatRuns.companyId, companyId),
       sql`(${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueIdColumn}::text
         or ${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueIdColumn}::text)`,
+      registeredIssueRun(heartbeatRuns.contextSnapshot),
       hasRegisteredSecretRedactions,
     ))
     .limit(NOTIFICATION_MAX_RUNS + 1)
@@ -529,24 +538,35 @@ export function createRunSecretRedactionRegistry(db: Db) {
     return { values: await valuesForRuns(rows), credentialConnectionName: rows[0]?.credentialConnectionName ?? null };
   }
 
+  const hasRegisteredSecretRedactionsFor = (alias: string) => {
+    const col = sql.raw(`${alias}.context_snapshot`);
+    return sql`case
+      when jsonb_typeof(${col} -> 'paperclipSecretRedactions') = 'array'
+      then jsonb_array_length(${col} -> 'paperclipSecretRedactions') > 0
+      else false
+    end`;
+  };
+
   async function valuesForIssue(companyId: string, issueId: string) {
-    const rows = await db.select({ contextSnapshot: registrySnapshot })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, companyId),
-        hasRegisteredSecretRedactions,
-        sql`${heartbeatRuns.id} in (
-          select hr_ctx.id
+    const rows = await db
+      .select({ contextSnapshot: sql<unknown>`matched.context_snapshot` })
+      .from(
+        sql`(
+          select jsonb_build_object('paperclipSecretRedactions', hr_ctx.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
           from ${heartbeatRuns} hr_ctx
           where hr_ctx.company_id = ${companyId}::uuid
             and (hr_ctx.context_snapshot ->> 'issueId') = ${issueId}
-          union
-          select hr_legacy.id
+            and ${hasRegisteredSecretRedactionsFor("hr_ctx")}
+          union all
+          select jsonb_build_object('paperclipSecretRedactions', hr_legacy.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
           from ${heartbeatRuns} hr_legacy
           where hr_legacy.company_id = ${companyId}::uuid
             and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = ${issueId}
-        )`,
-      ));
+            and (hr_legacy.context_snapshot ->> 'issueId') is distinct from ${issueId}
+            and ${hasRegisteredSecretRedactionsFor("hr_legacy")}
+        ) as matched`,
+      )
+      .where(sql`true`);
     return valuesForRuns(rows);
   }
 
@@ -558,28 +578,33 @@ export function createRunSecretRedactionRegistry(db: Db) {
     const requestedSet = new Set(uniqueIds);
     const rows = await db
       .select({
-        contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-        paperclipIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id'`,
-        contextSnapshot: registrySnapshot,
+        contextIssueId: sql<string | null>`matched.context_issue_id`,
+        paperclipIssueId: sql<string | null>`matched.paperclip_issue_id`,
+        contextSnapshot: sql<unknown>`matched.context_snapshot`,
       })
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          hasRegisteredSecretRedactions,
-          sql`${heartbeatRuns.id} in (
-            select hr_ctx.id
-            from ${heartbeatRuns} hr_ctx
-            where hr_ctx.company_id = ${companyId}::uuid
-              and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
-            union
-            select hr_legacy.id
-            from ${heartbeatRuns} hr_legacy
-            where hr_legacy.company_id = ${companyId}::uuid
-              and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
-          )`,
-        ),
-      );
+      .from(
+        sql`(
+          select
+            hr_ctx.context_snapshot ->> 'issueId' as context_issue_id,
+            hr_ctx.context_snapshot -> 'paperclipIssue' ->> 'id' as paperclip_issue_id,
+            jsonb_build_object('paperclipSecretRedactions', hr_ctx.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          from ${heartbeatRuns} hr_ctx
+          where hr_ctx.company_id = ${companyId}::uuid
+            and (hr_ctx.context_snapshot ->> 'issueId') = any(${sql.param(uniqueIds)}::text[])
+            and ${hasRegisteredSecretRedactionsFor("hr_ctx")}
+          union all
+          select
+            hr_legacy.context_snapshot ->> 'issueId' as context_issue_id,
+            hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id' as paperclip_issue_id,
+            jsonb_build_object('paperclipSecretRedactions', hr_legacy.context_snapshot -> 'paperclipSecretRedactions') as context_snapshot
+          from ${heartbeatRuns} hr_legacy
+          where hr_legacy.company_id = ${companyId}::uuid
+            and (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id') = any(${sql.param(uniqueIds)}::text[])
+            and (hr_legacy.context_snapshot ->> 'issueId') is distinct from (hr_legacy.context_snapshot -> 'paperclipIssue' ->> 'id')
+            and ${hasRegisteredSecretRedactionsFor("hr_legacy")}
+        ) as matched`,
+      )
+      .where(sql`true`);
     const entriesByIssue = new Map<string, Map<string, RegistryEntry>>();
     const addEntries = (issueId: string | null | undefined, entries: RegistryEntry[]) => {
       if (!issueId || !requestedSet.has(issueId) || entries.length === 0) return;
@@ -634,7 +659,11 @@ export function createRunSecretRedactionRegistry(db: Db) {
       [sql`${heartbeatRuns.contextSnapshot}->'paperclipIssue'->>'id' = ${issueId}`, sql`${heartbeatRuns.createdAt} desc nulls last`],
     ]) {
       const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: boundedSnapshot }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), binding, registeredOnly ? hasRegisteredSecretRedactions : undefined))
+        .where(and(
+          eq(heartbeatRuns.companyId, companyId), binding,
+          registeredOnly ? registeredIssueRun(heartbeatRuns.contextSnapshot) : undefined,
+          registeredOnly ? hasRegisteredSecretRedactions : undefined,
+        ))
         .orderBy(order).limit(maxRuns + 1);
       if (rows.length > maxRuns || rows.some(row => row.contextSnapshot === null)) throw new Error("Task notification redaction budget exceeded");
       for (const row of rows) rowsById.set(row.id, row);

@@ -1,4 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
+import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
 import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
@@ -6,6 +7,7 @@ import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-n
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
 import { savedReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
+import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -96,7 +98,8 @@ import {
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
-import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
+import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
+import { remainingChatInput } from "./answered-chat-input.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -133,6 +136,7 @@ export type IssueAdmissionTarget = {
   companyId: string;
   issueId: string;
   durableChatRequest?: DurableChatWakeupRequest;
+  deferWhilePaused?: (tx: IssueAdmissionDbTransaction, issue: IssueAdmissionRow) => Promise<boolean>;
 };
 
 function normalizeAgentNameKey(value: string | null | undefined): string | null {
@@ -414,6 +418,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           if (Object.hasOwn(candidate.payload, "runDetailRetryOfRunId")) {
             return { ...candidate, authorizedRunRetryId: authorizedFailedChatRetry ? null
               : await deferredRunRetrySource(tx, issueId, candidate) };
+          }
+          const remaining = !authorizedFailedChatRetry && await remainingChatInput(tx, issueId, candidate);
+          if (remaining) {
+            // An independent card close must still be delivered, even with no person messages left.
+            if (!remaining.ids.length && !remaining.carried.length && !candidate.preservesIndependentContinuation) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: QUEUED_MESSAGES_DELIVERED_REASON, now: new Date() });
+              continue;
+            }
+            const normalized = await this.normalizeDeferredWakeCommentIds({ companyId, wakeId: row.id,
+              payload: remaining.payload, liveCommentIds: remaining.ids, now: new Date() });
+            if (!normalized) continue;
+            return { ...normalized, authorizedFailedChatRetry };
           }
           return { ...candidate, authorizedFailedChatRetry };
         } catch (error) {
@@ -774,6 +791,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
+      await notifyQueuedRunDispatch(tx, {
+        companyId: input.deferredAgent.companyId,
+        agentId: input.deferredAgent.id,
+      });
       // The promoted question is a new turn, not another retry. Keep the
       // author boundary from its saved quota receipt without inheriting the
       // holder's retry chain or trusting a flag in the incoming context.
@@ -950,7 +971,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1029,7 +1050,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1447,7 +1468,23 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
           (!primary || !["queued", "claimed"].includes(primary.status) || primary.runId !== current.id
             || (input.durableReceipt && (primary.requestedByActorType !== input.requestedByActorType || primary.requestedByActorId !== input.requestedByActorId))
             || primary.payload?.issueId !== input.mergedContextSnapshot.issueId)) return null;
-      await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.activeExecutionRunId });
+      const rawCoalescedIssueId =
+        current.nativeIssueId ??
+        current.issueId ??
+        (typeof input.mergedContextSnapshot.issueId === "string" && input.mergedContextSnapshot.issueId.trim().length > 0
+          ? input.mergedContextSnapshot.issueId.trim()
+          : undefined) ??
+        (typeof input.mergedContextSnapshot.taskId === "string" && input.mergedContextSnapshot.taskId.trim().length > 0
+          ? input.mergedContextSnapshot.taskId.trim()
+          : undefined);
+      const coalescedIssueId = rawCoalescedIssueId && isUuidLike(rawCoalescedIssueId)
+        ? rawCoalescedIssueId
+        : undefined;
+      await notifyChatRunMilestones(tx, {
+        companyId: input.companyId,
+        issueId: coalescedIssueId,
+        runId: input.activeExecutionRunId,
+      });
       if (synchronizeBatch && primary) await tx.update(agentWakeupRequests).set({
         payload: withQueuedCommentIdsInWakePayload(primary.payload, commentIds, { preserveSource: true }), updatedAt: now,
       }).where(and(eq(agentWakeupRequests.id, primary.id), eq(agentWakeupRequests.companyId, input.companyId),
@@ -1650,7 +1687,7 @@ export class FreshIssueAdmissionRollbackError extends Error {
 
 export function createPostgresIssueWakeAdmission(db: Db) {
   return async function withIssueAdmission(
-    { companyId, issueId, durableChatRequest }: IssueAdmissionTarget,
+    { companyId, issueId, durableChatRequest, deferWhilePaused }: IssueAdmissionTarget,
     evaluate: (tx: IssueAdmissionDbTransaction, stores: {
       lockedIssue: IssueAdmissionRow | null;
       lockIssue: () => Promise<IssueAdmissionRow | null>;
@@ -1663,6 +1700,10 @@ export function createPostgresIssueWakeAdmission(db: Db) {
   ): Promise<IssueWakeAdmissionOutcome<HeartbeatRunRow> | null> {
     try {
       return await db.transaction(withDurableChatAdmission(durableChatRequest, async (tx) => {
+        // Archive locks the company before cancelling deferred receipts. Take
+        // the same order here: promotion updates a receipt before run insertion.
+        const status = await lockCompanyForAdmission(tx, companyId);
+        if (status !== "active" && status !== "paused") return { kind: "skipped" as const };
         // Mentions may target another agent, but every admission must share the issue lock.
         let lockedIssue: IssueAdmissionRow | null = null;
         const lockIssue = async () => {
@@ -1671,7 +1712,13 @@ export function createPostgresIssueWakeAdmission(db: Db) {
           lockedIssue = issue ?? null;
           return lockedIssue;
         };
-        await lockIssue();
+        const issue = await lockIssue();
+        if (status === "paused") {
+          // A temporary pause can win after preflight. Preserve the message
+          // in this transaction, without authorizing a run or promoting a wake.
+          if (issue && await deferWhilePaused?.(tx, issue)) return { kind: "deferred" as const };
+          return { kind: "skipped" as const };
+        }
         const deferBlockedWake = createWakeRecoveryDeferral<ActivityPublication>(issueId, Boolean(durableChatRequest), {
           async updateWait({ requestId, agentId, condition, publications }) {
             const saved = await writeDeferredExecutionWait(tx as unknown as Db, {
@@ -1839,6 +1886,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        // Drain independently authorized input normally. Only the recovery
+        // tail (immediate or review) would act on this attempt's authority.
+        if (run.issueId && lockedIssueIds.includes(run.issueId) && await refuseCapRetry(tx, run)) {
+          runSnapshot.automaticRecoveryRefused = true;
+        }
         const candidateIssues = lockedIssueIds.length === 0
           ? []
           : await tx
@@ -2053,6 +2105,12 @@ export function createFreshIssueRunStore(
 ): FreshIssueRunStore<HeartbeatRunRow> {
   const tx = rawTx as unknown as Db;
   return {
+    async refuseAutomaticSuccessor(issueId, runId, reconciliationActionId) {
+      const [source] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        issueId: heartbeatRuns.issueId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.issueId, issueId)));
+      return !!source && refuseCapRetry(tx, source, reconciliationActionId);
+    },
     async saveReceipt(input) {
       if (input.kind === "insert") {
         const [receipt] = await tx.insert(agentWakeupRequests).values({

@@ -47,6 +47,7 @@ import {
 import { REMOTE_CONTROLLER_LEASE_MS } from "./native-runner-recovery-contract.js";
 import { PROVIDER_ATTEMPT_CREDIT_GENERATION_LIMIT, providerAttemptChargesBudget, providerAttemptWindowStart, readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { currentProcessProbe, proveOwnerGone, type ProcessProbe } from "../owner-proof.js";
 import { persistActivity } from "../activity-log.js";
 import { OPERATOR_ATTESTED_CONTROLLER_HOST, requestNativeControllerStopConfirmation } from "./native-controller-host-recovery.js";
@@ -1793,6 +1794,7 @@ export async function claimNativeRestartRecoveries(input: {
             )),
             or(eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.nativeIssueId, issue.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
           )).limit(1);
         if (newer) {
           if (lockLostBootstrapRetry) {
@@ -2403,11 +2405,12 @@ export async function claimNativeRestartRecoveries(input: {
       // review run for the same pending card owns nothing.
       const recoveringOwnRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.resultId === null && row.issueExecutionRunId === row.run.id;
+      const taskClosed = ["done", "cancelled"].includes(row.issueStatus);
       const ownsTask = row.issueAssigneeAgentId === row.run.agentId
-        || await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
+        || !taskClosed && await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
           agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot,
           actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId, recoveringOwnRetry }) !== null;
-      const ownershipChanged = !ownsTask || ["done", "cancelled"].includes(row.issueStatus);
+      const ownershipChanged = !ownsTask || taskClosed;
       if (recoveringOwnRetry && row.issueAssigneeAgentId !== row.run.agentId && !ownershipChanged && !needsResumptionAdmission
         && !admission.exhausted && !exhaustedRemoteRetry && !interruptionExpired && classification.claimKind !== null
         && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {

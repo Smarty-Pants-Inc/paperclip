@@ -87,7 +87,7 @@ export async function countAgentActivitySince(
     eq(activityLog.companyId, input.companyId),
     eq(activityLog.agentId, input.agentId),
     gte(activityLog.createdAt, input.since),
-    sql<boolean>`${activityLog.entityType} <> 'case'`,
+    sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`,
     entityVisibilityCondition,
   ];
 

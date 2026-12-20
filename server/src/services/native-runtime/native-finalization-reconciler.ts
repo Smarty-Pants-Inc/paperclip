@@ -172,7 +172,7 @@ export async function claimNativeSessionResumptions(input: {
         isNull(heartbeatRuns.processPid),
         isNull(heartbeatRuns.processGroupId),
         isNull(nativeRunFinalizations.resultId),
-        eq(nativeRunFinalizations.phase, "retryable_failure"),
+        sql`${nativeRunFinalizations.phase} = 'retryable_failure'`,
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'restartOnlyRouting', '') <> ${PREDECESSOR_WARM_OWNER_DEFER_ROUTING}`,
         or(
           isNull(nativeRunFinalizations.nextAttemptAt),

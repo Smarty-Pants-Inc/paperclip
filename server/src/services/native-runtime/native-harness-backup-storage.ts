@@ -23,7 +23,7 @@ import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
 import { hasRemoteTerminationReceipt, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { offlineMigrationExecutionWhere } from "../offline-migration-execution.js";
 import { readNativeHarnessBackupSource } from "./native-harness-backup-source.js";
-import { pinNativeProviderArtifactsForBackup, releaseRetiredNativeProviderArtifacts, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
+import { pinNativeProviderArtifactsForBackup, restoreNativeProviderArtifacts, retainNativeProviderArtifacts,
   type NativeProviderArtifactReceipt, type NativeProviderArtifactSource } from "./native-provider-artifacts.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
@@ -463,14 +463,7 @@ export async function verifyDurableNativeHarnessBackup(input: {
   return true;
 }
 
-export async function deleteRetiredNativeHarnessBackup(db: Db, storage: StorageService, id: string, signal?: AbortSignal) {
-  const [row] = await db.select().from(nativeHarnessBackups).where(and(
-    eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "retired")));
-  if (!row) return false;
-  const ref = reference(row);
-  if (ref.providerArtifacts) await releaseRetiredNativeProviderArtifacts({ db, storage, companyId: row.companyId,
-    runId: row.runId, backupId: row.id, receipt: ref.providerArtifacts, signal });
-  await storage.deleteObject(ref.companyId, ref.objectKey, { allVersions: true, signal });
-  await db.delete(nativeHarnessBackups).where(and(eq(nativeHarnessBackups.id, id), eq(nativeHarnessBackups.status, "retired")));
-  return true;
+/** @deprecated Retirement does not prove the session is preserved elsewhere. False means kept. */
+export async function deleteRetiredNativeHarnessBackup(_db: Db, _storage: StorageService, _id: string, _signal?: AbortSignal) {
+  return false;
 }

@@ -1,3 +1,4 @@
+import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
@@ -965,6 +966,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 : [],
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        appTools: nativeReview || issueRef.workMode === "skill_test" ||
+          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
         db,
         agent,
         runId: run.id,
@@ -1351,7 +1354,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // never answered by archiving the session and opening a replacement.
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
-          || context.livenessContinuationReason === "native_agent_blocker_continuation");
+          || context.livenessContinuationReason === "native_agent_blocker_continuation"
+          // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
@@ -1476,19 +1481,24 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
-        // Take the task lock before the run lock, in the same order as checkout.
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
-          .for("key share");
-        return tx
-          .select()
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, run.id))
-          .for("update")
-          .limit(1)
-          .then((rows) => rows[0] ?? null);
+        // Pipeline both row locks on the same transaction connection while
+        // preserving strict lock acquisition order (issues -> heartbeat_runs).
+        // Keep both Drizzle queries lazy (no chained .then()) so Promise.all
+        // dispatches the issue lock strictly before the run lock.
+        const [, rows] = await Promise.all([
+          tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+            .for("key share"),
+          tx
+            .select()
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, run.id))
+            .for("update")
+            .limit(1),
+        ]);
+        return rows[0] ?? null;
       });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A
@@ -1625,7 +1635,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   : nativeToolContractFingerprintForTarget(
                       executionTarget?.kind ?? "local",
                       nativeExecution!.provider.kind,
-                      { codeModeEnabled: input.config.codeModeEnabled === true },
+                      { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
                     ),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
@@ -1715,6 +1725,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
+      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,

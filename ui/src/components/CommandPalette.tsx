@@ -96,8 +96,14 @@ function scoreProjectMatch(name: string, description: string, q: string): number
   return null;
 }
 
-export function CommandPalette() {
-  const [open, setOpen] = useState(false);
+export function CommandPalette({
+  initialOpen = false,
+  onMounted,
+}: {
+  initialOpen?: boolean;
+  onMounted?: () => void;
+} = {}) {
+  const [open, setOpen] = useState(initialOpen);
   const [query, setQuery] = useState("");
   const navigate = useNavigate();
   const location = useLocation();
@@ -111,6 +117,10 @@ export function CommandPalette() {
   const { enabled: combinedInboxTasksEnabled } = useCombinedInboxTasksEnabled();
   const { enabled: responsibilitiesEnabled } = useResponsibilitiesEnabled();
   const fileViewerEnabled = experimentalSettings?.enableExperimentalFileViewer === true;
+
+  useEffect(() => {
+    onMounted?.();
+  }, [onMounted]);
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
@@ -295,7 +305,7 @@ export function CommandPalette() {
           }
         }}
       />
-      <CommandList>
+      <CommandList className="h-(--sz-300px) max-h-(--sz-60vh)">
         <CommandEmpty>
           {showSearchAll ? (
             <span>

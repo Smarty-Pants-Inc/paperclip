@@ -33,7 +33,7 @@
         const key = "paperclip.theme";
         const lightThemeColor = "#ffffff";
         try {
-          const refreshed = window.localStorage.getItem("paperclip.ui-refresh") === "true";
+          const refreshed = window.localStorage.getItem("paperclip.legacy-ui") === "false";
           document.documentElement.toggleAttribute("data-ui-refresh", refreshed);
           const darkThemeColor = refreshed ? "#212220" : "#18181b";
           const stored = window.localStorage.getItem(key);

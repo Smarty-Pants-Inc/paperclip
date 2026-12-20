@@ -1274,7 +1274,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
                 onManage={() => window.open(remoteMcpProviders[connection.config?.sourceTemplateKey as keyof typeof remoteMcpProviders].dashboardUrl, "_blank", "noopener,noreferrer")}
                 onDisconnect={() => disconnectRemote.mutateAsync()}
               />}
-              {grantsQuery.data?.capabilities.canConfigure === true && connection.connectionPurpose === "tool" && (
+              {grantsQuery.data?.capabilities.canConfigure === true && connection.connectionPurpose === "tool" && !connection.contentDeletionDisabled && (
                 <section className="rounded-2xl bg-muted/50 px-4">
                   <StoredContentDeletionRow connectionId={connectionId} appName={appName} />
                 </section>

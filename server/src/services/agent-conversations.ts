@@ -1,5 +1,6 @@
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
 import { RESPONSIBILITIES_OFF_GUIDANCE } from "./responsibilities-disabled.js";
 import { chatExplicitSteerPayload } from "./agent-chat-delivery.js";
@@ -468,11 +469,16 @@ export async function settleConversationTurn(
                   and ack.key = ${issueComments.id}::text and ack.value->>'status' = 'acknowledged'
                   and ${steeredReplyCoversSql({ companyId: sql`acked_run.company_id`, issueId: sql`${issueId}::uuid`, runId: sql`acked_run.id`,
                     agentId: sql`${issue.conversationAgentId}::uuid`, commentId: sql`${issueComments.id}::text`, ackAt: sql`(ack.value->>'acknowledgedAt')::timestamptz` })})`,
+              // A message the turn's own card took up and still waits on is the card's to answer: the chat waits on the card.
+              sql`not exists (select 1 ${ownCardTakingUpSql({ companyId: sql`${run.companyId}::uuid`, runId: sql`${run.id}::uuid`,
+                commentId: sql`${issueComments.id}::text`, state: "pending" })})`,
             ),
           )
           .limit(1)
       : [];
-    const pending = pendingFollowup ?? (wake && await unansweredSteeredOpening(tx, run.companyId, run.id));
+    const owedOpening = !pendingFollowup && wake ? await unansweredSteeredOpening(tx, run.companyId, run.id) : null;
+    const pending = pendingFollowup ?? (owedOpening && !(await ownPendingCardHolds(tx, run.companyId, run.id, owedOpening.commentId))
+      ? owedOpening : null);
     if (!pending && response && issue.originKind === ONBOARDING_CHAT_ORIGIN_KIND
       && issue.conversationSessionGeneration === 0 && context.wakeReason === ONBOARDING_CHAT_GREETING_REASON) {
       onboardingWelcomeCommentId = response.id;
