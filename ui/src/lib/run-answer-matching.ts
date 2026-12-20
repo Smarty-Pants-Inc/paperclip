@@ -57,6 +57,17 @@ function looseText(text: string): string {
 }
 
 /**
+ * The text holds every line of `part`, as whole lines in order (spacing
+ * ignored). This is the server's `holdsWholeLines` rule for a reused comment
+ * that carries a final answer within longer prose.
+ */
+function holdsWholeLines(text: string, part: string): boolean {
+  const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
+  const whole = lines(part);
+  return whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`);
+}
+
+/**
  * Pairs the comments and finals of ONE run, each at most once. A comment's
  * recorded identity is used first (a source event before a native item id);
  * then the saved form of the text pairs the rest, exact matches before
@@ -92,6 +103,19 @@ export function matchRunAnswers(
       const final = finals.find(candidate => open(candidate) && text(candidate.key) === body);
       if (final) pair(final.key, comment.id);
     }
+  }
+  // A reused comment can hold a final within longer prose with no recorded
+  // source. Pair it only when exactly one pending final and one pending
+  // comment fit, so an ambiguous quote stays unsaved rather than stealing.
+  for (const comment of comments) {
+    if (finalsByComment.has(comment.id) || !exactText(comment.body)) continue;
+    const held = finals.filter(final => open(final) &&
+      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix)));
+    if (held.length !== 1) continue;
+    const final = held[0]!;
+    const holders = comments.filter(other => !finalsByComment.has(other.id) && exactText(other.body) &&
+      holdsWholeLines(other.body, savedFormText(final.text, companyPrefix)));
+    if (holders.length === 1) pair(final.key, comment.id);
   }
   const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) && !exactText(comment.body) &&
     !(comment.sourceEventIds?.length || comment.itemIds?.length));
