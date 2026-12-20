@@ -94,6 +94,7 @@ import {
   sql,
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { pinnedColumn, pinnedExpression } from "../prepared-pins.js";
 import {
   hasCommittedNativeBoardResponseWait,
   readNativeBoardResponseWaitSource,
@@ -1398,7 +1399,7 @@ export function recoveryService(
         .limit(1)
         .then((rows) => rows[0] ?? null),
       reader
-        .select({ id: nativeRunFinalizations.runId })
+        .select({ id: agentId ? nativeRunFinalizations.runId : pinnedColumn("recovery.native-recovery-open", nativeRunFinalizations.runId) })
         .from(nativeRunFinalizations)
         .innerJoin(
           heartbeatRuns,
@@ -5237,7 +5238,9 @@ export function recoveryService(
         } else {
           await settleSlackConversation(db, issue.companyId, issue.id);
         }
-        const [current] = await db.select({ externalConversationState: externalConversationStateSql() })
+        const [current] = await db.select({
+          externalConversationState: pinnedExpression("recovery.external-conversation-state", externalConversationStateSql()),
+        })
           .from(issues).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
         if (current?.externalConversationState === "waiting") { result.skipped += 1; continue; }
       }

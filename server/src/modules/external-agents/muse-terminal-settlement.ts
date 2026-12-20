@@ -2,6 +2,7 @@ import { and, asc, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { heartbeatRuns, museAgentBindings as bindings, museRunnerAssignments as assignments,
   museRunnerOperations as operations, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
+import { pinnedColumn } from "../../services/prepared-pins.js";
 
 export type ExternalAgentSettlementScope = { companyId: string; bindingId?: string; runId?: string; issueId?: string };
 
@@ -32,7 +33,10 @@ export function pendingMuseTerminalAssignmentCondition() {
 
 export function pendingMuseTerminalBindings(db: Pick<Db, "selectDistinct">,
   scope?: ExternalAgentSettlementScope, after?: string) {
-  return db.selectDistinct({ id: bindings.id, companyId: bindings.companyId, agentId: bindings.agentId })
+  // The settlement a finished run notifies reads one run of one task; that read holds a pinned prepared slot.
+  const pinned = scope?.runId && scope.issueId && !scope.bindingId && !after;
+  const id = pinned ? pinnedColumn("muse.terminal-bindings", bindings.id) : bindings.id;
+  return db.selectDistinct({ id, companyId: bindings.companyId, agentId: bindings.agentId })
     .from(bindings)
     .innerJoin(assignments, and(eq(assignments.bindingId, bindings.id), eq(assignments.bindingGeneration, bindings.generation),
       eq(assignments.companyId, bindings.companyId), eq(assignments.agentId, bindings.agentId)))

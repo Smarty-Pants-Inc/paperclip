@@ -36,6 +36,7 @@ import { hasAutomaticInteractionDeliveryHold, INTERACTION_DELIVERY_DENIED, reche
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { notifyIssueGraphRecovery } from "../issue-recovery-notifications.js";
 import { createHeartbeatTimerPolicy } from "./timer-policy.js";
+import { pinnedColumn, type PreparedPin } from "../prepared-pins.js";
 import { QUEUED_RUN_AGING_MS, RECOVERY_WAKE_REASONS, createQueuedRunDispatcher, hasQueuedRunAged, isPersonRequestedRun, queuedRunDispatchClass } from "./queued-run-dispatch-order.js";
 import { reserveAutomaticRunStart } from "../recovery/automatic-run-brake.js";
 import { queuedRunDispatchFacts } from "./queued-run-line.js";
@@ -2510,6 +2511,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     return cancelled;
   }
 
+  // A delivery wake for one saved request runs these sweeps for that request alone, often enough that each such
+  // read, without a worktree execution cutoff, holds a pinned prepared slot.
+  function scopedWakeColumns(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null, pin: PreparedPin) {
+    const columns = getTableColumns(agentWakeupRequests);
+    return { ...columns, id: scope.companyId && scope.requestId && !cutoff ? pinnedColumn(pin, columns.id) : columns.id };
+  }
+
   async function resumeDeferredExecutionReceipts(scope: DeferredReceiptRecoveryOptions = {}) {
     if ((await getSchedulingSuppression()).suppressed) return;
     let scopedProbe: {
@@ -2586,7 +2594,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     );
     const pauseLifted = skipPauseLifted
       ? []
-      : await db.select({ wake: agentWakeupRequests })
+      : await db.select({ wake: scopedWakeColumns(scope, cutoff, "deferred-wake.pause-lifted") })
           .from(agentWakeupRequests)
           .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
             sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -2770,7 +2778,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     }
     const strandedQueues = scopedProbe && scopedProbe.hasQueuedCommentInterrupt
       ? []
-      : await db.select({ wake: agentWakeupRequests })
+      : await db.select({ wake: scopedWakeColumns(scope, cutoff, "deferred-wake.stranded-queue") })
           .from(agentWakeupRequests)
           .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
             sql`${issues.id} = ${wakeupPayloadIssueUuidSql}`,
@@ -2952,7 +2960,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
     personQueues: ReadonlySet<string>) {
-    const rows = await db.select({ wake: agentWakeupRequests, issue: issues,
+    const rows = await db.select({ wake: scopedWakeColumns(scope, cutoff, "deferred-wake.settled-hold"), issue: issues,
       holdId: issueRecoveryActions.id,
       holdRunId: sql<string | null>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
       .from(agentWakeupRequests)

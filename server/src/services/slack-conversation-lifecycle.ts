@@ -5,6 +5,7 @@ import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-n
 import { and, asc, desc, eq, gt, inArray, isNull, sql } from "drizzle-orm";
 import { chatConversations, chatEndpoints, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+import { pinnedColumn } from "./prepared-pins.js";
 import { latestHeartbeatRunIdByContextOrNativeSubquery } from "./heartbeat-run-issue-lookup.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
@@ -15,7 +16,9 @@ export type ExternalConversationSettlementScope = { companyId: string; issueId?:
 async function readSettlement(db: Pick<Db, "select" | "execute">, companyId: string, issueId: string, lock = false) {
 
 
-  const bindingQuery = db.select({ conversation: { id: chatConversations.id, state: chatConversations.state },
+  const bindingQuery = db.select({
+    conversation: { id: lock ? chatConversations.id : pinnedColumn("chat.external-settlement-binding", chatConversations.id),
+      state: chatConversations.state },
     endpoint: { provider: chatEndpoints.provider, assignedAgentId: chatEndpoints.assignedAgentId } })
     .from(chatConversations)
     .innerJoin(chatEndpoints, and(eq(chatEndpoints.id, chatConversations.endpointId), eq(chatEndpoints.companyId, chatConversations.companyId)))
