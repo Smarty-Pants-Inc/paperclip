@@ -4,6 +4,7 @@ import { expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, heartbeatRuns,
   issues, statusDecisionEffects, statusDecisions } from "@paperclipai/db";
 import { attentionService } from "../services/attention.js";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { admitPersonStop } from "../services/native-runtime/native-person-stop-delivery.js";
@@ -105,6 +106,8 @@ describeEmbeddedPostgres("a provider refused the first task turn", () => {
       expect(task!.unblockDescriptor?.action).toContain("Choose a supported model");
       return;
     }
+    expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: false,
+      providerFailure: { providerCode: "provider_policy_refusal" } });
     expect.soft(decision.reasonCode).toBe("provider_policy_refusal");
     expect.soft(task!.unblockDescriptor?.action ?? "").toMatch(/provider refused the task.s text.*change .*text or .*model.*fresh session/i);
     expect(task!.unblockDescriptor?.action ?? "").not.toMatch(/retry/i);
