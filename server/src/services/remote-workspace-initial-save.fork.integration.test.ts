@@ -538,7 +538,9 @@ describe("first save of a new repository workspace", () => {
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
       : "printf provisioned > prepared.txt";
-    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand });
+    const runtimeProvisionCommand = scenario === "authorized addition" || scenario === "deleted addition"
+      ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
+    const ready = await prepareRemoteWorkspace({ ...input, provisionCommand, runtimeProvisionCommand });
     const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
     const checkouts = (root: string) => [root, ...repositories.map(repo => path.join(root, repo.relativePath))];
     const heads = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "HEAD")));
@@ -554,7 +556,8 @@ describe("first save of a new repository workspace", () => {
       const receipt = initialRecipe(await read())!;
       expect(receipt.repositories.map(repo => repo.commit)).toEqual(before);
       expect(receipt.repositories.map(repo => repo.repositoryId)).toEqual([input.workspace.projectWorkspaceId, ...repositories.map(r => r.id)]);
-      expect(receipt.provisions).toEqual([{ index: 0, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 }]);
+      expect(receipt.provisions).toEqual([provisionCommand, runtimeProvisionCommand].filter(Boolean).map((_, index) =>
+        ({ index, digest: expect.stringMatching(/^[a-f0-9]{64}$/), exitCode: 0 })));
       expect(receipt).toMatchObject({ seedId: null, sealedAt: expect.any(String) });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.runId));
       const abandon = (rollback = false) => db.transaction(async tx => {
@@ -616,14 +619,14 @@ describe("first save of a new repository workspace", () => {
       const [original, ...rest] = requested.repositories!;
       for (const invalid of [rest, [{ ...original!, repoUrl: source.urls[3]! }, ...rest],
         [{ ...original!, id: randomUUID() }, ...rest], [{ ...original!, relativePath: rest[1]!.relativePath }, ...rest]]) {
-        expect(() => pinnedInitialSource(recipe, { ...requested, repositories: invalid }, [provisionCommand],
+        expect(() => pinnedInitialSource(recipe, { ...requested, repositories: invalid }, [provisionCommand, runtimeProvisionCommand],
           input.workspace.projectWorkspaceId)).toThrow("remote_workspace_initial_source_unavailable");
       }
     }
     const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId,
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
-    const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
+    const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand, runtimeProvisionCommand });
     if (scenario === "deleted addition") {
       const extra = requested.repositories!.at(-1)!;
       await git(source.paths[3]!, "branch", "-d", "requested");
@@ -631,7 +634,9 @@ describe("first save of a new repository workspace", () => {
       const preserved = await read();
       const state = readRemoteWorkspaceAuthority(preserved.metadata)!;
       expect(state.snapshotId).toEqual(expect.any(String));
-      expect(outcome).toContain(`repository pending: ${extra.relativePath}`);
+      // Run completion records the error message. Do not put a client checkout name in it.
+      expect.soft(outcome).toContain("Additional repository pending");
+      expect.soft(outcome).not.toContain(path.basename(extra.relativePath));
       expect(state.source.repositories).toContainEqual(extra);
       expect(preserved.metadata?.remoteWorkspaceSnapshotRepositories).toMatchObject({
         snapshotId: state.snapshotId, repositories });
@@ -667,8 +672,9 @@ describe("first save of a new repository workspace", () => {
       expect(readRemoteWorkspaceAuthority(reserved.metadata)?.snapshotId).toBe(settled.snapshotId);
       const nextLease = retryLease! as EnvironmentLease;
       const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
-        target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand });
+        target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand, runtimeProvisionCommand });
       expect(await heads(next.remoteRoot)).toEqual(before);
+      expect(await fs.readFile(path.join(next.remoteRoot, extra.relativePath, "setup.txt"), "utf8")).toBe("setup");
       expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
       expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
         throw new Error("the replacement already saved its originals");
@@ -692,7 +698,15 @@ describe("first save of a new repository workspace", () => {
         if (adding) {
           const added = requested.repositories!.at(-1)!;
           const head = await git(source.paths[3]!, "rev-parse", added.ref!);
-          for (const root of [remoteRoot, saved.root]) expect(await git(path.join(root, added.relativePath), "rev-parse", "HEAD")).toBe(head);
+          for (const root of [remoteRoot, saved.root]) {
+            const addition = path.join(root, added.relativePath);
+            expect(await git(addition, "rev-parse", "HEAD")).toBe(head);
+            if (runtimeProvisionCommand) {
+              for (const checkout of [...checkouts(root), addition]) {
+                expect.soft(await fs.readFile(path.join(checkout, "setup.txt"), "utf8").catch(() => null)).toBe("setup");
+              }
+            }
+          }
         }
       } finally { await saved.cleanup(); }
       expect(await initialSaveDispatch(db, restored, runId, "native", async () => {
