@@ -333,7 +333,7 @@ describe("Settings pages content readiness", () => {
 
     await renderElement(<InstanceExperimentalSettings />);
     const legacySwitch = container.querySelector('#experimental-legacy-ui [role="switch"]');
-    expect(legacySwitch?.getAttribute("aria-checked")).toBe("false");
+    expect(legacySwitch?.getAttribute("aria-checked")).toBe("true");
     expect(readPageContentGates().pendingContentCount).toBe(1);
 
     await act(async () => {
