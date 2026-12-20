@@ -23,7 +23,8 @@ import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-
 import { resolveNativeRuntimeMcpSnapshot } from "../services/native-runtime/runtime-context.js";
 import { removeNativeHarnessBackup } from "../services/native-runtime/native-harness-backup-cleanup.js";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
-import { createRemoteMcpToolFixture } from "./helpers/tool-gateway-service-harness.js";
+import { LIVE_APP_CONTRACT } from "../services/native-runtime/app-tool-contract.js";
+import { createRemoteMcpToolFixture, createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 import { companySkillService } from "../services/company-skills.js";
 import { environmentService } from "../services/environments.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -177,7 +178,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     ["environment", "envBindings", true, true], ["environment", "envBindings", false, true],
     ["environment", "agentRuntimeConfig", true, true], ["agent", "agentRuntimeConfig", true, true],
     ["environment", "agentRuntimeConfig", false, true], ["agent", "agentRuntimeConfig", true, false],
-  ] as const)("Pi %s blocker retry: rotation %s, prompt %s, tools %s", async (lane, rotate, release, tools) => {
+    ["environment", false, true, false, "live"], ["agent", false, true, false, "live"],
+  ] as const)("Pi %s blocker retry: rotation %s, prompt %s, tools %s", async (...[lane, rotate, release, tools, live]) => {
     const f = await seed();
     const { companyId, agentId, issueId, sessionId } = f;
     const [original] = await db.select().from(agents).where(eq(agents.id, agentId));
@@ -187,9 +189,10 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       env: { SERVICE_TOKEN: { type: "secret_ref", secretId: secret.id } } } }).where(eq(agents.id, agentId)).returning();
     await db.insert(companySecretBindings).values({ companyId, secretId: secret.id, targetType: "agent", targetId: agentId, configPath: "env.SERVICE_TOKEN" });
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
-    const { connection } = await createRemoteMcpToolFixture(db, companyId);
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
     const profileId = randomUUID();
-    await db.insert(toolConnectionInstalls).values({ companyId, connectionId: connection.id, targetType: "agent", targetId: agentId, createdByUserId: f.editorId });
+    const assign = () => db.insert(toolConnectionInstalls).values({ companyId, connectionId: connection.id, targetType: "agent", targetId: agentId, createdByUserId: f.editorId });
+    if (!tools && !live) await assign();
     await db.insert(toolProfiles).values({ id: profileId, companyId, name: "Read", profileKey: `read-${profileId}`, defaultAction: "allow", status: "active" });
     await db.insert(toolProfileBindings).values({ companyId, profileId, targetType: "agent", targetId: agentId });
     await db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, connection.id));
@@ -221,7 +224,28 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     saved.session.normalizedSessionId = sessionId;
     const text = `${saved.runtimeContext.prompt.text}\nEarlier release.`;
     if (release) saved.runtimeContext.prompt = { revision: "paperclip-execution.v8", text, digest: createHash("sha256").update(text).digest("hex") };
-    if (tools) await db.update(toolConnections).set({ healthStatus: "healthy" }).where(eq(toolConnections.id, connection.id));
+    const liveTools = async (runId: string) => {
+      const gateway = createTestToolGatewayService(db);
+      const binding = { companyId, agentId, runId, issueId };
+      const session = await gateway.createSession(binding);
+      try {
+        const allowed = await gateway.resolveRunTools({ ...binding, sessionToken: session.token, catalogEntryIds: [catalogEntry.id] });
+        return allowed.map(tool => tool.catalogEntryId);
+      } finally { await gateway.revokeSession({ companyId, sessionId: session.id, agentScope: { agentId, runId } }); }
+    };
+    if (tools || live) {
+      await db.update(toolConnections).set({ healthStatus: "healthy" }).where(eq(toolConnections.id, connection.id));
+      // Synthetic compatibility fixture, not a historical live snapshot. Vary only the digest using
+      // the actual pre-install assignment. Switching the dispatch mode would always reject resume.
+      const snapshot = () => resolveNativeRuntimeMcpSnapshot({ db, agent: agent!, runId: prior.run.id });
+      if (tools) saved.runtimeContext.mcp.digest = (await snapshot()).digest;
+      if (live) {
+        expect(saved.runtimeContext.mcp.assignmentSetId).toBe(LIVE_APP_CONTRACT);
+        expect(await liveTools(prior.run.id)).toEqual([]);
+      }
+      await assign();
+      if (tools) expect((await snapshot()).digest).not.toBe(saved.runtimeContext.mcp.digest);
+    }
     saved.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(saved.runtimeContext);
     const read = (id: string) => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)).then(rows => rows[0]!);
     const runId = prior.run.id;
@@ -253,6 +277,10 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     if (rotate === "agentRuntimeConfig") expect(configFreshnessResultMetadata.session.changedCategories).toEqual([rotate]);
     const next = await select(retry.run, retry, configFreshnessResultMetadata);
     if (!next.selected || !next.nativeExecution || !("runtimeContext" in next.nativeExecution)) throw new Error("No retry execution");
+    if (live) {
+      expect(next.nativeExecution.runtimeContext.mcp.assignmentSetId).toBe(LIVE_APP_CONTRACT);
+      expect(await liveTools(retryId)).toEqual([catalogEntry.id]);
+    }
     expect(next.nativeExecution.runtimeContext.mcp.digest !== saved.runtimeContext.mcp.digest).toBe(tools);
     expect(next.nativeExecution.runtimeContext.prompt.revision !== saved.runtimeContext.prompt.revision).toBe(release);
     const persisted = await read(retryId);

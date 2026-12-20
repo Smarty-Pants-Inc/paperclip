@@ -13,6 +13,7 @@ import {
   isCloudSupportSession,
   runsHiddenFromSupportSession,
   supportSessionGoogleDataRestricted,
+  withoutAgentErrorForSupportSession,
   withoutGoogleActiveRunsForSupportSession,
   withoutGoogleActivityDetailsForSupportSession,
   withoutGoalTextForSupportSession,
@@ -106,6 +107,7 @@ import {
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
+import { cardMayReturnHeldInput, heldInputRestoredForCard } from "../services/steered-wake-release.js";
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
@@ -2784,6 +2786,18 @@ async function queueResolvedInteractionContinuationWakeup(input: {
 }) {
   if (!input.issue.assigneeAgentId || isClosedIssueStatus(input.issue.status))
     return;
+  // Input a chat turn held on this card came back in the close's own transaction: that restored wake is the agent's one
+  // wake for this close. A failed read wakes as before (two owners at worst, never none).
+  if (cardMayReturnHeldInput(input.interaction)) {
+    const restored = await heldInputRestoredForCard(input.db, { companyId: input.issue.companyId, cardId: input.interaction.id })
+      .catch((err) => {
+        // Bounded and redacted: a database error can quote the values it was given.
+        logger.warn({ error: redactSensitiveText(err instanceof Error ? err.message : String(err)).slice(0, 500), issueId: input.issue.id,
+          interactionId: input.interaction.id }, "could not read whether held input came back");
+        return false;
+      });
+    if (restored) return;
+  }
 
   const reviewPathLost =
     input.issue.status === "in_review" &&
@@ -2823,6 +2837,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
     !reviewPathLost
   )
     return;
+
   if (input.interaction.status === "expired" && !reviewPathLost) return;
   // A normal interaction continuation is itself the durable recovery path.
   // Do not contaminate that wake with the fallback "review path lost"
@@ -21625,11 +21640,9 @@ export function issueRoutes(
       const interaction = await issueThreadInteractionService(db).dismissInteraction(
         issue, req.params.interactionId as string,
         { userId: actor.actorType === "user" ? actor.actorId : null },
-        async (tx) => {
-          await enqueueOwnQuestionDismissalWake(tx, {
-            companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
-          });
-        },
+        async (tx) => enqueueOwnQuestionDismissalWake(tx, {
+          companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
+        }),
       );
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -22204,6 +22217,92 @@ export function issueRoutes(
         readCondition,
       }),
     );
+  });
+
+  /**
+   * Read-only early bootstrap for a hard load of `/:companyPrefix/chats/:agentRef`.
+   * Resolves the company by URL prefix, the agent, the user's conversation issue
+   * (if any), and its chat-bootstrap payload in one round trip so the page does
+   * not wait on a serial companies -> agents/session -> chat -> chat-bootstrap
+   * waterfall.
+   */
+  router.get("/companies/by-prefix/:companyPrefix/chats/:agentRef/bootstrap", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The chat bootstrap does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    assertCompanyAccess(req, company.id);
+    const [canReadCompany, readCondition, agentReadDecision] = await Promise.all([
+      actorCanReadCompanyScope(req, company.id),
+      issueReadSqlCondition(db, effectiveChatActor(req)),
+      access.decide({
+        actor: req.actor,
+        action: "agent:read",
+        resource: { type: "company", companyId: company.id },
+      }),
+    ]);
+    if (!agentReadDecision.allowed) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    const agentRef = String(req.params.agentRef ?? "");
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      readCondition,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    const { agent: matchedAgent, conversation, readable } = resolved;
+    if (conversation && (!canReadCompany || !readable)) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    const [fullAgent, enrichedIssue] = await Promise.all([
+      agentsSvc.getById(matchedAgent.id),
+      conversation ? svc.getById(conversation.id) : Promise.resolve(null),
+    ]);
+    if (!fullAgent || fullAgent.companyId !== company.id) {
+      throw notFound("Agent not found");
+    }
+    const bootstrapPayload = enrichedIssue ? await readChatBootstrapPayload(req, enrichedIssue) : null;
+    const {
+      harnessVerifiedDigest: _digest,
+      harnessVerifiedAt: _verifiedAt,
+      ...publicAgent
+    } = withoutAgentErrorForSupportSession(req.actor, fullAgent) as Record<string, unknown>;
+    const restrictedAgent = {
+      ...publicAgent,
+      adapterConfig: {},
+      runtimeConfig: {},
+    };
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      agent: restrictedAgent,
+      chat: conversation,
+      bootstrap: conversation && bootstrapPayload ? { ref: conversation.id, ...bootstrapPayload } : null,
+    });
   });
 
   for (const method of ["get", "post"] as const) {

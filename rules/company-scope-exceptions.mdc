@@ -44,7 +44,7 @@ company scope here.
   instance's storage budget and most kept rows belong to companies already
   deleted. Only an instance admin can read it; it returns kinds, counts, bytes
   and timestamps only: no object keys, names or IDs. It changes nothing.
-- **The kept-storage usage row** (`kept_storage_usage`, migration 0583, read
+- **The kept-storage usage row** (`kept_storage_usage`, migration 0590, read
   by `kept-storage.ts`: `refuseOverKeptStorageLimit` and
   `reserveCompanyDeletionKeptStorage`) is one instance-owned row: the bytes of
   kept queue rows and the bytes reserved by company deletions. Company scope does
