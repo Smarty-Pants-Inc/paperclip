@@ -1,5 +1,6 @@
 import { finishCloudBootstrapDiagnostics, measureCloudBootstrapPhase } from "../services/cloud-bootstrap-diagnostics.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
+import { onPrimaryAgentLinkMembershipChanged } from "../services/primary-agent-links.js";
 import { idleApiActivity } from "../services/idle-api-activity.js";
 import { createHash } from "node:crypto";
 import type { Request, RequestHandler } from "express";
@@ -839,6 +840,10 @@ async function resolveCloudTenantActorOnce(
         if (!existing || existing.status !== "active" || existing.membershipRole === "viewer") {
           await notifyChatCompanyAuthorityChange(tx, { companyId });
           await notifyMuseContactVerification(tx, { companyId, operatorId: userId });
+        }
+        // Reactivation advances the person's link history; it never clears a stored end.
+        if (existing && existing.status !== "active") {
+          await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
         }
         return tx
           .insert(companyMemberships)
