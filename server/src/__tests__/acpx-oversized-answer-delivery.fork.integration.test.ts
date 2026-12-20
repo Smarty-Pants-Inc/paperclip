@@ -98,9 +98,11 @@ it("an oversized combined answer is delivered at most once and settles with a no
   try {
     await core.start();
     runner = await connectSyntheticRunner(core.connectUrl, core.issueBootstrapTicket(), identity, build);
+    const attemptedCommands: { type: string; commandId: string | undefined }[] = [];
     releaseTarget = registerNativeQuestionCommandTarget({
       binding: { companyId, issueId, runId, agentId },
       queueCommand: (type, payload = {}, commandId) => {
+        attemptedCommands.push({ type, commandId });
         const command = core.queueCommand(type, payload, commandId, true);
         return { commandId: command.commandId, controllerSeq: command.controllerSeq };
       },
@@ -159,22 +161,26 @@ it("an oversized combined answer is delivered at most once and settles with a no
     const notices = (await db.select({ body: issueComments.body, clientRequestId: issueComments.clientRequestId })
       .from(issueComments).where(eq(issueComments.issueId, issueId)))
       .filter((comment) => comment.body.includes("not sent to the agent"));
-    const requestResolves = runner.received.filter((frame) => frame.kind === "command"
-      && (frame.payload as { type?: string } | undefined)?.type === "request.resolve");
 
     expect({
       attempts: delivery?.attemptCount,
       settled: delivery?.status === "delivered" || delivery?.status === "failed",
       status: delivery?.status,
       notices: notices.length,
-      requestResolvesAtMostOnce: requestResolves.length <= 1,
+      queueAttempts: attemptedCommands.length,
     }).toEqual({
       attempts: 1,
       settled: true,
       status: "failed",
       notices: 1,
-      requestResolvesAtMostOnce: true,
+      queueAttempts: 1,
     });
+    // A refused command must never reach the journal, even if the runner hasn't drained its socket.
+    for (const { type, commandId } of attemptedCommands) {
+      expect(type).toBe("request.resolve");
+      expect(commandId).toBeTruthy();
+      expect(core.getCommand(commandId!)).toBeUndefined();
+    }
   } finally {
     releaseTarget?.();
     runner?.close();
