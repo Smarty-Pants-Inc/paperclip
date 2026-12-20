@@ -235,7 +235,7 @@ describe("authority for a saved recovery request", () => {
     }
   });
 
-  async function retryAfterStop() {
+  async function retryAfterStop(holdOnStoppedRun = false) {
     const f = await fixture("comment first");
     await f.restore(true);
     await f.pass();
@@ -243,6 +243,17 @@ describe("authority for a saved recovery request", () => {
     await f.stop(first.id);
     await f.pass();
     expect(await f.runs()).toHaveLength(1);
+    if (holdOnStoppedRun) {
+      // The stopped run's cleanup adopted the outstanding answer.
+      const actions = issueRecoveryActionService(ctx.db);
+      const hold = await actions.upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", ownerType: "board",
+        returnOwnerAgentId: f.agentId, fingerprint: randomUUID(), nextAction: "Review the stopped run.", evidence: { runId: first.id } });
+      await ctx.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+        '{executionWait,recoveryActionId}', to_jsonb(${hold.id}::text))` }).where(eq(agentWakeupRequests.id, f.saved[1].id));
+      await actions.resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId,
+        actionId: hold.id, status: "resolved", outcome: "restored" });
+    }
     await ctx.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.blocker.id));
     const idempotencyKey = randomUUID();
     const retry = () => f.api.post(`${f.path}/retry`).send({ observedRunId: first.id, idempotencyKey }).expect(202);
@@ -252,8 +263,8 @@ describe("authority for a saved recovery request", () => {
     return f;
   }
 
-  it.each(["continue", "later Stop", "board block"])("returns the saved answer with its Retry after a review change: %s", async change => {
-    const f = await retryAfterStop();
+  it.each(["continue", "source Stop", "later Stop", "board block", "detached Retry"])("returns the saved answer with its Retry after a review change: %s", async change => {
+    const f = await retryAfterStop(change === "source Stop");
     // Only the requested Retry gets a slot. Its completion queues the answer.
     const worker = heartbeatService(ctx.db, { beforeRunAttempt: async () => closeProcessRunAdmission() });
     resetProcessRunAdmissionForTests();
@@ -279,10 +290,13 @@ describe("authority for a saved recovery request", () => {
       await f.stop(other.id);
     } else if (change === "board block") {
       await f.api.patch(f.path).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+    } else if (change === "detached Retry") {
+      const retry = (await f.receipts()).find(w => w.reason === "task_retry" && w.status === "coalesced")!;
+      await ctx.db.update(agentWakeupRequests).set({ runId: null }).where(eq(agentWakeupRequests.id, retry.id));
     }
     await Promise.all([f.pass(), f.pass()]);
     await f.pass();
-    if (change !== "continue") {
+    if (change !== "continue" && change !== "source Stop") {
       expect(await attempts()).toHaveLength(1);
       expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
       return;
