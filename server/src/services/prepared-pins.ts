@@ -11,17 +11,10 @@ export type PreparedPin =
   | "deferred-wake.pause-lifted"
   | "deferred-wake.stranded-queue"
   | "deferred-wake.settled-hold"
-  | "recovery.native-recovery-open"
-  | "recovery.external-conversation-state"
   | "chat.external-settlement-binding"
   | "muse.terminal-bindings";
 
 /** The first selected column, marked so that the statement holds a pinned prepared slot. */
 export function pinnedColumn<Column extends AnyColumn>(name: PreparedPin, column: Column) {
   return sql`${sql.raw(preparedPinHint(name))} ${column}`.mapWith(column) as SQL<Column["_"]["data"]>;
-}
-
-/** The first selected expression, marked as pinnedColumn marks a column. */
-export function pinnedExpression<Value>(name: PreparedPin, expression: SQL<Value>): SQL<Value> {
-  return sql<Value>`${sql.raw(preparedPinHint(name))} ${expression}`;
 }
