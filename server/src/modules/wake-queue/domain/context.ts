@@ -118,6 +118,9 @@ export function isInteractionResolutionWakePayload(payload: Record<string, unkno
   return readNonEmptyString(payload?.mutation) === "interaction";
 }
 
+// The returned wake's close is read by the wake queue and by the services that move a returned wake's messages (shared, as wake payloads are).
+export { returnedWakeCardClose } from "../../../lib/queued-comment-context.js";
+
 function normalizeInteractionContinuationWakeContext(
   contextSnapshot: Record<string, unknown>,
   payload: Record<string, unknown> | null | undefined,

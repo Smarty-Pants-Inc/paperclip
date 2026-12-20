@@ -8,7 +8,7 @@ export const GOOGLE_CONTENT_DELETION_NOTICE =
 
 export function googleContentDeletionNotice(disabled?: boolean) {
   return disabled
-    ? "Saved tool results and run transcripts will wait for deletion. Deletion is switched off on this server."
+    ? "Saved tool results and run transcripts are kept. Deletion is switched off on this server, so the case is raised for a decision instead."
     : GOOGLE_CONTENT_DELETION_NOTICE;
 }
 

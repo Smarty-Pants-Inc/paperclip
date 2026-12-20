@@ -169,7 +169,8 @@ import {
 } from "../budgets.js";
 import { terminateLocalService } from "../local-service-supervisor.js";
 import { deriveCommentId } from "../../modules/run-dispatch/index.js";
-import { WakeQueueApplicationError, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+import { WakeQueueApplicationError, returnedWakeCardClose, wakeDispatchOrder } from "../../modules/wake-queue/index.js";
+import { saveReturnedCardClose } from "../steered-wake-release.js";
 import { isUuidLike } from "@paperclipai/shared";
 import {
   type ProviderResourceDisposition,
@@ -1481,7 +1482,17 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       } });
     }
     const deliveryPayload = response ? { ...payload } : withQueuedCommentIdsInWakePayload(payload, commentIds);
+    // A wake that gave a person's held messages back carries their card's close (a cancel or withdrawal).
+    const close = response ? null : returnedWakeCardClose(payload);
     delete deliveryPayload.queuedCommentInterrupt;
+    // The messages' run is a run of the person's messages, which a stopped task may start; it does not present the close. Before it is made,
+    // the close gets its own wake, as the serving release's close had: keyed as that wake was, so it is saved once, and deferred, so it runs after
+    // the messages' run. If the messages' run is not made, the returned wake keeps the close too: two owners at worst, never none.
+    if (close) await db.transaction(async tx => {
+      const [returned] = await tx.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, queueId),
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"))).for("update");
+      if (returned) await saveReturnedCardClose(tx as unknown as Db, returned, "issue.queued_comment_interrupt");
+    });
     await enqueueWakeup(wake.agentId, {
       source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
       payload: deliveryPayload, contextSnapshot: response

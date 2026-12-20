@@ -68,6 +68,7 @@ import { notifyChatPublicationWork } from "./chat-work-notifications.js";
 import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
+import { storedAssetKind } from "./tool-access/connections/stored-object-deletion.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
@@ -16563,12 +16564,14 @@ export function issueService(db: Db) {
         const [removed] = await tx.delete(issueAttachments).where(and(eq(issueAttachments.companyId, existing.companyId),
           eq(issueAttachments.id, id), eq(issueAttachments.assetId, existing.assetId))).returning({ id: issueAttachments.id });
         if (!removed) return null;
+        // Read while the asset's record still exists: a runner API response is queued as one (stored-object-deletion.ts).
+        const cleanupKind = await storedAssetKind(tx, { companyId: existing.companyId, assetId: existing.assetId, objectKey: existing.objectKey });
         await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
         // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
         // storage worker a durable cleanup record, or rolls back both the removal and that record.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
         const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
-          kind: "asset", objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
+          kind: cleanupKind, objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
         return { ...existing, cleanupId: cleanup!.id };
       }),
 
