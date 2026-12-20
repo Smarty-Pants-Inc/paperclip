@@ -17,7 +17,6 @@ import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
 import {
   describeEmbeddedPostgres,
-  routeApp,
   seedCompanyWithBoardAccess,
   useEmbeddedPostgres,
 } from "./helpers/route-test-harness.js";
@@ -32,6 +31,7 @@ import {
 const failingTrigger = "test_agent_hire_fail_agent_membership_insert";
 const laterMembershipTrigger = "test_agent_hire_fail_later_membership_write";
 const laterGrantTrigger = "test_agent_hire_fail_later_task_assign_write";
+const grantFaultTrigger = "test_agent_hire_fail_task_assign_write";
 
 type ActorKind = "board" | "agent";
 type HireRoute = "agent-hires" | "agents";
@@ -49,7 +49,7 @@ async function seedCompany(db: Parameters<typeof seedCompanyWithBoardAccess>[0],
   const ownerFacts = [seeded.userId, ownerName, ownerEmail];
   if (kind === "board") {
     const headers: Record<string, string> = {};
-    return { ...seeded, app: routeApp(db, seeded.actor, agentRoutes), headers, undisclosed: ownerFacts };
+    return { ...seeded, app: hireApp(db, (req, _res, next) => { (req as any).actor = seeded.actor; next(); }), headers, undisclosed: ownerFacts };
   }
 
   // An agent that holds the hire permission, calling with its own key.
@@ -65,18 +65,25 @@ async function seedCompany(db: Parameters<typeof seedCompanyWithBoardAccess>[0],
   const token = `pcp_${randomUUID()}`;
   await db.insert(agentApiKeys).values({ companyId: seeded.companyId, agentId: hiringAgentId, name: keyName,
     responsibleUserId: seeded.userId, scopeConfig: { kind: "standard" }, keyHash: createHash("sha256").update(token).digest("hex") });
-  const app = express();
-  app.use(express.json());
-  app.use(actorMiddleware(db, { deploymentMode: "authenticated" }));
-  app.use("/api", agentRoutes(db, {} as never));
-  app.use(errorHandler);
+  const app = hireApp(db, actorMiddleware(db, { deploymentMode: "authenticated" }));
   const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
   return { ...seeded, app, headers, undisclosed: [...ownerFacts, hiringAgentName, keyName, token] };
 }
 
-function hire(app: express.Express, headers: Record<string, string>, companyId: string, route: HireRoute, name: string) {
+// The server's own JSON limit is 10 MiB, so a bundle file over the 1 MiB file limit reaches the route.
+function hireApp(db: Parameters<typeof agentRoutes>[0], actor: express.RequestHandler) {
+  const app = express();
+  app.use(express.json({ limit: "10mb" }));
+  app.use(actor);
+  app.use("/api", agentRoutes(db, {} as never));
+  app.use(errorHandler);
+  return app;
+}
+
+function hire(app: express.Express, headers: Record<string, string>, companyId: string, route: HireRoute, name: string,
+  extra: Record<string, unknown> = {}) {
   return request(app).post(`/api/companies/${companyId}/${route}`).set(headers)
-    .send({ name, role: "engineer", adapterType: "process" });
+    .send({ name, role: "engineer", adapterType: "process", ...extra });
 }
 
 describeEmbeddedPostgres("an agent hire commits its membership and tasks:assign grant with the hire", () => {
@@ -152,6 +159,72 @@ describeEmbeddedPostgres("an agent hire commits its membership and tasks:assign 
         await ctx.db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${trigger} ON ${table}`));
         await ctx.db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${trigger}()`));
       }
+    }
+  }
+
+  // Membership and grant rows of the company that belong to no agent row.
+  async function accessRowsWithoutAgent(companyId: string) {
+    const ids = new Set((await ctx.db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, companyId))).map(row => row.id));
+    const memberships = await ctx.db.select().from(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
+      eq(companyMemberships.principalType, "agent")));
+    const grants = await ctx.db.select().from(principalPermissionGrants).where(and(eq(principalPermissionGrants.companyId, companyId),
+      eq(principalPermissionGrants.principalType, "agent")));
+    return [...memberships, ...grants].filter(row => !ids.has(row.principalId));
+  }
+
+  // A real trigger fails the hired agent's tasks:assign grant write: the UPDATE
+  // of the default grant on a standard hire, the INSERT on a pending hire.
+  async function withTaskAssignWriteFailing<T>(companyId: string, hireName: string, event: "INSERT" | "UPDATE", run: () => Promise<T>) {
+    await ctx.db.execute(sql.raw(`CREATE OR REPLACE FUNCTION ${grantFaultTrigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.principal_type = 'agent' AND NEW.permission_key = 'tasks:assign' AND EXISTS (SELECT 1 FROM agents
+          WHERE agents.id::text = NEW.principal_id AND agents.company_id = '${companyId}' AND agents.name = '${hireName}') THEN
+          RAISE EXCEPTION 'injected tasks:assign ${event.toLowerCase()} failure';
+        END IF;
+        RETURN NEW;
+      END; $$`));
+    await ctx.db.execute(sql.raw(`CREATE TRIGGER ${grantFaultTrigger} BEFORE ${event} ON principal_permission_grants FOR EACH ROW EXECUTE FUNCTION ${grantFaultTrigger}()`));
+    try {
+      return await run();
+    } finally {
+      await ctx.db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${grantFaultTrigger} ON principal_permission_grants`));
+      await ctx.db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${grantFaultTrigger}()`));
+    }
+  }
+
+  for (const [label, event, requireApproval] of [["a standard hire", "UPDATE", false], ["a pending hire", "INSERT", true]] as const) {
+    for (const kind of ["board", "agent"] as const) {
+      it(`POST /agent-hires by ${actorName(kind)}, ${label}: a failed tasks:assign ${event} leaves no agent, membership or grant`, async () => {
+        const company = await seedCompany(ctx.db, `Grant ${event} ${kind}`, kind);
+        if (requireApproval) await ctx.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, company.companyId));
+        const name = `Grant ${event} ${kind} hire`;
+        const response = await withTaskAssignWriteFailing(company.companyId, name, event,
+          () => hire(company.app, company.headers, company.companyId, "agent-hires", name));
+
+        expect(response.status, JSON.stringify(response.body)).toBe(500);
+        expect(await readHire(company.companyId, name)).toEqual([]);
+        expect(await accessRowsWithoutAgent(company.companyId)).toEqual([]);
+        for (const fact of company.undisclosed) expect(response.text).not.toContain(fact);
+      });
+    }
+  }
+
+  for (const route of ["agent-hires", "agents"] as const) {
+    for (const kind of ["board", "agent"] as const) {
+      it(`POST /${route} by ${actorName(kind)}: a bundle file over the 1 MiB limit is refused before the hire, leaving no agent, membership or grant`, async () => {
+        const company = await seedCompany(ctx.db, `Bundle ${route} ${kind}`, kind);
+        const name = `Bundle ${route} ${kind} hire`;
+        const response = await hire(company.app, company.headers, company.companyId, route, name, {
+          adapterType: "claude_local", adapterConfig: {},
+          instructionsBundle: { files: { "AGENTS.md": "# Instructions", "notes/extra.md": "a".repeat(1024 * 1024 + 1) } },
+        });
+
+        expect(response.status, JSON.stringify(response.body)).toBe(422);
+        expect(response.body.error).toContain("1 MiB");
+        expect(await readHire(company.companyId, name)).toEqual([]);
+        expect(await accessRowsWithoutAgent(company.companyId)).toEqual([]);
+        for (const fact of company.undisclosed) expect(response.text).not.toContain(fact);
+      });
     }
   }
 
