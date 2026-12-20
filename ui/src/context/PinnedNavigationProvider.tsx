@@ -37,12 +37,12 @@ function browserPins(userId: string, companyId: string) {
   } catch { return null; }
 }
 
-async function loadPins(userId: string, companyId: string) {
+async function loadPins(userId: string, companyId: string, importLegacy: boolean) {
   const result = await sidebarPreferencesApi.getProjectOrder(companyId);
   // An in-flight GET can have been coalesced with one made under an earlier session.
   if (result.userId !== userId) throw new Error("The signed-in account changed");
   if (result.pinnedNavigation != null) return result.pinnedNavigation;
-  const legacy = browserPins(userId, companyId);
+  const legacy = importLegacy ? browserPins(userId, companyId) : null;
   if (!legacy) return null;
   const saved = await sidebarPreferencesApi.savePins(companyId, userId, legacy, { importOnly: true });
   return saved.pinnedNavigation ?? null;
@@ -57,9 +57,9 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   const queryKey = useMemo(() => queryKeys.sidebarPreferences.pins(companyId, userId), [companyId, userId]);
   const cacheKey = `paperclip.coordinator.pins:${companyId}:${userId}`;
   const enabled = Boolean(current && companyId && userId && companies.some(company => company.id === companyId));
-  // Sidebar pins belong to the coordinator sidebar. Classic navigation keeps
-  // its own browser-local behavior and must not read or import server pins.
-  const queryEnabled = enabled && coordinatorWorkspace.loaded && coordinatorWorkspace.enabled;
+  // Classic navigation reads and saves pins but never imports the old browser list.
+  // Wait for the workspace choice, so the one-time import never runs by guess.
+  const queryEnabled = enabled && coordinatorWorkspace.loaded;
   // The query cache also contains optimistic edits. Only server answers may
   // supply the comparison value, including null for an unsaved default list.
   const confirmed = useRef(new Map<string, string[] | null>());
@@ -67,7 +67,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     queryKey,
     enabled: queryEnabled,
     queryFn: async ({ signal }) => {
-      const saved = await loadPins(userId!, companyId!);
+      const saved = await loadPins(userId!, companyId!, coordinatorWorkspace.enabled);
       if (!signal.aborted) confirmed.current.set(cacheKey, saved);
       return saved ?? defaults;
     },
@@ -76,10 +76,8 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     placeholderData: () => enabled ? cachedPins(cacheKey) : undefined,
   });
   // A failed refresh keeps the last list visible, but only a successful read allows edits.
-  // The server read can fail before the cache returns as data, so fall back to
-  // the last successful list for this account and company before defaults.
-  const cached = enabled ? cachedPins(cacheKey) : undefined;
-  const pins = query.data ?? (query.error ? cached ?? defaults : undefined);
+  // A failed first read falls back to this account's cached list before defaults.
+  const pins = query.data ?? (query.error ? cachedPins(cacheKey) ?? defaults : undefined);
   const canPin = enabled && query.isSuccess && !query.isPlaceholderData;
   useEffect(() => {
     if (canPin && query.data && !client.isMutating({ mutationKey: queryKey })) cachePins(cacheKey, query.data);
@@ -116,6 +114,12 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
       if (client.isMutating({ mutationKey: queryKey }) === 1) void client.invalidateQueries({ queryKey });
     },
   });
+  // Classic skips the import, so read again once the person switches to the coordinator sidebar.
+  const wasCoordinator = useRef(coordinatorWorkspace.enabled);
+  useEffect(() => {
+    if (coordinatorWorkspace.enabled && !wasCoordinator.current) void client.invalidateQueries({ queryKey });
+    wasCoordinator.current = coordinatorWorkspace.enabled;
+  }, [client, coordinatorWorkspace.enabled, queryKey]);
   useEffect(() => {
     if (!enabled) return;
     const changed = (event: StorageEvent) => {

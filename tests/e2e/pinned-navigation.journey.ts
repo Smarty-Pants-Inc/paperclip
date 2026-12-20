@@ -244,3 +244,25 @@ test("Classic navigation never imports legacy browser pins on first load", async
     await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: original.coordinatorWorkspaceEnabled } });
   }
 });
+
+test("Classic navigation keeps the Agents list Pin working across a reload", async ({ page, request }) => {
+  const original = await json(await request.get("/api/workspace-preferences/me"));
+  const { root, url, prefs } = await workspace(request, "Classic agent pin", false);
+  try {
+    await json(await request.post(`${root}/agents`, { data: {
+      name: "Classic pin fixture", adapterType: "process", adapterConfig: { command: process.execPath, args: [] },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    } }));
+    await page.goto(url.replace(/issues$/, "agents/all"));
+    const pin = page.getByRole("button", { name: "Pin Classic pin fixture", exact: true });
+    await expect(pin).toBeEnabled();
+    const saved = page.waitForResponse(r => r.url().endsWith(prefs) && r.request().method() === "PUT" && r.ok());
+    await pin.click();
+    await saved;
+    await page.reload();
+    await expect(page.getByRole("button", { name: "Unpin Classic pin fixture", exact: true })).toBeVisible();
+    expect((await json(await request.get(prefs))).pinnedNavigation).toHaveLength(5);
+  } finally {
+    await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: original.coordinatorWorkspaceEnabled } });
+  }
+});
