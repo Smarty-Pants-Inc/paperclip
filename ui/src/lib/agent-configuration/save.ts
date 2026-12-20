@@ -7,6 +7,7 @@ import { planToolChanges } from "./tools";
 import { planChannelChanges } from "./channels";
 import { requireItem, unique, type ConfigurationStep, type AddConfigurationStep } from "./steps";
 import { resolveAgentConfiguration } from "./resolve";
+import { AgentSaveCancelled, saveAgentSettings } from "./update";
 
 export interface ConfigurationReceipt { label: string; id: string; token?: string }
 export class ConfigurationSaveInterrupted extends Error {
@@ -121,7 +122,7 @@ function planResolvedConfiguration(snapshot: AgentConfigurationSnapshot, documen
   const adapterConfig = { ...document.spec.adapterConfig };
   for (const key of ownedAdapterKeys) if (Object.hasOwn(snapshot.core.adapterConfig, key)) adapterConfig[key] = snapshot.core.adapterConfig[key];
   const corePatch = agentConfigurationPatch({ ...document, spec: { ...document.spec, adapterConfig } }, snapshot.core);
-  if (Object.keys(corePatch).length) add("Agent configuration", () => agentsApi.update(snapshot.agent.id, {
+  if (Object.keys(corePatch).length) add("Agent configuration", () => saveAgentSettings(snapshot.agent.id, {
     ...corePatch, expectedConfigurationRevision: snapshot.core.configurationRevision,
   }, snapshot.agent.companyId));
   if (document.spec.permissions && !document.spec.permissions.canAssignTasks && (document.spec.role === "ceo" || document.spec.permissions.canCreateAgents)) {
@@ -202,7 +203,10 @@ export async function saveAgentConfiguration(snapshot: AgentConfigurationSnapsho
       }
       completed.push(step.label);
     }
-    catch (cause) { throw new ConfigurationSaveInterrupted(step.label, completed, cause); }
+    catch (cause) {
+      if (cause instanceof AgentSaveCancelled && !completed.length) throw cause;
+      throw new ConfigurationSaveInterrupted(step.label, completed, cause);
+    }
   }
   try {
     const refreshed = await loadAgentConfiguration(snapshot.agent.id, snapshot.agent.companyId);
