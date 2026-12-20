@@ -1,6 +1,6 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { agentWakeupRequests, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
@@ -31,9 +31,10 @@ describe("a dependency wake saved behind a native recovery hold", () => {
         contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved", resolvedBlockerIssueId: blocker.id } });
     }
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    // Use the receipt's PostgreSQL clock, not the harness's simulated timer.
     await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, runtimeModeResolvedAt: startedAt,
       status: options.missing ? "cancelled" : "failed", errorCode: options.missing ? "cancelled" : "adapter_failed",
-      startedAt, finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      startedAt, finishedAt: sql`clock_timestamp()` }).where(eq(heartbeatRuns.id, runId));
     const cause = "native_continuation_requires_reconciliation";
     if (!options.missing) await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId,
       phase: "terminal_failure", failureCode: cause, recoveryState: "blocked" });
@@ -76,6 +77,19 @@ describe("a dependency wake saved behind a native recovery hold", () => {
   it.each(["scheduled", "complete"] as const)("keeps an active reconciliation hold in charge when its file save is %s", async active => {
     const f = await seed({ active });
     expect((await getExecutionBlocker(ctx.db, f.companyId, f.issueId))?.recoveryActionId).toBe(f.hold.id);
+    await f.pass();
+    expect(await f.runs()).toEqual([]);
+    expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+  });
+
+  it.each(["Stop", "different run", "earlier receipt", "unfinished", "cleanup"])("keeps a wake parked: %s", async reason => {
+    const f = await seed();
+    if (reason === "Stop") await ctx.db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } }).where(eq(heartbeatRuns.id, f.runId));
+    if (reason === "different run") await ctx.db.update(issueRecoveryActions).set({ evidence: { runId: f.wake.id } }).where(eq(issueRecoveryActions.id, f.hold.id));
+    if (reason === "earlier receipt") await ctx.db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 120_000) }).where(eq(agentWakeupRequests.id, f.wake.id));
+    if (reason === "unfinished") await ctx.db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, f.runId));
+    if (reason === "cleanup") await ctx.db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
+      heartbeatRunId: f.runId, provider: "local", status: "active" });
     await f.pass();
     expect(await f.runs()).toEqual([]);
     expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
