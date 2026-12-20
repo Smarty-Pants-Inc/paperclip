@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { assertRequiredAgentReviewStage } from "./assignee-trust-boundary.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -400,7 +401,10 @@ export async function createBatchIssuesPlan(
         assigneeAgentId: task.assigneeAgentId,
         for: task.for,
       });
-      if (assigneeAgentId) await options.assertMayAssignAgent?.(assigneeAgentId);
+      if (assigneeAgentId) {
+        await options.assertMayAssignAgent?.(assigneeAgentId);
+        await assertRequiredAgentReviewStage(tx, companyId, assigneeAgentId, { projectId: taskProjectId, executionPolicy: null });
+      }
 
       resolvedTaskConfigs.push({
         projectId: taskProjectId,

@@ -5,12 +5,13 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects,
+  agents, agentWakeupRequests, authUsers, channels, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues, projects,
 } from "@paperclipai/db";
 import { startRecoveryPostgres } from "../__tests__/helpers/recovery-postgres.js";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "./issues.js";
+import { headlessChannelsSchemasRoutes } from "./headless-channels-schemas.js";
 import { headlessQueuesEventsRoutes } from "./headless-queues-events.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { createReassignmentStop } from "../services/heartbeat/runtime-execution.js";
@@ -157,9 +158,13 @@ describe("a low-trust boundary that requires an agent review stage", () => {
         req.actor = actorFor(kind) as typeof req.actor;
         next();
       });
-      app.use("/api", issueRoutes(db, storage), headlessQueuesEventsRoutes(db));
+      app.use("/api", headlessChannelsSchemasRoutes(db), headlessQueuesEventsRoutes(db), issueRoutes(db, storage));
       app.use(errorHandler);
       return {
+        createBatch: (body: Record<string, unknown>) =>
+          request(app).post(`/api/companies/${companyId}/issues/batch`).send(body),
+        postTask: (body: Record<string, unknown>) =>
+          request(app).post(`/api/companies/${companyId}/channels/posts`).send(body),
         createIssue: (body: Record<string, unknown>) =>
           request(app).post(`/api/companies/${companyId}/issues`).send(body),
         createChild: (issueId: string, body: Record<string, unknown>) =>
@@ -473,6 +478,40 @@ describe("a low-trust boundary that requires an agent review stage", () => {
     expect(result.body.code).toBe(REVIEW_STAGE_CODE);
     await board.patchIssue(f.targetIssueId, { executionPolicy: null, assigneeAgentId: null }).expect(200);
     await board.patchIssue(f.targetIssueId, { assigneeAgentId: f.workerId }).expect(200);
+  });
+
+  it("refuses the entire headless batch before inserting a task for a flagged worker", async () => {
+    const f = await fixture();
+    const board = f.clientFor("board");
+    const first = { title: "First task", assigneeAgentId: f.reviewerId };
+    const second = { title: "Second task", assigneeAgentId: f.workerId };
+    const plan = { projectId: f.insideProjectId, idempotencyKey: randomUUID() };
+    const refused = await board.createBatch({ ...plan, tasks: [first, second] });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.code).toBe(REVIEW_STAGE_CODE);
+    expect(await f.issuesByTitle(first.title)).toEqual([]);
+    expect(await f.issuesByTitle(second.title)).toEqual([]);
+    await board.createBatch({ ...plan, tasks: [first] }).expect(201);
+    expect(await f.issuesByTitle(first.title)).toHaveLength(1);
+  });
+
+  it("refuses a channel task for a flagged worker and checks the channel's default project", async () => {
+    const f = await fixture();
+    const post = { channel: "work", title: "Channel task", status: "todo", for: "@Worker" };
+    const refused = await f.clientFor("board").postTask(post);
+    expect(refused.status, JSON.stringify(refused.body)).toBe(422);
+    expect(refused.body.code).toBe(REVIEW_STAGE_CODE);
+    expect(await f.issuesByTitle(post.title)).toEqual([]);
+
+    const g = await fixture({ projectRequiresAgentReviewStage: true });
+    await db.insert(channels).values({ companyId: g.companyId, path: post.channel, defaultProjectId: g.insideProjectId });
+    const board = g.clientFor("board");
+    const inherited = await board.postTask({ ...post, idempotencyKey: randomUUID() });
+    expect(inherited.status, JSON.stringify(inherited.body)).toBe(422);
+    expect(inherited.body.code).toBe(REVIEW_STAGE_CODE);
+    expect(await g.issuesByTitle(post.title)).toEqual([]);
+    await board.postTask({ ...post, projectId: null }).expect(201);
+    expect(await g.issuesByTitle(post.title)).toMatchObject([{ projectId: null, assigneeAgentId: g.workerId }]);
   });
 
   for (const action of ["assign", "handoff"] as const) {
