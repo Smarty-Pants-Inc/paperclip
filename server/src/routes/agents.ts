@@ -25,7 +25,6 @@ import { PLUGIN_RUNNER_AI_CONNECTION_REQUIRED, pluginEnvironmentRunnerTaskDriver
 import { agentEnvironmentTestService } from "../services/agent-environment-test.js";
 import { qualifyAgentRunner } from "../services/agent-runner-qualification.js";
 import { createAgentLifecycle, requestAgentHireInTransaction, scheduleAgentLifecycle } from "../services/agent-lifecycle.js";
-import { grantHiredAgentMembership } from "../services/agent-hiring.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
 import { INHERITABLE_PRIVACY_ENV_KEYS, plainValue, isPrivacyFalse } from "../lib/inheritable-privacy-env.js";
 import { isAgentSetupDraft } from "../modules/agent-lifecycle/index.js";
@@ -674,9 +673,7 @@ export function agentRoutes(
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
   const svc = agentService(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
-  // Hires through these routes commit the new agent's membership and tasks:assign grant with the agent row.
-  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) },
-    { hiresGrantMembership: true });
+  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
@@ -1517,15 +1514,45 @@ export function agentRoutes(
     };
   }
 
-  // The hire transaction already wrote these rows (the lifecycle service for its
-  // hires, the agent-actor hire below for its own). After commit this confirms
-  // them: the existing active membership is kept and the grant keeps its value.
+  // Pass the access service bound to the hire's transaction.
   async function applyDefaultAgentTaskAssignGrant(
+    txAccess: Pick<typeof access, "ensureMembership" | "setPrincipalPermission">,
     companyId: string,
     agentId: string,
     grantedByUserId: string | null,
   ) {
-    await grantHiredAgentMembership(access, companyId, agentId, grantedByUserId);
+    await txAccess.ensureMembership(companyId, "agent", agentId, "member", "active");
+    await txAccess.setPrincipalPermission(
+      companyId,
+      "agent",
+      agentId,
+      "tasks:assign",
+      true,
+      grantedByUserId,
+    );
+  }
+
+  // A hire through these routes writes the agent row, its default grants, its
+  // active membership and its tasks:assign grant in one transaction: all of them
+  // commit, or none. A setup-only draft gets no membership. `prepare` runs in the
+  // same transaction first and returns the data to hire with.
+  type HireArgs = Parameters<typeof svcLifecycle.requestHire>;
+  async function hireAgentInTransaction(
+    companyId: string,
+    data: HireArgs[1],
+    hireOptions: HireArgs[2],
+    grantedByUserId: string | null,
+    prepare?: (tx: Db, data: HireArgs[1]) => Promise<HireArgs[1]>,
+  ) {
+    const agent = await withAccountingTransaction(db, companyId, async (tx, publications) => {
+      const hired = await requestAgentHireInTransaction(tx, publications, companyId, prepare ? await prepare(tx, data) : data, hireOptions);
+      if (!hireOptions?.setupOnly) {
+        await applyDefaultAgentTaskAssignGrant(accessService(tx), companyId, hired.id, grantedByUserId);
+      }
+      return hired;
+    });
+    scheduleAgentLifecycle(db, agent.id);
+    return agent;
   }
 
   async function assertCanCreateAgentsForCompany(req: Request, companyId: string, options?: { hiring?: true }) {
@@ -5104,23 +5131,18 @@ export function agentRoutes(
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
       // Both native caller-runtime and explicit hires converge here, after the
-      // untrusted env guards. Board hires retain their existing lifecycle path.
-      const requestHire: typeof svcLifecycle.requestHire = req.actor.type === "agent"
-        ? async (targetCompanyId, data, options) => {
-          const agent = await withAccountingTransaction(db, targetCompanyId, async (tx, publications) => {
-            const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, data.adapterConfig ?? {});
-            if (adapterConfig !== data.adapterConfig) {
-              configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
-            }
-            const hired = await requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
-            // The membership and tasks:assign grant commit or roll back with the hire.
-            await grantHiredAgentMembership(accessService(tx), targetCompanyId, hired.id, null);
-            return hired;
-          });
-          scheduleAgentLifecycle(db, agent.id);
-          return agent;
-        }
-        : svcLifecycle.requestHire;
+      // untrusted env guards. An agent actor's hire first inherits its privacy
+      // settings in the same transaction.
+      const hireActor = getActorInfo(req);
+      const requestHire: typeof svcLifecycle.requestHire = (targetCompanyId, data, options) => hireAgentInTransaction(
+        targetCompanyId, data, options, hireActor.actorType === "user" ? hireActor.actorId : null,
+        req.actor.type === "agent" ? async (tx, hireData) => {
+          const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, hireData.adapterConfig ?? {});
+          if (adapterConfig !== hireData.adapterConfig) {
+            configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, hireData.defaultEnvironmentId));
+          }
+          return { ...hireData, adapterConfig };
+        } : undefined);
       // The instructions this hire is written with, composed (and size-checked) before its row exists.
       const newAgentBundle = await composeNewAgentInstructionsBundle(company, { role: normalizedHireInput.role ?? "general",
         adapterType: normalizedHireInput.adapterType ?? "process", adapterConfig: normalizedHireInput.adapterConfig },
@@ -5267,12 +5289,6 @@ export function agentRoutes(
           { userId: actor.actorType === "user" ? actor.actorId : null, companyId },
         );
       }
-
-      await applyDefaultAgentTaskAssignGrant(
-        companyId,
-        agent.id,
-        actor.actorType === "user" ? actor.actorId : null,
-      );
 
       if (approval) {
         await logActivity(db, {
@@ -5443,7 +5459,7 @@ export function agentRoutes(
         agentName: createInput.name,
         organizationName: company.name ?? null,
       }) ?? instructionsBundle);
-    const createdAgent = await svcLifecycle.requestHire(
+    const createdAgent = await hireAgentInTransaction(
       companyId,
       {
         id: agentId,
@@ -5472,6 +5488,7 @@ export function agentRoutes(
             req.actor.type !== "agent" && createApplyStoredClaudeLogin === true,
         },
       },
+      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
     );
     if (setupId) {
       if (!createdAgent.lifecycleHolds.includes("setup")) {
@@ -5507,11 +5524,6 @@ export function agentRoutes(
       trackAgentCreated(telemetryClient, { agentRole: agent.role, agentId: agent.id });
     }
 
-    await applyDefaultAgentTaskAssignGrant(
-      companyId,
-      agent.id,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
-    );
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
 
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });

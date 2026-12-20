@@ -30,6 +30,8 @@ import {
 // database; an agent actor signs in with its own API key.
 
 const failingTrigger = "test_agent_hire_fail_agent_membership_insert";
+const laterMembershipTrigger = "test_agent_hire_fail_later_membership_write";
+const laterGrantTrigger = "test_agent_hire_fail_later_task_assign_write";
 
 type ActorKind = "board" | "agent";
 type HireRoute = "agent-hires" | "agents";
@@ -121,6 +123,73 @@ describeEmbeddedPostgres("an agent hire commits its membership and tasks:assign 
         for (const fact of company.undisclosed) expect(response.text).not.toContain(fact);
       });
     }
+  }
+
+  // Real triggers fail any write to the hired agent's membership or tasks:assign
+  // grant from a transaction that began after the agent row was written. Writes
+  // in the hire's own transaction see now() equal to the row's created_at.
+  async function withWritesAfterHireFailing<T>(companyId: string, hireName: string, run: () => Promise<T>) {
+    const hiredAgentWrittenEarlier = `EXISTS (SELECT 1 FROM agents WHERE agents.id::text = NEW.principal_id
+      AND agents.company_id = '${companyId}' AND agents.name = '${hireName}' AND agents.created_at < now())`;
+    const triggers = [
+      [laterMembershipTrigger, "company_memberships", "NEW.principal_type = 'agent'"],
+      [laterGrantTrigger, "principal_permission_grants", "NEW.principal_type = 'agent' AND NEW.permission_key = 'tasks:assign'"],
+    ] as const;
+    for (const [trigger, table, condition] of triggers) {
+      await ctx.db.execute(sql.raw(`CREATE OR REPLACE FUNCTION ${trigger}() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+          IF ${condition} AND ${hiredAgentWrittenEarlier} THEN
+            RAISE EXCEPTION 'injected write after the hire committed';
+          END IF;
+          RETURN NEW;
+        END; $$`));
+      await ctx.db.execute(sql.raw(`CREATE TRIGGER ${trigger} BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION ${trigger}()`));
+    }
+    try {
+      return await run();
+    } finally {
+      for (const [trigger, table] of triggers) {
+        await ctx.db.execute(sql.raw(`DROP TRIGGER IF EXISTS ${trigger} ON ${table}`));
+        await ctx.db.execute(sql.raw(`DROP FUNCTION IF EXISTS ${trigger}()`));
+      }
+    }
+  }
+
+  for (const route of ["agent-hires", "agents"] as const) {
+    for (const kind of ["board", "agent"] as const) {
+      it(`POST /${route} by ${actorName(kind)} answers 201 with the membership and tasks:assign when a later write to them would fail`, async () => {
+        const company = await seedCompany(ctx.db, `Later write ${route} ${kind}`, kind);
+        const name = `Later write ${route} ${kind} hire`;
+        const response = await withWritesAfterHireFailing(company.companyId, name,
+          () => hire(company.app, company.headers, company.companyId, route, name));
+        expect(response.status, JSON.stringify(response.body)).toBe(201);
+
+        const [hired] = await readHire(company.companyId, name);
+        expect(hired?.memberships.map(row => ({ status: row.status, membershipRole: row.membershipRole })))
+          .toEqual([{ status: "active", membershipRole: "member" }]);
+        expect(hired?.grants.filter(row => row.permissionKey === "tasks:assign").map(row => row.grantedByUserId))
+          .toEqual([kind === "board" ? company.userId : null]);
+      });
+    }
+  }
+
+  for (const kind of ["board", "agent"] as const) {
+    it(`POST /agent-hires by ${actorName(kind)} pending approval answers 201 with the membership and tasks:assign when a later write to them would fail`, async () => {
+      const company = await seedCompany(ctx.db, `Later write approval ${kind}`, kind);
+      await ctx.db.update(companies).set({ requireBoardApprovalForNewAgents: true }).where(eq(companies.id, company.companyId));
+      const name = `Later write approval ${kind} hire`;
+      const response = await withWritesAfterHireFailing(company.companyId, name,
+        () => hire(company.app, company.headers, company.companyId, "agent-hires", name));
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      expect(response.body.approval?.status).toBe("pending");
+
+      const [hired] = await readHire(company.companyId, name);
+      expect(hired?.status).toBe("pending_approval");
+      expect(hired?.memberships.map(row => ({ status: row.status, membershipRole: row.membershipRole })))
+        .toEqual([{ status: "active", membershipRole: "member" }]);
+      expect(hired?.grants.map(row => ({ key: row.permissionKey, grantedByUserId: row.grantedByUserId })))
+        .toEqual([{ key: "tasks:assign", grantedByUserId: kind === "board" ? company.userId : null }]);
+    });
   }
 
   for (const kind of ["board", "agent"] as const) {
