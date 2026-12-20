@@ -6,8 +6,10 @@ import { agents, agentTaskSessions, agentWakeupRequests, authUsers, budgetIncide
   companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { applyAgentBudgetHoldInTransaction, configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { applyAgentBudgetHoldInTransaction, configureAgentLifecycle, createAgentLifecycle, createAgentLifecycleEffects } from "../services/agent-lifecycle.js";
+import { applyAgentPolicyHoldsInTransaction } from "../modules/agent-lifecycle/index.js";
 import { budgetService } from "../services/budgets.js";
+import { companyService } from "../services/companies.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
@@ -379,7 +381,8 @@ describe("a manual Pause during a person's Stop", () => {
 
   it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"],
     ["queued", "budget alone"], ["queued", "budget after Resume"], ["queued", "task cancelled"],
-    ["queued", "pause after prefetch"], ["returned", "task cancelled"], ["queued", "task done"]] as const)(
+    ["queued", "pause after prefetch"], ["returned", "task cancelled"], ["queued", "task done"],
+    ["queued", "company then task cancelled"], ["queued", "company then budget after Resume"]] as const)(
     "checks the promoted member's %s message and session with admission closed: %s", async (extra, first) => {
     const f = await stopped(extra);
     const heartbeat = heartbeatService(db);
@@ -401,6 +404,18 @@ describe("a manual Pause during a person's Stop", () => {
     const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
     const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
     try {
+      if (first.startsWith("company then")) {
+        for (const status of ["paused", "active"] as const) {
+          await companyService(db).update(f.companyId, { status });
+          // Project this company's hold directly; a global sweep can select a different company.
+          await db.transaction(tx => applyAgentPolicyHoldsInTransaction(tx as unknown as typeof db, createAgentLifecycleEffects(),
+            f.companyId, f.agentId, { companyStatus: status }));
+          await work.process(f.agentId);
+          expect(await state()).toBe(status === "paused" ? "paused" : "ready");
+          expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null,
+            resultJson: { pauseStop: { holds: ["company_paused"], companyPauseReason: null } } }]);
+        }
+      }
       if (first === "budget alone") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
       if (first === "pause after prefetch") {
         let paused = false;
@@ -432,7 +447,7 @@ describe("a manual Pause during a person's Stop", () => {
       if (first === "worker") await heartbeat.cancelActiveForAgent(f.agentId);
       expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
-      const closed = first === "task cancelled" ? "cancelled" : first === "task done" ? "done" : null;
+      const closed = first.endsWith("task cancelled") ? "cancelled" : first === "task done" ? "done" : null;
       if (closed) await issueService(db).updateForCompany(f.issueId, f.companyId, { status: closed });
       await lifecycle.resumeAgent(f.agentId);
       await work.process(f.agentId);
@@ -447,7 +462,7 @@ describe("a manual Pause during a person's Stop", () => {
       }
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
         responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
-      if (first === "budget after Resume") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
+      if (first.endsWith("budget after Resume")) return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
       const claims = await claimWithIdentity(f.companyId, f.agentId, f.issueId);
       expect(claims).toMatchObject([{ active: f.member, message: f.other, run: {
         id: queued[0]!.id, status: "running", startedAt: expect.any(Date), responsibleUserId: f.member,
