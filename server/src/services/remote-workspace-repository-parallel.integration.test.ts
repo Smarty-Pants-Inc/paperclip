@@ -246,8 +246,14 @@ exec /usr/bin/git "$@"
       .then(() => null, (error: unknown) => error as Error);
     expect(failure).toBeInstanceOf(Error);
     expect(failure!.message).toMatch(/remote_workspace_repository_failed/);
-    expect(failure!.message).toContain(".paperclip-repositories/broken-origin");
-    expect(failure!.message).not.toContain("another-broken-origin");
+    expect(failure!.message).toContain(`id=${repositories[1]!.id}`);
+    expect(failure!.message).not.toContain(repositories[3]!.id);
+    for (const repository of repositories) {
+      expect(failure!.message).not.toContain(repository.relativePath);
+      expect(failure!.message).not.toContain(path.basename(repository.relativePath));
+      expect(failure!.message).not.toContain(repository.repoUrl);
+    }
+    expect(failure!.message).not.toMatch(/https?:\/\/|fatal:|does not appear to be a git repository/i);
     expect(await preparingPaths(remote.remoteCwd)).toEqual([]);
     expect(await pathsNamed(remote.remoteCwd, "broken-origin")).toEqual([]);
     expect(await pathsNamed(remote.remoteCwd, "another-broken-origin")).toEqual([]);

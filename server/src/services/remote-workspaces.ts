@@ -69,6 +69,23 @@ type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 const REMOTE_WORKSPACE_REPOSITORY_PREPARATION_CONCURRENCY = 4;
+function remoteWorkspaceRepositoryFailureCategory(error: unknown) {
+  const cause = remoteWorkspaceFailureCause(error);
+  if (!cause) return null;
+  if (/(?:^|[ ;])git=auth_failed(?: |$)/u.test(cause)) return "git=auth_failed";
+  if (/(?:^|[ ;])disk=full(?: |$)/u.test(cause)) return "disk=full";
+  if (/(?:^|[ ;])git=network(?: |$)/u.test(cause)) return "git=network";
+  return null;
+}
+function remoteWorkspaceRepositoryFailureMessage(error: unknown, repository: { id: string; relativePath: string; repoUrl: string }) {
+  const known = error instanceof Error ? remoteWorkspaceFailureCause(error) : null;
+  const code = error instanceof Error && /^remote_workspace_[a-z0-9_]+$/.test(error.message.trim()) ? error.message.trim() : null;
+  const base = [known, code].find(value => value && !value.includes(repository.relativePath) && !value.includes(repository.repoUrl))
+    ?? "remote_workspace_repository_failed";
+  const category = remoteWorkspaceRepositoryFailureCategory(error);
+  const detail = ` id=${repository.id}${category && !base.split(/\s+/).includes(category) ? ` ${category}` : ""}`;
+  return `${base}${detail}`;
+}
 const SAVE_WORK_SCHEMA = "paperclip.remote-workspace-save-work.v1";
 const SAVE_TIMING_SCHEMA = "paperclip.remote-workspace-save-timing.v1";
 
@@ -788,12 +805,12 @@ export async function prepareRemoteWorkspace(input: {
         if (first.refuse && recovering) {
           return refuseInitialRecovery(input, recovering, initial.epoch, { path: first.repository.relativePath }, first.error);
         }
-        const detail = ` repository=${first.repository.relativePath} id=${first.repository.id}`;
+        const message = remoteWorkspaceRepositoryFailureMessage(first.error, first.repository);
         if (first.error instanceof Error) {
-          first.error.message = `${first.error.message}${detail}`;
+          first.error.message = message;
           throw first.error;
         }
-        throw new Error(`remote_workspace_repository_failed${detail}`, { cause: first.error });
+        throw new Error(message, { cause: first.error });
       }
     });
   }
