@@ -254,8 +254,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
       } else if (isBrowserUseConnection(connection) || nativeProviderCatalogFor(connection) || restConnectorFor(connection)
         || connection.transport === "plugin") {
         // A plugin-served connector is healthy when its tools can be listed
-        // and its plugin's worker is running to serve them. A shared REST
-        // connector is checked with the key its calls send.
+        // and its plugin's worker is running to serve them.
         await discoverTools(connection,
           restConnectorFor(connection) ? await resolveSharedGrantCredentialHeaders(connection, actor) : undefined, actor);
         if (connection.transport === "plugin") {
@@ -283,7 +282,6 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
               })
             : canProbeWithoutAuthorization
               ? {}
-              // A shared connection is checked with the key its calls send.
               : await resolveSharedGrantCredentialHeaders(connection, actor)
                 .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers });
         // A health check must reach the server, never a cached tool list.

@@ -31,11 +31,6 @@ type RemoteRequest = (url: string, init: RequestInit) => Promise<Response>;
 const VERCEL_API_ORIGIN = "https://api.vercel.com";
 const VERCEL_TEAM_ID = "team_healthcheckfixture";
 
-/**
- * A local server that answers as a remote MCP server (JSON-RPC on POST) and as the Vercel REST API's
- * team lookup (GET .../teams/:id). It records what each request asked for and the Authorization header
- * it carried; tests compare that header with booleans, so a failure never prints the synthetic value.
- */
 async function startRecordingServer() {
   const requests: Array<{ what: string; authorization: string | undefined }> = [];
   const server = createServer((req, res) => {
@@ -92,7 +87,6 @@ async function startRecordingServer() {
   return {
     mcpUrl: `${origin}/mcp`,
     requests,
-    /** Sends a request meant for the Vercel API to this server instead; every other request goes where it was sent. */
     vercelToHere: ((url: string, init: RequestInit) =>
       fetch(url.startsWith(VERCEL_API_ORIGIN) ? `${origin}${url.slice(VERCEL_API_ORIGIN.length)}` : url, init)) as RemoteRequest,
     close: () => new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())),
@@ -136,7 +130,6 @@ async function startRecordingServer() {
     });
   }
 
-  /** A company, with an agent that is working an issue and holds the standard tools:use grant. */
   async function companyWithWorkingAgent() {
     const [company] = await db.insert(companies).values({
       name: `Health through grant ${randomUUID()}`,
@@ -161,10 +154,6 @@ async function startRecordingServer() {
     return { company: company!, agent: agent!, run: run! };
   }
 
-  /**
-   * Connects a remote MCP server with a bearer API key through the setup routes, as a person does,
-   * and turns its one action on for every agent.
-   */
   async function connectBearerMcp(app: express.Express, companyId: string, url: string, credentialValue: string,
     grantKind: "organization" | "user") {
     const connected = await request(app)
@@ -184,7 +173,6 @@ async function startRecordingServer() {
     return connection!;
   }
 
-  /** The state an older build left on a live server: the default organization grant holds no secret ref. */
   async function emptyDefaultOrganizationGrant(connectionId: string) {
     const emptied = await db.update(connectionGrants).set({ credentialSecretRefs: [] }).where(and(
       eq(connectionGrants.connectionId, connectionId),
@@ -204,7 +192,6 @@ async function startRecordingServer() {
     return request(app).post(`/api/tool-connections/${connectionId}/health-check`).send({});
   }
 
-  /** Opens an agent's session and looks for the connection's action through GET /api/tool-gateway/tools. */
   async function agentSessionTool(app: express.Express, gateway: Gateway,
     fixture: Awaited<ReturnType<typeof companyWithWorkingAgent>>, connectionId: string) {
     const session = await gateway.createSession({ companyId: fixture.company.id, agentId: fixture.agent.id, runId: fixture.run.id });
@@ -221,7 +208,6 @@ async function startRecordingServer() {
     return { token, toolName: toolName! };
   }
 
-  /** An agent's call of that action through POST /api/tool-gateway/tools/call. */
   async function agentCall(app: express.Express, session: { token: string; toolName: string }) {
     return request(app).post("/api/tool-gateway/tools/call").set("x-paperclip-tool-gateway-token", session.token)
       .send({ tool: session.toolName, parameters: { key: "alpha" } });
@@ -263,8 +249,6 @@ async function startRecordingServer() {
         offeredAfterCheck,
         secondCall: { status: secondCall.status, reasonCode: secondCall.body.reasonCode },
         toolCallsSent: local.requests.filter((entry) => entry.what === "tools/call").length,
-        // Health after the first refused call, after the health check, and after the next call:
-        // it must not flip back to ok in between.
         timeline,
       }).toEqual({
         status: 422,
@@ -272,7 +256,6 @@ async function startRecordingServer() {
         reportedHealth: "missing_secret",
         requestsSent: 0,
         credentialSent: false,
-        // While it is unhealthy the connection's action is left out of agents' tools, and a call is refused.
         offeredAfterCheck: false,
         secondCall: { status: 404, reasonCode: "tool_not_found" },
         toolCallsSent: 0,
@@ -302,7 +285,6 @@ async function startRecordingServer() {
       const [connection] = await db.select().from(toolConnections).where(eq(toolConnections.id, connected.body.connectionId));
       expect(connection!.credentialPolicy).toBe("shared");
       expect(connection!.transport).toBe("rest_api");
-      // Setup reached the team lookup with the key.
       expect(local.requests.some((entry) => entry.what === "GET teams"
         && entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
       await emptyDefaultOrganizationGrant(connection!.id);

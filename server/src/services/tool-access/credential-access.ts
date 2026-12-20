@@ -330,13 +330,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return headers;
   }
 
-  /**
-   * The header credentials an agent's call sends for a shared connection: those of its active default
-   * organization grant, which the tool gateway reads and refuses without. resolveCredentialHeaders reads a
-   * shared API-key connection's own refs instead. Undefined when the connection does not take that path
-   * (OAuth, Vercel Connect, AWS, a GitHub App, a personal or agent connection), has no header credential,
-   * or has no active default grant.
-   */
   async function resolveSharedGrantCredentialHeaders(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -367,7 +360,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     try {
       for (const ref of headerRefs) {
         const grantRef = connectionGrantCredentialRef(grant, ref);
-        // The gateway refuses the call with this code and marks the connection missing_secret.
         if (!grantRef) throw unprocessable("A configured credential secret could not be resolved.", {
           code: "mcp_remote_missing_secret", connectionId: connection.id,
         });
