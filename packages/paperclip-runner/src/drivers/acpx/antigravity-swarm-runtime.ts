@@ -251,6 +251,7 @@ export async function openAntigravitySwarmRuntime(
   const lifetime = options.credentialFenceFds && options.activateCredentialFenceOwner
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner } : undefined;
   const child = options.command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
+  options.onProviderSpawned?.();
   const connection = new AntigravityAcpConnection(child, {
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravitySwarmError("ANTIGRAVITY_SWARM_RECEIPT_MISMATCH", `The Antigravity CLI did not answer ${method} in time.`),

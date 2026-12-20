@@ -225,6 +225,15 @@ export interface AcpxAgyLaunchRecord {
   binarySha256: string;
 }
 
+/**
+ * The operator names the executable. Keep only characters that no text redaction or JSON reader treats specially, so
+ * the record's JSON message survives the diagnostic redaction intact (a name such as `agy token=1` would otherwise
+ * lose the closing quote to a `key=value` redaction).
+ */
+function safeAgyExecutableName(name: string): string {
+  return name.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 128) || "agy";
+}
+
 /** Remove any path beneath the account home from launch arguments, keeping only basenames. */
 function redactAgyLaunchArgument(argument: string, home: string): string {
   const prefix = `${home}/`;
@@ -255,7 +264,7 @@ function createAcpxAgyLaunchRecord(
   const value = launchEnvironment.AGY_CLI_DISABLE_AUTO_UPDATE;
   return Object.freeze({
     argv: Object.freeze([
-      basename(agy.path),
+      safeAgyExecutableName(basename(agy.path)),
       ...fixedArguments.map(argument => redactAgyLaunchArgument(argument, agy.home)),
     ]),
     updateSwitch: Object.freeze({
@@ -307,6 +316,8 @@ export interface AcpxRuntimePortOpenOptions {
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
   /** Record numeric bootstrap sub-spans (e.g. acpx.spawn, acpx.initialize, acpx.session_open). */
   onBootstrapSpan?: (span: AcpxBootstrapSpan) => void;
+  /** Called once, right after the provider process is spawned and before its session is created. */
+  onProviderSpawned?: () => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
    * keeps credentials fenced until this exact cleanup succeeds.
@@ -386,6 +397,8 @@ export interface OpenAcpxRuntimeHostOptions {
   semanticTools?: AcpxSemanticToolSession;
   assignedMcpTransport?: "prp";
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
+  /** Receives the launch facts of an operator-owned agy once, when its process is spawned, even if the open then fails. */
+  onAgyLaunch?: (record: AcpxAgyLaunchRecord) => void;
 }
 
 const RETAINED_CLEANUP_RETRY_INITIAL_DELAY_MS = 10;
@@ -433,7 +446,6 @@ export class AcpxRuntimeHost {
   readonly #candidateAdmission: AcpxCandidateStartupAdmission | undefined;
   readonly #shapeTurnEvents: ((events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>) | undefined;
   readonly #bootstrapTiming: AcpxBootstrapTiming;
-  readonly #agyLaunchRecord: AcpxAgyLaunchRecord | null;
   #activeTurn: AcpxRuntimeTurn | null = null;
   #activeTurnInterruption: AcpxRuntimeTurn["cancel"] | null = null;
   #closingStarted = false;
@@ -454,7 +466,6 @@ export class AcpxRuntimeHost {
     /** Provider-owned projection of a turn's events before they leave the host. */
     shapeTurnEvents?: (events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>;
     bootstrapTiming: AcpxBootstrapTiming;
-    agyLaunchRecord: AcpxAgyLaunchRecord | null;
   }) {
     this.#runtime = input.runtime;
     this.#binding = input.binding;
@@ -468,7 +479,6 @@ export class AcpxRuntimeHost {
     this.#candidateAdmission = input.candidateAdmission ? structuredClone(input.candidateAdmission) : undefined;
     this.#shapeTurnEvents = input.shapeTurnEvents;
     this.#bootstrapTiming = input.bootstrapTiming;
-    this.#agyLaunchRecord = input.agyLaunchRecord;
   }
 
   static async open(
@@ -924,6 +934,15 @@ export class AcpxRuntimeHost {
       const agyLaunchRecord = agy
         ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
         : null;
+      // One record per launch, at spawn: a launch whose session is then refused is recorded too.
+      let agyLaunchRecorded = false;
+      const recordAgyLaunch = agyLaunchRecord && options.onAgyLaunch
+        ? () => {
+          if (agyLaunchRecorded) return;
+          agyLaunchRecorded = true;
+          options.onAgyLaunch?.(structuredClone(agyLaunchRecord));
+        }
+        : undefined;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
@@ -989,6 +1008,7 @@ export class AcpxRuntimeHost {
               startOffsetMs: (runtimeOpenStartedAtMs - bootstrapStartedAtMs) + span.startOffsetMs,
               durationMs: span.durationMs,
             }),
+            ...(recordAgyLaunch ? { onProviderSpawned: recordAgyLaunch } : {}),
             retainFailedAdmissionCleanup,
           });
         },
@@ -1071,7 +1091,6 @@ export class AcpxRuntimeHost {
           ? (options.runtimeContext?.skills.map((skill) => skill.runtimeName) ?? [])
           : [],
         bootstrapTiming,
-        agyLaunchRecord,
       });
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
@@ -1162,10 +1181,6 @@ export class AcpxRuntimeHost {
 
   bootstrapTiming(): AcpxBootstrapTiming {
     return structuredClone(this.#bootstrapTiming);
-  }
-
-  agyLaunchRecord(): AcpxAgyLaunchRecord | null {
-    return this.#agyLaunchRecord === null ? null : structuredClone(this.#agyLaunchRecord);
   }
 
   runtimeRoot(): string {

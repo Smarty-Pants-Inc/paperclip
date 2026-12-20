@@ -413,6 +413,9 @@ async function dispatch(
           // session.goal.get publishes that snapshot after session.open instead.
           if (host) emit("runtime.goal", observedGoalProjection(host.goalCapability(), goal, turnId !== null));
         },
+        // An operator-owned agy launch is recorded when its process starts, so a launch whose session is refused
+        // is recorded too.
+        onAgyLaunch: (record) => diagnostic("acpx_agy_launch", JSON.stringify(record)),
       },
       {
         retainAdmissionCleanup: retainFailedAdmissionCleanup,
@@ -448,10 +451,6 @@ async function dispatch(
     const bootstrapTiming = openedHost.bootstrapTiming?.();
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
-    }
-    const agyLaunchRecord = openedHost.agyLaunchRecord?.();
-    if (agyLaunchRecord) {
-      diagnostic("acpx_agy_launch", JSON.stringify(agyLaunchRecord));
     }
     return {
       identity: acpxProviderSessionIdentity(

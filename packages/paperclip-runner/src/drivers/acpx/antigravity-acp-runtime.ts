@@ -252,6 +252,7 @@ export async function openAntigravityAcpRuntime(
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
   const child = command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
+  options.onProviderSpawned?.();
   const connection = new AntigravityAcpConnection(child, {
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
