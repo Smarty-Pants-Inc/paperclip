@@ -28,6 +28,14 @@ exception, or the human responsible for the acting agent's run. Authenticated
 human actions retain their ordinary authorization without these agent-only
 restrictions.
 
+Between two primary agents there is one exception. When the acting agent and
+the agent it addresses are each the current primary agent of an active member
+of the same company, the assign, mention and comment settings above do not
+refuse the action, on either side. The edit and configure settings still
+apply to them, and every agent that is not a primary agent stays under all of
+these settings. Pause, budget, the company's assignment policy and task privacy
+are separate checks and are unchanged.
+
 An ordinary task is owned by its current agent assignee; an agent's own
 conversation belongs to its canonical conversation agent. Human-assigned and
 unassigned tasks are other tasks for outgoing comments and edits. Creating a
