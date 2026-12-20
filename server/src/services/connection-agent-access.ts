@@ -1,8 +1,9 @@
 import { and, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { toolCatalogEntries, toolConnections, toolProfiles, toolProfileEntries, toolPolicies, toolProfileBindings } from "@paperclipai/db";
+import { agents, toolCatalogEntries, toolConnections, toolConnectionInstalls, toolProfiles, toolProfileEntries, toolPolicies, toolProfileBindings } from "@paperclipai/db";
 import type { ConnectionIntentInteraction } from "@paperclipai/shared";
 import { conflict } from "../errors.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { toolAccessPolicyService } from "./tool-access-policy.js";
 import { logActivity } from "./activity-log.js";
 
@@ -21,6 +22,24 @@ export async function grantConnectionAgentTools(db: Db, input: {
   const catalog = await db.select().from(toolCatalogEntries).where(and(
     eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id),
   )).for("update");
+  const [agent] = await db
+    .select({ permissions: agents.permissions })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, connection.companyId)))
+    .limit(1);
+  const lowTrustAgent = Boolean(agent && agentPermissionsAreLowTrust(connection.companyId, agent.permissions));
+  const installs = lowTrustAgent
+    ? await db
+        .select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
+        .from(toolConnectionInstalls)
+        .where(and(
+          eq(toolConnectionInstalls.companyId, connection.companyId),
+          eq(toolConnectionInstalls.connectionId, connection.id),
+        ))
+    : [];
+  const lowTrustOnCompanyWideInstall = lowTrustAgent
+    && installs.some((install) => install.targetType === "company" && install.targetId === connection.companyId)
+    && !installs.some((install) => install.targetType === "agent" && install.targetId === agentId);
   for (const requested of tools) {
     const tool = catalog.find(entry => entry.id === requested.catalogEntryId);
     if (!tool || tool.status !== "active" || tool.entryKind !== "tool" || tool.toolName !== requested.toolName
@@ -60,6 +79,16 @@ export async function grantConnectionAgentTools(db: Db, input: {
     if (tool.permission === "ask_first") {
       const name = `connection-intent:${agentId}:${tool.catalogEntryId}`;
       await db.insert(toolPolicies).values({ companyId: connection.companyId, name, policyType: "require_approval", priority: 0,
+        selectors: { connectionId: connection.id, catalogEntryId: tool.catalogEntryId },
+        conditions: { actor: { agentId: agentId } },
+        config: { source: "connection_intent", connectionId: connection.id, agentId: agentId },
+        createdByUserId: userId,
+      }).onConflictDoUpdate({ target: [toolPolicies.companyId, toolPolicies.name], set: { enabled: true, updatedAt: new Date() } });
+    } else if (lowTrustOnCompanyWideInstall) {
+      // A low-trust agent on a company-wide install needs a named allow for
+      // each granted non-ask-first tool, or its grant still hits the default deny.
+      const name = `connection-intent-allow:${agentId}:${tool.catalogEntryId}`;
+      await db.insert(toolPolicies).values({ companyId: connection.companyId, name, policyType: "allow", priority: 100,
         selectors: { connectionId: connection.id, catalogEntryId: tool.catalogEntryId },
         conditions: { actor: { agentId: agentId } },
         config: { source: "connection_intent", connectionId: connection.id, agentId: agentId },

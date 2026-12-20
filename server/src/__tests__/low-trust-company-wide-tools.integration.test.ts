@@ -13,6 +13,7 @@ import {
   heartbeatRuns,
   issueThreadInteractions,
   issues,
+  principalPermissionGrants,
   toolActionRequests,
   toolApplications,
   toolCatalogEntries,
@@ -26,6 +27,8 @@ import {
 } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { createToolGatewayService } from "../services/tool-gateway.js";
+import { createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
 import { connectionIntentService } from "../services/connection-intents.js";
@@ -1094,5 +1097,220 @@ describeDb("low-trust company-wide tool gateway access", () => {
       .rejects.toMatchObject({ status: 404, reasonCode: "mcp_resource_not_found" });
     await expect(context("prompts/get", { name: prompt.name }))
       .rejects.toMatchObject({ status: 404, reasonCode: "mcp_prompt_not_found" });
+  });
+
+  it("restores the base system actor for a board-issued named gateway client, hiding built-in issue tools from a standard agent's client while denying a low-trust agent's client its company-wide tool", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    await db.insert(principalPermissionGrants).values({
+      companyId: f.company.id,
+      principalType: "agent",
+      principalId: f.standardAgent.id,
+      permissionKey: "tools:use",
+      scope: null,
+    });
+    const { gateway, calls } = createGateway();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-scoped-${randomUUID()}`,
+      name: "Named scoped gateway profile",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    const boardClientFor = async (agentId: string, name: string) => {
+      const named = await gateway.createNamedGateway({
+        companyId: f.company.id,
+        body: { name, profileId: profile!.id, agentId, issueId: f.issue.id },
+      });
+      const token = await gateway.createNamedGatewayToken({
+        companyId: f.company.id,
+        gatewayId: named.id,
+        body: { name: `${name} client`, clientLabel: `${name} client`, ownerNote: "" },
+      });
+      return { named, token: token.token };
+    };
+
+    const standardClient = await boardClientFor(f.standardAgent.id, "Standard bound gateway");
+    const standardTools = await gateway.listToolsForNamedGateway({
+      gatewayPublicId: standardClient.named.gatewayPublicId,
+      bearerToken: standardClient.token,
+    });
+    expect(standardTools.find((tool) => tool.connectionId === f.remoteMcp.connection.id)).toBeDefined();
+    expect(standardTools.filter((tool) => tool.providerType === "paperclip_self")).toEqual([]);
+    expect(standardTools.map((tool) => tool.name)).not.toContain("paperclip-self:get_issue_context");
+    await expect(gateway.executeTool({
+      gatewayPublicId: standardClient.named.gatewayPublicId,
+      sessionToken: standardClient.token,
+      tool: "paperclip-self:get_issue_context",
+      parameters: { issueId: f.issue.id },
+    })).rejects.toMatchObject({ status: 403 });
+    expect(calls.filter((call) => call.method === "tools/call")).toHaveLength(0);
+
+    const lowTrustClient = await boardClientFor(f.lowTrustAgent.id, "Low trust bound gateway");
+    const lowTrustTools = await gateway.listToolsForNamedGateway({
+      gatewayPublicId: lowTrustClient.named.gatewayPublicId,
+      bearerToken: lowTrustClient.token,
+    });
+    expect(lowTrustTools.find((tool) => tool.connectionId === f.remoteMcp.connection.id)).toBeUndefined();
+    const standardSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const remoteTool = (await gateway.listToolsForSession(standardSession.token))
+      .find((tool) => tool.connectionId === f.remoteMcp.connection.id);
+    expect(remoteTool).toBeDefined();
+    await expect(gateway.executeTool({
+      gatewayPublicId: lowTrustClient.named.gatewayPublicId,
+      sessionToken: lowTrustClient.token,
+      tool: remoteTool!.name,
+      parameters: { fact: "low trust bound client" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "low_trust_default_deny" });
+  });
+
+  it("treats a hire with top-level standard trustPreset and nested low_trust_review authorizationPolicy as low trust", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const created = await createAgentLifecycle(db).requestHire(f.company.id, {
+      name: `Masked low trust hire ${randomUUID().slice(0, 8)}`,
+      role: "engineer",
+      adapterType: "process",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {
+        trustPreset: "standard",
+        authorizationPolicy: { trustPreset: "low_trust_review" },
+      },
+    });
+    const [stored] = await db.select({ permissions: agents.permissions }).from(agents)
+      .where(eq(agents.id, created.id));
+    expect(stored?.permissions).toMatchObject({ canCreateAgents: false });
+    expect(normalizeAgentPermissions(stored?.permissions, { role: "engineer" }).canCreateAgents).toBe(false);
+    expect(await db.select().from(principalPermissionGrants)
+      .where(eq(principalPermissionGrants.principalId, created.id))).toEqual([]);
+    const decision = await toolAccessPolicyService(db).decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: created.id, agentId: created.id },
+      runContext: {},
+      request: {
+        connectionId: f.remoteMcp.connection.id,
+        catalogEntryId: f.remoteMcp.catalogEntry.id,
+        toolName: f.remoteMcp.catalogEntry.toolName,
+      },
+    });
+    expect(decision).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "low_trust_default_deny",
+    });
+  });
+
+  it("fails closed and hides resources or prompts when the checked agent row is missing", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const policy = toolAccessPolicyService(db);
+    const contextInput = {
+      companyId: f.company.id,
+      connectionId: f.remoteMcp.connection.id,
+      applicationId: f.remoteMcp.application.id,
+      applicationKey: "remote-mcp",
+      providerType: "mcp_remote_http",
+      connectionTransport: "mcp_remote",
+    };
+    await expect(policy.lowTrustConnectionContextAllowed({
+      ...contextInput,
+      agentId: f.standardAgent.id,
+    })).resolves.toBe(true);
+    await expect(policy.lowTrustConnectionContextAllowed({
+      ...contextInput,
+      agentId: randomUUID(),
+    })).resolves.toBe(false);
+  });
+
+  it("lets a low-trust agent grant and call a non-ask-first read tool on a company-wide install, while an explicit block added after still denies", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const { gateway, calls } = createGateway();
+    const readEntry = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.remoteMcp.application.id,
+      connectionId: f.remoteMcp.connection.id,
+      entryKind: "tool",
+      name: "remember_org_fact_read",
+      toolName: "remember_org_fact_read",
+      title: "remember_org_fact_read",
+      riskLevel: "read",
+      isReadOnly: true,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning().then((rows) => rows[0]!);
+    const intent = connectionIntentService(db);
+    const claims = {
+      sub: f.lowTrustAgent.id,
+      company_id: f.company.id,
+      run_id: f.run.id,
+      responsible_user_id: f.userId,
+    };
+    const requested = await intent.request(claims, `connection:${f.remoteMcp.connection.id}`, {
+      connectionId: f.remoteMcp.connection.id,
+      toolNames: [readEntry.toolName],
+    });
+    const loaded = await intent.loadIntent(requested.interactionId!);
+    expect(loaded.interaction).toMatchObject({
+      payload: {
+        accessRequest: {
+          connectionId: f.remoteMcp.connection.id,
+          tools: [{ catalogEntryId: readEntry.id, permission: "allowed" }],
+        },
+      },
+    });
+    await expect(intent.complete(requested.interactionId!, f.remoteMcp.connection.id, f.userId, { canManageOrganizationGrant: true }))
+      .resolves.toMatchObject({ status: "accepted" });
+
+    const [allowPolicy] = await db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id),
+      eq(toolPolicies.name, `connection-intent-allow:${f.lowTrustAgent.id}:${readEntry.id}`),
+    ));
+    expect(allowPolicy).toMatchObject({
+      policyType: "allow",
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id, catalogEntryId: readEntry.id },
+      conditions: { actor: { agentId: f.lowTrustAgent.id } },
+    });
+
+    const session = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    });
+    const listed = await gateway.listToolsForSession(session.token);
+    const grantedTool = listed.find((tool) => tool.catalogEntryId === readEntry.id);
+    expect(grantedTool).toBeDefined();
+    const callsBefore = calls.filter((call) => call.method === "tools/call").length;
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: grantedTool!.name,
+      parameters: { fact: "read grant" },
+    })).resolves.toMatchObject({ status: "completed" });
+    expect(calls.filter((call) => call.method === "tools/call").length).toBe(callsBefore + 1);
+
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Block the granted read tool",
+      description: "Explicit block after the grant.",
+      policyType: "block",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id, catalogEntryId: readEntry.id },
+    });
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: grantedTool!.name,
+      parameters: { fact: "blocked" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
   });
 });

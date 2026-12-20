@@ -1046,8 +1046,7 @@ function lowTrustBlocksCompanyWideTool(
   ctx: ToolAccessContext,
   boundary: ConnectionAccessBoundary | null,
 ): boolean {
-  return ctx.actorType === "agent"
-    && Boolean(ctx.agentId)
+  return Boolean(ctx.agentId)
     && ctx.lowTrust === true
     && Boolean(ctx.connectionId)
     && Boolean(boundary?.companyWideInstalled)
@@ -1905,8 +1904,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     let routineId = input.runContext?.routineId ?? null;
     const gatewayId = input.runContext?.gatewayId ?? null;
 
-    if (input.actor.actorType === "agent") {
-      const lookupAgentId = agentId ?? "";
+    // An agent actor must exist. A non-agent actor with a bound agent id (for
+    // example a board-issued named-gateway client) stays that actor, and the
+    // bound agent is read only to classify low trust.
+    const lookupAgentId = input.actor.actorType === "agent"
+      ? (agentId ?? "")
+      : (input.actor.agentId ?? null);
+    if (lookupAgentId) {
       let agentRows: Array<{ id: string; lowTrust: boolean }>;
       if (cacheState && cacheState.lastAgentCompanyId === input.companyId && cacheState.lastAgentLookupId === lookupAgentId && cacheState.lastAgentRows !== undefined) {
         agentRows = cacheState.lastAgentRows;
@@ -1932,11 +1936,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         }
       }
       const [agent] = agentRows;
-      if (!agent) {
-        return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
+      if (input.actor.actorType === "agent") {
+        if (!agent) {
+          return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
+        }
+        agentId = agent.id;
       }
-      agentId = agent.id;
-      lowTrust = agent.lowTrust;
+      lowTrust = agent?.lowTrust === true;
     }
 
     const originatingAgentId = input.runContext?.originatingAgentId;
@@ -2585,12 +2591,19 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     return pending;
   }
 
+  function needsAgentConnectionBoundary(ctx: ToolAccessContext): boolean {
+    // An agent actor always evaluates its install boundary. A non-agent actor
+    // with a bound agent reads it only to classify low trust (for example a
+    // board-issued named-gateway client), leaving standard clients unchanged.
+    return ctx.actorType === "agent" || (ctx.lowTrust === true && Boolean(ctx.agentId));
+  }
+
   async function connectionAccessBoundary(
     ctx: ToolAccessContext,
     cache?: ToolAccessDecisionCache,
     cacheState?: DecisionCacheState,
   ): Promise<ConnectionAccessBoundary | null> {
-    if (ctx.actorType !== "agent" || !ctx.connectionId) return null;
+    if (!needsAgentConnectionBoundary(ctx) || !ctx.connectionId) return null;
     const connectionId = ctx.connectionId;
     const boundaryKey = `connection-access-boundary:${ctx.companyId}:${ctx.agentId ?? "none"}:${connectionId}`;
     const cachedBoundary = cacheState?.resolved.get(boundaryKey) as ConnectionAccessBoundary | null | undefined;
@@ -2905,7 +2918,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     }
     if (input.consumeRateLimit === true) consumedRateAdmissions.push(...(admittedRates ?? []));
     let connectionBoundary: ConnectionAccessBoundary | null;
-    if (ctx.actorType !== "agent" || !ctx.connectionId) {
+    if (!needsAgentConnectionBoundary(ctx) || !ctx.connectionId) {
       connectionBoundary = null;
     } else if (
       cacheState
@@ -3896,7 +3909,8 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .from(agents)
       .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
       .limit(1);
-    if (!agent || !agentPermissionsAreLowTrust(input.companyId, agent.permissions)) return true;
+    if (!agent) return false;
+    if (!agentPermissionsAreLowTrust(input.companyId, agent.permissions)) return true;
     if (!lowTrustBlocksCompanyWideTool({
       companyId: input.companyId,
       actorType: "agent",

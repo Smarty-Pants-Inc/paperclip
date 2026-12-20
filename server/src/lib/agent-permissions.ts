@@ -41,10 +41,10 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Whether stored permissions imply low trust, using the same resolver the
- * product's native trust code uses (the low-trust preset top-level or nested
- * inside authorizationPolicy, a review preset, or a low-trust boundary).
- * Defaults must never grant agent-creation authority to a low-trust agent.
+ * Whether stored permissions imply low trust, using the one low-trust
+ * classification shared by the product (the resolver plus stored low-trust
+ * markers top-level or nested). Defaults must never grant agent-creation
+ * authority to a low-trust agent.
  */
 export function permissionsImplyLowTrust(permissions: unknown): boolean {
   return agentPermissionsAreLowTrust("", permissions);

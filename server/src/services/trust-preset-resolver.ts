@@ -355,12 +355,28 @@ export function resolveCoreTrustPreset(input: ResolveCoreTrustPresetInput): Trus
   };
 }
 
+function storedPermissionsImplyLowTrust(permissions: unknown): boolean {
+  const record = asRecord(permissions);
+  if (!record) return false;
+  const authorizationPolicy = asRecord(record.authorizationPolicy);
+  return (
+    record.trustPreset === LOW_TRUST_REVIEW_PRESET ||
+    authorizationPolicy?.trustPreset === LOW_TRUST_REVIEW_PRESET ||
+    asRecord(record.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
+    asRecord(authorizationPolicy?.reviewPreset)?.id === LOW_TRUST_REVIEW_PRESET ||
+    asRecord(authorizationPolicy?.trustBoundary) !== null
+  );
+}
+
 /**
- * The one low-trust classification for stored agent permissions, using the same
- * resolver the product's native trust code uses. A malformed or incomplete
- * low-trust policy resolves to "denied" and stays fail-closed as low trust.
+ * The one low-trust classification for stored agent permissions: either the
+ * resolver the product's native trust code uses resolves away from "standard"
+ * (a malformed or incomplete low-trust policy resolves to "denied" and stays
+ * fail-closed), or any stored low-trust marker says low trust. A top-level
+ * standard preset must never mask a nested low-trust policy.
  */
 export function agentPermissionsAreLowTrust(companyId: string | null | undefined, permissions: unknown): boolean {
+  if (storedPermissionsImplyLowTrust(permissions)) return true;
   return resolveCoreTrustPreset({
     companyId: companyId ?? "",
     agent: { companyId: companyId ?? null, permissions },
