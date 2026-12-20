@@ -187,6 +187,35 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       .map(row => (row.payload as { event: { headSha: string } }).event.headSha).sort()).toEqual([headA, headB]);
   });
 
+  it("keeps the pending review and its check when a closed pull is reopened on the same head", async () => {
+    const { f, pull, webhook, reviews, checks, assess, settleChecks, outcome } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    const labeled = randomUUID();
+    expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+    const [review] = await reviews();
+    const [check] = await checks();
+
+    pull.state = "closed";
+    expect((await webhook("closed", randomUUID())).status).toBe(200);
+    // Let the check worker see the closed pull after the publication lease expires.
+    await db.execute(sql`update chat_endpoint_leases set expires_at = now() - interval '1 second'
+      where endpoint_id = ${f.endpoint.id} and lease_key = ${`github-publication:${review.repositoryId}:${pull.number}`}`);
+    await settleChecks();
+    expect(await checks()).toMatchObject([{ id: check.id, status: "cancelled", result: { code: "pull_closed" } }]);
+    expect(await reviews()).toMatchObject([{ id: review.id, headSha: headA, assessment: null, checkId: null }]);
+
+    pull.state = "open";
+    const reopened = randomUUID();
+    expect(await outcome((await webhook("reopened", reopened)).status, reopened))
+      .toEqual({ status: 200, admitted: 0, reviews: 1, wakes: 1, checks: 1, filtered: ["review_already_pending"] });
+
+    await assess(headA, labeled);
+    await settleChecks();
+    expect(await checks()).toMatchObject([{ id: check.id, status: "processed",
+      result: { code: "assessment_owns_check", reviewId: review.id } }]);
+  });
+
   it("starts no second review when the pull request is closed and reopened on its settled head", async () => {
     const { pull, webhook, reviews, actions, checks, assess, settleChecks, outcome, context } = await labeledPull();
     pull.labels = [{ name: "native-sample" }];
