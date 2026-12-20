@@ -6842,6 +6842,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               reason,
               liveRunExecutions,
               wakeCommentId,
+              // An agent that keeps each turn to one person (or a run already holding one person's input): a deferred
+              // comment joins only its own person's saved wake, never another person's.
+              onePersonAuthorId: replyUser && (keepsInputToOnePerson(agent)
+                || (holder.resultJson as { quotaInputHeld?: unknown } | null)?.quotaInputHeld === true) ? replyUser : null,
               forceFreshSession:
                 enrichedContextSnapshot.forceFreshSession === true,
               contextSnapshot: enrichedContextSnapshot,
