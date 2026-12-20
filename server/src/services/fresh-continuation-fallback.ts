@@ -1,3 +1,4 @@
+import { foldReplayReadiness } from "./replay-held-obligation.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -532,9 +533,11 @@ export async function isFreshIsolatedContinuationWake(db: Db, input: { companyId
 export async function freshContinuationReleaseState(db: Db, input: { companyId: string; runId: string }) {
   const [record] = await db.select({ isolation: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}'`,
     delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'`,
-    replay: sql<string | null>`${issueRecoveryActions.evidence}#>>'{automaticRecoveryHistory,replay}'`,
+    replay: sql<string | null>`coalesce(${issueRecoveryActions.evidence}#>>'{automaticRecoveryHistory,replay}',
+      ${issueRecoveryActions.evidence}#>>'{replayDisposition,automaticRecovery,replay}')`,
   }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${input.runId}`)).limit(1);
+    or(sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${input.runId}`,
+      sql`${issueRecoveryActions.evidence} ? 'replayDisposition' and ${issueRecoveryActions.evidence}#>>'{executionReconciliation,runId}' = ${input.runId}`))).limit(1);
   return {
     isolated: record?.isolation === "fresh_isolated_workspace" || record?.isolation === "remote_epoch",
     continuationPending: record?.delivery === "pending" && (record.isolation === "fresh_isolated_workspace" || record.replay === "blocked"),
@@ -1101,20 +1104,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
   }
-  // The fresh run's admission adopts the original saved comment, including
-  // its author. The outbox's separate level-triggered readiness signal has no
-  // input of its own; don't let release promote it again behind that turn.
-  if (held && delivery === "recorded") {
-    await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now,
-      payload: sql`${agentWakeupRequests.payload} || ${JSON.stringify({ coalescedIntoFreshContinuationOf: run.id })}::jsonb` })
-      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, run.agentId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-        eq(agentWakeupRequests.reason, "issue_blockers_resolved"), eq(agentWakeupRequests.requestedByActorType, "system"),
-        sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${held.id}`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`,
-        sql`${agentWakeupRequests.requestedByActorId} = 'native-status-wake-dispatch:' || (${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,nativeStatusWakeIntentId}')`));
-  }
+  if (held && delivery === "recorded") await foldReplayReadiness(tx, {
+    companyId, issueId: issue.id, agentId: run.agentId, runId: run.id, actionId: held.id,
+  }, now);
   const settleCoordinator = Boolean(
     coordinator && !coordinator.resultId && !["committed", "terminal_failure"].includes(coordinator.phase),
   );

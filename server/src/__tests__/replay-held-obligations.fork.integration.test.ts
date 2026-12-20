@@ -411,9 +411,10 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   it.each(["configuration_incomplete", "cancelled", "provider_tool_definition_invalid"])("%s: a person-only refusal has one actionable decision after restart", async code => {
     const f = await fixture(code);
     const prior = await f.readAction();
+    if (code === "cancelled") await f.peer();
     if (code !== "configuration_incomplete") await f.intent();
     await f.approve();
-    await f.peer();
+    if (code !== "cancelled") await f.peer();
     await f.sweep();
     await f.sweep();
     expect(await f.runs()).toHaveLength(0);
@@ -439,6 +440,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.actionId,
       outcome: "restored", sourceIssueStatus: "todo", executionReconciliation: { runId: f.runId, providerStopped: true,
         actionOutcome: "not_performed", outcomeEvidence: "The original provider stopped before submitting the action." } }).expect(200);
+    await f.sweep(code === "cancelled");
     await f.sweep();
     expect(await f.cards()).toHaveLength(0);
     expect(await getExecutionBlocker(h.db, f.companyId, f.issueId)).toBeNull();
