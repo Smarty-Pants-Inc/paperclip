@@ -1,5 +1,5 @@
-import { and, eq } from "drizzle-orm";
-import { executionWorkspaces, type Db } from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
+import { executionWorkspaces, heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
@@ -16,10 +16,12 @@ type SaveCheckOutcome = { outcome: "passed" | "refused" | "skipped" | "timed_out
 /**
  * The finish's workspace save check. The workspace is saved after the turn; a
  * state the save refuses then holds the task for a person. Throws the refusal
- * back to the agent while it can still repair it. A blocker report goes
- * through: it hands the task to its owner unchanged. Each check it runs leaves
- * one run event: its outcome, the refusal's reason code, and its duration. The
- * event never holds file contents, the environment, or a path.
+ * back to the agent while it can still repair it. A blocker report is checked
+ * too, but hears a refusal only once per run: after the repair, or after that
+ * one hand-back, it goes through and hands the task to its owner unchanged.
+ * Every finish leaves one run event: its outcome (a skip and why included), the
+ * refusal's reason code, and its duration. The event never holds file contents,
+ * the environment, or a path.
  */
 export async function finishWorkspaceSaveCheck(input: {
   db: Db; binding: { companyId: string; agentId: string; executionWorkspaceId?: string | null }; runId: string;
@@ -27,22 +29,50 @@ export async function finishWorkspaceSaveCheck(input: {
   runner: Pick<CommandManagedRuntimeRunner, "execute"> | null | undefined;
   result: { reportedWorkDisposition?: string | null }; session?: { cancelRequested: boolean; admissionAbort?: AbortController };
 }): Promise<void> {
-  if (input.pluginTask || !input.remoteTarget || !input.runner || input.result.reportedWorkDisposition === "blocked") return;
-  const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget.leaseId;
-  if (!workspaceId || !leaseId) return;
+  const blocked = input.result.reportedWorkDisposition === "blocked";
   const startedAt = Date.now();
+  const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false) => {
+    const durationMs = Date.now() - startedAt;
+    return appendHeartbeatRunEvent(input.db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
+      eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
+      message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
+      payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
+        ...(blocked ? { disposition: "blocked", handedBack } : {}) },
+    }).then(() => true, () => false); // The record cannot change the finish.
+  };
+  const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget?.leaseId;
+  const unreachable = input.pluginTask ? "plugin_task" : !input.remoteTarget ? "no_remote_target" : !input.runner ? "no_runner"
+    : !workspaceId ? "no_workspace" : !leaseId ? "no_lease" : null;
+  if (unreachable || !input.runner || !workspaceId || !leaseId) {
+    await record("skipped", unreachable);
+    return;
+  }
   const checked = await nativeWorkspaceSaveCheck({ db: input.db, companyId: input.binding.companyId, workspaceId, leaseId,
     runner: input.runner, stop: runStopSignal(input.session) });
   const refusal = "refusal" in checked ? workspaceSaveCheckFeedback(checked) : null;
   const { outcome, reason } = "refusal" in checked
     ? { outcome: refusal ? "refused" as const : "skipped" as const, reason: refusalReason(checked.refusal) } : checked;
-  const durationMs = Date.now() - startedAt;
-  await appendHeartbeatRunEvent(input.db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
-    eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
-    message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
-    payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString() },
-  }).catch(() => undefined); // The record cannot change the finish.
-  if (refusal) throw new Error(refusal);
+  if (!refusal) {
+    await record(outcome, reason);
+    return;
+  }
+  if (!blocked) {
+    await record(outcome, reason);
+    throw new Error(refusal);
+  }
+  // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
+  // recorded is not made: the report goes through, and the save after the turn holds the task as before.
+  const handBack = !await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId);
+  if (await record(outcome, reason, handBack) && handBack) throw new Error(refusal);
+}
+
+async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [row] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, runId),
+    eq(heartbeatRunEvents.eventType, WORKSPACE_SAVE_CHECK_EVENT_TYPE),
+    sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
+    sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(1);
+  return Boolean(row);
 }
 
 /**
