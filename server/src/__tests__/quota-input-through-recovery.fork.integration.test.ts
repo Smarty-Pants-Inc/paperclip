@@ -250,6 +250,41 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
         sql`${agentWakeupRequests.payload}->>'commentId' = ${other}`));
       expect(saved!.status).toBe("deferred_issue_execution");
     });
+
+    it("keeps a quota-stopped person's comment for a later turn when another person's saved comment is promoted at release", async () => {
+      const f = await seed();
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      const later = await comment(f, f.userB, "B asks");
+      const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        sql`${agentWakeupRequests.payload}->>'commentId' = ${later}`));
+      expect(saved!.status).toBe("deferred_issue_execution");
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: false, category: "quota_exhausted",
+        episodeRunId: first!.id });
+
+      const released = await release(f, first!.id);
+      expect(released.outcome?.kind).toBe("promoted");
+      // B's saved comment wins the release and gets its own turn. Let every later queued turn finish so any
+      // deferred wake for A can be promoted, then check where both people's comments ended up.
+      for (let turn = 0; turn < 4; turn++) {
+        const next = (await live(f)).find((run) => run.id !== first!.id);
+        if (!next) break;
+        await finishAndRelease(f, next);
+      }
+
+      const afterFirst = (await runs(f)).filter((run) => run.id !== first!.id);
+      const rowSummary = JSON.stringify(afterFirst.map((run) => ({ id: run.id, input: inputOf(run) })));
+      const carriesB = afterFirst.filter((run) => inputOf(run).includes(later));
+      const carriesA = afterFirst.filter((run) => inputOf(run).includes(asked));
+      expect(carriesB, rowSummary).toHaveLength(1);
+      expect(carriesA.map((run) => run.id), `A's stopped comment is not carried into any later run: ${rowSummary}`)
+        .toHaveLength(1);
+      expect(carriesA[0]!.id, rowSummary).not.toBe(carriesB[0]!.id);
+      expect(afterFirst.findIndex((run) => run.id === carriesA[0]!.id), rowSummary)
+        .toBeGreaterThan(afterFirst.findIndex((run) => run.id === carriesB[0]!.id));
+      expect(afterFirst.filter((run) => inputOf(run).includes(asked) && inputOf(run).includes(later)), rowSummary).toEqual([]);
+    });
   });
 
   describe("task Retry after a native startup refusal", () => {
