@@ -852,6 +852,73 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await release(runId);
   }
 
+  // Enter the real scheduler at the persisted, pre-provider deferral boundary
+  // used by finalizeWorkspaceBusyDeferral and finalizeAiConnectionBusyDeferral.
+  // There is no live sandbox or credential provider in this PostgreSQL rig.
+  type Wait = "workspace_busy" | "ai_connection_busy";
+  async function waitBeforeProvider(issueId: string, attempt: typeof heartbeatRuns.$inferSelect, reason: Wait) {
+    const now = new Date();
+    const workspace = reason === "workspace_busy";
+    await db.update(issues).set({ executionRunId: attempt.id }).where(eq(issues.id, issueId));
+    const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: reason,
+      contextSnapshot: { ...attempt.contextSnapshot, [workspace ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee"]: true },
+      resultJson: { executionRecovery: { kind: workspace ? "workspace_wait" : "ai_connection_wait", providerWorkStarted: false },
+        cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
+          reason: "Waiting for the shared resource", recordedAt: now.toISOString() } } })
+      .where(and(eq(heartbeatRuns.id, attempt.id), eq(heartbeatRuns.status, "queued"))).returning();
+    expect(cancelled).toBeDefined();
+    await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now })
+      .where(eq(agentWakeupRequests.id, attempt.wakeupRequestId!));
+    const scheduled = await heartbeatService(db).scheduleBoundedRetry(attempt.id, { now, retryReason: reason,
+      wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: (attempt.scheduledRetryAttempt ?? 0) + 1 });
+    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    const replacements = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, attempt.id));
+    expect(replacements).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: reason }]);
+    return replacements[0]!;
+  }
+
+  async function promoteWait(attempt: typeof heartbeatRuns.$inferSelect) {
+    const adapter = createPostgresRunDispatchAdapter(db);
+    const due = { companyId, runId: attempt.id, now: attempt.scheduledRetryAt! };
+    expect(await adapter.promoteOrCancelDueRetry(due)).toMatchObject({ outcome: "promoted" });
+    expect(await adapter.promoteOrCancelDueRetry(due)).toMatchObject({ outcome: "not_promoted" });
+  }
+
+  describe.each(["peer", "email"])("resource wait: %s", kind => {
+    it.each(["cap workspace", "cap AI", "delivery workspace", "delivery AI", "both"])("delivers once after %s", async order => {
+      const { worker, issueId, runId, cap, routes, runs, wakes, due, processWorker } = await pendingCap(`wait ${kind} ${order}`);
+      await release(runId);
+      const send = async () => kind === "peer" ? routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
+      let commentId: string;
+      const busy: Wait = order.endsWith("AI") ? "ai_connection_busy" : "workspace_busy";
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      let next = cap;
+      if (order.startsWith("cap") || order === "both") {
+        next = await waitBeforeProvider(issueId, next, busy);
+        await promoteWait(next);
+      }
+      await finishAdmitted(issueId, worker, next.id, async () => { commentId = await send(); });
+      const original = (await wakes()).find(w => w.payload?.commentId === commentId!)!;
+      expect(original).toMatchObject({ status: "queued", requestedByActorType: kind === "peer" ? "agent" : "system" });
+      let delivery = (await runs()).find(row => row.wakeupRequestId === original.id)!;
+      for (const reason of order === "both" ? ["workspace_busy", "ai_connection_busy"] as const : order.startsWith("delivery") ? [busy] : []) {
+        delivery = await waitBeforeProvider(issueId, delivery, reason);
+        await promoteWait(delivery);
+      }
+      await processWorker();
+      await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+      await routes.heartbeat.drainActiveRunExecutions();
+      const consumers = (await runs()).filter(row => row.status === "succeeded" && row.contextSnapshot?.wakeCommentId === commentId!);
+      expect.soft(consumers).toMatchObject([{ id: delivery.id, stdoutExcerpt: expect.stringContaining("received"),
+        contextSnapshot: { wakeCommentIds: [commentId!] } }]);
+      expect(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId: worker, commentIds: [commentId!] })).toEqual(new Set([commentId!]));
+      expect((await wakes()).find(row => row.id === original.id)).toMatchObject({ status: "completed", runId: delivery.id,
+        requestedByActorType: original.requestedByActorType, requestedByActorId: original.requestedByActorId,
+        idempotencyKey: original.idempotencyKey, payload: { commentId: commentId! } });
+      expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
+    });
+  });
+
   it.each(["peer", "email"])("ordinary Done still retires unrequested %s follow-ups outside the cap", async kind => {
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Ordinary ${kind}`, status: "active",
