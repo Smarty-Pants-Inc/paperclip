@@ -423,6 +423,14 @@ child.on('exit', code => process.exit(code ?? 0));
     });
   }, 120_000);
 
+  it("rejects a typed exit without a local Pi reattachment claim", async () => {
+    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
+      "The transport ended.", null, "native_adopted_runner_exited");
+    const { run, coordinator } = await seedFailedProviderRun(`PI-NO-CLAIM-${randomUUID()}`, failure);
+    expect(run.errorCode).toBe("native_provider_terminal_failed");
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+  });
+
   it("does not accept a matching notification without an adopted local Runner claim", async () => {
     const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
       "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active");
