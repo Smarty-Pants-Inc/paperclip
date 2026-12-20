@@ -5080,6 +5080,7 @@ async function readIssueBlockerAttentionBatch(
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
   const coveredByHoldIssueIds = new Set<string>();
+  const savingFilesIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5457,6 +5458,12 @@ async function readIssueBlockerAttentionBatch(
       row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
     ));
     for (const row of recoveryActionRows) {
+      // A save covers the task itself, not its dependencies. Do not let it
+      // short-circuit traversal or make an independently blocked path live.
+      if (row.status === "resolved" && row.systemHeld) {
+        savingFilesIssueIds.add(row.sourceIssueId);
+        continue;
+      }
       const coverage = blockerHoldCoverage(row, holdRuns);
       if (coverage === "resumed") continue;
       if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
@@ -5623,6 +5630,9 @@ async function readIssueBlockerAttentionBatch(
       };
     }
 
+    if (node.status === "blocked" && savingFilesIssueIds.has(node.id)) {
+      return { covered: true, stalled: false, sampleBlockerIdentifier: nodeSample, sampleStalledBlockerIdentifier: null };
+    }
     if (node.assigneeAgentId) {
       const assignee = agentsById.get(node.assigneeAgentId);
       if (
@@ -5698,7 +5708,7 @@ async function readIssueBlockerAttentionBatch(
     });
     const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (rootCovered) {
+      if (rootCovered || savingFilesIssueIds.has(root.id)) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),

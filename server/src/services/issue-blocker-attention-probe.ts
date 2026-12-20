@@ -3,6 +3,9 @@ import { ASSIGNMENT_REFUSALS, REFUSED_ASSIGNMENT_POLICY } from "./project-access
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { systemHeldNativeTerminalHoldCondition } from "./native-runtime/native-terminal-hold.js";
 import type { providerHoldRuns } from "./attention-provider-limits.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { SAVED_WORK_RECOVERY_START_BOUND_MS } from "./recovery/assigned-work-invariant.js";
+import { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } from "./workspace-recovery-source.js";
 
 export type BlockedRootProbeRow = {
   id: string;
@@ -29,15 +32,31 @@ function savingFiles() {
     and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
 }
 
+// Match savedWorkRecoveryPending: a scheduled save can have no attempts and
+// no deadline. Count from the source stopping, the next due time or the last
+// observed work, never an unrelated edit of the recovery row.
 export function blockerHoldCondition() {
-  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
+  const { evidence } = issueRecoveryActions;
+  const sourceId = canonicalExecutionUuid(sql`${evidence}->>'runId'`);
+  const next = sql`${evidence}#>'{systemRecovery,nextAttemptAt}'`;
+  const active = sql`${evidence}->'systemRecoveryActiveAt'`;
+  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or (${savingFiles()} and exists (
+    select 1 from ${heartbeatRuns} where ${heartbeatRuns.companyId} = ${issueRecoveryActions.companyId}
+      and ${heartbeatRuns.id} = ${sourceId} and ${inArray(heartbeatRuns.status, terminalWorkspaceRunStates)}
+      and ${workspaceRecoverySourceEligible()}
+      and greatest(extract(epoch from ${heartbeatRuns.finishedAt}) * 1000,
+        case when jsonb_typeof(${next}) = 'number' then (${next})::numeric end,
+        case when jsonb_typeof(${active}) = 'number' then (${active})::numeric end)
+        > extract(epoch from now()) * 1000 - ${SAVED_WORK_RECOVERY_START_BOUND_MS}
+  )))`;
 }
 
 // The summary projection and the direct probe need only existence. The graph
 // reads the actual owner and checks provider resumption before counting a hold.
 export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
   return sql<boolean>`exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
-    and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${blockerHoldCondition()})`;
+    and ${issueRecoveryActions.sourceIssueId} = ${issueId}
+    and (${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()}))`;
 }
 
 export function blockerHoldFields() {
