@@ -4,6 +4,7 @@ import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
+import { handedBackInputRefusal, isHandedBackInputPayload } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -536,6 +537,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .returning({ id: agentWakeupRequests.id });
       return rows.length > 0;
+    },
+
+    async handedBackInputRefusal({ companyId, issueId, agentId, payload, activePauseHold }) {
+      if (!isHandedBackInputPayload(payload)) return null;
+      // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
+      if (activePauseHold) return "pause_hold";
+      return handedBackInputRefusal(tx, { companyId, issueId, agentId, payload });
     },
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {

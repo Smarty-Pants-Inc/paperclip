@@ -3,6 +3,7 @@ import { agentWakeupRequests, heartbeatRuns, issueComments, type Db } from "@pap
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload, withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { notifyDeferredExecutionWork } from "../deferred-execution-notifications.js";
+import { HANDED_BACK_INPUT_KEY } from "./handed-back-input-authority.js";
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -12,10 +13,12 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * A refused waiter that ended at its bound (endRefusedOwnerWaitAtBound) sent no provider turn. Its own claimed wake,
  * and the wakes merged into it, can be a person's messages: they started the run, and the run never sent them. Before
  * that claim settles, hand the still-owed messages back once, in their order, as one saved receipt: the failed run's
- * pre-dispatch input handback (`continuous-unanswered:<run>`, as native-predispatch-input.ts), not input-only, so the
- * saved-receipt worker gives it the task's next turn under the task's lock and holds. Nothing starts here. Messages a
- * live run or another saved wake already carries stay theirs. Written under the end's row locks (task, coordinator,
- * run); returns the receipt's id, or null when nothing is owed.
+ * pre-dispatch input handback (`continuous-unanswered:<run>`, as native-predispatch-input.ts), marked as handed back
+ * (`handedBackInput`), not a new person's act. Nothing starts here: the saved-receipt worker offers it as the task's
+ * next turn under the task's lock, and only while the task's current authority admits it
+ * (handed-back-input-authority.ts); a newer block, a Stop or a hold keeps it saved. Messages a live run or another
+ * saved wake already carries stay theirs, and the rest keep the person's queued order. Written under the end's row
+ * locks (task, coordinator, run); returns the receipt's id, or null when nothing is owed.
  */
 export async function handBackRefusedWaiterMessages(tx: Db, input: {
   run: typeof heartbeatRuns.$inferSelect; issueId: string;
@@ -45,22 +48,25 @@ export async function handBackRefusedWaiterMessages(tx: Db, input: {
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`));
   const owned = new Set([...owners.flatMap(owner => [...queuedCommentIdsFromRunContext(owner.context), record(owner.context).wakeCommentId]),
     ...saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))]);
-  // Only a signed-in person's live message is owed; the waiter's own context is not a delivery of it.
-  const owed = (await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId }).from(issueComments).where(and(
+  // Only a signed-in person's live message is owed; the waiter's own context is not a delivery of it. Keep the
+  // person's queued order (the run's and wakes' own id order), never a re-sort.
+  const live = new Map((await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId }).from(issueComments).where(and(
     eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), inArray(issueComments.id, candidates),
     eq(issueComments.authorType, "user"), sql`nullif(trim(${issueComments.authorUserId}), '') is not null`,
     isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), sql`nullif(trim(${issueComments.body}), '') is not null`,
-  )).orderBy(asc(issueComments.createdAt), asc(issueComments.id))).filter(comment => !owned.has(comment.id));
-  if (!owed.length) return null;
-  const ids = owed.map(comment => comment.id);
+  ))).map(comment => [comment.id, comment.authorUserId!]));
+  const ids = candidates.filter(id => live.has(id) && !owned.has(id));
+  if (!ids.length) return null;
   const own = claims.find(claim => claim.id === run.wakeupRequestId);
+  const requestedAt = own?.requestedAt ?? run.createdAt;
   const [receipt] = await tx.insert(agentWakeupRequests).values({ companyId: run.companyId, agentId: run.agentId,
     source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
     payload: withQueuedCommentIdsInWakePayload({ issueId, mutation: "comment", preDispatchSourceRunId: run.id,
+      [HANDED_BACK_INPUT_KEY]: { sourceRunId: run.id, requestedAt: requestedAt.toISOString() },
       _paperclipWakeContext: withQueuedCommentIdsInRunContext({ issueId, source: "issue.comment", wakeReason: "issue_commented" }, ids) }, ids),
-    requestedByActorType: "user", requestedByActorId: owed.at(-1)!.authorUserId,
+    requestedByActorType: "user", requestedByActorId: live.get(ids.at(-1)!)!,
     // It stands for the waiter's own request, so it keeps that request's place in dispatch order.
-    requestedAt: own?.requestedAt ?? run.createdAt, idempotencyKey: key,
+    requestedAt, idempotencyKey: key,
   }).returning({ id: agentWakeupRequests.id });
   await notifyDeferredExecutionWork(tx, { companyId: run.companyId, requestId: receipt!.id });
   return receipt!.id;
