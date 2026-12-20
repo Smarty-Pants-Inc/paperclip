@@ -7,7 +7,10 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
-  issueComments, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+  agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
+import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
+import { firstPiCrashSession } from "../services/native-runtime/native-terminal-hold.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -769,6 +772,65 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect.soft(outcome.requested).toBe(false);
     }
     expect.soft((await wakes()).filter(w => w.reason === "task_retry")).toHaveLength(0);
+    expect.soft(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
+      status: "blocked", unblockDescriptor: { owner: "board", action }, executionRunId: null, checkoutRunId: null }]);
+    if (order !== "person Retry") return;
+    await processWorker();
+    const request = await routes.boardRetry(issueId, cap?.id ?? runId, randomUUID());
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
+  });
+
+  it.each(["Pi reopen", "controller loss"].flatMap(failure => ["person Retry", "board block", "reserved"].map(order =>
+    ({ failure, order }))))("recovery after $failure respects cap reservation: $order", async ({ failure, order }) => {
+    const { worker, issueId, runId, cap, due, runs, routes, processWorker } = await pendingCap(`${failure} ${order}`);
+    await release(runId);
+    const reserved = order === "reserved", crash = failure === "Pi reopen";
+    const action = order === "board block" ? "A later board decision." : externalBlocker.unblockAction;
+    if (cap) {
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      const sessionId = (await runs()).find(r => r.id === runId)!.nativeSessionId!;
+      const identity = { companyId, issueId, agentId: worker, runId: cap.id, sessionId };
+      const [task] = await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId)).returning();
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), errorCode: null, error: null,
+        runtimeMode: "native", nativeIssueId: issueId, nativePhase: "observed", driverKind: "pi_rpc", nativeSessionId: sessionId,
+        responsibleUserId: userId, resultJson: reserved ? { firstTurnDispatchCommitted: true } : {},
+        runnerProfileJson: { sessionCheckpoint: { identity, sessionId: randomUUID(), providerSessionId: randomUUID() } } })
+        .where(eq(heartbeatRuns.id, cap.id));
+      if (crash) {
+        // The failure and the saved pointer published before the disposition worker runs.
+        const cause = "native_provider_process_crashed";
+        const crashSession = await firstPiCrashSession(db, identity);
+        expect(crashSession).not.toBeNull();
+        await db.insert(agentTaskSessions).values({ companyId, agentId: worker, taskKey: issueId, adapterType: "paperclip_runner",
+          sessionParamsJson: { sessionId }, lastRunId: cap.id });
+        await db.update(heartbeatRuns).set({ status: "failed", errorCode: cause, error: "run.attach: thread/resume",
+          nativePhase: "terminal_failure", finishedAt: new Date() }).where(eq(heartbeatRuns.id, cap.id));
+        await db.insert(nativeRunFinalizations).values({ runId: cap.id, companyId, issueId, phase: "terminal_failure", failureCode: cause });
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+        await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause,
+          fingerprint: cap.id, status: "active", ownerType: "system", returnOwnerAgentId: worker, nextAction: "Resume the session.",
+          evidence: { runId: cap.id, crashSession, crashStatusVersion: task!.statusVersion, crashStatusDecisionId: task!.lastStatusDecisionId } });
+      } else {
+        await db.insert(nativeRunFinalizations).values({ runId: cap.id, companyId, issueId, phase: "observed", leaseOwner: randomUUID(),
+          leaseExpiresAt: new Date(Date.now() - 180_000), controllerBootId: randomUUID(), controllerHostHash: "foreign-process-space",
+          controllerPid: 2_000_000_001, controllerGeneration: 1 });
+        expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [cap.id] })).toMatchObject([
+          { kind: "blocked", reason: "controller_process_space_unverified" }]);
+      }
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
+    }
+    if (order === "board block") await issueService(db).updateForCompany(issueId, companyId,
+      { status: "blocked", unblockDescriptor: { owner: "board", action } });
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    await settleUnrecoverableExecutions(db, new Date());
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = (await runs()).filter(r => r.id !== runId && r.id !== cap?.id);
+    if (reserved) {
+      expect(successors).toMatchObject([{ retryOfRunId: cap.id, contextSnapshot: { wakeReason: "issue_recovery_action_restored" } }]);
+      return;
+    }
+    expect.soft(successors.map(r => r.contextSnapshot?.wakeReason)).toEqual([]);
     expect.soft(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
       status: "blocked", unblockDescriptor: { owner: "board", action }, executionRunId: null, checkoutRunId: null }]);
     if (order !== "person Retry") return;
