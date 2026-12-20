@@ -49,6 +49,7 @@ import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-noti
 import { notifyStatusCardIssueChange } from "../status-card-notifications.js";
 import { notifyRoutineExecutionStatus } from "../routine-execution-status-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
+import { decisionReceipts } from "../resolved-veto-decision.js";
 import { notifyExternalAgentSettlement } from "../../modules/external-agents/index.js";
 import { notifyNativeStatusReassessment } from "../native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery, notifyUnsafeWorkspaceExportRunChange } from "../unsafe-workspace-export-notifications.js";
@@ -5787,6 +5788,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 idempotencyKey: opts.idempotencyKey ?? null,
               },
             });
+            // Comments already notify the disposition worker on admission.
+            if (opts.requestedByActorType === "system" && executionBlocker.recoveryActionId
+              && (await decisionReceipts(tx as unknown as Db, issue.companyId, issue.id, [executionBlocker.recoveryActionId])).some(r => r.reason))
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
             // The hourly back-off paces only Paperclip's own attempts: once the
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
