@@ -635,6 +635,11 @@ describe("first save of a new repository workspace", () => {
       expect(body).toContain(index ? "additional checkout 1" : "primary checkout");
       expect(body).toMatch(scenario === "missing" ? /unavailable/ : /provisioning moved/);
       expect(body).toContain("current source");
+      // A moved checkout is moved again by the same recorded provisioning, so the notice offers no retry.
+      if (scenario !== "missing") {
+        expect(body).not.toMatch(/Rerun without|and retry/);
+        expect(body).toContain("a retry stops the same way");
+      }
       expect(body).not.toMatch(/:\/\/|@/);
     }
   }, 120_000);

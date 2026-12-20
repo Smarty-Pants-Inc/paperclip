@@ -494,8 +494,11 @@ async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: I
       : `the recorded commit ${pin.commit.slice(0, 12)} for the ${label} was unavailable or could not be verified`;
     const { issueService } = await import("./issues.js");
     await issueService(tx as unknown as Db).addComment(issueId,
-      `Recovery stopped because ${reason}. ` + (failure.moved ? "Rerun without that provisioning step" : "Restore the original source and retry")
-      + ", or explicitly choose to start from the current source.", {}, { authorType: "system", clientRequestId,
+      `Recovery stopped because ${reason}. ` + (failure.moved
+        // Recovery reruns the recorded provisioning steps, so no retry can keep that checkout where it was recorded.
+        ? "Recovery reruns the recorded provisioning steps, so a retry stops the same way: explicitly choose to start from the current source."
+        : "Restore the original source and retry, or explicitly choose to start from the current source."),
+      {}, { authorType: "system", clientRequestId,
         presentation: systemNoticePresentation({ tone: "warning", title: "Workspace recovery stopped" }) });
   });
   throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause });
