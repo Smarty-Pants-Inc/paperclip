@@ -18,7 +18,7 @@ import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
-import { settledDependencyDecision } from "./issue-dependency-wakeups.js";
+import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
 import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native-runtime/provider-limit-resume.js";
@@ -2701,12 +2701,18 @@ export function heartbeatService(
         && await isVerifiedDependencyInteractionResponse(db, { companyId: agent.companyId,
           issueId, agentId: agent.id, context });
       const automaticCrash = automaticCrashResume(context);
-      const dependency = settledDependencyDecision(run);
+      const saved = savedDecision(run);
+      const dependency = saved?.kind === "dependency" ? saved : null;
+      const savedCheckout = saved && (dependency || (!dependencyResponse && saved.kind === "answer") ||
+        (saved.kind === "comment" && issueContext && shouldAutoCheckoutIssueForWake({ contextSnapshot: context,
+          issueStatus: issueContext.status, issueAssigneeAgentId: issueContext.assigneeAgentId,
+          issueExecutionState: issueContext.executionState, isDependencyReady: issueDependencyReadiness?.isDependencyReady ?? true,
+          agentId: agent.id })));
       const removal = issueId ? await removalForRun(db, run) : null;
       if (
         issueId &&
         issueContext &&
-        (dependency || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
+        (savedCheckout || removal || (!dependencyResponse && (automaticCrash || isResolvedInteractionContinuationWakeContext(context))))
       ) {
         let checkedOutIssue: Awaited<ReturnType<typeof issuesSvc.checkout>> | null = null;
         try {
@@ -2717,8 +2723,8 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            if (dependency) return issuesSvc.checkout(issueId, agent.id, [dependency.status], run.id,
-              { companyId: agent.companyId, continuationState: dependency });
+            if (saved && savedCheckout) return issuesSvc.checkout(issueId, agent.id, [saved.status], run.id,
+              { companyId: agent.companyId, continuationState: saved, savedRun: run });
             if (automaticCrash) {
               if (removal || typeof context.crashStatusVersion !== "number" ||
                   !(context.crashStatusDecisionId === null || typeof context.crashStatusDecisionId === "string"))
@@ -2765,7 +2771,7 @@ export function heartbeatService(
       if (
         issueId &&
         issueContext &&
-        !dependency && !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
+        !saved && !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,
@@ -3653,7 +3659,7 @@ export function heartbeatService(
           }
           return { dispatched: false };
         }
-        const enforceContinuationOwnership = Boolean(issueId && (dependency || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
+        const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
             "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
@@ -3692,7 +3698,7 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash || Boolean(dependency),
+          enforceContinuationOwnership: automaticCrash || Boolean(saved),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });

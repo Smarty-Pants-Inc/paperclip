@@ -12,7 +12,7 @@ export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
  * context has its own receipt, not this checkout. */
 export function settledDependencyDecision(run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "wakeupRequestId">) {
   const value = run.contextSnapshot?.settledDependencyDecision as {
-    wakeId: string; status: string; statusVersion: number; lastStatusDecisionId: string | null;
+    wakeId: string; sourceRunId: string; status: string; statusVersion: number; lastStatusDecisionId: string | null;
   } | undefined;
   return value && run.wakeupRequestId && value.wakeId === run.wakeupRequestId ? value : null;
 }
@@ -279,6 +279,17 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
       status: agentWakeupRequests.status,
       idempotencyKey: agentWakeupRequests.idempotencyKey,
       requestedAt: agentWakeupRequests.requestedAt,
+      // A person's Stop covers this exact ready cycle even after the wake
+      // becomes cancelled. Do not regenerate an unguarded replacement.
+      stopped: sql<boolean>`exists (select 1 from heartbeat_runs stopped
+        inner join issues task on task.company_id = stopped.company_id and task.id = ${input.dependentIssueId}
+        where stopped.id = agent_wakeup_requests.run_id and stopped.company_id = agent_wakeup_requests.company_id
+          and stopped.agent_id = agent_wakeup_requests.agent_id and stopped.agent_id = task.assignee_agent_id
+          and stopped.wakeup_request_id = agent_wakeup_requests.id
+          and stopped.context_snapshot#>>'{settledDependencyDecision,wakeId}' = agent_wakeup_requests.id::text
+          and stopped.context_snapshot->>'issueId' = task.id::text and stopped.status = 'cancelled'
+          and stopped.result_json#>>'{cancellation,initiator,type}' = 'user'
+          and stopped.result_json#>>'{cancellation,source}' in ('operator','queued_message'))`,
     })
     .from(agentWakeupRequests)
     .where(
@@ -289,6 +300,7 @@ export async function findExistingIssueBlockersResolvedWakeForReadyState(
     );
 
   const covering = rows.find((row) =>
+    (row.stopped && (row.idempotencyKey === cycleKey || !blockedTransitionAt || row.requestedAt >= blockedTransitionAt)) ||
     wakeCoversIssueBlockersResolvedReadyState(row, {
       cycleKey,
       oldStateKey,

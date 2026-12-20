@@ -105,10 +105,11 @@ an audit event and retains the failed run and original skipped receipts.
 A person's answer to a question can wait behind a recovery hold without a
 separate comment. After that hold resolves, the queue checks the saved answer,
 its author and the current assignee before promoting the original
-`question-response` receipt. A Stop on an earlier message's run also holds
-an answer saved before that Stop. Open prerequisites allow a bounded answer
-only while the dependency block or the block awaiting that answer is current.
-A newer board block keeps the answer saved. Dispatch rules do not change.
+`question-response` receipt. A Stop on the first queued run holds older
+input in either order: comment then answer, or answer then comment. A
+person's later Retry can resume that input. Open prerequisites allow a
+bounded answer only while the dependency block or the block awaiting that
+answer is current. A newer board block keeps the answer saved.
 
 Several retained recovery holds can describe the same failed execution. A
 historical hold without a system recovery record uses the current exact Retry's
@@ -166,8 +167,12 @@ need one unambiguous run and no newer block. A board instruction, a Stop,
 unfinished cleanup or an active execution hold still prevents release.
 Resolving any hold for the same run as blocked also prevents release, even
 when the task status stays the same. A worker can repeat checkout only on
-its own unchanged task. Dispatch, Runner launch and the first native turn
-recheck ownership. Saving files alone does not resolve a reconciliation hold.
+its own unchanged task. Saved dependency and person requests recheck the
+same decision at claim, checkout, dispatch, Runner launch and the first
+native turn. Refusal before handoff returns the original receipt to the
+queue. A Stop prevents the dependency sweep from regenerating the same
+request. After a native session opens, the existing coordinator owns a wait
+for a new prerequisite. Saving files alone does not resolve a reconciliation hold.
 
 ## Files, ownership and effects
 

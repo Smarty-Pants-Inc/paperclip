@@ -12,6 +12,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -339,7 +340,8 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
 }
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
-  onlyWakeIds?: readonly string[], settledTask?: IssueRow): WakeQueueTransaction {
+  onlyWakeIds?: readonly string[], task?: IssueRow): WakeQueueTransaction {
+  const decisions = new Map<string, SavedDecision>();
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
   const interruptQueueId = run.runtimeMode !== "native" && run.status === "cancelled"
@@ -384,6 +386,47 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
         const candidate = toDeferredWakeCandidate(row);
+        // A refused run can reach the ordinary release drain again. Do not
+        // promote its original request here without the same task authority.
+        if (task && !interruptQueueId && !row.payload?.queuedCommentInterrupt) {
+          const wait = parseObject(row.payload?.executionWait);
+          const dependency = candidate.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
+            row.reason === "issue_execution_deferred" && !row.payload?.executionWait;
+          const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
+          let decision: SavedDecision | null = null;
+          if (dependency && onlyWakeIds) {
+            decision = { kind: "dependency", sourceRunId: run.id, wakeId: row.id, status: task.status,
+              statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+          } else if (dependency && sourceRunId !== run.id &&
+              await hasSettledDependencySource(tx, row, issueId, sourceRunId)) {
+            // A later explicit release already did this work; do not turn its
+            // successful completion into another automatic dependency run.
+            if (run.status === "succeeded" && run.agentId === row.agentId && run.wakeupRequestId &&
+                (await explicitRetryAt(tx, run, issueId) || await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+                  .where(and(eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
+                    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, row.agentId),
+                    eq(agentWakeupRequests.requestedByActorType, "user"),
+                    inArray(agentWakeupRequests.reason, ["issue_status_changed", "issue_recovery_action_restored"]),
+                    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId} and ${agentWakeupRequests.requestedAt} >= ${row.requestedAt.toISOString()}::timestamptz`))
+                  .then(rows => rows.length > 0))) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: "A later task release superseded this dependency request", now: new Date() });
+              continue;
+            }
+            return null;
+          } else if (row.requestedByActorType === "user" && wait.reason === "execution_recovery" && wait.recoveryActionId &&
+              !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
+            decision = await heldPersonDecision(tx, task, row);
+            if (!decision) return null;
+          }
+          if (decision) {
+            if (run.status === "succeeded" && run.agentId === row.agentId && decision.kind !== "dependency") {
+              decision.explicitRetryAt = await explicitRetryAt(tx, run, issueId);
+            }
+            if (!await savedReceiptCurrent(tx, task, row.agentId, decision)) return null;
+            decisions.set(row.id, decision);
+          }
+        }
         // Upgrade repair: older code could merge two conversations into one
         // saved chat wake. Split it and read the queue again.
         const conversationId = readWakeChatConversationId(candidate.deferredContextSeed);
@@ -787,11 +830,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
       // Only the settled-hold release can authorize a checked dependency continuation.
       delete input.contextSnapshot.settledDependencyDecision;
-      if (settledTask && input.contextSnapshot.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
-          input.reason === "issue_execution_deferred" && !input.payload.executionWait) {
-        input.contextSnapshot.settledDependencyDecision = { wakeId: input.wakeId, status: settledTask.status,
-          statusVersion: settledTask.statusVersion, lastStatusDecisionId: settledTask.lastStatusDecisionId };
-      }
+      delete input.contextSnapshot.savedPersonDecision;
+      const decision = decisions.get(input.wakeId);
+      if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1105,6 +1146,22 @@ async function ownRetryTheDrainPromotes(tx: Db, deps: WakeQueuePostgresAdapterDe
   if (agent?.invokable !== true || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issue.id)) return null;
   if ((await resolveChatOriginPublicationBindings(tx, run.companyId, issue.id, run.id)).length) return null;
   return await personStoppedRun(tx, run) ? null : w.id;
+}
+
+async function hasSettledDependencySource(tx: Db, wake: typeof agentWakeupRequests.$inferSelect, issueId: string, sourceId: string | null) {
+  // Match the original PostgreSQL timestamp, including its sub-millisecond
+  // precision. Even ambiguous older waits must not escape via a later drain.
+  const [hold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.agentId, wake.agentId), eq(heartbeatRuns.runtimeMode, "native"),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`))))
+    .where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      inArray(issueRecoveryActions.status, ["resolved", "cancelled"]),
+      sourceId ? sql`${heartbeatRuns.id}::text = ${sourceId}` : sql`exists (select 1 from agent_wakeup_requests original
+        where original.id = ${wake.id} and original.company_id = ${wake.companyId}
+          and original.requested_at between ${heartbeatRuns.createdAt} and ${heartbeatRuns.finishedAt})`,
+    )).limit(1);
+  return !!hold;
 }
 
 /** The exact hold recorded for this run has settled, no other hold is open on the task, and the run's
@@ -1504,7 +1561,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
       if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          (current.contextSnapshot?.settledDependencyDecision ||
+          (savedDecision(current) ||
             (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
@@ -1688,6 +1745,7 @@ const issueAdmissionFields = {
   conversationState: issues.conversationState,
   status: issues.status,
   statusVersion: issues.statusVersion,
+  blockedTransitionAt: issues.blockedTransitionAt,
   lastStatusDecisionId: issues.lastStatusDecisionId,
   projectId: issues.projectId,
   projectWorkspaceId: issues.projectWorkspaceId,
@@ -2024,6 +2082,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           input.resumeStrandedQueue ? undefined : handoffAssigneeAgentId
             ? inArray(heartbeatRuns.agentId, [run.agentId, handoffAssigneeAgentId]) : eq(heartbeatRuns.agentId, run.agentId),
           input.resumeStrandedQueue ? undefined : sql`${heartbeatRuns.id} <> ${run.id}`,
+          // A cancelled attempt which returned this exact wake before handoff
+          // has not consumed it. All other successors still own their place.
+          settledHoldWakeIds?.length ? sql`(${heartbeatRuns.status} = 'cancelled'
+            and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb
+            and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
           or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
           or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
@@ -2106,7 +2169,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
         const result = await fn(locked, { host: buildHost(tx, deps),
-          transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, settledHoldRelease ? issueRow : undefined) });
+          transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, issueRow) });
         if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
           await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now);
         }
