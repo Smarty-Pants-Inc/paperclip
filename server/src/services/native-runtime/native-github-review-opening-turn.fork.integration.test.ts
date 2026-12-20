@@ -12,7 +12,8 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
-import { closeIdleWarmNativeSessionsForRestart, detachNativeSessionsForRestart, executePaperclipNativeSession, scopedRunnerdStateRoot } from "./native-session-executor.js";
+import { closeIdleWarmNativeSessionsForRestart, detachNativeSessionsForRestart, executePaperclipNativeSession, NativeControllerDetachedForRestartError,
+  scopedRunnerdStateRoot } from "./native-session-executor.js";
 import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { prepareNativeHeartbeatRun } from "./prepare-native-run.js";
 import { materializeAsset } from "./runtime-context.js";
@@ -250,7 +251,7 @@ describeEmbeddedPostgres("a GitHub review's opening on the turns the runner subm
       // The controller dies with the turn in flight: its execution is detached, its runner is killed, and its boot ends.
       expect((await detachNativeSessionsForRestart([fixture.runId])).detachedRunIds).toEqual([fixture.runId]);
       await stopOwnedProcessGroup(bundles[0]!.evidence().runnerPid, root);
-      expect(await first).toBeInstanceOf(Error);
+      expect(await first).toBeInstanceOf(NativeControllerDetachedForRestartError);
       await db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerPid: 2_000_000_001 })
         .where(eq(nativeRunFinalizations.runId, fixture.runId));
       const [interrupted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
@@ -263,9 +264,12 @@ describeEmbeddedPostgres("a GitHub review's opening on the turns the runner subm
       expect(claim).toMatchObject({ kind: "resume_dead_runner", runId: fixture.runId });
       const resumedInput = parseNativeExecutionInput((interrupted.runnerProfileJson as Record<string, unknown>).nativeExecutionInput);
       expect(resumedInput).toEqual(execution);
-      await executePaperclipNativeSession({ db, execution: resumedInput, backend: backend(true), useRunnerd: true,
+      // The resumed runner waits on the turn already in flight, which the provider never finishes here, so the run ends
+      // at its turn timeout and at nothing else: any other failure after the resume request fails this case.
+      await expect(executePaperclipNativeSession({ db, execution: resumedInput, backend: backend(true), useRunnerd: true,
         runnerInstanceId: fixture.native.runnerInstanceId, turnTimeoutMs: 3_000,
-        leaseOwner: (claim as { leaseOwner: string }).leaseOwner, restartRecovery: claim as never }).catch(() => undefined);
+        leaseOwner: (claim as { leaseOwner: string }).leaseOwner, restartRecovery: claim as never }))
+        .rejects.toThrow(new Error("native session timed out after 3000ms"));
       // The resumed runner reopened the same provider thread and sent no new turn: the turn submitted before the restart,
       // with its masked section, stays the only one the provider got for this run.
       const resumed = (await providerRequests()).slice(requestsBefore).map(request => request.method);
