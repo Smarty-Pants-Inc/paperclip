@@ -1,0 +1,251 @@
+import { randomUUID as id } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { and, eq } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
+import {
+  agents, agentWakeupRequests as wakes, authUsers, companies, companyMemberships, createDb,
+  heartbeatRunEvents, heartbeatRuns as runs, issueComments, issues, issueThreadInteractions, type Db,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
+import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { errorHandler } from "../middleware/error-handler.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+
+// A chat conversation has a live run A. A person's message M is posted while A is live and steered into A: the run
+// reads it before asking its question card. The card is bound to M at creation. A ends. The person answers the card
+// through the real route, and the answer starts run B. M was fresh input to A, so it must not also be B's wake comment
+// or fresh input: the answer to the card is B's input. Without a steer (M posted after A ended), M stays fresh input
+// to a run as today.
+let database: EmbeddedPostgresTestDatabase;
+let db: Db;
+beforeAll(async () => {
+  database = await startEmbeddedPostgresTestDatabase("steered-message-not-rewoken-");
+  db = createDb(database.connectionString);
+  // Keep admitted runs queued for inspection; this is the process task-drain control, not a test double.
+  startTaskDrain({});
+}, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+afterAll(async () => {
+  stopTaskDrain();
+  await heartbeatService(db).drainActiveRunExecutions().catch(() => undefined);
+  await db?.$client.end({ timeout: 5 });
+  await database?.cleanup();
+});
+
+const answerBody = { answers: [{ questionId: "q", optionIds: ["a"] }] };
+
+async function seedLiveChat(word: string) {
+  const companyId = id(), issueId = id(), agentId = id(), userId = id(), openingId = id(), replyId = id(), runId = id();
+  const runnerInstanceId = id(), nativeSessionId = id();
+  const runCreatedAt = new Date(Date.now() - 300_000);
+  const at = (ms: number) => new Date(runCreatedAt.getTime() + ms);
+  await db.insert(authUsers).values({ id: userId, name: "Operator", email: `${userId}@example.test`, createdAt: at(-20_000), updatedAt: at(-20_000) });
+  await db.insert(companies).values({ id: companyId, name: word, issuePrefix: word, defaultResponsibleUserId: userId });
+  await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Coordinator", role: "engineer", status: "running", adapterType: "process",
+    adapterConfig: { provider: "pi_rpc" } });
+  const [issue] = await db.insert(issues).values({ id: issueId, companyId, title: "Chat", status: "in_progress",
+    assigneeAgentId: agentId, responsibleUserId: userId, conversationAgentId: agentId, conversationUserId: userId,
+    conversationState: "active" }).returning();
+  await db.insert(issueComments).values({ id: openingId, companyId, issueId, authorType: "user", authorUserId: userId,
+    body: "start the task", createdAt: at(-10_000) });
+  await db.insert(runs).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, status: "running",
+    runtimeMode: "native", invocationSource: "on_demand", createdAt: runCreatedAt, startedAt: runCreatedAt,
+    runnerInstanceId, nativeSessionId, responsibleUserId: userId,
+    runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
+    contextSnapshot: { issueId, taskId: issueId, wakeCommentId: openingId, wakeCommentIds: [openingId] }, resultJson: {} });
+  await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+  // The run already replied, so a later chat message may enter its live turn.
+  await db.insert(issueComments).values({ id: replyId, companyId, issueId, authorType: "agent", authorAgentId: agentId,
+    createdByRunId: runId, body: "Looking at it.", createdAt: at(10_000) });
+  await instanceSettingsService(db).updateExperimental({ enableAgentChat: true });
+  let seq = 0;
+  const append = async (eventType: string, prpEvent: Record<string, unknown>) => {
+    await appendHeartbeatRunEvent(db, { companyId, agentId, runId, eventType, payload: { prpEvent },
+      nativeSource: { sourceInstanceId: runnerInstanceId, sourceEventId: id(), sourceSeq: ++seq, protocolSchemaVersion: 1, canonicalPayload: prpEvent } });
+  };
+  return { companyId, issueId, agentId, userId, runId, issue: issue!, at, append };
+}
+
+async function postPersonMessage(f: Awaited<ReturnType<typeof seedLiveChat>>, body: string, at: Date) {
+  const messageId = id();
+  await db.insert(issueComments).values({ id: messageId, companyId: f.companyId, issueId: f.issueId, authorType: "user",
+    authorUserId: f.userId, body, createdAt: at, updatedAt: at });
+  const [wake] = await db.insert(wakes).values({ companyId: f.companyId, agentId: f.agentId, source: "on_demand",
+    triggerDetail: "manual", reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user",
+    requestedByActorId: f.userId, requestedAt: at, idempotencyKey: `conversation-comment:${messageId}`,
+    payload: { issueId: f.issueId, commentId: messageId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+      source: "issue.comment", wakeReason: "issue_commented", commentId: messageId, wakeCommentId: messageId,
+      wakeCommentIds: [messageId] } } }).returning();
+  return { messageId, wake: wake! };
+}
+
+async function askCard(f: Awaited<ReturnType<typeof seedLiveChat>>, sourceCommentId: string | null) {
+  const cardId = id(), cardKey = `paperclip-runner-question:${f.runId}:question-1`;
+  const [card] = await db.insert(issueThreadInteractions).values({ id: cardId, companyId: f.companyId, issueId: f.issueId,
+    createdByAgentId: f.agentId, kind: "ask_user_questions", status: "pending", sourceRunId: f.runId,
+    sourceCommentId, idempotencyKey: cardKey, continuationPolicy: "wake_assignee",
+    payload: { version: 1, questions: [{ id: "q", prompt: "Which folder?", selectionMode: "single",
+      options: [{ id: "a", label: "Blue" }, { id: "b", label: "Other" }] }] } }).returning();
+  const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
+  const result = (run!.resultJson ?? {}) as Record<string, unknown>;
+  await db.update(runs).set({ resultJson: { ...result, semanticToolReceipts: {
+    ...((result.semanticToolReceipts ?? {}) as Record<string, unknown>),
+    [cardKey]: { operationId: "request_human_input", callId: "call-ask", result: { interaction: { id: cardId } } },
+  } } }).where(eq(runs.id, f.runId));
+  return { card: card!, cardKey };
+}
+
+async function endRunA(f: Awaited<ReturnType<typeof seedLiveChat>>) {
+  await db.update(runs).set({ status: "succeeded", finishedAt: new Date() }).where(eq(runs.id, f.runId));
+  await db.update(issues).set({ executionRunId: null, conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+  await db.update(agents).set({ status: "idle" }).where(eq(agents.id, f.agentId));
+}
+
+async function answerThroughRoute(f: Awaited<ReturnType<typeof seedLiveChat>>, cardId: string) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = { type: "board", userId: f.userId, source: "local_implicit", isInstanceAdmin: true };
+    next();
+  });
+  app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), `steered-message-${f.companyId}`)))));
+  app.use(errorHandler);
+  const response = await request(app).post(`/api/issues/${f.issueId}/interactions/${cardId}/respond`).send(answerBody);
+  expect(response.status, JSON.stringify(response.body)).toBe(200);
+  return response.body;
+}
+
+async function answerWakeAndRun(f: Awaited<ReturnType<typeof seedLiveChat>>, cardId: string) {
+  const [answerWake] = await db.select().from(wakes).where(and(eq(wakes.companyId, f.companyId),
+    eq(wakes.idempotencyKey, `question-response:${cardId}`)));
+  const wakePayload = (answerWake?.payload ?? {}) as Record<string, unknown>;
+  const nested = (wakePayload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+  const [runB] = answerWake?.runId
+    ? await db.select().from(runs).where(eq(runs.id, answerWake.runId))
+    : answerWake ? await db.select().from(runs).where(and(eq(runs.companyId, f.companyId),
+        eq(runs.issueId, f.issueId), eq(runs.wakeupRequestId, answerWake.id))).limit(1) : [];
+  const context = (runB?.contextSnapshot ?? {}) as Record<string, unknown>;
+  const contextWakeIds = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [];
+  const contextWakeCommentId = (context.wakeCommentId ?? null) as string | null;
+  const payloadWakeIds = Array.isArray(wakePayload.wakeCommentIds) ? wakePayload.wakeCommentIds : [];
+  const payloadWakeCommentId = (wakePayload.wakeCommentId ?? null) as string | null;
+  const nestedWakeIds = Array.isArray(nested.wakeCommentIds) ? nested.wakeCommentIds : [];
+  const nestedWakeCommentId = (nested.wakeCommentId ?? null) as string | null;
+  return { answerWake, wakePayload, runB, context, contextWakeIds, contextWakeCommentId,
+    payloadWakeIds, payloadWakeCommentId, nestedWakeIds, nestedWakeCommentId };
+}
+
+describe("a message steered into the live run is not the next run's wake comment", () => {
+  it("the card's answer starts the next run without re-waking the steered message", async () => {
+    const f = await seedLiveChat("STEER");
+    const message = "Please use the blue folder";
+    await f.append("turn.started", { turnId: "turn-1" });
+    const { messageId, wake: messageWake } = await postPersonMessage(f, message, f.at(30_000));
+
+    // Run A's recorded steer outcome, in order: M's wake is spent, acknowledged for turn-1, and read as the user message.
+    await db.update(wakes).set({ status: "cancelled", finishedAt: f.at(30_500) }).where(eq(wakes.id, messageWake.id));
+    const [afterTurnStart] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    await db.update(runs).set({ resultJson: {
+      queuedSteeringAcknowledgements: { [messageId]: { status: "acknowledged", queueId: messageWake.id,
+        turnId: "turn-1", acknowledgedAt: f.at(30_500).toISOString(), afterEventSeq: afterTurnStart!.nextEventSeq - 1 } },
+    } }).where(eq(runs.id, f.runId));
+    await f.append("item.started", { itemId: `turn-1:input:${messageId}`, payload: { kind: "userMessage" } });
+    await f.append("item.started", { itemId: "call-ask", payload: { kind: "dynamicToolCall" } });
+
+    // The card is run A's own, made after the model read the steered message; its source is that message.
+    const sourceCommentId = await nativeQuestionSourceCommentId(db, { companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: f.runId });
+    expect(sourceCommentId).toBe(messageId);
+    const { card } = await askCard(f, sourceCommentId);
+
+    await endRunA(f);
+    const answered = await answerThroughRoute(f, card.id);
+    expect(answered).toMatchObject({ id: card.id, status: "answered" });
+    const a = await answerWakeAndRun(f, card.id);
+    process.stdout.write(`ANSWER_STARTED_B ${JSON.stringify({ wakeId: a.answerWake?.id ?? null, runB: a.runB?.id ?? null,
+      wakeCommentId: a.contextWakeCommentId, wakeCommentIds: a.contextWakeIds, payloadWakeCommentId: a.payloadWakeCommentId,
+      payloadWakeCommentIds: a.payloadWakeIds, nestedWakeCommentId: a.nestedWakeCommentId, nestedWakeIds: a.nestedWakeIds,
+      interactionId: a.context.interactionId ?? null, interactionStatus: a.context.interactionStatus ?? null })}\n`);
+
+    expect(a.answerWake).toBeTruthy();
+    expect(a.runB).toBeTruthy();
+    // The next run's wake comment is not M, and M is not in its fresh input; the card's answer is its input.
+    expect({
+      contextWakeCommentIdIsM: a.contextWakeCommentId === messageId,
+      contextWakeIdsHaveM: a.contextWakeIds.includes(messageId),
+      payloadWakeCommentIdIsM: a.payloadWakeCommentId === messageId,
+      payloadWakeIdsHaveM: a.payloadWakeIds.includes(messageId),
+      nestedWakeCommentIdIsM: a.nestedWakeCommentId === messageId,
+      nestedWakeIdsHaveM: a.nestedWakeIds.includes(messageId),
+      payloadInteractionId: a.wakePayload.interactionId ?? null,
+      interactionId: a.context.interactionId ?? null,
+      interactionStatus: a.context.interactionStatus ?? null,
+    }).toEqual({
+      contextWakeCommentIdIsM: false, contextWakeIdsHaveM: false,
+      payloadWakeCommentIdIsM: false, payloadWakeIdsHaveM: false,
+      nestedWakeCommentIdIsM: false, nestedWakeIdsHaveM: false,
+      payloadInteractionId: card.id, interactionId: card.id, interactionStatus: "answered",
+    });
+  }, 90_000);
+
+  it("control: without a steer, a message posted after the run ended stays fresh input", async () => {
+    const f = await seedLiveChat("NOSTEER");
+    await f.append("turn.started", { turnId: "turn-1" });
+    await f.append("item.started", { itemId: "call-ask", payload: { kind: "dynamicToolCall" } });
+    const sourceCommentId = await nativeQuestionSourceCommentId(db, { companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: f.runId });
+    const { card } = await askCard(f, sourceCommentId);
+
+    await endRunA(f);
+    const { messageId, wake: messageWake } = await postPersonMessage(f, "Now finish the draft", new Date());
+
+    const answered = await answerThroughRoute(f, card.id);
+    expect(answered).toMatchObject({ id: card.id, status: "answered" });
+    const a = await answerWakeAndRun(f, card.id);
+    const [steeredRun] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    const ack = ((steeredRun!.resultJson ?? {}) as Record<string, unknown>).queuedSteeringAcknowledgements;
+    const mItems = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, f.runId),
+      eq(heartbeatRunEvents.eventType, "item.started")));
+    const hasUserMessageForM = mItems.some((event) => {
+      const itemId = ((event.payload as Record<string, unknown>)?.prpEvent as Record<string, unknown> | undefined)?.itemId;
+      return itemId === `turn-1:input:${messageId}`;
+    });
+    const controlRuns = await db.select().from(runs).where(and(eq(runs.companyId, f.companyId), eq(runs.issueId, f.issueId)));
+    const mRun = controlRuns.find((run) => {
+      if (run.id === f.runId) return false;
+      const context = (run.contextSnapshot ?? {}) as Record<string, unknown>;
+      const ids = Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds : [];
+      return context.wakeCommentId === messageId || ids.includes(messageId);
+    });
+    const [mWake] = await db.select().from(wakes).where(eq(wakes.id, messageWake.id));
+    const mWakePayload = (mWake?.payload ?? {}) as Record<string, unknown>;
+    const mWakeIds = Array.isArray(mWakePayload.wakeCommentIds) ? mWakePayload.wakeCommentIds : [];
+    const mInBWakeIds = a.contextWakeIds.includes(messageId) || a.payloadWakeIds.includes(messageId);
+    const mOwnPendingWake = mWake?.status === "deferred_issue_execution" &&
+      (mWakePayload.wakeCommentId === messageId || mWakeIds.includes(messageId));
+    const mRunContext = (mRun?.contextSnapshot ?? {}) as Record<string, unknown>;
+    const mRunWakeIds = Array.isArray(mRunContext.wakeCommentIds) ? mRunContext.wakeCommentIds : [];
+    process.stdout.write(`CONTROL_NO_STEER ${JSON.stringify({ cardId: card.id, messageId, wakeId: a.answerWake?.id ?? null,
+      answerWakeStatus: a.answerWake?.status ?? null, runB: a.runB?.id ?? null, wakeCommentId: a.contextWakeCommentId,
+      wakeCommentIds: a.contextWakeIds, payloadWakeCommentIds: a.payloadWakeIds,
+      payloadInteractionId: a.wakePayload.interactionId ?? null, mInBWakeIds, mOwnPendingWake,
+      mOwnRunId: mRun?.id ?? null, mOwnRunStatus: mRun?.status ?? null, mOwnRunWakeCommentId: mRunContext.wakeCommentId ?? null,
+      mOwnRunWakeIds: mRunWakeIds, mWakeStatus: mWake?.status ?? null, mWakeCommentId: mWakePayload.wakeCommentId ?? null,
+      mWakeCommentIds: mWakeIds, ack: ack ?? null, hasUserMessageForM })}\n`);
+
+    expect(a.answerWake).toBeTruthy();
+    expect(ack ?? null).toBeNull();
+    expect(hasUserMessageForM).toBe(false);
+    expect(a.wakePayload.interactionId).toBe(card.id);
+    if (a.runB) expect(a.context.interactionId).toBe(card.id);
+    expect(mInBWakeIds || mOwnPendingWake || Boolean(mRun)).toBe(true);
+  }, 90_000);
+});
