@@ -400,9 +400,10 @@ export function arbitrateNativeStatus(input: {
     effects: [{ kind: "release_checkout" }],
   };
   if (input.providerPolicyRefused && input.terminalState === "failed") {
-    // Never repeat the refused prompt or replace an existing block.
+    // Never repeat the refused prompt, replace an existing block, or take a task out of review.
     const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
-    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog";
+    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog"
+      || input.priorIssueStatus === "in_review";
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: preserve ? "preserve" : "blocked",
