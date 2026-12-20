@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, approvals, authUsers, companies, completionContracts, createDb, heartbeatRuns,
+import { activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, completionContracts, createDb, heartbeatRuns,
   issueApprovals, issueComments, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { PrpEvent, PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
@@ -35,7 +35,8 @@ describe("Board answer after interrupted preparation", () => {
   async function attempt(scenario: string, final = answer) {
     const issueId = randomUUID(), contractId = randomUUID(), sessionId = randomUUID(), runnerId = randomUUID();
     const commentId = randomUUID();
-    await db.insert(issues).values({ id: issueId, companyId, title: "Report", status: "in_progress", assigneeAgentId: agentId });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Report", status: "in_progress", assigneeAgentId: agentId,
+      hiddenAt: scenario === "hidden" ? new Date() : null });
     await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
       schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "standalone-v1", risk: "low",
       completionAuthority: "agent_claim_policy", incompleteCriteriaPolicy: "preserve_non_terminal",
@@ -103,7 +104,8 @@ describe("Board answer after interrupted preparation", () => {
       sourceSeq: seq, sourceEventId: `${runId}:${seq}`, runId, normalizedSessionId: sessionId, turnId: "turn-1",
       priority: 0, emittedAt: new Date().toISOString(), eventType, payload });
     await port.appendEvent(event(1, "run.result.proposed", { ...result }));
-    if (scenario !== "no final") await port.appendEvent({ ...event(2, "item.completed", { kind: "agentMessage", channel: "final",
+    if (scenario !== "no final") await port.appendEvent({ ...event(2, "item.completed", { kind: "agentMessage",
+      channel: scenario === "commentary" ? "progress" : "final",
       text: scenario === "structured only" ? JSON.stringify(result) : final }),
       ...(scenario === "wrong turn" ? { turnId: "other-turn" } : {}) });
     await port.completeRun({ turnId: "turn-1", result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: "yielded" }, callerResultId: `${runId}:result` });
@@ -112,7 +114,14 @@ describe("Board answer after interrupted preparation", () => {
     return { runId, issueId, commentId };
   }
 
+  const before = "```python\nif ready:\n    prepare()\nsend()\n```";
+  const corrected = "```python\nif ready:\n    prepare()\n    send()\n```";
   it.each([
+    ["direct", before, corrected, false],
+    ["retry", before, corrected, false],
+    ["retry", corrected.replaceAll("\n", "  \r\n"), corrected, true],
+    ["retry", before.replaceAll("```", "~~~"), corrected.replaceAll("```", "~~~"), false],
+    ["direct", "    if ready:\n        prepare()\n    send()", "    if ready:\n        prepare()\n        send()", false],
     ["retry", "Ready.\n", "Ready.", true],
     ["direct", "Ready.\n", "Ready.", true],
     ["retry", "\r\n  Report:  \r\n\tReady. \r\n", "Report:\nReady.", true],
@@ -129,6 +138,37 @@ describe("Board answer after interrupted preparation", () => {
       const replies = await db.select().from(issueComments).where(eq(issueComments.createdByRunId, runId));
       expect(replies.find(row => row.id === original.id)?.body).toBe(posted);
       expect(replies.map(row => row.body).sort()).toEqual(same ? [posted] : [posted, final].sort());
+    }
+  });
+
+  it.each(["direct", "retry", "hidden", "commentary", "external"])("keeps the answer on its own task and the wait with its original actor: %s", async scenario => {
+    const label = `Report ${randomUUID()}`;
+    const { runId, issueId } = await attempt(scenario, `${label}: TOKEN=ab`);
+    const direct = scenario === "direct";
+    const publish = direct || scenario === "retry";
+    let firstReplyId: string | undefined;
+    for (let pass = 0; pass < 2; pass++) {
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      await recoverCommittedNativeChatResponse(db, { companyId, issueId, runId });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, runId));
+      expect(wake).toMatchObject({ source: "automation", requestedByActorType: direct ? "user" : "system", requestedByActorId: direct ? userId : null });
+      const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+      expect(decision?.reasonCode).toBe(direct ? "board_response_waiting" : "response_wake_waiting_for_input");
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(task).toMatchObject({ assigneeAgentId: agentId, status: "in_progress", visibility: "open" });
+      expect(Boolean(task?.hiddenAt)).toBe(scenario === "hidden");
+      const activity = await db.select().from(activityLog).where(eq(activityLog.companyId, companyId));
+      expect(activity.some(row => row.runId === runId)).toBe(true);
+      expect(JSON.stringify(activity)).not.toContain(label);
+      const replies = await db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId),
+        sql`(${issueComments.createdByRunId} = ${runId} or ${issueComments.body} like ${`%${label}%`})`));
+      expect.soft(replies).toHaveLength(publish ? 1 : 0);
+      if (publish && replies.length) {
+        expect(replies[0]).toMatchObject({ companyId, issueId, createdByRunId: runId, authorType: "agent", authorAgentId: agentId,
+          authorUserId: null, onBehalfOfUserId: userId, body: `${label}: TOKEN=***REDACTED***` });
+        if (!pass) firstReplyId = replies[0]!.id;
+        else expect(replies[0]!.id).toBe(firstReplyId);
+      }
     }
   });
 
