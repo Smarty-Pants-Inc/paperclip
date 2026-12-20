@@ -138,7 +138,7 @@ const support = await getEmbeddedPostgresTestSupport();
       };
     };
     const want = { company: expected, pending: [], eligible: eligible.runs, undecided: undecided.runs, check: null };
-    // Without prepared statements, as a reference.
+    // The default client (no prepared-statement limits of its own), as a reference.
     expect(await reads(db)).toEqual(want);
     const pagedTexts = async () => (await candidateTexts()).filter(text => text.text.includes('"native_run_finalizations"."run_id" > $'));
     expect(await pagedTexts()).toEqual([]);
