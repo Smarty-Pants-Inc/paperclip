@@ -22,6 +22,7 @@ import {
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, cn, projectRouteRef } from "@/lib/utils";
+import { useQueryView } from "./QueryView";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -187,15 +188,17 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     enabled: !!companyId && !!userId,
     gcTime: 0,
   });
-  // Wait for the mark before drawing chat rows. If the read fails, use the same
-  // roster as an unset mark. This filter only affects sidebar navigation.
-  const markedIds = principals.isError ? null : principals.data?.agentIds;
+  const filterView = useQueryView(principals);
+  const markedIds = filterView.data?.agentIds;
+  const filterFailed = filterView.kind === "error";
   const chatAgents = useMemo(() => {
-    if (markedIds === undefined) return NO_AGENTS;
+    // Keep the last successful filter across refresh failures. Only a failed
+    // initial read falls back to the ordinary roster; pending rows must not flash.
+    if (markedIds === undefined) return filterFailed ? agentList : NO_AGENTS;
     if (markedIds === null) return agentList;
     const marked = new Set(markedIds);
     return agentList.filter(agent => marked.has(agent.id));
-  }, [agentList, markedIds]);
+  }, [agentList, markedIds, filterFailed]);
   const primaryAgentIdsShown = useMemo(() => new Set([
     ...(ownPrimaryAgentId ? [ownPrimaryAgentId] : []),
     ...(otherPrimaryAgents ?? []).map(entry => entry.agentId),
@@ -289,8 +292,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
         </Flyout>
       </div>
       </SidebarSection>
-      {principals.isError && <p role="alert" className="px-4 py-2 text-xs text-destructive">
-        Couldn't load the chat filter. <button type="button" className="underline" disabled={principals.isFetching} onClick={() => void principals.refetch()}>Retry</button>
+      {filterFailed && <p role="alert" className="px-4 py-2 text-xs text-destructive">
+        Couldn't load the chat filter. <button type="button" className="underline" disabled={filterView.isFetching} onClick={filterView.retry}>Retry</button>
       </p>}
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
