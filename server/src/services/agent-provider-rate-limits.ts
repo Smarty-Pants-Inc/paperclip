@@ -14,6 +14,8 @@ import { publishLiveEvent } from "./live-events.js";
 
 /** Per-window observation times, stored beside the snapshot in runtime state. */
 const PROVIDER_RATE_LIMITS_WINDOW_OBSERVED_AT_STATE_KEY = "providerRateLimitsWindowObservedAt";
+/** Optional notice detail carrying each window's actual observation time. */
+const PROVIDER_RATE_LIMITS_OBSERVED_AT_DETAIL = "rateLimitsObservedAt";
 
 interface ProviderRateLimitsWindowObservedAt {
   provider: ProviderRateLimitProvider;
@@ -46,6 +48,41 @@ function fallbackWindowObservationOrder(
 }
 
 /**
+ * Read the optional per-window observation times a new Runner attaches to its
+ * notice. Old notices without it (or a mismatched provider) return null, so
+ * their windows keep using the snapshot's own observation time as before.
+ */
+function windowObservationFromNotice(
+  eventType: string,
+  payload: Record<string, unknown>,
+  snapshot: ProviderRateLimitSnapshot,
+): Map<string, string> | null {
+  if (eventType !== "provider.notice.recorded") return null;
+  if (payload.schema !== "paperclip.provider.notice.v1" || payload.category !== "provider.rate_limits") return null;
+  const details = Array.isArray(payload.details) ? payload.details : [];
+  const detail = details
+    .map((entry) => (entry !== null && typeof entry === "object" && !Array.isArray(entry)
+      ? entry as Record<string, unknown>
+      : null))
+    .find((entry) => entry?.name === PROVIDER_RATE_LIMITS_OBSERVED_AT_DETAIL);
+  if (typeof detail?.value !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(detail.value);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const raw = parsed as Record<string, unknown>;
+    if (raw.provider !== snapshot.provider) return null;
+    if (raw.windows === null || typeof raw.windows !== "object" || Array.isArray(raw.windows)) return null;
+    const observations = new Map<string, string>();
+    for (const [id, value] of Object.entries(raw.windows as Record<string, unknown>)) {
+      if (typeof value === "string" && Number.isFinite(Date.parse(value))) observations.set(id, value);
+    }
+    return observations;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * Merge snapshots in per-window observation order. A late report for one
  * window updates only that window when it is newer than the stored report for
  * that window, while the newest snapshot still owns credits, rejection
@@ -55,11 +92,13 @@ function mergeProviderRateLimitsByWindow(
   stored: ProviderRateLimitSnapshot | null,
   storedOrder: Map<string, string>,
   next: ProviderRateLimitSnapshot,
+  reportedOrder: Map<string, string> | null,
 ): { snapshot: ProviderRateLimitSnapshot; observations: Map<string, string> } {
+  const reportedAt = (windowId: string): string => reportedOrder?.get(windowId) ?? next.observedAt;
   if (!stored || stored.provider !== next.provider) {
     return {
       snapshot: next,
-      observations: new Map(next.windows.map((window) => [window.id, next.observedAt])),
+      observations: new Map(next.windows.map((window) => [window.id, reportedAt(window.id)])),
     };
   }
   const storedAt = Date.parse(stored.observedAt);
@@ -70,10 +109,11 @@ function mergeProviderRateLimitsByWindow(
   }
   const acceptedWindows: ProviderRateLimitWindow[] = [];
   for (const window of next.windows) {
+    const observedAt = reportedAt(window.id);
     const priorObservedAt = observations.get(window.id);
-    if (priorObservedAt !== undefined && nextAt < Date.parse(priorObservedAt)) continue;
+    if (priorObservedAt !== undefined && Date.parse(observedAt) < Date.parse(priorObservedAt)) continue;
     acceptedWindows.push(window);
-    observations.set(window.id, next.observedAt);
+    observations.set(window.id, observedAt);
   }
   const nextIsNewer = nextAt >= storedAt;
   // Let the shared merge own sparse fields, metadata fallback and the
@@ -159,7 +199,8 @@ export async function recordAgentProviderRateLimits(
       ? readWindowObservationOrder(existing.stateJson, stored)
       : null;
     const storedOrder = persistedOrder ?? (stored ? fallbackWindowObservationOrder(stored) : new Map());
-    const { snapshot: merged, observations } = mergeProviderRateLimitsByWindow(stored, storedOrder, next);
+    const reportedOrder = windowObservationFromNotice(event.eventType, event.payload, next);
+    const { snapshot: merged, observations } = mergeProviderRateLimitsByWindow(stored, storedOrder, next, reportedOrder);
     const snapshotUnchanged = stored !== null && JSON.stringify(stored) === JSON.stringify(merged);
     if (snapshotUnchanged && sameWindowObservationOrder(storedOrder, merged, observations)) return false;
     const windowObservedAt: ProviderRateLimitsWindowObservedAt = {

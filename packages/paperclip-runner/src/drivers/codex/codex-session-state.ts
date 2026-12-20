@@ -152,6 +152,8 @@ export abstract class CodexSessionState {
   compactionContext: { preTokens: number | null; postTokens: number | null } | null = null;
   /** Latest account rate-limit snapshot, merged across sparse updates. */
   rateLimits: ProviderRateLimitSnapshot | null = null;
+  /** When each window in `rateLimits` was last actually reported by the provider. */
+  rateLimitWindowObservedAt: Record<string, string> = {};
   rateLimitNoticeSequence = 0;
   result: PrpStructuredRunResult | null = null;
   resultFingerprint: string | null = null;
