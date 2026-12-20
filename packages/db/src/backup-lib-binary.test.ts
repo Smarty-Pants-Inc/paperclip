@@ -22,8 +22,6 @@ vi.mock("postgres", () => ({
     };
     return Object.assign(sql, {
       end: transport.end,
-      // The backup reads every table inside one transaction; this transport runs it on itself.
-      begin: (_options: string, run: (transaction: typeof sql) => unknown) => run(sql),
       unsafe: (query: string) => query.startsWith("SELECT count(*)") ? Promise.resolve([{ n: transport.rows.length }])
         : query.startsWith("SELECT ") && query.includes('FROM "public"."binary_fixture"')
           ? { values: () => ({ cursor: async function* () { transport.projection = query; yield transport.rows; } }) }

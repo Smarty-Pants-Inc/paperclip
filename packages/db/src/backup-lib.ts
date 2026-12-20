@@ -597,9 +597,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
     await sql`SELECT 1`;
     // Every table is read in one snapshot, as pg_dump reads it: rows that one transaction wrote to several tables,
-    // and rows that triggers keep in step with others, are copied as of the same moment. sql.begin holds one
-    // connection for the whole transaction, and the COPY reads below run on it too.
-    await sql.begin("isolation level repeatable read read only", async (sql) => {
+    // and rows that triggers keep in step with others, are copied as of the same moment. The client has one
+    // connection and no connection lifetime, so BEGIN, every read below (the COPY reads included) and COMMIT run on
+    // that one session. If the driver ever replaced it, later reads would run outside the snapshot: the backup reads
+    // its session's process id before BEGIN and again before COMMIT, and fails if they differ.
+    const sessionProcessId = async () => (await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]?.pid;
+    const snapshotSession = await sessionProcessId();
+    await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    await (async () => {
 
       const emit = (line: string) => writer.emit(line);
       const emitStatement = (statement: string) => {
@@ -1069,7 +1074,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
 
       emitStatement("COMMIT;");
       emit("");
-    });
+    })();
+    if ((await sessionProcessId()) !== snapshotSession) {
+      throw new Error("The backup's database session changed while it read, so its tables were not read in one snapshot");
+    }
+    await sql.unsafe("COMMIT");
 
     await writer.close();
 
