@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
+import { activityLog, agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns, issueRelations,
   agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { createFreshIssueRunAdmission } from "../modules/wake-queue/application/fresh-issue-run.js";
 import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
@@ -453,7 +453,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ status: "coalesced", runId: retries[0]!.id }]);
   });
 
-  async function pendingCap(label: string, orphaned = false, projectLater = false) {
+  async function pendingCap(label: string, orphaned = false, projectLater = false, completedPrerequisite?: string) {
     const worker = randomUUID();
     await db.insert(agents).values({ id: worker, companyId, name: `Worker ${label}`, status: "active",
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
@@ -461,6 +461,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const { issueId, runId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after", claimPolicy: true,
       disconnectAfterCommit: orphaned, projectLater, beforeFinish: async (task, source) => {
         await db.update(issues).set({ checkoutRunId: source }).where(eq(issues.id, task));
+        if (completedPrerequisite) {
+          await db.insert(issues).values({ id: completedPrerequisite, companyId, title: "Source notes", status: "done",
+            completedAt: new Date(Date.now() - 12_000_000) });
+          await db.insert(issueRelations).values({ companyId, issueId: completedPrerequisite, relatedIssueId: task, type: "blocks" });
+        }
       } }, worker);
     const cap = retries[0]!;
     const routes = capWakeRoutes(db, companyId, worker, userId);
@@ -1022,6 +1027,45 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect.soft((await wakes()).filter(w => w.runId !== runId && w.runId !== cap?.id).map(w => w.reason)).toEqual([]);
     expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
       unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction }, executionRunId: null, checkoutRunId: null }]);
+  });
+
+  it.each(["already done", "completed again"])("dependency backstop respects the original native self-block: %s", async order => {
+    const prerequisite = randomUUID(), later = order === "completed again";
+    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(order, false, later, prerequisite);
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    if (later) {
+      // Reopened and completed after the decision, while its run was still settling.
+      await db.update(issues).set({ status: "in_progress", completedAt: null }).where(eq(issues.id, prerequisite));
+      await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, prerequisite));
+      if (cap) expect(await due()).toMatchObject({ outcome: "gate_suppressed" });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    }
+    await release(runId);
+    if (cap && !later) {
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      await db.update(issues).set({ createdByUserId: null, createdByAgentId: agentId }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 7_300_000), finishedAt: new Date(Date.now() - 7_200_000) })
+        .where(eq(heartbeatRuns.id, runId));
+      expect(await passOverAndSweep(worker, issueId, cap.id)).toBe("enqueue_refused");
+    }
+    const [blocked] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(blocked).toMatchObject({ status: "blocked", assigneeAgentId: worker, executionRunId: null, checkoutRunId: null,
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+    expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeGreaterThanOrEqual(decision!.createdAt.getTime());
+    expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeLessThanOrEqual(decision!.appliedAt!.getTime());
+    expect.soft(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId),
+      eq(activityLog.action, "issue.updated")))).toMatchObject([{ entityType: "issue", actorType: "system", actorId: "native-status-committer",
+      agentId: null, runId, details: { source: "native_status_decision", assessmentId: decision!.assessmentId, decisionId: decision!.id,
+        fromStatus: "in_progress", toStatus: "blocked", reasonCode: "native_agent_blocker_needs_person", effectCount: 2 } }]);
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    const check = () => heartbeat.reconcileResolvedDependencyWakes({ companyId, issueId });
+    expect.soft(await check()).toMatchObject({ selfBlockedSkipped: later ? 0 : 1, healed: later ? 1 : 0 });
+    expect.soft((await check()).healed).toBe(0);
+    const expected = later ? ["issue_blockers_resolved"] : [];
+    expect.soft((await wakes()).filter(w => w.runId !== cap?.id && w.runId !== runId).map(w => w.reason)).toEqual(expected);
+    expect.soft((await runs()).filter(r => r.id !== cap?.id && r.id !== runId).map(r => r.contextSnapshot?.wakeReason)).toEqual(expected);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
+      status: "blocked", unblockDescriptor: blocked!.unblockDescriptor, blockedTransitionAt: blocked!.blockedTransitionAt }]);
   });
 
   it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
