@@ -1,6 +1,6 @@
 ---
-description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, and the instance-admin server metrics snapshot; these grant no authority, and a new exception must be added to this list.
-globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts"
+description: The known instance-wide data is announcement dismissals, the announcement publication-ID registry, personal workspace presentation preferences, the per-user sidebar company order, the instance-admin server metrics snapshot, the instance-admin kept-storage count and the kept-storage limit's admission check; these grant no authority, and a new exception must be added to this list.
+globs: "packages/db/src/schema/announcement_dismissals.ts,packages/shared/src/announcements.ts,server/src/routes/announcements.ts,server/src/services/announcements.ts,server/src/services/announcement-feed.ts,packages/db/src/schema/user_workspace_preferences.ts,packages/shared/src/workspace-preferences.ts,server/src/routes/workspace-preferences.ts,server/src/services/workspace-preferences.ts,packages/db/src/schema/user_sidebar_preferences.ts,packages/shared/src/types/sidebar-preferences.ts,server/src/routes/sidebar-preferences.ts,server/src/services/sidebar-preferences.ts,server/src/routes/instance-server-metrics.ts,server/src/services/server-metrics.ts,server/src/services/tool-access/connections/kept-storage.ts"
 alwaysApply: false
 ---
 
@@ -44,6 +44,17 @@ company scope here.
   instance's storage budget and most kept rows belong to companies already
   deleted. Only an instance admin can read it; it returns kinds, counts, bytes
   and timestamps only: no object keys, names or IDs. It changes nothing.
+- **The kept-storage limit's admission check** (`kept-storage.ts`:
+  `refuseOverKeptStorageLimit` and `reserveCompanyDeletionKeptStorage`) runs
+  inside a company's own task removal, attachment removal or company deletion
+  and reads two instance-wide sums: the bytes of kept queue rows and the bytes
+  reserved by company deletions. Company scope does not fit, because the limit
+  bounds one instance's storage, whichever companies the bytes came from. The
+  sums are read in the request's transaction under one advisory lock and never
+  returned: a refusal names only what the caller's own action would add (its
+  bytes, objects and action), never the instance's totals, its limit or any
+  other company's figures. What a caller can learn is only that the instance is
+  too full for that addition. It writes nothing of another company.
 
 ## Requirements
 

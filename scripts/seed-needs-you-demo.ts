@@ -229,7 +229,9 @@ async function teardown(db: Db) {
     await releaseCompanyDeletionClaim(db, ids, claimId);
   } catch (error) {
     if (!failure) throw error;
-    console.error("[seed] releasing the reseed's claim failed too:", error);
+    // Only the error's kind and database code: its message or stack could carry a connection string.
+    const code = (error as { code?: unknown }).code;
+    console.error(`[seed] releasing the reseed's claim failed too (${error instanceof Error ? error.name : typeof error}${typeof code === "string" ? `, ${code}` : ""})`);
   }
   if (failure) throw failure;
 

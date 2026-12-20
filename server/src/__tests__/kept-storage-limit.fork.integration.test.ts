@@ -229,7 +229,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
   it("is read by an instance admin only: an agent's key is refused", async () => {
     const { agent } = await company();
     const key = await server.api("POST", `/agents/${agent.id}/keys`, { name: "kept storage" });
-    expect(key.status, JSON.stringify(key.body)).toBe(201);
+    // The created key's body holds the key itself: the message names the status only, never the body.
+    expect(key.status, `creating an agent key answered ${key.status}`).toBe(201);
     const read = await server.api("GET", "/instance/kept-storage", undefined, { authorization: `Bearer ${key.body.token}` });
     expect(read.status, JSON.stringify(read.body)).toBe(403);
   });
@@ -649,6 +650,10 @@ describe("what is kept while connection content deletion is off, and its limit, 
       closed,
       ended: () => ended,
       output: () => output,
+      /** The end of the output for a failure message, with any credential in a connection string or bearer header masked. */
+      tail: () => output.slice(-3000)
+        .replace(/(postgres(?:ql)?:\/\/)[^\s/@]*@/gi, "$1***@")
+        .replace(/(bearer\s+)\S+/gi, "$1***"),
       async stop() { if (ended === undefined) { child.kill("SIGKILL"); await closed; } },
     };
   }
@@ -665,7 +670,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
     for (;;) {
       if (await done()) return "done" as const;
       if (reseed.ended() !== undefined) return "exited" as const;
-      if (Date.now() > deadline) throw new Error(`Not reached by the deadline: ${what}\n${reseed.output().slice(-3000)}`);
+      if (Date.now() > deadline) throw new Error(`Not reached by the deadline: ${what}\n${reseed.tail()}`);
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
   }
@@ -723,8 +728,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
       reseed = startDemoReseed();
       const bArchived = async () => (await db.select().from(companies).where(eq(companies.id, b.companyId)))[0]?.status === "archived";
       const outcome = await untilDoneOrExited(reseed, bArchived, "the demo reseed answering or archiving B");
-      expect(outcome, `the reseed archived B: its batch claim was admitted\n${reseed.output().slice(-3000)}`).toBe("exited");
-      expect(reseed.ended(), reseed.output().slice(-3000)).toEqual({ code: 1, signal: null });
+      expect(outcome, `the reseed archived B: its batch claim was admitted\n${reseed.tail()}`).toBe("exited");
+      expect(reseed.ended(), reseed.tail()).toEqual({ code: 1, signal: null });
       expect(reseed.output()).toContain("Deleting this company was refused, and nothing was deleted");
       expect((await db.select().from(companies).where(eq(companies.id, b.companyId)))[0]?.status).toBe("active");
       expect(await exists(savedB.objectKey)).toBe(true);
@@ -773,7 +778,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
           when (new.company_id = '${y.companyId}') execute function ${fail}();`));
 
       reseed = startDemoReseed();
-      expect(await reseed.closed, reseed.output().slice(-3000)).toEqual({ code: 1, signal: null });
+      expect(await reseed.closed, reseed.tail()).toEqual({ code: 1, signal: null });
       expect(reseed.output()).toContain("fixture: teardown stopped");
       const xRow = (await db.select().from(companies).where(eq(companies.id, x.companyId)))[0];
       const xRemoved = xRow === undefined;
@@ -827,7 +832,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       // The reseed goes on to seed a new demo company once its removals are over; D's removal is what is checked here.
       const dGone = async () => (await db.select().from(companies).where(eq(companies.id, d.companyId))).length === 0;
       const outcome = await untilDoneOrExited(reseed, dGone, "the demo reseed removing D");
-      expect(outcome, `the reseed ended before removing D\n${reseed.output().slice(-3000)}`).toBe("done");
+      expect(outcome, `the reseed ended before removing D\n${reseed.tail()}`).toBe("done");
       expect(reseed.output()).not.toContain("Deleting this company was refused");
       expect(await keptQueued(d.companyId)).toEqual([{ kind: "saved_response", objectKey: savedD.objectKey, byteSize: 10 }]);
       expect(await exists(savedD.objectKey)).toBe(true);
