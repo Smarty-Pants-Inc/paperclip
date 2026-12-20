@@ -26,7 +26,7 @@ import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { GIT_STATE_RESTORED_KEY, GIT_STATE_RESTORED_TEXT } from "./git-state-restore.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { proveRunProcessGone } from "./run-process-owner.js";
-import { getExecutionBlocker, hasPendingRunCleanup } from "./execution-blocker.js";
+import { getExecutionBlocker, hasPendingRunCleanup, pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
@@ -51,7 +51,7 @@ import {
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
   failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
-  lateReplayWait, liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
+  lateReplayWait, liveDispositionHoldSql, recentInterruptionSourceSql, replayAttemptSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
 
 export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, FRESH_CONTINUATION_CHECK_KEY,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON, freshContinuationCheckDue, heldExecutionWhere,
@@ -715,14 +715,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (a) Something already follows this run: a newer run of the task, a linked
   // replacement, or an operator's continuation.
-  const [newer, another] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const laterRuns = tx.select({ id: heartbeatRuns.id, kind: replayAttemptSql("heartbeat_runs") }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    or(sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
-      held ? sql`${heartbeatRuns.startedAt} is not null and ${heartbeatRuns.usageJson} is not null` : undefined),
+    sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(held ? 2 : 1);
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`)));
+  const later = await (held ? laterRuns : laterRuns.limit(1));
+  const newer = later.length > 0;
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.
@@ -740,7 +741,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     && ((recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
       && recordedSuccessor.errorCode === "execution_reconciliation_required")
       || isPreDispatchResourceWait(recordedSuccessor)));
-  if (another || (newer && !held) || recordedSuccessorFollows
+  if (later.some(row => !held || row.kind === "successor") || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 
@@ -838,18 +839,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Stop, including a Stop whose final cancellation says 'unknown'.
     const { hasRequestedStopMark, isUnrequestedNativeCancellation } = await import("./explicit-native-continuation.js");
     if (hasRequestedStopMark(run)) return { kind: "person_owned", reason: "stopped_on_request" };
-    // A started attempt without the pre-provider proof, or one with usage,
-    // may have done work. A terminal system or unattributed cancellation
-    // permits only a question. A recorded Stop doesn't even ask.
+    // All remaining attempts must be terminal refusals. A real successor
+    // or a Stop wins over any number of ambiguous resource waits.
     if (newer) {
-      const [attempt] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.id, newer.id), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "cancelled"),
-        inArray(heartbeatRuns.errorCode, ["workspace_busy", "cancelled"]))).for("update", { skipLocked: true });
-      const cancellation = readRunCancellation(attempt?.resultJson);
-      const unattributed = attempt?.errorCode === "cancelled" && attempt.resultJson?.cancellation == null;
-      if (!attempt?.startedAt || !attempt.finishedAt || hasRequestedStopMark(attempt)
-        || (!unattributed && cancellation?.initiator.type !== "system") || (attempt.controllerLeaseExpiresAt && attempt.controllerLeaseExpiresAt > now)
-        || adapterExecutionControls.has(attempt.id) || await hasPendingRunCleanup(tx, companyId, attempt.id)) return { kind: "successor_exists" };
+      const ids = later.map(row => row.id);
+      const attempts = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        inArray(heartbeatRuns.id, ids), sql`${replayAttemptSql("heartbeat_runs")} = 'decision'`))
+        .orderBy(asc(heartbeatRuns.id)).for("update", { skipLocked: true });
+      if (attempts.length !== ids.length || (await pendingRunCleanupRunIds(tx, companyId, ids)).size)
+        return { kind: "exact_recovery_pending", reason: "execution_settling", retryAt: recheck };
+      for (const attempt of attempts) {
+        const cancellation = readRunCancellation(attempt.resultJson);
+        if (attempt.agentId !== run.agentId || hasRequestedStopMark(attempt)
+          || (attempt.resultJson?.cancellation != null && cancellation?.initiator.type !== "system")) return { kind: "successor_exists" };
+        if ((attempt.controllerLeaseExpiresAt && attempt.controllerLeaseExpiresAt > now) || adapterExecutionControls.has(attempt.id))
+          return { kind: "exact_recovery_pending", reason: "execution_settling", retryAt: recheck };
+      }
     }
     if (newer || saveRefused || personOwnedReason === "provider_tool_definition_invalid" || (personOwnedReason === "cancelled"
       && coordinator && isUnrequestedNativeCancellation(run, coordinator))) {

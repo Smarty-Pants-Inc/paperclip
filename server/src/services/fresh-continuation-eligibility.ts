@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
   type Db } from "@paperclipai/db";
-import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
+import { PRE_DISPATCH_RESOURCE_WAIT_SPECS, preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { PERMANENT_SOURCE_RETRY_CLASSES, UNVERIFIABLE_SOURCE_CODES } from "./system-recovery-state.js";
 import { RESTART_CLASS_FAILURE_CODES, SETUP_FAILURE_CODES, continuationCauseIsSystemOwnedSql, continuesAutomaticallySql,
@@ -101,6 +101,18 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   return { recent, personAsked };
 }
 
+/** One classification for discovery and the locked decision. A ledger can
+ * precede contention. It isn't proof of delivery or permission to replay. */
+export function replayAttemptSql(alias: HeartbeatRunSqlAlias) {
+  const r = sql.raw(alias);
+  return sql<"wait" | "decision" | "successor">`case
+    when ${endedBeforeStartingWorkSql(alias)} then 'wait'
+    when ${r}.result_json#>'{executionRecovery,providerWorkStarted}' = 'true'::jsonb then 'successor'
+    when ${r}.status = 'cancelled' and ${r}.started_at is not null and ${r}.finished_at is not null
+      and ${r}.error_code in (${sqlList(["cancelled", ...PRE_DISPATCH_RESOURCE_WAIT_SPECS.flatMap(spec => [...spec.errorCodes])])}) then 'decision'
+    else 'successor' end`;
+}
+
 /** A later request for this task met this exact no-replay veto. A skipped
  * automatic wake only identifies an outstanding obligation; it isn't input. */
 export function lateReplayWait() {
@@ -142,9 +154,7 @@ export function recentInterruptionSourceSql(now: Date) {
         or exists (select 1 from ${heartbeatRuns} held where held.company_id = refused.company_id
           and ${runOfTask("held", sql`${issueRecoveryActions.sourceIssueId}`)} and held.agent_id = refused.agent_id
           and (held.created_at, held.id) > (refused.created_at, refused.id)
-          and held.status = 'cancelled' and held.started_at is not null and held.finished_at is not null
-          and held.error_code in ('workspace_busy', 'cancelled')
-          and (held.usage_json is not null or not ${endedBeforeStartingWorkSql("held")}))))`;
+          and ${replayAttemptSql("held")} = 'decision')))`;
   return sql`(${recent} or ${personAsked} or (${lateReplayWait()} and ${terminalRefusal}))`;
 }
 
@@ -228,9 +238,7 @@ export function heldExecutionWhere(options: { includeActive?: boolean; checkLate
         and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
           and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
           and not ${endedBeforeStartingWorkSql("newer")}
-          ${options.checkLateRefusals ? sql`and not coalesce((newer.status = 'cancelled' and newer.finished_at is not null
-            and newer.started_at is not null and newer.error_code in ('workspace_busy', 'cancelled')
-            and ${lateReplayWait()}), false)` : sql``}
+          ${options.checkLateRefusals ? sql`and not coalesce((${replayAttemptSql("newer")} = 'decision' and ${lateReplayWait()}), false)` : sql``}
           and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
   )!;
 }
