@@ -33,15 +33,14 @@ export function SmartiesListingControl({ agent }: { agent: Pick<Agent, "id" | "c
   if (access.data?.source === "local_implicit") return null;
   if (!preference.data || preference.data.primaryAgentId !== agent.id) return null;
   const listed = change.isPending ? change.variables : preference.data.listed;
-  return <AgentPanel aria-label={SMARTIES_LISTING_LABEL} className="mb-3">
-    <div className="flex min-h-11 items-center justify-between gap-4 px-(--agent-detail-module-inset) py-3 text-sm">
-      <div className="space-y-1">
-        <div id={labelId} className="font-medium text-foreground">{SMARTIES_LISTING_LABEL}</div>
+  const failure = change.error ? describeError(change.error, { action: "save this setting" }) : null;
+  return <AgentPanel aria-label={SMARTIES_LISTING_LABEL} className="mb-(--agent-identity-panel-gap) gap-3 p-(--agent-identity-panel-gap)">
+    <div className="flex items-center justify-between gap-4 text-sm">
+      <div className="space-y-0.5">
+        <div id={labelId} className="font-semibold text-foreground">{SMARTIES_LISTING_LABEL}</div>
         <p id={descriptionId} className="text-xs text-muted-foreground">
-          {listed
-            ? "Other people and their Smarties see it in their SMARTIES list."
-            : "Hidden from other people's SMARTIES list. It still gets messages, and you still see it."}
-          {" "}Only you can change this.
+          When on, other people and their Smarties see it in their SMARTIES list.
+          When off, it still gets messages, and you still see it. Only you can change this.
         </p>
       </div>
       <ToggleSwitch
@@ -52,8 +51,8 @@ export function SmartiesListingControl({ agent }: { agent: Pick<Agent, "id" | "c
         onCheckedChange={next => change.mutate(next)}
       />
     </div>
-    {change.error ? <p role="alert" className="px-(--agent-detail-module-inset) pb-3 text-xs text-destructive">
-      {describeError(change.error).body}
+    {failure ? <p role="alert" className="text-xs text-destructive">
+      {failure.title}. {failure.body}
     </p> : null}
   </AgentPanel>;
 }

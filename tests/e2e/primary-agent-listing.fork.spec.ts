@@ -93,7 +93,8 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
     await expect(annSwitch).toHaveAttribute("aria-checked", "true");
     await annSwitch.click();
     await expect(annSwitch).toHaveAttribute("aria-checked", "false", { timeout: 20_000 });
-    await expect(a.page.getByText("Hidden from other people's SMARTIES list.")).toBeVisible();
+    // The panel says what "off" keeps, in both states.
+    await expect(a.page.getByText("When off, it still gets messages, and you still see it.")).toBeVisible();
 
     // Hidden: Bea's list no longer has it; Ann still has her own Smarty as hers, and still sees Bea's.
     await b.page.reload();

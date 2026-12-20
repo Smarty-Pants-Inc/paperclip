@@ -68,9 +68,9 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
     const hidden = await setListing(c.id, signedIn(c.id, "bea"), { listed: false }).expect(200);
     expect(hidden.body).toEqual({ companyId: c.id, userId: "bea", primaryAgentId: c.bea.id, initialized: true, listed: false });
     // Off the list for every other person; the others stay listed.
-    expect(await listedTo(c.id, "ann")).toEqual(expect.not.arrayContaining([c.bea.id]));
+    expect(await listedTo(c.id, "ann")).not.toContain(c.bea.id);
     expect(await listedTo(c.id, "ann")).toContain(c.cy.id);
-    expect(await listedTo(c.id, "cy")).toEqual(expect.not.arrayContaining([c.bea.id]));
+    expect(await listedTo(c.id, "cy")).not.toContain(c.bea.id);
     // Still the person's own: their own view keeps it, and nothing about who owns it changed.
     expect((await request(app(signedIn(c.id, "bea"))).get(`/api/companies/${c.id}/primary-agent/me`).expect(200)).body)
       .toMatchObject({ primaryAgentId: c.bea.id, listed: false });
@@ -112,7 +112,7 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
     const other = await company();
     await setListing(c.id, signedIn(other.id, "bea"), { listed: true }).expect(403);
     // Through all of that, Bea's Smarty stayed hidden.
-    expect(await listedTo(c.id, "ann")).toEqual(expect.not.arrayContaining([c.bea.id]));
+    expect(await listedTo(c.id, "ann")).not.toContain(c.bea.id);
     expect((await db.select().from(userCompanyPreferences).where(and(eq(userCompanyPreferences.companyId, c.id), eq(userCompanyPreferences.userId, "bea"))))[0]?.primaryAgentListed).toBe(false);
     // A Cloud workspace session of the person themself may set it.
     await setListing(c.id, signedIn(c.id, "bea", { source: "cloud_tenant" }), { listed: true }).expect(200);
@@ -133,8 +133,13 @@ if (!support.supported) console.warn(`Primary agent listing tests unavailable: $
     const next = await createAgentLifecycle(db).requestHire(c.id, { name: "Bea's next Smarty", adapterType: "process", status: "idle" }, { createdByUserId: "ann" });
     await request(app(signedIn(c.id, "ann", { isInstanceAdmin: true }))).put(`/api/companies/${c.id}/primary-agents/bea`).send({ primaryAgentId: next.id }).expect(200);
     const listed = await listedTo(c.id, "cy");
-    expect(listed).toEqual(expect.not.arrayContaining([next.id, c.bea.id]));
+    expect(listed).not.toContain(next.id);
+    expect(listed).not.toContain(c.bea.id);
     expect((await request(app(signedIn(c.id, "bea"))).get(`/api/companies/${c.id}/primary-agent/me`).expect(200)).body)
       .toMatchObject({ primaryAgentId: next.id, listed: false });
+    // Shown again, the new primary agent is the one listed: the check above is not true by accident.
+    await setListing(c.id, signedIn(c.id, "bea"), { listed: true }).expect(200);
+    expect(await listedTo(c.id, "cy")).toContain(next.id);
+    expect(await listedTo(c.id, "cy")).not.toContain(c.bea.id);
   });
 });

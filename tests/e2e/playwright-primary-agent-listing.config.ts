@@ -10,6 +10,8 @@ const webServer = Array.isArray(base.webServer) ? base.webServer[0]! : base.webS
 export default defineConfig({
   ...base,
   testMatch: "primary-agent-listing.fork.spec.ts",
+  // The default local_trusted config ignores this spec (it needs people who sign in); this config is its only runner.
+  testIgnore: [],
   workers: 1,
   fullyParallel: false,
   timeout: 240_000,
