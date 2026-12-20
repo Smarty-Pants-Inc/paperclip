@@ -318,6 +318,21 @@ export function hasCompanyAccess(req: Request, companyId: string): boolean {
   return (req.actor.companyIds ?? []).includes(companyId);
 }
 
+/** Active members, including viewers, may change their own navigation, not company data. */
+export function assertPersonalCompanyAccess(req: Request, companyId: string) {
+  // API keys keep the full company rules, including scoped-key restrictions.
+  if (req.actor.type === "board" && req.actor.source === "board_key") {
+    assertCompanyAccess(req, companyId);
+    return;
+  }
+  if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
+  if (req.actor.type === "board" && req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
+    && Array.isArray(req.actor.memberships)
+    && !req.actor.memberships.some((member) => member.companyId === companyId && member.status === "active")) {
+    throw forbidden("User does not have active company access");
+  }
+}
+
 /**
  * Preferred way to fetch a company-scoped resource by id inside a route
  * handler. Wraps the two-step pattern described on `hasCompanyAccess` so

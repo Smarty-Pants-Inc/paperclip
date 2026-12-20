@@ -19,7 +19,7 @@ import { runnerdStateHasNoProviderTurn, runnerdStateIsIncompleteBootstrap } from
 import { NATIVE_AGENT_DIRECTORY_BUSY_WAIT, NATIVE_RESUME_PREPARATION_FAILED, NATIVE_RETAINED_OWNER_WAIT } from "./native-recovery-wait-codes.js";
 import { NATIVE_SESSION_PROVIDER_EVENT_TYPES } from "./native-session-provider-events.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
-import { SAME_RUN_RESUME_DISPOSITION } from "./same-run-resume-disposition.js";
+import { currentSameRunResumeClaim } from "./same-run-resume-disposition.js";
 
 type Binding = { companyId: string; issueId: string; runId: string };
 export { nativeRunnerCheckpointError, type NativeRunnerCheckpointErrorCode };
@@ -363,7 +363,11 @@ async function runnerOriginatedWork(tx: CheckpointTransaction, owner: NativeRunn
 class SuccessorCoordinatorCreated extends Error {}
 
 async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
-  const coordinatorRow = (db: CheckpointTransaction) => db.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+  const coordinatorRow = (db: CheckpointTransaction) => db.select({
+    controllerBootId: nativeRunFinalizations.controllerBootId,
+    controllerGeneration: nativeRunFinalizations.controllerGeneration,
+    recoveryHistory: nativeRunFinalizations.recoveryHistory,
+  }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.runId, successorRunId), eq(nativeRunFinalizations.companyId, owner.companyId)));
   for (let pass = 0; ; pass++) {
     try {
@@ -383,7 +387,12 @@ async function lockSuccessorRows(tx: CheckpointTransaction, owner: NativeRunnerC
 async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: NativeRunnerCheckpointFenceOwner, successorRunId: string) {
   const { coordinator, run } = await lockSuccessorRows(tx, owner, successorRunId);
   if (!run) return [];
-  const resumeClaim = sql`${nativeRunFinalizations.recoveryHistory}->-1`;
+  // Restart recovery can observe the live claimant without replacing it. Look through
+  // only those observations, never through a later ownership decision.
+  const claim = coordinator?.controllerBootId ? currentSameRunResumeClaim(coordinator) : null;
+  const history = coordinator?.recoveryHistory ?? [];
+  const claimIndex = history.findLastIndex(entry => entry?.disposition !== "awaiting_evidence");
+  const claimWait = sql`${nativeRunFinalizations.recoveryHistory}->${claimIndex}::int->'evidence'->'waitingForOwner'`;
   const waitsOnlyForOwner = (waiting: SQL) => sql`(coalesce(${waiting}, 'null'::jsonb) = 'null'::jsonb
     or (${waiting}->>'runId' = ${owner.runId} and ${waiting}->>'controllerBootId' = ${owner.bootId}))`;
   const noProcess = and(isNull(heartbeatRuns.processPid), isNull(heartbeatRuns.processGroupId), isNull(heartbeatRuns.processStartedAt));
@@ -420,11 +429,12 @@ async function unstartedSuccessorOfOwner(tx: CheckpointTransaction, owner: Nativ
         isNull(nativeRunFinalizations.leaseOwner),
         waitsOnlyForOwner(sql`${nativeRunFinalizations.failureDetail}->'waitingForOwner'`)),
       untouchedRetryPastFirstAttempt,
-      and(eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
+      claim && history[claimIndex] === claim ? and(
+        eq(nativeRunFinalizations.phase, "observed"), isNotNull(nativeRunFinalizations.leaseOwner),
         gt(nativeRunFinalizations.leaseExpiresAt, sql`clock_timestamp()`),
-        sql`${resumeClaim}->>'disposition' = ${SAME_RUN_RESUME_DISPOSITION}`,
-        sql`${resumeClaim}->>'controllerBootId' = ${nativeRunFinalizations.controllerBootId}`,
-        waitsOnlyForOwner(sql`${resumeClaim}->'evidence'->'waitingForOwner'`)),
+        // A claim behind an observation must explicitly name this owner.
+        claimIndex === history.length - 1 ? waitsOnlyForOwner(claimWait) : namesOwner(claimWait),
+      ) : undefined,
     ));
   return tx.select({ runId: heartbeatRuns.id }).from(heartbeatRuns)
     .leftJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id)).where(and(

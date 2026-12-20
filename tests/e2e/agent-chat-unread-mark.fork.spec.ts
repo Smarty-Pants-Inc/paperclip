@@ -157,7 +157,9 @@ test("an unread chat with another person's main agent that the viewer pinned is 
     await expect(nav.getByText(theirs.name).first()).toBeVisible({ timeout: 30_000 });
     await digestFrom(request, f, theirs.id);
     await expect(nav.getByRole("link", { name: "1 unread chats" })).toHaveCount(1, { timeout: 45_000 });
-    await expect(page.locator(".design-sidebar-pinned-row")).toHaveCount(0);
+    expect(theirs.urlKey).toBeTruthy();
+    const chatPath = `/${f.company.issuePrefix}/chats/${encodeURIComponent(theirs.urlKey)}`;
+    await expect(nav.locator(`.design-sidebar-pinned-row a[href="${chatPath}"]`)).toHaveCount(0);
     await expect(unreadMarks(page)).toHaveCount(0);
   } finally { await f.restore(); }
 });

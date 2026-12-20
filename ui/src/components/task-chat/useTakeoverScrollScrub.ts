@@ -324,7 +324,19 @@ export function useTakeoverScrollScrub({
     }
   }, [active, manualCollapsed, clearInlineScrubStyles]);
 
-  // Activate overlay dock mode on the enclosing thread and wire scroll/wheel/touch listeners
+  // The spacer belongs to the overlay, not the individual card. Dropping it
+  // between cards lets the browser clamp the reader to a shorter thread.
+  useLayoutEffect(() => {
+    if (!active) return;
+    return () => {
+      const thread = threadRef.current;
+      if (!thread) return;
+      delete thread.dataset.takeoverScrollScrub;
+      thread.style.removeProperty("--task-takeover-resting-dock-height");
+      threadRef.current = null;
+    };
+  }, [active]);
+
   useLayoutEffect(() => {
     // Reset per-takeover state BEFORE measuring and syncing scroll position so a new
     // takeover mounting while scrolled up immediately starts at its scrubbed size.
@@ -590,11 +602,8 @@ export function useTakeoverScrollScrub({
       takeoverEl.removeEventListener("touchmove", onTouchMove);
       takeoverEl.removeEventListener("touchend", onTouchEnd);
       takeoverEl.removeEventListener("touchcancel", onTouchEnd);
-      delete thread.dataset.takeoverScrollScrub;
       if (uiRefresh) takeoverEl.style.removeProperty("--tc-takeover-room");
-      thread.style.removeProperty("--task-takeover-resting-dock-height");
       clearInlineScrubStyles();
-      threadRef.current = null;
       dockRef.current = null;
       scrollerRef.current = null;
     };

@@ -97,22 +97,26 @@ export function SortablePinnedDndList({
   );
 }
 
-function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; userId?: string | null; onUnpin: (key: string) => void }) {
+type RenderPage = (key: string, className: string) => ReactNode;
+
+function PinnedItem({ item, userId, onUnpin, renderPage }: { item: PinnedNavigationItem; userId?: string | null; onUnpin?: (key: string) => void; renderPage?: RenderPage }) {
   const rowClassName = "design-sidebar-item design-sidebar-pinned-item";
   const row = (primary: ReactNode, handle: ReactNode) => <div className="design-sidebar-pinned-row relative">
     {primary}
-    <button type="button" aria-label={`Unpin ${item.label}`} title={`Unpin ${item.label}`}
+    {onUnpin && <button type="button" aria-label={`Unpin ${item.label}`} title={`Unpin ${item.label}`}
       onMouseDown={event => event.stopPropagation()} onClick={() => onUnpin(item.key)}
-      className="absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100"><PinOff className="size-3.5" /></button>
+      className="absolute right-10 top-1/2 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring pointer-coarse:opacity-100"><PinOff className="size-3.5" /></button>}
     {handle}
   </div>;
-  return <SortablePinnedDndRow id={item.key} label={item.label} className="relative"
+  return <SortablePinnedDndRow id={item.key} label={item.label} disabled={!onUnpin} className="relative"
     handleClassName="right-3 size-7" handleIconClassName="size-3.5">
     {handle => {
       if (item.project) {
         return <SidebarProjectTasks project={item.project} userId={userId} className={rowClassName}
           renderRow={toggle => row(toggle, handle)} />;
       }
+      const page = renderPage?.(item.key, rowClassName);
+      if (page) return row(page, handle);
       const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
       return row(item.task ? <RecentTaskNavItem {...link} task={item.task} /> : item.unreadChat
         ? <SidebarNavItem {...link} className={cn(rowClassName, "font-semibold !text-foreground")} badge={1} badgeLabel="unread chats" />
@@ -122,10 +126,10 @@ function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; use
 }
 
 /** Mounted inside the already-lazy CoordinatorSidebar so rows never remount on hover/focus. */
-export function PinnedNavigationList({ items, userId, onReorder, onUnpin }: {
-  items: PinnedNavigationItem[]; userId?: string | null; onReorder: (keys: string[]) => void; onUnpin: (key: string) => void;
+export function PinnedNavigationList({ items, userId, onReorder, onUnpin, renderPage }: {
+  items: PinnedNavigationItem[]; userId?: string | null; onReorder: (keys: string[]) => void; onUnpin?: (key: string) => void; renderPage?: RenderPage;
 }) {
   return <SortablePinnedDndList keys={items.map(item => item.key)} onReorder={onReorder}>
-    {items.map(item => <PinnedItem key={item.key} item={item} userId={userId} onUnpin={onUnpin} />)}
+    {items.map(item => <PinnedItem key={item.key} item={item} userId={userId} onUnpin={onUnpin} renderPage={renderPage} />)}
   </SortablePinnedDndList>;
 }
