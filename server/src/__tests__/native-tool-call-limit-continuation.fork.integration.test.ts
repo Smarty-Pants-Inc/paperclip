@@ -856,10 +856,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   // used by finalizeWorkspaceBusyDeferral and finalizeAiConnectionBusyDeferral.
   // There is no live sandbox or credential provider in this PostgreSQL rig.
   type Wait = "workspace_busy" | "ai_connection_busy";
-  async function waitBeforeProvider(issueId: string, attempt: typeof heartbeatRuns.$inferSelect, reason: Wait) {
+  async function waitBeforeProvider(issueId: string, attempt: typeof heartbeatRuns.$inferSelect, reason: Wait, race = false) {
     const now = new Date();
     const workspace = reason === "workspace_busy";
-    await db.update(issues).set({ executionRunId: attempt.id }).where(eq(issues.id, issueId));
+    // Claim the original cap turn. Delivery and subsequent resource waits
+    // must already have been given execution by release or the scheduler.
+    if (attempt.scheduledRetryReason === CAP) await db.update(issues).set({ executionRunId: attempt.id })
+      .where(and(eq(issues.id, issueId), sql`${issues.executionRunId} is null`));
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ executionRunId: attempt.id }]);
     const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: reason,
       contextSnapshot: { ...attempt.contextSnapshot, [workspace ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee"]: true },
       resultJson: { executionRecovery: { kind: workspace ? "workspace_wait" : "ai_connection_wait", providerWorkStarted: false },
@@ -869,9 +873,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(cancelled).toBeDefined();
     await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now })
       .where(eq(agentWakeupRequests.id, attempt.wakeupRequestId!));
-    const scheduled = await heartbeatService(db).scheduleBoundedRetry(attempt.id, { now, retryReason: reason,
+    const schedule = () => heartbeatService(db).scheduleBoundedRetry(attempt.id, { now, retryReason: reason,
       wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: (attempt.scheduledRetryAttempt ?? 0) + 1 });
-    expect(scheduled).toMatchObject({ outcome: "scheduled" });
+    const results = await Promise.all(race ? [schedule(), schedule()] : [schedule()]);
+    expect(results).toContainEqual(expect.objectContaining({ outcome: "scheduled" }));
     const replacements = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, attempt.id));
     expect(replacements).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: reason }]);
     return replacements[0]!;
@@ -902,7 +907,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect(original).toMatchObject({ status: "queued", requestedByActorType: kind === "peer" ? "agent" : "system" });
       let delivery = (await runs()).find(row => row.wakeupRequestId === original.id)!;
       for (const reason of order === "both" ? ["workspace_busy", "ai_connection_busy"] as const : order.startsWith("delivery") ? [busy] : []) {
-        delivery = await waitBeforeProvider(issueId, delivery, reason);
+        const count = (await wakes()).length;
+        delivery = await waitBeforeProvider(issueId, delivery, reason, true);
+        expect(await wakes()).toHaveLength(count);
+        expect((await wakes()).find(row => row.id === original.id)).toMatchObject({ runId: delivery.id, status: "queued",
+          claimedAt: null, finishedAt: null, payload: original.payload, requestedByActorId: original.requestedByActorId });
         await promoteWait(delivery);
       }
       await processWorker();
@@ -918,6 +927,36 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done" }]);
     });
   });
+
+  it.each(["reassigned", "cancelled", "ownership changed", "comment deleted", "already read", "provider started", "unbound cap"])(
+    "refuses a post-Done resource claim when %s", async change => {
+      const { worker, issueId, runId, cap, routes, wakes, runs, due } = await pendingCap(`refuse ${change}`);
+      await release(runId);
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      let id: string;
+      await finishAdmitted(issueId, worker, cap.id, async () => { id = await routes.agentComment(issueId, true); });
+      const receipt = (await wakes()).find(w => w.payload?.commentId === id!)!;
+      const delivery = (await runs()).find(r => r.wakeupRequestId === receipt.id)!;
+      const wait = await waitBeforeProvider(issueId, delivery, "workspace_busy");
+      if (change === "reassigned") await db.update(issues).set({ assigneeAgentId: agentId }).where(eq(issues.id, issueId));
+      if (change === "cancelled") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, issueId));
+      if (change === "ownership changed") await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      if (change === "comment deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, id!));
+      if (change === "already read") await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "succeeded",
+        startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId, wakeCommentId: id!, wakeCommentIds: [id!] } });
+      if (change === "provider started") await db.update(heartbeatRuns).set({
+        resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: true } },
+      }).where(eq(heartbeatRuns.id, delivery.id));
+      if (change === "unbound cap") {
+        const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker, status: "succeeded",
+          scheduledRetryReason: CAP, contextSnapshot: { issueId } }).returning();
+        await db.update(agentWakeupRequests).set({ payload: { ...receipt.payload, deferredBehindCapRunId: other!.id } })
+          .where(eq(agentWakeupRequests.id, receipt.id));
+      }
+      expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: wait.id, now: wait.scheduledRetryAt! }))
+        .toMatchObject({ outcome: "gate_suppressed" });
+      expect((await runs()).find(row => row.id === wait.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    });
 
   it.each(["peer", "email"])("ordinary Done still retires unrequested %s follow-ups outside the cap", async kind => {
     const worker = randomUUID();

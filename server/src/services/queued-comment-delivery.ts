@@ -55,6 +55,26 @@ export async function isCapDeferredMessage(db: Db, input: {
   return Boolean(cap) && !(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [commentId] })).has(commentId);
 }
 
+/** A delivery can wait for a resource both before scheduling (the cancelled
+ * source owns the receipt) and at promotion (its sole successor owns it).
+ * Only that exact, unread message can continue on a completed task. */
+export async function capDeliveryWaitReceipt(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; commentId: unknown; retryReason: string | null;
+}): Promise<string | null> {
+  const { companyId, issueId, agentId, runId, commentId, retryReason } = input;
+  if ((retryReason !== "workspace_busy" && retryReason !== "ai_connection_busy") || typeof commentId !== "string") return null;
+  const [wait] = await db.execute<{ id: string }>(sql`select a.wakeup_request_id as id from heartbeat_runs a
+    join issues i on i.id = a.issue_id and i.company_id = a.company_id and i.assignee_agent_id = a.agent_id
+    join heartbeat_runs r on r.id = case when a.status = 'cancelled' then a.id
+      when a.status = 'scheduled_retry' and a.scheduled_retry_reason = ${retryReason} then a.retry_of_run_id end
+    where a.company_id = ${companyId} and a.issue_id = ${issueId} and a.agent_id = ${agentId} and a.id = ${runId}
+      and i.status = 'done' and i.execution_run_id = a.id and (i.checkout_run_id is null or i.checkout_run_id = a.id)
+      and r.company_id = a.company_id and r.issue_id = a.issue_id and r.agent_id = a.agent_id
+      and r.wakeup_request_id = a.wakeup_request_id and r.error_code = ${retryReason} and ${preDispatchResourceWaitSql("r")}
+      and not (r.result_json ? 'personStop')`);
+  return wait && await isCapDeferredMessage(db, { companyId, issueId, agentId, runId, commentId }) ? wait.id : null;
+}
+
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.
  */
