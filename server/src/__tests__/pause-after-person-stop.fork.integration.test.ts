@@ -291,7 +291,7 @@ describe("a manual Pause during a person's Stop", () => {
     await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, runId));
     await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, original.id));
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
-    const expected = [ids[1]!];
+    const expected: string[] = [ids[1]!];
     if (chat) await heartbeat.resumeDeferredExecutionReceipts({ companyId });
     else {
       // A fresh task wake adopts both waiting receipts in dispatch order, then its own comment.
