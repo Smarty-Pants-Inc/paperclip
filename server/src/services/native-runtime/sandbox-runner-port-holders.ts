@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { heartbeatRuns, type Db } from "@paperclipai/db";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
@@ -155,6 +156,183 @@ async function listSandboxRunnerHolders(runner: CommandManagedRuntimeRunner, run
   const complete = end !== null && Number(end[1]) === (rows.match(/\n/g)?.length ?? 0)
     && createHash("sha256").update(rows).digest("hex") === end[2];
   return { listed, holders: complete ? parseSandboxRunnerHolders(rows) : null };
+}
+
+const BOOT_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+type RunnerStart = { holder: SandboxRunnerHolder; boot: string; ticks: bigint };
+
+/**
+ * Every Runner recorded under `runtimeRoot` with the boot and clock tick it started on
+ * (`linux:<boot id>:<start ticks>` in its identity), and the sandbox's current boot. Null when the
+ * record cannot be read whole, names no Runner, or names one whose start it does not carry.
+ */
+async function readRunnerStarts(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<{ starts: RunnerStart[]; current: string } | null> {
+  const listed = await runner.execute({
+    command: "sh",
+    args: ["-c", SANDBOX_RUNNER_HOLDER_LIST_SCRIPT, "paperclip-runner-boot-proof", runtimeRoot, ""],
+    bypassSession: true,
+    timeoutMs: 15_000,
+  }).catch(() => null);
+  if (!listed || listed.exitCode !== 0 || listed.timedOut) return null;
+  const endIndex = listed.stdout.lastIndexOf("\n", listed.stdout.length - 2) + 1;
+  const rows = listed.stdout.slice(0, endIndex);
+  const end = /^END\t(0|[1-9][0-9]*)\t([0-9a-f]{64})\n$/.exec(listed.stdout.slice(endIndex));
+  const count = rows.match(/\n/g)?.length ?? 0;
+  if (!end || Number(end[1]) !== count || createHash("sha256").update(rows).digest("hex") !== end[2]) return null;
+  // A row that does not parse is a Runner whose start this cannot read: it proves nothing.
+  const holders = parseSandboxRunnerHolders(rows);
+  if (holders.length === 0 || holders.length !== count) return null;
+  const boot = await runner.execute({ command: "cat", args: ["/proc/sys/kernel/random/boot_id"], bypassSession: true, timeoutMs: 10_000 })
+    .catch(() => null);
+  const current = boot && !boot.timedOut && boot.exitCode === 0 ? boot.stdout.trim().toLowerCase() : "";
+  if (!BOOT_ID_PATTERN.test(current)) return null;
+  const starts: RunnerStart[] = [];
+  for (const holder of holders) {
+    const started = /^linux:([^:]+):([0-9]+)$/.exec(holder.processStartFingerprint ?? "");
+    const bootId = started?.[1]?.toLowerCase() ?? "";
+    if (!started || !BOOT_ID_PATTERN.test(bootId)) return null;
+    starts.push({ holder, boot: bootId, ticks: BigInt(started[2]!) });
+  }
+  return { starts, current };
+}
+
+/**
+ * Whether this sandbox has booted again since every Runner recorded under `runtimeRoot` started. A new
+ * boot ends each of those Runners and every process they or their tools started, whatever a resume
+ * brings back. False when the record cannot be read whole, names no Runner, or names one without a boot
+ * or on the current boot: then a Runner, or a tool it started, may still be writing the files.
+ */
+export async function sandboxRunnersEndedByNewBoot(runner: CommandManagedRuntimeRunner, runtimeRoot: string): Promise<boolean> {
+  const read = await readRunnerStarts(runner, runtimeRoot);
+  return read !== null && read.starts.every(start => start.boot !== read.current);
+}
+
+const ENDED_RUN_STATUSES = ["succeeded", "failed", "cancelled", "timed_out", "interrupted"];
+const LINEAGE_REAPED_ACTION = "native.runner_lineage_reaped";
+
+// A verified reap removes the journal it read. The journal is first copied beside it, so the proof can be shown
+// again when the reap's reply is lost; a copy that cannot be made stops the reap (exit 97).
+const LINEAGE_REAP_SCRIPT = [
+  'binary=$1 state=$2 pid=$3 kept=$4',
+  'if [ -f "$state/process-lineage/writer-$pid.json" ]; then',
+  '  rm -rf "$kept.tmp" && mkdir -p "$kept.tmp" && cp -Rp "$state/process-lineage" "$kept.tmp/" && rm -rf "$kept" && mv "$kept.tmp" "$kept" || exit 97',
+  'fi',
+  'exec "$binary" reap-lineage --state-dir "$state" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
+].join("\n");
+// The same reap on a fresh copy of the kept journal: it reads the process table again and stops any recorded
+// process still there, so it proves the lineage gone now. The kept copy itself is never consumed.
+const LINEAGE_REPLAY_SCRIPT = [
+  'binary=$1 kept=$2 pid=$3',
+  '[ -f "$kept/process-lineage/writer-$pid.json" ] || exit 98',
+  'rm -rf "$kept.replay" && mkdir -p "$kept.replay" && cp -Rp "$kept/process-lineage" "$kept.replay/" || exit 97',
+  'exec "$binary" reap-lineage --state-dir "$kept.replay" --runner-pid "$pid" --grace-ms 1000 --deadline-ms 5000',
+].join("\n");
+
+type LineageReap = { verified: boolean; reason: unknown; journals: unknown; signalled: unknown; remaining: number[] };
+
+// The reasons runnerd's reap-lineage reports (runner-core process_lineage/journal.rs). The report comes from the
+// sandbox, so the log keeps only these names and process ids: any other text is logged as "unrecognized".
+const LINEAGE_REAP_REASONS = new Set(["journal_unavailable", "runner_alive", "journal_unreadable", "process_table_unreadable",
+  "unattributed_orphan", "processes_remain"]);
+const reapReasonForLog = (reason: unknown) => reason === undefined || reason === null ? null
+  : typeof reason === "string" && LINEAGE_REAP_REASONS.has(reason) ? reason : "unrecognized";
+const countForRecord = (count: unknown) => Number.isSafeInteger(count) && (count as number) >= 0 ? count as number : null;
+
+async function reapLineage(runner: CommandManagedRuntimeRunner, script: string, args: string[]): Promise<LineageReap | null> {
+  const reaped = await runner.execute({ command: "sh", args: ["-c", script, "paperclip-runner-lineage-reap", ...args],
+    bypassSession: true, timeoutMs: 15_000 }).catch(() => null);
+  if (!reaped || reaped.timedOut) return null;
+  // A refusal exits non-zero but still prints its report.
+  let report: { verified?: unknown; reason?: unknown; journals?: unknown; signalled?: unknown; remaining?: unknown } | null = null;
+  try { report = JSON.parse(reaped.stdout.trim().split("\n").pop() ?? ""); } catch { return null; }
+  return report && typeof report === "object" ? { verified: reaped.exitCode === 0 && report.verified === true, reason: report.reason,
+    journals: report.journals, signalled: report.signalled,
+    remaining: Array.isArray(report.remaining)
+      ? report.remaining.filter((pid): pid is number => Number.isSafeInteger(pid) && (pid as number) > 0).slice(0, 32) : [] } : null;
+}
+
+/**
+ * Whether every Runner recorded under `runtimeRoot`, and every process it or its tools started, has ended
+ * on this sandbox. A new boot since each Runner started proves it. Otherwise, when every Runner started on
+ * the current boot belongs to a run of this company that has ended, each is stopped by its exact identity
+ * (TERM, then KILL), as predecessor retirement stops one, and `paperclip-runnerd reap-lineage` stops every
+ * process its journal recorded, detached tools included, and proves them gone. Each verified reap is kept
+ * as a receipt, because the reap removes the journal it read: a later proof on the same boot accepts that
+ * same Runner, gone, on the receipt. The journal is copied beside it before the reap, so when the reply of a
+ * reap is lost (no receipt), the same reap runs again on that copy and proves the lineage gone again.
+ * False whenever that is not shown for every Runner: nothing else on the sandbox is stopped.
+ */
+export async function sandboxRunnerLineageEnded(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string }): Promise<boolean> {
+  const refusal = await sandboxRunnerLineageRefusal(input);
+  // The files stay held and the save is tried again later. The log names the step that refused and, for a
+  // reap, runnerd's own reason and the processes it still saw, so a refusal that repeats can be read.
+  if (refusal) logger.warn({ companyId: input.companyId, ...refusal }, "Sandbox Runner lineage not proven ended; files stay held");
+  return refusal === null;
+}
+
+/** Why the lineage proof refused: the step, the Runner and run it was on, and a reap's own report. */
+type LineageRefusal = { step: string; runnerPid?: number; runId?: string | null; reason?: string | null; remaining?: number[] };
+
+async function sandboxRunnerLineageRefusal(input: { db: Db; companyId: string; runner: CommandManagedRuntimeRunner;
+  runtimeRoot: string }): Promise<LineageRefusal | null> {
+  const read = await readRunnerStarts(input.runner, input.runtimeRoot);
+  if (!read) return { step: "runner_record_unreadable" };
+  const live = read.starts.filter(start => start.boot === read.current).map(start => start.holder);
+  if (!live.length) return null;
+  const ticksOf = new Map(read.starts.map(start => [start.holder, start.ticks]));
+  // Never stop the Runner of a run that has not ended.
+  const runIds = [...new Set(live.map(holder => holder.runId))];
+  if (runIds.some(runId => !runId || !RUN_ID_PATTERN.test(runId))) return { step: "runner_run_unknown" };
+  const ended = await input.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId),
+    inArray(heartbeatRuns.id, runIds as string[]), inArray(heartbeatRuns.status, ENDED_RUN_STATUSES)));
+  if (ended.length !== runIds.length) return { step: "runner_run_not_ended" };
+  const binary = posix.join(input.runtimeRoot, "bin", "paperclip-runnerd");
+  for (const holder of live) {
+    let probe = await probeHolder(input.runner, holder, "TERM");
+    if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+    if (probe === "alive") {
+      probe = await probeHolder(input.runner, holder, "KILL");
+      if (probe === "alive") probe = await waitUntilGone(input.runner, holder, 10_000, 500);
+    }
+    const at = { runnerPid: holder.pid, runId: holder.runId };
+    if (probe !== "gone") return { step: "runner_not_stopped", ...at, reason: probe };
+    const state = posix.dirname(holder.identityPath);
+    const receipt = { runnerPid: String(holder.pid), runnerInstanceId: holder.runnerInstanceId,
+      runnerStartFingerprint: holder.processStartFingerprint };
+    // The journal's copy is named for this exact Runner: its pid, instance and start on this boot.
+    const kept = posix.join(state, "process-lineage-reaped", createHash("sha256")
+      .update(`${holder.pid}\n${holder.runnerInstanceId}\n${read.current}\n${ticksOf.get(holder)}`).digest("hex").slice(0, 32));
+    // A verified reap removes the Runner's journal, so a later proof on this boot finds none: keep the receipt.
+    const recordReceipt = (reap: LineageReap, replayed: boolean) => persistActivity(input.db, { companyId: input.companyId,
+      actorType: "system", actorId: "workspace-recovery", action: LINEAGE_REAPED_ACTION, entityType: "heartbeat_run",
+      entityId: holder.runId!, runId: holder.runId!,
+      details: { ...receipt, journals: countForRecord(reap.journals), signalled: countForRecord(reap.signalled),
+        ...(replayed ? { replayed: true } : {}) } });
+    const reaped = await reapLineage(input.runner, LINEAGE_REAP_SCRIPT, [binary, state, String(holder.pid), kept]);
+    if (!reaped) return { step: "reap_unanswered", ...at };
+    if (reaped.verified) {
+      await recordReceipt(reaped, false);
+      continue;
+    }
+    // The same Runner, gone on the same boot, whose lineage an earlier reap already proved gone.
+    if (reaped.reason !== "journal_unavailable")
+      return { step: "reap_refused", ...at, reason: reapReasonForLog(reaped.reason), remaining: reaped.remaining };
+    const [earlier] = await input.db.select({ id: activityLog.id }).from(activityLog).where(and(
+      eq(activityLog.companyId, input.companyId), eq(activityLog.action, LINEAGE_REAPED_ACTION),
+      eq(activityLog.entityType, "heartbeat_run"), eq(activityLog.entityId, holder.runId!),
+      sql`${activityLog.details}->>'runnerPid' = ${receipt.runnerPid}`,
+      sql`${activityLog.details}->>'runnerInstanceId' = ${receipt.runnerInstanceId}`,
+      sql`${activityLog.details}->>'runnerStartFingerprint' = ${receipt.runnerStartFingerprint}`)).limit(1);
+    if (earlier) continue;
+    // No receipt: that reap's reply may have been lost after it removed the journal. Show the proof again on its copy.
+    const replayed = await reapLineage(input.runner, LINEAGE_REPLAY_SCRIPT, [binary, kept, String(holder.pid)]);
+    if (!replayed?.verified)
+      return { step: "replay_refused", ...at, reason: reapReasonForLog(replayed?.reason), remaining: replayed?.remaining };
+    await recordReceipt(replayed, true);
+  }
+  return null;
 }
 
 function holderSessionDirectory(holder: SandboxRunnerHolder): string {

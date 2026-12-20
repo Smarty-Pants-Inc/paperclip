@@ -69,6 +69,7 @@ async function undeliveredCommentIds(
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
       and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
       and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb, false)
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
