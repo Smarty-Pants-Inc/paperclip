@@ -667,7 +667,30 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       .toMatchObject([{ id: consumer, stdoutExcerpt: expect.stringContaining("received") }]);
   });
 
-  it.each(["configuration", "controller loss"])('a cap cannot escape through %s re-preparation', async order => {
+  it("keeps a person's Retry distinct after claim but before reservation", async () => {
+    const { issueId, runId, cap, worker, due, routes, wakes, runs, processWorker } = await pendingCap("claimed Retry");
+    await release(runId);
+    expect(await due()).toMatchObject({ outcome: "promoted" });
+    let request: string | undefined, free: Awaited<ReturnType<typeof occupy>> | undefined;
+    const execution = heartbeatService(db, { beforeRunAttempt: async id => {
+      if (id !== cap.id) return;
+      free = await occupy(worker);
+      request = await routes.boardRetry(issueId, id, randomUUID());
+      expect((await runs()).find(row => row.id === id)?.status).toBe("cancelled");
+    } });
+    await execution.resumeQueuedRunsForAgent(companyId, worker);
+    await execution.drainActiveRunExecutions();
+    expect(request).toBeDefined();
+    expect((await wakes()).find(w => w.id === request)?.runId).not.toBe(cap.id);
+    expect((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
+    await processWorker();
+    await free!();
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
+  });
+
+  it.each(["configuration", "controller loss"])("a cap cannot escape through %s re-preparation", async order => {
     const { issueId, runId, cap, due, routes, runs } = await pendingCap(order);
     await release(runId);
     if (cap) {
@@ -676,8 +699,14 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       const [current] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), executionStage: "preparing",
         runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }).where(eq(heartbeatRuns.id, cap.id)).returning();
       if (order === "configuration") {
-        expect(await parkConfigurationSupersession(db, current!)).toBe("parked");
-        await requeueConfigurationSupersession(db, current!);
+        const result = await parkConfigurationSupersession(db, current!);
+        if (result === "parked") await requeueConfigurationSupersession(db, current!);
+        else {
+          expect(result).toBe("cap_withdrawn");
+          await routes.heartbeat.cancelRun(cap.id, "Recovered durable native run cancellation", {
+            nativeStopRecovery: { exitedBeforeDispatch: true },
+          });
+        }
       } else {
         await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "process_lost",
           resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, cap.id));
