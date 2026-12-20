@@ -54,7 +54,7 @@ export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
 /** Called with the issue locked. Selection persisted native state, not a
  * provider turn. Require both the dispatch refusal and settled preparation;
  * the coordinator and run locks keep the negative-work proof current. */
-export async function verifiedNativeWorkspaceWait(tx: Db, scope: {
+export async function verifiedNativeReviewWait(tx: Db, scope: {
   companyId: string; issueId: string; agentId: string; runId: string; version: string;
 }) {
   const { companyId, issueId, agentId, runId } = scope;

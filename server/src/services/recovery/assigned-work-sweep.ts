@@ -303,7 +303,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             r.error, r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
-            case when r.status = 'cancelled' and r.error_code = 'issue_waiting_for_response'
+            case when r.status = 'cancelled' and r.runtime_mode = 'legacy' and r.error_code = 'issue_waiting_for_response'
               and r.context_snapshot->>'workspaceWaitIssueId' = requested.id
               then r.context_snapshot->>'workspaceWaiterId' end as "workspaceWaiterId",
             case when r.status = 'failed' and r.error_code = 'configuration_incomplete'
