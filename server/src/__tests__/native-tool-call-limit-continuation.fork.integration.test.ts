@@ -670,6 +670,23 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === retry.requestId)).toMatchObject([{ status: "succeeded" }]);
   });
 
+  it.each(["person", "peer", "email"])("withdraws a claimed cap before reservation on %s input", async kind => {
+    const task = await pendingCap(`opening ${kind}`);
+    const { issueId, runId, cap, routes, due, runs, wakes, worker } = task;
+    await release(runId);
+    expect(await due()).toMatchObject({ outcome: "promoted" });
+    const free = await occupy(worker);
+    await db.update(heartbeatRuns).set({ status: "running", executionStage: "preparing", startedAt: new Date() })
+      .where(eq(heartbeatRuns.id, cap.id));
+    await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId));
+    const id = kind === "person" ? await routes.relay(issueId, "Add a checklist.")
+      : kind === "peer" ? await routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
+    expect((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
+    expect((await wakes()).filter(w => w.runId === cap.id)).toMatchObject([{ id: cap.wakeupRequestId, status: "cancelled" }]);
+    await free();
+    await runSaved(task, [id]);
+  });
+
   it.each(["peer", "email", "person"])("after reservation ordinary Done handles a waiting %s message", async kind => {
     const { worker, issueId, cap, routes, due, runId, wakes, runs } = await pendingCap(`accepted ${kind}`);
     await release(runId);
@@ -716,11 +733,30 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect.soft(await due()).toMatchObject({ outcome: "gate_suppressed" });
     expect.soft((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
     const [source] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-    if (order === "live") expect(source!.status).toBe("running");
+    if (order === "live") {
+      expect(source!.status).toBe("running");
+      expect.soft(await db.select().from(issues).where(eq(issues.id, issueId)))
+        .toMatchObject([{ executionRunId: runId, checkoutRunId: runId }]);
+    }
     else expect(source!.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toMatchObject({ token: expect.any(String) });
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
     expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: true });
+  });
+
+  it("masks the original action on the restored task and board card", async () => {
+    const sentinel = `synthetic-${randomUUID()}`;
+    const { issueId, retries } = await capRun({ blocker: { ...externalBlocker,
+      unblockAction: `Check the release. Authorization: Bearer ${sentinel}` }, refusedFinishes: "after", projectLater: true });
+    const cap = retries[0]!;
+    expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: cap.id,
+      now: cap.scheduledRetryAt! })).toMatchObject({ outcome: "gate_suppressed" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task?.unblockDescriptor?.action).toContain("***REDACTED***");
+    const feed = await attentionService(db).list(companyId, { userId, view: "all" });
+    const cards = feed.items.filter(item => item.sourceKind === "blocker_attention" && item.subject.id === issueId);
+    expect(cards.filter(card => card.dedupKey.startsWith("blocked-owner:"))).toHaveLength(1);
+    expect(JSON.stringify([task?.unblockDescriptor, cards]).includes(sentinel)).toBe(false);
   });
 
   it("refuses the cap while its predecessor has pending lease cleanup without issue locks", async () => {
@@ -771,14 +807,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       }
     } });
     expect.soft(decision.reasonCode).not.toBe("own_question_unanswered");
+    expect.soft(await taskInterruptionPresentation(db, issue)).toMatchObject({ canRetry: true });
     expect.soft(retries).toHaveLength(0);
     expect(issue).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
   });
 
-  it.each(["blocked", "reassigned", "other checkout", "Stop"])("honors %s while the cap predecessor is settling", async change => {
+  it.each(["blocked", "done", "reassigned", "other checkout", "Stop"])("honors %s while the cap predecessor is settling", async change => {
     const { issueId, retries } = await capRun({ blocker: externalBlocker, refusedFinishes: "after" });
     const cap = retries[0]!;
-    if (change === "blocked") await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    if (change === "blocked" || change === "done") await db.update(issues).set({ status: change }).where(eq(issues.id, issueId));
     if (change === "reassigned") await db.update(issues).set({ assigneeAgentId: null, assigneeUserId: userId }).where(eq(issues.id, issueId));
     if (change === "other checkout") {
       const [other] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "succeeded" }).returning();
@@ -787,6 +824,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     if (change === "Stop") await db.update(heartbeatRuns).set({ resultJson: { startupCancellation: { requestedByUserId: userId } } })
       .where(eq(heartbeatRuns.id, cap.id));
     const outcome = await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: cap.id, now: cap.scheduledRetryAt! });
+    if (change === "done") {
+      expect(outcome).toMatchObject({ outcome: "gate_suppressed" });
+      expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "done", unblockDescriptor: null }]);
+      return;
+    }
     expect(outcome).toMatchObject(change === "Stop" ? { outcome: "not_promoted" } : { outcome: "gate_suppressed",
       errorCode: change === "blocked" ? "issue_blocked" : change === "reassigned" ? "issue_reassigned" : "issue_execution_lock_changed" });
   });
