@@ -249,6 +249,9 @@ export async function admitExplicitNativeContinuation(input: {
   interactionPayload?: unknown;
   dryRun?: boolean;
   onBlocked?: (reason: string, message: string) => void;
+  /** The caller holds this task's row FOR UPDATE in the same transaction. A new recovery action for the task
+   * references it by foreign key, so none can be added for the task until this transaction ends. */
+  issueLocked?: boolean;
 }): Promise<{ previousRunId: string; commentId: string | null; failedRunId?: string; taskRetryRequestId?: string; queuedCommentInterruptId?: string; readiness?: ContinuationReadiness } | null> {
   const { db, companyId, issueId, agentId, actorId, commentId } = input;
   const blocked = (reason: string, message: string) => { input.onBlocked?.(reason, message); return null; };
@@ -362,7 +365,17 @@ export async function admitExplicitNativeContinuation(input: {
     eq(issueComments.companyId, issues.companyId), eq(issueComments.issueId, issues.id),
     eq(issueComments.id, issues.conversationBoundaryCommentId),
   )).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId), sql`${issues.conversationAgentId} is not null`)).limit(1);
-  const actions = await db.select().from(issueRecoveryActions).where(and(
+  // The read below is over 30,000 characters, so the client never prepares it and the server plans it for every
+  // message. Every row it can return belongs to this task. Under the task's lock, a task with no recovery action at
+  // all, found by one indexed probe, cannot gain one before this transaction ends, and the read would return nothing.
+  // This is used for a person's comment that admission continues from (a message, including a first external chat
+  // delivery, or a comment that reopens or assigns the task); retries, saved and interrupting queues, decision
+  // responses and resumed external chat requests keep the full read.
+  const plainMessage = Boolean(comment) && !retry && !taskRetry && !response && !queuedInterrupt && !queuedRequest && !chatRequest;
+  const noActions = input.issueLocked === true && plainMessage && !(await db.select({ id: issueRecoveryActions.id })
+    .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId))).limit(1)).length;
+  const actions = noActions ? [] : await db.select().from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
     boundary ? or(gt(issueRecoveryActions.createdAt, boundary.createdAt), nativeExecutionRecoveryActionPredicate(),
       restoreHoldPredicate(),
