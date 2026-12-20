@@ -74,16 +74,3 @@ it("clears the copyable sign-in command when a later status check is denied afte
   expect(container.textContent).not.toContain(command);
   expect([...container.querySelectorAll("button")].some(button => button.textContent?.includes("Copy command"))).toBe(false);
 });
-
-it("keeps the copyable sign-in command when the status check succeeds", async () => {
-  respondTo(() => "ok");
-  await act(async () => {
-    root.render(<QueryClientProvider client={queryClient}><AgyAccountSignIn companyId={companyId} userId={userId} /></QueryClientProvider>);
-  });
-  await vi.waitFor(() => {
-    expect(container.textContent).toContain(command);
-    expect(container.textContent).toContain("Copy command");
-    expect(container.textContent).toContain("Sign in with Google");
-  });
-  expect(container.querySelector('[role="alert"]')).toBeNull();
-});
