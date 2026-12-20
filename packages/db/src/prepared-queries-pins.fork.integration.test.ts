@@ -63,9 +63,16 @@ describe.skipIf(!support.supported)("pinned and long prepared texts beside the f
     });
   });
 
-  it("writes the marker for a valid pin name only", () => {
-    expect(preparedPinHint("assigned-work.issue-1")).toBe(hint("assigned-work.issue-1"));
+  it("holds a select distinct marked by the exported helper after the first-come texts fill, and refuses an invalid name", async () => {
     for (const name of ["", "Upper", "with space", "close*/", "x".repeat(65)]) expect(() => preparedPinHint(name)).toThrow();
+    const read = `select distinct ${preparedPinHint("helper.read-1")} value as pinned_helper from prepared_pin_fixture where id = $1`;
+    await withState({ limit: 1 }, async ({ run, held, state }) => {
+      for (const marker of ["first_a", "first_b"]) await run(`select $1::integer as ${marker}`);
+      expect(await run(read, ["a"])).toEqual([{ pinned_helper: 5 }]);
+      expect(await run(read, ["a"])).toEqual([{ pinned_helper: 5 }]);
+      expect(await held()).toEqual(["first_a", "pinned_helper"]);
+      expect(preparedQueryStats(state)).toMatchObject({ texts: 1, pinned: 1, unprepared: 1 });
+    });
   });
 
   it("lets one pin name hold only a few texts, so a call site whose list varies leaves the pins to the others", async () => {
