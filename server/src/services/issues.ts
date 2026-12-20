@@ -83,6 +83,7 @@ import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
+  blockerHoldCondition,
   blockerHoldCoverage,
   blockerHoldFields,
   type BlockerHoldRuns,
@@ -5282,7 +5283,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated") &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5317,7 +5318,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(issueRecoveryActions.companyId, companyId),
-                    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                    blockerHoldCondition(),
                     inArray(issueRecoveryActions.sourceIssueId, chunk),
                   ),
                 )),

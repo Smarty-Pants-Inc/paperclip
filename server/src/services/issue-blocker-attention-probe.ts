@@ -13,16 +13,36 @@ export type BlockedRootProbeRow = {
 
 export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
 
+/** A resolved no-replay decision can still owe a file save. Only the system's
+ * current adoption of that same source covers the task, not the historical
+ * decision itself or an exhausted generation returned to the board. */
+function savingFiles() {
+  const { status, outcome, ownerType, evidence } = issueRecoveryActions;
+  return sql<boolean>`(${status} = 'resolved' and ${outcome} = 'blocked' and ${ownerType} = 'system'
+    and ${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
+    and ${evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
+    and ${evidence}#>>'{automaticRecovery,policy}' = 'preserve_without_replay_v1'
+    and ${evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+    and ${evidence}#>>'{automaticRecovery,runId}' = ${evidence}->>'runId'
+    and ${evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
+    and ${evidence}#>>'{systemRecovery,sourceRunId}' = ${evidence}->>'runId'
+    and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
+}
+
+export function blockerHoldCondition() {
+  return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
+}
+
 // The summary projection and the direct probe need only existence. The graph
 // reads the actual owner and checks provider resumption before counting a hold.
 export function hasOpenRecovery(companyId: SQL, issueId: SQL) {
-  return sql<boolean>`exists (select 1 from ${issueRecoveryActions} h where h.company_id = ${companyId}
-    and h.source_issue_id = ${issueId} and h.status in ('active', 'escalated'))`;
+  return sql<boolean>`exists (select 1 from ${issueRecoveryActions} where ${issueRecoveryActions.companyId} = ${companyId}
+    and ${issueRecoveryActions.sourceIssueId} = ${issueId} and ${blockerHoldCondition()})`;
 }
 
 export function blockerHoldFields() {
   return {
-    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()}, false)`,
+    systemHeld: sql<boolean>`coalesce(${systemHeldNativeTerminalHoldCondition()} or ${savingFiles()}, false)`,
     // The correction runs on the maker's originating task, not this blocked one.
     makerHeld: sql<boolean>`coalesce(${and(
       eq(issueRecoveryActions.kind, "stranded_assigned_issue"), eq(issueRecoveryActions.status, "active"),
