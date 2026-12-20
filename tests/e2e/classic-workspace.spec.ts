@@ -53,6 +53,53 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
 test.describe("Classic task comments", () => {
   test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] });
 
+  test("a caret moved into a paste edits the visible word on either side of conversion", async ({ page, request }) => {
+    const company = await json(await request.post("/api/companies", { data: { name: "Description paste" } }));
+    const api = `/api/companies/${company.id}`;
+    const preferences = `${api}/workspace-preferences/me`;
+    const { coordinatorWorkspaceEnabled } = await json(await request.get("/api/workspace-preferences/me"));
+    try {
+      await json(await request.put(preferences, { data: { coordinatorWorkspaceEnabled: true } }));
+      for (const beforeRelease of [false, true]) {
+        const issue = await json(await request.post(`${api}/issues`, {
+          data: { title: beforeRelease ? "Edit before conversion" : "Edit after conversion", status: "backlog" },
+        }));
+        let release!: () => void;
+        const hold = new Promise<void>(resolve => { release = resolve; });
+        await page.route("**/MarkdownEditor-*.js", async route => {
+          await hold;
+          await route.continue();
+        }, { times: 1 });
+        try {
+          await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`, { waitUntil: "domcontentloaded" });
+          await page.getByRole("button", { name: "Add body", exact: true }).first().click();
+          const shell = page.locator('textarea[aria-label="Task body"]');
+          await shell.focus();
+          await page.evaluate(() => navigator.clipboard.write([new ClipboardItem({
+            "text/plain": new Blob(["Report: value"], { type: "text/plain" }),
+            "text/html": new Blob(["<b>Report</b>: value"], { type: "text/html" }),
+          })]));
+          await page.keyboard.press("Control+v");
+          await expect(shell).toHaveValue("Report: value");
+          await shell.evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(3, 3));
+          if (beforeRelease) await page.keyboard.type("X");
+          release();
+          await expect(shell).toHaveValue(beforeRelease ? "**RepXort**: value" : "**Report**: value");
+          await expect(shell).toBeFocused();
+          if (!beforeRelease) await page.keyboard.type("X");
+          await page.keyboard.press("Control+Enter");
+          await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).description)
+            .toBe("**RepXort**: value");
+        } finally {
+          release();
+        }
+      }
+    } finally {
+      await json(await request.put(preferences, { data: { coordinatorWorkspaceEnabled } }));
+      await request.delete(api);
+    }
+  });
+
   test("selection and a submitted rich paste survive the editor handoff", async ({ page, request, context }) => {
     const company = await json(await request.post("/api/companies", { data: { name: "Comment handoff" } }));
     const preferences = `/api/companies/${company.id}/workspace-preferences/me`;

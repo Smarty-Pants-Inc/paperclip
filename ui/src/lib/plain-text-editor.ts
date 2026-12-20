@@ -310,25 +310,34 @@ export function readPlainCaret(editor: LexicalEditor): number | null {
   });
 }
 
-/** Put the caret at `offset` in the text; inside a chip or image, after it. */
-function $caretAt(offset: number) {
+/** Locate the stored offset without mutating the staged editor's selection. */
+function $plainPosition(offset: number) {
   let left = offset;
   for (const [index, block] of $getRoot().getChildren().entries()) {
     if (index > 0) left -= 1;
     if (!$isElementNode(block)) continue;
     const children = block.getChildren();
-    if (left <= 0) return block.select(0, 0);
+    if (left <= 0) return { node: block, index: 0, exact: true };
     for (const [at, child] of children.entries()) {
       const size = inlineText(child).length;
       if (left <= size) {
-        if ($isTextNode(child)) return child.select(left, left);
-        return block.select(at + 1, at + 1);
+        if ($isTextNode(child)) return { node: child, index: left, exact: true };
+        return { node: block, index: at + 1, exact: left === size };
       }
       left -= size;
     }
-    if (left === 0) return block.selectEnd();
   }
-  return $getRoot().selectEnd();
+  return null;
+}
+
+/** An active source caret inside a chip or image has no rendered equivalent. */
+export function $canSelectPlainOffset(offset: number) {
+  return $plainPosition(offset)?.exact ?? false;
+}
+
+function $caretAt(offset: number) {
+  const point = $plainPosition(offset);
+  return point ? point.node.select(point.index, point.index) : $getRoot().selectEnd();
 }
 
 export function $selectPlainOffset(anchor: number, focus = anchor) {

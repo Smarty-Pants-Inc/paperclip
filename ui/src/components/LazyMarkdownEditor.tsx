@@ -20,7 +20,8 @@ import type {
   MentionOption,
 } from "./MarkdownEditor";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
-import { finishNativePastes, keepUntouchedPastes, literalMarkdown, snapshotPaste, type NativePaste } from "../lib/native-markdown-paste";
+import { findMentionMatch, matchingMentions, mentionMarkdown } from "../lib/editor-mentions";
+import { finishNativePastes, literalMarkdown, snapshotPaste, trackNativePastes, type NativePaste } from "../lib/native-markdown-paste";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { movedPlainOffset, type PlainTextSelection } from "../lib/plain-text-caret";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
@@ -228,6 +229,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     const focusedFallbackRef = useRef(false);
     const pendingFocusRef = useRef(false);
     const composingRef = useRef(false);
+    const dismissedMention = useRef<number | null>(null);
     const pendingUpgradeRef = useRef(false);
     const loadingStartedRef = useRef(Boolean(loadedEditor));
     const mountedRef = useRef(true);
@@ -266,12 +268,6 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     const loadFailed = useRef(false);
     const submitQueued = useRef(false);
     const [submitReady, setSubmitReady] = useState(false);
-    const queuePendingSubmit = useCallback(() => {
-      if (!pastes.current.length) return false;
-      submitQueued.current = true;
-      onSubmitWaiting?.(true);
-      return true;
-    }, [onSubmitWaiting]);
     const resumeSubmit = useCallback(() => {
       if (!submitQueued.current) return;
       submitQueued.current = false;
@@ -280,12 +276,21 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     const finishPastes = useCallback(() => {
       const field = fallbackRef.current;
       if (!field || !pastes.current.length) return;
-      const text = finishNativePastes(field, pastes.current, innerRef.current?.formatPaste);
-      pastes.current = [];
+      const { text, deferred } = finishNativePastes(
+        field, pastes.current, innerRef.current?.formatPaste, focusedFallbackRef.current && !submitQueued.current,
+      );
+      pastes.current = deferred;
       latestValueRef.current = text;
       latestOnChangeRef.current(text);
       resumeSubmit();
     }, [resumeSubmit]);
+    const queuePendingSubmit = useCallback(() => {
+      if (!pastes.current.length) return false;
+      submitQueued.current = true;
+      onSubmitWaiting?.(true);
+      if (editorReady.current && !composingRef.current) finishPastes();
+      return true;
+    }, [finishPastes, onSubmitWaiting]);
     // The owner must have committed the converted draft before onSubmit reads it.
     useEffect(() => {
       if (!submitReady) return;
@@ -372,14 +377,14 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
         editorReady.current = true;
         finishPastes();
       }
-      if (composingRef.current || (field && focusedFallbackRef.current && !restProps.plainText
-        && innerRef.current?.canRestoreSelection?.(field.value) === false)) {
+      if (composingRef.current || pastes.current.length || (field && focusedFallbackRef.current
+        && innerRef.current?.canRestoreSelection?.(field.value, field.selectionStart, field.selectionEnd) === false)) {
         pendingUpgradeRef.current = true;
         return;
       }
       pendingUpgradeRef.current = false;
       setStaging(false);
-    }, [finishPastes, restProps.plainText]);
+    }, [finishPastes]);
     useLayoutEffect(() => {
       if (!Editor || !staging || !stage) return;
       const ready = () => stage.querySelector('[data-lexical-editor], [role="textbox"], textarea');
@@ -455,7 +460,6 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           if (!textarea) return;
           const { value: old, selectionStart, selectionEnd, selectionDirection } = textarea;
           textarea.value = next;
-          textarea.dataset.nativeMarkdownDraft = "";
           if (document.activeElement === textarea) {
             textarea.setSelectionRange(
               movedPlainOffset(old, next, selectionStart, insertedAt),
@@ -504,6 +508,19 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       [queuePendingSubmit, restProps.plainText, startLoading],
     );
 
+    function changeDraft(next: string) {
+      if (readOnly) return;
+      pendingValueRef.current = null;
+      dismissedMention.current = null;
+      if (pastes.current.length) {
+        pastes.current = trackNativePastes(pastes.current, latestValueRef.current, next);
+        if (!pastes.current.length) resumeSubmit();
+      }
+      latestValueRef.current = next;
+      onChange(next);
+      startLoading();
+    }
+
     function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
       if (readOnly || restProps.plainText || loadFailed.current) return;
       const field = event.currentTarget;
@@ -511,9 +528,8 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       if (!paste || (!paste.data.types.includes("text/html") && looksLikeMarkdownPaste(paste.text))) return;
       event.preventDefault();
       const previous = field.value;
-      field.dataset.nativeMarkdownDraft = "";
       field.setRangeText(paste.text, field.selectionStart, field.selectionEnd, "end");
-      pastes.current = keepUntouchedPastes(pastes.current, previous, field.value);
+      pastes.current = trackNativePastes(pastes.current, previous, field.value, true);
       pastes.current.push(paste);
       if (editorReady.current) finishPastes();
       else {
@@ -645,6 +661,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           ref={bindFallback}
           aria-label={ariaLabel ?? "editable markdown"}
           data-testid="lazy-markdown-editor-fallback"
+          data-native-markdown-draft=""
           data-placeholder={placeholder ?? ""}
           value={value}
           placeholder={placeholder}
@@ -680,30 +697,44 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
               else applyLoadedEditor(loadedEditor);
             }
           }}
-          onChange={(event) => {
-            if (readOnly) return;
-            pendingValueRef.current = null;
-            event.currentTarget.dataset.nativeMarkdownDraft = "";
-            if (pastes.current.length) {
-              pastes.current = keepUntouchedPastes(pastes.current, latestValueRef.current, event.target.value);
-              if (!pastes.current.length) resumeSubmit();
-            }
-            latestValueRef.current = event.target.value;
-            onChange(event.target.value);
-            startLoading();
-          }}
+          onChange={event => changeDraft(event.target.value)}
           onPaste={handlePaste}
           onDragOver={handleDragOver}
           onDrop={handleDrop}
           onKeyDown={(event) => {
             if (readOnly) return;
+            const textarea = event.currentTarget;
+            const { selectionStart, selectionEnd } = textarea;
+            // Resolve the same first @ match as the rich menu before Enter
+            // can send a partial name. Use the active range, not lastIndexOf.
+            const acceptMention = event.key === "Enter" && !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey;
+            if ((acceptMention || event.key === "Escape") && restProps.mentions?.length
+              && selectionStart === selectionEnd && dismissedMention.current !== selectionStart
+              && !composingRef.current && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+              const match = findMentionMatch(textarea.value, selectionStart);
+              if (match?.trigger === "mention") {
+                const option = matchingMentions(restProps.mentions, match.query)[0];
+                if (option) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  if (event.key === "Escape") dismissedMention.current = selectionStart;
+                  else {
+                    textarea.setRangeText(`${mentionMarkdown(option)} `, match.atPos, match.endPos, "end");
+                    changeDraft(textarea.value);
+                  }
+                  return;
+                }
+              }
+            }
             if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
               event.preventDefault();
               event.stopPropagation();
               if (!queuePendingSubmit()) onSubmit();
               return;
             }
-            const textarea = event.currentTarget;
+            // Lexical's plain-text plugin inserts a literal line break; list
+            // continuation and indentation belong only to Markdown fields.
+            if (restProps.plainText) return;
             const next = applyTextareaListKeyDown(
               {
                 value,

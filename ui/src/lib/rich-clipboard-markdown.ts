@@ -189,7 +189,7 @@ function clipboardEditor() {
 }
 
 /** Use the rich editor's own paste and export rules, including Markdown escapes. */
-export function importRichPaste(data: DataTransfer): string | null {
+export function importRichPaste(data: DataTransfer, visible: string): string | null {
   try {
     const context = clipboardEditor();
     if (!context) return null;
@@ -200,6 +200,27 @@ export function importRichPaste(data: DataTransfer): string | null {
       const paragraph = $createParagraphNode();
       root.append(paragraph);
       $insertDataTransferForRichText(data, paragraph.selectStart(), editor);
+      const original = data.getData("text/plain");
+      if (visible !== original) {
+        // A key landed inside the paste before the import finished. Edit
+        // that same run before exporting, preserving its formatting. Across
+        // ambiguous runs prefer the person's visible text to a stale import.
+        const runs = root.getAllTextNodes();
+        if (runs.map(node => node.getTextContent()).join("") !== original) return;
+        let first = 0;
+        while (original[first] === visible[first]) first++;
+        let offset = 0;
+        const run = runs.find(node => {
+          if (offset + node.getTextContentSize() >= first) return true;
+          offset += node.getTextContentSize();
+          return false;
+        });
+        if (!run) return;
+        const end = offset + run.getTextContentSize();
+        const newEnd = end + visible.length - original.length;
+        if (newEnd < first || !visible.endsWith(original.slice(end))) return;
+        run.setTextContent(visible.slice(offset, newEnd));
+      }
       markdown = exportMarkdown({
         root,
         visitors: realm.getValue<unknown[]>(exportVisitors$),
@@ -210,7 +231,8 @@ export function importRichPaste(data: DataTransfer): string | null {
       });
     }, { discrete: true });
     // The exporter terminates its document; a clipboard fragment does not.
-    const trailing = data.getData("text/plain").match(/\n+$/)?.[0] ?? "";
+    if (!markdown) return null;
+    const trailing = visible.match(/\n+$/)?.[0] ?? "";
     return markdown.replace(/\n+$/, "") + trailing || null;
   } catch {
     return null;

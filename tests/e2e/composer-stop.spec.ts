@@ -140,6 +140,101 @@ const processConfig = {
 
 test.setTimeout(120_000);
 
+test.describe("Typing while the message editor loads", () => {
+  test.use({ serviceWorkers: "block" });
+
+  for (const scenario of ["reference caret", "mention Enter", "Shift+Enter", "restored draft"] as const) {
+    test(scenario, async ({ page, request }) => {
+      const company = await json(await request.post("/api/companies", { data: { name: "Editor handoff" } }));
+      const api = `/api/companies/${company.id}`;
+      const agent = await json(await request.post(`${api}/agents`, { data: {
+        name: "Prefix", adapterType: "process", adapterConfig: { command: "true" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      } }));
+      const chat = await json(await request.post(`${api}/chats/${agent.id}`, { data: {} }));
+      const settings = "/api/instance/settings/experimental";
+      const { enableLegacyComposerSubmit } = await json(await request.get(settings));
+      const input = page.getByTestId("task-chat-composer-input");
+      const shell = input.locator("textarea");
+      const rich = input.locator('[contenteditable="true"]');
+      const url = `/${company.issuePrefix}/chats/${agent.id}`;
+      const posts: string[] = [];
+      page.on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith("/comments")) posts.push(req.postDataJSON().body);
+      });
+      let release!: () => void;
+      const hold = new Promise<void>(resolve => { release = resolve; });
+      try {
+        await json(await request.patch(settings, { data: { enableLegacyComposerSubmit: false } }));
+        if (scenario === "restored draft") {
+          await page.goto(url, { waitUntil: "domcontentloaded" });
+          await rich.focus();
+          await page.keyboard.type("Restored draft");
+          await expect.poll(() => page.evaluate(() => Object.values(sessionStorage).includes("Restored draft"))).toBe(true);
+        }
+        await page.route("**/MarkdownEditor-*.js", async route => {
+          await hold;
+          if (scenario === "restored draft") await route.abort("failed");
+          else await route.continue();
+        });
+        await page.goto(url, { waitUntil: "domcontentloaded" });
+        await shell.focus();
+        let expected: string;
+        if (scenario === "reference caret") {
+          const draft = "see [ABC-123](/issues/ABC-123) here";
+          await page.keyboard.type(draft);
+          await shell.evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(8, 8));
+          const downloaded = page.waitForEvent("requestfinished", req => req.url().includes("/MarkdownEditor-"));
+          release();
+          // Even after the editor loads and the draft is saved, an inside
+          // caret must not snap to the far side of an atomic task chip.
+          await downloaded;
+          await expect.poll(() => page.evaluate(() => Object.values(sessionStorage))).toContain(draft);
+          await expect(shell).toBeFocused();
+          await page.keyboard.type("X");
+          expected = "see [ABCX-123](/issues/ABC-123) here";
+        } else if (scenario === "mention Enter") {
+          await page.keyboard.type("@pre");
+          await page.keyboard.press("Enter");
+          release();
+          await expect(rich.locator("a")).toHaveText("@Prefix");
+          expect(posts).toEqual([]);
+          return;
+        } else if (scenario === "Shift+Enter") {
+          await page.keyboard.type("- one");
+          await page.keyboard.press("Shift+Enter");
+          await page.keyboard.type("two");
+          release();
+          await expect(rich).toBeFocused();
+          expected = "- one\ntwo";
+        } else {
+          await expect(shell).toHaveValue("Restored draft");
+          await shell.evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(13, 13));
+          const documents: string[] = [];
+          page.on("request", req => { if (req.isNavigationRequest()) documents.push(req.url()); });
+          const failed = page.waitForEvent("requestfailed", req => req.url().includes("/MarkdownEditor-"));
+          release();
+          await failed;
+          await expect(shell).toBeFocused();
+          await page.keyboard.type("X");
+          expected = "Restored drafXt";
+          expect(documents).toEqual([]);
+        }
+        await page.keyboard.press("Enter");
+        await expect.poll(async () => {
+          const comments = await json(await request.get(`/api/issues/${chat.id}/comments`));
+          return comments.map((comment: { body: string }) => comment.body);
+        }).toEqual([expected]);
+        expect(posts).toEqual([expected]);
+      } finally {
+        release();
+        await json(await request.patch(settings, { data: { enableLegacyComposerSubmit } }));
+        await request.delete(api);
+      }
+    });
+  }
+});
+
 test.describe("Stop while the message editor loads", () => {
   test.use({ serviceWorkers: "block" });
 

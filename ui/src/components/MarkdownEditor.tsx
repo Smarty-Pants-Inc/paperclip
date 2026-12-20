@@ -35,13 +35,8 @@ import {
   type IconKey,
   type RealmPlugin,
 } from "@mdxeditor/editor";
-import {
-  buildAgentMentionHref,
-  buildIssueReferenceHref,
-  buildProjectMentionHref,
-  buildRoutineMentionHref,
-  buildUserMentionHref,
-} from "@paperclipai/shared";
+import { buildRoutineMentionHref } from "@paperclipai/shared";
+import { findMentionMatch, matchingMentions, mentionMarkdown, type MentionMatch, type MentionOption } from "../lib/editor-mentions";
 import { Boxes, CalendarClock, Flag, Hash, User, X } from "lucide-react";
 import { applyMentionChipDecoration, clearMentionChipDecoration, parseMentionChipHref } from "../lib/mention-chips";
 import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/mention-aware-link-node";
@@ -59,7 +54,7 @@ import { unescapeIntrawordUnderscores } from "../lib/underscore-markdown";
 import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
-import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
+import { $canSelectPlainOffset, $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
 import type { PlainTextSelection } from "../lib/plain-text-caret";
 import {
   $getRoot, $getSelection, $isLineBreakNode, $isParagraphNode, $isRangeSelection, $isTextNode,
@@ -70,22 +65,7 @@ import { useOptionalToastActions } from "../context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { useEditorAutocomplete, useTaskMentionPicker, type SlashCommandOption } from "../context/EditorAutocompleteContext";
 
-/* ---- Mention types ---- */
-
-export interface MentionOption {
-  id: string;
-  name: string;
-  kind?: "agent" | "project" | "user" | "issue";
-  agentId?: string;
-  agentIcon?: string | null;
-  agentAppearance?: import("@paperclipai/shared").AgentAppearance | null;
-  projectId?: string;
-  projectColor?: string | null;
-  userId?: string;
-  /** Issue/task references (PAP-95f). `name` carries the searchable identifier + title. */
-  issueId?: string;
-  issueIdentifier?: string;
-}
+export { findMentionMatch, type MentionOption };
 
 /* ---- Editor props ---- */
 
@@ -125,12 +105,12 @@ export interface MarkdownEditorProps {
 
 export interface MarkdownEditorRef {
   /** A Markdown source range is portable only if it maps exactly to the rendered text. */
-  canRestoreSelection?: (source: string) => boolean;
+  canRestoreSelection?: (source: string, start: number, end: number) => boolean;
   /** A native paste can outlive the click or key that submits it. */
   queuePendingSubmit?: () => boolean;
   /** If the rich editor failed to load, save what the native field shows as literal text. */
   literalFallback?: () => string | undefined;
-  formatPaste?: (data: DataTransfer) => ((following: string) => string) | null;
+  formatPaste?: (data: DataTransfer, visible: string) => ((following: string) => string) | null;
   focus: (selection?: PlainTextSelection) => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
@@ -305,10 +285,7 @@ const RICH_EDITOR_EMPTY_CONFIRM_MS = 200;
 
 /* ---- Mention detection helpers ---- */
 
-interface MentionState {
-  trigger: "mention" | "skill";
-  marker: "@" | "/";
-  query: string;
+interface MentionState extends MentionMatch {
   top: number;
   left: number;
   /**
@@ -321,8 +298,6 @@ interface MentionState {
   viewportBottom: number;
   viewportLeft: number;
   textNode: Text;
-  atPos: number;
-  endPos: number;
 }
 
 type AutocompleteOption = MentionOption | SlashCommandOption;
@@ -375,41 +350,6 @@ const FALLBACK_CODE_BLOCK_DESCRIPTOR: CodeBlockEditorDescriptor = {
   match: () => true,
   Editor: CodeMirrorEditor,
 };
-
-export function findMentionMatch(
-  text: string,
-  offset: number,
-): Pick<MentionState, "trigger" | "marker" | "query" | "atPos" | "endPos"> | null {
-  let atPos = -1;
-  let trigger: MentionState["trigger"] | null = null;
-  let marker: MentionState["marker"] | null = null;
-  for (let i = offset - 1; i >= 0; i--) {
-    const ch = text[i];
-    if (ch === "@" || ch === "/") {
-      if (i === 0 || /\s/.test(text[i - 1])) {
-        atPos = i;
-        trigger = ch === "@" ? "mention" : "skill";
-        marker = ch;
-      }
-      break;
-    }
-    if (ch === "\n" || ch === "\r") break;
-  }
-
-  if (atPos === -1) return null;
-  const query = text.slice(atPos + 1, offset);
-  if (trigger === "skill" && /\s/.test(query) && !query.toLowerCase().startsWith("routine:")) {
-    return null;
-  }
-
-  return {
-    trigger: trigger ?? "mention",
-    marker: marker ?? "@",
-    query,
-    atPos,
-    endPos: offset,
-  };
-}
 
 interface CaretRect {
   top: number;
@@ -601,23 +541,6 @@ export function issueMentionTitle(option: MentionOption): string {
     return name.slice(identifier.length).trim();
   }
   return name;
-}
-
-function mentionMarkdown(option: MentionOption): string {
-  if (option.kind === "issue" && option.issueIdentifier) {
-    // Insert a compact issue link (e.g. `[PAP-123](/issues/PAP-123)`). The chip
-    // decorator recognizes this href as an `issue` mention and renders it as a
-    // task chip; MarkdownBody linkifies the same href on display.
-    return `[${option.issueIdentifier}](${buildIssueReferenceHref(option.issueIdentifier)})`;
-  }
-  if (option.kind === "project" && option.projectId) {
-    return `[@${option.name}](${buildProjectMentionHref(option.projectId, option.projectColor ?? null)})`;
-  }
-  if (option.kind === "user" && option.userId) {
-    return `[@${option.name}](${buildUserMentionHref(option.userId)})`;
-  }
-  const agentId = option.agentId ?? option.id.replace(/^agent:/, "");
-  return `[@${option.name}](${buildAgentMentionHref(agentId, option.agentIcon ?? null)})`;
 }
 
 function slashCommandLabel(option: SlashCommandOption): string {
@@ -958,9 +881,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         .slice(0, MAX_AUTOCOMPLETE_OPTIONS);
     }
     if (!mentions) return [];
-    return mentions
-      .filter((m) => m.name.toLowerCase().includes(q))
-      .slice(0, MAX_AUTOCOMPLETE_OPTIONS);
+    return matchingMentions(mentions, mentionState.query).slice(0, MAX_AUTOCOMPLETE_OPTIONS);
   }, [mentionState, mentions, slashCommands]);
 
   const insertMarkdown = useCallback((markdown: string) => {
@@ -1027,8 +948,8 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       // The raw fallback shows the stored markdown: give it the text now too.
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
     },
-    formatPaste: (data) => {
-      const markdown = importRichPaste(data);
+    formatPaste: (data, visible) => {
+      const markdown = importRichPaste(data, visible);
       if (!markdown) return null;
       // The next typed character may make a trailing underscore intraword.
       return (following) => {
@@ -1037,8 +958,13 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
         return stored.slice(0, stored.length - adjacent.length);
       };
     },
-    canRestoreSelection: (source) => {
+    canRestoreSelection: (source, start, end) => {
       if (richEditorError) return fallbackTextareaRef.current?.value === source;
+      if (plainTextRef.current && lexicalEditorRef.current) {
+        return lexicalEditorRef.current.getEditorState().read(() =>
+          $canSelectPlainOffset(start) && (start === end || $canSelectPlainOffset(end)),
+        );
+      }
       const editor = getNearestEditorFromDOMNode(containerRef.current?.querySelector("[data-lexical-editor]") ?? null);
       if (!editor) return false;
       // Reject formatting nodes, decorators and Markdown normalization rather
