@@ -105,7 +105,8 @@ async function askCard(f: Awaited<ReturnType<typeof seedLiveChat>>, sourceCommen
     .where(eq(issueThreadInteractions.id, created.interaction.id));
   expect({ kind: card?.kind, sourceRunId: card?.sourceRunId, sourceCommentId: card?.sourceCommentId ?? null })
     .toEqual({ kind: "ask_user_questions", sourceRunId: f.runId, sourceCommentId });
-  return { card: card!, cardKey: card!.idempotencyKey, ask };
+  expect(card?.idempotencyKey).toBeTruthy();
+  return { card: card!, cardKey: card!.idempotencyKey!, ask };
 }
 
 async function receiptOf(f: Awaited<ReturnType<typeof seedLiveChat>>, cardKey: string) {
