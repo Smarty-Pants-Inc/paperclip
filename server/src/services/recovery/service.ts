@@ -1116,6 +1116,7 @@ export type StrandedWorkspaceRetry = {
  * escalates the task once instead of trying again on every pass. */
 export type StrandedRecoveryOutcome = {
   retryExhausted?: boolean;
+  retryChainExhausted?: boolean;
   /** Stop won the scheduler's locked recheck after the sweep read the run. */
   personStopped?: boolean;
   workspaceWaitChanged?: boolean;
@@ -2911,6 +2912,7 @@ export function recoveryService(
 
   async function ensureSourceScopedStrandedRecoveryAction(input: {
     issue: RecoveryIssue;
+    notice?: StrandedRecoveryNoticeSeed | null;
     latestRun: LatestIssueRun;
     previousStatus: StrandedPreviousStatus;
     recoveryCause?: StrandedRecoveryCause;
@@ -2994,7 +2996,7 @@ export function recoveryService(
                         readConfigurationIncompletePayload(input.latestRun),
                       ).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
-                      ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
+                      ? input.notice?.nextAction ?? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : RETRY_FROM_SAVED_WORK_NEXT_ACTION,
       wakePolicy: refusal
         ? { type: refusal.maker ? "bounded_recovery_owner" : "board_escalation", reason: recoveryCause, preservesSourceAssignee: true }
@@ -4544,6 +4546,7 @@ export function recoveryService(
     );
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
+      notice: input.notice,
       previousStatus: input.previousStatus,
       latestRun: input.latestRun,
       recoveryCause,
@@ -6159,7 +6162,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(Boolean(withheld && reviewOutcome.retryChainExhausted)),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             workspaceWait: withheld, refusals,
           });

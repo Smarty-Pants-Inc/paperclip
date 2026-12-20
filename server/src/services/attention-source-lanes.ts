@@ -51,7 +51,7 @@ import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-res
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
 import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
-import { blockerHoldFields } from "./issue-blocker-attention-probe.js";
+import { blockerHoldCondition, blockerHoldFields } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -308,7 +308,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     .from(issueRecoveryActions)
     .where(and(
       eq(issueRecoveryActions.companyId, companyId),
-      sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
+      blockerHoldCondition(),
     ));
   const allRows = await timing.time("lane_recovery", () =>
     summaryOnly ? baseQuery : baseQuery.orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
@@ -317,7 +317,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
   const recoveryRows: RecoveryLaneRow[] = [];
   const activeRecoveryActionFacts: ActiveRecoveryActionFact[] = [];
   for (const row of allRows) {
-    allActiveRecoveryIssueIds.add(row.sourceIssueId);
+    // Resolved file saves cover blockers only; they are not open actions.
+    if (row.status !== "resolved") allActiveRecoveryIssueIds.add(row.sourceIssueId);
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
