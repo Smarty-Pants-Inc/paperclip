@@ -61,8 +61,10 @@ export async function finishWorkspaceSaveCheck(input: {
     throw new Error(refusal);
   }
   // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
-  // recorded is not made: the report goes through, and the save after the turn holds the task as before.
-  const handBack = !await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId);
+  // recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
+  // turn holds the task as before.
+  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch(() => null);
+  const handBack = handedBack === false;
   if (await record(outcome, reason, handBack) && handBack) throw new Error(refusal);
 }
 
