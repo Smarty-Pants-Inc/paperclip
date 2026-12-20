@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { ThemeProvider } from "@/context/ThemeContext";
 import { answeredAskUserQuestionsInteraction as answered } from "@/fixtures/issueThreadInteractionFixtures";
+import { MarkdownBody } from "@/components/MarkdownBody";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
@@ -11,11 +12,36 @@ const receipts = Array.from({ length: 16 }, (_, index) => ({
   ...answered, id: `answered-${index}`,
 }));
 
-function SavedAnswers() {
-  return receipts.map(receipt => <TaskChatMessageBody key={receipt.id} item={{
+function SavedAnswers({ items = receipts }: { items?: typeof receipts }) {
+  return items.map(receipt => <TaskChatMessageBody key={receipt.id} item={{
     id: receipt.id, kind: "message", author: "human", text: "", questionReceipt: receipt,
   }} />);
 }
+
+it("parses each saved prompt and selected choice once as the parent chat updates", () => {
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  // Count actual renders inside React.memo, not the number of elements the parent creates.
+  const renders = vi.spyOn(MarkdownBody as typeof MarkdownBody & { type: typeof MarkdownBody }, "type");
+  try {
+    for (let turn = 0; turn < 4; turn++) {
+      act(() => root.render(<ThemeProvider><SavedAnswers /></ThemeProvider>));
+    }
+    // Each receipt has two prompts and four selected choices.
+    expect(host.querySelectorAll("dl .paperclip-markdown")).toHaveLength(receipts.length * 6);
+    expect(renders).toHaveBeenCalledTimes(receipts.length * 6);
+
+    const changed = structuredClone(receipts[0]!);
+    changed.payload.questions[0]!.options[0]!.label = "**Updated choice**";
+    act(() => root.render(<ThemeProvider><SavedAnswers items={[changed, ...receipts.slice(1)]} /></ThemeProvider>));
+    expect(host.querySelector("dd strong")?.textContent).toBe("Updated choice");
+    expect(renders).toHaveBeenCalledTimes(receipts.length * 6 + 1);
+  } finally {
+    renders.mockRestore();
+    act(() => root.unmount());
+    host.remove();
+  }
+});
 
 function PendingDock() {
   const takeoverRef = useRef<HTMLElement>(null);
