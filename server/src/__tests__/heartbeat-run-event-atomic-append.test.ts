@@ -302,9 +302,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 6))).toMatchObject({ disposition: "duplicate" });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 8))).toMatchObject({ disposition: "committed", highestContiguousSourceSeq: 8 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
-    // A gap removes the cursor, so the event that fills it recounts.
+    // A gap keeps the cursor below it, so the event that fills it walks the events after it.
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 10))).toMatchObject({ highestContiguousSourceSeq: 8 });
-    expect((await readRun(runId)).nativeSourceCursors).toEqual({});
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 8 });
     expect(await appendHeartbeatRunEvent(db, nativeEvent(runId, 9))).toMatchObject({ highestContiguousSourceSeq: 10 });
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 10 });
     expect((await readEvents(runId)).map(row => row.sourceSeq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 10, 9]);
@@ -458,8 +458,9 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     const { result, statements } = await batch;
     expect(statements[0]).toMatch(/^with snapshot_run as /);
     expect(statements[1]).toMatch(/^begin/i);
+    // The other writer stored 2 and 3 before the batch took the lock, so 1..3 are stored when 2 is replayed.
     expect(result.map(receipt => [receipt.disposition, receipt.row.seq, receipt.highestContiguousSourceSeq]))
-      .toEqual([["duplicate", 2, 2], ["duplicate", 3, 3], ["committed", 4, 4]]);
+      .toEqual([["duplicate", 2, 3], ["duplicate", 3, 3], ["committed", 4, 4]]);
     expect((await readEvents(runId)).map(row => [row.seq, row.sourceSeq])).toEqual([[1, 1], [2, 2], [3, 3], [4, 4]]);
     expect(await readRun(runId)).toMatchObject({ nextEventSeq: 5, nativeSourceCursors: { "native-writer": 4 } });
   });
@@ -600,6 +601,81 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
     await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
     return runId;
   };
+
+  it.each(["default", "prepared"] as const)("acknowledges exactly the stored run from 1 through holes, fills in any order, replays and wakes (%s statements)", async (mode) => {
+    const connection = mode === "default" ? db : createDb(externalTestDatabaseUrl ?? temporary!.connectionString, { prepare: true });
+    let state = mode === "default" ? 0x51c0_7e11 : 0x0dd5_eed5;
+    const random = (limit: number) => {
+      state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) >>> 0;
+      return state % limit;
+    };
+    const contiguous = (stored: Set<number>) => { let end = 0; while (stored.has(end + 1)) end += 1; return end; };
+    try {
+      for (let stream = 0; stream < 8; stream += 1) {
+        // Half the streams start without their first event (1, or 2 and up, missing), as an attached run does.
+        const runId = stream % 2 ? await nativeTaskRun(`Holes ${mode} ${stream}`) : await makeRun();
+        const stored = new Set<number>();
+        let next = 1 + random(3);
+        for (let step = 0; step < 40; step += 1) {
+          const choice = random(12);
+          const missing = Array.from({ length: next - 1 }, (_, index) => index + 1).filter(sourceSeq => !stored.has(sourceSeq));
+          let sourceSeqs: number[];
+          if (choice < 4) sourceSeqs = Array.from({ length: 1 + random(6) }, (_, index) => next + index);
+          else if (choice < 6) sourceSeqs = Array.from({ length: 1 + random(4) }, (_, index) => next + 1 + random(4) + index);
+          else if (choice < 9 && missing.length > 0) {
+            // Fill some holes, later ones first as often as earlier ones.
+            sourceSeqs = missing.filter(() => random(2) === 0).slice(0, 4);
+            if (random(2)) sourceSeqs.reverse();
+            if (sourceSeqs.length === 0) sourceSeqs = [missing[random(missing.length)]!];
+          } else if (stored.size > 0) {
+            const replayed = [...stored];
+            sourceSeqs = Array.from({ length: 1 + random(3) }, () => replayed[random(replayed.length)]!);
+            sourceSeqs = [...new Set(sourceSeqs)];
+          } else sourceSeqs = [next];
+          // Deltas take the one-statement path when they can; turn ends and, on the task runs, progress take the
+          // locked path with their wakes, replays included.
+          const eventType = ["item.delta", "turn.completed", stream % 2 ? "tool.execution.progressed" : "item.delta"][random(3)]!;
+          const inputs = sourceSeqs.map(sourceSeq => ({ ...nativeEvent(runId, sourceSeq, eventType), runId }));
+          const result = random(4) === 0 && inputs.length === 1
+            ? [await appendHeartbeatRunEvent(connection, inputs[0]!)]
+            : await appendHeartbeatRunEventBatch(connection, inputs);
+          const expected = sourceSeqs.map(sourceSeq => {
+            const disposition = stored.has(sourceSeq) ? "duplicate" : "committed";
+            stored.add(sourceSeq);
+            return [sourceSeq, disposition, contiguous(stored)];
+          });
+          expect(result.map(receipt => [receipt.row.sourceSeq, receipt.disposition, receipt.highestContiguousSourceSeq])).toEqual(expected);
+          next = Math.max(next, ...sourceSeqs.map(sourceSeq => sourceSeq + 1));
+        }
+        // The cursor never claims an event that is not stored.
+        const cursor = (await readRun(runId)).nativeSourceCursors?.["native-writer"];
+        if (cursor !== undefined) expect(cursor).toBeLessThanOrEqual(contiguous(stored));
+        expect((await readEvents(runId)).map(row => row.sourceSeq).sort((a, b) => a! - b!)).toEqual([...stored].sort((a, b) => a - b));
+      }
+    } finally {
+      if (connection !== db) await connection.$client.end({ timeout: 1 });
+    }
+  }, 120_000);
+
+  it("acknowledges exactly the stored run from 1 when one writer fills holes while another appends past them", async () => {
+    const runId = await makeRun();
+    // 1..40 without 5, 12, 13 and 30.
+    const holes = [5, 12, 13, 30];
+    await appendHeartbeatRunEventBatch(db, Array.from({ length: 40 }, (_, index) => index + 1)
+      .filter(sourceSeq => !holes.includes(sourceSeq)).map(sourceSeq => nativeEvent(runId, sourceSeq)));
+    const [filler, appender] = await Promise.all([
+      (async () => { const out = []; for (const sourceSeq of [30, 13, 5, 12]) out.push(await appendHeartbeatRunEvent(otherDb, nativeEvent(runId, sourceSeq))); return out; })(),
+      (async () => { const out = []; for (let start = 41; start <= 100; start += 6) {
+        out.push(...await appendHeartbeatRunEventBatch(db, Array.from({ length: 6 }, (_, index) => nativeEvent(runId, start + index))));
+      } return out; })(),
+    ]);
+    // Every acknowledgement was true when it was given, and the last fill acknowledges everything.
+    // 41..100 were appended in ten batches of six.
+    for (const receipt of [...filler, ...appender]) expect(receipt.highestContiguousSourceSeq).toBeLessThanOrEqual(100);
+    expect(filler.at(-1)!.highestContiguousSourceSeq).toBeGreaterThanOrEqual(40);
+    expect((await appendHeartbeatRunEvent(db, nativeEvent(runId, 101))).highestContiguousSourceSeq).toBe(101);
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 101 });
+  });
 
   it("appends an event whose only wake is chat progress in one statement and wakes progress after it commits", async () => {
     const runId = await nativeTaskRun("Progress task");

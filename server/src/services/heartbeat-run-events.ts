@@ -6,7 +6,7 @@ import { isNativeResponseEvidence, notifyNativeResponsePresentation } from "./na
 import { isSafeNativeChatProgressEventType } from "./safe-native-chat-progress.js";
 import { chatNativeProgressCommitNotification, notifyChatNativeProgress, publishChatNativeProgressSettled } from "./chat-native-progress-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { and, asc, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
+import { and, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
@@ -581,12 +581,11 @@ async function appendNativeSourceEvent(
   if (run.xid) primeDatabaseWorkTransactionId(tx, run.xid);
   const knownNew = run.probe_current === true && run.replay_found === false;
   // The stored cursor says the run holds every event of this source up to it.
-  // An event at or just past it moves the cursor without counting the run's
-  // events; any other event, or a run without a cursor, recounts them.
+  // An event at or below it is a replay and reads no other event. Any other
+  // event finds where the source's stored run of consecutive events ends,
+  // starting from the cursor (from 0 without one), and moves the cursor there.
   const storedCursor = run.source_cursor === null || run.source_cursor === undefined ? null : Number(run.source_cursor);
-  const inOrderCursor = storedCursor !== null && source.sourceSeq <= storedCursor + 1
-    ? (source.sourceSeq === storedCursor + 1 ? source.sourceSeq : storedCursor)
-    : null;
+  const inOrderCursor = storedCursor !== null && source.sourceSeq <= storedCursor ? storedCursor : null;
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
   const sourceHash = nativeSha256(source.canonicalPayload);
@@ -602,8 +601,7 @@ async function appendNativeSourceEvent(
       const row = decodeRunEventRow(existing);
       if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
       return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor
-        ?? (!await firstSourceEventStored(tx, input.runId, source.sourceInstanceId) ? 0 : await contiguousCursor(tx, input.runId,
-          source.sourceInstanceId, await retainedSourceRange(tx, input.runId, source.sourceInstanceId), true)) };
+        ?? await storedContiguousEnd(tx, input.runId, source.sourceInstanceId, storedCursor ?? 0) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
     if (progress) await notifyChatNativeProgress(tx, { companyId: run.company_id, issueId: progress });
@@ -611,46 +609,36 @@ async function appendNativeSourceEvent(
     if (wakes.retention) await notifyAttentionRetentionWork(tx, { companyId: input.companyId, sourceKind: "failed_run" });
   }
 
-  // `existing` and `retained` read the snapshot from before this statement's
+  // `existing` and `contiguous` read the snapshot from before this statement's
   // own insert. A replayed event reserves no sequence and inserts nothing.
-  const counted = source.sourceSeq >= 1 ? 1 : 0;
-  // Nothing is contiguous from 1 while the source's first event is not stored (a run attached to a warm
-  // session, for one, continues the session's numbering above 1). Then the recount reads no event: one
-  // index probe decides it. This statement starts after the lock read returned, so its snapshot holds a
-  // first event that another writer committed before it released the run.
-  const firstEventProbe = inOrderCursor === null && source.sourceSeq > 1;
-  const sourceScope = sql`run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId}`;
+  // This statement starts after the lock read returned, so its snapshot holds
+  // every event another writer committed before it released the run.
+  // Where the stored events end, from the cursor: one index probe when the
+  // event after the cursor is missing (a gap, or a source whose first event
+  // is not stored), and one walk over the events that follow it when it is
+  // stored. A new event just past the stored end extends it, and with it the
+  // stored events that follow.
+  const lowerBound = storedCursor ?? 0;
+  const storedEnd = storedThrough(input.runId, source.sourceInstanceId, lowerBound + 1);
   const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
-  // An in-order event keeps the cursor without reading other events. Any
-  // other event recounts the source: it stores the cursor when the source has
-  // no gap and removes it otherwise, so the event that fills a gap recounts.
-  const cursorUpdate = inOrderCursor !== null
-    ? (inOrderCursor === storedCursor ? sql.empty() : sql`, native_source_cursors = jsonb_set(
-        coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(${inOrderCursor}::bigint))`)
-    : sql`, native_source_cursors = case
-        when retained.retained_count + ${counted}::integer
-          = greatest(coalesce(retained.retained_max, 0), ${counted ? source.sourceSeq : 0}::bigint)
-        then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey},
-          to_jsonb(retained.retained_count + ${counted}::integer))
-        else coalesce(native_source_cursors, '{}'::jsonb) - ${source.sourceInstanceId}::text end`;
   const [result] = await tx.execute<Record<string, unknown>>(sql`
     with existing as (
       select * from heartbeat_run_events where ${replayed} limit 1
-    )${inOrderCursor !== null ? sql.empty() : firstEventProbe ? sql`, first_event as (
-      select exists (select 1 from heartbeat_run_events where ${sourceScope} and source_seq = 1) as first_stored
-    ), retained as (
-      select count(*) as retained_count, max(source_seq) as retained_max, (select first_stored from first_event) as first_stored
-      from heartbeat_run_events
-      where ${sourceScope} and source_seq >= 1 and (select first_stored from first_event)
-    )` : sql`, retained as (
-      select count(*) as retained_count, max(source_seq) as retained_max
-      from heartbeat_run_events
-      where ${sourceScope} and source_seq >= 1
+    )${inOrderCursor !== null ? sql.empty() : sql`, stored as materialized (
+      select ${storedEnd} as stored_end
+    ), contiguous as (
+      select case when stored.stored_end + 1 = ${source.sourceSeq}::bigint and not exists (select 1 from existing)
+        then ${storedThrough(input.runId, source.sourceInstanceId, source.sourceSeq + 1)}
+        else stored.stored_end end as contiguous_end
+      from stored
     )`}, allocated as (
       update heartbeat_runs
       set next_event_seq = next_event_seq + 1,
-          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}${cursorUpdate}
-      ${inOrderCursor !== null ? sql.empty() : sql`from retained`}
+          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}${inOrderCursor !== null ? sql.empty() : sql`,
+          native_source_cursors = case when contiguous.contiguous_end >= 1
+            then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(contiguous.contiguous_end))
+            else native_source_cursors end`}
+      ${inOrderCursor !== null ? sql.empty() : sql`from contiguous`}
       where id = ${input.runId} and not exists (select 1 from existing)
       returning next_event_seq - 1 as seq
     ), appended as (
@@ -669,28 +657,16 @@ async function appendNativeSourceEvent(
     select true as appended, event.* from appended event
     union all
     select false as appended, event.* from existing event` : sql`
-    select true as appended, event.*, retained.* from appended event cross join retained
+    select true as appended, event.*, contiguous.contiguous_end from appended event cross join contiguous
     union all
-    select false as appended, event.*, retained.* from existing event cross join retained`}
+    select false as appended, event.*, contiguous.contiguous_end from existing event cross join contiguous`}
   `);
   if (!result) throw new Error("heartbeat_run_event_not_persisted");
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
   if (!appended && row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
-  if (inOrderCursor !== null) {
-    return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: inOrderCursor };
-  }
-  // Without its first event the source counted nothing, and the cursor update removed its cursor.
-  if (result.first_stored === false) return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: 0 };
-  const countedHere = appended && counted === 1;
-  return {
-    row,
-    disposition: appended ? "committed" : "duplicate",
-    highestContiguousSourceSeq: await contiguousCursor(tx, input.runId, source.sourceInstanceId, {
-      count: Number(result.retained_count) + (countedHere ? 1 : 0),
-      max: Math.max(Number(result.retained_max ?? 0), countedHere ? source.sourceSeq : 0),
-    }, result.first_stored === true),
-  };
+  return { row, disposition: appended ? "committed" : "duplicate",
+    highestContiguousSourceSeq: inOrderCursor ?? Number(result.contiguous_end) };
 }
 
 /** Every other event that needs the run lock: receipts, run changes and wakes. */
@@ -774,59 +750,24 @@ async function appendLockedEvent(
   return { row, disposition: "committed" as const, highestContiguousSourceSeq: 0 };
 }
 
-const sourceEvents = (runId: string, sourceInstanceId: string) => and(
-  eq(heartbeatRunEvents.runId, runId),
-  eq(heartbeatRunEvents.sourceInstanceId, sourceInstanceId),
-  sql`${heartbeatRunEvents.sourceSeq} >= 1`,
-);
-
-/** Whether a run stores the first event of one source: one probe of the run's source sequence index. */
-async function firstSourceEventStored(db: Db, runId: string, sourceInstanceId: string): Promise<boolean> {
-  const [first] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(sourceEvents(runId, sourceInstanceId), eq(heartbeatRunEvents.sourceSeq, 1)))
-    .limit(1);
-  return Boolean(first);
-}
-
-/** How many events of one source a run retains, and the highest source sequence among them. */
-async function retainedSourceRange(db: Db, runId: string, sourceInstanceId: string) {
-  const [range] = await db
-    .select({
-      count: sql<number>`count(*)`.mapWith(Number),
-      max: sql<number | null>`max(${heartbeatRunEvents.sourceSeq})`.mapWith(Number),
-    })
-    .from(heartbeatRunEvents)
-    .where(sourceEvents(runId, sourceInstanceId));
-  return { count: range?.count ?? 0, max: range?.max ?? 0 };
-}
-
 /**
- * The highest source sequence retained without a gap before it. A stream that
- * arrives in order needs no read: its count equals its highest sequence.
+ * The last source sequence of the run of consecutive stored events of one
+ * source that starts at `first`, or `first - 1` when `first` is not stored.
+ * One index probe, then one ordered pass over that run of events only.
  */
-async function contiguousCursor(
-  db: Db,
-  runId: string,
-  sourceInstanceId: string,
-  range: { count: number; max: number },
-  firstStored = false,
-): Promise<number> {
-  if (!range.count) return 0;
-  if (range.max === range.count) return range.count;
-  const scope = sourceEvents(runId, sourceInstanceId);
-  if (!firstStored && !await firstSourceEventStored(db, runId, sourceInstanceId)) return 0;
-  const [last] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(scope, sql`not exists (
-      select 1 from heartbeat_run_events next_event
-      where next_event.run_id = heartbeat_run_events.run_id
-        and next_event.source_instance_id = heartbeat_run_events.source_instance_id
-        and next_event.source_seq = heartbeat_run_events.source_seq + 1
-    )`))
-    .orderBy(asc(heartbeatRunEvents.sourceSeq))
-    .limit(1);
-  return last?.sourceSeq ?? 0;
+function storedThrough(runId: string, sourceInstanceId: string, first: number): SQL {
+  const scope = sql`run_id = ${runId} and source_instance_id = ${sourceInstanceId}`;
+  return sql`(case when exists (select 1 from heartbeat_run_events where ${scope} and source_seq = ${first}::bigint)
+    then (select block.source_seq from (
+        select source_seq, lead(source_seq) over (order by source_seq) as next_seq
+        from heartbeat_run_events where ${scope} and source_seq >= ${first}::bigint) block
+      where block.next_seq is distinct from block.source_seq + 1 order by block.source_seq limit 1)
+    else ${first}::bigint - 1 end)`;
+}
+
+/** The highest source sequence stored without a gap before it, given that every event up to `lowerBound` is stored. */
+async function storedContiguousEnd(db: Db, runId: string, sourceInstanceId: string, lowerBound: number): Promise<number> {
+  const [end] = await db.execute<{ contiguous_end: string | number }>(sql`
+    select ${storedThrough(runId, sourceInstanceId, lowerBound + 1)} as contiguous_end`);
+  return Number(end!.contiguous_end);
 }

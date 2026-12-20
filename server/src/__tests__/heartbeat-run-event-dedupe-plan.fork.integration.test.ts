@@ -334,14 +334,15 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     expectBoundedReads(both.plans);
   });
 
-  it("late sequence 1 recounts once, stores the cursor, and the stream continues in one statement", async () => {
+  it("late sequence 1 reads the stored events once, stores the cursor, and the stream continues in one statement", async () => {
     const late = await measure("late-first", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, [1])));
     expect(receipts(late.result!)).toEqual([["committed", RUN_EVENTS + 1, 1, RUN_EVENTS + 1]]);
     expect((await readRun(runs.lateFirst)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 });
     const continued = await measure("after-late-first", connection =>
       appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, range(RUN_EVENTS + 2, BATCH))));
     expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 2, BATCH));
-    expect(late.summary.recounts).toBe(1);
+    // Sequence 1 joins it to the stored events: the append that stores it reads them once.
+    expect(late.plans.filter(plan => lockedAppend(plan) && plan.eventReads >= EVENT_READ_BUDGET).length).toBeLessThanOrEqual(1);
     expect(continued.sent).toHaveLength(1);
     expectBoundedReads(continued.plans);
   });
