@@ -7,7 +7,7 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, environmentLeases, environments,
-  executionWorkspaces, heartbeatRuns, issueApprovals,
+  executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, personStopReceipts, workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -17,7 +17,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { attentionService } from "../services/attention.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -314,6 +314,21 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await resume(f, path === "sweep" ? "message" : "retry");
   });
 
+  it("an unrelated task with only an aged wake still gets its ordinary assigned-work turn", async () => {
+    const f = await repaired();
+    const { companyId, agentId } = f;
+    const createdAt = new Date(Date.now() - 600_000);
+    const issueId = await h.insertIssue({ companyId, identifier: "RPL-4", title: "Other work", status: "in_progress",
+      assigneeAgentId: agentId, responsibleUserId: f.userId, createdAt, updatedAt: createdAt });
+    await h.db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", reason: "issue_execution_deferred",
+      status: "deferred_issue_execution", payload: { issueId }, createdAt });
+    closeProcessRunAdmission();
+    try {
+      expect(await f.heartbeat.checkAssignedWorkInvariant({ companyId, issueId })).toMatchObject({ outcome: "repaired" });
+      expect(await f.runs()).toMatchObject([{ status: "queued", contextSnapshot: { issueId, source: "issue.assigned_work_invariant" } }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
+
   it("a native non-person turn cannot automatically steer a peer saved behind repair", async () => {
     const f = await repaired();
     const [run] = await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
@@ -321,30 +336,53 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       contextSnapshot: { issueId: f.issueId, wakeReason: "issue_continuation_needed" } }).returning();
     const [issue] = await h.db.update(issues).set({ executionRunId: run!.id, checkoutRunId: run!.id })
       .where(eq(issues.id, f.issueId)).returning();
+    await h.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: run!.id, agentId: f.agentId, seq: 1,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } });
     const head = () => findAutomaticSteeringHead(h.db, issue!, run!, true);
+    const locked = (queueId: string, commentId: string) => createQueuedCommentSteeringAdapter(h.db, { requireQueueHead: true })
+      .withLockedTarget({ issue: issue!, queueId, commentId, targetRunId: run!.id, revision: "", automatic: true,
+        actor: { actorType: "agent", actorId: f.sender, agentId: f.sender, runId: null, agentApiKeyId: null } },
+      target => target.readPendingQueue());
+    const peer = (await f.wakes()).find(row => row.requestedByActorId === f.sender)!;
     expect.soft(await head()).toBeNull();
+    // Force the second read as if selection ran just before the repair.
+    await expect.soft(locked(peer.id, f.commentId)).rejects.toMatchObject({ code: "queued_comment_order_mismatch" });
+    expect((await f.wakes()).find(row => row.id === peer.id)).toMatchObject({ status: "deferred_issue_execution",
+      runId: null, requestedByActorId: f.sender, payload: { commentId: f.commentId, preDispatchInputOnly: true } });
     const commentId = randomUUID();
     await h.db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
       authorType: "agent", authorAgentId: f.sender, body: "New information for this turn." });
     const [ordinary] = await h.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
       source: "automation", reason: "issue_commented", requestedByActorType: "agent", requestedByActorId: f.sender,
-      status: "deferred_issue_execution", payload: { issueId: f.issueId, commentId, preDispatchInputOnly: true } }).returning();
+      status: "deferred_issue_execution", payload: { issueId: f.issueId, commentId, preDispatchInputOnly: true,
+        _paperclipWakeContext: { wakeCommentIds: [commentId] } } }).returning();
     expect(await head()).toMatchObject({ queueId: ordinary!.id, commentId });
+    expect(await locked(ordinary!.id, commentId)).toMatchObject({ state: "deferred", queueId: ordinary!.id });
   });
 
   it("a new peer message does not grant permission after repair but reaches the requested turn", async () => {
     const f = await repaired();
+    const comments = async () => (await board(f).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[];
+    const notices = async () => (await comments()).filter(row => row.presentation?.title === "Task waiting after file repair");
+    expect.soft(await notices()).toMatchObject([{ authorType: "system", body: expect.stringContaining("Send a new message"),
+      presentation: { kind: "system_notice", detailsDefaultOpen: true } }]);
     const commentId = randomUUID();
+    const [peer] = await h.db.insert(agents).values({ companyId: f.companyId, name: "Second reviewer", adapterType: "process" }).returning();
     await h.db.insert(issueComments).values({ id: commentId, companyId: f.companyId, issueId: f.issueId,
-      authorType: "agent", authorAgentId: f.sender, body: "Further information." });
+      authorType: "agent", authorAgentId: peer!.id, body: "Further information." });
     await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
-      requestedByActorType: "agent", requestedByActorId: f.sender, payload: { issueId: f.issueId, commentId },
+      requestedByActorType: "agent", requestedByActorId: peer!.id, payload: { issueId: f.issueId, commentId },
       contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeCommentId: commentId, source: "issue.comment" } });
     await f.sweep();
     expect.soft((await f.runs()).map(row => row.status)).toEqual([]);
     expect((await f.wakes()).find(row => row.payload?.commentId === commentId)).toMatchObject({
-      requestedByActorId: f.sender, status: "deferred_issue_execution", runId: null });
+      requestedByActorId: peer!.id, status: "deferred_issue_execution", runId: null });
+    expect.soft(await notices()).toMatchObject([{ body: expect.stringMatching(/waiting.*Second reviewer/i) }]);
     await resume(f, "retry");
+    expect(await notices()).toHaveLength(0);
+    expect((await comments()).find(row => row.id === commentId)).toMatchObject({ authorType: "agent", authorAgentId: peer!.id,
+      body: "Further information." });
+    expect((await f.runs()).flatMap(r => r.contextSnapshot?.wakeCommentIds ?? []).filter(id => id === commentId)).toHaveLength(1);
     expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
       commentIds: [commentId] })).toEqual(new Set([commentId]));
   });
