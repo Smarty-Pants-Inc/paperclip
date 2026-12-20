@@ -157,12 +157,12 @@ describe("Photon early typing guard and wake receipt authorization", () => {
           firstGuard.releaseStart();
           if (typingGuardHoldMs > 0) await firstGuard.locked;
           else await firstGuard.done;
-          await request.authorize(tx);
+          await request.authorize(tx as unknown as Db);
           await tx.insert(agentWakeupRequests).values({
             id: request.id,
             companyId: request.companyId,
             agentId: assignedAgentId,
-            source: opts.source,
+            source: opts.source!,
             triggerDetail: opts.triggerDetail,
             reason: opts.reason,
             payload: opts.payload,
@@ -224,9 +224,9 @@ describe("Photon early typing guard and wake receipt authorization", () => {
     };
     const originalTransaction = db.transaction.bind(db);
     db.transaction = (async (work: (tx: never) => Promise<unknown>, ...args: never[]) =>
-      originalTransaction(async (tx: never) => {
+      originalTransaction(async (tx) => {
         const inGuard = guardContext.getStore() === true;
-        const result = await work(tx);
+        const result = await work(tx as never);
         if (inGuard && guardArmed && !heldFirstGuardTx) {
           heldFirstGuardTx = true;
           if (typingGuardHoldMs > 0) {
@@ -289,7 +289,7 @@ describe("Photon early typing guard and wake receipt authorization", () => {
       expect(errorCode, "55P03: receipt authorization hit the typing guard's endpoint row lock").toBeNull();
       expect(t.wakeup).toHaveBeenCalledTimes(1);
       expect(action.status, "the accepted inbound wake must be durable on the first pass").toBe("processed");
-      const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.id, action.deliveryId));
+      const [delivery] = await db.select().from(chatDeliveries).where(eq(chatDeliveries.id, action.deliveryId!));
       expect(delivery?.state).toBe("processed");
     } finally {
       t.restartDbTransaction();
