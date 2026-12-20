@@ -1,0 +1,70 @@
+import { and, eq, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, nativeRunFinalizations,
+  statusDecisions, workAssessments, type Db } from "@paperclipai/db";
+import { redactNativeResultText } from "../../redaction.js";
+import type { ActivityPublication } from "../activity-log.js";
+import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+
+type Run = typeof heartbeatRuns.$inferSelect;
+export function beforeCapTurn(run: Run) {
+  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.retryOfRunId &&
+    run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
+}
+
+/** Called with the task and attempt locked, before the first turn reservation.
+ * A cap is an opportunity to continue, never permission to wait ahead of input
+ * or reverse a later task decision. Only the original owner can restore its wait. */
+export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
+  publications?: ActivityPublication[]) {
+  const source = run.retryOfRunId, issueId = run.issueId;
+  if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  const [prior] = await tx.select({ status: heartbeatRuns.status,
+    executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+    action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
+    .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
+    .innerJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
+    .innerJoin(workAssessments, eq(workAssessments.id, nativeRunFinalizations.assessmentId))
+    .innerJoin(issues, eq(issues.id, nativeRunFinalizations.issueId)).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, source), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
+      eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
+      eq(nativeRunFinalizations.phase, "committed"), eq(statusDecisions.applicationState, "applied"),
+      eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
+      sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
+      eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
+  if (!prior || [prior.executionRunId, prior.checkoutRunId].some(id => id && id !== run.id && id !== source)) return "superseded";
+
+  const { issueService, TERMINAL_HEARTBEAT_RUN_STATUSES } = await import("../issues.js");
+  if (cause === "check" && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
+      !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" })) {
+    const [waiting] = await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
+      where company_id = ${run.companyId} and agent_id = ${run.agentId} and status = 'deferred_issue_execution'
+        and payload->>'issueId' = ${issueId}) or exists (select 1 from ${issueThreadInteractions}
+      where company_id = ${run.companyId} and issue_id = ${issueId} and kind = 'ask_user_questions'
+        and status = 'pending' and (dismissed_at is null or source_run_id = ${source}))`);
+    if (!waiting) return "quiet";
+  }
+  // Never take the lock from a live writer. Startup cancellation owns its settlement.
+  if (run.status === "running") return "opening";
+  const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
+  await issueService(tx).updateForCompany(issueId, run.companyId, { status: "blocked", unblockDescriptor: { owner: "board", action },
+    expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId } }, tx, publications);
+  return "restored";
+}
+
+/** A pre-provider wait is a refusal, not a new chain of automatic retries. */
+export async function refuseCapRetry(db: Db, candidate: Run) {
+  if (!beforeCapTurn(candidate) || !candidate.issueId) return false;
+  const issueId = candidate.issueId;
+  return db.transaction(async tx => {
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
+      eq(heartbeatRuns.id, candidate.id))).for("update");
+    if (!run || run.status !== "cancelled" || !beforeCapTurn(run)) return false;
+    const result = await capStart(tx as unknown as Db, run, "contention");
+    if (result === "restored") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
+      .where(eq(heartbeatRuns.id, run.id));
+    return true;
+  });
+}

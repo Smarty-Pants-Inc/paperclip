@@ -14,6 +14,8 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -203,7 +205,7 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
 function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
   // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
   // a person's block after scheduling still stops it.
-  if (contextSnapshot?.livenessContinuationReason === "pi_tool_call_limit_reached") return "native_safe_replacement";
+  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
@@ -211,7 +213,7 @@ function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: R
     "native_resume_refused_continuation", "interrupted_preparation",
     // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
     // later block or another run's lock stops it before dispatch.
-    "pi_tool_call_limit_reached"].includes(retryReason ?? "")) return "native_safe_replacement";
+    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -1072,7 +1074,14 @@ export function createPostgresRunDispatchAdapter(
           : { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
 
-      const gate = decideScheduledRetryGate(factsResult.facts, now);
+      let gate = decideScheduledRetryGate(factsResult.facts, now);
+      if (beforeCapTurn(run)) {
+        const result = await capStart(tx, run, gate.allowed ? "check" : "refusal", publications);
+        if (result === "restored" || (gate.allowed && result === "superseded")) {
+          gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
+            reason: CAP_START_MESSAGE, details: {} };
+        }
+      }
 
       // Preserve legacy transient retry behavior for runs that only carry a
       // loose task context rather than a persisted issue row: a missing

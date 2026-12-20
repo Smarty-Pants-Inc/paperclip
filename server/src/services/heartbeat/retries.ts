@@ -1,4 +1,7 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
+import { isPreDispatchResourceWait } from "../pre-dispatch-execution-evidence.js";
+import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -547,6 +550,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
+    if (isPreDispatchResourceWait(run) && await refuseCapRetry(db, run)) {
+      return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
+    }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
       reason: "Review the provider account's billing and usage allowance before retrying.",
       issueId: readNonEmptyString(run.contextSnapshot?.issueId) };

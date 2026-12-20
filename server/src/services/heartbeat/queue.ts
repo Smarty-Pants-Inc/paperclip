@@ -96,6 +96,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { beforeCapTurn, capStart } from "../native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
@@ -5287,16 +5289,25 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             scheduledRun: typeof heartbeatRuns.$inferSelect,
           ) => {
             const issueCancelled = issue.status === "cancelled";
-            if (
-              scheduledRun.status !== "scheduled_retry" ||
-              (scheduledRun.agentId === issue.assigneeAgentId &&
-                !issueCancelled)
-            ) {
-              return false;
-            }
+            // The same task lock serializes incoming work with promotion and
+            // queued claim. Withdraw the unstarted cap run before admitting the
+            // input normally, rather than merging it with a disposable attempt.
+            const cap = beforeCapTurn(scheduledRun) && !issueCancelled && scheduledRun.agentId === issue.assigneeAgentId;
+            if (cap) {
+              const [current] = await tx.select().from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, scheduledRun.id),
+                eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+              )).for("update");
+              if (!current || current.resultJson?.startupCancellation || !beforeCapTurn(current)) return false;
+              scheduledRun = current;
+              if (await capStart(tx as unknown as Db, current, "input", issueActivityPublications) === "restored") {
+                Object.assign(issue, await lockIssue());
+              }
+            } else if (scheduledRun.status !== "scheduled_retry" ||
+              (scheduledRun.agentId === issue.assigneeAgentId && !issueCancelled)) return false;
 
             const now = new Date();
-            const reason = issueCancelled
+            const reason = cap ? CAP_START_MESSAGE : issueCancelled
               ? "Cancelled because the issue was cancelled before the scheduled retry became due"
               : "Cancelled because the issue was reassigned before the scheduled retry became due";
             await notifyInstructionCollection(tx, { companyId: scheduledRun.companyId, runId: scheduledRun.id });
@@ -5313,13 +5324,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 error: reason,
                 errorCode: issueCancelled
                   ? "issue_cancelled"
-                  : "issue_reassigned",
+                  : cap ? CAP_START_REFUSED : "issue_reassigned",
                 updatedAt: now,
               })
               .where(
                 and(
                   eq(heartbeatRuns.id, scheduledRun.id),
-                  eq(heartbeatRuns.status, "scheduled_retry"),
+                  eq(heartbeatRuns.status, scheduledRun.status),
                 ),
               )
               .returning()
@@ -5371,7 +5382,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eventType: "lifecycle",
               stream: "system",
               level: "warn",
-              message: issueCancelled
+              message: cap ? reason : issueCancelled
                 ? "Scheduled retry cancelled because issue was cancelled before it became due"
                 : "Scheduled retry cancelled because issue ownership changed before it became due",
               payload: {
@@ -5411,6 +5422,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .then((rows) => rows[0] ?? null)
             : null;
           let activeExecutionAgentNameKey = issue.executionAgentNameKey;
+          // A just-committed cap can still be behind the source that is
+          // projecting its result. The source remains the ordinary live owner.
+          if (activeExecutionRun?.status === "running" && activeExecutionRun.driverKind === "pi_rpc") {
+            const [successor] = await tx.select().from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, activeExecutionRun.id),
+              eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE), eq(heartbeatRuns.issueId, issue.id),
+              inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+            )).limit(1);
+            if (successor) await cancelStaleScheduledRetry(successor);
+          }
           const manualExecutionHold = activeExecutionRun && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId: activeExecutionRun.id, issueId: issue.id });
           // A failed native run that waits for its own same-run resume still
@@ -6700,7 +6721,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
-      (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
+      (beforeCapTurn(rawCoalescedTarget) || hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
