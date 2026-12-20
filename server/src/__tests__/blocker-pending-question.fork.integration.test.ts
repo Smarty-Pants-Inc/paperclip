@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
@@ -17,6 +17,8 @@ import { issueService } from "../services/issues.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
 import { readSystemRecovery } from "../services/system-recovery-state.js";
@@ -58,7 +60,8 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
   }
 
   async function setup(question: boolean, phase: "adopted" | "unbound" | "bound" | "held",
-    policy: "wake_assignee" | "wake_assignee_on_accept" = "wake_assignee", separateRecipient = false, fromComment = false) {
+    policy: "wake_assignee" | "wake_assignee_on_accept" = "wake_assignee", separateRecipient = false,
+    origin?: "opening" | "reference") {
     const { db } = h;
     const { companyId, workerId, reviewerId, errorAgentId } = await h.seedCompany();
     const userId = randomUUID();
@@ -81,14 +84,15 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
     const issueId = await h.insertIssue({ companyId, identifier: "ATN-1", title: "Choose a report",
       status: "in_progress", assigneeAgentId: workerId, responsibleUserId: userId });
-    const comment = fromComment ? await issueService(db).addComment(issueId, "Prepare a report.", { userId }) : null;
+    const comment = origin ? await issueService(db).addComment(issueId, "Prepare a report.", { userId }) : null;
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId, scopeKind: "issue",
       runtimeMode: "native", nativeIssueId: issueId, status: "running", startedAt: new Date(), contextSnapshot: { issueId,
-        ...(comment && { taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+        ...(comment && origin === "opening" && { taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
           commentId: comment.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id] }) } }).returning();
     const runId = run!.id;
     const ask = question ? await issueThreadInteractionService(db).create({ companyId, id: issueId }, {
       kind: "ask_user_questions", sourceRunId: runId, continuationPolicy: policy, addresseeUserId: recipient,
+      ...(origin === "reference" && { sourceCommentId: comment!.id }),
       payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?", selectionMode: "single",
         options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
     }, { agentId: workerId, runId }) : null;
@@ -151,12 +155,19 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     await heartbeatService(h.db).drainActiveRunExecutions();
   }
 
-  it.each(["adopted", "unbound", "held", "held on accept", "wrong source", "held after comment", "held after comment on accept"] as const)(
-    "only a block waiting for this answer can resume: %s", async phase => {
+  it.each(["adopted", "unbound", "held", "held on accept", "wrong source", "held after comment", "held after comment on accept",
+    "edited opening", "unread reference"] as const)("only a block waiting for this answer can resume: %s", async phase => {
     const fromComment = phase === "held after comment" || phase === "held after comment on accept";
     const held = phase === "held" || phase === "held on accept" || fromComment;
+    const separateRecipient = held || phase === "edited opening" || phase === "unread reference";
+    const origin = phase === "unread reference" ? "reference" : fromComment || phase === "edited opening" ? "opening" : undefined;
     const { app, api, companyId, issueId, ask, runId, workerId, recipient, board, comment } = await setup(true,
-      phase === "wrong source" || held ? "held" : phase, phase.endsWith("on accept") ? "wake_assignee_on_accept" : "wake_assignee", held, fromComment);
+      phase === "adopted" || phase === "unbound" ? phase : "held",
+      phase.endsWith("on accept") ? "wake_assignee_on_accept" : "wake_assignee", separateRecipient, origin);
+    if (phase === "edited opening") {
+      await h.db.update(issueComments).set({ body: "Prepare the revised report.", updatedAt: new Date() })
+        .where(eq(issueComments.id, comment!.id));
+    }
     if (phase === "wrong source") {
       const other = await h.insertIssue({ companyId, identifier: "ATN-2", title: "Other", status: "done" });
       const [source] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId: other,
@@ -167,8 +178,9 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     const mine = `${api}/attention?view=mine&all=true`;
     const respondent = board(recipient);
     const items = (await request(respondent).get(mine).expect(200)).body;
-    expect.soft(items.countsBySourceKind).toMatchObject({ issue_thread_interaction: 1, blocker_attention: held ? 0 : 1 });
-    if (held) expect.soft((await request(app).get(mine).expect(200)).body.items).toEqual([]);
+    expect.soft(items.countsBySourceKind).toMatchObject({ issue_thread_interaction: 1, blocker_attention: separateRecipient ? 0 : 1 });
+    if (separateRecipient) expect.soft((await request(app).get(mine).expect(200)).body.items)
+      .toMatchObject(held ? [] : [{ sourceKind: "blocker_attention", subject: { id: issueId } }]);
     expect.soft((await request(app).get(`/api/issues/${issueId}`).expect(200)).body.blockerAttention.state)
       .toBe(held ? "covered" : "needs_attention");
     await answer(respondent, issueId, ask!.id);
@@ -180,10 +192,11 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     }
     expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
     if (comment) {
-      expect(ask!.sourceCommentId).toBeNull(); // Delivery infers the owner's comment from the run.
+      expect(ask!.sourceCommentId).toBe(phase === "unread reference" ? comment.id : null);
       expect(comment.authorUserId).not.toBe(recipient);
       expect(await receipt()).toMatchObject({ requestedByActorId: recipient,
-        payload: { interactionId: ask!.id, sourceCommentId: comment.id, sourceRunId: runId } });
+        payload: { interactionId: ask!.id, sourceCommentId: comment.id, sourceRunId: runId,
+          _paperclipWakeContext: { wakeCommentIds: [comment.id] } } });
     }
     const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const state = readSystemRecovery(hold!.evidence)!;
@@ -195,7 +208,21 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     const heartbeat = heartbeatService(h.db);
     const requestId = (await receipt())!.id;
     const resume = () => heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId, onError: error => { throw error; } });
-    await resume();
+    if (comment) {
+      // Count all successors before the local process runs and can request disposition repair.
+      closeProcessRunAdmission();
+      try {
+        await resume();
+        await resume();
+        const queued = await h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId)));
+        expect(queued).toMatchObject(held ? [{ status: "queued", agentId: workerId, wakeupRequestId: requestId }] : []);
+        if (held) expect(await materializeNativeInteractionResponses({ db: h.db, companyId, issueId,
+          runId: queued[0]!.id, agentId: workerId, interactionIds: [ask!.id] })).toMatchObject([{ interactionId: ask!.id,
+          response: { status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+      } finally { resetProcessRunAdmissionForTests(); }
+      await heartbeat.resumeQueuedRunsForAgent(companyId, workerId);
+    } else await resume();
     await heartbeat.drainActiveRunExecutions();
     await resume();
     const runs = await h.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
@@ -209,6 +236,7 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
         expect(runs[0]!.context?.sourceCommentId).toBe(comment.id);
         expect(runs[0]!.context?.wakeCommentId).toBeUndefined();
         expect(runs[0]!.context?.wakeCommentIds).toBeUndefined();
+        expect((await receipt())!.payload?.wakeCommentIds).toBeUndefined();
       }
       for (const viewer of [app, respondent]) {
         const after = (await request(viewer).get(mine).expect(200)).body;
