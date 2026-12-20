@@ -266,7 +266,7 @@ describe.skipIf(!support.supported)("paused agent held messages", () => {
     }).where(eq(agentWakeupRequests.id, later!.id));
     expect(await f.readHeld(f.member)).toEqual([first, second]);
     const { body: queue } = await f.call(f.member, "GET", `/issues/${f.issueId}/queued-comments`);
-    expect(queue.entries[1]).toMatchObject({ position: 1, canEdit: false, canDiscard: false });
+    expect(queue.entries[1]).toMatchObject({ position: 1, canEdit: false, canDiscard: false, heldForLaterWake: true });
   }, 60_000);
 
   it("lists both messages while the agent is paused when both wait in the same deferred wake", async () => {
