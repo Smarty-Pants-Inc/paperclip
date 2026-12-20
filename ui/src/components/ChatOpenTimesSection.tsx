@@ -124,7 +124,7 @@ export function ChatOpenTimesSection() {
                     <td className="py-1 pr-4">{yesNo(record.savedCopy)}</td>
                     <td className="py-1 pr-4">{yesNo(record.codeCached)}</td>
                     <td className="py-1 pr-4">{yesNo(record.newBuild)}</td>
-                    <td className="py-1 pr-4">{seconds(record.signedInMs)}</td>
+                    <td className="py-1 pr-4" data-testid="chat-open-signed-in">{seconds(record.signedInMs)}</td>
                     <td className="py-1 pr-4" data-testid="chat-open-shown">{seconds(record.shownMs)}</td>
                     <td className="py-1 pr-4 font-medium" data-testid="chat-open-newest">{seconds(record.newestMs)}</td>
                   </tr>

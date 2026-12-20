@@ -10,7 +10,8 @@ import { isRestoredSavedRead } from "./persisted-query-cache";
 //
 // One open runs from its start to the newest message from the server in view:
 // - start: navigation start (time 0) for a page load, or the event time of
-//   the click on a chat link or of the back/forward step inside the app;
+//   the history change of an open inside the app (a link, a button, or a
+//   back/forward step in this document);
 // - shown: the first frame in which the conversation is drawn, from whatever
 //   the page had (the saved copy or a read of this open);
 // - newest: the first frame in which the conversation is drawn and every
@@ -18,7 +19,9 @@ import { isRestoredSavedRead } from "./persisted-query-cache";
 //   message is from the saved copy. It equals `shown` when the first frame
 //   already had the server's messages.
 // An open that has not ended within OPEN_DEADLINE_MS, whose tab was hidden,
-// or that another navigation replaced, is not recorded.
+// that another navigation replaced, that the person typed into before the
+// conversation was drawn, or of a chat with no conversation yet, is not
+// recorded.
 
 export const CHAT_OPEN_TIMES_STORAGE_KEY = "paperclip:chat-open-times:v1";
 export const CHAT_OPEN_TIMES_MAX_RECORDS = 100;
@@ -236,7 +239,13 @@ export function noteChatConversationShown(): void {
     if (pending?.id !== open.id) return;
     open.shownAt = now();
     const comments = commentsFromServer(client);
-    open.savedCopy = comments.any && !comments.fromServer;
+    // A chat with no conversation yet (a new, empty chat) has no messages to
+    // wait for; its open is not timed.
+    if (!comments.any) {
+      cancelPending();
+      return;
+    }
+    open.savedCopy = !comments.fromServer;
     if (comments.fromServer) finish(open, open.shownAt);
     else waitForServerComments(open, client);
   });
@@ -254,38 +263,85 @@ function navigationKind(): ChatOpenKind {
   return "new-page";
 }
 
-function chatPathOf(href: string): string | null {
+function pathnameOf(url: string | URL | null | undefined): string | null {
+  if (url === null || url === undefined) return window.location.pathname;
   try {
-    const url = new URL(href, window.location.href);
-    if (url.origin !== window.location.origin) return null;
-    return isAgentChatRoute(url.pathname) ? url.pathname : null;
+    const parsed = new URL(String(url), window.location.href);
+    return parsed.origin === window.location.origin ? parsed.pathname : null;
   } catch {
     return null;
   }
 }
 
-function onClick(event: MouseEvent): void {
-  if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-  const anchor = (event.target as Element | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
-  if (!anchor || (anchor.target && anchor.target !== "_self")) return;
-  const chatPath = chatPathOf(anchor.href);
-  if (!chatPath) {
-    // Another page was asked for: an open still waiting is abandoned.
-    if (pending && new URL(anchor.href, window.location.href).pathname !== pending.pathname) cancelPending();
+let navigatedInDocument = false;
+let documentOpenStarted = false;
+
+/**
+ * React Router commits a navigation after any lazy route code has loaded. The
+ * history entry changes first, when the person acts, so an open inside the app
+ * starts at the history change, whatever control made it (a link, a button).
+ */
+function onHistoryChange(kind: "push" | "replace", url: string | URL | null | undefined, before: string): void {
+  const pathname = pathnameOf(url);
+  if (pathname === null) return;
+  const toChat = isAgentChatRoute(pathname);
+  if (kind === "replace") {
+    // A redirect continues the open that is waiting; it does not start another.
+    if (pending) {
+      if (toChat) pending.pathname = pathname;
+      else cancelPending();
+      return;
+    }
+    // A page load that redirects to a chat before any navigation is that chat's page load.
+    if (toChat && !navigatedInDocument && !documentOpenStarted) beginDocumentOpen(pathname);
     return;
   }
-  if (chatPath === window.location.pathname) return;
-  begin("in-app", event.timeStamp, chatPath);
+  navigatedInDocument = true;
+  // A change of the query or hash only is not a new page.
+  if (pathname === before) return;
+  if (toChat) begin("in-app", now(), pathname);
+  else cancelPending();
+}
+
+function trackHistoryChanges(): void {
+  const history = window.history;
+  const push = history.pushState;
+  const replace = history.replaceState;
+  history.pushState = function pushState(this: History, ...args: Parameters<History["pushState"]>) {
+    const before = window.location.pathname;
+    const result = push.apply(this, args);
+    onHistoryChange("push", args[2], before);
+    return result;
+  };
+  history.replaceState = function replaceState(this: History, ...args: Parameters<History["replaceState"]>) {
+    const before = window.location.pathname;
+    const result = replace.apply(this, args);
+    onHistoryChange("replace", args[2], before);
+    return result;
+  };
 }
 
 function onPopState(event: PopStateEvent): void {
+  navigatedInDocument = true;
   const pathname = window.location.pathname;
-  if (isAgentChatRoute(pathname)) begin("back-forward", event.timeStamp || now(), pathname);
+  // Back or forward inside this document is an open inside the app.
+  if (isAgentChatRoute(pathname)) begin("in-app", event.timeStamp || now(), pathname);
   else cancelPending();
+}
+
+function onKeyDown(): void {
+  // Typing before the conversation is drawn (for example a first message in a
+  // new, empty chat) means the person is not waiting for the page to load.
+  if (pending && pending.shownAt === null) cancelPending();
 }
 
 function onVisibilityChange(): void {
   if (document.visibilityState === "hidden") cancelPending();
+}
+
+function beginDocumentOpen(pathname: string): void {
+  documentOpenStarted = true;
+  begin(navigationKind(), 0, pathname);
 }
 
 /** Starts timing chat opens in this tab. A page load of a chat is timed from navigation start. */
@@ -293,8 +349,9 @@ export function startChatOpenClock(client: QueryClient): void {
   queryClient = client;
   if (started || typeof window === "undefined" || typeof performance === "undefined") return;
   started = true;
-  if (isAgentChatRoute(window.location.pathname)) begin(navigationKind(), 0, window.location.pathname);
-  document.addEventListener("click", onClick, true);
+  if (isAgentChatRoute(window.location.pathname)) beginDocumentOpen(window.location.pathname);
+  trackHistoryChanges();
   window.addEventListener("popstate", onPopState);
+  document.addEventListener("keydown", onKeyDown, true);
   document.addEventListener("visibilitychange", onVisibilityChange);
 }
