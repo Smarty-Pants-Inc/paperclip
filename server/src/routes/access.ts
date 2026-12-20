@@ -4873,11 +4873,39 @@ export function accessRoutes(
       await assertInstanceAdmin(req);
       assertAccessAdminVisible();
       const userId = req.params.userId as string;
-      await access.setUserCompanyAccess(
+      const changes = await access.setUserCompanyAccess(
         userId,
         req.body.companyIds ?? [],
         { actorUserId: req.actor.userId ?? null },
       );
+      const actorId = req.actor.userId ?? "board";
+      for (const membership of changes.archived) {
+        await logActivity(db, {
+          companyId: membership.companyId,
+          actorType: "user",
+          actorId,
+          action: "company_member.archived",
+          entityType: "company_membership",
+          entityId: membership.id,
+          details: {
+            principalId: membership.principalId,
+          },
+        });
+      }
+      for (const membership of [...changes.reactivated, ...changes.inserted]) {
+        await logActivity(db, {
+          companyId: membership.companyId,
+          actorType: "user",
+          actorId,
+          action: "company_member.updated",
+          entityType: "company_membership",
+          entityId: membership.id,
+          details: {
+            membershipRole: membership.membershipRole,
+            status: membership.status,
+          },
+        });
+      }
       res.json(await loadUserCompanyAccessResponse(db, access, userId));
     }
   );

@@ -15,7 +15,7 @@ import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, re
 import { parseObject } from "../../adapters/utils.js";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_BUSY_RETRY_REASON, extractWakeCommentIds, isNonAssigneeWorkspaceBusyRetry } from "../../modules/run-dispatch/index.js";
-import { createAgentIdentityRedactor, secretEnvironmentValues } from "../agent-identity-redaction.js";
+import { createAgentIdentityRedactor, secretEnvironmentValues, secretOutputForms } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { agentIdentityService, supportsManagedAgentIdentity } from "../agent-identity.js";
 import { readAiConnectionConfigurationFailure, readAiCredentialAccessFailure } from "../ai-connection-configuration-failure.js";
@@ -45,7 +45,9 @@ import type { createHeartbeatRetries } from "./retries.js";
 import type { createHeartbeatLifecycle } from "./run-lifecycle.js";
 import { createHeartbeatPreparationTiming } from "./preparation-timing.js";
 import { mcpAppViewsService, renderMcpAppRunContext } from "../mcp-app-views.js";
-import { prepareGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
+import { readGitHubReviewOpening, renderMaskedGitHubReviewOpening } from "../chat-channels/github/review-opening-context.js";
+import { providerInputRedactor } from "../provider-input-redaction.js";
+import { createRunOutputSecretStore } from "../run-secret-redaction.js";
 import {
   ConfigurationIncompleteFailure, applyRunScopedMentionedSkillKeys, connectionsLeftOutForHealth, resolveExecutionRunAdapterConfig,
   resolveRunScopedMentionedSkillKeys, type createHeartbeatRunPreparation, type resolveAcceptedPlanWakeRoutingDecision,
@@ -475,13 +477,59 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
         return null;
       })
     : Promise.resolve(null);
-  // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), read
-  // beside the other preparation with the run's own review scope. Bounded; it never fails or holds up the run.
-  const githubReviewOpeningPreparation = typeof context.issueId === "string" &&
+  // A GitHub review run's first reads (the PR's metadata, changed files with line counts, newest comments), made
+  // beside the other preparation as the run's own read_pull_request calls through the tool gateway (policy with each
+  // call's arguments, audit, result validation). It never fails or holds up the run.
+  const githubReviewOpeningScope = { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id };
+  // The run's managed identity, loaded once: by the opening before its first read (so an identity value quoted in
+  // GitHub text is masked before the gateway stores anything), or else where the configuration needs it below.
+  let agentIdentityPreparation: Promise<Awaited<ReturnType<ReturnType<typeof agentIdentityService>["ensureAgentIdentity"]>> | undefined> | undefined;
+  const prepareAgentIdentity = () => {
+    if (!agentIdentityPreparation) {
+      agentIdentityPreparation = (supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
+        ? time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
+        : Promise.resolve(undefined)).then((identity) => {
+          identityRedactor.values.push(...createAgentIdentityRedactor(identity?.privateKeyPem).values);
+          identityRedactor.values.sort((a, b) => b.length - a.length);
+          return identity;
+        });
+      // Awaited where it is used; a failure the run never reaches is not left unhandled.
+      agentIdentityPreparation.catch(() => undefined);
+    }
+    return agentIdentityPreparation;
+  };
+  // The managed AI connection's resolved values (its credential among them). Only their key names reach the run's
+  // secret keys, so the opening masks the values themselves; masking a model name in GitHub text as well costs nothing.
+  const managedAiOpeningMask = () => {
+    const values = managedAiRuntime ? secretEnvironmentValues(resolvedConfig.env, AI_AUTH_ENV_KEYS).filter((value) => value.length >= 8) : [];
+    const redactor = values.length ? createAgentIdentityRedactor(undefined, values) : null;
+    return <T>(value: T): T => (redactor ? redactor.redact(value) : value);
+  };
+  // Every value registered for the issue's runs (both registries) and this run's resolved secrets, managed AI
+  // credential and identity.
+  const githubReviewOpeningMasks = async (): Promise<Array<<T>(value: T) => T>> => [
+    await providerInputRedactor(db, { companyId: agent.companyId, runId: run.id, issueId: githubReviewOpeningScope.issueId }),
+    managedAiOpeningMask(),
+    (value) => identityRedactor.redact(value),
+  ];
+  const githubReviewOpeningReads = typeof context.issueId === "string" &&
     parseObject(context.paperclipWake).externalChatProvider === "github"
-    ? time("configuration_github_review_opening", () => prepareGitHubReviewOpening(db,
-      { companyId: agent.companyId, agentId: agent.id, issueId: context.issueId as string, runId: run.id }))
+    ? time("configuration_github_review_opening", async () => {
+        // The values this run resolved are registered before the first read (the heartbeat registers them again after
+        // configuration), so the gateway's stored summary of each call masks them as well.
+        await createRunOutputSecretStore(db).registerAll(agent.companyId, run.id,
+          identityRedactor.secretSources.filter((value) => secretOutputForms([value]).length > 0));
+        await prepareAgentIdentity();
+        const masks = await githubReviewOpeningMasks();
+        // Masked in GitHub's answer before the gateway validates or stores it, so whole values are masked before
+        // redaction or any cut can change them.
+        return readGitHubReviewOpening(db, githubReviewOpeningScope,
+          { mask: <T>(value: T) => masks.reduce<T>((masked, mask) => mask(masked), value) });
+      }).catch(() => null)
     : Promise.resolve(null);
+  // Masked once more with everything known by now (identity values added after the read), then bounded and rendered.
+  const githubReviewOpeningSection = () => githubReviewOpeningReads.then(async (reads) =>
+    reads && renderMaskedGitHubReviewOpening(reads, await githubReviewOpeningMasks(), new Date())).catch(() => null);
   // Approved skills from connected apps load beside company skills. A skill
   // that cannot load now is left out with a warning; it never fails the run.
   const mcpSkillsPreparation = preconfiguredHome ? Promise.resolve(null)
@@ -540,17 +588,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     ...parseObject(context.paperclipWake),
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: await mcpAppContextPreparation,
-    githubReviewOpening: await githubReviewOpeningPreparation,
+    githubReviewOpening: await githubReviewOpeningSection(),
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,
     leftOutForHealth: preparedInstructions.value.leftOutForHealth,
     context, config: connectorDelivery.config, native: agent.adapterType === "paperclip_runner",
   });
-  const agentIdentity = supportsManagedAgentIdentity(agent.adapterType, agent.adapterConfig, run.runtimeMode === "native" ? run.driverKind : undefined)
-    ? await time("configuration_agent_identity", () => agentIdentityService(db).ensureAgentIdentity(agent.companyId, agent.id))
-    : undefined;
-  identityRedactor.values.push(...createAgentIdentityRedactor(agentIdentity?.privateKeyPem).values);
+  const agentIdentity = await prepareAgentIdentity();
   const harness = agentHarnessType(agent.adapterType, runtimeConfig);
   const observability = unsupportedObservability !== "unsupported_home_mode" && observabilityKind(harness)
     ? agentObservabilityLaunch(observabilitySnapshot, { kind: observabilityKind(harness)!, companyId: agent.companyId, agentId: agent.id }) : undefined;

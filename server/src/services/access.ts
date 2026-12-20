@@ -851,7 +851,12 @@ export function accessService(db: Db) {
   ) {
     const target = new Set(companyIds);
 
-    await memberAccessTransaction(async (tx) => {
+    return memberAccessTransaction(async (tx) => {
+      const changes: {
+        archived: MembershipRow[];
+        reactivated: MembershipRow[];
+        inserted: MembershipRow[];
+      } = { archived: [], reactivated: [], inserted: [] };
       // Serialize every company-access removal/reactivation with personal OAuth
       // completion, which locks the same membership row before writing secrets.
       const existing = await tx
@@ -900,10 +905,12 @@ export function accessService(db: Db) {
         for (const membership of toArchive) {
           await sweepMemberConnectionAccess(tx, membership.companyId, membership.principalId, now);
         }
-        await tx
+        const archivedRows = await tx
           .update(companyMemberships)
           .set({ status: "archived", updatedAt: now })
-          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)));
+          .where(inArray(companyMemberships.id, toArchive.map((row) => row.id)))
+          .returning();
+        changes.archived.push(...archivedRows);
         await tx
           .delete(principalPermissionGrants)
           .where(
@@ -923,30 +930,33 @@ export function accessService(db: Db) {
               await notifyChatCompanyAuthorityChange(tx, { companyId });
               await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
             }
-            await tx
+            const [reactivatedRow] = await tx
               .update(companyMemberships)
               .set({
                 status: "active",
                 membershipRole: existingMembership.membershipRole ?? "operator",
                 updatedAt: new Date(),
               })
-              .where(eq(companyMemberships.id, existingMembership.id));
+              .where(eq(companyMemberships.id, existingMembership.id))
+              .returning();
+            if (reactivatedRow) changes.reactivated.push(reactivatedRow);
           }
           continue;
         }
         await notifyChatCompanyAuthorityChange(tx, { companyId });
         await notifyMuseContactVerification(tx,{companyId,operatorId:userId});
-        await tx.insert(companyMemberships).values({
+        const [insertedRow] = await tx.insert(companyMemberships).values({
           companyId,
           principalType: "user",
           principalId: userId,
           status: "active",
           membershipRole: "operator",
-        });
+        }).returning();
+        if (insertedRow) changes.inserted.push(insertedRow);
       }
-    });
 
-    return listUserCompanyAccess(userId);
+      return changes;
+    });
   }
 
   async function ensureMembership(

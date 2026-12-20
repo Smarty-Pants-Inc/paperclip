@@ -45,7 +45,7 @@ import {
   authorizationDeniedDetails,
   authorizationService,
   issueReadSqlCondition,
-  primaryAgentOwners,
+  primaryAgentProtectionOwners,
   type AuthorizationActor,
   type AuthorizationDecision,
 } from "./authorization.js";
@@ -1546,7 +1546,7 @@ async function scheduledPostConversationRefusal(
       ?? await authorization.decidePrimaryAgentControl({ actor, action: "issue:comment",
         companyId: issue.companyId, agentId: issue.conversationAgentId });
   }
-  const owners = await primaryAgentOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
+  const owners = await primaryAgentProtectionOwners(tx as unknown as Db, issue.companyId, issue.conversationAgentId);
   if (owners.length === 0) return null;
   // The one exemption: the post's author IS the chat's own agent, and the chat is that agent's owner's own chat with it
   // (a reminder the person asked for, arriving in their chat). The read-only rule keeps others out, not the agent itself,

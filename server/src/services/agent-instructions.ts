@@ -126,6 +126,20 @@ function normalizeRelativeFilePath(candidatePath: string): string {
   return instructionPath(candidatePath);
 }
 
+/**
+ * The managed-bundle write's own checks on its input, before it touches disk:
+ * the entry file, and each file's path (reserved names included) and size.
+ * Returns the normalized entry file. A hire runs it before the agent row exists.
+ */
+export function assertManagedBundleInput(files: Record<string, string>, entryFile?: string): string {
+  const entry = entryFile ? normalizeRelativeFilePath(entryFile) : ENTRY_FILE_DEFAULT;
+  for (const [relativePath, content] of Object.entries(files)) {
+    instructionBytes(content);
+    agentFilePath(relativePath);
+  }
+  return entry;
+}
+
 async function assertExistingExternalEntry(rootPath: string, entryFile: string) {
   const root = await statIfExists(rootPath);
   if (!root?.isDirectory()) {
@@ -882,10 +896,8 @@ export function agentInstructionsService(db?: Db) {
     },
   ): Promise<{ bundle: AgentInstructionsBundle; adapterConfig: Record<string, unknown> }> {
     const rootPath = resolveManagedInstructionsRoot(agent);
-    const entryFile = options?.entryFile ? normalizeRelativeFilePath(options.entryFile) : ENTRY_FILE_DEFAULT;
-
-    for (const [relativePath, content] of Object.entries(files)) {
-      instructionBytes(content);
+    const entryFile = assertManagedBundleInput(files, options?.entryFile);
+    for (const relativePath of Object.keys(files)) {
       await assertInstructionPathSafe(rootPath, agentFilePath(relativePath));
     }
     const previous = await readInstructionBytes(rootPath, entryFile);

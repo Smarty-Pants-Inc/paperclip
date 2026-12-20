@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PACK_CHARACTER_SETS } from "./character-sets.js";
 
 export const AGENT_PALETTE_IDS = ["bubblegum-sky", "pink-lemonade", "orchid-peach", "coral-mint", "lime-lagoon", "arctic-blue", "solar-flare", "violet-ember", "deep-tide", "coral-current", "golden-hour", "tangerine-cobalt", "electric-grove", "flamingo-jade", "cherry-pop", "turquoise-cherry", "ultraviolet-tide"] as const;
 export type AgentPaletteId = typeof AGENT_PALETTE_IDS[number];
@@ -7,13 +8,15 @@ export const AGENT_AVATAR_SIZES = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256, 512
 export type AgentAvatarSize = typeof AGENT_AVATAR_SIZES[number];
 export type AgentAvatarView = "front" | "portrait";
 export type AgentAvatarBackground = "transparent" | "paperclip-dark";
+export const CHARACTER_VERSIONS: readonly string[] = ["cap-v1", ...PACK_CHARACTER_SETS.versions];
 /** sRGB PNG equivalent of index.css .dark --background: oklch(0.205 0 0). */
 export const PAPERCLIP_DARK_AVATAR_BACKGROUND = "#171717";
 export const CHARACTER_STATES = ["rest", "idle", "listening", "thinking", "working", "success", "confused", "sleepy", "loading"] as const;
 export type CharacterState = typeof CHARACTER_STATES[number];
 export const agentAppearanceSchema = z.object({
   schemaVersion: z.literal(1),
-  characterVersion: z.literal("cap-v1"),
+  // A pack's sets are shown, never stored: every write keeps cap-v1, which a server without the pack reads.
+  characterVersion: z.enum(CHARACTER_VERSIONS).transform((): string => "cap-v1"),
   paletteId: z.enum(AGENT_PALETTE_IDS),
   /** Company-scoped normalized image, set through the avatar upload service. */
   customAvatarAssetId: z.uuid().optional(),
@@ -41,9 +44,11 @@ export function resolveAgentAppearance(appearance: unknown, id = "agent"): Agent
   const parsed = agentAppearanceSchema.safeParse(appearance);
   return parsed.success ? parsed.data : legacyAgentAppearance(id);
 }
+// A pack's default set is shown for cap-v1 on screen only: what is stored, compared or sent back keeps cap-v1.
+export const shownCharacterVersion = (version: string): string => version === "cap-v1" && PACK_CHARACTER_SETS.defaultVersion || version;
 export function agentAvatarUrl(appearance: AgentAppearance, size: AgentAvatarSize = 512, scale: 1 | 2 = 1, pose: CharacterState = "rest", muted = false, background: AgentAvatarBackground = "transparent", view: AgentAvatarView = "front"): string {
   if (appearance.customAvatarAssetId) return `/api/assets/${appearance.customAvatarAssetId}/content`;
-  return `/api/agent-avatars/${appearance.characterVersion}/${muted ? "muted-dream" : appearance.paletteId}/${pose}.png?size=${size}&scale=${scale}${background === "paperclip-dark" ? "&background=paperclip-dark" : ""}${view === "portrait" ? "&view=portrait" : ""}`;
+  return `/api/agent-avatars/${shownCharacterVersion(appearance.characterVersion)}/${muted ? "muted-dream" : appearance.paletteId}/${pose}.png?size=${size}&scale=${scale}${background === "paperclip-dark" ? "&background=paperclip-dark" : ""}${view === "portrait" ? "&view=portrait" : ""}`;
 }
 export function characterStateForAgent(status: string): CharacterState {
   if (status === "running") return "working";

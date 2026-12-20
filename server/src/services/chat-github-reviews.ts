@@ -146,9 +146,6 @@ const formalSchema = commentSchema
   })
   .strict();
 
-/** How many of the newest PR conversation comments a review's first prompt carries. */
-export const GITHUB_REVIEW_OPENING_COMMENTS = 10;
-
 export type StopSupersededGitHubReviewRun = (runId: string) => Promise<{ status: string } | null>;
 
 export function githubChatReviewService(
@@ -1751,40 +1748,5 @@ export function githubChatReviewService(
     ));
     return row?.at ? new Date(row.at).getTime() : null;
   }
-  /**
-   * The reads a review makes first, for its first prompt: the same scope, bot client and superseded rule as
-   * read_pull_request, read once when the run starts. Null where that tool would not read this head (an issue
-   * thread, a moved head, a closed unmerged PR): the run then meets the tool's own answer, as before.
-   */
-  async function readReviewOpening(session: Session, requestFetch = fetchImpl) {
-    const source = await scope(session);
-    if (source.isIssue) return null;
-    const api = await client(source, requestFetch);
-    const pull = await api.request<Pull & Record<string, unknown>>(`/pulls/${source.number}`);
-    const automatic = source.delivery.normalizedEvent.githubAutomatic as
-      { context: GitHubReviewEventContext } | undefined;
-    if (automatic && (automatic.context.headSha !== pull.head.sha || (pull.state === "closed" && pull.merged !== true)))
-      return null;
-    // The newest conversation comments: GitHub lists them oldest first, so read the last page of ten (and the one
-    // before it when the last is short).
-    const commentCount = Number.isInteger(pull.comments) ? Number(pull.comments) : 0;
-    // No page cap: a pull request with more than 1,000 comments still gets its newest ones.
-    const lastPage = Math.max(1, Math.ceil(commentCount / GITHUB_REVIEW_OPENING_COMMENTS));
-    const commentPage = (page: number) => api.request<Array<Record<string, unknown>>>(
-      `/issues/${source.number}/comments?per_page=${GITHUB_REVIEW_OPENING_COMMENTS}&page=${page}`);
-    const [files, last] = await Promise.all([
-      api.request<Array<Record<string, unknown>>>(`/pulls/${source.number}/files?per_page=100&page=1`),
-      commentPage(lastPage),
-    ]);
-    const comments = last.length < GITHUB_REVIEW_OPENING_COMMENTS && lastPage > 1
-      ? [...await commentPage(lastPage - 1), ...last] : last;
-    return {
-      repository: source.repository,
-      pull,
-      files,
-      comments,
-      isExcluded: (path: string) => githubReviewPathIsExcluded(path, source.policy),
-    };
-  }
-  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope, readReviewOpening };
+  return { execute, readPublicationReceipt, processPending, nextPendingAt, scope };
 }
