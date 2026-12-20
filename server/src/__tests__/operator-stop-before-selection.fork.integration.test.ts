@@ -9,10 +9,12 @@ import { activityLog, agents, agentWakeupRequests, authUsers, companies, company
 import { runningProcesses } from "../adapters/index.js";
 import { errorHandler } from "../middleware/index.js";
 import { agentRoutes } from "../routes/agents.js";
+import { attentionService } from "../services/attention.js";
 import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { legacyControllerClaim, provenGoneLegacyControllerBootId } from "../services/legacy-controller-lease.js";
+import { LEGACY_LIVE_OWNER_SETTLE_GRACE_MS, legacyControllerBootId, legacyControllerClaim,
+  provenGoneLegacyControllerBootId, renewLegacyControllerLease } from "../services/legacy-controller-lease.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { LEGACY_RECOVERY_CAUSE, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
@@ -118,6 +120,61 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
     expect(starts).toEqual([source!.id, next!.id]);
     expect((await receipt()).runId).toBe(next!.id);
     expect(await wakes()).toEqual([]);
+  }, 60_000);
+
+  it.each(["settles", "hangs"] as const)("keeps a live preparer's Stop off the board until it %s", async outcome => {
+    const { companyId, workerId, issueId, userId, holds, app } = await child(false);
+    await h.db.update(issues).set({ parentId: null }).where(eq(issues.id, issueId));
+    const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const heartbeat = heartbeatService(h.db, { beforeNativeRuntimeSelection: async () => {
+      ready.resolve();
+      await release.promise;
+    } });
+    const run = await heartbeat.wakeup(workerId, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+      payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+    const scope = eq(heartbeatRuns.id, run!.id);
+    const read = () => h.db.select().from(heartbeatRuns).where(scope).then(rows => rows[0]!);
+    const status = () => h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!.status);
+    const cards = async () => (await attentionService(h.db).list(companyId, { userId })).items
+      .filter(item => item.dedupKey === `blocker:${issueId}`);
+    try {
+      await Promise.race([ready.promise, heartbeat.drainActiveRunExecutions()]);
+      await request(app).post(`/api/heartbeat-runs/${run!.id}/cancel`).send({}).expect(200);
+      const stopped = await read();
+      expect(stopped).toMatchObject({ status: "cancelled", executionStage: "preparing", controllerBootId: legacyControllerBootId,
+        resultJson: { executionCancellation: { state: "requested" } } });
+      // Exercise the real watcher's next renewal. In the hung case, move the
+      // Stop and its lease into the last minute of the live owner's grace.
+      const limit = new Date(Date.now() + 40_000);
+      const first = outcome === "hangs" ? new Date(limit.getTime() - 10_000) : stopped.controllerLeaseExpiresAt!;
+      if (outcome === "hangs") await h.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: first,
+        finishedAt: new Date(limit.getTime() - LEGACY_LIVE_OWNER_SETTLE_GRACE_MS) }).where(scope);
+      await vi.waitFor(async () => expect((await read()).controllerLeaseExpiresAt!.getTime()).toBeGreaterThan(first.getTime()),
+        { timeout: 25_000, interval: 250 });
+      expect(await renewLegacyControllerLease(h.db, stopped, "dispatching")).toBe(false);
+      await settleUnrecoverableExecutions(h.db, new Date(outcome === "hangs" ? limit.getTime() - 1 : first.getTime() + 1));
+      expect(await holds()).toMatchObject([{ status: "active", owner: "system" }]);
+      expect(await status()).toBe("in_progress");
+      expect(await cards()).toEqual([]);
+      if (outcome === "hangs") {
+        expect((await read()).controllerLeaseExpiresAt).toEqual(limit);
+        await settleUnrecoverableExecutions(h.db, limit);
+        await settleUnrecoverableExecutions(h.db, new Date(limit.getTime() + 1));
+        expect(await holds()).toMatchObject([{ status: "resolved", owner: "board", outcome: "blocked" }]);
+        expect(await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+          eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
+        expect(await status()).toBe("blocked");
+        expect(await cards()).toMatchObject([{ sourceKind: "blocker_attention" }]);
+        expect((await read()).resultJson?.executionCancellation).toMatchObject({ state: "requested" });
+      }
+    } finally {
+      release.resolve();
+      await heartbeat.drainActiveRunExecutions();
+    }
+    expect(await holds()).toMatchObject([{ status: "resolved", outcome: "false_positive" }]);
+    expect(await cards()).toEqual([]);
+    expect(await read()).toMatchObject({ controllerLeaseExpiresAt: null, executionStage: "settled",
+      resultJson: { executionCancellation: { state: "acknowledged" } } });
   }, 60_000);
 
   it.each(["process exit", "lease expiry"] as const)("hands an abandoned Stop to the board once on %s", async boundary => {

@@ -22,7 +22,7 @@ import { isUnclassifiedExitFailure } from "./heartbeat/run-failure-cause.js";
 import { normalizeMaxTurnStopReason } from "./heartbeat-stop-metadata.js";
 import { preservePersonStopResultSql } from "./person-stop-result.js";
 import { claimedAdapterType, CONVERSATION_ADAPTER_TYPES, CONVERSATION_CONTINUATION_POLICY, hasConversationContinuationPolicy } from "./conversation-continuation.js";
-import { legacyControllerBootId, proveLegacyController } from "./legacy-controller-lease.js";
+import { LEGACY_PREPARATION_WAIT, legacyControllerBootId, proveLegacyController } from "./legacy-controller-lease.js";
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
@@ -52,10 +52,9 @@ type Run = typeof heartbeatRuns.$inferSelect;
 export const UNRESTORED_FILES_NEXT_ACTION = "The task's saved files could not be put back after the run stopped. "
   + "They are kept where they were and are not applied. Press Retry to continue from the last saved version in a new workspace.";
 export const LEGACY_RECOVERY_CAUSE = "legacy_execution_requires_reconciliation";
-const PREPARATION_WAIT = "preparation_settling";
 
 export function isLegacyPreparationWait(action: Pick<typeof issueRecoveryActions.$inferSelect, "cause" | "evidence">) {
-  return action.cause === LEGACY_RECOVERY_CAUSE && action.evidence.adapterRecovery === PREPARATION_WAIT;
+  return action.cause === LEGACY_RECOVERY_CAUSE && action.evidence.adapterRecovery === LEGACY_PREPARATION_WAIT;
 }
 
 /** `restore_failed` is also what a conservative retention records while a stopped run's files are still in its
@@ -437,7 +436,7 @@ export async function terminalizeLegacyExecution(input: {
           originalFailureCode: updated.errorCode,
           ...(hasWorkspaceRestoreFailure(updated.resultJson) ? { workspaceRestoreFailure: updated.resultJson!.workspaceRestoreFailure } : {}),
           ...(hasRequiredWorkspaceRecovery(updated.resultJson) ? { workspaceRestoreRecovery: updated.resultJson!.workspaceRestoreRecovery } : {}),
-          adapterRecovery: settling ? PREPARATION_WAIT : "unsupported_or_unknown",
+          adapterRecovery: settling ? LEGACY_PREPARATION_WAIT : "unsupported_or_unknown",
           attempt: executionFailureRetryCount(run) + 1,
         },
         nextAction: settling ? "The run was stopped before it started work. Paperclip is finishing cleanup."
