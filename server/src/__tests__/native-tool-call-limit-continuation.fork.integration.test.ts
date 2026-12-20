@@ -853,20 +853,23 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   }
 
   // Enter the real scheduler at the persisted, pre-provider deferral boundary
-  // used by finalizeWorkspaceBusyDeferral and finalizeAiConnectionBusyDeferral.
+  // used by the workspace, AI connection and agent-directory deferral paths.
   // There is no live sandbox or credential provider in this PostgreSQL rig.
-  type Wait = "workspace_busy" | "ai_connection_busy";
+  type Wait = "workspace_busy" | "ai_connection_busy" | "agent_directory_busy";
   async function waitBeforeProvider(issueId: string, attempt: typeof heartbeatRuns.$inferSelect, reason: Wait, race = false) {
     const now = new Date();
-    const workspace = reason === "workspace_busy";
+    const workspace = reason === "workspace_busy", directory = reason === "agent_directory_busy";
+    const assigneeFlag = directory ? "preparationWaitDeferredWhileAssignee"
+      : workspace ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee";
     // Claim the original cap turn. Delivery and subsequent resource waits
     // must already have been given execution by release or the scheduler.
     if (attempt.scheduledRetryReason === CAP) await db.update(issues).set({ executionRunId: attempt.id })
       .where(and(eq(issues.id, issueId), sql`${issues.executionRunId} is null`));
     expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ executionRunId: attempt.id }]);
     const [cancelled] = await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: reason,
-      contextSnapshot: { ...attempt.contextSnapshot, [workspace ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee"]: true },
-      resultJson: { executionRecovery: { kind: workspace ? "workspace_wait" : "ai_connection_wait", providerWorkStarted: false },
+      contextSnapshot: { ...attempt.contextSnapshot, [assigneeFlag]: true },
+      resultJson: { executionRecovery: { kind: directory ? "agent_directory_wait" : workspace ? "workspace_wait" : "ai_connection_wait",
+        providerWorkStarted: false },
         cancellation: { source: "control_plane", expected: true, initiator: { type: "system" },
           reason: "Waiting for the shared resource", recordedAt: now.toISOString() } } })
       .where(and(eq(heartbeatRuns.id, attempt.id), eq(heartbeatRuns.status, "queued"))).returning();
@@ -874,7 +877,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now })
       .where(eq(agentWakeupRequests.id, attempt.wakeupRequestId!));
     const schedule = () => heartbeatService(db).scheduleBoundedRetry(attempt.id, { now, retryReason: reason,
-      wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: (attempt.scheduledRetryAttempt ?? 0) + 1 });
+      wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: directory ? 30 : (attempt.scheduledRetryAttempt ?? 0) + 1,
+      preserveWakeContext: directory });
     const results = await Promise.all(race ? [schedule(), schedule()] : [schedule()]);
     expect(results).toContainEqual(expect.objectContaining({ outcome: "scheduled" }));
     const replacements = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, attempt.id));
@@ -890,12 +894,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   }
 
   describe.each(["peer", "email"])("resource wait: %s", kind => {
-    it.each(["cap workspace", "cap AI", "delivery workspace", "delivery AI", "both"])("delivers once after %s", async order => {
+    it.each(["cap workspace", "cap AI", "cap directory", "delivery workspace", "delivery AI", "delivery directory", "both"])(
+      "delivers once after %s", async order => {
       const { worker, issueId, runId, cap, routes, runs, wakes, due, processWorker } = await pendingCap(`wait ${kind} ${order}`);
       await release(runId);
       const send = async () => kind === "peer" ? routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
       let commentId: string;
-      const busy: Wait = order.endsWith("AI") ? "ai_connection_busy" : "workspace_busy";
+      const busy: Wait = order.endsWith("directory") ? "agent_directory_busy" : order.endsWith("AI") ? "ai_connection_busy" : "workspace_busy";
       expect(await due()).toMatchObject({ outcome: "promoted" });
       let next = cap;
       if (order.startsWith("cap") || order === "both") {
