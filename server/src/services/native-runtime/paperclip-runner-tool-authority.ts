@@ -403,6 +403,8 @@ type ToolReceipt = {
   operationId: string;
   input: unknown;
   result: unknown;
+  /** The model's tool call that made this receipt: its item id in the run's events. */
+  callId?: string;
 };
 
 // Coalesce live callers, but never use this process-local lock as crash proof.
@@ -1625,7 +1627,7 @@ export class PaperclipRunnerToolAuthority {
       case "report_progress": return this.#reportProgress(input);
       case "send_chat_message": return this.#sendChatMessage(input, this.#privacyActor(context.run));
       case "request_human_input": return this.#requestHumanInput(input,
-        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
+        (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null, false, call.callId);
       case "create_task": return this.#createTask(input,
         (await captureRunIdentityWithRetry(this.db, this.binding, { readScope: "identity" })).context?.id ?? null);
       case "reassign_task": return this.#reassignTask(input);
@@ -4359,6 +4361,8 @@ export class PaperclipRunnerToolAuthority {
     ) => Promise<unknown>) | null,
     options: {
       receiptOnly?: boolean;
+      /** The tool call that made this receipt, kept so the run's events can place it. */
+      callId?: string;
       onDefinitePreCommitFailure?: () => Promise<void>;
       beforeReceiptReplay?: (
         tx: Db,
@@ -4451,6 +4455,7 @@ export class PaperclipRunnerToolAuthority {
           operationId,
           input,
           result,
+          ...(options.callId ? { callId: options.callId } : {}),
         } satisfies ToolReceipt;
         await tx
           .update(heartbeatRuns)
@@ -4545,7 +4550,7 @@ export class PaperclipRunnerToolAuthority {
     return context;
   }
 
-  async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false): Promise<unknown> {
+  async #requestHumanInput(input: Record<string, unknown>, identityContextId: string | null, receiptOnly = false, callId?: string): Promise<unknown> {
     const interactionKind = requiredString(input.interactionKind);
     const interactionKinds = {
       confirmation: "request_confirmation",
@@ -4670,7 +4675,7 @@ export class PaperclipRunnerToolAuthority {
       };
     const result = await this.#withMutationReceipt(
       "request_human_input", idempotencyKey, input, receiptOnly ? null : apply,
-      { beforeReceiptReplay: async (tx, context) => {
+      { ...(callId ? { callId } : {}), beforeReceiptReplay: async (tx, context) => {
         const receipt = record(record(record(context.run.resultJson).semanticToolReceipts)[idempotencyKey]);
         const interaction = record(record(receipt.result).interaction);
         if (interaction.status === "accepted" && interaction.sourceRunId !== this.binding.runId) {

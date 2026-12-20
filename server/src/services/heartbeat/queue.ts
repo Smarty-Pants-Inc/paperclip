@@ -183,6 +183,7 @@ import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromWakePayload,
+  returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
   withQueuedCommentIdsInWakePayload,
   withQueuedCommentIdsInRunContext,
@@ -2800,8 +2801,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     for (const { wake } of strandedQueues) {
       if (!wake.idempotencyKey?.startsWith("chat-inbound:") &&
           resolvedPersonQueues.has(`${wake.companyId}:${String(wake.payload?.issueId)}:${wake.agentId}`)) continue;
+      // A wake that gave held messages back after their card was cancelled or withdrawn keeps the card's close when the person discards its last
+      // message: it owns that close, which is no answer the response reader names.
       const ownerWake = isDependencyResolvedWakePayload(wake.payload) || isAssignmentWakePayload(wake.payload)
-        || wake.payload?.mutation === "annotation_reaction";
+        || wake.payload?.mutation === "annotation_reaction" || returnedWakeCardClose(wake.payload) !== null;
       if (!ownerWake && !queuedCommentIdsFromWakePayload(wake.payload).length &&
           !await readQueuedInteractionResponse(db, wake.companyId, String(wake.payload?.issueId), wake.payload)) continue;
       const [latest] = await db.select({
@@ -4173,8 +4176,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // temporary hold is saved as a deferred intent that names the refusal and
     // the hold-release event that promotes it, never written as a terminal
     // skip. Promotion runs normal admission again, once.
+    // A person's answer to the agent's own question is saved as their message is. Its wake can name no message of its own: it stays
+    // bound to the message its card took up without presenting it again (question-response-delivery.ts).
+    const isPersonAnswer = () => (opts.idempotencyKey ?? "").startsWith("question-response:");
     const isNewUserMessage = () => !executionWaitRequestId && !durableRequest && !!issueId && isUuidLike(issueId) &&
-      opts.requestedByActorType === "user" && !!wakeCommentId;
+      opts.requestedByActorType === "user" && (!!wakeCommentId || isPersonAnswer());
     // The early holds use the release drain behind the task's latest run.
     const canSaveDeferredMessage = async () => {
       if (!isNewUserMessage()) return false;
@@ -4195,7 +4201,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         companyId: agent.companyId, agentId, source, triggerDetail, reason,
         payload: withQueuedCommentIdsInWakePayload({
           ...payload, issueId: savedIssueId, [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, executionWait: condition,
-        }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId!])]),
+        }, [...new Set([...queuedCommentIdsFromRunContext(enrichedContextSnapshot), ...(wakeCommentId ? [wakeCommentId] : [])])]),
         status: "deferred_issue_execution",
         requestedByActorType: opts.requestedByActorType ?? null,
         requestedByActorId: opts.requestedByActorId ?? null,
