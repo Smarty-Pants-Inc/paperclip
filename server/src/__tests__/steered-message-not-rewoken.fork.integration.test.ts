@@ -12,6 +12,7 @@ import {
 import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, type EmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { nativeQuestionSourceCommentId } from "../services/native-runtime/native-question-source.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { heartbeatService, startTaskDrain, stopTaskDrain } from "../services/heartbeat.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -87,20 +88,22 @@ async function postPersonMessage(f: Awaited<ReturnType<typeof seedLiveChat>>, bo
   return { messageId, wake: wake! };
 }
 
+// The card is made the way a native run makes it: the model's request_human_input tool call, through the run's own
+// tool authority, which writes the card (with its source) and the run's receipt for it. callId is that tool call's id,
+// the itemId of its dynamicToolCall item in the run's events.
 async function askCard(f: Awaited<ReturnType<typeof seedLiveChat>>, sourceCommentId: string | null) {
-  const cardId = id(), cardKey = `paperclip-runner-question:${f.runId}:question-1`;
-  const [card] = await db.insert(issueThreadInteractions).values({ id: cardId, companyId: f.companyId, issueId: f.issueId,
-    createdByAgentId: f.agentId, kind: "ask_user_questions", status: "pending", sourceRunId: f.runId,
-    sourceCommentId, idempotencyKey: cardKey, continuationPolicy: "wake_assignee",
-    payload: { version: 1, questions: [{ id: "q", prompt: "Which folder?", selectionMode: "single",
-      options: [{ id: "a", label: "Blue" }, { id: "b", label: "Other" }] }] } }).returning();
-  const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
-  const result = (run!.resultJson ?? {}) as Record<string, unknown>;
-  await db.update(runs).set({ resultJson: { ...result, semanticToolReceipts: {
-    ...((result.semanticToolReceipts ?? {}) as Record<string, unknown>),
-    [cardKey]: { operationId: "request_human_input", callId: "call-ask", result: { interaction: { id: cardId } } },
-  } } }).where(eq(runs.id, f.runId));
-  return { card: card!, cardKey };
+  const authority = new PaperclipRunnerToolAuthority(db, { companyId: f.companyId, agentId: f.agentId,
+    issueId: f.issueId, runId: f.runId });
+  const created = await authority.execute({ tool: "request_human_input", callId: "call-ask", arguments: {
+    idempotencyKey: "question-1", interactionKind: "questions", title: "Which folder?", prompt: "Which folder?",
+    continuationPolicy: "wake_assignee", payload: { questions: [{ id: "q", prompt: "Which folder?",
+      selectionMode: "single", options: [{ id: "a", label: "Blue" }, { id: "b", label: "Other" }] }] },
+  } }) as { interaction: { id: string } };
+  const [card] = await db.select().from(issueThreadInteractions)
+    .where(eq(issueThreadInteractions.id, created.interaction.id));
+  expect({ kind: card?.kind, sourceRunId: card?.sourceRunId, sourceCommentId: card?.sourceCommentId ?? null })
+    .toEqual({ kind: "ask_user_questions", sourceRunId: f.runId, sourceCommentId });
+  return { card: card!, cardKey: card!.idempotencyKey };
 }
 
 async function endRunA(f: Awaited<ReturnType<typeof seedLiveChat>>) {
