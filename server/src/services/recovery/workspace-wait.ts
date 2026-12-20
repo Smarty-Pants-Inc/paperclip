@@ -80,7 +80,22 @@ export async function workspaceDispatchWait(db: Db, companyId: string, issueId: 
   const waiter = await originalWorkspaceWaiter(db, companyId, issueId, agentId, context.workspaceWaiterId);
   const holderId = staleWorkspaceHolderId(waiter?.resultJson?.configurationIncomplete);
   const wait = waiter && holderId ? await readWorkspaceWait(db, issue, waiter, holderId) : null;
-  return wait?.owed ? null : "monitor";
+  if (!wait || wait.stopped) return "monitor";
+  if (wait.owed) return null;
+  // A deliberate Retry joined to this exact run has no deferred delivery.
+  // It is owed here, not on a later successor bearing the same workspace tag.
+  const [joined] = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.runId, runId),
+    eq(agentWakeupRequests.reason, "task_retry"), eq(agentWakeupRequests.status, "coalesced"),
+    eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.finishedAt} is not null`,
+    sql`${agentWakeupRequests.idempotencyKey} like 'task-retry:%'`, sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,schema}' = 'paperclip.task-retry.v1'`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,sourceRunId}' = ${runId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,actorId}' = ${agentWakeupRequests.requestedByActorId}`,
+    sql`${agentWakeupRequests.payload}#>>'{taskRetry,generationId}' = ${agentWakeupRequests.id}::text`,
+    sql`${agentWakeupRequests.payload}#>'{taskRetry,initiatedBy}' is null`,
+  )).limit(1);
+  return joined ? null : "monitor";
 }
 
 // A scheduled row is legacy until runtime selection. Recheck the cancellation

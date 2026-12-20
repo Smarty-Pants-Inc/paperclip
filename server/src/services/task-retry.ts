@@ -597,6 +597,15 @@ function admitTaskRetry(input: TaskRetryRequest) {
       throw conflict("This saved message can't be repeated exactly as it was sent. Retry continues the task from its saved work instead.",
         { code: "chat_failed_run_retry_not_authorized", reason: "saved_board_message_not_replayable" });
     }
+    // Promotion and queued admission can take a repeatable-read snapshot
+    // before waiting for our issue lock. Version the joined run in this same
+    // transaction so a stale gate cannot cancel it without seeing the click.
+    if (!active && !intent.initiatedBy && latest.contextSnapshot?.workspaceWaitIssueId === issue.id &&
+        latest.scheduledRetryReason === "transient_failure" && latest.scheduledRetryAt &&
+        (latest.status === "scheduled_retry" || latest.status === "queued")) {
+      await tx.update(heartbeatRuns).set({ updatedAt: new Date() }).where(and(eq(heartbeatRuns.companyId, issue.companyId),
+        eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.id, latest.id), eq(heartbeatRuns.status, latest.status)));
+    }
     await tx.insert(agentWakeupRequests).values({ id, companyId: issue.companyId, agentId: issue.assigneeAgentId,
       source: "on_demand", triggerDetail: "manual", reason: "task_retry", idempotencyKey: key,
       requestedByActorType: "user", requestedByActorId: input.actorId,

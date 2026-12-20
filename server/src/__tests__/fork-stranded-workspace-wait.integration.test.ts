@@ -19,6 +19,7 @@ import { nativeEnvironmentSettlementWork } from "../services/native-runtime/nati
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
+import { requestTaskRetry } from "../services/task-retry.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -608,6 +609,33 @@ describe("a stranded task waiting for a shared workspace", () => {
       await worker.drainActiveRunExecutions();
       expect(starts).toEqual(blocked ? [] : [retry.id]);
     });
+
+  it("keeps a deliberate Retry through scheduled promotion and same-key replay", async () => {
+    const f = await seed("retry");
+    await occupyAgent(f);
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    expect(retry.status).toBe("scheduled_retry");
+    await saveBoardCheck(f);
+    const idempotencyKey = randomUUID();
+    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey }).expect(202);
+    const first = await click();
+    expect(first.body).toMatchObject({ accepted: true, scheduledRetry: { outcome: "promoted" } });
+    expect((await click()).body).toMatchObject({ accepted: true, requestId: first.body.requestId });
+    expect(await createRunDispatch(db).cancelStaleQueuedRun({ ...f, runId: retry.id, expectedStatus: "queued" }))
+      .toMatchObject({ outcome: "not_stale" });
+  });
+
+  it.each(["automatic", "another run"])("does not override the saved check for a Retry from %s", async scenario => {
+    const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
+    await saveBoardCheck(f);
+    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
+      idempotencyKey: randomUUID(), observedRunId: retry.id, ...(scenario === "automatic" ? { initiatedBy: "restart_recovery" } : {}) });
+    expect(receipt.accepted).toBe(true);
+    if (scenario === "another run") await db.update(agentWakeupRequests).set({ runId: f.retryId }).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" }))
+      .toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
+  });
 
   it("sees the Retry that already held the issue when the queued gate took its snapshot", async () => {
     const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
