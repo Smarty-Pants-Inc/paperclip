@@ -12,6 +12,7 @@
 // The embedded database port is printed at startup ("Database ... (pg:<port>)").
 // Each step prints one JSON line. The process exits 1 when a step does not answer as the change expects; on a
 // commit without the change the same steps show the old answers (403 for the list, 404 for the message route).
+// No answer that the sender gets may name a receiving agent or a chat: every answer is checked for both.
 import { createRequire } from "node:module";
 import path from "node:path";
 
