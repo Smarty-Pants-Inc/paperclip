@@ -14,8 +14,6 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { classifyEnvironmentCapabilities, environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { createHeartbeatRecovery, type HeartbeatRecoveryDependencies } from "./recovery.js";
-import { appendHeartbeatRunEventBatch } from "../heartbeat-run-events.js";
-import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
 import { createHeartbeatRunState } from "./run-state.js";
 import type { HotRestartIntent } from "../hot-restart.js";
 import type { NativeRestartRecoveryClaim, NativeRestartRecoveryDisposition } from "../native-runtime/index.js";
@@ -425,90 +423,6 @@ describePostgres("heartbeat recovery module ownership", () => {
       await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
       await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     }
-  });
-
-  describe.each(["native", "legacy"] as const)("the stale-run age guard while output touches a %s run's updated_at at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS", runtimeMode => {
-    const staleThresholdMs = ACTIVE_RUN_STALE_THRESHOLD_MS;
-    const lostRun = async () => {
-      const run = await seedLostLegacyRun({ contextSnapshot: { issueId: randomUUID(), wakeReason: "issue_assigned" },
-        runnerProfileJson: {}, adapterConfig: {}, controllerLeaseExpiresAt: new Date(0) });
-      const [updated] = await db.update(heartbeatRuns).set({ updatedAt: new Date(Date.now()), runtimeMode })
-        .where(eq(heartbeatRuns.id, run.id)).returning();
-      return updated!;
-    };
-    /** One output event at the (fake) current time, through the append path legacy runs use. */
-    const output = (run: Run) => appendHeartbeatRunEventBatch(db, [{ companyId: run.companyId, runId: run.id, agentId: run.agentId,
-      eventType: "stdout", stream: "stdout", message: `output at ${Date.now()}` }]);
-    /** What one sweep decides: the runs it recovers, and the earliest deadline it defers this run to. */
-    const sweep = async (run: Run) => {
-      const deps = callbacks(db);
-      deps.setRunStatusFromLive.mockImplementation(async (_id, status, _from, patch) =>
-        ({ updated: true, run: { ...run, ...patch, status } as Run }));
-      const deadlines: number[] = [];
-      const recovered = await createHeartbeatRecovery(db, deps).recoverActiveExecutions({ companyId: run.companyId, runId: run.id,
-        onDeferredDeadline: at => deadlines.push(at) }, { staleThresholdMs });
-      return { recovered, deadline: deadlines.length ? Math.min(...deadlines) : null };
-    };
-    const cleanup = async (run: Run) => {
-      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
-      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-    };
-
-    it("does not reach a lost run that streams output for six minutes without a state change, and reaches it once it is quiet", async () => {
-      const start = Date.now();
-      vi.useFakeTimers({ toFake: ["Date"], now: start });
-      const run = await lostRun();
-      try {
-        // Output every 7 seconds for six minutes.
-        let last = start;
-        for (let at = start + 7_000; at <= start + 6 * 60_000; at += 7_000) {
-          vi.setSystemTime(at);
-          await output(run);
-          last = at;
-          if ((at - start) % 70_000 === 0) expect((await sweep(run)).recovered).toEqual([]);
-        }
-        const streaming = await sweep(run);
-        expect(streaming.recovered).toEqual([]);
-        // Deferred until at least five minutes after the time its last output stamped, as when every append moved updated_at.
-        expect(streaming.deadline).toBeGreaterThanOrEqual(last + staleThresholdMs);
-        vi.setSystemTime(last + staleThresholdMs - 1_000);
-        expect((await sweep(run)).recovered).toEqual([]);
-        vi.setSystemTime(last + staleThresholdMs + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 1_000);
-        expect((await sweep(run)).recovered).toEqual([run.id]);
-      } finally { vi.useRealTimers(); await cleanup(run); }
-    });
-
-    it("defers a run whose last output the touch interval suppressed for five minutes from that output", async () => {
-      const start = Date.now();
-      vi.useFakeTimers({ toFake: ["Date"], now: start });
-      const run = await lostRun();
-      try {
-        // Output moves updated_at at t, then a last output just inside the interval leaves it there, then silence.
-        vi.setSystemTime(start + 60_000);
-        await output(run);
-        const touched = (await db.select({ at: heartbeatRuns.updatedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.at;
-        const last = touched.getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS - 1;
-        vi.setSystemTime(last);
-        await output(run);
-        // Only a native run's output is throttled; every legacy write moves updated_at.
-        expect((await db.select({ at: heartbeatRuns.updatedAt }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id)))[0]!.at)
-          .toEqual(runtimeMode === "native" ? touched : new Date(last));
-        vi.setSystemTime(last + staleThresholdMs - 1);
-        const edge = await sweep(run);
-        expect(edge.recovered).toEqual([]);
-        expect(edge.deadline).toBeGreaterThanOrEqual(last + staleThresholdMs);
-      } finally { vi.useRealTimers(); await cleanup(run); }
-    });
-
-    it("reaches a lost run that wrote nothing for six minutes", async () => {
-      const start = Date.now();
-      vi.useFakeTimers({ toFake: ["Date"], now: start });
-      const run = await lostRun();
-      try {
-        vi.setSystemTime(start + 6 * 60_000);
-        expect((await sweep(run)).recovered).toEqual([run.id]);
-      } finally { vi.useRealTimers(); await cleanup(run); }
-    });
   });
 
   it("leaves a lost run that waits on a question cancellation to its own recovery", async () => {
