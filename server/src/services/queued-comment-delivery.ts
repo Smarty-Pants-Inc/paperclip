@@ -124,13 +124,8 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
     inArray(issueComments.id, input.commentIds),
     sql`(exists (select 1 from ${heartbeatRuns} delivered_run
       where delivered_run.company_id = ${companyId} and delivered_run.agent_id = ${input.agentId}
-        and delivered_run.status = 'succeeded'
-        and ${canDeliverOutsideOpeningSql(sql`delivered_run.context_snapshot`)}
-        and not coalesce(delivered_run.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
         and (delivered_run.native_issue_id = ${issueId} or delivered_run.context_snapshot->>'issueId' = ${issueId})
-        and delivered_run.started_at > ${issueComments.createdAt}
-        and delivered_run.started_at >= ${issueComments.updatedAt}
-        and ${swarmRunDeliversOnlyItsRequest(sql`delivered_run`)}
+        and ${runCanDeliverCommentRevision(sql`delivered_run`)}
         and (coalesce(delivered_run.context_snapshot->'wakeCommentIds', '[]'::jsonb) ? ${issueComments.id}::text
           or (delivered_run.retry_of_run_id is not null and jsonb_path_exists(delivered_run.context_snapshot, '$.executionContinuation.messages[*] ? (@.id == $id)',
             jsonb_build_object('id', ${issueComments.id}::text))
@@ -154,6 +149,16 @@ export async function deliveredQueuedCommentIds(tx: Pick<Db, "select">, input: {
     or ${replacedSwarmRequestSql(companyId)})`,
   ));
   return new Set(rows.map(row => row.id));
+}
+
+/** Shared by the queue and the Inbox. The caller binds the task, agent and message IDs. */
+export function runCanDeliverCommentRevision(run: SQL) {
+  return sql`(${run}.status = 'succeeded'
+    and ${canDeliverOutsideOpeningSql(sql`${run}.context_snapshot`)}
+    and not coalesce(${run}.result_json->'steeredWakeReleases' ? ${issueComments.id}::text, false)
+    and ${run}.started_at > ${issueComments.createdAt}
+    and ${run}.started_at >= ${issueComments.updatedAt}
+    and ${swarmRunDeliversOnlyItsRequest(run)})`;
 }
 
 /**
