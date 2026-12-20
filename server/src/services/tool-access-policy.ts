@@ -18,6 +18,7 @@ import {
   toolInvocations,
   toolMcpGateways,
   toolMcpGatewayTokens,
+  toolApplications,
   toolPolicies,
   toolProfileBindings,
   toolProfileEntries,
@@ -3013,6 +3014,14 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const lowTrustCompanyWide = lowTrustBlocksCompanyWideTool(ctx, connectionBoundary);
     if (matchingPolicies.length > 0) {
       const explicitBlock = matchingPolicies.find(({ policy }) => policy.policyType === "block");
+      // For a low-trust agent, an approval policy that does not name it cannot admit a company-wide tool by itself,
+      // but it still governs: a later allow or trust rule that names the agent leads to approval, never to execution.
+      let lowTrustPendingApproval: { policy: (typeof matchingPolicies)[number]["policy"]; policyExplanation: Record<string, unknown> } | null = null;
+      const approvalBeforeNamedAllow = () => lowTrustPendingApproval
+        ? requireApproval(ctx, "requires_approval_policy", lowTrustPendingApproval.policy.description ?? "Tool access requires approval.",
+          effectiveProfileIds, [lowTrustPendingApproval.policy.id],
+          { redactionPlan: redaction.redactionPlan, policyExplanation: lowTrustPendingApproval.policyExplanation })
+        : null;
       for (const { policy, conditionEvaluation } of matchingPolicies) {
         const policyExplanation = {
           policyId: policy.id,
@@ -3081,15 +3090,16 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
               { redactionPlan: redaction.redactionPlan, policyExplanation },
             );
           }
+          const pendingTrustApproval = lowTrustCompanyWide ? approvalBeforeNamedAllow() : null;
+          if (pendingTrustApproval) return pendingTrustApproval;
           if (input.consumeRateLimit === true && !options.admittedInvocationId) {
             await recordTrustRuleHit(policy, ctx, redaction, input.request.arguments);
           }
           return decision("allow", "allow_trust_rule", policy.description ?? "Tool access allowed by trust rule.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "require_approval") {
-          if (lowTrustCompanyWide) {
-            if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
-            if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
+          if (lowTrustCompanyWide && explicitBlock) {
+            return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
           const source = policy.config?.source;
           if (source === "app_gallery_finish" && !permittedByProfile) continue;
@@ -3116,12 +3126,18 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
           if (policy.config?.source === "connection_intent" && explicitBlock) {
             return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
           }
+          if (lowTrustCompanyWide && !policyNamesAgentById(policy, ctx.agentId!)) {
+            lowTrustPendingApproval ??= { policy, policyExplanation };
+            continue;
+          }
           return requireApproval(ctx, "requires_approval_policy", policy.description ?? "Tool access requires approval.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
         if (policy.policyType === "allow") {
           if (lowTrustCompanyWide) {
             if (explicitBlock) return decision("deny", "deny_policy_block", explicitBlock.policy.description ?? "Tool access is blocked by policy.", effectiveProfileIds, [explicitBlock.policy.id], { redactionPlan: redaction.redactionPlan });
             if (!policyNamesAgentById(policy, ctx.agentId!)) continue;
+            const pendingAllowApproval = approvalBeforeNamedAllow();
+            if (pendingAllowApproval) return pendingAllowApproval;
           }
           return decision("allow", "allow_policy", "Tool access allowed by policy.", effectiveProfileIds, [policy.id], { redactionPlan: redaction.redactionPlan, policyExplanation });
         }
@@ -3904,6 +3920,12 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       .from(toolPolicies)
       .where(and(eq(toolPolicies.companyId, input.companyId), eq(toolPolicies.enabled, true)))
       .orderBy(asc(toolPolicies.priority), asc(toolPolicies.createdAt));
+    // An application block names the application by key, so read it when the caller did not pass it.
+    const applicationKey = input.applicationKey ?? (input.applicationId
+      ? (await db.select({ applicationKey: toolApplications.applicationKey }).from(toolApplications)
+        .where(and(eq(toolApplications.id, input.applicationId), eq(toolApplications.companyId, input.companyId)))
+        .limit(1))[0]?.applicationKey ?? null
+      : null);
     const ctx: ToolAccessContext = {
       companyId: input.companyId,
       actorType: "agent",
@@ -3924,7 +3946,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       connectionTransport: input.connectionTransport ?? null,
       agentAccessConfigured: false,
       trustPreset: LOW_TRUST_REVIEW_PRESET,
-      applicationKey: input.applicationKey ?? null,
+      applicationKey,
       upstreamToolName: null,
       toolName: "",
       riskLevel: null,

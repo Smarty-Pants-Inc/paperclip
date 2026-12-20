@@ -653,6 +653,42 @@ describeDb("low-trust company-wide tool gateway access", () => {
     }
   });
 
+  it("keeps a company approval policy in force when an allow names the low-trust agent, and still denies without the named allow", async () => {
+    const f = await createCategoryFixture();
+    const decide = () => toolAccessPolicyService(db).decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+      runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+      request: {
+        connectionId: f.remoteMcp.connection.id,
+        catalogEntryId: f.remoteMcp.catalogEntry.id,
+        toolName: f.remoteMcp.catalogEntry.toolName,
+      },
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Approve org memory calls",
+      description: "Company approval.",
+      policyType: "require_approval",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id },
+    });
+    // The approval alone names nobody, so it does not lift the low-trust default deny.
+    expect(await decide()).toMatchObject({ allowed: false, reasonCode: "low_trust_default_deny" });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow org memory to low-trust agent",
+      description: "Lower-priority named allow.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+    });
+    // A named allow below the approval leads to approval, never to execution.
+    expect(await decide()).toMatchObject({ allowed: false, reasonCode: "requires_approval_policy" });
+  });
+
   it("does not expose company-wide MCP resources or prompts through a named gateway to a low-trust agent", async () => {
     const f = await createCategoryFixture();
     const { gateway } = createGateway();
@@ -689,5 +725,58 @@ describeDb("low-trust company-wide tool gateway access", () => {
       method: "resources/list",
     });
     expect(listed.resources).toEqual([]);
+  });
+
+  it("lets an application block hide a named-allowed connection's MCP resources from a low-trust agent", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-context-block-${randomUUID()}`,
+      name: "Named context gateway",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow remote MCP to low-trust agent",
+      description: "Named allow.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+    });
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: { name: "Low trust context gateway", profileId: profile!.id, agentId: f.lowTrustAgent.id, issueId: f.issue.id },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: { name: "Context client", clientLabel: "Context client", ownerNote: "" },
+    });
+    const list = () => gateway.executeContextForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+      method: "resources/list",
+    });
+    // The named allow alone lets the agent see the connection's resources.
+    expect((await list()).resources.length).toBeGreaterThan(0);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Block the remote MCP application",
+      description: "Application block.",
+      policyType: "block",
+      priority: 1,
+      enabled: true,
+      selectors: { applicationKey: "remote-mcp" },
+    });
+    expect((await list()).resources).toEqual([]);
   });
 });

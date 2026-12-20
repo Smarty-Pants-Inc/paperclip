@@ -1597,7 +1597,7 @@ interface ToolDiscoveryScope {
   companyId: string;
   agentId: string;
   runId: string;
-  agentChecked: Map<string, Promise<void>>;
+  agentChecked: Map<string, Promise<string | null>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
@@ -8264,7 +8264,7 @@ export function createToolGatewayService(
           }))
             ? connection
             : null,
-        ))).filter((connection): connection is typeof connection => connection !== null)
+        ))).filter((connection): connection is NonNullable<typeof connection> => connection !== null)
       : assignedConnections;
     if (input.method === "resources/list") {
       const resources = [] as Array<Record<string, unknown>>;
