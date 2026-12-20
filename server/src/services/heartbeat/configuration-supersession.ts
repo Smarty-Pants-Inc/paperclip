@@ -37,6 +37,9 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
   const parked = await db.transaction(async (transaction): Promise<ConfigurationSupersessionPark> => {
     const tx = transaction as unknown as Db;
     const issueId = typeof original.contextSnapshot?.issueId === "string" ? original.contextSnapshot.issueId : null;
+    // Match Retry and workspace recovery: take the task lock before the run's
+    // coordinator row, so neither path can wait on the other's row.
+    if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, original.companyId), eq(issues.id, issueId))).for("update");
     const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, original.companyId), eq(nativeRunFinalizations.runId, original.id))).for("update");
     const claim = options.claim;
@@ -56,15 +59,17 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
       return released.length === 1 ? "refused" : "claim_lost";
     };
     if (options.refuse) return refuse();
-    if (issueId) await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, original.companyId), eq(issues.id, issueId))).for("update");
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, original.id), eq(heartbeatRuns.companyId, original.companyId))).for("update");
     const dispatch = parseObject(current?.usageJson?.budgetDispatch);
+    const capTurn = current ? beforeCapTurn(current) : false;
     if (!current || current.status !== "running" || current.costAccountedAt || (dispatch.handedOffAt && !options.beforeRunnerLaunch) ||
-      current.resultJson?.firstTurnDispatchCommitted || current.contextSnapshot?.firstTurnQueuedInput || current.resultJson?.personStop ||
+      current.resultJson?.firstTurnDispatchCommitted || (!capTurn && current.contextSnapshot?.firstTurnQueuedInput) || current.resultJson?.personStop ||
       current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return refuse();
     // A second preparation is not the original quiet turn. Stand down
-    // before parking rewrites its reason or retires the coordinator.
-    if (beforeCapTurn(current)) {
+    // before parking rewrites its reason or retires the coordinator. A cap
+    // continuation inherits its source run's old first-turn seal; that seal
+    // names another run and does not hide this attempt's own stand-down.
+    if (capTurn) {
       if (await refuse() === "claim_lost") return "claim_lost";
       await capStart(tx, current, "refusal");
       return "cap_withdrawn";
