@@ -45,7 +45,7 @@ import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { type NativeWorkspaceRebind, unprovenWorkspaceMove } from "./native-workspace-root-remap.js";
-import { publishWorkspaceRebind } from "./native-workspace-rebind-backup.js";
+import { assertReboundCheckpoints, publishWorkspaceRebind } from "./native-workspace-rebind-backup.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -11727,6 +11727,8 @@ export async function verifyNativeHarnessBackupStreamed(input: {
   return null;
 }
 
+export const workspaceRebindSchemas = { runner: RUNNERD_STATE_SCHEMA, provider: CODEX_PROVIDER_STATE_SCHEMA };
+
 function moveSourceExecution(execution: NativeExecutionInput, move: NativeWorkspaceRebind): NativeExecutionInput {
   if (execution.provider.kind !== "codex" || execution.binding.companyId !== move.companyId ||
       execution.binding.runId !== move.runId || execution.binding.agentId !== move.agentId ||
@@ -11754,7 +11756,7 @@ export async function prepareNativeWorkspaceRebind(input: {
   const conflict = nativeHarnessBackupCursorConflict({ backupRoot: original.root, stateRoot: root, controllerState: input.controllerState });
   if (conflict) throw new NativeCheckpointResumeRefusedError("stale_backup", conflict);
   const { manifest } = original;
-  await publishWorkspaceRebind({ db, directory: harnessBackupRoot(root), move, manifest,
+  await publishWorkspaceRebind({ db, directory: harnessBackupRoot(root), move, manifest, schemas: workspaceRebindSchemas,
     scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
     rebuild: (backupRoot, moved) => buildNativeHarnessBackupManifestStreamed({ backupRoot, runnerInstanceId,
       execution: moved ? execution : moveSourceExecution(execution, move), providerSessionIdentity: manifest.providerSessionIdentity,
@@ -25587,6 +25589,7 @@ async function createRunnerdBackendWithinSessionClaim(
         for (const directory of runnerStateLast) {
           const targetPath = remotePersistencePath(directory);
           if (!targetPath) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+          if (input.workspaceRebind) await assertReboundCheckpoints(input.db, input.workspaceRebind);
           await stageRemoteRunnerDirectory({
             target: remoteTarget,
             runner: remoteCommandRunner,

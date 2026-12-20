@@ -1439,7 +1439,8 @@ export function rebindNativeSessionCheckpoint(input: {
   if (move && (move.companyId !== current.binding.companyId || move.agentId !== current.binding.agentId ||
       move.issueId !== current.binding.issueId || move.runId !== current.binding.runId ||
       move.sourceRunId !== input.previousRun.id || move.workspaceId !== current.binding.executionWorkspaceId ||
-      move.normalizedSessionId !== normalizedSessionId || move.providerSessionId !== rawCheckpoint.providerSessionId ||
+      move.normalizedSessionId !== normalizedSessionId || move.threadId !== rawCheckpoint.sessionId ||
+      move.providerSessionId !== rawCheckpoint.providerSessionId ||
       move.old.workingDirectory !== savedRoot || move.next.workingDirectory !== assignedRoot ||
       current.provider.kind !== "codex" || rawCheckpoint.driverKind !== "codex_app_server" || rawCheckpoint.providerIdentity != null ||
       input.executionTargetKind !== "remote")) unprovenWorkspaceMove();

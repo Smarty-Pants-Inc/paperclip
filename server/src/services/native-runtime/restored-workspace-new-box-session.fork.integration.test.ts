@@ -4,8 +4,8 @@
 // checkpoint bound to the old Runner root; the new allocation restores the same files under a new
 // root. On the base the builder refuses the checkpoint and rotates to a fresh session id (RED).
 import { createHash, randomUUID } from "node:crypto";
-import { buildNativeHarnessBackupManifest, prepareNativeWorkspaceRebind, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
-import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { buildNativeHarnessBackupManifest, prepareNativeWorkspaceRebind, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed, workspaceRebindSchemas } from "./native-session-executor.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup, verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -21,7 +21,7 @@ import {
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
-import type { EnvironmentLease } from "@paperclipai/shared";
+import { type EnvironmentLease, nativeFinalizationResultSchema } from "@paperclipai/shared";
 import { createStorageService } from "../../storage/service.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import type { StorageService } from "../../storage/types.js";
@@ -125,7 +125,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       normalizedSessionId: input.sessionId, provider, model: provider === "pi_rpc" ? "fixture/model" : undefined, taskPrompt: "Continue the restored work",
       issue: { id: input.issueId, identifier: "RWP-1", title: "Restore this saved workspace on a new box", description: null, workMode: "standard" },
       workspace: { id: input.workspaceId, cwd: input.cwd, repoUrl: null, repoRef: null, branchName: null },
-      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run-result.v1",
+      completionContract: { id: randomUUID(), sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "1",
         contract: { revision: "1", objective: "Continue the restored work", criteria: [{ id: "objective", requirement: "Continue the restored work" }] } },
       runtimeContext: nativeRuntimeContextFixture(),
     });
@@ -158,8 +158,9 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
           backendKind: "runner", driverKind: previousExecution.session.driverKind, sessionId: threadId, providerSessionId,
           workingDirectory: first.remoteRoot, cursor: "42",
           identity: { runId: ids.run, sessionId, companyId: ids.company, issueId: ids.issue, agentId: ids.agent },
-          semanticResult: { schema: "paperclip.run-result.v1", reportedWorkDisposition: "done", summary: "old work" },
-          terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
+          semanticResult: { reportedWorkDisposition: "done", summary: "old work" },
+          terminal: { schema: nativeFinalizationResultSchema.shape.terminal.shape.schema.value,
+            turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
           activeTurnId: null, terminalTurns: [{ turnId: "old-turn", state: "completed" }], pendingRuntimeRequests: [],
           lineage: [{ threadId }], goal: null,
         },
@@ -202,6 +203,12 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       const [prior] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, ids.run));
       expect(prior!.runnerProfileJson!.sessionCheckpoint).toEqual(selected!.runnerProfileJson.sessionCheckpoint);
       return;
+    }
+    for (const workingDirectory of [undefined, "."]) {
+      const previousRun = { ...selected!, runnerProfileJson: { ...selected!.runnerProfileJson,
+        sessionCheckpoint: { ...selected!.runnerProfileJson.sessionCheckpoint as object, workingDirectory } } };
+      await expect(readNativeWorkspaceRebind(db, { previousRun, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+        runId: currentRunId, remoteCwd: secondBox.remoteCwd, leaseId: secondLeaseId })).rejects.toMatchObject({ reason: "workspace_rebind_unproven" });
     }
     const [unselected] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, currentRunId));
     expect(unselected!.nativeIssueId).toBeNull();
@@ -248,8 +255,8 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     await fs.mkdir(path.join(current, "codex-home"));
     await fs.writeFile(path.join(current, "runner/pi-sessions/control/session.jsonl"), JSON.stringify({ type: "session", cwd: first.remoteRoot }) + "\n");
     for (const part of [1, 2]) await fs.writeFile(path.join(current, `runner/run-log/${part}`), `${first.remoteRoot}/step-${part}`);
-    const runner = { schema: "paperclip.runner.durable.state.v1", runId: ids.run, lifecycle: "suspended", runnerInstanceId, normalizedSessionId: sessionId };
-    const state = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId, providerSessionId,
+    const runner = { schema: workspaceRebindSchemas.runner, runId: ids.run, lifecycle: "suspended", runnerInstanceId, normalizedSessionId: sessionId };
+    const state = { schema: workspaceRebindSchemas.provider, lifecycle: "session_open", threadId, providerSessionId,
       activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server", cwd: first.remoteRoot },
       goal: { objective: `${first.remoteRoot}/not-a-path-field` } };
     const write = (name: string, value: unknown) => fs.writeFile(path.join(current, name), JSON.stringify(value));
@@ -324,6 +331,8 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     await persistNativeHarnessBackup({ db, storage, owner: nextOwner, scopeDigest, root: capture });
     await publishNativeHarnessBackup({ db, companyId: ids.company, scopeDigest, backupRoot: path.dirname(capture), pendingRoot: capture });
     expect(await fs.readFile(path.join(path.dirname(capture), receipt))).toEqual(firstReceipt);
+    expect(await verifyDurableNativeHarnessBackup({ db, storage, companyId: ids.company, scopeDigest,
+      manifestSha256: `sha256:${createHash("sha256").update(original).digest("hex")}` })).toBe(true);
     const again = path.join(root, "second-move", "failover-backups");
     expect(await restore(again)).toBe(true);
     expect(await fs.readFile(path.join(again, receipt))).toEqual(firstReceipt);

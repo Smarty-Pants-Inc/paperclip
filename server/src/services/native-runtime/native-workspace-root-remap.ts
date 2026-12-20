@@ -85,12 +85,13 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
   }
   const saved = checked(source, "saved", from), restored = checked(target, "prepared", remoteCwd);
   if (saved.providerLeaseId === restored.providerLeaseId || saved.leaseId === restored.leaseId ||
+      typeof checkpoint.sessionId !== "string" || !checkpoint.sessionId ||
       typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId ||
       typeof record(checkpoint.identity).sessionId !== "string") unprovenWorkspaceMove();
   await assertWorkspaceWriter(db, companyId, runId, restored);
   return { version: 1 as const, companyId, issueId, agentId, runId, sourceRunId: previousRun.id,
     workspaceId: source.workspace, snapshotId: source.snapshot, snapshotSha256: source.sha, manifestDigest: source.digest,
-    normalizedSessionId: String(record(checkpoint.identity).sessionId), providerSessionId: checkpoint.providerSessionId,
+    normalizedSessionId: String(record(checkpoint.identity).sessionId), threadId: checkpoint.sessionId, providerSessionId: checkpoint.providerSessionId,
     saveOperationId: source.op, restoreOperationId: target.op, saved, restored, ...paths(checkpoint, from, remoteCwd, source.digest) };
 }
 
