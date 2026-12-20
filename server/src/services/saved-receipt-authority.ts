@@ -1,4 +1,4 @@
-import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, eq, exists, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
@@ -18,6 +18,7 @@ export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusD
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
   originalReason?: string | null;
+  coalescedWakeId?: string;
   explicitRetryRunId?: string;
   explicitRetryAt?: string;
 };
@@ -71,6 +72,20 @@ export async function returnedPersonRetry(tx: Db, issueId: string, wake: Wake) {
   if (at) return { explicitRetryRunId: retry.id, explicitRetryAt: at };
 }
 
+/** An explicit continuation copies the saved comments onto its own primary.
+ * Neither dispatch nor handback can give that copy independent authority. */
+function originalCommentBound(tx: Db, decision: SavedDecision, issueId: string) {
+  if (!decision.coalescedWakeId) return undefined;
+  const original = alias(agentWakeupRequests, "original_comment");
+  return exists(tx.select({ id: original.id }).from(original).where(and(
+    eq(original.id, decision.coalescedWakeId), eq(original.companyId, agentWakeupRequests.companyId),
+    eq(original.agentId, agentWakeupRequests.agentId), eq(original.runId, agentWakeupRequests.runId),
+    eq(original.status, "coalesced"), eq(original.requestedByActorType, "user"),
+    sql`${original.payload}->>'issueId' = ${issueId}`,
+    sql`${original.payload}#>>'{executionWait,recoveryActionId}' = ${decision.wait?.recoveryActionId ?? null}`,
+  )));
+}
+
 /** The caller owns the task lock. A board resolution can leave both the status
  * and its version unchanged. A later run cannot erase an earlier Stop. */
 export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, decision: SavedDecision,
@@ -85,6 +100,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.id, decision.wakeId),
       eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.agentId, agentId),
       sql`${agentWakeupRequests.payload}->>'issueId' = ${task.id}`,
+      originalCommentBound(tx, decision, task.id),
       runId ? and(eq(agentWakeupRequests.runId, runId), inArray(agentWakeupRequests.status, ["queued", "claimed"]))
         : and(isNull(agentWakeupRequests.runId), eq(agentWakeupRequests.status, "deferred_issue_execution"))));
   if (!wake) return false;
@@ -180,6 +196,7 @@ export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inf
     }),
   }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.id, decision.wakeId), eq(agentWakeupRequests.runId, run.id),
+    originalCommentBound(tx, decision, issueId),
     inArray(agentWakeupRequests.status, ["queued", "claimed"]))).returning({ id: agentWakeupRequests.id });
   return saved?.id ?? null;
 }

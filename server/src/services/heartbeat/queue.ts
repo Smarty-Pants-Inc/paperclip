@@ -7088,9 +7088,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
-            // A verified explicit continuation owns its own run and adopts the
-            // saved comments. Do not promote their carrier as another primary.
-            if (savedPerson?.kind === "comment") savedPerson = null;
+            // The continuation gets its own primary receipt. Keep the decision
+            // bound to both that primary and the saved comment it adopts.
+            if (savedPerson?.kind === "comment") {
+              savedPerson = { ...savedPerson, coalescedWakeId: savedPerson.wakeId, wakeId: receiptRequest?.id ?? randomUUID() };
+            }
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
@@ -7190,9 +7192,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               idempotencyKey: opts.idempotencyKey ?? null,
             },
             issue: { id: issue.id, assigneeAgentId: issue.assigneeAgentId, isConversation: isConversation(issue) },
-            durableReceipt: receiptRequest,
+            // A new primary is not a later instruction. Keep the original Stop cutoff.
+            durableReceipt: savedPerson?.coalescedWakeId ? { id: savedPerson.wakeId, requestedAt: incomingRequestedAt } : receiptRequest,
             durableChatReceiptId: durableRequest?.id,
-            savedPersonId: savedPerson?.wakeId,
+            savedPersonId: savedPerson?.coalescedWakeId ? undefined : savedPerson?.wakeId,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,
