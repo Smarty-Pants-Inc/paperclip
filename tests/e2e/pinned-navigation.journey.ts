@@ -34,6 +34,36 @@ test("a failed pin read leaves the main pages usable but not editable", async ({
   expect((await json(await request.get(prefs))).pinnedNavigation).toBeNull();
 });
 
+test("a failed cross-tab refetch keeps the last saved order visible and read-only", async ({ page, request }) => {
+  const { url, prefs } = await workspace(request, "Saved navigation");
+  await json(await request.put(prefs, { data: { expectedUserId: "local-board", pinnedNavigation: ["/projects", "/search"] } }));
+  const sidebar = page.locator("aside.coordinator-sidebar");
+  const links = sidebar.locator(".design-sidebar-pinned-row a");
+  await page.goto(url);
+  await expect(links).toHaveText(["Projects", "Search"]);
+  await expect(sidebar.getByRole("button", { name: "Reorder pinned Search" })).toBeVisible();
+
+  const other = await page.context().newPage();
+  try {
+    await other.goto(url);
+    const unpin = other.getByRole("button", { name: "Unpin Search", exact: true });
+    await unpin.locator("..").hover();
+    await page.route(`**${prefs}`, route => route.request().method() === "GET" ? route.abort("blockedbyclient") : route.continue());
+    const saved = other.waitForResponse(r => r.url().endsWith(prefs) && r.request().method() === "PUT");
+    await unpin.click();
+    expect((await json(await saved)).pinnedNavigation).toEqual(["/projects"]);
+    await expect(sidebar.getByRole("alert")).toContainText("Couldn’t load pinned items");
+    await expect(links).toHaveText(["Projects", "Search"]);
+    await expect(sidebar.locator('button[aria-label^="Reorder pinned "], button[aria-label^="Unpin "]')).toHaveCount(0);
+    await page.unroute(`**${prefs}`);
+    await page.reload();
+    await expect(links).toHaveText(["Projects"]);
+    await expect(sidebar.getByRole("button", { name: "Reorder pinned Projects" })).toBeVisible();
+  } finally {
+    await other.close();
+  }
+});
+
 test("only this account’s cached pins appear before the server replaces them", async ({ page, request }) => {
   const { id, url, prefs } = await workspace(request, "Warm navigation");
   const save = async (pinnedNavigation: string[]) => json(await request.put(prefs, { data: { expectedUserId: "local-board", pinnedNavigation } }));
