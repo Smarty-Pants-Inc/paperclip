@@ -2,12 +2,11 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   companies,
-  connectionGrants,
   createDb,
   heartbeatRuns,
   issues,
@@ -17,6 +16,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
+import { secretRoutes } from "../routes/secrets.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -119,6 +119,7 @@ async function startRecordingServer() {
     });
     app.use("/api", toolAccessRoutes(db, { toolGateway: gateway, ...(remoteHttpRequest ? { remoteHttpRequest } : {}) }));
     app.use("/api", toolGatewayRoutes(db, gateway));
+    app.use("/api", secretRoutes(db));
     app.use(errorHandler);
     return app;
   }
@@ -173,13 +174,24 @@ async function startRecordingServer() {
     return connection!;
   }
 
-  async function emptyDefaultOrganizationGrant(connectionId: string) {
-    const emptied = await db.update(connectionGrants).set({ credentialSecretRefs: [] }).where(and(
-      eq(connectionGrants.connectionId, connectionId),
-      eq(connectionGrants.kind, "organization"),
-      eq(connectionGrants.isDefault, true),
-    )).returning({ id: connectionGrants.id });
-    expect(emptied).toHaveLength(1);
+  async function rewireHeaderCredential(app: express.Express, companyId: string, connectionId: string) {
+    const replacementValue = `synthetic-${randomUUID()}`;
+    const secret = await request(app).post(`/api/companies/${companyId}/secrets`)
+      .send({ name: `Replacement key ${randomUUID().slice(0, 8)}`, value: replacementValue });
+    expect(secret.status).toBe(201);
+    const current = await request(app).get(`/api/tool-connections/${connectionId}`);
+    expect(current.status).toBe(200);
+    const credentialRefs = (current.body.credentialRefs as Array<Record<string, unknown>>).map((ref) => ref.placement === "header"
+      ? { name: "credentials.replacement", secretId: secret.body.id, placement: "header", key: ref.key, prefix: ref.prefix ?? null }
+      : ref);
+    expect(credentialRefs.some((ref) => ref.name === "credentials.replacement")).toBe(true);
+    const patched = await request(app).patch(`/api/tool-connections/${connectionId}`).send({ credentialRefs });
+    expect(patched.status).toBe(200);
+    return replacementValue;
+  }
+
+  function sentEither(authorization: string | undefined, ...values: string[]) {
+    return values.some((value) => authorization === `Bearer ${value}`);
   }
 
   async function healthOf(connectionId: string) {
@@ -190,6 +202,16 @@ async function startRecordingServer() {
 
   async function healthCheck(app: express.Express, connectionId: string) {
     return request(app).post(`/api/tool-connections/${connectionId}/health-check`).send({});
+  }
+
+  async function catalogRefresh(app: express.Express, connectionId: string) {
+    return request(app).post(`/api/tool-connections/${connectionId}/catalog/refresh`).send({});
+  }
+
+  async function healthRead(app: express.Express, connectionId: string) {
+    const read = await request(app).get(`/api/tool-connections/${connectionId}`);
+    expect(read.status).toBe(200);
+    return read.body.healthStatus as string | undefined;
   }
 
   async function agentSessionTool(app: express.Express, gateway: Gateway,
@@ -223,7 +245,7 @@ async function startRecordingServer() {
       const connection = await connectBearerMcp(app, fixture.company.id, local.mcpUrl, credentialValue, "organization");
       expect(connection.credentialPolicy).toBe("shared");
       const session = await agentSession(app, gateway, fixture, connection.id);
-      await emptyDefaultOrganizationGrant(connection.id);
+      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection.id);
 
       const timeline: Array<string | undefined> = [];
       const firstCall = await agentCall(app, session);
@@ -245,7 +267,7 @@ async function startRecordingServer() {
         code: checked.body.details?.code,
         reportedHealth: (checked.body.connection ?? checked.body.details?.connection)?.healthStatus,
         requestsSent: sentByCheck.length,
-        credentialSent: sentByCheck.some((entry) => entry.authorization === `Bearer ${credentialValue}`),
+        credentialSent: sentByCheck.some((entry) => sentEither(entry.authorization, credentialValue, replacementValue)),
         offeredAfterCheck,
         secondCall: { status: secondCall.status, reasonCode: secondCall.body.reasonCode },
         toolCallsSent: local.requests.filter((entry) => entry.what === "tools/call").length,
@@ -287,7 +309,7 @@ async function startRecordingServer() {
       expect(connection!.transport).toBe("rest_api");
       expect(local.requests.some((entry) => entry.what === "GET teams"
         && entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
-      await emptyDefaultOrganizationGrant(connection!.id);
+      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection!.id);
 
       const sentBeforeCheck = local.requests.length;
       const checked = await healthCheck(app, connection!.id);
@@ -298,7 +320,7 @@ async function startRecordingServer() {
         code: checked.body.details?.code,
         health: await healthOf(connection!.id),
         requestsSent: sentByCheck.length,
-        credentialSent: sentByCheck.some((entry) => entry.authorization === `Bearer ${credentialValue}`),
+        credentialSent: sentByCheck.some((entry) => sentEither(entry.authorization, credentialValue, replacementValue)),
       }).toEqual({
         status: 422,
         code: "mcp_remote_missing_secret",
@@ -311,7 +333,99 @@ async function startRecordingServer() {
     }
   });
 
-  it("control: when the default grant holds the matching ref, the health check and an agent's call send the same bearer header", async () => {
+  it("fault: a catalog refresh of a shared MCP connection whose default grant has no matching secret ref does not mark it healthy or offer its action again", async () => {
+    const credentialValue = `synthetic-${randomUUID()}`;
+    const local = await startRecordingServer();
+    try {
+      const fixture = await companyWithWorkingAgent();
+      const gateway = gatewayService();
+      const app = routeApp(gateway);
+      const connection = await connectBearerMcp(app, fixture.company.id, local.mcpUrl, credentialValue, "organization");
+      expect(connection.credentialPolicy).toBe("shared");
+      const session = await agentSession(app, gateway, fixture, connection.id);
+      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection.id);
+
+      const call = await agentCall(app, session);
+      expect({ status: call.status, reasonCode: call.body.reasonCode })
+        .toEqual({ status: 422, reasonCode: "mcp_remote_missing_secret" });
+      const checked = await healthCheck(app, connection.id);
+      expect({ status: checked.status, code: checked.body.details?.code })
+        .toEqual({ status: 422, code: "mcp_remote_missing_secret" });
+      expect(await healthRead(app, connection.id)).toBe("missing_secret");
+
+      const sentBeforeRefresh = local.requests.length;
+      const refreshed = await catalogRefresh(app, connection.id);
+      const sentByRefresh = local.requests.slice(sentBeforeRefresh);
+      const healthAfterRefresh = await healthRead(app, connection.id);
+      const offeredAfterRefresh = Boolean((await agentSessionTool(app, gateway, fixture, connection.id)).toolName);
+
+      expect({
+        status: refreshed.status,
+        code: refreshed.body.details?.code,
+        requestsSent: sentByRefresh.length,
+        credentialSent: sentByRefresh.some((entry) => sentEither(entry.authorization, credentialValue, replacementValue)),
+        healthAfterRefresh,
+        offeredAfterRefresh,
+        toolCallsSent: local.requests.filter((entry) => entry.what === "tools/call").length,
+      }).toEqual({
+        status: 422,
+        code: "mcp_remote_missing_secret",
+        requestsSent: 0,
+        credentialSent: false,
+        healthAfterRefresh: "missing_secret",
+        offeredAfterRefresh: false,
+        toolCallsSent: 0,
+      });
+    } finally {
+      await local.close();
+    }
+  });
+
+  it("fault: a catalog refresh of a shared REST connection whose default grant has no matching secret ref does not mark it healthy", async () => {
+    const credentialValue = `synthetic-${randomUUID()}`;
+    const local = await startRecordingServer();
+    try {
+      const fixture = await companyWithWorkingAgent();
+      const gateway = gatewayService(local.vercelToHere);
+      const app = routeApp(gateway, local.vercelToHere);
+      const connected = await request(app)
+        .post(`/api/companies/${fixture.company.id}/tools/apps/connect`)
+        .send({
+          galleryKey: "vercel", connectionMethodKey: "rest-api-key", name: `Vercel ${randomUUID().slice(0, 8)}`,
+          grantKind: "organization",
+          credentialValues: { "credentials.authorization": credentialValue },
+          configValues: { teamId: VERCEL_TEAM_ID },
+        });
+      expect(connected.status).toBe(201);
+      const connectionId = connected.body.connectionId as string;
+      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connectionId);
+      const checked = await healthCheck(app, connectionId);
+      expect({ status: checked.status, code: checked.body.details?.code })
+        .toEqual({ status: 422, code: "mcp_remote_missing_secret" });
+
+      const sentBeforeRefresh = local.requests.length;
+      const refreshed = await catalogRefresh(app, connectionId);
+      const sentByRefresh = local.requests.slice(sentBeforeRefresh);
+
+      expect({
+        status: refreshed.status,
+        code: refreshed.body.details?.code,
+        requestsSent: sentByRefresh.length,
+        credentialSent: sentByRefresh.some((entry) => sentEither(entry.authorization, credentialValue, replacementValue)),
+        healthAfterRefresh: await healthRead(app, connectionId),
+      }).toEqual({
+        status: 422,
+        code: "mcp_remote_missing_secret",
+        requestsSent: 0,
+        credentialSent: false,
+        healthAfterRefresh: "missing_secret",
+      });
+    } finally {
+      await local.close();
+    }
+  });
+
+  it("control: when the default grant holds the matching ref, the health check, a catalog refresh and an agent's call send the same bearer header", async () => {
     const credentialValue = `synthetic-${randomUUID()}`;
     const local = await startRecordingServer();
     try {
@@ -338,12 +452,22 @@ async function startRecordingServer() {
       expect(calls).toHaveLength(1);
       expect(calls[0]!.authorization === `Bearer ${credentialValue}`).toBe(true);
       expect(await healthOf(connection.id)).toBe("ok");
+
+      const sentBeforeRefresh = local.requests.length;
+      const refreshed = await catalogRefresh(app, connection.id);
+      expect(refreshed.status).toBe(200);
+      expect(refreshed.body.connection.healthStatus).toBe("ok");
+      const refreshedList = local.requests.slice(sentBeforeRefresh).filter((entry) => entry.what === "tools/list");
+      expect(refreshedList.length).toBeGreaterThan(0);
+      expect(refreshedList.every((entry) => entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
+      expect(await healthRead(app, connection.id)).toBe("ok");
+      expect((await agentSessionTool(app, gateway, fixture, connection.id)).toolName).toBeTruthy();
     } finally {
       await local.close();
     }
   });
 
-  it("control: a personal connection's health check sends its owner's key", async () => {
+  it("control: a personal connection's health check and catalog refresh send its owner's key", async () => {
     const credentialValue = `synthetic-${randomUUID()}`;
     const local = await startRecordingServer();
     try {
@@ -360,6 +484,14 @@ async function startRecordingServer() {
       const listed = local.requests.slice(sentBeforeCheck).filter((entry) => entry.what === "tools/list");
       expect(listed.length).toBeGreaterThan(0);
       expect(listed.every((entry) => entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
+
+      const sentBeforeRefresh = local.requests.length;
+      const refreshed = await catalogRefresh(app, connection.id);
+      expect(refreshed.status).toBe(200);
+      expect(refreshed.body.connection.healthStatus).toBe("ok");
+      const refreshedList = local.requests.slice(sentBeforeRefresh).filter((entry) => entry.what === "tools/list");
+      expect(refreshedList.length).toBeGreaterThan(0);
+      expect(refreshedList.every((entry) => entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
     } finally {
       await local.close();
     }
