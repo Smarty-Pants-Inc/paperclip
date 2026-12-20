@@ -325,6 +325,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const at = now();
     const ids = issueRows.map(issue => issue.id);
     const idParam = sql`${sql.param(ids)}::text[]`;
+    const issueIdParam = sql`${sql.param(ids)}::uuid[]`;
     const runIssue = sql<string>`${heartbeatRuns.contextSnapshot}->>'issueId'`;
     const runColumns = {
       issueId: runIssue, id: heartbeatRuns.id, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
@@ -405,7 +406,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           : sql<boolean>`false`,
       }).from(issues).where(and(
         eq(issues.companyId, companyId),
-        inArray(issues.id, ids),
+        sql`${issues.id} = any(${issueIdParam})`,
         hasAwaitingFirstInputCandidate
           ? or(
               unadmittedChatWakeupCondition(issues.id, issues.companyId),
@@ -416,7 +417,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       database.select({ issueId: nativeRunFinalizations.issueId, runId: nativeRunFinalizations.runId,
         recoveryState: nativeRunFinalizations.recoveryState, leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt,
         updatedAt: nativeRunFinalizations.updatedAt }).from(nativeRunFinalizations).where(and(
-        eq(nativeRunFinalizations.companyId, companyId), inArray(nativeRunFinalizations.issueId, ids),
+        eq(nativeRunFinalizations.companyId, companyId), sql`${nativeRunFinalizations.issueId} = any(${issueIdParam})`,
         isNull(nativeRunFinalizations.resultId),
         // Same native paths as the stranded sweep's active-path check: a
         // restart recovery the coordinator owns, or a retryable failure it
@@ -426,15 +427,15 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         sql`coalesce(${nativeRunFinalizations.failureDetail}->>'replacementDenied', '') = ''`)),
       database.select({ taskKey: agentTaskSessions.taskKey, agentId: agentTaskSessions.agentId, goalStatus: agentTaskSessions.goalStatus,
         goalDesiredState: agentTaskSessions.goalDesiredState })
-        .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), inArray(agentTaskSessions.taskKey, ids),
+        .from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId), sql`${agentTaskSessions.taskKey} = any(${idParam})`,
           sql`${agentTaskSessions.goalStatus} is not null`, sql`${agentTaskSessions.goalStatus} <> 'complete'`)),
       database.select({ issueId: issueThreadInteractions.issueId, count: sql<number>`count(*)::int` }).from(issueThreadInteractions)
-        .where(and(eq(issueThreadInteractions.companyId, companyId), inArray(issueThreadInteractions.issueId, ids),
+        .where(and(eq(issueThreadInteractions.companyId, companyId), sql`${issueThreadInteractions.issueId} = any(${issueIdParam})`,
           eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition()))
         .groupBy(issueThreadInteractions.issueId),
       database.select({ issueId: issueApprovals.issueId, count: sql<number>`count(*)::int` }).from(issueApprovals)
         .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId))
-        .where(and(eq(issueApprovals.companyId, companyId), inArray(issueApprovals.issueId, ids), eq(approvals.status, "pending")))
+        .where(and(eq(issueApprovals.companyId, companyId), sql`${issueApprovals.issueId} = any(${issueIdParam})`, eq(approvals.status, "pending")))
         .groupBy(issueApprovals.issueId),
       database.select({
         issueId: issueRelations.relatedIssueId,
@@ -442,11 +443,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         resolvedAt: sql<string | null>`max(coalesce(${issues.completedAt}, ${issues.cancelledAt})) filter (where ${issues.status} in ('done', 'cancelled'))`,
       }).from(issueRelations)
         .innerJoin(issues, and(eq(issues.id, issueRelations.issueId), eq(issues.companyId, issueRelations.companyId)))
-        .where(and(eq(issueRelations.companyId, companyId), inArray(issueRelations.relatedIssueId, ids),
+        .where(and(eq(issueRelations.companyId, companyId), sql`${issueRelations.relatedIssueId} = any(${issueIdParam})`,
           eq(issueRelations.type, "blocks")))
         .groupBy(issueRelations.relatedIssueId),
       database.select({ parentId: issues.parentId, count: sql<number>`count(*)::int` }).from(issues)
-        .where(and(eq(issues.companyId, companyId), inArray(issues.parentId, ids), sql`${issues.status} not in ('done', 'cancelled')`,
+        .where(and(eq(issues.companyId, companyId), sql`${issues.parentId} = any(${issueIdParam})`, sql`${issues.status} not in ('done', 'cancelled')`,
           isNull(issues.hiddenAt))).groupBy(issues.parentId),
       issueRecoveryActionService(database).listActiveForIssues(companyId, ids),
       agentIds.length ? database.select(sweepAgentColumns).from(agents).where(and(eq(agents.companyId, companyId), inArray(agents.id, agentIds))) : [],
@@ -475,7 +476,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         activeAt: sql<unknown>`${issueRecoveryActions.evidence}->'systemRecoveryActiveAt'` })
         .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
           sql`${heartbeatRuns.id}::text = ${issueRecoveryActions.evidence}->>'runId'`))
-        .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.sourceIssueId, ids),
+        .where(and(eq(issueRecoveryActions.companyId, companyId), sql`${issueRecoveryActions.sourceIssueId} = any(${issueIdParam})`,
           inArray(heartbeatRuns.status, ["failed", "interrupted", "timed_out", "cancelled", "succeeded"]),
           workspaceRecoverySourceEligible(),
           sql`${issueRecoveryActions.evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence')`))
@@ -492,7 +493,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
         .where(and(
           eq(issueRecoveryActions.companyId, companyId),
-          inArray(issueRecoveryActions.sourceIssueId, ids),
+          sql`${issueRecoveryActions.sourceIssueId} = any(${issueIdParam})`,
           eq(issueRecoveryActions.status, "resolved"),
           or(pendingContinuationCondition, heldWakeCondition),
         )),
