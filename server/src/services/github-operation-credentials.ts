@@ -19,7 +19,7 @@ import {
 import { forbidden } from "../errors.js";
 import { connectionGrantCredentialRef } from "./connection-credentials.js";
 import { isGitHubDotCom } from "./github-fetch.js";
-import { captureRunCompletionIdentity, captureRunIdentity, type RunIdentityContext } from "./run-identity.js";
+import { captureRunCompletionIdentity, captureRunIdentityWithRetry, type RunIdentityContext } from "./run-identity.js";
 import {
   buildGitAuthInvocation,
   resolveManagedGitHubCredential,
@@ -192,7 +192,7 @@ export async function resolveGitHubOperationCredentials(
   },
 ) {
   const receivedAt = input.receivedAt ?? Date.now();
-  const { run, context } = await captureRunIdentity(db, input, { readScope: "github_credentials" });
+  const { run, context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
   return resolveCapturedGitHubCredentials(db, run, context, { repository: input.repository, receivedAt });
 }
@@ -212,7 +212,7 @@ export async function resolveGitHubWorkspacePrepareCredentials(
     remoteUrl: string;
   },
 ) {
-  const { run, context } = await captureRunIdentity(db, input, { readScope: "github_credentials" });
+  const { run, context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
   const trustContext = await loadRunTrustContext(db, run);
   if (trustContext?.trust.kind === "standard") {

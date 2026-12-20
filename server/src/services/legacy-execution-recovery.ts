@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { invalidatePendingPreparationContinuationCache } from "./deferred-execution-notifications.js";
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "./unsafe-workspace-export-notifications.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -26,6 +27,7 @@ import { legacyControllerBootId, proveLegacyController } from "./legacy-controll
 import { isClaudeCodeVersionFailure } from "./claude-code-version-failure.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { randomUUID } from "node:crypto";
+import { isAssignmentRefusal } from "./project-access-denial.js";
 import { and, desc, eq, getTableColumns, inArray, isNull, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { executionStartedEventPredicate, isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
@@ -40,6 +42,7 @@ import { isReplacedPreparation } from "./server-replacement-interruption.js";
 import { logActivity } from "./activity-log.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { issueService } from "./issues.js";
+import { HttpError } from "../errors.js";
 import { isInterruptedNativePreparation, isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { hasVerifiedWorkspaceRepair } from "./workspace-recovery-receipt.js";
 import { recordLegacyShutdownBeforeDispatch, SERVER_SHUTDOWN_INTERRUPTED_CODE } from "./legacy-shutdown-before-dispatch.js";
@@ -105,6 +108,9 @@ export function legacyExecutionNeedsReconciliation(
     return false;
   // A fresh model turn cannot repair or verify unrestored files.
   if (run.resultJson?.workspaceRestoreFailure === "restore_unsafe_archive" || hasRequiredWorkspaceRecovery(run.resultJson)) return true;
+  // Older preflight refusals have no bootstrap receipt. They need a different assignee,
+  // not reconciliation of provider work. Never override retained execution evidence.
+  if (run.status === "failed" && isAssignmentRefusal(run.errorCode) && !run.resultJson?.executionRecovery) return false;
   // Both Claude engines return this from preflight, before any provider actions.
   if (isClaudeCodeVersionFailure(run)) return false;
   // A fresh conversation turn lets the agent decide what remains. The retry
@@ -482,6 +488,7 @@ export async function settleInterruptedNativeBootstrap(
       executionRecovery: { kind: "bootstrap", providerWorkStarted: false, preparationSettledAt: now.toISOString() },
     }, updatedAt: now }).where(eq(heartbeatRuns.id, run.id)).returning();
     if (holds.length) {
+      invalidatePendingPreparationContinuationCache(task.companyId);
       await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: task.companyId, issueId: task.id });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     }
@@ -518,6 +525,7 @@ export async function recordInterruptedPreparationContinuation(db: Db, run: Pick
       !["delivered", "delegated", "exhausted", "blocked"].includes(String(action.evidence.bootstrapPreparationContinuation))
       && action.evidence.bootstrapPreparationContinuation !== state);
     if (!pending.length) return;
+    invalidatePendingPreparationContinuationCache(run.companyId);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.workspaceRecovery);
     for (const action of pending) await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), evidence: {
       ...action.evidence, bootstrapPreparationContinuation: state,
@@ -534,7 +542,7 @@ export async function recordInterruptedPreparationContinuation(db: Db, run: Pick
  * retained execution reference must agree; otherwise the hold stays in force.
  */
 export async function settleCancelledLegacyPreparation(
-  db: Db, input: { run: Run; providerDispatchStarted: boolean },
+  db: Db, input: { run: Run; providerDispatchStarted: boolean; queuePauseResume?: boolean },
 ): Promise<Run | null> {
   if (input.providerDispatchStarted || input.run.runtimeMode !== "legacy" || input.run.status !== "cancelled") return null;
   const issueId = input.run.issueId ?? input.run.contextSnapshot?.issueId;
@@ -598,8 +606,17 @@ export async function settleCancelledLegacyPreparation(
         ["todo", "in_progress", "in_review"].includes(String(receipt.previousStatus)));
     if (task.status === "blocked" && ownedBlock && task.assigneeAgentId === run.agentId &&
         !isSupersededConversationRun(task, run) && !task.executionRunId && !task.checkoutRunId) {
-      // Restore only the unchanged projection made by this exact incident.
-      await issueService(tx as unknown as Db).update(task.id, { status: String(ownedBlock.previousStatus) }, tx);
+      // A reopened prerequisite still blocks work, not proof that preparation stopped.
+      // Isolate the projection so its refusal cannot undo the cancellation receipt.
+      try {
+        await tx.transaction(async restore => {
+          await issueService(restore as unknown as Db).update(task.id, { status: String(ownedBlock.previousStatus) }, restore);
+        });
+      } catch (error) {
+        const blockers = error instanceof HttpError && error.status === 422
+          ? (error.details as { unresolvedBlockerIssueIds?: unknown } | undefined)?.unresolvedBlockerIssueIds : null;
+        if (ownedBlock.previousStatus !== "in_progress" || !Array.isArray(blockers) || !blockers.length) throw error;
+      }
     }
     const resolved = holds.length ? await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive",
       resolutionNote: "The run was stopped before its adapter started; there are no provider actions to reconcile.",
@@ -618,6 +635,10 @@ export async function settleCancelledLegacyPreparation(
         action: "issue.recovery_action_resolved", entityType: "issue", entityId: task.id, agentId: run.agentId, runId: run.id,
         details: { reason: "legacy_cancelled_before_adapter", recoveryActionIds: resolved.map(r => r.id) },
       });
+    }
+    if (input.queuePauseResume && operatorStop) {
+      const { queueSettledPauseResume } = await import("./issue-tree-resume.js");
+      await queueSettledPauseResume(tx as unknown as Db, run.companyId, task.id, run.id);
     }
     return settled;
   });

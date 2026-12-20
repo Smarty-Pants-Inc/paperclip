@@ -17,7 +17,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 const support = await getEmbeddedPostgresTestSupport();
 const flag = "PAPERCLIP_CONNECTION_CONTENT_DELETION";
-const refusal = "Deletion is switched off on this server; nothing was removed.";
+const refusal = "Deletion is switched off on this server; nothing was removed. The request was raised for a decision.";
 
 describe.skipIf(!support.supported)("connection content deletion switched off", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -71,20 +71,20 @@ describe.skipIf(!support.supported)("connection content deletion switched off", 
     expect(await jobs()).toEqual([]);
     await request(board).delete(url).expect(200);
     expect((await connection())?.status).toBe("archived");
-    expect(await jobs()).toMatchObject([{ status: "pending", reason: "connection_removed" }]);
+    // Switched off, access ending queues nothing; the case is raised as a task instead.
+    expect(await jobs()).toEqual([]);
   });
 
-  it("revokes Google access and records the automatic deletion for later", async () => {
+  it("revokes Google access without recording an automatic deletion", async () => {
     const { companyId, connectionId, url, jobs } = await fixture();
     const id = randomUUID();
     await db.insert(connectionGrants).values({ id, companyId, connectionId, kind: "organization", status: "active" });
     await request(board).delete(`${url}/grants/${id}`).expect(200);
     const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, id));
     expect(grant?.status).toBe("revoked");
-    expect(await jobs()).toMatchObject([{ status: "pending", reason: "access_revoked" }]);
-    const parked = await jobs();
+    expect(await jobs()).toEqual([]);
     await request(board).post(`${url}/stored-content/deletion`).expect(403);
-    expect(await jobs()).toEqual(parked);
+    expect(await jobs()).toEqual([]);
   });
 
   it("removes a task with a tool call and records the automatic deletion for later", async () => {
@@ -100,7 +100,7 @@ describe.skipIf(!support.supported)("connection content deletion switched off", 
 
   it("exposes a parked deletion to the dialog without changing the record", async () => {
     const { url, jobs } = await fixture();
-    vi.stubEnv(flag, undefined);
+    vi.stubEnv(flag, "on");
     await request(board).post(`${url}/stored-content/deletion`).expect(202);
     const pending = await jobs();
     vi.stubEnv(flag, "off");
@@ -111,9 +111,9 @@ describe.skipIf(!support.supported)("connection content deletion switched off", 
     expect(await jobs()).toEqual(pending);
   });
 
-  it("leaves an earlier request pending without registering the worker, but runs Google technical retention", async () => {
+  it("leaves an earlier request pending while the worker only raises cases, but runs Google technical retention", async () => {
     const { companyId, connectionId, url, jobs } = await fixture();
-    vi.stubEnv(flag, undefined);
+    vi.stubEnv(flag, "on");
     await request(board).post(`${url}/stored-content/deletion`).expect(202);
     const pending = await jobs();
     expect(pending[0]?.status).toBe("pending");
@@ -126,23 +126,28 @@ describe.skipIf(!support.supported)("connection content deletion switched off", 
     const errors: unknown[] = [];
     const canRun = () => true;
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun, onError: error => errors.push(error) });
-    const deletion = registerToolConnectionContentDeletionWork(db, coordinator, canRun);
+    let deletion: ReturnType<typeof registerToolConnectionContentDeletionWork> | null = registerToolConnectionContentDeletionWork(db, coordinator, canRun);
     const retention = registerGoogleTechnicalInformationWork(db, coordinator, canRun);
     try {
-      await Promise.all([deletion?.ready, retention.ready]);
+      await Promise.all([deletion.ready, retention.ready]);
       expect(errors).toEqual([]);
       const [call] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, id));
       expect(call).toMatchObject({ status: "failed", errorMessage: null });
       expect(await jobs()).toEqual(pending);
-      expect(deletion).toBeNull();
-      vi.stubEnv(flag, undefined);
-      const resumed = registerToolConnectionContentDeletionWork(db, coordinator, canRun);
+      // Switched off, the worker writes owed cases only; stop it before the switched-on worker takes the queue.
+      await deletion.stop();
+      deletion = null;
+      vi.stubEnv(flag, "on");
+      // A server restarted with the switch on.
+      const restarted = createDeliveryWorkCoordinator({ owner: db, canRun, onError: error => errors.push(error) });
+      const resumed = registerToolConnectionContentDeletionWork(db, restarted, canRun);
       try {
-        await resumed!.ready;
+        await resumed.ready;
         expect(errors).toEqual([]);
         expect((await jobs())[0]?.status).toBe("completed");
       } finally {
-        await resumed?.stop();
+        await resumed.stop();
+        await restarted.stop();
       }
     } finally {
       await deletion?.stop();

@@ -1,4 +1,4 @@
-import { runWorkPreview } from "./heartbeat/run-work-preview.js";
+import { recentRunWorkPreview, runWorkPreview } from "./heartbeat/run-work-preview.js";
 import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
@@ -38,6 +38,7 @@ import { logger } from "../middleware/logger.js";
 import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { scheduledActivityVisibility } from "./scheduled-activity-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
 import { latestRunSpanAtSql, runSpanCountSql } from "./heartbeat/run-span-index.js";
@@ -527,8 +528,9 @@ export function activityService(db: Db) {
     ReadonlyMap<string, Awaited<ReturnType<typeof executionProjectionsForRuns>> extends Map<string, infer V> ? V : never>
   >;
 
-  const runProjectionRestColumns = (viewerUserId: string | null) => ({
-    workPreview: runWorkPreview, nativeAnswerCompletions: runNativeAnswerCompletions, runtimeMode: heartbeatRuns.runtimeMode,
+  const runProjectionRestColumns = (viewerUserId: string | null, recentPreviewsOnly = false) => ({
+    workPreview: recentPreviewsOnly ? recentRunWorkPreview : runWorkPreview,
+    nativeAnswerCompletions: runNativeAnswerCompletions, runtimeMode: heartbeatRuns.runtimeMode,
     wakeupRequestId: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, agentId: heartbeatRuns.agentId,
     adapterType: agents.adapterType, startedAt: heartbeatRuns.startedAt, finishedAt: heartbeatRuns.finishedAt,
     createdAt: heartbeatRuns.createdAt, invocationSource: heartbeatRuns.invocationSource,
@@ -562,10 +564,23 @@ export function activityService(db: Db) {
       .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)));
   type ProjectedRunRow = Awaited<ReturnType<typeof sampleProjectedRunSelect>>[number];
 
+  async function queryEnvironmentLeasesForRuns(companyId: string, runIds: string[]) {
+    return await db.select({
+      lease: environmentLeases,
+      environment: { id: environments.id, name: environments.name, driver: environments.driver },
+    }).from(environmentLeases)
+      .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
+      .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
+      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+  }
+
+  type PrecomputedLeaseRows = ReturnType<typeof queryEnvironmentLeasesForRuns>;
+
   async function enrichRunsForIssues(
     companyId: string,
     runsByIssue: ReadonlyMap<string, ProjectedRunRow[]>,
     precomputedExecutionProjections?: PrecomputedExecutionProjections,
+    precomputedLeaseRows?: PrecomputedLeaseRows,
   ) {
     const allRuns = [...runsByIssue.values()].flat();
     const runIds = [...new Set(allRuns.map((run) => run.runId))];
@@ -590,13 +605,7 @@ export function activityService(db: Db) {
           .orderBy(asc(heartbeatRunEvents.runId), desc(heartbeatRunEvents.id))
       : Promise.resolve([]);
 
-    const leaseRowsQuery = db.select({
-      lease: environmentLeases,
-      environment: { id: environments.id, name: environments.name, driver: environments.driver },
-    }).from(environmentLeases)
-      .innerJoin(environments, eq(environmentLeases.environmentId, environments.id))
-      .where(and(eq(environmentLeases.companyId, companyId), inUuidArray(environmentLeases.heartbeatRunId, runIds)))
-      .orderBy(desc(environmentLeases.lastUsedAt), desc(environmentLeases.createdAt), desc(environmentLeases.id));
+    const leaseRowsQuery = precomputedLeaseRows ?? queryEnvironmentLeasesForRuns(companyId, runIds);
 
     const restoreFailureIssueIds = [...runsByIssue.entries()]
       .filter(([issueId, issueRuns]) => UUID_PATTERN.test(issueId) && issueRuns.some((run) => hasWorkspaceRestoreFailure(run.resultJson)))
@@ -714,11 +723,17 @@ export function activityService(db: Db) {
       skillCondition,
       ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
       ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
-      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+      // Connection content deletion case rows (content-deletion-case.ts) carry a connection's full id and its case
+      // task; like case rows, they are not company activity.
+      ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} not in ('case', 'connection_content_deletion_case')`] : []),
     ];
     if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
     if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
     if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+    if (!filters.entityType || filters.entityType === "scheduled_board_post") {
+      conditions.push(sql<boolean>`case when ${activityLog.entityType} = 'scheduled_board_post'
+        then ${scheduledActivityVisibility(filters.readCondition)} else true end`);
+    }
     if (joinsIssues) {
       conditions.push(or(
         sql`${activityLog.entityType} != 'issue'`,
@@ -746,7 +761,7 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      if (filters.entityType === "case") return [];
+      if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       return db.select({ activityLog }).from(activityLog)
         .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
@@ -756,7 +771,7 @@ export function activityService(db: Db) {
     },
 
     listWithActorNames: async (filters: ActivityFilters) => {
-      if (filters.entityType === "case") return [];
+      if (filters.entityType === "case" || filters.entityType === "connection_content_deletion_case") return [];
       const matchedSubquery = await buildMatchedActivitySubquery(filters);
       const actorAgentUuid = sql<string | null>`case when ${activityLog.actorType} = 'agent' then ${textAsUuid(sql`lower(${activityLog.actorId})`)} else null end`;
       return db.select({ activityLog, agentName: agents.name, userName: authUsers.name })
@@ -925,6 +940,17 @@ export function activityService(db: Db) {
       const requestIds = requestCommentIds ? sql`${sql.param(requestCommentIds)}::text[]` : null;
       if (!UUID_PATTERN.test(issueId)) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
+      const uniqueSelectedRunIds = selectedRunIds ? [...new Set(selectedRunIds)] : undefined;
+      const localExecutionProjections =
+        !options.precomputedExecutionProjections && uniqueSelectedRunIds
+          ? executionProjectionsForRuns(db, companyId, uniqueSelectedRunIds, new Date(), { retryDatabaseReads: true })
+          : undefined;
+      if (localExecutionProjections) void localExecutionProjections.catch(() => {});
+      const precomputedExecutionProjections = options.precomputedExecutionProjections ?? localExecutionProjections;
+      const precomputedLeaseRows = uniqueSelectedRunIds
+        ? queryEnvironmentLeasesForRuns(companyId, uniqueSelectedRunIds)
+        : undefined;
+      if (precomputedLeaseRows) void precomputedLeaseRows.catch(() => {});
       // A run whose own task is another task is not one of this task's runs, even when it wrote this
       // task's activity (a parent's run that created this child). An older task run with no own task
       // is still found through the task's activity; a chat's runs must always be its own.
@@ -939,19 +965,21 @@ export function activityService(db: Db) {
           companyId,
           validIssueIds: [issueId],
           limitPerIssue,
-          selectedRunIds,
+          selectedRunIds: uniqueSelectedRunIds,
         });
         const query = db
           .select({
             runId: heartbeatRuns.id,
-            ...runProjectionRestColumns(viewerUserId),
+            ...runProjectionRestColumns(viewerUserId, limit === undefined && !selectedRunIds && !requestIds),
             ownRun,
           })
           .from(heartbeatRuns)
           .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-          .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
           .where(and(
             eq(heartbeatRuns.companyId, companyId),
+            // Match the single task's distinct IDs once. A reorderable join can apply
+            // the comment filter to every agent's history even after the activity lookup is bounded.
+            sql`${heartbeatRuns.id} = any(array(select matched_runs.run_id from ${matchedRunsSubquery}))`,
             // With no inner limit the own-run rule filters here; with one it is read per row below.
             ...(limitPerIssue === undefined ? [ownRun] : []),
             ...(requestIds ? [sql`(${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId' = any(${requestIds})
@@ -977,7 +1005,12 @@ export function activityService(db: Db) {
       const runs = (ownRunInWhere ? rows : rows.filter((row) => row.ownRun))
         .map(({ ownRun: _ownRun, ...run }) => run);
       if (runs.length === 0) return [];
-      const enriched = await enrichRunsForIssues(companyId, new Map([[issueId, runs]]), options.precomputedExecutionProjections);
+      const enriched = await enrichRunsForIssues(
+        companyId,
+        new Map([[issueId, runs]]),
+        precomputedExecutionProjections,
+        precomputedLeaseRows,
+      );
       return enriched.get(issueId) ?? [];
     },
 

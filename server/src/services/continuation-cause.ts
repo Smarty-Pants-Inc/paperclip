@@ -1,6 +1,11 @@
 import { sql, type SQL } from "drizzle-orm";
 import type { heartbeatRuns } from "@paperclipai/db";
+import { readRunFailureCause } from "@paperclipai/shared";
 import { CLAUDE_CODE_VERSION_FAILURE } from "./claude-code-version-failure.js";
+import { PLUGIN_TASK_OPERATION_FAILED_CODE, PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE } from "./plugin-task-error-codes.js";
+import { PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "./plugin-workspace-lifecycle-error.js";
+import { REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "./remote-workspace-authority-error.js";
+import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
 import { TRUST_PRESET_DENY_REASONS } from "./trust-preset-resolver.js";
 import { WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UPDATING_CODE } from "./workspace-provider-failure.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
@@ -8,7 +13,7 @@ import { STORAGE_UNAVAILABLE_CODE } from "../storage/storage-unavailable.js";
 import { isProviderAccessActionRequired, providerAccessFailureSql } from "./ai-auth-failure.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED, nativeCheckpointRefusalInText } from "./native-runtime/native-checkpoint-resume-stop.js";
 import { NATIVE_WARM_OWNER_HANDOVER_TIMEOUT } from "./native-runtime/native-recovery-wait-codes.js";
-import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "./native-runtime/remote-recovery-lease-mismatch.js";
+import { NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, readPredecessorRetirementFallback } from "./native-runtime/predecessor-retirement.js";
 
 /**
  * Run failure codes that only a person can resolve (the test for each: did a
@@ -53,9 +58,16 @@ export const PERMANENT_FAILURE_CODES = [
   "low_trust_isolation_unavailable", "low_trust_requires_isolated_workspace", "low_trust_boundary_mismatch",
   "low_trust_requires_sandbox_environment", "low_trust_runtime_services_denied",
   "binding_not_allowed",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
+  "runner_remote_artifact_platform_mismatch",
+  "runner_remote_codex_artifact_unavailable",
+  "runner_remote_artifact_verification_failed",
   WORKSPACE_PROVIDER_FAILED_CODE,
   // Ours (T11c): a fresh continuation would replace a Pi conversation whose checkpoint is stale or missing.
   NATIVE_CHECKPOINT_RESUME_REFUSED,
+  PLUGIN_TASK_OPERATION_FAILED_CODE,
   ...TRUST_PRESET_DENY_REASONS,
 ] as const;
 
@@ -88,6 +100,7 @@ export const RESTART_CLASS_FAILURE_CODES = [
   "native_runner_process_exited", "server_shutdown_interrupted", "process_lost", "controller_lease_lost",
   "execution_finalization_deadline_exceeded", "local_runtime_api_listener_unavailable",
   "runner_remote_process_identity_unavailable", "continuation_user_authorization_missing", "runner_harness_state_mismatch",
+  NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH,
   // A controller held the session warm and did not hand it over: nothing ran in the session.
   NATIVE_WARM_OWNER_HANDOVER_TIMEOUT,
 ] as const;
@@ -124,6 +137,8 @@ const TRANSIENT_SETUP_FAILURE_CODES = [
   REUSABLE_SANDBOX_RESUME_FAILED, "remote_workspace_prepare_timeout", "environment_provider_unavailable",
   "workspace_git_scan_timeout", "workspace_git_scan_saturated", "repository_catalog_unavailable",
   "managed_project_auth_check_unavailable", "workspace_repository_busy", "workspace_repository_not_writable",
+  PLUGIN_TASK_OPERATION_UNAVAILABLE_CODE, "provider_transport_failed", PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE,
+  REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE,
 ] as const;
 
 export const SETUP_FAILURE_CODES = ["setup_failed", ...TRANSIENT_SETUP_FAILURE_CODES] as const;
@@ -143,6 +158,8 @@ export function continuationCauseIsSystemOwned(
   if (!UNFINISHED_RUN_STATUSES.includes(run.status) || !isSystemOwnedFailureCode(run.errorCode)) return false;
   if (nativeCheckpointRefusalInText(run.error)) return false;
   if (isProviderAccessActionRequired(run)) return false;
+  const connectionFailure = object(object(run.resultJson).connectionFailure);
+  if (connectionFailure.provider === "git" && connectionFailure.reason === "authentication_failed") return false;
   const provider = object(object(object(run.runnerProfileJson).nativeExecutionInput).provider).kind;
   if ((EXTERNAL_STOP_UNCONFIRMED_PROVIDERS as readonly unknown[]).includes(provider)) return false;
   if (run.errorCode !== REUSABLE_SANDBOX_RESUME_FAILED) return true;
@@ -195,12 +212,22 @@ export const RESUME_PREPARATION_EXHAUSTED_KEY = "resumePreparationExhausted" as 
 
 /**
  * A run that failed only because a controller's lease or hand-over did not complete: a hand-over that never came,
- * a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
+ * a previous Runner whose retirement stayed unproven, a lost controller lease, a re-attachment that found another run's Runner or lease, or a same-run retry whose
  * preparations all failed before dispatch. None of these is about the task's session, so resuming it is not the
  * resubmission of a session that cannot resume (those fail inside the Runner and keep their fresh-session escape).
  */
 export function failedOnlyOnControllerLease(run: { errorCode: string | null; error?: string | null;
-  contextSnapshot?: Record<string, unknown> | null }): boolean {
+  contextSnapshot?: Record<string, unknown> | null; resultJson?: unknown }): boolean {
+  // The executor rethrows an unproven retirement before native classification. The heartbeat writer then
+  // records the typed cause under adapter_failed, before any optional sandbox replacement receipt. Both
+  // callers also require provider_not_started across the entire run, including earlier attempts.
+  if (run.errorCode === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE ||
+      (run.errorCode === "adapter_failed" && readRunFailureCause(run.resultJson) === NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE)) {
+    const result = object(run.resultJson);
+    const started = object(result.executionRecovery).providerWorkStarted;
+    return (started === undefined || started === false) && result.retirementRetryStop == null
+      && (result.predecessorRetirementFallback === undefined || readPredecessorRetirementFallback(result) !== null);
+  }
   // Whatever code the last preparation failure took (a setup or adapter failure), no try reached the session.
   if (object(run.contextSnapshot)[RESUME_PREPARATION_EXHAUSTED_KEY] === true) return true;
   if (!isRestartClassFailureCode(run.errorCode)) return false;
@@ -218,6 +245,8 @@ export function continuationCauseIsSystemOwnedSql(alias: string): SQL {
     and ${code} not in (${list([...PERSON_OWNED_FAILURE_CODES, ...PERMANENT_FAILURE_CODES, ...DEDICATED_WAIT_RETRY_FAILURE_CODES])})
     and coalesce(${column("error")}, '') !~ ${CHECKPOINT_REFUSAL_TEXT_SQL.join("|")}
     and not (${providerAccessFailureSql(alias)})
+    and not (coalesce(${column("result_json")}#>>'{connectionFailure,provider}', '') = 'git'
+      and coalesce(${column("result_json")}#>>'{connectionFailure,reason}', '') = 'authentication_failed')
     and coalesce(${column("runner_profile_json")}#>>'{nativeExecutionInput,provider,kind}', '') not in (${list(EXTERNAL_STOP_UNCONFIRMED_PROVIDERS)})
     and (${code} <> ${REUSABLE_SANDBOX_RESUME_FAILED}
       or substring(coalesce(${column("error")}, '') from '\\(cause=([a-z_]+)') in (${list(TRANSIENT_SANDBOX_CAUSES)})))`;

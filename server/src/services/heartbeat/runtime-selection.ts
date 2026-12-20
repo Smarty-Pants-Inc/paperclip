@@ -1,4 +1,6 @@
+import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
+import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
 import { recordRunPromptSources } from "../managed-ai-session-personal-use.js";
 import { createFreshSessionSelection } from "./fresh-session-selection.js";
 import { assertPaperclipRunnerBinaryConfiguration } from "../native-runtime/native-codex-runner.js";
@@ -57,7 +59,7 @@ import { remoteAgentProfileService } from "../remote-agent-profiles.js";
 import {
   buildNativeExecutionInput,
   buildNativeExecutionWithCheckpoint,
-  piRuntimePromptOnlyChanged,
+  piRuntimePromptRefreshMatches,
   buildNativeRuntimeContext,
   ensureNativeCompletionContract,
   findNativeSessionResumeRun,
@@ -103,7 +105,7 @@ import type { ProviderResourceDisposition } from "../environment-runtime.js";
 import { stageNativeRuntimeSkillAssets, bindStagedNativeRuntimeSkillAssets } from "../native-runtime/runtime-skill-preservation.js";
 import { isPinnedPluginWorkspaceBranch } from "../native-runtime/native-plugin-workspace-finalization.js";
 import { configuredSecretGuidance } from "../native-runtime/configured-secret-guidance.js";
-import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor } from "../provider-input-redaction.js";
+import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES, providerInputRedactor, type ProviderExcerpts } from "../provider-input-redaction.js";
 import { failRefusedWakeAnswers } from "../question-response-delivery.js";
 import { failRefusedCarriedAnswers, sendableInteractionResponses, storedContinuationProjection } from "../withheld-answers.js";
 import { nominateKeptSkillVersions } from "./skill-version-continuity.js";
@@ -225,6 +227,7 @@ export interface HeartbeatRuntimeSelectionInput {
     safeWakeComments: Parameters<typeof nativeCompletionRequestsWithSources>[0];
     safeWakeCommentContext: { id: string; body: string } | null;
     paperclipWakePayload: Awaited<ReturnType<typeof buildPaperclipWakePayload>>;
+    providerExcerpts?: ProviderExcerpts;
     acceptedPlanContinuationWake: boolean;
   };
   session: {
@@ -297,6 +300,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
   getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   nativeWorkspaceSync: Awaited<ReturnType<typeof prepareNativeWorkspaceSync>>;
 };
@@ -507,8 +511,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   // answers keep their text, and ids and revision receipts are not text a value can match. Only a native run with a task
   // sends them to a model (every use is in the native branch below, after its eligibility checks), so only that run reads
   // the registries; any other run keeps them as they are and reads nothing here, as before this mask.
+  const providerExcerpts = input.task.providerExcerpts ?? new WeakMap();
   const maskForProvider = nativeRuntimeResolution.kind === "native" && input.task.issueRef
-    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id })
+    ? await providerInputRedactor(db, { companyId: agent.companyId, issueId: input.task.issueRef.id, runId: run.id, providerExcerpts })
     : Object.assign(<T>(value: T): T => value, { values: [] as string[] });
   const { executionContinuation, safeWakeComments, safeWakeCommentContext, paperclipWakePayload } = maskForProvider({
     executionContinuation: input.task.executionContinuation, safeWakeComments: input.task.safeWakeComments,
@@ -569,6 +574,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   let toolRefreshOnResume: boolean | undefined;
   let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
+  let allowPiSkillRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
   let nativeRunnerInstanceId: string | null = null;
   let pluginTaskDescription = activeEnvironmentLease?.pluginTaskDescription;
@@ -752,7 +758,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           companyId: agent.companyId, runId: run.id, lease: portableLease, description: pluginTaskDescription,
           runnerTask,
         }) : Promise.resolve(null),
-        run.retryOfRunId && !isFailedChatRunRetry
+        // An exact crash resume requires the task's current pointer. Reset Sessions
+        // removes that authority even though retryOfRunId still names a checkpoint.
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true
           ? measureRunPhase("runtime_selection.resume", () => db
               .select({
                 id: heartbeatRuns.id,
@@ -879,6 +887,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       executionMode === "plan"
         ? buildPlanReviewContext({
             db,
+            maskForProvider, providerExcerpts,
             companyId: agent.companyId,
             issueId: issueRef.id,
             issueWorkMode: issueRef.workMode,
@@ -957,6 +966,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                 : [],
           })),
       measureRunPhase("runtime_selection.runtime_context", () => buildNativeRuntimeContext({
+        appTools: nativeReview || issueRef.workMode === "skill_test" ||
+          ["grok_bot_mcp", "muse_external"].includes(nativeRuntimeResolution.profile.backend) ? "disabled" : "live",
         db,
         agent,
         runId: run.id,
@@ -987,6 +998,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun } = resumeStateResult.value;
     const requestedNativeSessionId =
       run.nativeSessionId ?? resumableTaskSessionId;
+    // The wake requests an exact resume; the committed watchdog delivery authorizes it.
+    const crash = context.requireSameSession === true
+      ? await readKeptPiCrash(db, { companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id }) : undefined;
     if (portable) pluginTaskDescription = portable.description;
     nativeRunnerInstanceId =
       previousNativeRun?.runnerInstanceId &&
@@ -1055,6 +1069,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           executionTargetKind: executionTarget?.kind ?? "local",
           codeModeEnabled: input.config.codeModeEnabled === true,
           lockedCurrentToolContractFingerprint: persistedProfile.nativeToolContractFingerprint,
+          requireSameSession: crash !== undefined, keptPiCrash: crash,
         });
       }
       if (nativeExecution.provider.kind === "claude_managed") {
@@ -1285,9 +1300,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                         .update(storedPlanMarkdown)
                         .digest("hex"),
                       reviewContext: pinnedReviewContext
-                        ? (maskForProvider(structuredClone(
-                            pinnedReviewContext,
-                          )) as unknown as Record<string, unknown>)
+                        ? (structuredClone(maskForProvider(pinnedReviewContext)) as unknown as Record<string, unknown>)
                         : {},
                     }
                   : null,
@@ -1342,7 +1355,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
           || context.livenessContinuationReason === "native_agent_blocker_continuation");
+      // A legacy retry can still name the prior session after preparation reset it.
+      // That id cannot authorize a combined prompt refresh, whatever caused the reset.
+      const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
+        vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
@@ -1352,7 +1369,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
         toolRefreshOnResume,
         refreshTools: context.refreshTools === true,
-        requireSameSession: keptSessionBlockerContinuation,
+        requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
         codeModeEnabled: input.config.codeModeEnabled === true,
         buildExecution,
       });
@@ -1363,6 +1380,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // records it once the run really ended on this provider session.
       if (allowPiSkillVersionChange && nativeResumeCheckpoint
         && nativeExecutionWithCheckpoint.normalizedSessionId === taskResumeSessionId) {
+        allowPiSkillRecovery = true;
         nominateKeptSkillVersions(input.session.configFreshness, replayed, nativeResumeCheckpoint.providerSessionId);
       }
       // Deliver the changed instructions once, in this turn: the session's saved
@@ -1373,6 +1391,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         // Select again with the notice in the wake: the same checkpoint and input
         // format (a retained older format included), now carrying the notice.
         selectedNativeExecution = buildNativeExecutionWithCheckpoint({
+          vetoPiPromptComposition,
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
@@ -1382,7 +1401,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
           toolRefreshOnResume,
           refreshTools: context.refreshTools === true,
-          requireSameSession: keptSessionBlockerContinuation,
+          requireSameSession: keptSessionBlockerContinuation || crash !== undefined, keptPiCrash: crash,
           buildExecution,
         });
         nativeExecution = selectedNativeExecution.execution;
@@ -1392,7 +1411,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
       const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
       if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
-        && piRuntimePromptOnlyChanged(savedExecution, nativeExecution)) {
+        && piRuntimePromptRefreshMatches(savedExecution, nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
         await onAdapterEvent({ eventType: "native.runtime_context_refreshed", stream: "system", level: "info",
           message: "The kept session takes this release's runtime prompt.",
           payload: { priorRunId: previousNativeRun.id, normalizedSessionId: selectedNativeExecution.normalizedSessionId, parts: ["prompt"],
@@ -1609,7 +1628,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                   : nativeToolContractFingerprintForTarget(
                       executionTarget?.kind ?? "local",
                       nativeExecution!.provider.kind,
-                      { codeModeEnabled: input.config.codeModeEnabled === true },
+                      { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
                     ),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
@@ -1699,6 +1718,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       sameRunRecovery: Boolean(runOptions.nativeLeaseOwner),
       resourceDisposition: providerResourceDispositionForRun,
       workspaceGitIndexRefresh: nativeExecution?.provider.kind === "opencode",
+      dotControllerOnly: nativeExecution?.provider.kind === "openai_dot" && context.conversationMode === true
+        && !persistedExecutionWorkspace && resolvedConfig.dotWorkspaceAccess !== true && resolvedConfig.dotAttachmentAccess !== true,
       onCheckpoint: input.workspace.onCheckpoint,
       onPhase: input.workspace.onPhase,
       onEvent: onAdapterEvent,
@@ -1741,7 +1762,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       .where(eq(heartbeatRuns.id, run.id)));
   }
   return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, allowPiConnectionNotice,
-    allowPiInstructionChange: allowPiInstructionRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
+    allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
 /**
@@ -1751,10 +1772,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
 export function resumeAuthorizationsFor(selection: {
   allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
   allowPiInstructionChange?: boolean;
+  allowPiSkillVersionChange?: boolean;
 }) {
   return {
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
+    allowPiSkillVersionChange: selection.allowPiSkillVersionChange,
   };
 }
 

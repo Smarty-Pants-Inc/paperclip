@@ -4,6 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { normalizeIssueIdentifier } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
 import { activityService, normalizeActivityLimit } from "../services/activity.js";
+import { ISSUE_RUN_PREVIEW_LIMIT } from "../services/heartbeat/run-work-preview.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo, hasCompanyAccess } from "./authz.js";
 import {
   accessService,
@@ -11,6 +12,7 @@ import {
   issueService,
 } from "../services/index.js";
 import { redactUnauthorizedRecordActivityRows } from "../services/records/activity-redaction.js";
+import { withoutHiddenDraftConnectionActivity } from "../services/tool-access/connections/draft-connection-activity.js";
 import { sanitizeRecord } from "../redaction.js";
 import { badRequest, forbidden } from "../errors.js";
 import { agentActionAuditService } from "../services/agent-action-audit.js";
@@ -158,7 +160,9 @@ export function activityRoutes(db: Db) {
   async function listAudit(req: import("express").Request, query: Omit<Parameters<typeof agentAudit.list>[0], "dashboardUserId">) {
     const page = await agentAudit.list({ ...query, dashboardUserId: req.actor.type === "board" ? req.actor.userId : null });
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, query.companyId, page.items);
-    const items = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    const redacted = await redactUnauthorizedRecordActivityRows(db, req.actor, query.companyId, withoutGoogle);
+    // The all-actors list and its export name connections as the company feed does: same rule for hidden drafts.
+    const items = await withoutHiddenDraftConnectionActivity(db, req.actor, query.companyId, redacted);
     return { ...page, items };
   }
 
@@ -194,12 +198,16 @@ export function activityRoutes(db: Db) {
     };
   }
 
-  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
-    const decision = await access.decide({
+  async function decideCompanyScopeRead(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
+    return access.decide({
       actor: req.actor,
       action: "company_scope:read",
       resource: { type: "company", companyId },
     });
+  }
+
+  async function assertCompanyScopeReadAllowed(req: Parameters<typeof assertCompanyAccess>[0], res: any, companyId: string) {
+    const decision = await decideCompanyScopeRead(req, companyId);
     if (decision.allowed) return true;
     res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
     return false;
@@ -286,7 +294,7 @@ export function activityRoutes(db: Db) {
     }
     const withoutGoogle = await withoutGoogleActivityDetailsForSupportSession(db, req.actor, companyId, listed);
     const sanitized = await redactUnauthorizedRecordActivityRows(db, req.actor, companyId, withoutGoogle);
-    res.json(sanitized);
+    res.json(await withoutHiddenDraftConnectionActivity(db, req.actor, companyId, sanitized));
   });
 
   router.get("/companies/:companyId/audit/agent-actions", async (req, res) => {
@@ -296,25 +304,37 @@ export function activityRoutes(db: Db) {
       throw badRequest("Invalid agent action audit query", parsedActorScope.error.issues);
     }
     if (parsedActorScope.data === "agents") {
-      // Keep the legacy authorization-before-validation behavior for callers
-      // that omit the new flag.
       await assertAgentAuditPermission(req, companyId);
-    } else {
-      assertCompanyAccess(req, companyId);
-      if (!(await assertCompanyScopeReadAllowed(req, res, companyId))) return;
+      const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
+      if (!parsedQuery.success) {
+        throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
+      }
+      const result = await listAudit(req, { companyId, ...parsedQuery.data });
+      res.json({ ...result, accessTier: "full" });
+      return;
+    }
+
+    assertCompanyAccess(req, companyId);
+    const scopeDecisionPromise = decideCompanyScopeRead(req, companyId);
+    const attributionOutcomePromise = hasAgentAuditPermission(req, companyId).then(
+      (allowed) => ({ ok: true as const, allowed }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
+    const scopeDecision = await scopeDecisionPromise;
+    if (!scopeDecision.allowed) {
+      res.status(403).json({ error: "Activity is outside this actor's authorization boundary" });
+      return;
     }
 
     const parsedQuery = agentActionAuditQuerySchema.safeParse(req.query);
     if (!parsedQuery.success) {
       throw badRequest("Invalid agent action audit query", parsedQuery.error.issues);
     }
-    if (parsedQuery.data.actorScope === "agents") {
-      const result = await listAudit(req, { companyId, ...parsedQuery.data });
-      res.json({ ...result, accessTier: "full" });
-      return;
+    const attributionOutcome = await attributionOutcomePromise;
+    if (!attributionOutcome.ok) {
+      throw attributionOutcome.error;
     }
-
-    const canViewAttribution = await hasAgentAuditPermission(req, companyId);
+    const canViewAttribution = attributionOutcome.allowed;
     if (!canViewAttribution && hasAttributionFilters(parsedQuery.data)) {
       throw forbidden("Audit filters require permission: audit:view_agent_actions");
     }
@@ -388,6 +408,10 @@ export function activityRoutes(db: Db) {
     const normalizedAction = typeof req.body.action === "string" ? req.body.action.trim().toLowerCase() : "";
     if (normalizedEntityType === "plugin" || normalizedAction.startsWith("plugin.")) {
       throw forbidden("Plugin lifecycle activity events cannot be submitted directly");
+    }
+    // Connection content deletion case rows are the server's own record of a case (content-deletion-case.ts).
+    if (normalizedEntityType === "connection_content_deletion_case" || normalizedAction.startsWith("tool_connection.content_deletion_case")) {
+      throw forbidden("Connection content deletion case events cannot be submitted directly");
     }
     const event = await svc.create({
       companyId,
@@ -464,9 +488,11 @@ export function activityRoutes(db: Db) {
       return;
     }
     const result = await (req.query.view === "recent"
-      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, 2, undefined, { skipLivenessBackfill: true })
+      ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, ISSUE_RUN_PREVIEW_LIMIT, undefined, { skipLivenessBackfill: true })
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
-    res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId));
+    const visible = await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId);
+    // An omitted preview was not read. An empty preview means the run had no work marks.
+    res.json(visible.map((run, index) => index < ISSUE_RUN_PREVIEW_LIMIT ? run : { ...run, workPreview: undefined }));
   });
 
   router.get("/issues/:id/context-usage", async (req, res) => {

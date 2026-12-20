@@ -149,7 +149,7 @@ describeEmbeddedPostgres("a native attachment across controller hand-over", () =
         try {
           expect((await storage.headObject(companyId, asset!.objectKey)).exists).toBe(false);
           expect(await attachments()).toHaveLength(0);
-          expect(await pending()).toMatchObject([{ companyId, kind: "asset" }]);
+          expect(await pending()).toMatchObject([{ companyId, kind: "file" }]);
           if (stage === "cut-delete") {
             const handingOff = heartbeatService(db).handOffNativeRunsForShutdown("SIGTERM");
             await expect.poll(() => isRunHandedOffForShutdown(runId)).toBe(true);

@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
 
 export const NO_SUMMARY_PLACEHOLDER = "Run completed. Agent did not post a summary comment this run (transcript withheld — see run log).";
 
@@ -49,6 +50,7 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
     where rc.company_id = ${companyId} and rc.issue_id = ${issueId} and rc.created_by_run_id = rr.id and rc.author_agent_id = ${agentId}
       and rc.deleted_at is null and btrim(rc.body) <> '' and rc.body <> ${NO_SUMMARY_PLACEHOLDER}
       and rc.created_at > ${ackAt}
+      and coalesce(rc.client_request_id, '') not like ${PROSE_BESIDE_CARD_REPLY_KEY_PREFIX + '%'}
       -- the server's own summary of a run (a failure notice, a stop notice) is not the model's answer
       and not coalesce(rr.result_json#>>'{presentationDecision,chosenSource}' = 'semantic_result_summary' and rr.result_json#>>'{presentationDecision,commentId}' = rc.id::text, false)
       and not coalesce(rr.status <> 'succeeded' and btrim(rc.body) ~ '^The .+ run (failed|stopped) before it completed[.]$', false)
