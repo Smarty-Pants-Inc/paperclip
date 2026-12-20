@@ -159,6 +159,16 @@ export function activeIssueInteractionCondition(input: {
   )!;
 }
 
+/** Direct task reads have no Inbox rows. Match live questions whose answer can wake the assignee. */
+export function hasPendingPersonQuestion(companyId: SQL, issueId: SQL) {
+  return sql<boolean>`exists (select 1 from ${issueThreadInteractions}
+    where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${issueId}
+      and ${issueThreadInteractions.status} = 'pending' and ${issueThreadInteractions.kind} = 'ask_user_questions'
+      and ${issueThreadInteractions.addresseeAgentId} is null
+      and ${issueThreadInteractions.continuationPolicy} in ('wake_assignee', 'wake_assignee_on_accept')
+      and ${activeIssueInteractionCondition()})`;
+}
+
 export async function readTaskQuestionContext(db: Db, input: {
   companyId: string;
   issueId: string;

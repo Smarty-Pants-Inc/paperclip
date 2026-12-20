@@ -668,7 +668,7 @@ function issuePrivacyPrincipal(actor: AuthorizationActor) {
   return null;
 }
 
-type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string;
+type PrivacyPrincipalIdValue = ReturnType<typeof sql.placeholder> | string | SQL;
 type PrivacyPrincipalSpec = { type: "user" | "agent"; id: PrivacyPrincipalIdValue };
 type SingleActorPrivacyShape = "none" | "user" | "agent:0" | "agent:1" | "agent:2";
 
@@ -853,6 +853,11 @@ function issuePrivacyPrincipalConditionForPrincipal(principal: PrivacyPrincipalS
         where restricted.visibility = 'private' or private_project.visibility = 'private'
       )
   )), false)`;
+}
+
+/** Batch check for a named user on each row. The caller must also check active membership. */
+export function issuePrivacyForUserColumn(userId: SQL): SQL<boolean> {
+  return issuePrivacyPrincipalConditionForPrincipal({ type: "user", id: userId });
 }
 
 function issuePrivacyPrincipalCondition(actor: AuthorizationActor): SQL<boolean> {
