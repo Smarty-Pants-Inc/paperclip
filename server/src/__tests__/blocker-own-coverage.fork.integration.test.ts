@@ -16,6 +16,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../services/legacy-execution-recovery.js";
+import { SAVED_WORK_RECOVERY_START_BOUND_MS } from "../services/recovery/assigned-work-invariant.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
 import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../services/system-recovery-state.js";
@@ -223,6 +224,32 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
       expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(covered ? 0 : 1);
     });
+
+  it.each(["no start", "recent attempt", "next attempt"])("bounds coverage for an old file save: %s", async progress => {
+    const { companyId, issueId, runId, api, app } = await fileRecovery(progress === "recent attempt" ? "running" : "scheduled");
+    const old = new Date(Date.now() - SAVED_WORK_RECOVERY_START_BOUND_MS - 60_000);
+    await h.db.update(heartbeatRuns).set({ createdAt: old, finishedAt: old }).where(eq(heartbeatRuns.id, runId));
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    const state = readSystemRecovery(hold!.evidence)!;
+    if (progress === "recent attempt") {
+      await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence, systemRecoveryActiveAt: Date.now() } })
+        .where(eq(issueRecoveryActions.id, hold!.id));
+    } else if (progress === "next attempt") {
+      const source = { companyId, issueId, runId, actionId: hold!.id };
+      const running = reserveSystemRecoveryAttempt(state)!;
+      expect(await updateSystemRecovery(h.db, source, state, running)).toBe(true);
+      const queued = failSystemRecovery(running, new SystemRecoveryFailure("provider_unavailable", "retry_transient"));
+      expect(await updateSystemRecovery(h.db, source, running, queued)).toBe(true);
+    } else {
+      expect(state).toMatchObject({ state: "scheduled", attempts: 0, nextAttemptAt: null, deadlineAt: null });
+    }
+    const overdue = progress === "no start";
+    const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+    expect.soft(detail.blockerAttention).toMatchObject({ state: overdue ? "needs_attention" : "covered", blockingTreeLive: !overdue });
+    const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+    expect.soft(mine.items).toMatchObject(overdue ? [{ sourceKind: "blocker_attention", subject: { id: issueId } }] : []);
+    expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(overdue ? 1 : 0);
+  });
 
   it.each(["scheduled", "running"])("keeps a cancelled dependency visible during a %s save, including with a deferred Retry", async phase => {
     const { issueId, companyId, reviewerId, runId, userId, app, api } = await fileRecovery(phase);
