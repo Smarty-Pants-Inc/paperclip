@@ -289,7 +289,9 @@ export async function reserveRemoteWorkspace(input: {
         // Keep the normal writer/epoch checks below. Only a fenced epoch can start a
         // replacement; an unsaved live allocation must not be reused as a fresh one.
         if (!prior || prior.epoch <= recipe.epoch || prior.location || prior.dirty || previous.sourceIssueId !== issue.id
-          || previous.projectWorkspaceId !== input.projectWorkspaceId) throw new Error(INITIAL_SOURCE_UNAVAILABLE);
+          || previous.projectWorkspaceId !== input.projectWorkspaceId) {
+          throw new Error(`${INITIAL_SOURCE_UNAVAILABLE}: Finish recovery of the original workspace or deliberately reset the task to a new isolated workspace.`);
+        }
         selected = previous.id;
       }
     }

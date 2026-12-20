@@ -29,6 +29,7 @@ import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -380,6 +381,27 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
 
+
+// The replacement can lose contact during checkout, before it publishes a location
+// or run reference. Fence just that empty reservation under the task and run locks.
+// The original receipt (and any retained disk) stays attached to the task.
+async function fenceUnpublishedReplacement(tx: Db, run: typeof heartbeatRuns.$inferSelect,
+  issue: Pick<typeof issues.$inferSelect, "id" | "executionWorkspaceId">) {
+  if (!issue.executionWorkspaceId || run.runnerProfileJson?.remoteWorkspace != null) return null;
+  const [workspace] = await tx.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId),
+    eq(executionWorkspaces.sourceIssueId, issue.id), sql`${executionWorkspaces.metadata} ? ${INITIAL_RECIPE}`)).for("update");
+  if (!workspace) return null;
+  const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  if (!authority || authority.writerRunId !== run.id || authority.snapshotId || authority.location || authority.dirty) return null;
+  const recipe = initialRecipe(workspace);
+  if (!recipe?.sealedAt || recipe.publication || recipe.issueId !== issue.id || recipe.epoch >= authority.epoch) return null;
+  const epoch = authority.epoch + 1;
+  await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata,
+    remoteWorkspace: { ...authority, epoch, writerRunId: null } }, updatedAt: new Date() }).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, workspace.id)));
+  return { workspaceId: workspace.id, abandonedEpoch: authority.epoch, epoch, snapshotId: null, fromRecipe: true };
+}
 
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
@@ -856,15 +878,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
     return { kind: "not_applicable", reason: "controller_continues" };
   }
-  const fenced = await fenceSourceWorkspace(tx, run);
+  const canKeepWriter = writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated;
+  const fenced = remoteSource ? await fenceSourceWorkspace(tx, run)
+    : canKeepWriter ? null : await fenceUnpublishedReplacement(tx, run, issue);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
-      ? "writer_ended"
-      : "fresh_isolated_workspace";
+    : canKeepWriter ? "writer_ended" : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace") {
     // Even a commentless Retry can pick up another person's message while
     // pending or queued. The isolated run inherits the previous run's identity.
