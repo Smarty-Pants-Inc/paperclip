@@ -116,7 +116,7 @@ describe("a manual Pause during a person's Stop", () => {
           payload: { kind: "agentMessage", channel: "final", text, answers } } } }).returning();
       const { decision } = resolveHeartbeatRunResponse({ resultJson: null, nativeFinalAnswer: true, existingComment: latest,
         runComments: [latest, posted], finalAgentMessage: final && readCompletedAssistantMessageCandidate({ seq: final.seq, prpEvent: final.payload?.prpEvent }) });
-      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id });
+      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id, sourceEventId: final?.sourceEventId ?? null });
       if (scenario === "explicit earlier") expect(decision.reasonCodes).toContain("run_comment_holds_final_answer");
       const semanticToolReceipts = scenario === "explicit progress" ? { note: { operationId: "report_progress", result: { commentId: posted.id } } } : {};
       await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, presentationDecision: decision,
@@ -249,17 +249,20 @@ describe("a manual Pause during a person's Stop", () => {
         const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
         if (mixed) {
           const claims = await claimWithIdentity(f.companyId, f.agentId, f.issueId);
-          expect(claims).toEqual([{ ids: expectedIds, active: f.third ? f.member : f.second, message: f.third ?? f.other }]);
+          expect(claims).toMatchObject([{ ids: expectedIds, active: f.third ? f.member : f.second, message: f.third ?? f.other }]);
         } else expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
           contextSnapshot: { wakeCommentIds: expectedIds } }] : []);
       } finally { await work.stop(); }
     });
 
+  // At the first committed claim, use the executor's identity writer with the claimed
+  // message order, then stop before starting a provider. Check the persisted active revision.
   async function claimWithIdentity(companyId: string, agentId: string, issueId: string) {
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
     const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
     registerRunStartHandover(starts);
     const claims: unknown[] = [];
+    const heartbeat = heartbeatService(db);
     const worker = heartbeatService(db, { beforeRunAttempt: async runId => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const ids = queuedCommentIdsFromRunContext(run!.contextSnapshot);
@@ -267,12 +270,15 @@ describe("a manual Pause during a person's Stop", () => {
         responsibleUserId: run!.responsibleUserId, cause: "issue_commented" });
       const [active] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
         eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.activeIdentityContextId, identity.id)));
-      claims.push({ ids, active: active?.responsibleUserId, message: identity.messageId });
-      await heartbeatService(db).cancelRun(runId, "End the test at executor entry", { resultJson: { cancelledByActorType: "user" } });
+      claims.push({ run, ids, active: active?.responsibleUserId, message: identity.messageId });
+      await heartbeat.cancelRun(runId, "End the test at executor entry", { resultJson: {
+        cancelledByActorType: "user", cancelledByUserId: identity.responsibleUserId,
+      } });
     } });
     try {
       await starts.ready;
       await starts.begin();
+      expect(starts.isReady()).toBe(true);
       resetProcessRunAdmissionForTests();
       await worker.resumeQueuedRunsForAgent(companyId, agentId);
       await worker.drainActiveRunExecutions();
@@ -327,31 +333,11 @@ describe("a manual Pause during a person's Stop", () => {
       expect(await state()).toBe("ready");
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
         responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
-      // Open admission on a new controller. Observe its first committed claim, before provider work.
-      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
-      const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
-      registerRunStartHandover(starts);
-      const claims: unknown[] = [];
-      const worker = heartbeatService(db, { beforeRunAttempt: async id => {
-        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
-        claims.push(run);
-        await heartbeat.cancelRun(id, "End the test at executor entry", { resultJson: { cancelledByActorType: "user", cancelledByUserId: f.member } });
-      } });
-      try {
-        await starts.ready;
-        await starts.begin();
-        expect(starts.isReady()).toBe(true);
-        resetProcessRunAdmissionForTests();
-        await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-        await worker.drainActiveRunExecutions();
-        expect(claims).toMatchObject([{ id: queued[0]!.id, status: "running", startedAt: expect.any(Date),
-          responsibleUserId: f.member, sessionIdBefore: session, contextSnapshot: { wakeCommentIds: [f.other] } }]);
-      } finally {
-        closeProcessRunAdmission();
-        await starts.stop();
-        registerRunStartHandover(null);
-        await coordinator.stop();
-      }
+      const claims = await claimWithIdentity(f.companyId, f.agentId, f.issueId);
+      expect(claims).toMatchObject([{ active: f.member, message: f.other, run: {
+        id: queued[0]!.id, status: "running", startedAt: expect.any(Date), responsibleUserId: f.member,
+        sessionIdBefore: session, contextSnapshot: { wakeCommentIds: [f.other] },
+      } }]);
     } finally { await work.stop(); }
   });
 
