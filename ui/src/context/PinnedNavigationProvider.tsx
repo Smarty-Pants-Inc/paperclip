@@ -1,9 +1,10 @@
-import { useEffect, useMemo, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ApiError } from "@/api/client";
 import { useAccountIdentity } from "@/api/companies-query";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
-import { PinnedNavigationContext } from "@/hooks/usePinnedNavigation";
+import { PinnedNavigationContext, type PinUpdate } from "@/hooks/usePinnedNavigation";
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
 import { retryTransientOnly } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
@@ -41,9 +42,9 @@ async function loadPins(userId: string, companyId: string) {
   if (result.userId !== userId) throw new Error("The signed-in account changed");
   if (result.pinnedNavigation != null) return result.pinnedNavigation;
   const legacy = browserPins(userId, companyId);
-  if (!legacy) return defaults;
-  const saved = await sidebarPreferencesApi.savePins(companyId, userId, legacy, true);
-  return saved.pinnedNavigation ?? defaults;
+  if (!legacy) return null;
+  const saved = await sidebarPreferencesApi.savePins(companyId, userId, legacy, { importOnly: true });
+  return saved.pinnedNavigation ?? null;
 }
 
 /** One list for the sidebar, project rows and agent pages. Never draw a default over a pending server read. */
@@ -54,10 +55,17 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
   const queryKey = useMemo(() => queryKeys.sidebarPreferences.pins(companyId, userId), [companyId, userId]);
   const cacheKey = `paperclip.coordinator.pins:${companyId}:${userId}`;
   const enabled = Boolean(current && companyId && userId && companies.some(company => company.id === companyId));
+  // The query cache also contains optimistic edits. Only server answers may
+  // supply the comparison value, including null for an unsaved default list.
+  const confirmed = useRef(new Map<string, string[] | null>());
   const query = useQuery({
     queryKey,
     enabled,
-    queryFn: () => loadPins(userId!, companyId!),
+    queryFn: async ({ signal }) => {
+      const saved = await loadPins(userId!, companyId!);
+      if (!signal.aborted) confirmed.current.set(cacheKey, saved);
+      return saved ?? defaults;
+    },
     // Do not leave the main navigation blank during the transient-error backoff.
     retry: retryTransientOnly(0),
     placeholderData: () => enabled ? cachedPins(cacheKey) : undefined,
@@ -72,9 +80,27 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     mutationKey: queryKey,
     // Do not let a slower earlier drag arrive after a newer edit.
     scope: { id: cacheKey },
-    mutationFn: (pins: string[]) => sidebarPreferencesApi.savePins(companyId!, userId!, pins),
+    mutationFn: async (update: PinUpdate, { assertCurrentAccount }) => {
+      for (let attempt = 1; ; attempt++) {
+        assertCurrentAccount();
+        const expected = confirmed.current.get(cacheKey) ?? null;
+        try {
+          return await sidebarPreferencesApi.savePins(companyId!, userId!, update(expected ?? defaults), {
+            expectedPinnedNavigation: expected,
+          });
+        } catch (error) {
+          if (!(error instanceof ApiError) || error.status !== 409) throw error;
+          const latest = (error.body as { pinnedNavigation?: unknown } | null)?.pinnedNavigation;
+          if (latest !== null && !(Array.isArray(latest) && latest.every(key => typeof key === "string"))) throw error;
+          confirmed.current.set(cacheKey, latest);
+          if (attempt >= 3) throw error;
+        }
+      }
+    },
     onSuccess: ({ pinnedNavigation }) => {
-      if (client.isMutating({ mutationKey: queryKey }) !== 1 || !pinnedNavigation) return;
+      if (!pinnedNavigation) return;
+      confirmed.current.set(cacheKey, pinnedNavigation);
+      if (client.isMutating({ mutationKey: queryKey }) !== 1) return;
       client.setQueryData(queryKey, pinnedNavigation);
       cachePins(cacheKey, pinnedNavigation);
     },
@@ -98,11 +124,11 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     pins: enabled ? pins : undefined,
     canPin,
     read: () => canPin ? client.getQueryData<string[]>(queryKey) : undefined,
-    save: pins => {
+    save: update => {
       if (!canPin) return;
       void client.cancelQueries({ queryKey });
-      client.setQueryData(queryKey, pins);
-      mutation.mutate(pins);
+      client.setQueryData<string[]>(queryKey, current => current && update(current));
+      mutation.mutate(update);
     },
     error: query.error ? "Couldn’t load pinned items. Reload to try again."
       : mutation.error ? "Couldn’t save pinned items. Check your connection and try again." : null,

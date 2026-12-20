@@ -14,12 +14,12 @@ export const upsertSidebarOrderPreferenceSchema = z.object({
 
 export type UpsertSidebarOrderPreference = z.infer<typeof upsertSidebarOrderPreferenceSchema>;
 
+const pinList = z.array(z.string().min(1).max(256)).max(4096);
+const pinWrite = z.object({ expectedUserId: z.string().min(1), pinnedNavigation: pinList }).strict();
+
 // Pin updates must not overwrite the project order (and vice versa).
 export const upsertCompanySidebarPreferenceSchema = z.union([
   upsertSidebarOrderPreferenceSchema.strict(),
-  z.object({
-    expectedUserId: z.string().min(1),
-    pinnedNavigation: z.array(z.string().min(1).max(256)).max(4096),
-    importOnly: z.boolean().optional(),
-  }).strict(),
+  pinWrite.extend({ importOnly: z.literal(true) }),
+  pinWrite.extend({ importOnly: z.literal(false).optional(), expectedPinnedNavigation: pinList.nullable() }),
 ]);
