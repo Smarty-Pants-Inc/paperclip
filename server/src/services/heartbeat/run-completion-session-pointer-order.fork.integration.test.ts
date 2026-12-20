@@ -136,11 +136,11 @@ describe.skipIf(!support.supported)("native first-run session pointer at the iss
     });
   });
 
-  /** A native first run whose own checkpoint names the session it opened. */
-  function openedFirstRun() {
+  /** A native first run whose own checkpoint names the session it opened (or, for `checkpointOf`, another run's). */
+  function openedFirstRun(checkpointOf?: string) {
     const id = randomUUID(), sessionId = randomUUID();
     return { id, sessionId, runPatch: { id, nativeSessionId: sessionId,
-      runnerProfileJson: { sessionCheckpoint: { identity: { runId: id, sessionId }, providerSessionId: sessionId } } } };
+      runnerProfileJson: { sessionCheckpoint: { identity: { runId: checkpointOf ?? id, sessionId }, providerSessionId: sessionId } } } };
   }
 
   it("saves a failed native first run's session pointer before failRun releases the issue", async () => {
@@ -163,6 +163,13 @@ describe.skipIf(!support.supported)("native first-run session pointer at the iss
     await f.completion.failRun(f.failure(new NativeProviderStateIncompatibleError("saved provider state is not restorable")));
     const after = await f.deps.getTaskSession(f.company.id, f.agent.id, f.agent.adapterType, f.taskKey);
     expect({ atRelease, after }).toEqual({ atRelease: [null], after: null });
+  });
+
+  it("does not use a checkpoint that names another run", async () => {
+    const firstRun = openedFirstRun(randomUUID());
+    const f = await fixture(firstRun.runPatch);
+    await f.completion.failRun(f.failure(new Error("Native session failed after another run's checkpoint")));
+    expect(await f.deps.getTaskSession(f.company.id, f.agent.id, f.agent.adapterType, f.taskKey)).toBeNull();
   });
 
   it("leaves no session pointer when a native run never opened a session", async () => {
