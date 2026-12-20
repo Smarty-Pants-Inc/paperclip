@@ -37,7 +37,10 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
   const checkpoint = record(profile.sessionCheckpoint);
   const provider = record(record(profile.nativeExecutionInput).provider).kind;
   const from = checkpoint.workingDirectory;
-  if (!previousRun || typeof from !== "string" || !from.startsWith("/") || !remoteCwd.startsWith("/") || from === remoteCwd) return null;
+  if (!previousRun || !remoteCwd.startsWith("/")) return null;
+  const savedRoot = record(profile.remoteWorkspace).remoteCwd;
+  if (root(savedRoot) && savedRoot !== remoteCwd && from !== savedRoot) unprovenWorkspaceMove();
+  if (typeof from !== "string" || !from.startsWith("/") || from === remoteCwd) return null;
   // Pi RPC resolves the cwd from its history header, regardless of the spawn directory.
   // Keep the conversation intact until the provider can continue in the assigned cwd.
   if (checkpoint.driverKind === "pi_rpc" || provider === "pi_rpc") {
@@ -84,10 +87,26 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
   if (saved.providerLeaseId === restored.providerLeaseId || saved.leaseId === restored.leaseId ||
       typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId ||
       typeof record(checkpoint.identity).sessionId !== "string") unprovenWorkspaceMove();
-  return { schema: "paperclip.workspace-rebind.v1" as const, companyId, issueId, agentId, runId, sourceRunId: previousRun.id,
+  await assertWorkspaceWriter(db, companyId, runId, restored);
+  return { version: 1 as const, companyId, issueId, agentId, runId, sourceRunId: previousRun.id,
     workspaceId: source.workspace, snapshotId: source.snapshot, snapshotSha256: source.sha, manifestDigest: source.digest,
     normalizedSessionId: String(record(checkpoint.identity).sessionId), providerSessionId: checkpoint.providerSessionId,
     saveOperationId: source.op, restoreOperationId: target.op, saved, restored, ...paths(checkpoint, from, remoteCwd, source.digest) };
 }
 
 export type NativeWorkspaceRebind = NonNullable<Awaited<ReturnType<typeof readNativeWorkspaceRebind>>>;
+
+/** The operation proves what was restored. Independently fence who owns it now. */
+export async function assertWorkspaceWriter(db: Pick<Db, "execute">, companyId: string, runId: string,
+  restored: ReturnType<typeof remoteWorkspaceRunReferenceSchema.parse>, lock = false) {
+  const { workspaceId, epoch, snapshotId, leaseId, providerLeaseId, remoteCwd } = restored;
+  const authority = { epoch, snapshotId, writerRunId: runId, location: { leaseId, providerLeaseId, remoteCwd } };
+  const rows = await db.execute(sql`select w.id from execution_workspaces w join environment_leases l
+    on l.company_id = w.company_id and l.id = ${leaseId} and l.heartbeat_run_id = ${runId}
+      and l.status = 'active' and l.provider_lease_id = ${providerLeaseId}
+      and l.environment_id::text = w.metadata#>>'{remoteWorkspace,location,environmentId}'
+    where w.company_id = ${companyId} and w.id = ${workspaceId} and w.status = 'active'
+      and w.metadata->'remoteWorkspace' @> ${JSON.stringify(authority)}::jsonb
+      ${lock ? sql`for share of w, l` : sql``}`);
+  if (rows.length !== 1) unprovenWorkspaceMove();
+}

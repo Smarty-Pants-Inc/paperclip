@@ -7,7 +7,7 @@ import type { Db } from "@paperclipai/db";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { canonicalNativeJson } from "./canonical.js";
 import type { NativeHarnessBackupManifest } from "./native-session-executor.js";
-import { type NativeWorkspaceRebind, unprovenWorkspaceMove } from "./native-workspace-root-remap.js";
+import { assertWorkspaceWriter, type NativeWorkspaceRebind, unprovenWorkspaceMove } from "./native-workspace-root-remap.js";
 
 const hash = (bytes: Buffer | string) => `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
 const uuid = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id);
@@ -42,6 +42,7 @@ export async function publishWorkspaceRebind(input: {
 }) {
   const { db, directory, scopeDigest, move, manifest } = input;
   const { runId, companyId, providerSessionId } = move;
+  await assertWorkspaceWriter(db, companyId, runId, move.restored);
   const current = join(directory, "current");
   const bytes = await metadata(join(current, "manifest.json"), 1024 * 1024);
   const prior = await db.execute<{ publication: { sourceManifestSha256: string; manifestSha256: string; receiptSha256: string; at: string } | null }>(sql`
@@ -86,6 +87,7 @@ export async function publishWorkspaceRebind(input: {
   const publication = { at, scopeDigest, sourceManifestSha256, manifestSha256: hash(next), receiptSha256: hash(receipt) };
   if (recorded && !isDeepStrictEqual(recorded, publication)) unprovenWorkspaceMove();
   await db.transaction(async tx => {
+    await assertWorkspaceWriter(tx, companyId, runId, move.restored, true);
     const rows = await tx.execute(sql`update heartbeat_runs set runner_profile_json =
       jsonb_set(runner_profile_json, '{workspaceRebindPublication}', ${JSON.stringify(publication)}::jsonb)
       where id = ${runId} and company_id = ${companyId} and status = 'running'
