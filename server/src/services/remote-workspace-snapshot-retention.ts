@@ -230,6 +230,13 @@ export function remoteWorkspaceSnapshotRetentionService(db: Db, options: Partial
           where w.company_id = ${executionWorkspaceSnapshots.companyId}
             and w.id = ${executionWorkspaceSnapshots.executionWorkspaceId}
             and w.metadata->'remoteWorkspace'->>'snapshotId' = ${executionWorkspaceSnapshots.id}::text)`,
+        // Retention may remove a committed save only after a newer committed save has replaced it.
+        // A deleted or re-pointed workspace keeps its newest committed generation.
+        sql`exists (select 1 from execution_workspace_snapshots newer
+          where newer.company_id = ${executionWorkspaceSnapshots.companyId}
+            and newer.execution_workspace_id = ${executionWorkspaceSnapshots.executionWorkspaceId}
+            and newer.status = 'committed'
+            and newer.generation > ${executionWorkspaceSnapshots.generation})`,
       )).offset(0),
     );
     const unscheduledCandidates = db.$with("unscheduled_candidates").as(

@@ -86,6 +86,7 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     const staleCommittedId = randomUUID();
     const staleWs = await seedWorkspace(staleCommittedId);
     const orphanedCommittedId = randomUUID();
+    const keptOrphanedCommittedId = randomUUID();
     const orphanedWs = await seedWorkspace(randomUUID());
 
     const dueSupersededId = randomUUID();
@@ -137,6 +138,16 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
         executionWorkspaceId: orphanedWs,
         sourceOperationId: randomUUID(),
         generation: 1,
+        epoch: 1,
+        status: "committed",
+        deleteAfter: null,
+      },
+      {
+        id: keptOrphanedCommittedId,
+        companyId,
+        executionWorkspaceId: orphanedWs,
+        sourceOperationId: randomUUID(),
+        generation: 2,
         epoch: 1,
         status: "committed",
         deleteAfter: null,
@@ -252,6 +263,10 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     const [orphanedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, orphanedCommittedId));
     expect(orphanedRow?.status).toBe("superseded");
     expect(orphanedRow?.deleteAfter?.getTime()).toBe(now.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS);
+
+    const [keptOrphanedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, keptOrphanedCommittedId));
+    expect(keptOrphanedRow?.status).toBe("committed");
+    expect(keptOrphanedRow?.deleteAfter).toBeNull();
 
     const [unpinnedRow] = await db.select().from(executionWorkspaceSnapshots).where(eq(executionWorkspaceSnapshots.id, unpinnedSupersededId));
     expect(unpinnedRow?.status).toBe("superseded");
