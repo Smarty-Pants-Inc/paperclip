@@ -65,6 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
+import { replayAdmission } from "../replay-held-obligation.js";
 import { heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
@@ -5072,6 +5073,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (previousRetry) return { kind: "replayed" as const, run: previousRetry };
           }
 
+          let replay: Omit<SavedDecision, "wakeId"> | null = null;
           let reconciledSourceRunId: string | null = null;
           let keptCrash = false;
           delete enrichedContextSnapshot.requireSameSession;
@@ -5211,6 +5213,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 return { kind: "skipped" as const };
               }
             }
+            const authority = await replayAdmission(tx as unknown as Db, issue, agentId, sourceRunId, action.evidence);
+            if (authority === false) {
+              await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated","continuationInvalidatedReason":"task_changed"}'::jsonb` })
+                .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
+              await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id, delivery: "invalidated" });
+              return { kind: "skipped" as const };
+            }
+            replay = authority;
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
             ));
@@ -6633,6 +6643,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
+            replayDecision: replay,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
             executionWaitRequestId,

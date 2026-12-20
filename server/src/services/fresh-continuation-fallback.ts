@@ -1,4 +1,4 @@
-import { foldReplayReadiness } from "./replay-held-obligation.js";
+import { foldReplayReadiness, replayStopped, replayTurn } from "./replay-held-obligation.js";
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -841,7 +841,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     // Reuse the reader that distinguishes an unsolicited cancellation from
     // Stop, including a Stop whose final cancellation says 'unknown'.
     const { hasRequestedStopMark, isUnrequestedNativeCancellation } = await import("./explicit-native-continuation.js");
-    if (hasRequestedStopMark(run)) return { kind: "person_owned", reason: "stopped_on_request" };
+    if (await replayStopped(tx, issue, run.agentId, run.id, held.resolvedAt ?? run.finishedAt))
+      return { kind: "person_owned", reason: "stopped_on_request" };
     // All remaining attempts must be terminal refusals. A real successor
     // or a Stop wins over any number of ambiguous resource waits.
     if (newer) {
@@ -1091,6 +1092,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         resolutionNote: "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
+          ...(primary && held && delivery === "recorded" ? { replayTurn: replayTurn(issue) } : {}),
           ...(primary ? { freshContinuation, continuationDelivery }
             : { continuationDelivery: "coalesced", coalescedIntoRecoveryActionId: ownerHold.id }) },
       }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));

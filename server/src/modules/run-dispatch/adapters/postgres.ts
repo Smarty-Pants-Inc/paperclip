@@ -1354,7 +1354,9 @@ export function createPostgresRunDispatchAdapter(
       // the caller's transaction commits, never under this run lock.
       if (expectedStatus === "running") wakeWorkspaceWaitersAfterCommit(db, run.id);
 
-      const restored = await restoreSavedReceipt(tx, row, now);
+      // A recovery turn borrows the saved-input fence, not the right to
+      // turn its own system request into a deferred person message.
+      const restored = savedDecision(row)?.wait?.reason === "replay_continuation" ? null : await restoreSavedReceipt(tx, row, now);
       if (restored) {
         await tx.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || '{"savedReceiptReturned":true}'::jsonb` })
           .where(and(eq(heartbeatRuns.companyId, row.companyId), eq(heartbeatRuns.id, row.id)));

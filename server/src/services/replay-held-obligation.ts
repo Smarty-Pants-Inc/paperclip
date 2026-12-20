@@ -1,5 +1,43 @@
-import { and, eq, isNull, sql } from "drizzle-orm";
-import { agentWakeupRequests, type Db } from "@paperclipai/db";
+import { and, eq, gte, isNull, or, sql } from "drizzle-orm";
+import { agentWakeupRequests, heartbeatRuns, personStopReceipts, type Db, type issues } from "@paperclipai/db";
+import { parseObject } from "../adapters/utils.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
+import type { SavedDecision } from "./saved-receipt-authority.js";
+
+type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId">;
+
+/** There is no queued primary yet. A Stop on the source or an intervening
+ * attempt (even a resource wait) wins before we record or admit a turn. */
+export async function replayStopped(tx: Db, task: Task, agentId: string, sourceRunId: string | null, since: Date) {
+  const attempts = await tx.select({ run: heartbeatRuns, receipt: personStopReceipts.runId }).from(heartbeatRuns)
+    .leftJoin(personStopReceipts, eq(personStopReceipts.runId, heartbeatRuns.id)).where(and(
+      eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id), eq(heartbeatRuns.agentId, agentId),
+      or(sourceRunId ? eq(heartbeatRuns.id, sourceRunId) : undefined, gte(heartbeatRuns.finishedAt, since), isNull(heartbeatRuns.finishedAt))));
+  const { hasRequestedStopMark } = await import("./explicit-native-continuation.js");
+  return attempts.some(({ run, receipt }) => receipt || hasRequestedStopMark(run));
+}
+
+export function replayTurn(task: Task) {
+  return { status: task.status === "blocked" ? "todo" : task.status,
+    statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+}
+
+/** Under the task lock, retain the original decision until the fresh wake has
+ * its own id. A board restoration is a new grant, never a replay of a Stop. */
+export async function replayAdmission(tx: Db, task: Task, agentId: string, sourceRunId: string, evidence: Record<string, unknown>) {
+  const prior = parseObject(evidence.replayTurn);
+  const operator = Boolean(evidence.replayDisposition);
+  if (!operator && !evidence.replayTurn) return null;
+  const recordedAt = parseObject(evidence.executionReconciliation).recordedAt;
+  if (typeof recordedAt !== "string" || !["todo", "in_progress"].includes(task.status)
+    || (!operator && (prior.status !== task.status || prior.statusVersion !== task.statusVersion
+      || prior.lastStatusDecisionId !== task.lastStatusDecisionId))
+    || await replayStopped(tx, task, agentId, operator ? null : sourceRunId, new Date(recordedAt))) return false;
+  // Use the saved-comment checkout policy: this is neither the answer to a
+  // question nor authority to reopen a dependency block. The system receipt
+  // is not a user's message and must never be rearmed as one on cancellation.
+  return { ...replayTurn(task), sourceRunId, kind: "comment", wait: { reason: "replay_continuation" } } satisfies Omit<SavedDecision, "wakeId">;
+}
 
 /** A recorded turn owns the same hold's level-triggered readiness, not any
  * saved messages. Admission still adopts those with their original authors. */

@@ -68,6 +68,7 @@ type FreshIssueRunInput = {
   durableChatReceiptId?: string;
   /** Keep the person's original request as the run's only primary receipt. */
   savedPersonId?: string;
+  replayDecision?: Record<string, unknown> | null;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -159,6 +160,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? { kind: "promote", wakeId: savedId, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    if (input.replayDecision) contextSnapshot.savedPersonDecision = { ...input.replayDecision, wakeId: primary.id };
     const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
