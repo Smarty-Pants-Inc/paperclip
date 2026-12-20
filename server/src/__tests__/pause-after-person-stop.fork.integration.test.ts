@@ -1,0 +1,178 @@
+// test-budget:allow-standalone-db: One task, two people and a routed Stop while the agent's lifecycle worker is on another controller.
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
+  heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
+import { admitPersonStop, answerPersonStop, deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
+import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
+import { AGENT_LIFECYCLE_STOP_REASON } from "../services/governance-pause-stop.js";
+import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+
+describe("a manual Pause during a person's Stop", () => {
+  let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+  beforeAll(async () => {
+    vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
+    vi.stubEnv("PAPERCLIP_SERVER_ROLE", "controller");
+    temporary = await startEmbeddedPostgresTestDatabase("pause-after-stop-");
+    db = createDb(temporary.connectionString);
+    closeProcessRunAdmission();
+  }, 90_000);
+  afterAll(async () => {
+    resetProcessRunAdmissionForTests();
+    vi.unstubAllEnvs();
+    await db?.$client.end({ timeout: 5 });
+    await temporary?.cleanup();
+  });
+
+  async function stopped(extra: "queued" | "returned" | "steer" | "own" | "none" = "none") {
+    const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
+    const owner = randomUUID(), member = randomUUID(), boot = randomUUID();
+    const startedAt = new Date(Date.now() - 10_000);
+    await db.insert(companies).values({ id: companyId, name: "Test", issuePrefix: `P${companyId.slice(0, 6)}` });
+    for (const user of [owner, member]) {
+      await db.insert(authUsers).values({ id: user, name: user, email: `${user}@example.test`, createdAt: startedAt, updatedAt: startedAt });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active",
+        membershipRole: user === owner ? "owner" : "member" });
+    }
+    await db.insert(agents).values({ id: agentId, companyId, name: "Helper", status: "running", lifecycleState: "ready",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Task", status: "in_progress", assigneeAgentId: agentId, responsibleUserId: member });
+    const message = async (user: string, opening = false) => {
+      const id = randomUUID(), at = new Date(startedAt.getTime() + (opening ? -1000 : 1000));
+      await db.insert(issueComments).values({ id, companyId, issueId, authorType: "user", authorUserId: user, body: `Question ${id}`, createdAt: at, updatedAt: at });
+      return id;
+    };
+    const context = (id: string) => ({ issueId, taskId: issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id], wakeReason: "issue_commented" });
+    const asker = extra === "steer" || extra === "own" ? owner : member;
+    const opening = await message(asker, true);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId, scopeKind: "issue",
+      status: "running", startedAt, runtimeMode: "native", runtimeModeResolvedAt: startedAt, invocationSource: "automation", responsibleUserId: member,
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } }, contextSnapshot: context(opening) });
+    const wake = async (id: string, user: string) => (await db.insert(agentWakeupRequests).values({ companyId, agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", requestedByActorType: "user", requestedByActorId: user,
+      status: id === opening ? "claimed" : "deferred_issue_execution", runId: id === opening ? runId : null,
+      payload: { issueId, commentId: id, mutation: "comment", _paperclipWakeContext: context(id) } }).returning())[0]!;
+    const original = await wake(opening, asker);
+    await db.update(heartbeatRuns).set({ wakeupRequestId: original.id }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, controllerBootId: boot, controllerGeneration: 1,
+      leaseExpiresAt: new Date(Date.now() + 120_000), leaseOwner: "owner", phase: "observed" });
+    const event = (seq: number, eventType: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType,
+      payload: { prpEvent: { turnId: "turn-1" } } });
+    await event(1, "turn.started");
+    const mine = await message(owner), other = await message(member);
+    if (extra === "queued") { await wake(mine, owner); await wake(other, member); }
+    const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+    if (extra === "steer") {
+      const steered = await wake(other, member);
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, steered.id));
+      await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
+        [other]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date().toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
+    }
+    const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
+    if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
+    // The provider interruption is durable before the owner settles its attempt. The run is still live.
+    await event(2, "turn.interrupted");
+    setNativeExecutionActive(runId, true);
+    try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
+    finally { setNativeExecutionActive(runId, false); }
+    expect(await answerPersonStop(db, companyId, runId, admitted)).toEqual({ turnId: "turn-1" });
+    if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine, other]);
+    return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun };
+  }
+
+  it("does not replace an acknowledged Stop with a run cancellation on a different controller", async () => {
+    const f = await stopped();
+    await createAgentLifecycle(db).pauseAgent(f.agentId);
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const result = await createLifecycleDriver(db, {} as never).runHost(agent as never).catch(error => error);
+    const current = await f.readRun();
+    expect(current.resultJson?.nativeCancellation).toBeUndefined();
+    expect(current.status).toBe("running");
+    expect(current.resultJson?.pauseTurnStop).toBeUndefined();
+    expect(result).toEqual({ pending: "run_not_terminal" });
+  }, 60_000);
+
+  it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed"] as const)(
+    "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
+      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : "none");
+      const lifecycle = createAgentLifecycle(db);
+      await lifecycle.pauseAgent(f.agentId);
+      const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+      try {
+        const [reply] = scenario === "answered" || scenario === "receipt" ? await db.insert(issueComments).values({
+          companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId, body: "Here is the answer." }).returning() : [];
+        // Enter the release hook with the terminal record of a cancellation that beat the turn's end.
+        const terminal = { pauseStop: { holds: [scenario === "budget" ? "budget" : "manual"], companyPauseReason: null },
+          cancellation: { source: "control_plane", initiator: { type: "system" }, expected: true, reason: AGENT_LIFECYCLE_STOP_REASON },
+          ...(scenario === "answered" ? { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id } } : {}),
+          ...(scenario === "receipt" ? { continuousReplies: { first: { questionCommentIds: [f.opening], commentId: reply!.id } } } : {}) };
+        await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date(),
+          resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(terminal)}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
+        await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.original.id));
+        await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+        if (scenario === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.opening));
+        if (scenario === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId));
+        if (scenario === "closed") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, f.issueId));
+        const release = () => requeueNativePreDispatchInput(db, { companyId: f.companyId, id: f.runId });
+        await release();
+        await release();
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+        await work.process(f.agentId);
+        const owed = scenario === "opening" || scenario === "steer";
+        const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+          eq(agentWakeupRequests.status, "deferred_issue_execution")));
+        expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
+          payload: { executionWait: { trigger: "pause_lifted" } } }] : []);
+        await lifecycle.resumeAgent(f.agentId);
+        await work.process(f.agentId);
+        const heartbeat = heartbeatService(db);
+        for (let pass = 0; pass < 2; pass++) {
+          await release();
+          await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+        }
+        const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
+        expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
+          contextSnapshot: { wakeCommentIds: [scenario === "opening" ? f.opening : f.other] } }] : []);
+      } finally { await work.stop(); }
+    });
+
+  it.each(["queued", "returned"] as const)("sends the other person's %s follow-up once after Resume", async extra => {
+    const f = await stopped(extra);
+    const lifecycle = createAgentLifecycle(db);
+    await lifecycle.pauseAgent(f.agentId);
+    const driver = createLifecycleDriver(db, {} as never);
+    const work = configureAgentLifecycle(db, driver);
+    try {
+      const current = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!;
+      const heartbeat = heartbeatService(db);
+      expect((await f.readRun()).resultJson?.personStop).toMatchObject({ returned: [f.mine] });
+      // Provider terminal and release: the earlier, already answered opening stays with this run.
+      const [reply] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, authorType: "agent",
+        authorAgentId: f.agentId, createdByRunId: f.runId, body: "The opening is answered." }).returning();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
+        resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id } })}::jsonb` })
+        .where(eq(heartbeatRuns.id, f.runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+      await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.original.id));
+      await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+      await work.process(f.agentId);
+      expect((await current()).lifecycleState).toBe("paused");
+      const successors = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
+      expect(await successors()).toHaveLength(0);
+      await lifecycle.resumeAgent(f.agentId);
+      await work.process(f.agentId);
+      expect((await current()).lifecycleState).toBe("ready");
+      for (let pass = 0; pass < 2; pass++) await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+      expect(await successors()).toMatchObject([{ responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+    } finally { await work.stop(); }
+  });
+});
