@@ -27,7 +27,7 @@ describeEmbeddedPostgres("Runner retirement during event intake", () => {
 
     let attempt!: Promise<boolean>;
     await db.transaction(async tx => {
-      // The owner's source append holds the coordinator FOR SHARE, without
+      // The owner's source append holds the coordinator FOR KEY SHARE, without
       // rewriting it, while the intake transaction checks a sequence gap.
       for (const sourceSeq of [1, 3]) {
         const receipt = await appendHeartbeatRunEvent(tx as unknown as typeof db, {

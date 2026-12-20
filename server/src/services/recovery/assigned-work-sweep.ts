@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { and, desc, eq, gte, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { textAsUuid } from "../../database-id-filter.js";
 import {
   activityLog,
   agentTaskSessions,
@@ -373,7 +374,10 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
               and r.result_json#>'{configurationIncomplete,holderStale}' = 'true'::jsonb
               then r.result_json#>>'{configurationIncomplete,holderRunId}' end as "workspaceHolderId",
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
-              'executionRecovery', r.result_json->'executionRecovery') || case when r.result_json ? 'cancellation'
+              'executionRecovery', r.result_json->'executionRecovery',
+              'providerFailure', r.result_json->'providerFailure',
+              'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
+              'connectionFailure', r.result_json->'connectionFailure') || case when r.result_json ? 'cancellation'
                 then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
           from heartbeat_runs r
           where r.company_id = ${companyId} and (r.context_snapshot->>'issueId') = requested.id
@@ -502,7 +506,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
       executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'` })
+      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
@@ -1579,7 +1585,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .groupBy(agents.id, agents.name).orderBy(desc(sql`count(distinct ${heartbeatRuns.id})`)).limit(20);
     const queuedRows = stalledRows.length ? await db.select({ agentId: heartbeatRuns.agentId, queuedRuns: sql<number>`count(*)::int` })
       .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot}->>'issueId'`))
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot}->>'issueId'`))))
       .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued"),
         inArray(heartbeatRuns.agentId, stalledRows.map(row => row.agentId)), options.readCondition))
       .groupBy(heartbeatRuns.agentId) : [];

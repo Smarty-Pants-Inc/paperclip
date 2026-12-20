@@ -2435,12 +2435,14 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
 
   let restored: T | null = null;
   let reuseFailure: string | null = null;
+  let reuseCause: unknown;
   try {
     restored = (await input.restoreExistingWorkspace?.()) ?? null;
   } catch (error) {
     if (isWorkspaceValidationFailure(error)) {
       throw error;
     }
+    reuseCause = error;
     reuseFailure = formatInheritedExecutionWorkspaceReuseFailure({
       reason: "inherited_workspace_reuse_failed",
       issueRef: input.issueRef,
@@ -2463,7 +2465,9 @@ export async function provisionExecutionWorkspaceForFreshnessDecision<
       });
   }
 
-  if (reuseFailure) throw new Error(reuseFailure);
+  if (reuseFailure) {
+    throw new Error(reuseFailure, reuseCause !== undefined ? { cause: reuseCause } : undefined);
+  }
   if (!restored) {
     throw new Error(
       "Expected restored execution workspace after reuse fallback handling",

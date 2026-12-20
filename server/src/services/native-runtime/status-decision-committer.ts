@@ -71,6 +71,7 @@ import {
 } from "@paperclipai/db";
 import {
   heldByAnotherRun,
+  NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   REVIEW_DETAILS_MAX_CHARS,
   REVIEW_PROMPT_MAX_CHARS,
@@ -79,6 +80,8 @@ import {
   type NativeStatusEffect,
 } from "./status-arbiter.js";
 import { RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
+import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-attempt.js";
+import { readInterruptedPreparationReply } from "./interrupted-preparation-reply.fork.js";
 import { nativeSha256 } from "./canonical.js";
 import { getNativeReviewAssignment, type NativeReviewAssignmentContext } from "./native-review-participant.js";
 import {
@@ -637,6 +640,14 @@ async function validateGovernanceGate(
     .then((rows) => rows[0] ?? null);
   if (!approval) throw new Error("native_governance_gate_resolved");
   return approval.id;
+}
+
+/** Compare without rewriting either post. A fence or an indented paragraph can contain code:
+ * keep leading whitespace throughout that answer rather than guess where the code ends. */
+function boardReplyForComparison(body: string): string {
+  const mayContainCode = /```|~~~|(?:^|\n[ \t]*\r?\n)(?: {4}| {0,3}\t)/.test(body);
+  if (mayContainCode) return body.trimEnd().split(/\r?\n/).map(line => line.trimEnd()).join("\n");
+  return body.trim().split(/\r?\n/).map(line => line.trim()).join("\n");
 }
 
 /** The body addComment stores for an agent's comment: links on an invented host relativized and the current user's
@@ -1951,6 +1962,8 @@ export async function commitNativeStatusDecision(input: {
     completedTask = null;
     const [originRun] = await tx.select({
       agentId: heartbeatRuns.agentId,
+      scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+      scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
       responsibleUserId: heartbeatRuns.responsibleUserId,
     }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -2616,24 +2629,41 @@ export async function commitNativeStatusDecision(input: {
         { agentId: planWait.source.agentId, runId: input.runId }, undefined, tx,
       );
     }
-    if (boardResponseWait && reasonCode === "board_response_waiting") {
+    let boardReply: Awaited<ReturnType<typeof readInterruptedPreparationReply>> =
+      reasonCode === "board_response_waiting" ? boardResponseWait : null;
+    // The interrupted preparation lane can owe a reply, not a new wait or wake.
+    if (reasonCode === NATIVE_RESPONSE_WAKE_WAITING_REASON && input.decision.statusAction === "in_progress" &&
+        !input.decision.effects.length && coordinator.resultId &&
+        originRun?.scheduledRetryReason === INTERRUPTED_PREPARATION_RETRY_REASON) {
+      try {
+        boardReply = await readInterruptedPreparationReply(tx as unknown as Db, issue, {
+          runId: input.runId, agentId: originRun.agentId, attempt: originRun.scheduledRetryAttempt, resultId: coordinator.resultId,
+        });
+      } catch (error) {
+        if (isExternalChatWaitAuthorizationContention(error)) throw new NativeStatusRaceError();
+        throw error;
+      }
+    }
+    if (boardReply) {
       // The answer is posted masked. The agent may already have posted the same answer itself, as written: that
       // comment is the answer (addComment reuses only an identical body, and the masked body differs). It is
       // compared as addComment stored it, after the same link and name changes.
       // Compared here, not in SQL: the answer as written is never bound into a query, whose error text keeps its values.
-      const storedAnswer = await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardResponseWait.sourceReplyText);
+      const storedAnswer = boardReplyForComparison(
+        await storedAgentCommentBody(tx as unknown as Db, input.companyId, boardReply.sourceReplyText),
+      );
       const postedAsWritten = (await tx.select({ id: issueComments.id, body: issueComments.body }).from(issueComments).where(and(
         eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId),
         eq(issueComments.createdByRunId, input.runId), eq(issueComments.authorType, "agent"),
-        eq(issueComments.authorAgentId, boardResponseWait.source.agentId),
+        eq(issueComments.authorAgentId, boardReply.source.agentId),
         isNull(issueComments.deletedAt),
-      ))).find(comment => comment.body === storedAnswer);
+      ))).some(comment => boardReplyForComparison(comment.body) === storedAnswer);
       // The answer and passive-wait receipt commit together. In particular,
       // no chat presentation authorization is supplied: this is Board-only.
       if (!postedAsWritten) await issueService(tx as unknown as Db).addComment(
         input.issueId,
-        boardResponseWait.replyText,
-        { agentId: boardResponseWait.source.agentId, runId: input.runId },
+        boardReply.replyText,
+        { agentId: boardReply.source.agentId, runId: input.runId },
         undefined,
         tx,
       );
