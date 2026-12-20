@@ -431,6 +431,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     const peer = (await f.wakes()).find(w => w.requestedByActorId === f.sender)!;
     const api = board(f), path = `/api/issues/${f.issueId}`;
     const unblockDescriptor = { owner: "board", action: "Wait for the second review" };
+    let messageId: string | undefined, primaryId: string | undefined;
     let attempted = false;
     closeProcessRunAdmission();
     try {
@@ -440,9 +441,16 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       } else if (carrier.endsWith("retry")) {
         await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
       } else {
-        await api.post(`${path}/comments`).send({ body: "Resume now." }).expect(201);
+        const posted = await api.post(`${path}/comments`).send({ body: "Resume now and use the revised requirements." }).expect(201);
+        messageId = posted.body.id;
+        expect(messageId).toBeTruthy();
       }
       await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["queued"]));
+      if (messageId) {
+        primaryId = (await f.runs())[0]!.wakeupRequestId!;
+        expect((await f.wakes()).find(w => w.id === primaryId)).toMatchObject({
+          requestedByActorType: "user", requestedByActorId: f.userId, payload: { commentId: messageId } });
+      }
       const block = async () => {
         attempted = true;
         await api.patch(path).send({ status: "blocked", unblockDescriptor }).expect(200);
@@ -462,7 +470,60 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect((await h.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor });
     expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
       requestedByActorId: f.sender, payload: { commentId: f.commentId } });
+    if (messageId) expect.soft((await f.wakes()).find(w => w.id === primaryId)).toMatchObject({ status: "deferred_issue_execution",
+      runId: null, requestedByActorType: "user", requestedByActorId: f.userId, payload: { commentId: messageId, preDispatchInputOnly: true } });
     await resume(f, "continue");
+    if (messageId) {
+      const turn = (await f.runs()).find(r => r.status === "succeeded")!;
+      const receipts = await f.wakes();
+      for (const [id, actor, actorId, commentId] of [[primaryId, "user", f.userId, messageId], [peer.id, "agent", f.sender, f.commentId]]) {
+        expect.soft(receipts.find(row => row.id === id)).toMatchObject({ runId: turn.id, requestedByActorType: actor,
+          requestedByActorId: actorId, payload: { commentId, _paperclipWakeContext: { wakeCommentIds: [commentId] } } });
+      }
+      expect.soft(turn.contextSnapshot?.wakeCommentIds).toHaveLength(2);
+      expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+        commentIds: [messageId, f.commentId] })).toEqual(new Set([messageId, f.commentId]));
+    }
+  });
+
+  it.each([false, true])("a queued carrier's later peer message respects the board, blocked: %s", async blocked => {
+    const f = await repaired();
+    const api = board(f), path = `/api/issues/${f.issueId}`;
+    const unblockDescriptor = { owner: "board", action: "Wait for the second review" };
+    const commentId = randomUUID();
+    let followupId: string;
+    closeProcessRunAdmission();
+    try {
+      await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
+      await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["queued"]));
+      await h.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, id: commentId, authorType: "agent",
+        authorAgentId: f.sender, body: "The follow-up review is ready." });
+      await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        requestedByActorType: "agent", requestedByActorId: f.sender, payload: { issueId: f.issueId, commentId, mutation: "comment" },
+        contextSnapshot: { issueId: f.issueId, taskId: f.issueId, commentId, wakeCommentId: commentId,
+          wakeCommentIds: [commentId], source: "issue.comment" } });
+      const later = (await f.wakes()).find(row => row.payload?.commentId === commentId)!;
+      expect(later).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorId: f.sender });
+      followupId = later.id;
+      if (blocked) await api.patch(path).send({ status: "blocked", unblockDescriptor }).expect(200);
+      resetProcessRunAdmissionForTests();
+      await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await f.heartbeat.drainActiveRunExecutions();
+    } finally { resetProcessRunAdmissionForTests(); }
+    await f.sweep(true);
+    await f.sweep();
+    if (blocked) {
+      expect.soft((await f.runs()).map(r => r.status)).toEqual(["cancelled"]);
+      expect.soft((await h.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor });
+      expect((await f.wakes()).find(w => w.id === followupId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        requestedByActorId: f.sender, payload: { commentId, preDispatchInputOnly: true } });
+      await resume(f, "continue");
+    }
+    const readers = (await f.runs()).filter(r => r.status === "succeeded" && (r.contextSnapshot?.wakeCommentIds as string[])?.includes(commentId));
+    expect(readers).toHaveLength(1);
+    expect((await f.wakes()).find(w => w.id === followupId)).toMatchObject({ runId: readers[0]!.id, requestedByActorId: f.sender });
+    expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
+      commentIds: [commentId, f.commentId] })).toEqual(new Set([commentId, f.commentId]));
   });
 
   it.each([false, true])("a board block after the continuation decision survives release, drain first: %s", async drainFirst => {
