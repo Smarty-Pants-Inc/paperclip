@@ -6,7 +6,7 @@ import express from 'express';
 import { once } from 'node:events';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, createDb, heartbeatRuns,
-  issues, issueWorkProducts, principalPermissionGrants, projects, statusDecisions } from '@paperclipai/db';
+  issues, issueWorkProducts, principalPermissionGrants, projects } from '@paperclipai/db';
 import { startEmbeddedPostgresTestDatabase } from '../../__tests__/helpers/embedded-postgres.js';
 import { actorMiddleware } from '../../middleware/auth.js';
 import { errorHandler } from '../../middleware/index.js';
@@ -62,17 +62,15 @@ describe('board-filed low trust work returning to the configured checker', () =>
     await port.completeRun({ result, terminal:CONTROL_PLANE_CONFORMANCE_TERMINAL, callerResultId:randomUUID() });
     const finalize = () => finalizeNativeRun({ db, runId, workspaceFinalizeStatus:'succeeded', projectRunStatus:true });
     const finished = await finalize();
-    console.log('FINAL', JSON.stringify({phase:finished.phase,code:finished.failureCode}));
     if (finished.phase === 'committed') await finalize();
     return finished;
   }
 
   for (const via of ['native','API']) for (const mode of ['active','none','paused','terminated','cap','wake-off','board-auth','agent-create','worker-api',...(via==='native'?['live-event']:[])]) {
-    // Known RED (#28693): remove .fails when Resume delivers a paused checker's review.
+    // Known RED: remove .fails when Resume delivers a paused checker's review.
     const check = mode === 'paused' ? it.fails : it;
     check(`${via} ${mode}`,async () => {
       const companyId=randomUUID(), userId=randomUUID(), worker=randomUUID(), checker=randomUUID(), projectId=randomUUID(), stageId=randomUUID();
-      const label=`${via} ${mode}`;
       await db.insert(authUsers).values({id:userId,name:'Filer', email:`${userId}@example.invalid`, createdAt:new Date(),updatedAt:new Date()});
       await db.insert(companies).values({id:companyId,name:'Review return',issuePrefix:`R${companyId.slice(0,7)}`, defaultResponsibleUserId:userId, defaultDecisionOwnerUserId:userId});
       await db.insert(companyMemberships).values({companyId, principalType:'user',principalId:userId,status:'active',membershipRole:'owner'});
@@ -97,8 +95,7 @@ describe('board-filed low trust work returning to the configured checker', () =>
       const executionPolicy={mode:'normal',commentRequired:true,stages:mode==='none'?[]:[stage],
         ...(mode==='board-auth'?{authorizationPolicy:{trustPreset:'low_trust_review',trustBoundary:boundary}}:{})};
       const heartbeat=heartbeatService(db);
-      const errors:string[]=[];
-      const coordinator=createDeliveryWorkCoordinator({owner:db,canRun:()=>true,canReconcile:()=>true,onError:e=>errors.push(String(e).slice(0,140))});
+      const coordinator=createDeliveryWorkCoordinator({owner:db,canRun:()=>true,canReconcile:()=>true,onError:()=>{}});
       const manager=mode==='paused'?createPluginWorkerManager():null;
       const lifecycle=manager?configureAgentLifecycle(db,createLifecycleDriver(db,manager)):null;
       const checkerState=async()=>(await db.select({status:agents.status,lifecycle:agents.lifecycleState}).from(agents).where(eq(agents.id,checker)))[0];
@@ -108,8 +105,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
       try {
         const created=await api('POST',`/companies/${companyId}/issues`,{title:'Check the report',projectId,
           status:'in_progress',assigneeAgentId:worker,...(mode==='none'?{}:{executionPolicy})},mode==='agent-create'?workerKey.token:key.token);
-        console.log('CREATE',JSON.stringify({label,code:created.status,error:created.body?.error,details:created.body?.details,
-          status:created.body?.status,auth:created.body?.executionPolicy?.authorizationPolicy?.trustPreset??null,stages:created.body?.executionPolicy?.stages?.length}));
         expect(created.status).toBe(201);
         const issueId=created.body.id;
         const task=async()=> (await db.select().from(issues).where(eq(issues.id,issueId)))[0]!;
@@ -125,7 +120,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
         const before=new Set((await companyWakes()).map(w=>w.id));
         if (mode==='paused') {
           const paused=await api('POST',`/agents/${checker}/pause`,{});
-          console.log('PAUSE',JSON.stringify({label,code:paused.status,status:paused.body.status,error:paused.body.error}));
           expect(paused.status).toBe(200); expect(paused.body.status).toBe('paused');
           await lifecycle!.process(checker);
           expect((await checkerState()).status).toBe('paused');
@@ -135,14 +129,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
         const occupier = mode==='cap' ? (await db.insert(heartbeatRuns).values({companyId,agentId:checker,invocationSource:'assignment',status:'running',startedAt:new Date()}).returning())[0] : null;
         const wakes=async()=>db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId,companyId),eq(agentWakeupRequests.agentId,checker)));
         const runs=async()=>db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId,companyId),eq(heartbeatRuns.agentId,checker),sql`${heartbeatRuns.contextSnapshot}->>'issueId'=${issueId}`));
-        const snapshot=async(step:string)=>{
-          const t=await task(), w=await wakes(),r=await runs();
-          const status=(await db.select().from(statusDecisions).where(eq(statusDecisions.issueId,issueId))).map(d=>d.reasonCode);
-          const newWakes=(await companyWakes()).filter(w=>!before.has(w.id));
-          console.log('PROOF',JSON.stringify({label,step,settlements,newReasons:newWakes.map(w=>w.reason),status:t.status,checker:t.assigneeAgentId===checker,pending:t.executionState?.status,decision:status,
-            wakes:w.map(a=>[a.reason,a.status,a.requestedByActorId==='native-status-committer'?'intent':a.requestedByActorType,!!a.runId,a.error?.slice(0,110)]),
-            runs:r.map(a=>[a.status,a.contextSnapshot?.wakeReason,!!a.startedAt,a.errorCode]),errors:errors.slice(0,2)}));
-        };
         if (via==='native') {
           const finished=await finish(companyId,worker,issueId,runId, mode==='live-event'?async()=>{
             // Pre-register both real workers before the decision commits. No manual sweep or dispatch.
@@ -152,11 +138,9 @@ describe('board-filed low trust work returning to the configured checker', () =>
             settlements=0;
           }:mode==='worker-api'?async()=>{
             const close=await api('PATCH',`/issues/${issueId}`,{status:'done'},workerKey.token,runId);
-            console.log('CLOSE',JSON.stringify({label,code:close.status,reason:close.body.details?.code}));
             expect(close.status).toBe(409);
             expect((await task()).status).toBe('in_progress');
           }:undefined);
-          await snapshot(mode==='live-event'?'after-finish':'before-dispatch');
           expect(finished.phase).toBe(mode==='terminated'?'retryable_failure':'committed');
           if(!['none','terminated','live-event','paused'].includes(mode)) expect(await wakes()).toMatchObject([{reason:'execution_review_requested',status:'queued',runId:null}]);
           if(mode!=='live-event') await heartbeat.registerDeferredReceiptWork(coordinator,()=>true).ready;
@@ -166,7 +150,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
             await db.update(issues).set({executionRunId:runId,checkoutRunId:runId}).where(eq(issues.id,issueId));
           }
           const change=await api('PATCH',`/issues/${issueId}`,{status:'done'},mode==='worker-api'?workerKey.token:key.token,mode==='worker-api'?runId:undefined);
-          console.log('PATCH',JSON.stringify({label,code:change.status,error:change.body.error,status:change.body.status}));
           expect(change.status).toBe(mode==='terminated'?409:200);
         }
         await heartbeat.drainActiveRunExecutions();
@@ -177,7 +160,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
             expect(ws.some(w=>w.status==='claimed'&&!w.runId)).toBe(false);
           },{timeout:5000});
         }
-        await snapshot('dispatched');
         if (!['none','terminated'].includes(mode)) expect(await task()).toMatchObject({status:'in_review',assigneeAgentId:checker,
           executionState:{status:'pending',currentStageId:stageId,currentParticipant:{type:'agent',agentId:checker},returnAssignee:{type:'agent',agentId:worker}}});
         if (mode==='paused') {
@@ -197,7 +179,6 @@ describe('board-filed low trust work returning to the configured checker', () =>
             expect(pending).toHaveLength(0);
           }, { timeout: 65_000, interval: 250 });
           await heartbeat.drainActiveRunExecutions();
-          await snapshot('resumed');
           const starts = (await runs()).filter(r => r.contextSnapshot?.wakeReason === 'execution_review_requested' && r.startedAt);
           expect(starts, 'Resume must start exactly one review run').toHaveLength(1);
           const deliveries = (await reviewWakes()).filter(w => w.requestedByActorId !== 'native-status-committer' && w.runId);
@@ -210,19 +191,16 @@ describe('board-filed low trust work returning to the configured checker', () =>
         if (mode==='live-event') {
           await vi.waitFor(async()=>expect((await runs()).some(r=>r.contextSnapshot?.wakeReason==='execution_review_requested'&&r.status==='succeeded')).toBe(true),{timeout:15000});
           await heartbeat.drainActiveRunExecutions();
-          await snapshot('automatic');
         }
         if (mode==='active'||mode==='cap') {
           resetProcessRunAdmissionForTests();
           await heartbeat.resumeQueuedRunsForAgent(companyId,checker);
           await heartbeat.drainActiveRunExecutions();
-          await snapshot('worker');
           if(occupier){
             expect(await runs()).toMatchObject([{status:'queued',startedAt:null}]);
             await db.update(heartbeatRuns).set({status:'succeeded',finishedAt:new Date()}).where(eq(heartbeatRuns.id,occupier.id));
             await heartbeat.resumeQueuedRunsForAgent(companyId,checker);
             await heartbeat.drainActiveRunExecutions();
-            await snapshot('freed');
           }
         }
         if (['active','cap','board-auth','agent-create','worker-api','live-event'].includes(mode)) {
