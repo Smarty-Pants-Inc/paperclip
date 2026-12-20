@@ -14,14 +14,14 @@ it("the block tool warns about the Inbox even in a compact tools/list", async ()
         body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
       });
       expect(response.status).toBe(200);
-      const { result } = await response.json();
-      const block = result.tools.find((tool: { name: string }) => tool.name === "paperclip_block");
-      expect(block.description).toContain("a person gets an Inbox card");
+      const { result } = await response.json() as { result: { tools: { name: string; description: string; inputSchema: unknown }[] } };
+      const block = result.tools.find(tool => tool.name === "paperclip_block");
+      expect(block?.description).toContain("a person gets an Inbox card");
       if (!compactToolSchemas) {
-        expect(block.description).toContain("current_track");
-        expect(block.description).toContain("set_task_monitor");
-        expect(block.inputSchema.properties.blocker.properties.owner.properties.kind.description)
-          .toContain("a person's Inbox");
+        expect(block?.description).toContain("current_track");
+        expect(block?.description).toContain("set_task_monitor");
+        expect(block?.inputSchema).toHaveProperty("properties.blocker.properties.owner.properties.kind.description",
+          expect.stringContaining("a person's Inbox"));
       }
     } finally {
       await bridge.close();
