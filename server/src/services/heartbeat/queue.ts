@@ -5301,7 +5301,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               )).for("update");
               if (!current || !beforeCapTurn(current)) return false;
               const result = await capStart(tx as unknown as Db, current, "input", issueActivityPublications);
-              if (result === "stopping") return false;
+              if (result === "stopping") {
+                // Retry fenced this opening and saved its receipt atomically.
+                // Its admission completes that Stop, not a later person's Stop.
+                if (current.status === "running" && parseObject(current.resultJson?.startupCancellation).errorCode === CAP_START_REFUSED)
+                  openingCapToStop = current.id;
+                return false;
+              }
               if (result === "restored") Object.assign(issue, await lockIssue());
               if (current.status === "running") {
                 openingCapToStop = current.id;

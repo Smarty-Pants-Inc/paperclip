@@ -4,6 +4,8 @@ import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, na
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
+import { notifyExecutionRunWork } from "../execution-control-notifications.js";
+import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
@@ -79,6 +81,27 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
     expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId,
       keepUntilSettlement: run.status === "running" || !sourceSettled } }, tx, publications);
   return "restored";
+}
+
+/** The caller holds the task lock and saves the person's own receipt in
+ * this transaction. A claimed writer is fenced, never declared stopped. */
+export async function withdrawCapForRetry(tx: Db, candidate: Run) {
+  const [run] = await tx.select().from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, candidate.companyId), eq(heartbeatRuns.id, candidate.id),
+  )).for("update");
+  if (!run || !beforeCapTurn(run) || !["scheduled_retry", "queued", "running"].includes(run.status)) return null;
+  const result = await capStart(tx, run, "input");
+  if (result === "stopping") return null;
+  if (run.status === "running") return run;
+  const now = new Date();
+  await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+  await notifyScheduledRetryCancellation(tx, { companyId: run.companyId, runId: run.id });
+  const [withdrawn] = await tx.update(heartbeatRuns).set({ status: "cancelled", finishedAt: now, updatedAt: now,
+    error: CAP_START_MESSAGE, errorCode: CAP_START_REFUSED }).where(eq(heartbeatRuns.id, run.id)).returning();
+  if (run.wakeupRequestId) await tx.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now,
+    updatedAt: now, error: CAP_START_MESSAGE }).where(and(eq(agentWakeupRequests.companyId, run.companyId),
+      eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id)));
+  return withdrawn;
 }
 
 /** A pre-provider wait is a refusal, not a new chain of automatic retries. */
