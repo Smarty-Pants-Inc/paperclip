@@ -2,6 +2,8 @@ import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPe
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
+import { textAsUuid } from "../../database-id-filter.js";
+import { preparedStatement } from "../prepared-statements.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -829,7 +831,7 @@ const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCa
 
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
-function runCancellationFenceSql(input: {
+export function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
   attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
@@ -868,6 +870,43 @@ function runCancellationFenceSql(input: {
 }
 
 /** Run control binds cancellation, resource release, and saved-input resumption. */
+const releaseSourceRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
+      errorCode: heartbeatRuns.errorCode,
+      livenessState: heartbeatRuns.livenessState,
+      resultJson: sql<Record<string, unknown>>`jsonb_build_object(
+        'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
+        'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
+      )`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_source"),
+);
+
+const releaseCompletedRunStatement = preparedStatement((db: Db) =>
+  db
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      startedAt: heartbeatRuns.startedAt,
+      nativeIssueId: heartbeatRuns.nativeIssueId,
+      contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
+      contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
+    })
+    .from(heartbeatRuns)
+    .where(and(
+      eq(heartbeatRuns.id, sql.placeholder("runId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+    ))
+    .prepare("heartbeat_run_control_release_completed"),
+);
+
 export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunControlDependencies) {
   const {
     getRun,
@@ -1640,17 +1679,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       deferredPostCommitEffects?: WakeQueuePostCommitEffect[] } = {},
   ) {
     try {
-      const [source] = await db.select({
-        errorCode: heartbeatRuns.errorCode,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: sql<Record<string, unknown>>`jsonb_build_object(
-          'configurationIncomplete', ${heartbeatRuns.resultJson}->'configurationIncomplete',
-          'providerFailure', ${heartbeatRuns.resultJson}->'providerFailure'
-        )`,
-        issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [source] = await releaseSourceRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       if (isUuidLike(source?.issueId)) await requeueNativePreDispatchInput(db, run);
       const { postCommitEffects } = await wakeQueue.releaseIssueExecution({
         companyId: run.companyId,
@@ -1672,16 +1704,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (conversationId && isUuidLike(conversationId)) await (await import("../chat-completion-delivery.js"))
         .releaseHeldChatCompletionReports(db, { companyId: run.companyId, conversationId })
         .catch(err => logger.warn({ err, runId: run.id }, "held chat completion report release deferred to its lease"));
-      const [completed] = await db.select({
-        id: heartbeatRuns.id,
-        status: heartbeatRuns.status,
-        startedAt: heartbeatRuns.startedAt,
-        nativeIssueId: heartbeatRuns.nativeIssueId,
-        contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,
-        contextTaskId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'taskId'`,
-      }).from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId),
-      ));
+      const [completed] = await releaseCompletedRunStatement(db).execute({
+        runId: run.id,
+        companyId: run.companyId,
+      });
       const issueId = readNonEmptyString(completed?.contextIssueId)
         ?? readNonEmptyString(completed?.contextTaskId) ?? completed?.nativeIssueId;
       if (completed?.status === "succeeded" && issueId) {
@@ -1717,7 +1743,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${runIssueId}`,
+          eq(issues.id, textAsUuid(runIssueId)),
         ),
       )
       .where(
@@ -1755,7 +1781,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         issues,
         and(
           eq(issues.companyId, companyId),
-          sql`${issues.id}::text = ${wakeIssueId}`,
+          eq(issues.id, textAsUuid(wakeIssueId)),
         ),
       )
       .where(

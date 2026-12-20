@@ -149,12 +149,22 @@ describeDatabase("a catalog refresh and a new write tool (fork)", () => {
     const service = serviceWithTools([read("get_issue")]);
     await service.refreshCatalog(connectionId);
     const profiles = createToolProfileService(db, () => new Date());
-    const profile = await profiles.createProfile(companyId, { profileKey: `p-${randomUUID()}`, name: "Review profile", status: "active", defaultAction: "deny", entries: [], bindings: [] } as never);
-    await serviceWithTools([read("get_issue"), write("update_issue_status")]).refreshCatalog(connectionId);
+    // The profile includes one tool of the connection, so a tool of that connection first seen after the profile is created is a candidate for its
+    // new-tools review (an empty profile lists nothing, which would prove nothing): a new READ tool is the positive control, and the held write tool
+    // must not be listed with it.
+    const [application] = await db.select().from(toolApplications).where(eq(toolApplications.companyId, companyId));
+    const [first] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "get_issue")));
+    const profile = await profiles.createProfile(companyId, { profileKey: `p-${randomUUID()}`, name: "Review profile", status: "active", defaultAction: "deny",
+      entries: [{ selectorType: "catalog_entry", effect: "include", applicationId: application!.id, connectionId, catalogEntryId: first!.id }], bindings: [] } as never);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await serviceWithTools([read("get_issue"), write("update_issue_status"), read("list_issues")]).refreshCatalog(connectionId);
     const [held] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "update_issue_status")));
     const [other] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "get_issue")));
 
-    expect((await profiles.listProfileNewTools(profile.id, companyId)).tools.map(tool => tool.catalogEntryId)).not.toContain(held!.id);
+    const [listed] = await db.select().from(toolCatalogEntries).where(and(eq(toolCatalogEntries.connectionId, connectionId), eq(toolCatalogEntries.toolName, "list_issues")));
+    const pending = (await profiles.listProfileNewTools(profile.id, companyId)).tools.map(tool => tool.catalogEntryId);
+    expect(pending).toContain(listed!.id);
+    expect(pending).not.toContain(held!.id);
     // Another action is held for review (an ordinary setup hold); the person reviews that one and leaves the new write tool out.
     await db.update(toolCatalogEntries).set({ status: "quarantined", quarantineReason: "pending_review", quarantinedAt: new Date() }).where(eq(toolCatalogEntries.id, other!.id));
     await service.finishGalleryAppConnection(companyId, connectionId, { enabledCatalogEntryIds: [other!.id], askFirstCatalogEntryIds: [],

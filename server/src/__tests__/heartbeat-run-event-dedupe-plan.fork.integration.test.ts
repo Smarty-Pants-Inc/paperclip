@@ -378,7 +378,10 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       controllerBootId: "boot-a", controllerGeneration: 1 });
     const owner = { authorityRunId: runs.ownerLost, bootId: "boot-a", generation: 1 };
     const before = await readRun(runs.ownerLost);
+    // A takeover locks the run's coordinator FOR UPDATE before it rewrites the boot or generation; the append's
+    // FOR KEY SHARE pin waits for that lock, not for an update of the generation alone.
     const held = await hold(async tx => {
+      await tx.execute(sql`select run_id from native_run_finalizations where run_id = ${runs.ownerLost} for update`);
       await tx.update(nativeRunFinalizations).set({ controllerGeneration: 2 }).where(eq(nativeRunFinalizations.runId, runs.ownerLost));
     });
     const refused = await appendBehind(held, () => measure("owner-lost", connection => appendHeartbeatRunEventBatch(connection,
