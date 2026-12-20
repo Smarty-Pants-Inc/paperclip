@@ -1,6 +1,7 @@
 // test-budget:allow-standalone-db: fork-only GitHub bot attribution integration test; no upstream test is edited
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import { createGitHubAdapter } from "@chat-adapter/github";
 import type { Message, Thread } from "chat";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -13,7 +14,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { githubChatManagementService } from "../../services/chat-github-management.js";
-import { type TestDb, describeEmbeddedPostgres, makeMessage } from "./providers.js";
+import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 
@@ -32,6 +33,8 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
   const { seedCompany } = h;
+  const repositoryFullName = "paperclipai/paperclip";
+  const [repositoryOwner, repositoryName] = repositoryFullName.split("/") as [string, string];
 
   async function setup(people: Array<Record<string, unknown>>, memberAccess: "all_linked" | "listed_members" = "all_linked") {
     const fixture = await seedCompany();
@@ -58,8 +61,8 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
       const url = String(input);
       if (url.includes("/pulls/")) return Response.json({
         number: 1, state: "open", draft: false,
-        head: { sha: "b".repeat(40), repo: { full_name: "paperclipai/paperclip" } },
-        base: { sha: "a".repeat(40), ref: "main", repo: { id: 97531, full_name: "paperclipai/paperclip" } },
+        head: { sha: "b".repeat(40), repo: { full_name: repositoryFullName } },
+        base: { sha: "a".repeat(40), ref: "main", repo: { id: 97531, full_name: repositoryFullName } },
         user: ids.listedHuman, labels: [],
       });
       if (url.includes("/check-runs")) return Response.json({ check_runs: [] });
@@ -72,7 +75,7 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
   const payload = (overrides: Record<string, unknown>) => ({
     action: "opened",
     installation: { id: 2468 },
-    repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "sample-org" } },
+    repository: { id: 97531, full_name: repositoryFullName, name: repositoryName, owner: { id: 1357, login: repositoryOwner } },
     ...overrides,
   });
 
@@ -82,7 +85,7 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
     pull_request: {
       number, title: `Sample PR ${number}`, body: "", draft: false,
       base: { sha: "a".repeat(40), ref: "main" },
-      head: { sha: "b".repeat(40), repo: { full_name: "paperclipai/paperclip" } },
+      head: { sha: "b".repeat(40), repo: { full_name: repositoryFullName } },
       user, labels: [],
     },
   });
@@ -91,7 +94,7 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
     action,
     issue: {
       number, body: "", title: `Sample issue ${number}`,
-      pull_request: { url: `https://api.github.com/repos/paperclipai/paperclip/pulls/${number}` },
+      pull_request: { url: `https://api.github.com/repos/${repositoryFullName}/pulls/${number}` },
     },
     comment: {
       id: commentId, body,
@@ -108,9 +111,9 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
 
   // The fake runtime does not run the GitHub adapter's thread subscription
   // state machine, so model the adapter's subscribed-message route for
-  // issue_comment webhooks: a subscribed thread dispatches every comment to
-  // onSubscribedMessage with the adapter's isBot author flag, and a comment
-  // is parsed by the same adapter contract the product uses.
+  // issue_comment webhooks. The pinned adapter verifies the signed request
+  // and parses its thread key and author; a subscribed thread dispatches
+  // every comment to onSubscribedMessage with that parsed author.
   function attachSubscribedIssueCommentWebhook(f: Awaited<ReturnType<typeof setup>>) {
     const providerRuntime = f.runtime.endpoints.get(f.endpoint.id);
     if (!providerRuntime) throw new Error("Expected GitHub runtime");
@@ -125,47 +128,43 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
       };
       return thread;
     };
+    const parsed: { current: { threadId: string; message: Message } | null } = { current: null };
+    const adapter = createGitHubAdapter({
+      token: "fixture-token",
+      webhookSecret: f.webhookSecret,
+      userName: f.endpoint.botUsername?.replace(/\[bot\]$/i, "") ?? "fixture-bot",
+    });
+    (adapter as unknown as {
+      chat: {
+        processMessage: (
+          adapter: unknown,
+          threadId: string,
+          messageOrFactory: Message | (() => Promise<Message>),
+        ) => Promise<void>;
+      };
+    }).chat = {
+      processMessage: async (_adapter, threadId, messageOrFactory) => {
+        const message = typeof messageOrFactory === "function"
+          ? await messageOrFactory()
+          : messageOrFactory;
+        parsed.current = { threadId, message };
+      },
+    };
     providerRuntime.webhookResponse = new Response("ok", { status: 200 });
     providerRuntime.webhookHook = async (request: Request) => {
       if (request.headers.get("x-github-event") !== "issue_comment") return;
-      const event = await request.clone().json() as {
-        action?: unknown;
-        issue?: { number?: unknown; pull_request?: unknown };
-        repository?: { full_name?: unknown };
-        comment?: { id?: unknown; body?: unknown; user?: { id?: unknown; login?: unknown; type?: unknown } };
-      };
-      if (event.action !== "created" || typeof event.repository?.full_name !== "string" ||
-          typeof event.issue?.number !== "number" || typeof event.comment?.body !== "string" ||
-          (typeof event.comment?.id !== "number" && typeof event.comment?.id !== "string") ||
-          event.comment?.user === undefined || event.comment.user.id === undefined ||
-          typeof event.comment.user.login !== "string") return;
-      const fullName = event.repository.full_name;
-      const threadId = `github:${fullName}${event.issue.pull_request ? "" : ":issue"}:${event.issue.number}`;
+      parsed.current = null;
+      const adapterResponse = await adapter.handleWebhook(request.clone());
+      expect(adapterResponse.status).toBe(200);
+      if (!parsed.current) return;
+      const { threadId, message } = parsed.current;
+      const subscribedThreadId = [...subscribedThreads][0];
+      expect(subscribedThreadId).toBeDefined();
+      expect(threadId).toBe(subscribedThreadId);
       const thread = providerRuntime.thread(threadId);
-      const botName = f.endpoint.botUsername?.replace(/\[bot\]$/i, "");
-      const mentioned = !!botName && new RegExp(`(?<![\\w-])@${botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\[bot\\])?(?![\\w-])`, "i").test(event.comment.body);
       const trigger = subscribedThreads.has(threadId)
         ? "subscribed_message"
-        : mentioned ? "mention" : "unaddressed_message";
-      const baseMessage = makeMessage({
-        id: String(event.comment.id),
-        raw: event,
-        text: event.comment.body,
-        mentioned,
-        userId: String(event.comment.user.id),
-        userName: event.comment.user.login,
-      });
-      const message = {
-        ...baseMessage,
-        author: {
-          ...baseMessage.author,
-          userName: event.comment.user.login,
-          fullName: event.comment.user.login,
-          isBot: event.comment.user.type === "Bot",
-          isMe: false,
-          isSystem: false,
-        },
-      } as unknown as Message;
+        : message.isMention ? "mention" : "unaddressed_message";
       await f.callbacks.onMessage({
         endpointId: f.endpoint.id,
         provider: "github",
@@ -213,12 +212,12 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
       eq(chatExternalPrincipals.companyId, f.fixture.companyId),
       eq(chatExternalPrincipals.externalId, String(ids.listedBot.id)),
     ));
-    expect(principal).toMatchObject({ kind: "bot", isBot: true });
-
     const comments = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
     const requestComments = comments.filter((row) => row.body.includes("GitHub review request"));
-    expect(requestComments).toHaveLength(1);
-    expect(authorityLabel(requestComments[0]!)).not.toBe("Linked Paperclip user");
+    expect.soft(principal).toMatchObject({ kind: "bot", isBot: true });
+    expect.soft(requestComments).toHaveLength(1);
+    expect.soft(requestComments[0] ? authorityLabel(requestComments[0]) : undefined)
+      .not.toBe("Linked Paperclip user");
   });
 
   it("(b) filters an unlisted bot's automatic PR with person_not_authorized and creates no issue, comment or principal", async () => {
