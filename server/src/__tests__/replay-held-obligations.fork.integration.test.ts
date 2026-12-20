@@ -330,6 +330,32 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await resume(f, "continue");
   });
 
+  it.each(["provider handoff", "first turn reservation"])("a stale check after %s never hands input back", async stage => {
+    const f = await fixture();
+    await f.peer();
+    const [peer] = await f.wakes();
+    await f.approve();
+    closeProcessRunAdmission();
+    try {
+      await continueHeldExecutions(h.db);
+      await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
+      const [turn] = await f.runs();
+      expect(turn).toMatchObject({ status: "queued", contextSnapshot: { recoveryActionId: f.actionId } });
+      // An old staleness check arrives after the successful handoff. Exercise
+      // the same cancellation writer with each durable point of no return.
+      await h.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), ...(stage === "provider handoff"
+        ? { usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } }
+        : { resultJson: { firstTurnDispatchCommitted: true } }) }).where(eq(heartbeatRuns.id, turn!.id));
+      await board(f).patch(`/api/issues/${f.issueId}`).send({ status: "blocked",
+        unblockDescriptor: { owner: "board", action: "Wait for sign-off" } }).expect(200);
+      expect(await createPostgresRunDispatchAdapter(h.db).cancelStaleQueuedRun({ companyId: f.companyId,
+        runId: turn!.id, expectedStatus: "running", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+      await f.sweep(true);
+      expect((await f.wakes()).find(w => w.id === peer!.id)).toMatchObject({ status: "coalesced", runId: turn!.id });
+      expect(await f.runs()).toMatchObject([{ id: turn!.id, status: "cancelled" }]);
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
+
   it.each([["complete", false], ["exhausted", false], ["exhausted", true]] as const)(
     "the retained-file writer leaves the return owner empty: %s, peer and drain first: %s", async (state, peerFirst) => {
     const f = await fixture("native_session_interrupted", 0, state);
