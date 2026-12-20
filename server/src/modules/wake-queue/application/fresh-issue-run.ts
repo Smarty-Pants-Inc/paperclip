@@ -40,6 +40,7 @@ type DeferredCommentCandidate = {
 };
 
 export type FreshIssueRunStore<Run> = {
+  refuseAutomaticSuccessor(issueId: string, runId: string, reconciliationActionId?: string | null): Promise<boolean>;
   saveReceipt(input: SaveWakeReceipt): Promise<{ id: string } | undefined>;
   readCommentCandidates(input: {
     issueId: string;
@@ -89,6 +90,9 @@ type FreshIssueRunInput = {
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
+  reconciledActionId?: string | null;
+  /** Only the exact failed-run or failed-chat Retry validated by admission. */
+  authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
@@ -112,6 +116,16 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
   return async function admitFreshIssueRun(input: FreshIssueRunInput): Promise<Run | undefined> {
     const { receipt, durableReceipt, durableChatReceiptId, executionWaitRequestId, issue, contextSnapshot } = input;
     const { agentId, source, triggerDetail, reason, payload } = receipt;
+    // The assigned-work sweep names its source without inserting a retry
+    // link. Check it under the admission lock before saving or adopting
+    // receipts. A person's input can name a previous run independently.
+    const retryOfRunId = input.reconciledSourceRunId || input.retryOfRunId;
+    const automaticSource = source === "automation" && triggerDetail === "system" && receipt.requestedByActorType === "system"
+      ? readNonEmptyString(contextSnapshot.replacesStalledRunId) ?? readNonEmptyString(contextSnapshot.previousRunId) : null;
+    const predecessor = retryOfRunId ?? (isUuidLike(automaticSource) ? automaticSource : null);
+    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === predecessor;
+    if (predecessor && !explicitRetry &&
+        await store.refuseAutomaticSuccessor(issue.id, predecessor, input.reconciledActionId)) return undefined;
 
     // Only a verified reassignment can bring a previous executor's saved comments.
     const interruptedRunId = readNonEmptyString(contextSnapshot.interruptedRunId);
@@ -198,7 +212,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       triggerDetail,
       responsibleUserId,
       wakeupRequestId: primary.id,
-      retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
+      retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
       sessionIdBefore,
       continuationAttempt: input.continuationAttempt,

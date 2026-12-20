@@ -15,6 +15,8 @@ import { notifyCancelledWorkspacePreservation } from "../../../services/cancelle
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../../../services/native-runtime/native-tool-call-limit.js";
+import { beforeCapTurn, capStart } from "../../../services/native-runtime/cap-start.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
 import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
@@ -204,12 +206,18 @@ async function continuesNoWorkRunOnBlockedTask(dbOrTx: Db,
   return fallback?.issueStatusAtFailure === "blocked";
 }
 
-function classifyRetryReasonKind(retryReason: string | null): RetryReasonKind {
+function classifyRetryReasonKind(retryReason: string | null, contextSnapshot?: Record<string, unknown>): RetryReasonKind {
+  // Fork: a tool-call-cap continuation stays one through a resource wait (workspace_busy keeps the wake's context):
+  // a person's block after scheduling still stops it.
+  if (contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE) return "native_safe_replacement";
   if (retryReason === MAX_TURN_CONTINUATION_RETRY_REASON) return "max_turn_continuation";
   if (retryReason === ISSUE_DISPOSITION_REPAIR_RETRY_REASON) return "disposition_repair";
   if ((retryReason === "ai_connection_busy" || retryReason === "ai_connection_pool_wait" || retryReason === "provider_limit_wait")) return "ai_connection_wait";
   if (["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-    "native_resume_refused_continuation", "interrupted_preparation"].includes(retryReason ?? "")) return "native_safe_replacement";
+    "native_resume_refused_continuation", "interrupted_preparation",
+    // Fork: the Pi driver's tool-call cap continuation is owned like the other native continuations: a person's
+    // later block or another run's lock stops it before dispatch.
+    NATIVE_TOOL_CALL_LIMIT_CODE].includes(retryReason ?? "")) return "native_safe_replacement";
   return "other";
 }
 
@@ -439,7 +447,7 @@ export function createPostgresRunDispatchAdapter(
       input.scheduledRetryReason ??
       null;
     const issueId = readNonEmptyString(input.contextSnapshot.issueId);
-    const retryReasonKind = classifyRetryReasonKind(retryReason);
+    const retryReasonKind = classifyRetryReasonKind(retryReason, input.contextSnapshot);
 
     // Facts fill in through the same rule order `decideScheduledRetryGate`
     // evaluates. A field still awaiting its own read keeps a value that
@@ -791,7 +799,7 @@ export function createPostgresRunDispatchAdapter(
             .then((rows) => Boolean(rows[0]))
         : false;
 
-    const retryReasonKind = classifyRetryReasonKind(retryReason);
+    const retryReasonKind = classifyRetryReasonKind(retryReason, context);
     // A card wake for an agent that is not the assignee: name the card when it
     // is still pending and addressed to this agent, so the gate can say why.
     // Read in the caller's transaction, under the issue lock when it holds one.
@@ -1100,7 +1108,14 @@ export function createPostgresRunDispatchAdapter(
           : { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
 
-      const gate = decideScheduledRetryGate(factsResult.facts, now);
+      let gate = decideScheduledRetryGate(factsResult.facts, now);
+      if (beforeCapTurn(run)) {
+        const result = await capStart(tx, run, gate.allowed ? "check" : "refusal", publications);
+        if (result === "restored" || (gate.allowed && result === "superseded")) {
+          gate = { allowed: false, issueId: factsResult.facts.issueId, errorCode: CAP_START_REFUSED,
+            reason: CAP_START_MESSAGE, details: {} };
+        }
+      }
 
       // Preserve legacy transient retry behavior for runs that only carry a
       // loose task context rather than a persisted issue row: a missing
@@ -1644,6 +1659,7 @@ export function createPostgresRunDispatchAdapter(
             if (!lockedIssueId) return { kind: "not_stale" as const };
             if (
               lockedIssueId !== hintedIssueId ||
+              beforeCapTurn(lockedRun) ||
               typeof precheckContext.workspaceReconstructionActionId === "string"
             ) {
               return { kind: "fallback" as const };
@@ -1679,6 +1695,15 @@ export function createPostgresRunDispatchAdapter(
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
+      // A retained lease may enter cleanup after promotion. Do not strand
+      // the continuation at the predecessor check or create a cleanup retry.
+      if (issueId && run.status === "queued" && beforeCapTurn(run)) {
+        const result = await capStart(tx, run, decision.stale ? "refusal" : "check", publications);
+        if (result === "restored" || (!decision.stale && result === "superseded")) {
+          return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
+            errorCode: result === "restored" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+        }
+      }
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
           const existingProfile = parseObject(run.runnerProfileJson);

@@ -1,5 +1,6 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
+import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
 import { getRegisteredPluginWorkerManager } from "./plugin-worker-registry.js";
 import { antigravitySwarmQuotaScope } from "./antigravity-swarm.js";
@@ -2856,7 +2857,7 @@ export function heartbeatService(
             checkedOutIssue = await timePreparation("issue_checkout", () => issuesSvc.checkout(
               issueId,
               agent.id,
-              typeof context.workspaceReconstructionActionId === "string" ? ["todo"] : ["todo", "backlog", "blocked"],
+              harnessCheckoutStatuses(context),
               run.id,
               { companyId: agent.companyId },
             ));
@@ -3790,7 +3791,8 @@ export function heartbeatService(
         const enforceContinuationOwnership = Boolean(issueId && (saved || automaticCrash || removal || isFailedChatRunRetry || isResolvedInteractionContinuationWakeContext(context) ||
           typeof context.workspaceReconstructionActionId === "string" ||
           ["native_safe_replacement", "native_provider_overloaded", "native_environment_blocker", "native_agent_blocker_continuation",
-            "native_resume_refused_continuation"].includes(run.scheduledRetryReason ?? "")));
+            "native_resume_refused_continuation", "pi_tool_call_limit_reached"].includes(run.scheduledRetryReason ?? "")
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached"));
         if (issueId && enforceContinuationOwnership) {
           await options.beforeResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });
           await options.afterResolvedInteractionContinuationDispatchCheck?.({ runId: run.id, issueId });
@@ -4917,9 +4919,17 @@ export function heartbeatService(
         if (configurationSupersessionClaimLost) nativeSessionResumeScheduled = true;
         // A refused launch kept its run tokens until ownership was decided. Parked, the run is still this
         // executor's and its next preparation issues new ones; a run left to another controller keeps them.
-        if (beforeRunnerLaunch && configurationSuperseded)
+        if (beforeRunnerLaunch && (configurationSuperseded || park === "cap_withdrawn"))
           await revokeHeartbeatRunGatewayTokens({ db, companyId: run.companyId, runId: run.id }).catch(error =>
             logger.warn({ err: error, runId: run.id }, "failed to revoke heartbeat-run MCP gateway tokens"));
+        if (park === "cap_withdrawn") {
+          // The park transaction fenced the unlaunched turn. Use the normal
+          // native cancellation acknowledgement and release path.
+          await cancelRunInternal(run.id, "Recovered durable native run cancellation", {
+            nativeStopRecovery: { exitedBeforeDispatch: true },
+          });
+          return;
+        }
         configurationSupersessionClaimReleased = claim !== undefined && park === "refused";
         if (!configurationSuperseded) outerErr = new ConfigurationIncompleteFailure(
           "Configuration changed before launch, but execution ownership no longer permits an automatic restart. Review the task before retrying.", {

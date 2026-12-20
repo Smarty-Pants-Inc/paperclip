@@ -98,6 +98,8 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
+import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import {
@@ -832,7 +834,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
-    options?: { errorCode?: string; resultJson?: Record<string, unknown> }) => Promise<unknown>;
+    options?: { errorCode?: string; resultJson?: Record<string, unknown>; expectedStatus?: "running"; finishRecordedStop?: boolean }) => Promise<unknown>;
   cancelActiveForAgentInternal: (agentId: string, reason: string) => Promise<unknown>;
   resumeExecutionWaitComments: (scope?: DeferredReceiptRecoveryOptions) => Promise<unknown>;
   resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
@@ -5100,6 +5102,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agentNameKey = normalizeAgentNameKey(agent.name);
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+      let openingCapToStop: string | undefined;
       const issueActivityPublications: ActivityPublication[] = [];
       const issuePostCommitActions: IssuePostCommitAction[] = [];
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
@@ -5275,6 +5278,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const [parent] = await tx
                 .select({
                   agentId: heartbeatRuns.agentId,
+                  id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.issueId,
+                  scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
                   context: heartbeatRuns.contextSnapshot,
                 })
                 .from(heartbeatRuns)
@@ -5285,6 +5290,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   ),
                 )
                 .limit(1);
+              if (parent?.issueId === issueId && parent.agentId === agentId && await refuseCapRetry(tx as unknown as Db, parent))
+                return { kind: "skipped" as const };
               if (
                 parent &&
                 (parseObject(parent.context).issueId ??
@@ -5848,6 +5855,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+            if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
               // Retry, which continues from the last saved state. A person's
@@ -5902,16 +5910,35 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             scheduledRun: typeof heartbeatRuns.$inferSelect,
           ) => {
             const issueCancelled = issue.status === "cancelled";
-            if (
-              scheduledRun.status !== "scheduled_retry" ||
-              (scheduledRun.agentId === issue.assigneeAgentId &&
-                !issueCancelled)
-            ) {
-              return false;
-            }
+            // The same task lock serializes incoming work with promotion and
+            // queued claim. Withdraw the unstarted cap run before admitting the
+            // input normally, rather than merging it with a disposable attempt.
+            const cap = beforeCapTurn(scheduledRun) && !issueCancelled && scheduledRun.agentId === issue.assigneeAgentId;
+            if (cap) {
+              const [current] = await tx.select().from(heartbeatRuns).where(and(
+                eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, scheduledRun.id),
+                eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
+              )).for("update");
+              if (!current || !beforeCapTurn(current)) return false;
+              const result = await capStart(tx as unknown as Db, current, "input", issueActivityPublications);
+              if (result === "stopping") {
+                // Retry fenced this opening and saved its receipt atomically.
+                // Its admission completes that Stop, not a later person's Stop.
+                if (current.status === "running" && parseObject(current.resultJson?.startupCancellation).errorCode === CAP_START_REFUSED)
+                  openingCapToStop = current.id;
+                return false;
+              }
+              if (result === "restored") Object.assign(issue, await lockIssue());
+              if (current.status === "running") {
+                openingCapToStop = current.id;
+                return false;
+              }
+              scheduledRun = current;
+            } else if (scheduledRun.status !== "scheduled_retry" ||
+              (scheduledRun.agentId === issue.assigneeAgentId && !issueCancelled)) return false;
 
             const now = new Date();
-            const reason = issueCancelled
+            const reason = cap ? CAP_START_MESSAGE : issueCancelled
               ? "Cancelled because the issue was cancelled before the scheduled retry became due"
               : "Cancelled because the issue was reassigned before the scheduled retry became due";
             await notifyInstructionCollection(tx, { companyId: scheduledRun.companyId, runId: scheduledRun.id });
@@ -5928,13 +5955,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 error: reason,
                 errorCode: issueCancelled
                   ? "issue_cancelled"
-                  : "issue_reassigned",
+                  : cap ? CAP_START_REFUSED : "issue_reassigned",
                 updatedAt: now,
               })
               .where(
                 and(
                   eq(heartbeatRuns.id, scheduledRun.id),
-                  eq(heartbeatRuns.status, "scheduled_retry"),
+                  eq(heartbeatRuns.status, scheduledRun.status),
                 ),
               )
               .returning()
@@ -5986,7 +6013,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               eventType: "lifecycle",
               stream: "system",
               level: "warn",
-              message: issueCancelled
+              message: cap ? reason : issueCancelled
                 ? "Scheduled retry cancelled because issue was cancelled before it became due"
                 : "Scheduled retry cancelled because issue ownership changed before it became due",
               payload: {
@@ -6026,6 +6053,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 .then((rows) => rows[0] ?? null)
             : null;
           let activeExecutionAgentNameKey = issue.executionAgentNameKey;
+          // A just-committed cap can still be behind the source that is
+          // projecting its result. The source remains the ordinary live owner.
+          if (activeExecutionRun?.status === "running" && activeExecutionRun.driverKind === "pi_rpc") {
+            const [successor] = await tx.select().from(heartbeatRuns).where(and(
+              eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, activeExecutionRun.id),
+              eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE), eq(heartbeatRuns.issueId, issue.id),
+              inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+            )).limit(1);
+            if (successor) await cancelStaleScheduledRetry(successor);
+          }
           const manualExecutionHold = activeExecutionRun && await nativeManualAdmissionHoldsExecution(tx as unknown as Db,
             { companyId: issue.companyId, runId: activeExecutionRun.id, issueId: issue.id });
           // A failed native run that waits for its own same-run resume still
@@ -6623,7 +6660,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
-          if (activeExecutionRun) {
+          // The opening cap is fenced, not a consumer. Queue the input as
+          // fresh work; claim still waits for the writer's actual release.
+          if (activeExecutionRun && activeExecutionRun.id !== openingCapToStop) {
             // The resolved action is already a durable retry outbox. Do not merge
             // its fresh-session contract into unrelated work or create a second
             // deferred wake that could later replay the same reconciliation.
@@ -7116,6 +7155,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               for (const id of liveRestartIds) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
             }
           }
+          const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -7143,9 +7183,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
-            retryOfRunId: failedChatRetry
-              ? durableRequest!.failedRunRetry!.failedRunId
-              : opts.failedRunId ?? automaticParentRunId,
+            retryOfRunId: authorizedRetryRunId ?? automaticParentRunId,
+            authorizedRetryRunId,
+            reconciledActionId: reconciledRecoveryActionId,
             contextSnapshot: savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
               : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
@@ -7225,6 +7265,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (issueId) publishQueuedCommentsUpdated(issueId);
           },
           async executeIssueActions() {
+            // Input and the opening fence are durable. Never wait for a
+            // sandbox or provider acknowledgement while holding the issue.
+            if (openingCapToStop) await cancelRunInternal(openingCapToStop, CAP_START_MESSAGE, {
+              expectedStatus: "running", finishRecordedStop: true, errorCode: CAP_START_REFUSED,
+            });
             await executeIssuePostCommitActions(db, issuePostCommitActions);
             // Agent-authored comments from either HTTP or plugin callers use
             // one post-commit door. admitIssueWake awaits its transaction before
@@ -7339,7 +7384,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
-      (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
+      (beforeCapTurn(rawCoalescedTarget) || hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);
