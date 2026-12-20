@@ -54,7 +54,8 @@ import {
   type AiConnectionBinding,
   type AiRuntimeConnectionBinding,
 } from "@paperclipai/shared";
-import { toolConnections } from "@paperclipai/db";
+import { companySecretBindings, toolConnections } from "@paperclipai/db";
+import { collectSecretRefs } from "../services/agent-secret-bindings.js";
 import { withCompanyInstructionsPrefix } from "../services/company-instructions-prefix.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { probeCopilotConnection, probeCopilotExecutionTarget } from "../services/copilot-connection-probe.js";
@@ -3080,6 +3081,41 @@ export function agentRoutes(
     );
   }
 
+  // Fork: an agent key may bind into an agent's config only a company secret the calling agent already holds, or one
+  // the target already had. Knowing a secret's id (shown in any agent config read) is not access to its value; a new
+  // binding goes through the human-confirmed binding proposal instead.
+  async function assertAgentActorHoldsAddedSecretRefs(
+    req: Request,
+    companyId: string,
+    nextAdapterConfig: unknown,
+    previousAdapterConfig: unknown,
+  ) {
+    if (req.actor.type !== "agent") return;
+    const key = (id: string) => id.trim().toLowerCase();
+    const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
+    const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
+    if (added.length === 0) return;
+    const caller = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
+    const held = new Set<string>();
+    if (caller && caller.companyId === companyId) {
+      for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
+      if (added.some((ref) => !held.has(key(ref.secretId)))) {
+        const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
+          eq(companySecretBindings.companyId, companyId),
+          eq(companySecretBindings.targetType, "agent"),
+          eq(companySecretBindings.targetId, caller.id),
+        ));
+        for (const row of rows) held.add(key(row.secretId));
+      }
+    }
+    const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
+    if (refused.length === 0) return;
+    throw forbidden(
+      `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
+        + "Ask for the binding with POST /api/agents/me/secret-proposals (kind \"binding\"); a person confirms it.",
+    );
+  }
+
   function assertNoAgentLocalAdapterHostCommandMutation(
     req: Request,
     adapterType: string,
@@ -4785,6 +4821,7 @@ export function agentRoutes(
     if (req.actor.type === "agent" && rollbackAdapterConfig.homeMode !== asRecord(existing.adapterConfig)?.homeMode)
       throw forbidden("Only an operator can configure Runner homeMode.");
     assertNoAgentLocalAdapterHostCommandMutation(req, rollbackAdapterType, rollbackAdapterConfig);
+    await assertAgentActorHoldsAddedSecretRefs(req, existing.companyId, rollbackAdapterConfig, existing.adapterConfig);
     assertNoAgentProcessAdapterMutation(
       req,
       rollbackAdapterType,
@@ -5078,6 +5115,7 @@ export function agentRoutes(
       ),
       "add",
     );
+    await assertAgentActorHoldsAddedSecretRefs(req, companyId, desiredSkillAssignment.adapterConfig, null);
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: hireInput.adapterType,
@@ -5444,6 +5482,7 @@ export function agentRoutes(
       ),
       "add",
     );
+    await assertAgentActorHoldsAddedSecretRefs(req, companyId, desiredSkillAssignment.adapterConfig, null);
     const normalizedAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
       companyId,
       adapterType: createInput.adapterType,
@@ -6271,6 +6310,7 @@ export function agentRoutes(
           rawEffectiveAdapterConfig,
         ),
       );
+      await assertAgentActorHoldsAddedSecretRefs(req, existing.companyId, effectiveAdapterConfig, existing.adapterConfig);
       const normalizedEffectiveAdapterConfig = await normalizeMediatedAdapterConfigForPersistence({
         companyId: existing.companyId,
         adapterType: requestedAdapterType,
