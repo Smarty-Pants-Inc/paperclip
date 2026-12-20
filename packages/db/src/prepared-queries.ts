@@ -4,9 +4,28 @@ export const PREPARED_QUERY_TEXT_LIMIT = 1_000;
 export const PREPARED_QUERY_TEXT_MAX_LENGTH = 8_192;
 const LONG_PREPARED_QUERY_TEXT_MAX_LENGTH = 22_528;
 export const LONG_PREPARED_SELECT_HINT = "/* paperclip:prepare-long */";
+/** How many pinned texts a state holds outside the first-come limit. */
+export const PREPARED_QUERY_PIN_LIMIT = 32;
+/** How many texts one pin name holds, so one call site whose text varies cannot take every pin. */
+export const PREPARED_QUERY_PIN_TEXTS_PER_NAME = 4;
+const PIN_NAME = /^[a-z0-9][a-z0-9.-]{0,63}$/;
+const PINNED_PREFIX = /^select (?:distinct )?\/\* paperclip:prepare-pin:([a-z0-9][a-z0-9.-]{0,63}) \*\/ /;
+/**
+ * The marker of a pinned SELECT: a hot statement held in a slot of its own, beside the first-come limit, so it stays
+ * prepared when it first arrives after that limit has filled. Pin a statement with one fixed text, and name each call
+ * site; one name holds at most PREPARED_QUERY_PIN_TEXTS_PER_NAME texts. Put it first in the select list, as the long
+ * hint is: select ${preparedPinHint("name")} "id", ...
+ */
+export function preparedPinHint(name: string): string {
+  if (!PIN_NAME.test(name)) throw new Error(`invalid prepared pin name: ${name}`);
+  return `/* paperclip:prepare-pin:${name} */`;
+}
 
 export type PreparedQueryStats = {
+  /** First-come texts held, out of the limit. */
   texts: number;
+  /** Marked texts held, out of the pin limit. */
+  pinned: number;
   unprepared: number;
   demoted: number;
   retried: number;
@@ -16,10 +35,19 @@ export type PreparedQueryStats = {
 export type PreparedQueryState = {
   limit: number;
   maxLength: number;
+  pinLimit: number;
   longSelectAvailable: boolean;
+  /** First-come texts. */
   texts: Set<string>;
+  /** Marked texts, and how many pin slots were ever taken: a demoted pin does not free its slot. */
+  pinned: Set<string>;
+  pinsTaken: number;
+  /** Pin slots taken per pin name. */
+  pinNames: Map<string, number>;
+  /** The one hinted long SELECT, held outside both budgets. */
+  long: string | null;
   demoted: Set<string>;
-  stats: Omit<PreparedQueryStats, "texts">;
+  stats: Omit<PreparedQueryStats, "texts" | "pinned">;
 };
 
 type Counts = { created: number; executed: number; setup: string[] };
@@ -36,20 +64,25 @@ type PendingQuery = {
   then(onFulfilled: (value: unknown) => void, onRejected: (error: unknown) => void): unknown;
 };
 
-export function createPreparedQueryState(options: { limit?: number; maxLength?: number } = {}): PreparedQueryState {
+export function createPreparedQueryState(options: { limit?: number; maxLength?: number; pinLimit?: number } = {}): PreparedQueryState {
   return {
     limit: options.limit ?? PREPARED_QUERY_TEXT_LIMIT,
     maxLength: options.maxLength ?? PREPARED_QUERY_TEXT_MAX_LENGTH,
+    pinLimit: options.pinLimit ?? PREPARED_QUERY_PIN_LIMIT,
     // Keep an explicit caller limit a hard cap, even for marked SELECTs.
     longSelectAvailable: options.maxLength === undefined,
     texts: new Set(),
+    pinned: new Set(),
+    pinsTaken: 0,
+    pinNames: new Map(),
+    long: null,
     demoted: new Set(),
     stats: { unprepared: 0, demoted: 0, retried: 0, restartedTransactions: 0 },
   };
 }
 
 export function preparedQueryStats(state: PreparedQueryState): PreparedQueryStats {
-  return { texts: state.texts.size, ...state.stats };
+  return { texts: state.texts.size, pinned: state.pinned.size, ...state.stats };
 }
 
 export function isPreparedStatementFailure(error: unknown): boolean {
@@ -61,17 +94,28 @@ export function isPreparedStatementFailure(error: unknown): boolean {
 }
 
 function shouldPrepare(state: PreparedQueryState, text: string): boolean {
-  if (state.texts.has(text)) return true;
-  const long = text.length > state.maxLength;
-  if (state.demoted.has(text) || state.texts.size >= state.limit || (long && (
-    !state.longSelectAvailable || text.length > LONG_PREPARED_QUERY_TEXT_MAX_LENGTH
-    || !text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)
-  ))) {
-    state.stats.unprepared++;
-    return false;
+  if (state.texts.has(text) || state.pinned.has(text) || state.long === text) return true;
+  const refuse = () => { state.stats.unprepared++; return false; };
+  if (state.demoted.has(text)) return refuse();
+  if (text.length > state.maxLength) {
+    // The one hinted long SELECT takes its own slot, whatever the other budgets hold. A demoted one may still occupy
+    // backend memory, so its slot is not reused.
+    if (!state.longSelectAvailable || text.length > LONG_PREPARED_QUERY_TEXT_MAX_LENGTH
+      || !text.startsWith(`select ${LONG_PREPARED_SELECT_HINT} `)) return refuse();
+    state.longSelectAvailable = false;
+    state.long = text;
+    return true;
   }
-  // A demoted statement may still occupy backend memory, so do not reuse its slot.
-  if (long) state.longSelectAvailable = false;
+  const pinName = state.pinsTaken < state.pinLimit ? PINNED_PREFIX.exec(text)?.[1] : undefined;
+  const pinsOfName = pinName === undefined ? 0 : state.pinNames.get(pinName) ?? 0;
+  if (pinName !== undefined && pinsOfName < PREPARED_QUERY_PIN_TEXTS_PER_NAME) {
+    state.pinsTaken++;
+    state.pinNames.set(pinName, pinsOfName + 1);
+    state.pinned.add(text);
+    return true;
+  }
+  // A pinned text past its name's bound or the pin limit competes for a first-come slot like any other.
+  if (state.texts.size >= state.limit) return refuse();
   state.texts.add(text);
   return true;
 }
@@ -79,6 +123,8 @@ function shouldPrepare(state: PreparedQueryState, text: string): boolean {
 function demote(state: PreparedQueryState, text: string): void {
   if (state.demoted.has(text)) return;
   state.texts.delete(text);
+  state.pinned.delete(text);
+  if (state.long === text) state.long = null;
   state.demoted.add(text);
   state.stats.demoted++;
 }
