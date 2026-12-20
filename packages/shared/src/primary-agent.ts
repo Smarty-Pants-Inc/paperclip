@@ -6,6 +6,8 @@ export interface PrimaryAgentPreference {
   userId: string;
   primaryAgentId: string | null;
   initialized: boolean;
+  /** The person's own choice: false keeps their primary agent off other people's SMARTIES list. Default true. */
+  listed: boolean;
 }
 
 export const updatePrimaryAgentSchema = z.object({
