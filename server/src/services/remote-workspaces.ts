@@ -500,6 +500,19 @@ function awaitingRecoverySetup(workspace: Workspace, authority: RemoteWorkspaceA
     && receipt.pendingSetupRunId === authority.writerRunId;
 }
 
+function recoveryPin(recipe: InitialRecipe, repository: NonNullable<RemoteWorkspaceSource["repositories"]>[number]) {
+  return recipe.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+}
+
+// Recovery can publish the first checkpoint after preparation's upload failed.
+// With no parent receipt, use the same sealed pins and additions as preparation.
+function setupPendingAtPublication(workspace: Workspace, authority: RemoteWorkspaceAuthority) {
+  if (authority.snapshotId) return awaitingRecoverySetup(workspace, authority);
+  const recipe = initialRecipe(workspace);
+  return recipe?.sealedAt && recipe.epoch !== authority.epoch
+    && authority.source.repositories?.some(repository => !recoveryPin(recipe, repository));
+}
+
 // The loss warning predates this decision. Serialize preparation and save retries on the
 // task: system comments have no author ID, so their request key alone is not unique.
 async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: InitialRecipe, epoch: number,
@@ -728,7 +741,7 @@ export async function prepareRemoteWorkspace(input: {
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
         // descriptors still follow normal acquisition and origin verification.
-        const pin = recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+        const pin = recovering && recoveryPin(recovering, repository);
         // A new project can be unavailable independently of the recorded sources.
         // Do not let it prevent the replacement's first verified publication.
         if (recovering && !pin) {
@@ -914,8 +927,7 @@ export async function prepareRemoteWorkspace(input: {
         && metadata.remoteWorkspaceMigration === undefined && metadata.workspaceFilesUnavailable === undefined
         ? peekStandardInitialSeed() : null;
       await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
-        assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined,
-        pendingRecoverySetup: additions.length > 0 }));
+        assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined }));
     }
     if (initialSetup) {
       if (recovering && additions.length) {
@@ -1075,7 +1087,6 @@ export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
-  pendingRecoverySetup?: boolean;
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
 }) {
@@ -1334,7 +1345,7 @@ export async function saveRemoteWorkspace(input: {
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
-          ...(input.pendingRecoverySetup || (boundary !== RECOVERED_REPOSITORIES && awaitingRecoverySetup(workspace, current))
+          ...(boundary !== RECOVERED_REPOSITORIES && setupPendingAtPublication(workspace, current)
             ? { pendingSetupRunId: input.runId } : {}) },
         ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
