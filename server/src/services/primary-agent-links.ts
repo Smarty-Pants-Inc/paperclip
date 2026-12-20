@@ -25,7 +25,8 @@ import {
 import { notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
-import { instanceSettingsService, setPrimaryAgentLinkSettingsSwitchHook } from "./instance-settings.js";
+import { instanceSettingsService } from "./instance-settings.js";
+import { setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import {
   PrimaryAgentLinkTrustError,
   evictPrimaryAgentLinkKeySetCache,
