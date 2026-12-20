@@ -517,6 +517,151 @@ const support = await getEmbeddedPostgresTestSupport();
       "ending the answer run again adds no duplicate wake for the opening message").toEqual({ wakes: 1, owners: 1 });
   }, 60_000);
 
+  it("two carried openings, both unanswered: answering the first leaves the second owed with a queued wake", async () => {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
+    const t0 = new Date(Date.now() - 600_000);
+    const at = (seconds: number) => new Date(t0.getTime() + seconds * 1000);
+    await db.insert(companies).values({ id: companyId, name: "Carried", issuePrefix: companyId.slice(0, 8) });
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `owner-${companyId}@example.test`, createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+    await db.insert(agents).values({ id: agentId, companyId, name: "Coordinator", status: "running", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
+      conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
+    const inChat = chatRuns(companyId, agentId, issue!.id);
+    const generation = issue!.conversationSessionGeneration;
+    const m1Id = randomUUID(), m2Id = randomUUID(), kId = randomUUID();
+    await db.insert(issueComments).values([
+      { id: m1Id, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "M1", createdAt: at(0), updatedAt: at(0) },
+      { id: m2Id, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "M2", createdAt: at(30), updatedAt: at(30) },
+      { id: kId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "K", createdAt: at(40), updatedAt: at(40) },
+    ]);
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issue!.id,
+      invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: at(120),
+      contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: m1Id, wakeCommentIds: [m1Id], conversationSessionGeneration: generation },
+      resultJson: {} });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: "committed" });
+    const wakePayload = (id: string) => ({ issueId: issue!.id, commentId: id, _paperclipWakeContext: { issueId: issue!.id, taskId: issue!.id, source: "issue.comment",
+      wakeReason: "issue_commented", commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+    const [m2Wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(30), finishedAt: at(65),
+      idempotencyKey: `conversation-comment:${m2Id}`, payload: wakePayload(m2Id) }).returning();
+    const [kWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: at(40), finishedAt: at(70),
+      idempotencyKey: `conversation-comment:${kId}`, payload: wakePayload(kId) }).returning();
+    const card = randomUUID();
+    await db.insert(issueThreadInteractions).values({ id: card, companyId, issueId: issue!.id, sourceRunId: runId, createdByAgentId: agentId,
+      sourceCommentId: kId, idempotencyKey: "season", kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "season", prompt: "Which season?", selectionMode: "single", options: [{ id: "spring", label: "Spring" }] }] } });
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId, agentId, seq: 1, eventType: "turn.started", createdAt: at(1), payload: { prpEvent: { turnId: "turn-1" } } },
+      { companyId, runId, agentId, seq: 2, eventType: "item.started", createdAt: at(2), payload: { prpEvent: { turnId: "turn-1", itemId: "turn-1:input:opening", payload: { kind: "userMessage" } } } },
+      { companyId, runId, agentId, seq: 40, eventType: "item.started", createdAt: at(45), payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${m2Id}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId, agentId, seq: 50, eventType: "item.started", createdAt: at(55), payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${kId}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId, agentId, seq: 60, eventType: "item.started", createdAt: at(58), payload: { prpEvent: { turnId: "turn-1", itemId: "ask", payload: { kind: "dynamicToolCall" } } } },
+    ]);
+    await db.update(heartbeatRuns).set({ resultJson: {
+      queuedSteeringAcknowledgements: {
+        [m2Id]: { status: "acknowledged", queueId: m2Wake!.id, turnId: "turn-1", acknowledgedAt: at(65).toISOString(), afterEventSeq: 60 },
+        [kId]: { status: "acknowledged", queueId: kWake!.id, turnId: "turn-1", acknowledgedAt: at(70).toISOString(), afterEventSeq: 60 },
+      },
+      semanticToolReceipts: { season: { operationId: "request_human_input", callId: "ask", result: { interaction: { id: card } } } },
+    } }).where(and(inChat, eq(heartbeatRuns.id, runId)));
+    const release = createWakeQueue(db, {
+      resolveResponsibleUserId: async () => userId,
+      getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+      resolveSessionBeforeForWakeup,
+      wakeAdmissionHelpers: { filterZombieCoalesceTarget: async (_tx: unknown, run: unknown) => run as never,
+        mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
+      recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
+    } as never).releaseIssueExecution;
+    const settle = async (id: string) => {
+      const [row] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
+        .from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+      await settleConversationTurn(db, row!);
+    };
+    const deliveries = async (id = m2Id) => {
+      const wakes = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status }).from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issue!.id}`,
+          sql`(${agentWakeupRequests.payload}->>'commentId' = ${id} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${id})`));
+      const live = wakes.filter(row => ["queued", "deferred_issue_execution", "claimed"].includes(row.status));
+      const startedRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(inChat,
+        sql`${heartbeatRuns.id} <> ${runId}`, sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${id} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id})`));
+      return { live: live.length, runs: startedRuns.length, all: wakes.length, active: wakes.filter(row => row.status !== "cancelled").length };
+    };
+    await settle(runId);
+    await release({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    // The person answers the card; its answer run carries both openings that the turn held.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
+    app.use("/api", issueRoutes(db, {} as never, {}), errorHandler);
+    await request(app).post(`/api/issues/${issue!.id}/approve`).send({ interactionId: card, answer: "Spring" }).expect(200);
+    await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
+    const answerRun = (await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued"))))[0];
+    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kId, carriedQuestionCommentIds: [m1Id, m2Id] });
+    const [startedAnswer] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id, startedAt: new Date() })
+      .where(and(inChat, eq(heartbeatRuns.id, answerRun!.id))).returning();
+    await prepareConversationTurn(db, startedAnswer!);
+    // During the answer run the person sends a later message R; the model answers only R, never M1 or M2.
+    const t = Date.now() + 1_000, when = (ms: number) => new Date(t + ms), turnId = "answer-turn";
+    const rId = randomUUID();
+    await db.insert(issueComments).values({ id: rId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "R", createdAt: when(1_000), updatedAt: when(1_000) });
+    const [rWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: when(1_000), finishedAt: when(1_500),
+      idempotencyKey: `conversation-comment:${rId}`, payload: wakePayload(rId) }).returning();
+    const [reply] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: answerRun!.id,
+      body: "R: answered.", createdAt: when(2_500) }).returning();
+    const answerSourceEventId = `${answerRun!.id}:final`;
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId: answerRun!.id, agentId, seq: 1, eventType: "turn.started", createdAt: when(100), payload: { prpEvent: { turnId } } },
+      { companyId, runId: answerRun!.id, agentId, seq: 2, eventType: "item.started", createdAt: when(1_000), payload: { prpEvent: { turnId, itemId: `${turnId}:input:${rId}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId: answerRun!.id, agentId, seq: 4, eventType: "item.completed", sourceEventId: answerSourceEventId, createdAt: when(3_000),
+        payload: { prpEvent: { turnId, itemId: `${turnId}:final`, payload: { kind: "agentMessage", channel: "final", text: reply!.body, answers: [rId] } } } },
+    ]);
+    await db.update(heartbeatRuns).set({ resultJson: {
+      queuedSteeringAcknowledgements: {
+        [rId]: { status: "acknowledged", queueId: rWake!.id, turnId, acknowledgedAt: when(1_500).toISOString(), afterEventSeq: 2 },
+      },
+      presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId: answerSourceEventId },
+    } }).where(eq(heartbeatRuns.id, answerRun!.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: when(4_000) }).where(eq(heartbeatRuns.id, answerRun!.id));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue!.id, runId: answerRun!.id, phase: "committed" }).onConflictDoNothing();
+    await release({ companyId, runId: answerRun!.id, now: when(5_000), suppressImmediateRecovery: true });
+    expect(await unansweredHandedInputs(db, companyId, issue!.id, [m1Id, m2Id])).toEqual([m1Id, m2Id]);
+    // The first owed opening M1 wakes a run of its own.
+    const m1Run = (await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued"),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${m1Id}`)))[0];
+    expect(m1Run, "the first carried opening M1 gets its successor run").toBeTruthy();
+    const [startedM1] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issue!.id, startedAt: new Date() })
+      .where(and(inChat, eq(heartbeatRuns.id, m1Run!.id))).returning();
+    await prepareConversationTurn(db, startedM1!);
+    // This run answers M1 only, and ends.
+    const m1Turn = "m1-turn", m1SourceEventId = `${m1Run!.id}:final`;
+    const [m1Reply] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: m1Run!.id,
+      body: "M1: answered.", createdAt: new Date() }).returning();
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId: m1Run!.id, agentId, seq: 1, eventType: "turn.started", payload: { prpEvent: { turnId: m1Turn } } },
+      { companyId, runId: m1Run!.id, agentId, seq: 3, eventType: "item.completed", sourceEventId: m1SourceEventId,
+        payload: { prpEvent: { turnId: m1Turn, itemId: `${m1Turn}:final`, payload: { kind: "agentMessage", channel: "final", text: m1Reply!.body, answers: [m1Id] } } } },
+    ]);
+    await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: m1Reply!.id, sourceEventId: m1SourceEventId } },
+      status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, m1Run!.id));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId: issue!.id, runId: m1Run!.id, phase: "committed" }).onConflictDoNothing();
+    await release({ companyId, runId: m1Run!.id, now: new Date(), suppressImmediateRecovery: true });
+    const m2Owed = (await unansweredHandedInputs(db, companyId, issue!.id, [m2Id])).includes(m2Id);
+    const m2Deliveries = await deliveries(m2Id);
+    expect({ owed: m2Owed, wakes: m2Deliveries.active, owners: owners(m2Deliveries) },
+      "the second carried opening M2 is still owed with exactly one queued wake").toEqual({ owed: true, wakes: 1, owners: 1 });
+  }, 60_000);
+
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
     const f = await ended({ status: "succeeded", reply: "before_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });

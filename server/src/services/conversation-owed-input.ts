@@ -201,9 +201,9 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
     createdAt: new Date(row.input.createdAt), deliveryOwner: row.deliveryOwner || row.input.awaitingFirstWake }]] : []));
 }
 
-/** A first-turn steer may leave its own opening unanswered. Use the same per-message
+/** A first-turn steer may leave its own opening or any carried opening unanswered. Use the same per-message
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
-export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
+export async function unansweredSteeredOpenings(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
     commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
     carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'` })
@@ -220,14 +220,19 @@ export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
           and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
-  if (!row?.userId) return null;
+  if (!row?.userId) return [];
   const carried = Array.isArray(row.carried) ? row.carried.filter((id): id is string => typeof id === "string") : [];
   const candidates = [row.commentId, ...carried].filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  const openings: Array<{ issueId: string; userId: string; commentId: string }> = [];
   for (const commentId of [...new Set(candidates)]) {
     const owed = await conversationOwedInputs(db, companyId, [row.issueId], undefined, commentId);
-    if (owed.has(row.issueId)) return { issueId: row.issueId, userId: row.userId, commentId };
+    if (owed.has(row.issueId)) openings.push({ issueId: row.issueId, userId: row.userId, commentId });
   }
-  return null;
+  return openings;
+}
+
+export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
+  return (await unansweredSteeredOpenings(db, companyId, runId))[0] ?? null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {

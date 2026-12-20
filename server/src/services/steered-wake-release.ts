@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { queuedCommentIdsFromWakePayload, returnedWakeCardClose, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
-import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpening } from "./conversation-owed-input.js";
+import { inSavedOrder, unansweredHandedInputs, unansweredSteeredOpenings } from "./conversation-owed-input.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
 
@@ -393,16 +393,19 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     // While the turn's own card still waits (ownCardTakingUpSql), the opening waits on it instead: no run starts before the
     // person answers, the answer's wake carries the turn on, and the opening comes back once if that card closes unanswered
     // (restoreHeldOnClosedCards).
-    const opening = await unansweredSteeredOpening(tx, input.companyId, run.id);
-    if (opening && !released[opening.commentId] && !holds[opening.commentId]) {
+    const openings = await unansweredSteeredOpenings(tx, input.companyId, run.id);
+    for (const [index, opening] of openings.entries()) {
+      if (released[opening.commentId] || holds[opening.commentId]) continue;
       const card = await ownCardTakingUp(tx, input.companyId, run.id, opening.commentId, "pending");
       if (card) {
         holds[opening.commentId] = { cardId: card.id, covers: card.covers, issueId: opening.issueId, generation, at: now.toISOString(),
           opening: { userId: opening.userId } };
         held = true;
       } else {
+        // Each owed opening gets its own successor. Stagger requestedAt by its
+        // position so the wake queue promotes them in the turn's carried order.
         const wakeId = await releaseOpening(tx, { companyId: input.companyId, agentId: run.agentId, runId: run.id,
-          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now });
+          issueId: opening.issueId, commentId: opening.commentId, userId: opening.userId, now: new Date(now.getTime() + index) });
         released[opening.commentId] = { wakeId, at: now.toISOString() };
         done.push(opening.commentId);
       }
