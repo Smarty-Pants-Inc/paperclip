@@ -22,7 +22,8 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
   child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut: false, pid: child.pid ?? null, startedAt: null }));
 });
 
-realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "different lease", "reassigned", "unreadable binding", "persistence failure", "expiry"] as const)(
+realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "different lease", "reassigned", "unreadable binding",
+  "refused exit", "changed exit", "verified exit", "persistence failure", "expiry"] as const)(
   "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
@@ -33,6 +34,11 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
   const runId = randomUUID();
   let core!: DurablePrpControlPlane;
   let inspections = 0, bindingReads = 0;
+  const exitProbe = scenario === "refused exit" || scenario === "changed exit" || scenario === "verified exit";
+  let exitReported = false, restartAttempts = 0;
+  let refused!: () => void, restarted!: () => void;
+  const refusal = new Promise<void>(resolve => { refused = resolve; });
+  const restart = new Promise<void>(resolve => { restarted = resolve; });
   let before: unknown, outcome: unknown;
   const trace = process.env.PAPERCLIP_TEST_MONITOR_TRACE === "1";
   // Export only this synthetic turn's events and result. The journal header contains lease credentials.
@@ -52,7 +58,10 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
   const freshRead = new Promise<void>(resolve => { reverified = resolve; });
   server.on("upgrade", (request, socket, head) => {
     if (offline) { socket.destroy(); return; }
-    if (lost) reconnects++;
+    if (lost) {
+      reconnects++;
+      if (scenario === "refused exit") socket.once("close", () => { if (bindingReads) refused(); });
+    }
     core.handleUpgrade(request, socket, "/runner", head);
   });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
@@ -71,7 +80,8 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
     async readRunnerProviderLeaseId() {
       bindingReads++;
       if (scenario === "unreadable binding") throw new Error("Host unavailable");
-      return scenario === "reassigned" && nextWindow ? "replacement" : "box";
+      return nextWindow && (scenario === "reassigned" || scenario === "refused exit" || scenario === "changed exit")
+        ? "replacement" : "box";
     },
   } as const;
   const launch = createRemoteRunnerProcessLauncher({
@@ -92,6 +102,13 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
         // window have the remaining budget, not the full per-command allowance.
         if (sawTail && request.timeoutMs === 10_000) {
           nextWindow = true;
+          if (exitProbe) {
+            // Hold this in-flight reply across a rejected real reconnect, or let it arrive first.
+            // A negative PID read from another allocation says nothing about the original PID.
+            if (scenario === "refused exit") { offline = false; await refusal; }
+            exitReported = true;
+            return { ...result, exitCode: 45 };
+          }
           if (scenario !== "expiry" && scenario !== "persistence failure") {
             offline = false;
             if (scenario === "pending probe") await lateRead;
@@ -111,7 +128,15 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
   let handle: ReturnType<typeof launch> | undefined;
   const bundle = createRunnerdCodexTransport({ runnerBinary, runnerStateDirectory: stateDirectory, stateDirectory: root,
     codexCommand: fakeCodexAppServer, codexArgs: ["--state-file", join(root, "provider.json"), "--emit-tool-call", "--call-log", join(root, "calls.log")],
-    runnerProcessLauncher: spec => handle = launch(spec), runnerReconnectGraceMs: 120_000, runnerProcessReconnectGraceMs: null,
+    runnerProcessLauncher: spec => {
+      if (exitProbe && handle) {
+        // Count entry to the real transport's restart path without starting a duplicate process.
+        restartAttempts++;
+        restarted();
+        throw new Error("Test stopped the replacement launch");
+      }
+      return handle = launch(spec);
+    }, runnerReconnectGraceMs: 120_000, runnerProcessReconnectGraceMs: null,
     prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId, normalizedSessionId: "monitor-session",
       turnId: "monitor-turn", itemId: "monitor-item" },
     onAccountingEvent: async event => {
@@ -156,6 +181,24 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
       outcome = { failure: error.message };
       throw error;
     });
+    if (exitProbe) {
+      const result = await Promise.race([observed, restart.then(() => "restart requested" as const)])
+        .catch(error => error as Error);
+      outcome = result instanceof Error ? { failure: result.message } : result;
+      expect(exitReported).toBe(true);
+      if (scenario === "verified exit") {
+        expect(result).toBe("restart requested");
+        expect([handle!.isExitConfirmed?.(), restartAttempts]).toEqual([true, 1]);
+      } else {
+        expect([handle!.isExitConfirmed?.(), restartAttempts]).toEqual([false, 0]);
+        expect(result).toMatchObject({ message: expect.stringContaining("runner_process_termination_unconfirmed"),
+          cause: { code: "runner_remote_process_identity_unavailable", remoteRunnerRecovery: { stage: "process_verification" } } });
+      }
+      if (scenario !== "verified exit") expect(bindingReads).toBeGreaterThan(0);
+      expect([launches, tools, core.activeRunnerConnectionCount()]).toEqual([1, 1, 0]);
+      expect(await readFile(join(root, "calls.log"), "utf8")).not.toContain("tool-response:");
+      return;
+    }
     if (scenario !== "reconnect" && scenario !== "unknown" && scenario !== "pending probe") {
       let guard: ReturnType<typeof setTimeout> | undefined;
       try {
@@ -199,14 +242,15 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
     try {
       if (trace && before) await writeFile(join(tmpdir(), `${runnerInstanceId}.json`), JSON.stringify({
         runId, runnerInstanceId, scenario, pid: handle?.child.pid, providerPid: bundle.evidence().codexPid,
-        launches, tools, lost, reconnects, inspections, bindingReads, authenticatedDuringProbe, elapsedMs: Date.now() - disconnectedAt,
+        launches, tools, lost, reconnects, inspections, bindingReads, authenticatedDuringProbe, exitReported,
+        exitConfirmed: handle?.isExitConfirmed?.(), restartAttempts, elapsedMs: Date.now() - disconnectedAt,
         calls: await readFile(join(root, "calls.log"), "utf8"), before, after: await readBack(), outcome,
       }), { mode: 0o600, flag: "wx" });
     } finally {
       releaseLateRead();
       offline = false;
       await bundle.transport.close().catch(() => undefined);
-      if (handle && !handle.isExitConfirmed?.()) handle.child.kill("SIGKILL");
+      if (handle && (exitReported || !handle.isExitConfirmed?.())) handle.child.kill("SIGKILL");
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await rm(root, { recursive: true, force: true });
