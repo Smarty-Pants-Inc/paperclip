@@ -1,4 +1,5 @@
 import { issueService } from "../issues.js";
+import { SYSTEM_READER } from "../source-trust.js";
 import { nativeResponsePresentationWork } from "./native-response-presentation-work.js";
 import { DELETED_TEXT } from "../tool-access/connections/content-cleaning.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -588,7 +589,7 @@ describe("PaperclipControlPlanePort conformance", () => {
         authorType: "agent", authorAgentId: agentId, createdByRunId: id, createdAt: previousAt });
       else markerRun = run!;
     }
-    const thread = await issueService(db).listComments(issueId, { companyId, order: "asc" });
+    const thread = await issueService(db).listComments(issueId, { companyId, order: "asc" }, SYSTEM_READER);
     const [storedMarker] = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
       sql`${issueComments.metadata}->>'sourceRunId' = ${runId}`));
     const marker = thread.find(comment => comment.id === storedMarker?.id)!;

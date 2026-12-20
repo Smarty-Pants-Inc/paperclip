@@ -44,6 +44,7 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
+import { SYSTEM_READER } from "./source-trust.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
@@ -2786,7 +2787,7 @@ export function buildHostServices(
         if (!inCompany(issue, companyId)) return [];
         // Comment visibility follows the ACL of the issue they were posted on.
         if (!(await pluginCanReadIssue(issue))) return [];
-        return (await issues.listComments(params.issueId)) as IssueComment[];
+        return (await issues.listComments(params.issueId, undefined, SYSTEM_READER)) as IssueComment[];
       },
       async createComment(params) {
         const companyId = ensureCompanyId(params.companyId);

@@ -36,6 +36,7 @@ import { companySearchService } from "../services/company-search.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat.js";
 import { issueReferenceService } from "../services/issue-references.js";
 import { issueService } from "../services/issues.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import type { StorageService } from "../storage/types.js";
 
 const externalTestDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -193,7 +194,7 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
 
     const comments = await issueService(db).listComments(issueId, {
       order: "asc",
-    });
+    }, SYSTEM_READER);
     expect(comments).toHaveLength(1);
     expect(comments[0]).toMatchObject({
       id: commentId,
@@ -205,7 +206,7 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
       deletedByUserId: "board-user-1",
     });
 
-    const exactComment = await issueService(db).getComment(commentId);
+    const exactComment = await issueService(db).getComment(commentId, SYSTEM_READER);
     expect(exactComment?.body).toBe("");
     expect(exactComment?.metadata).toBeNull();
 
@@ -541,7 +542,7 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
     });
     const shortPrefix = commentId.slice(0, 8);
 
-    await expect(issueService(db).getComment(shortPrefix)).resolves.toBeNull();
+    await expect(issueService(db).getComment(shortPrefix, SYSTEM_READER)).resolves.toBeNull();
 
     const app = createApp(companyId);
     const read = await request(app).get(
@@ -563,7 +564,7 @@ describeEmbeddedPostgres("deleted issue comment redaction", () => {
     );
     expect(heartbeatContext.body.wakeComment).toBeNull();
 
-    const exact = await issueService(db).getComment(commentId.toUpperCase());
+    const exact = await issueService(db).getComment(commentId.toUpperCase(), SYSTEM_READER);
     expect(exact?.id).toBe(commentId);
   });
 

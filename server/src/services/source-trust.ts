@@ -30,6 +30,23 @@ export function isLowTrustQuarantined(sourceTrust: SourceTrustMetadata | null | 
   return sourceTrust?.preset === LOW_TRUST_REVIEW_PRESET && sourceTrust.disposition === "quarantined";
 }
 
+export type SourceTrustCommentShape = {
+  body: string;
+  presentation?: unknown;
+  metadata?: unknown;
+  actorProfile?: unknown;
+  kvLabels?: unknown;
+  schemaBlocks?: unknown;
+  sourceTrust?: SourceTrustMetadata | null;
+};
+
+export type SourceTrustDocumentShape = {
+  body?: string | null;
+  title?: string | null;
+  changeSummary?: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
+};
+
 export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | null; sourceTrust?: SourceTrustMetadata | null }>(
   value: T,
 ): T {
@@ -40,22 +57,75 @@ export function redactQuarantinedBodyForHigherTrust<T extends { body?: string | 
   } as T;
 }
 
-export function sanitizeQuarantinedCommentForHigherTrust<
-  T extends {
-    body: string;
-    presentation?: unknown;
-    metadata?: unknown;
-    sourceTrust?: SourceTrustMetadata | null;
-  },
->(comment: T): T {
+/** Shape projection for a comment returned to a reader that may not see quarantined low-trust output raw. */
+export function redactComment<T extends SourceTrustCommentShape>(comment: T): T {
   if (!isLowTrustQuarantined(comment.sourceTrust)) return comment;
   return {
     ...comment,
     body: LOW_TRUST_QUARANTINED_BODY,
     presentation: null,
     metadata: null,
-  };
+    actorProfile: null,
+    kvLabels: {},
+    schemaBlocks: [],
+  } as T;
 }
+
+/** Shape projection for a document returned to a reader that may not see quarantined low-trust output raw. */
+export function redactDocument<T extends SourceTrustDocumentShape>(document: T): T {
+  if (!isLowTrustQuarantined(document.sourceTrust)) return document;
+  return {
+    ...document,
+    body: LOW_TRUST_QUARANTINED_BODY,
+    title: null,
+    changeSummary: null,
+  } as T;
+}
+
+export function sanitizeQuarantinedCommentForHigherTrust<
+  T extends SourceTrustCommentShape,
+>(comment: T): T {
+  return redactComment(comment);
+}
+
+export type SourceTrustReaderMode = "raw" | "redact";
+
+export interface SourceTrustReader {
+  readonly mode: SourceTrustReaderMode;
+  readonly allowsRaw: boolean;
+}
+
+export const RAW_READER: SourceTrustReader = Object.freeze({
+  mode: "raw",
+  allowsRaw: true,
+});
+
+export const REDACT_READER: SourceTrustReader = Object.freeze({
+  mode: "redact",
+  allowsRaw: false,
+});
+
+/** Internal system reads that legitimately need raw comment/document shapes. */
+export const SYSTEM_READER: SourceTrustReader = RAW_READER;
+
+/**
+ * Builds the single actor-aware read policy for quarantined low-trust output.
+ * Board/user actors and a positively established low-trust reader of its own
+ * boundary see raw output; every other agent reader -- including an
+ * unverifiable or mismatched run -- fails closed to redaction.
+ */
+export async function buildSourceTrustReader(input: {
+  db: Db;
+  issue: SourceTrustIssueContext;
+  actor: SourceTrustActor;
+}): Promise<SourceTrustReader> {
+  if (input.actor.actorType !== "agent") return RAW_READER;
+  if (!input.actor.agentId) return REDACT_READER;
+  const resolved = await resolveActorSourceTrustStateForIssue(input);
+  return resolved.kind === "low_trust_review" ? RAW_READER : REDACT_READER;
+}
+
+export const sourceTrustReaderForIssue = buildSourceTrustReader;
 
 export function buildLowTrustSourceTrust(input: {
   issueId: string;

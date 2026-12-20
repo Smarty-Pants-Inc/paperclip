@@ -455,10 +455,13 @@ import { buildExecutionWorkspaceAdapterConfig, parseProjectExecutionWorkspacePol
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import {
   buildPromotedSourceTrust,
+  buildSourceTrustReader,
   isLowTrustQuarantined,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
+  type SourceTrustIssueContext,
+  type SourceTrustReader,
 } from "../services/source-trust.js";
 import {
   LOW_TRUST_ISSUE_ANCESTRY_MAX_DEPTH,
@@ -3845,6 +3848,16 @@ export function issueRoutes(
   subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
+  async function sourceTrustReaderForRequest(
+    req: Request,
+    issue: SourceTrustIssueContext,
+  ): Promise<SourceTrustReader> {
+    return buildSourceTrustReader({
+      db,
+      issue,
+      actor: getActorInfo(req),
+    });
+  }
   const attentionVisibility = issueAttentionVisibilityService(db);
   const runRedactions = createRunSecretRedactionRegistry(db);
   const access = accessService(db);
@@ -9000,9 +9013,10 @@ export function issueRoutes(
   async function readChatBootstrapPayload(req: Request, issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>) {
     const viewerUserId = req.actor.type === "board" ? getActorInfo(req).actorId : null;
     const presencePromise = issueRunPresence.presenceForIssue(issue);
+    const sourceTrustReader = await sourceTrustReaderForRequest(req, issue);
     const [issueCore, recentCommentsAndFacts, recentActivity, recentRuns, interactions, attachments, presence] = await Promise.all([
       readIssueCore(req, issue),
-      readRecentComments(issue).then(async (recentComments) => ({
+      readRecentComments(issue, sourceTrustReader).then(async (recentComments) => ({
         recentComments,
         // `/activity?view=comment-inputs` for the saved recent comments, as the chat requests them.
         commentInputFacts: await activitySvc.inputFactsForIssue(
@@ -10210,6 +10224,7 @@ export function issueRoutes(
     const currentExecutionWorkspacePromise = issue.executionWorkspaceId
       ? executionWorkspacesSvc.getStoredById(issue.companyId, issue.executionWorkspaceId, { includeRuntimeServices: true })
       : Promise.resolve(null);
+    const commentReader = await sourceTrustReaderForRequest(req, issue);
     const [
       { project, goal },
       ancestors,
@@ -10228,7 +10243,7 @@ export function issueRoutes(
       resolveIssueProjectAndGoal(issue),
       svc.getAncestors(issue.id),
       svc.getCommentCursor(issue.id),
-      wakeCommentId ? svc.getComment(wakeCommentId) : null,
+      wakeCommentId ? svc.getComment(wakeCommentId, commentReader) : null,
       svc.getRelationSummaries(issue.id),
       svc
         .listBlockerAttention(issue.companyId, [issue])
@@ -18969,8 +18984,8 @@ export function issueRoutes(
     companyId: string;
     description?: string | null;
     conversationAgentId?: string | null;
-  }) {
-    const window = await svc.listRecentCommentWindow(issue);
+  }, reader: SourceTrustReader) {
+    const window = await svc.listRecentCommentWindow(issue, reader);
     const comments = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, window.comments);
     if (window.conversation) {
       return runRedactions.redactForIssue(issue.companyId, issue.id, {
@@ -18990,7 +19005,8 @@ export function issueRoutes(
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    const reader = await sourceTrustReaderForRequest(req, issue);
+    res.json(await readRecentComments(issue, reader));
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -19023,12 +19039,13 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
+    const reader = await sourceTrustReaderForRequest(req, issue);
     const comments = await svc.listComments(issue.id, {
       companyId: issue.companyId,
       afterCommentId,
       order,
       limit,
-    });
+    }, reader);
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id,
         await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, comments)),
@@ -19554,7 +19571,8 @@ export function issueRoutes(
         const issue = await getAccessibleResource(req, res, svc.getById(req.params.id as string), "Issue not found");
         if (!issue) return;
         if (!(await assertIssueReadAllowed(req, res, issue))) return;
-        const comment = await svc.getComment(req.params.commentId as string);
+        const reader = await sourceTrustReaderForRequest(req, issue);
+        const comment = await svc.getComment(req.params.commentId as string, reader);
         if (!comment || comment.issueId !== issue.id) {
           res.status(404).json({ error: "Comment not found" });
           return;
@@ -20883,7 +20901,8 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const comment = await svc.getComment(commentId);
+    const reader = await sourceTrustReaderForRequest(req, issue);
+    const comment = await svc.getComment(commentId, reader);
     if (!comment || comment.issueId !== id) {
       res.status(404).json({ error: "Comment not found" });
       return;
@@ -20906,7 +20925,8 @@ export function issueRoutes(
     if (!issue) return;
     if (!(await assertAgentIssueMutationAllowed(req, res, issue))) return;
 
-    const comment = await svc.getComment(commentId);
+    const reader = await sourceTrustReaderForRequest(req, issue);
+    const comment = await svc.getComment(commentId, reader);
     if (!comment || comment.issueId !== id) {
       res.status(404).json({ error: "Comment not found" });
       return;

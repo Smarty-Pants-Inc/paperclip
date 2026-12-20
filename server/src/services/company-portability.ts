@@ -1,4 +1,5 @@
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
+import { SYSTEM_READER } from "./source-trust.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyAttentionRetentionWork } from "./retention-work-notifications.js";
@@ -4457,7 +4458,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         EXPORT_ISSUE_READ_CONCURRENCY,
         async (issue) => {
           const [comments, relationSummaries, issueDocumentRows, workProductRows, attachmentRows] = await Promise.all([
-            issuesSvc.listComments(issue.id, { order: "asc" }),
+            issuesSvc.listComments(issue.id, { order: "asc" }, SYSTEM_READER),
             issuesSvc.getRelationSummaries(issue.id),
             documentsSvc.listIssueDocuments(issue.id, { includeSystem: true }),
             workProductsSvc.listForIssue(issue.id),

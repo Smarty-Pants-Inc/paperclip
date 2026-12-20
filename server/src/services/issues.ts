@@ -67,7 +67,7 @@ import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { redactComment, resolveActorSourceTrustForIssue, type SourceTrustReader } from "./source-trust.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
 import { loadRunBoundIssue } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
@@ -6985,7 +6985,10 @@ export function issueService(db: Db) {
     return enriched;
   }
 
-  async function enrichIssueComments(rows: Array<Parameters<typeof omitAbsentStoppedFinalReceipt>[0]>) {
+  async function enrichIssueComments(
+    rows: Array<Parameters<typeof omitAbsentStoppedFinalReceipt>[0]>,
+    reader: SourceTrustReader,
+  ) {
     if (rows.length === 0) return [];
     const [{ censorUsernameInLogs }, projectedComments] = await Promise.all([
       instanceSettings.getGeneral(),
@@ -6995,9 +6998,10 @@ export function issueService(db: Db) {
       await enrichCommentsWithDerivedAgentAttribution(projectedComments);
     const enrichedComments =
       await enrichCommentsWithFastResponseSource(attributedComments);
-    return enrichedComments.map((comment) =>
-      redactIssueComment(comment, censorUsernameInLogs),
-    );
+    return enrichedComments.map((comment) => {
+      const redacted = redactIssueComment(comment, censorUsernameInLogs);
+      return reader.allowsRaw ? redacted : redactComment(redacted);
+    });
   }
 
   async function projectHistoricalRunComments<
@@ -13947,13 +13951,14 @@ export function issueService(db: Db) {
 
     listComments: async (
       issueId: string,
-      opts?: {
+      opts: {
         afterCommentId?: string | null;
         order?: "asc" | "desc";
         limit?: number | null;
         humanOnly?: boolean;
         companyId?: string;
-      },
+      } | undefined,
+      reader: SourceTrustReader,
     ) => {
       const order = opts?.order === "asc" ? "asc" : "desc";
       const afterCommentId = opts?.afterCommentId?.trim() || null;
@@ -14021,7 +14026,7 @@ export function issueService(db: Db) {
         );
 
       const comments = limit ? await query.limit(limit) : await query;
-      return enrichIssueComments(comments);
+      return enrichIssueComments(comments, reader);
     },
 
     /**
@@ -14034,7 +14039,7 @@ export function issueService(db: Db) {
       companyId: string;
       description?: string | null;
       conversationAgentId?: string | null;
-    }) => {
+    }, reader: SourceTrustReader) => {
       const baseCondition = and(
         eq(issueComments.issueId, issue.id),
         eq(issueComments.companyId, issue.companyId),
@@ -14046,7 +14051,7 @@ export function issueService(db: Db) {
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           .limit(21);
-        const comments = await enrichIssueComments(recent.slice(0, 20));
+        const comments = await enrichIssueComments(recent.slice(0, 20), reader);
         return {
           conversation: true as const,
           comments,
@@ -14090,7 +14095,7 @@ export function issueService(db: Db) {
           [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
-      const comments = await enrichIssueComments(dedupedRaw);
+      const comments = await enrichIssueComments(dedupedRaw, reader);
       const included = new Set(comments.map((comment) => comment.id));
       return {
         conversation: false as const,
@@ -14128,7 +14133,7 @@ export function issueService(db: Db) {
       };
     },
 
-    getComment: async (commentId: string) => {
+    getComment: async (commentId: string, reader: SourceTrustReader) => {
       if (!CANONICAL_UUID_PATTERN.test(commentId)) return null;
       const { censorUsernameInLogs } = await instanceSettings.getGeneral();
       const comment = await db
@@ -14144,10 +14149,11 @@ export function issueService(db: Db) {
       const [enrichedComment] = await enrichCommentsWithFastResponseSource([
         attributedComment ?? projectedComment ?? comment,
       ]);
-      return redactIssueComment(
+      const redacted = redactIssueComment(
         enrichedComment ?? attributedComment ?? projectedComment ?? comment,
         censorUsernameInLogs,
       );
+      return reader.allowsRaw ? redacted : redactComment(redacted);
     },
 
     removeComment: async (commentId: string, actorAgentId?: string | null) => {

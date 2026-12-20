@@ -53,7 +53,7 @@ import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
-import { buildLowTrustSourceTrust, isLowTrustQuarantined, isPositivelyLowTrustReaderForIssue, LOW_TRUST_QUARANTINED_BODY, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import { buildLowTrustSourceTrust, buildSourceTrustReader, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, redactComment, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, type SourceTrustReader } from "../source-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
@@ -1235,7 +1235,7 @@ export class PaperclipRunnerToolAuthority {
         return result;
       }
       case "get_task_history": {
-        const readerIsLowTrust = await this.#isLowTrustReader(context.issue);
+        const historyReader = await this.#sourceTrustReader(context.issue);
         const limit = boundedLimit(input.limit);
         const comments = await this.db.select({
           id: issueComments.id,
@@ -1267,10 +1267,10 @@ export class PaperclipRunnerToolAuthority {
         // before reversing into chronological order.
         const historyBlocksBudget = createSchemaBlocksResponseBudget();
         const projectedNewestFirst = comments.map(({ updatedAt: _updatedAt, ...comment }) => {
-          const redactQuarantined = !readerIsLowTrust && isLowTrustQuarantined(comment.sourceTrust);
-          const visible = redactQuarantined ? sanitizeQuarantinedCommentForHigherTrust(comment) : comment;
+          const redactQuarantined = !historyReader.allowsRaw && isLowTrustQuarantined(comment.sourceTrust);
+          const visible = redactQuarantined ? redactComment(comment) : comment;
           const projectedBlocks = redactQuarantined
-            ? { schemaBlocks: [] }
+            ? {}
             : projectBoundedSchemaBlocks(visible.schemaBlocks, {
                 responseBudget: historyBlocksBudget,
                 fullReadHint: `Use call_api with GET /api/issues/${this.binding.issueId}/comments to read all saved schemaBlocks.`,
@@ -1278,8 +1278,6 @@ export class PaperclipRunnerToolAuthority {
           return {
             ...visible,
             body: fastResponseHistoryBody(visible),
-            actorProfile: redactQuarantined ? null : (visible.actorProfile ?? null),
-            kvLabels: redactQuarantined ? {} : (visible.kvLabels ?? {}),
             ...projectedBlocks,
           };
         });
@@ -3462,12 +3460,16 @@ export class PaperclipRunnerToolAuthority {
     return result;
   }
 
-  async #isLowTrustReader(issue: typeof issues.$inferSelect): Promise<boolean> {
-    return isPositivelyLowTrustReaderForIssue({
+  async #sourceTrustReader(issue: typeof issues.$inferSelect): Promise<SourceTrustReader> {
+    return buildSourceTrustReader({
       db: this.db,
       issue,
       actor: { actorType: "agent", actorId: this.binding.agentId, agentId: this.binding.agentId, runId: this.binding.runId },
     });
+  }
+
+  async #isLowTrustReader(issue: typeof issues.$inferSelect): Promise<boolean> {
+    return (await this.#sourceTrustReader(issue)).allowsRaw;
   }
 
   async #visibleMuseDocuments(issue: typeof issues.$inferSelect, documents: NativeIssueDocument[]) {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { SYSTEM_READER } from "../services/source-trust.js";
 import { asc, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { sql } from "drizzle-orm";
@@ -2798,7 +2799,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       afterCommentId: anchorCommentId,
       order: "desc",
       limit: 50,
-    });
+    }, SYSTEM_READER);
 
     expect(comments.map((comment) => comment.id)).toEqual([firstCommentId]);
   });
@@ -2851,7 +2852,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       afterCommentId: anchorCommentId,
       order: "asc",
       limit: 50,
-    });
+    }, SYSTEM_READER);
 
     expect(comments.map((comment) => comment.id)).toEqual([latestCommentId]);
   });
@@ -2884,7 +2885,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
       afterCommentId: commentId.slice(0, 8),
       order: "asc",
       limit: 50,
-    });
+    }, SYSTEM_READER);
 
     expect(comments).toEqual([]);
   });
@@ -2930,7 +2931,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     const comments = await svc.listComments(issueId, {
       order: "desc",
       limit: 50,
-    });
+    }, SYSTEM_READER);
 
     expect(comments.map((comment) => comment.id)).toEqual([commentId]);
     expect(comments[0]?.body).toBe("Comment should be visible");
@@ -2980,7 +2981,7 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     const comments = await svc.listComments(issueId, {
       order: "desc",
       limit: 50,
-    });
+    }, SYSTEM_READER);
 
     expect(comments.map((comment) => comment.id)).toEqual([commentId]);
     expect(comments[0]?.body).toBe("Comment should still be visible");

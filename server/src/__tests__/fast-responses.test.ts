@@ -49,7 +49,7 @@ import {
 import { responsibilitySummaryModelGenerator } from "../services/responsibility-summary-generator.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { settleConversationTurn } from "../services/agent-conversations.js";
-import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
+import { buildLowTrustSourceTrust, LOW_TRUST_QUARANTINED_BODY, SYSTEM_READER } from "../services/source-trust.js";
 import { deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { withAccountingTransaction } from "../services/accounting-transaction.js";
 import { deleteAgentDependencies } from "../services/agent-deletion.js";
@@ -1742,13 +1742,13 @@ describe("fast response accepted turns", () => {
 
     const { issueService } = await import("../services/issues.js");
     const issuesSvc = issueService(db);
-    const listed = await issuesSvc.listComments(f.issueId, { companyId: f.companyId, order: "asc" });
+    const listed = await issuesSvc.listComments(f.issueId, { companyId: f.companyId, order: "asc" }, SYSTEM_READER);
     const listedReceipt = listed.find((comment) => comment.id === receipt!.id);
     const listedUser = listed.find((comment) => comment.id === f.comment.id);
     expect(listedReceipt?.fastResponseSourceCommentId).toBe(f.comment.id);
     expect(listedUser?.fastResponseSourceCommentId).toBeUndefined();
 
-    const fetched = await issuesSvc.getComment(receipt!.id);
+    const fetched = await issuesSvc.getComment(receipt!.id, SYSTEM_READER);
     expect(fetched?.fastResponseSourceCommentId).toBe(f.comment.id);
   });
 

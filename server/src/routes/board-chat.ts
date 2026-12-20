@@ -9,6 +9,7 @@ import type { Db } from "@paperclipai/db";
 import type { DeploymentMode } from "@paperclipai/shared";
 import { instanceSettingsService, issueService } from "../services/index.js";
 import { assertCompanyAccess, getActorInfo } from "./authz.js";
+import { buildSourceTrustReader } from "../services/source-trust.js";
 
 /**
  * Strip structured action signals (`%%ACTIONS%%{...}%%/ACTIONS%%`) from a
@@ -196,7 +197,15 @@ export function boardChatRoutes(
 
 
     // Build conversation history from recent comments (oldest first).
-    const comments = await issueSvc.listComments(resolvedIssueId, { order: "asc" });
+    const issueForRead = await issueSvc.getById(resolvedIssueId);
+    const commentReader = issueForRead
+      ? await buildSourceTrustReader({ db, issue: issueForRead, actor })
+      : await buildSourceTrustReader({
+          db,
+          issue: { id: resolvedIssueId, companyId },
+          actor,
+        });
+    const comments = await issueSvc.listComments(resolvedIssueId, { order: "asc" }, commentReader);
     const recent = comments.slice(-20);
     const history = recent
       .map((c) => serializeTurn(isConciergeReply(c) ? "assistant" : "user", fastResponseHistoryBody(c)))
