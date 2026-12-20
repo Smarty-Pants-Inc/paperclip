@@ -91,6 +91,9 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
       .orderBy(agents.name, userCompanyPreferences.userId);
     const visible: Array<{ userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }> = [];
     for (const row of rows) {
+      // The person's own choice (PUT .../primary-agent/me/listing): a primary agent they took off the list is shown to
+      // nobody else. Read per person, like the read check below; it changes no ownership, conversation or message.
+      if (!(await svc.get(companyId, row.userId)).listed) continue;
       const decision = await access.decide({ actor: req.actor, action: "agent:read",
         resource: { type: "agent", companyId, agentId: row.agentId } });
       if (!decision.allowed) continue;
