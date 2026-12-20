@@ -23,7 +23,7 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
 });
 
 realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "different lease", "reassigned", "unreadable binding",
-  "refused exit", "changed exit", "verified exit", "persistence failure", "expiry"] as const)(
+  "refused exit", "changed exit", "missing exit", "verified exit", "persistence failure", "expiry"] as const)(
   "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
@@ -34,7 +34,7 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
   const runId = randomUUID();
   let core!: DurablePrpControlPlane;
   let inspections = 0, bindingReads = 0;
-  const exitProbe = scenario === "refused exit" || scenario === "changed exit" || scenario === "verified exit";
+  const exitProbe = scenario.endsWith(" exit");
   let exitReported = false, restartAttempts = 0;
   let refused!: () => void, restarted!: () => void;
   const refusal = new Promise<void>(resolve => { refused = resolve; });
@@ -80,8 +80,10 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
     async readRunnerProviderLeaseId() {
       bindingReads++;
       if (scenario === "unreadable binding") throw new Error("Host unavailable");
-      return nextWindow && (scenario === "reassigned" || scenario === "refused exit" || scenario === "changed exit")
-        ? "replacement" : "box";
+      if (scenario === "missing exit") return null;
+      // The first refusal stands even if a later read would see the original id again.
+      if (scenario === "refused exit") return bindingReads === 1 ? "replacement" : "box";
+      return nextWindow && (scenario === "reassigned" || scenario === "changed exit") ? "replacement" : "box";
     },
   } as const;
   const launch = createRemoteRunnerProcessLauncher({
@@ -192,9 +194,10 @@ realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "differ
       } else {
         expect([handle!.isExitConfirmed?.(), restartAttempts]).toEqual([false, 0]);
         expect(result).toMatchObject({ message: expect.stringContaining("runner_process_termination_unconfirmed"),
-          cause: { code: "runner_remote_process_identity_unavailable", remoteRunnerRecovery: { stage: "process_verification" } } });
+          cause: { code: "runner_remote_process_identity_unavailable",
+            remoteRunnerRecovery: { stage: "process_verification", reason: "probe_failed" } } });
       }
-      if (scenario !== "verified exit") expect(bindingReads).toBeGreaterThan(0);
+      if (scenario !== "verified exit") expect(bindingReads).toBe(1);
       expect([launches, tools, core.activeRunnerConnectionCount()]).toEqual([1, 1, 0]);
       expect(await readFile(join(root, "calls.log"), "utf8")).not.toContain("tool-response:");
       return;
