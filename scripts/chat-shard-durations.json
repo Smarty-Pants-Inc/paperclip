@@ -18,6 +18,7 @@
     "server/src/__tests__/chat-channels/github-retry-and-recovery.integration.test.ts": 67500,
     "server/src/__tests__/chat-channels/github-review-finding-threads.integration.test.ts": 57428,
     "server/src/__tests__/chat-channels/github-review-head-writes.fork.integration.test.ts": 3437,
+    "server/src/__tests__/chat-channels/github-review-labeled.fork.integration.test.ts": 32000,
     "server/src/__tests__/chat-channels/github-review-opening.fork.integration.test.ts": 25000,
     "server/src/__tests__/chat-channels/github-review-order.integration.test.ts": 191220,
     "server/src/__tests__/chat-channels/github-review-publications.fork-saved-instructions.integration.test.ts": 10000,
