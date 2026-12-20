@@ -54,16 +54,20 @@ const decodeRuns = (text: string) => text.replace(PERCENT_RUN, run => Buffer.fro
 const MAX_PERCENT_DEPTH = 4;
 
 /** Check the original and each decoded layer, both as a URL and as a form.
- * Unfold CR/LF at every layer: a line break can itself be percent-encoded.
+ * Unfold real and JSON-escaped CR/LF at every layer: a line break can itself
+ * be percent-encoded. We don't join values split by spaces.
  * Never serve a field that still needs decoding at the depth bound. */
 export function hasUnsafeView(text: string, matches: (view: string) => boolean): boolean {
-  if (!/[\r\n%+]/.test(text)) return matches(text);
+  if (!/[\r\n%+]|\\[rn]/.test(text)) return matches(text);
   let layer = new Set([text]);
   for (let depth = 0; layer.size; depth++) {
     const next = new Set<string>();
     for (const value of layer) {
       const unfolded = value.replace(/[\r\n]/g, "");
-      for (const view of unfolded === value ? [value] : [value, unfolded]) {
+      const views = unfolded === value ? [value] : [value, unfolded];
+      const joined = unfolded.replace(/\\[rn]/g, "");
+      if (joined !== unfolded) views.push(joined);
+      for (const view of views) {
         const form = view.replace(/\+/g, " ");
         if (matches(view) || (form !== view && matches(form))) return true;
         if (!/%[0-9a-fA-F]{2}/.test(view)) continue;
