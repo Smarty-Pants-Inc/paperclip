@@ -1,3 +1,4 @@
+import { refuseCapRetry } from "./cap-start.fork.js";
 import { notifyIssueAttentionRetentionWork } from "../retention-work-notifications.js";
 import { notifyScheduledRetryDispatch } from "../run-dispatch-notifications.js";
 import { randomUUID } from "node:crypto";
@@ -151,7 +152,7 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
       livenessContinuationInstruction: nativeResumeRefusedHint(reason),
     }),
   });
-  return { retryId, reason };
+  return retryId ? { retryId, reason } : null;
 }
 
 async function readLeaseResumeRefusal(input: NativeRetryTarget) {
@@ -170,6 +171,7 @@ async function materializeNativeFreshSessionRetry(input: NativeRetryTarget, lane
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
   )).for("update");
   if (!run || run.runtimeMode !== "native") throw new Error("native_capacity_retry_run_binding_mismatch");
+  if (await refuseCapRetry(input.tx, run)) return null;
   if (lane.refuseStopped && nativeRunHasStopRequest(run.resultJson)) throw new NativeStatusRaceError();
   // Share the predecessor claim with every other failure-retry lane.
   const [existing] = await input.tx.select().from(heartbeatRuns).where(and(

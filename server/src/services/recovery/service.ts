@@ -30,6 +30,7 @@ import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-u
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
+import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
 import { recoveryRunContextColumn, recoveryRunVersionColumn } from "./run-context-read.js";
 import { recoveryRunResultColumn } from "./run-result-read.js";
@@ -2317,6 +2318,7 @@ export function recoveryService(
             eq(heartbeatRuns.agentId, input.agentId),
           ),
         );
+      if (predecessor?.issueId === input.issueId && await refuseCapRetry(db, predecessor)) return null;
       if (
         predecessor &&
         ["failed", "timed_out", "interrupted", "cancelled"].includes(
@@ -3578,6 +3580,7 @@ export function recoveryService(
     const sourceRun = input.latestRun?.id ? await db.select()
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId)))
       .limit(1).then(rows => rows[0]) : null;
+    if (sourceRun?.issueId === input.issue.id && await refuseCapRetry(db, sourceRun)) return null;
     const timing = dispositionRepairDelayMs(input.attempt, input.fingerprint);
     const now = new Date();
     const retryAt = new Date(now.getTime() + timing.delayMs);
@@ -4510,6 +4513,15 @@ export function recoveryService(
       input.latestRun,
       input.recoveryCause,
     );
+    // The quota monitor creates a scheduled successor directly. Refuse it
+    // before the monitor's own hold replaces the original task action.
+    if (recoveryCause === "provider_quota" && input.latestRun) {
+      const [source] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        issueId: heartbeatRuns.issueId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.issue.companyId),
+        eq(heartbeatRuns.issueId, input.issue.id)));
+      if (source && await refuseCapRetry(tx as unknown as Db, source)) return null;
+    }
     const recoveryAction = await ensureSourceScopedStrandedRecoveryAction({
       issue: input.issue,
       previousStatus: input.previousStatus,

@@ -24,7 +24,7 @@ import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state
 import { deferredChatInputPredicate, resumeDeferredChatWake, unadmittedChatWakeupCondition } from "./durable-chat-wakeup.js";
 import { notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
-import { beforeCapTurn, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
+import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
 import { type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -396,6 +396,11 @@ function admitTaskRetry(input: TaskRetryRequest) {
     if (["done", "cancelled"].includes(issue.status) || !issue.assigneeAgentId || !latest || stoppingScheduled ||
         latest.agentId !== issue.assigneeAgentId || input.observedRunId !== latest.id) {
       return { requestId: null, accepted: false, stale: true, observedRunId: latest?.id ?? null, chatActionId: undefined };
+    }
+    // An automatic Retry acts on behalf of the user, but isn't a new
+    // request from that user. A direct click or comment still is.
+    if (input.initiatedBy && input.initiatedBy !== "person_comment" && await refuseCapRetry(db, latest)) {
+      return { requestId: null, accepted: false, stale: true, observedRunId: latest.id, chatActionId: undefined };
     }
     const provider = parseObject(parseObject(latest.runnerProfileJson?.nativeExecutionInput).provider);
     const startupModelRefused = issue.conversationAgentId === latest.agentId && latest.nativeIssueId === issue.id &&

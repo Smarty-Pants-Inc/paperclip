@@ -96,7 +96,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.js";
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
-import { beforeCapTurn, capStart } from "../native-runtime/cap-start.fork.js";
+import { beforeCapTurn, capStart, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
@@ -4675,6 +4675,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const [parent] = await tx
                 .select({
                   agentId: heartbeatRuns.agentId,
+                  id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, issueId: heartbeatRuns.issueId,
+                  scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
                   context: heartbeatRuns.contextSnapshot,
                 })
                 .from(heartbeatRuns)
@@ -4685,6 +4687,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   ),
                 )
                 .limit(1);
+              if (parent?.issueId === issueId && parent.agentId === agentId && await refuseCapRetry(tx as unknown as Db, parent))
+                return { kind: "skipped" as const };
               if (
                 parent &&
                 (parseObject(parent.context).issueId ??
@@ -5106,6 +5110,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
             ));
+            if (action.evidence.freshContinuation && reconciledRun?.issueId === issueId && reconciledRun.agentId === agentId &&
+                await refuseCapRetry(tx as unknown as Db, reconciledRun)) return { kind: "skipped" as const };
             if (decision.workspaceReconstruction) {
               await validateNativeWorkspaceReconstruction(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, runId: sourceRunId, actionId,
@@ -5236,6 +5242,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
               companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+            if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
               // Retry, which continues from the last saved state. A person's

@@ -6,6 +6,7 @@ import type { ActivityPublication } from "../activity-log.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
+import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
@@ -106,15 +107,18 @@ export async function withdrawCapForRetry(tx: Db, candidate: Run) {
 
 /** A terminal attempt that never reserved the turn cannot lend its cap
  * authority to a replacement, regardless of the scheduler's retry reason. */
-export async function refuseCapRetry(db: Db, candidate: Run) {
-  if (!beforeCapTurn(candidate) || !candidate.issueId) return false;
+export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">) {
+  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
       eq(heartbeatRuns.id, candidate.id))).for("update");
-    if (!run || !beforeCapTurn(run)) return false;
-    if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status)) return true;
+    if (!run || run.issueId !== issueId || !beforeCapTurn(run)) return false;
+    // A late disposition may still name this attempt after another run
+    // took over. It may not enqueue, but no longer owns a status change.
+    if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status) ||
+      await hasNewerIssueRun(tx as unknown as Db, { companyId: run.companyId, issueId, runId: run.id })) return true;
     const result = await capStart(tx as unknown as Db, run, "contention");
     if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));

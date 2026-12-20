@@ -22,6 +22,8 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
+import { refuseCapRetry } from "./cap-start.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { UNVERIFIED_PROVIDER_FAILURE } from "./native-terminal-hold.js";
 import { issueService } from "../issues.js";
@@ -727,6 +729,12 @@ export async function reconcileSafeNativeReplacements(
           current.attempt >= 3
         )
           return false;
+        if (await refuseCapRetry(tx as unknown as Db, run)) {
+          await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+          await tx.update(nativeRunFinalizations).set({ updatedAt: now, failureDetail: { ...current.failureDetail,
+            replacementDenied: CAP_START_REFUSED, nextAction: CAP_START_MESSAGE } }).where(eq(nativeRunFinalizations.runId, run.id));
+          return false;
+        }
         let historicalRun: typeof heartbeatRuns.$inferSelect | undefined;
         if (historicalListener || preClaim) {
           const [currentRun] = await tx.select().from(heartbeatRuns).where(and(

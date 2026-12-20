@@ -5,8 +5,6 @@ import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context
 import type { NativeRestartRecoveryClaim } from "../native-runtime/native-restart-recovery.js";
 import { isUserCommentContinuationReason } from "../explicit-native-continuation.js";
 import { requestTaskRetry } from "../task-retry.js";
-import { beforeCapTurn, refuseCapRetry } from "../native-runtime/cap-start.fork.js";
-import { CAP_START_REFUSED } from "../native-runtime/native-tool-call-limit.js";
 import { loadLatestAttemptRunIdsForIssues } from "../task-retry-eligibility.js";
 import { EXTERNAL_CHAT_MESSAGE_WAKE_REASON } from "../queued-comment-delivery.js";
 import { HttpError } from "../../errors.js";
@@ -253,12 +251,6 @@ export async function requestInterruptedNativeTurnRetry(db: Db, runId: string): 
       inArray(heartbeatRunEvents.eventType, [...TURN_STARTED_EVENTS, ...TURN_SETTLED_EVENTS]),
     )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
   const runnerExit = await provenRunnerExit(db, run);
-  // A system retry normally counts as work still owed. An unreserved cap
-  // was only an opportunity to start, never an instruction from the user.
-  if (beforeCapTurn(run)) {
-    if (runnerExit) await refuseCapRetry(db, run);
-    return { requested: false, reason: CAP_START_REFUSED };
-  }
   const unknownTurn = lastTurn && !isProvenTurnSettlement(lastTurn) ? lastTurn : null;
   if (unknownTurn && !runnerExit) return { requested: false, reason: "provider_turn_unsettled" };
   const [wake] = await db.select().from(agentWakeupRequests).where(and(

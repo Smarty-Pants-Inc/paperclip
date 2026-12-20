@@ -986,7 +986,7 @@ async function materializeDecisionEffect(input: {
         issueId: input.issue.id, runId: input.runId, agentId: effect.agentId,
       });
       return { effectKind: effect.kind, targetType: "heartbeat_run", targetId: retryId,
-        payload: { cause: effect.cause, summary: effect.summary } };
+        ...(!retryId ? { deliveryState: "skipped" as const } : {}), payload: { cause: effect.cause, summary: effect.summary } };
     }
     let retrySummary = effect.summary;
     let turnSubmitted = false;
