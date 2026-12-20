@@ -4781,9 +4781,17 @@ export function heartbeatService(
         if (configurationSupersessionClaimLost) nativeSessionResumeScheduled = true;
         // A refused launch kept its run tokens until ownership was decided. Parked, the run is still this
         // executor's and its next preparation issues new ones; a run left to another controller keeps them.
-        if (beforeRunnerLaunch && configurationSuperseded)
+        if (beforeRunnerLaunch && (configurationSuperseded || park === "cap_withdrawn"))
           await revokeHeartbeatRunGatewayTokens({ db, companyId: run.companyId, runId: run.id }).catch(error =>
             logger.warn({ err: error, runId: run.id }, "failed to revoke heartbeat-run MCP gateway tokens"));
+        if (park === "cap_withdrawn") {
+          // The park transaction fenced the unlaunched turn. Use the normal
+          // native cancellation acknowledgement and release path.
+          await cancelRunInternal(run.id, "Recovered durable native run cancellation", {
+            nativeStopRecovery: { exitedBeforeDispatch: true },
+          });
+          return;
+        }
         configurationSupersessionClaimReleased = claim !== undefined && park === "refused";
         if (!configurationSuperseded) outerErr = new ConfigurationIncompleteFailure(
           "Configuration changed before launch, but execution ownership no longer permits an automatic restart. Review the task before retrying.", {

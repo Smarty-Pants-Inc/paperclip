@@ -104,7 +104,8 @@ export async function withdrawCapForRetry(tx: Db, candidate: Run) {
   return withdrawn;
 }
 
-/** A pre-provider wait is a refusal, not a new chain of automatic retries. */
+/** A terminal attempt that never reserved the turn cannot lend its cap
+ * authority to a replacement, regardless of the scheduler's retry reason. */
 export async function refuseCapRetry(db: Db, candidate: Run) {
   if (!beforeCapTurn(candidate) || !candidate.issueId) return false;
   const issueId = candidate.issueId;
@@ -112,9 +113,10 @@ export async function refuseCapRetry(db: Db, candidate: Run) {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
       eq(heartbeatRuns.id, candidate.id))).for("update");
-    if (!run || run.status !== "cancelled" || !beforeCapTurn(run)) return false;
+    if (!run || !beforeCapTurn(run)) return false;
+    if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status)) return true;
     const result = await capStart(tx as unknown as Db, run, "contention");
-    if (result === "restored") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
+    if (result === "restored" && run.status === "cancelled") await tx.update(heartbeatRuns).set({ errorCode: CAP_START_REFUSED, error: CAP_START_MESSAGE })
       .where(eq(heartbeatRuns.id, run.id));
     return true;
   });

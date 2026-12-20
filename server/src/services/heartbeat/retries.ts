@@ -1,5 +1,4 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
-import { isPreDispatchResourceWait } from "../pre-dispatch-execution-evidence.js";
 import { refuseCapRetry } from "../native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE } from "../native-runtime/native-tool-call-limit.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
@@ -550,7 +549,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       workspaceWait?: StrandedWorkspaceRetry;
     },
   ) {
-    if (isPreDispatchResourceWait(run) && await refuseCapRetry(db, run)) {
+    if (await refuseCapRetry(db, run)) {
       return { outcome: "not_scheduled" as const, issueId: run.issueId, reason: CAP_START_MESSAGE };
     }
     if (isProviderQuotaActionRequired(run, opts?.now)) return { outcome: "not_scheduled" as const,
