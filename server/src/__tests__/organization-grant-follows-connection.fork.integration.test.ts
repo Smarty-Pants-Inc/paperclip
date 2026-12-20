@@ -109,6 +109,8 @@ async function startRecordingMcpServer() {
   if (!address || typeof address === "string") throw new Error("Expected a TCP address for the recording MCP server");
   return {
     url: `http://127.0.0.1:${address.port}/mcp`,
+    requestCount: () => requests.length,
+    requestsSince: (count: number) => requests.slice(count),
     toolCalls: () => requests.filter((entry) => entry.body?.method === "tools/call"),
     close: () => new Promise<void>((resolve, reject) => {
       server.close((error) => (error ? reject(error) : resolve()));
@@ -188,6 +190,13 @@ async function refreshCatalog(db: Db, connectionId: string) {
   const response = await request(toolAccessApp(db))
     .post(`/api/tool-connections/${connectionId}/catalog/refresh`);
   expect(response.status, JSON.stringify(response.body)).toBe(200);
+}
+
+async function reconnect(db: Db, connectionId: string, value: string) {
+  const response = await request(toolAccessApp(db))
+    .post(`/api/tool-connections/${connectionId}/reconnect`)
+    .send({ credentialValues: { [HEADER_PATH]: value } });
+  expect(response.status, JSON.stringify(response.body?.details ?? response.body?.error ?? null)).toBe(200);
 }
 
 // A connection left by older code: its default organization grant holds no
@@ -275,17 +284,28 @@ async function agentCall(db: Db, companyId: string, connectionId: string) {
 type Remote = Awaited<ReturnType<typeof startRecordingMcpServer>>;
 
 // Compares without printing the synthetic value.
-function expectCallCarries(remote: Remote, value: string) {
-  const calls = remote.toolCalls();
-  expect(calls).toHaveLength(1);
-  expect(calls[0]!.headers.authorization === `Bearer ${value}`).toBe(true);
+function expectCallCarries(remote: Remote, value: string, calls = 1) {
+  const recorded = remote.toolCalls();
+  expect(recorded).toHaveLength(calls);
+  expect(recorded.at(-1)!.headers.authorization === `Bearer ${value}`).toBe(true);
 }
 
 async function expectCallSucceedsWith(db: Db, companyId: string, connectionId: string, remote: Remote, value: string) {
+  const before = remote.toolCalls().length;
   const response = await agentCall(db, companyId, connectionId);
   expect(response.status, JSON.stringify({ reasonCode: response.body?.reasonCode })).toBe(200);
   expect(response.body).toMatchObject({ status: "completed" });
-  expectCallCarries(remote, value);
+  expectCallCarries(remote, value, before + 1);
+}
+
+// A catalog refresh reaches the server with the connection's header; each of
+// its requests must carry this value.
+async function expectRefreshSendsWith(db: Db, connectionId: string, remote: Remote, value: string) {
+  const before = remote.requestCount();
+  await refreshCatalog(db, connectionId);
+  const sent = remote.requestsSince(before);
+  expect(sent.length).toBeGreaterThan(0);
+  expect(sent.every((entry) => entry.headers.authorization === `Bearer ${value}`)).toBe(true);
 }
 
 describeEmbeddedPostgres("a shared connection's default organization grant follows its credentials", () => {
@@ -388,6 +408,92 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
         .send({ credentialSecretRefs: [secretRef(secret.id)] });
       expect(patch.status, JSON.stringify(patch.body)).toBe(200);
 
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("reconnect: reconnecting one shared connection leaves another connection that names the same company secret sending what it sent", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const firstRemote = await startRecordingMcpServer();
+    const secondRemote = await startRecordingMcpServer();
+    try {
+      const first = await createConnectionThroughRoute(db, company.id, {
+        config: { url: firstRemote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      const second = await createConnectionThroughRoute(db, company.id, {
+        config: { url: secondRemote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, first.id);
+      await expectRefreshSendsWith(db, second.id, secondRemote, value);
+      await expectCallSucceedsWith(db, company.id, second.id, secondRemote, value);
+
+      const replacement = `synthetic-${randomUUID()}`;
+      await reconnect(db, first.id, replacement);
+
+      await expectCallSucceedsWith(db, company.id, first.id, firstRemote, replacement);
+      // The second connection was never edited: its call and its catalog
+      // refresh carry what they carried before.
+      await expectCallSucceedsWith(db, company.id, second.id, secondRemote, value);
+      await expectRefreshSendsWith(db, second.id, secondRemote, value);
+    } finally {
+      await firstRemote.close();
+      await secondRemote.close();
+    }
+  });
+
+  it.each([
+    ["credentialSecretRefs", (secretId: string) => ({ credentialSecretRefs: [secretRef(secretId)] })],
+    ["credentialRefs", (secretId: string) => ({ credentialRefs: [headerRef(secretId)] })],
+  ] as const)(
+    "PATCH: after %s name a different secret at the header's config path, the catalog refresh and the agent call both send that secret",
+    async (_field, patchBody) => {
+      const company = await createCompany(db);
+      const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+      const value = `synthetic-${randomUUID()}`;
+      const second = await createSecret(db, company.id, value);
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id)],
+        });
+        await refreshCatalog(db, connection.id);
+
+        const patch = await request(toolAccessApp(db))
+          .patch(`/api/tool-connections/${connection.id}`)
+          .send(patchBody(second.id));
+        expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+        await expectRefreshSendsWith(db, connection.id, remote, value);
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+      } finally {
+        await remote.close();
+      }
+    },
+  );
+
+  it("PATCH: a shared connection made with no key and then given a header credentialRef sends it on an agent call", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+      });
+
+      const patch = await request(toolAccessApp(db))
+        .patch(`/api/tool-connections/${connection.id}`)
+        .send({ credentialRefs: [headerRef(secret.id)] });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+      await expectRefreshSendsWith(db, connection.id, remote, value);
       await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
     } finally {
       await remote.close();
