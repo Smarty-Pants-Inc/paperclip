@@ -1,12 +1,26 @@
 import { and, eq, inArray, ne, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, issueRelations, issues } from "@paperclipai/db";
+import { agentWakeupRequests, type heartbeatRuns, issueRelations, issues } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 
 export const ISSUE_BLOCKERS_RESOLVED_WAKE_REASON = "issue_blockers_resolved";
 
 export const ISSUE_CHILDREN_COMPLETED_WAKE_REASON = "issue_children_completed";
+
+/** The settled-hold drain fenced this one wake. A retry with a copied
+ * context has its own receipt, not this checkout. */
+export function settledDependencyDecision(run: Pick<typeof heartbeatRuns.$inferSelect, "contextSnapshot" | "wakeupRequestId">) {
+  const value = run.contextSnapshot?.settledDependencyDecision as {
+    wakeId: string; status: string; statusVersion: number; lastStatusDecisionId: string | null;
+  } | undefined;
+  return value && run.wakeupRequestId && value.wakeId === run.wakeupRequestId ? value : null;
+}
+
+/** Checkout advances the decision version only when it changes the status. */
+export function dependencyCheckoutVersion(decision: { status: string; statusVersion: number }) {
+  return decision.statusVersion + (decision.status === "in_progress" ? 0 : 1);
+}
 
 const DEPENDENCY_RESOLVED_WAKE_REASONS = [ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON];
 

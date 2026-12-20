@@ -79,7 +79,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
-import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
@@ -14153,7 +14153,7 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
-        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
@@ -14318,13 +14318,21 @@ export function issueService(db: Db) {
             and(
               eq(issues.id, id),
               eq(issues.companyId, companyId),
-              inArray(issues.status, expectedStatuses),
               options.continuationState ? and(
                 eq(issues.assigneeAgentId, agentId),
-                eq(issues.statusVersion, options.continuationState.statusVersion),
+                or(
+                  and(inArray(issues.status, expectedStatuses), eq(issues.statusVersion, options.continuationState.statusVersion)),
+                  // A worker may yield after checkout. Only this run can repeat
+                  // the exact transition it made, never reclaim a released lock.
+                  options.continuationState.status && checkoutRunId ? and(
+                    eq(issues.status, "in_progress"), eq(issues.checkoutRunId, checkoutRunId),
+                    eq(issues.statusVersion, dependencyCheckoutVersion({ status: options.continuationState.status,
+                      statusVersion: options.continuationState.statusVersion })),
+                  ) : undefined,
+                ),
                 sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
                 sql`${issues.executionRunId} = ${checkoutRunId}`,
-              ) : undefined,
+              ) : inArray(issues.status, expectedStatuses),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),

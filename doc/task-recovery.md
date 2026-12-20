@@ -158,6 +158,17 @@ The normal dispatch queue rechecks task eligibility and claims saved input.
 An accepted native result goes back to its existing finalizer. Recovery does
 not create a second agent to reproduce that result.
 
+If a dependency finishes while a run owns the task, the queue can save its
+wake before a recovery hold exists. The wake records the run and the task's
+decision. After recovery, the queue delivers it once only if the decision
+still applies or recovery still owns the dependency block. Older receipts
+need one unambiguous run and no newer block. A board instruction, a Stop,
+unfinished cleanup or an active execution hold still prevents release.
+Resolving any hold for the same run as blocked also prevents release, even
+when the task status stays the same. A worker can repeat checkout only on
+its own unchanged task. Dispatch, Runner launch and the first native turn
+recheck ownership. Saving files alone does not resolve a reconciliation hold.
+
 ## Files, ownership and effects
 
 The source recovery action holds a validated `systemRecovery` record. Its
