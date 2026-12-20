@@ -249,7 +249,7 @@ import {
   type AgentOrgRow,
 } from "../agent-invokability.js";
 import { isHeartbeatWakeOnDemandEnabled, supportsUnscopedHeartbeat, supportsUnscopedTimerHeartbeat } from "../heartbeat-policy.js";
-import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike } from "@paperclipai/shared";
+import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isAgentStatusInvokable, isUuidLike } from "@paperclipai/shared";
 import { retryChatControlAdmission } from "../chat-control-admission-retry.js";
 
 import type { HeartbeatServiceOptions } from "../heartbeat.js";
@@ -2391,6 +2391,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       .select({
                         id: issueComments.id,
                         deletedAt: issueComments.deletedAt,
+                        createdAt: issueComments.createdAt,
                       })
                       .from(issueComments)
                       .where(
@@ -2412,6 +2413,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 lockedRun.wakeupRequestId !== wake.id
               ) {
                 return { kind: "stale" as const, run: null };
+              }
+
+              // Both Pause sweeps may have finished since the dispatcher read a ready agent.
+              // The issue is already locked. Don't wait behind a lifecycle writer with the
+              // run lock held: leave the receipt queued for the next ready pass instead.
+              let closed: { status: string; at: Date | null } | undefined;
+              const kept = lockedRun.resultJson?.manualPauseKept === true;
+              if (!lockedRun.startedAt && (kept || typeof wake.payload?.promotedAfterPersonStopRunId === "string")) {
+                const [current] = await tx.select({ status: agents.status, lifecycle: agents.lifecycleState,
+                  taskStatus: issues.status, cancelledAt: issues.cancelledAt, completedAt: issues.completedAt })
+                  .from(agents).innerJoin(issues, and(eq(issues.companyId, agents.companyId), eq(issues.id, issueId)))
+                  .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)))
+                  .for("share", { of: agents, skipLocked: true });
+                if (!current || current.lifecycle !== "ready" || !isAgentStatusInvokable(current.status)) {
+                  return { kind: "stale" as const, run: null };
+                }
+                // Only an open task can have been kept. A comment sent after it closed
+                // still has the ordinary right to reopen it; the older message does not.
+                if (kept && (current.taskStatus === "done" || current.taskStatus === "cancelled")) {
+                  closed = { status: current.taskStatus, at: current.taskStatus === "done" ? current.completedAt : current.cancelledAt };
+                }
               }
 
               let chatControlProfilePatch: Record<string, unknown> = {};
@@ -2506,7 +2528,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 ...chatControlProfilePatch,
                 adapterDispatch: { adapterType: agent.adapterType },
               });
-              if (authoritativeIds.length === 0) {
+              if (authoritativeIds.length === 0 && !closed) {
                 await withExternalAdmissionGuard(tx, run.companyId, run.agentId, async () => {
                   await assertNoExternalOverlapAndRunSlotFree(tx, run);
                 });
@@ -2539,10 +2561,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
               const liveIds = authoritativeIds.filter((commentId) => {
                 const comment = commentRows.find((row) => row.id === commentId);
-                return Boolean(comment && !comment.deletedAt);
+                return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
               if (liveIds.length === 0) {
-                const reason = "Queued messages were discarded before dispatch";
+                const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
                 await notifyExternalAgentSettlement(tx, { companyId: run.companyId, runId: run.id });
@@ -2555,7 +2577,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     status: "cancelled",
                     finishedAt: claimedAt,
                     error: reason,
-                    errorCode: "queued_comment_discarded",
+                    errorCode: closed ? "issue_terminal_status" : "queued_comment_discarded",
                     updatedAt: claimedAt,
                   })
                   .where(
