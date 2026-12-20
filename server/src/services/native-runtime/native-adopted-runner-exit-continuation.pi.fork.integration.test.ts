@@ -35,6 +35,7 @@ import {
   NativeProviderTerminalFailure,
 } from "../../vendor/paperclip-runner/index.js";
 import { readProcessStartedAt } from "../hot-restart.js";
+import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
 import { heartbeatService } from "../heartbeat.js";
 import { persistHeartbeatRunProcessMetadata } from "../heartbeat/run-lifecycle.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
@@ -109,7 +110,8 @@ describeEmbeddedPostgres("native Pi run adopted after a server restart then lose
   }
 
   /** A created Pi conversation that survives until its adopted Runner is stopped. */
-  async function runPiAdoption(label: string, restoredTurn: "lost" | "rejected" | "absent") {
+  const refused = ["absent", "rejected", "missing_identity", "missing_group", "wrong_turn", "unrecoverable", "newer_rejection"] as const;
+  async function runPiAdoption(label: string, restoredTurn: "lost" | typeof refused[number]) {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(label, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -188,7 +190,9 @@ createInterface({ input: child.stdout }).on('line', line => {
         : mode === 'absent' ? []
         : mode === 'rejected'
           ? [{ id: old, status: 'failed', error: { code: 'model_not_found', recoverable: false } }]
-          : [{ id: old, status: 'failed', error: { code: 'provider_turn_lost_on_restore', recoverable: true } }];
+          : [{ id: mode === 'wrong_turn' ? 'other-turn' : old, status: 'failed',
+              error: { code: 'provider_turn_lost_on_restore', recoverable: mode !== 'unrecoverable' } }];
+      if (mode === 'newer_rejection') turns.push({ id: 'newer', status: 'failed', error: { code: 'model_not_found', recoverable: false } });
       frame.result = { thread: { id: current.threadId ?? 'codex-thread-1', sessionId: 'pi',
         status: { type: turns.some(turn => turn.status === 'failed' && turn.error?.recoverable === true) ? 'idle' : 'failed' },
         turns } };
@@ -249,6 +253,9 @@ child.on('exit', code => process.exit(code ?? 0));
             process: { runnerPid, runnerProcessGroupId: first.evidence().runnerProcessGroupId,
               providerPid, providerProcessStartedAt: null, codexPid: providerPid, codexProcessStartedAt: null } } },
       }).where(eq(heartbeatRuns.id, runId));
+      if (restoredTurn === "missing_group") {
+        await db.update(heartbeatRuns).set({ processGroupId: null }).where(eq(heartbeatRuns.id, runId));
+      }
       await first.detachControllerForRestart();
 
       let adopted = false;
@@ -306,12 +313,35 @@ child.on('exit', code => process.exit(code ?? 0));
           .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started"))).limit(1);
         return started.length > 0;
       }, 20_000);
+      const recorded = { processPid: runnerPid, processGroupId: first.evidence().runnerProcessGroupId, processStartedAt: startedAt };
+      expect(recorded.processGroupId).toBeGreaterThan(1);
+      if (restoredTurn === "missing_identity") {
+        await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null })
+          .where(eq(heartbeatRuns.id, runId));
+      }
       await stopOwnedProcessGroup(runnerPid, stateDirectory);
       await heartbeat.drainActiveRunExecutions();
 
       const [failedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
 
+      const identities = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, PROCESS_IDENTITY_RECORDED)))
+        .orderBy(heartbeatRunEvents.seq);
+      expect(identities[0]!.payload).toMatchObject(recorded);
+      if (restoredTurn === "missing_identity" || restoredTurn === "missing_group") {
+        expect.soft(identities).toHaveLength(1);
+        expect.soft(coordinator?.failureDetail?.recoverable).toBe(false);
+        if (coordinator?.nextAttemptAt) await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+        await heartbeat.reapOrphanedRuns();
+        await heartbeat.drainActiveRunExecutions();
+        expect(continuationTransports).toEqual([]);
+        expect(await readFile(turnLog, "utf8")).toBe("turn\n");
+        return;
+      }
+      expect(identities).toHaveLength(2);
+      expect(identities[1]!.payload).toMatchObject(recorded);
+      expect(failedRun).toMatchObject({ ...recorded, processStartedAt: new Date(startedAt) });
       // The adopted Runner's exit is runner loss, not a provider verdict on the Pi session.
       expect(failedRun?.error).toContain("native_adopted_runner_exited: the verified runner exited while its durable authority was active");
       expect.soft(coordinator?.failureCode).not.toBe("native_provider_terminal_failed");
@@ -371,7 +401,7 @@ child.on('exit', code => process.exit(code ?? 0));
     await runPiAdoption(`ADOPTED-PI-EXIT-${randomUUID()}`, "lost");
   }, 120_000);
 
-  realProcessIt.each(["absent", "rejected"] as const)("adoption: %s Pi turn does not grant replay", async mode => {
+  realProcessIt.each(refused)("adoption: %s Pi turn does not grant replay", async mode => {
     await runPiAdoption(`ADOPTED-PI-NO-REPLAY-${mode}-${randomUUID()}`, mode);
   }, 120_000);
 
