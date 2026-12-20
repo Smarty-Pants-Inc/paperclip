@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -2961,7 +2961,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       eq(heartbeatRuns.companyId, hinted.companyId),
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
-    return { wake, predatesStop: Boolean(source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!) };
+    const stoppedAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
+    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
+    // A Retry can be newer than the source Stop. This is only a hint;
+    // admission verifies the same evidence again under the task lock.
+    const retry = await returnedPersonRetry(db, issueId, wake);
+    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt };
   }
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
