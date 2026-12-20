@@ -72,7 +72,6 @@ import {
 } from "@paperclipai/db";
 import {
   heldByAnotherRun,
-  PROVIDER_POLICY_REFUSAL,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   REVIEW_DETAILS_MAX_CHARS,
@@ -121,7 +120,7 @@ import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE } fr
 import { executionRetryAccounting, executionRetryAttemptCount, type ExecutionRetryAccounting } from "../execution-recovery-attempt.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { NATIVE_PROVIDER_OVERLOADED_CODE } from "./native-provider-failure.js";
+import { NATIVE_PROVIDER_OVERLOADED_CODE, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { restoreHeldOnClosedCards } from "../steered-wake-release.js";

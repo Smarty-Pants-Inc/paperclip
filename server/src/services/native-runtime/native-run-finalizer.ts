@@ -39,6 +39,7 @@ import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
 import { executionFailureRetryCount, executionRetryAttemptCount } from "../execution-recovery-attempt.js";
 import { isFailedTurnContinuationRun } from "./native-failed-turn-continuation.js";
 import { readPersistedNativeFailureEvidence } from "./native-provider-failure-evidence.js";
+import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-provider-failure.js";
 import { applyNativeAcceptedOutcome, nativeEffectiveTerminal, readNativeAcceptedOutcome } from "./native-accepted-outcome.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRunHasStopRequest, readPersistedNativeToolReceiptLimitStop, verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
@@ -79,7 +80,6 @@ import { classifyNativeEvidence } from "./evidence-classifier.js";
 import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/paperclip-runner";
 import {
   arbitrateNativeStatus,
-  PROVIDER_POLICY_REFUSAL,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   nativeFinishRefusedContinuationKey,
@@ -2116,12 +2116,8 @@ export async function finalizeNativeRun(input: {
       throw new Error("native_plan_wait_authority_lost");
     }
     const { providerFailure, turnFailure, providerExplanation } = unwrapSettled(failureEvidenceSettled);
-    // A plain invalid request is not a policy refusal. Use only the typed
-    // failure from the committed runner event for this result's turn.
     const policyRefusal = !reviewContext && !isConversation(authoritativeIssue) && run.driverKind === "pi_rpc" &&
-      providerExplanation?.provider === "pi_rpc" && providerExplanation.phase === "turn" &&
-      providerExplanation.providerCode === PROVIDER_POLICY_REFUSAL && providerExplanation.category === "invalid_request" &&
-      providerExplanation.retryability === "requires_action";
+      isPiPolicyRefusal(providerExplanation);
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
