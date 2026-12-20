@@ -1,0 +1,176 @@
+---
+title: Primary Agent Links
+summary: Links between one person's primary agents in two companies, on one server or two
+---
+
+A link is the standing permission for a person's primary agent in one company to
+message that same person's primary agent in another company. The two companies
+can be on one server or on two. Each company keeps its own **half** of the link,
+and each half governs both directions at its own end.
+
+Only an instance admin makes a link. The person stops and restarts their own
+link. An instance admin may stop any one link. Three switches pause links while
+they are set, and are never written onto a link:
+
+- the company's own setting (`PUT /api/companies/{companyId}/primary-agents-cross-company`), on by default;
+- the server's kill switch, `primaryAgentLinksStopped` in `PATCH /api/instance/settings/general`;
+- the instance guard, `enablePrimaryAgentLinks` in `PATCH /api/instance/settings/experimental`.
+
+The guard is off by default, and a missing or invalid value reads as off. While
+it is off, no link can be made or remade, every half is paused, the exchange
+refuses every call, and the link key sets are not served. Only an instance admin
+changes the guard or the kill switch, signed in. A Cloud experimental-settings
+manager cannot change the guard, and an assistant connection cannot change
+either.
+
+## What is trusted, and what is not
+
+Nothing secret crosses between servers, and nothing needs renewing. The operator
+passes only public facts: an address, a company id and a user id.
+
+- Each company has a **link-only signing key** (ES256). It is a separate set from
+  the keys that sign connection tokens for clouds, with its own key ids, so a link
+  statement is never signed with a key a cloud trusts. The private half is
+  encrypted with the vault master key.
+- Each call between servers carries a signed statement in the header
+  `Paperclip-Primary-Agent-Link-Assertion`. The receiver reads the sender's link
+  key set from the address the instance admin recorded on its own half, never from
+  the statement.
+- **What a verified statement proves:** which company of which server sent the
+  call, and for which of that company's people, as mapped on both servers by an
+  instance admin. Every local identity, target and label comes from the receiving
+  server's own half.
+- **What it does not prove:** which agent or run on the other server asked, or
+  that the other server checked its own person, membership, setting or primary
+  agent. A dishonest or compromised linked company can call as any of **its
+  mapped people**. That reaches the matching local primary agent with its
+  ordinary rights, but never people who are not mapped, and never a person's
+  approval. The receiving server applies its own checks to every call.
+- The https origin is the root of trust. Key ids are not pinned. A possible
+  hardening is to keep the key ids seen on a link and require a re-issue when a
+  key set shares none of them.
+- Someone who steals both the vault master key and the key database can sign as
+  any company on that server. What limits the damage: the other servers' kill
+  switches, an emergency rotation, and an admin's stop.
+
+### The statement
+
+| Claim | Value |
+|-------|-------|
+| header `typ` / `alg` | `paperclip-primary-agent-link+jwt` / `ES256` |
+| `iss` | `{origin}/oidc/companies/{companyId}/primary-agent-links` (the sending company's link issuer) |
+| `sub` | `primary-agent-link-user:{sender's user id}` |
+| `aud` | `{receiver origin}/api/primary-agent-link-exchange`, exactly |
+| `to_company`, `to_user` | the receiving company and person, which must match the receiver's half |
+| `kind` | `hello`, `stop` or `message`, equal to the body's `kind` |
+| `body_sha256` | SHA-256 of the exact request body |
+| `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
+
+The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of
+at most 120 seconds. It refuses a `hello` or `stop` whose `jti` it has already
+seen. That store survives restarts and is shared by every server process. The
+body is at most 128 KiB, checked before anything parses it, on HTTP and on the
+in-process path alike.
+
+Before it reads any key set or verifies anything, the receiver checks its own
+contact: the guard, the kill switch and the company's setting. When contact is
+off, it answers `409 paused` and fetches nothing.
+
+### Keys and rotation
+
+A link key set is cached for five minutes, as its `Cache-Control` says. On an
+unknown key id it is read again, at most once every 60 seconds per company. A planned
+rotation publishes the next key 24 hours before it signs, so receivers see no
+gap. After an **emergency rotation**, a receiver can keep trusting the retired key
+from its cache for up to five minutes. An admin's stop of a half, or turning the
+kill switch on, drops the cached key sets at once. A key set that cannot be read
+refuses that call, but never marks a half "needs re-issue".
+
+## Stop history
+
+Every half has a **stop generation**. It advances on every stop, end, restart,
+re-bind and switch change, in the same transaction as the change. A `hello`
+carries the sender's generation, and the answer carries the receiver's. The two
+generations (this half's and the other's) are confirmed only by a successful
+`hello` at the current generation. Work queued for a link binds to the
+generations it was accepted on. It may be sent only while they are still the
+confirmed ones, and the receiver checks them again.
+
+- A stop tells the other server once, only while contact is on here. With contact
+  off nothing is sent: the other side learns at its next call.
+- Turning a switch back on says `hello` to every half that is usable again. A half
+  the person also stopped stays stopped.
+- A `hello` or `stop` older than one already seen is refused with
+  `409 stale_generation`.
+
+## Address rule
+
+A server's address for links is an origin only, over https, on a name: not an IP
+literal and not `localhost`. On an isolated TEST box, and only there, setting
+`PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK=true` also allows http on
+a loopback address. Calls and key-set reads leave the server process through the
+guarded fetch, never from a run's box.
+
+## Admin routes
+
+All take an instance admin: a session, an unscoped board key, or the local
+board. Agents and assistant connections are refused with
+`403 instance_admin_required`.
+
+| Method | Path | Body | Answers |
+|--------|------|------|---------|
+| POST | `/api/companies/{companyId}/primary-agent-links` | `{ userId, peer: { server, companyId, userId, companyName? }, checkedAt }` | `201 { link, created: true, remade: false }`; `200 { link, created: false, remade }` for a half that exists |
+| GET | `/api/companies/{companyId}/primary-agent-links?userId=` | | `200 { links }` (without the label) |
+| GET | `/api/companies/{companyId}/primary-agent-links/audit?linkId=&limit=` | | `200 { events }` |
+| POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop` | `{}` | `200` link |
+| POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart` | `{}` | `200` link (clears only an admin's stop) |
+| POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/reissue` | `{ peer?: { server }, checkedAt? }` | `200` link |
+
+A make for a half that exists changes nothing and returns it in any state. It
+remakes the half only after a recorded end (`membership_ended`,
+`primary_agent_replaced`) with a `checkedAt` later than the end, and only if the
+make's current checks pass. It never clears a person's or an admin's stop.
+
+A re-issue with a new address for the other server is a new bind of the same
+person and company. It needs a `checkedAt` later than the half's, passes the
+make's checks, keeps every stop, and drops the old confirmation and all waiting
+work. Nothing queued moves to the new address.
+
+Refusals: `409 peer_conflict` (with the existing `link`); `422 links_disabled`,
+`company_setting_off`, `kill_switch_on`, `member_inactive`, `no_primary_agent`,
+`self_link`, `invalid_peer_server`, `no_public_origin`, `checked_at_in_future`,
+`checked_at_required`.
+
+## The person's routes
+
+These take the person signed in (a session, or the local board), for their own
+links only. Agents and API keys are refused with `403 signed_in_person_required`.
+Another person's link answers `404`.
+
+| Method | Path | Answers |
+|--------|------|---------|
+| GET | `/api/companies/{companyId}/primary-agent-links/me` | `200 { links }`: label, state, stop, `canStop`, `canRestart` |
+| POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/stop` | `200 { links }` |
+| POST | `/api/companies/{companyId}/primary-agent-links/me/{linkId}/restart` | `200 { links }` (clears only the person's own Stop) |
+
+## Between servers
+
+| Method | Path | Answers |
+|--------|------|---------|
+| GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
+| POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop` |
+
+Exchange refusals: `401 assertion_invalid`, `404 no_link`, `409 stopped`,
+`paused`, `stale_generation` or `statement_replayed`, `413 body_too_large`,
+`422 envelope_invalid`. No company name is ever sent. The person's label for the
+other company comes only from the admin's make call.
+
+## Logs and audit
+
+The exchange, the admin routes and the person's routes are private in HTTP logs.
+The logs record only the method, a fixed route name and the status: never headers
+(the statement), bodies or error text. The link audit holds ids, results, reasons
+and generations, never message text, a key or a statement. Each message has one
+settlement per link and direction. Link activity is the person's own: it is
+hidden from company feeds, and the company event bus carries only an
+invalidation.
