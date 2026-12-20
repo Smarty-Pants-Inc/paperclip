@@ -310,13 +310,15 @@ describe("a manual Pause during a person's Stop", () => {
 
   // At the first committed claim, use the executor's identity writer with the claimed
   // message order, then stop before starting a provider. Check the persisted active revision.
-  async function claimWithIdentity(companyId: string, agentId: string, issueId: string) {
+  async function claimWithIdentity(companyId: string, agentId: string, issueId: string, beforeClaim?: () => Promise<void>) {
     const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
     const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
     registerRunStartHandover(starts);
     const claims: unknown[] = [];
     const heartbeat = heartbeatService(db);
-    const worker = heartbeatService(db, { beforeRunAttempt: async runId => {
+    const worker = heartbeatService(db, {
+      beforeChatControlRecoveryCheck: async ({ stage }) => { if (stage === "claim") await beforeClaim?.(); },
+      beforeRunAttempt: async runId => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const ids = queuedCommentIdsFromRunContext(run!.contextSnapshot);
       const identity = await initializeRunIdentity(db, { companyId, issueId, runId, messageIds: ids,
@@ -344,6 +346,20 @@ describe("a manual Pause during a person's Stop", () => {
     }
   }
 
+  it.each(["cancelled", "done"] as const)("a person's fresh comment still reaches a task already %s", async status => {
+    const { agentId, companyId, member, runId } = await stopped();
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    const [issue] = await db.insert(issues).values({ companyId, title: "Reopen", status,
+      assigneeAgentId: agentId, responsibleUserId: member, [status === "cancelled" ? "cancelledAt" : "completedAt"]: new Date() }).returning();
+    const issueId = issue!.id;
+    const { id } = await issueService(db).addComment(issueId, "A new question after the task closed.", { userId: member });
+    await heartbeatService(db).wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_reopened_via_comment",
+      payload: { issueId, commentId: id }, requestedByActorType: "user", requestedByActorId: member,
+      contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_reopened_via_comment",
+        commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+    expect(await claimWithIdentity(companyId, agentId, issueId)).toMatchObject([{ active: member, ids: [id], message: id }]);
+  });
+
   async function stopAndRaiseBudget(companyId: string, agentId: string, runId: string, owner: string,
     work: ReturnType<typeof configureAgentLifecycle>) {
     const scope = { companyId, scopeType: "agent" as const, scopeId: agentId, windowKind: "calendar_month_utc" as const };
@@ -362,7 +378,8 @@ describe("a manual Pause during a person's Stop", () => {
   }
 
   it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"],
-    ["queued", "budget alone"], ["queued", "budget after Resume"]] as const)(
+    ["queued", "budget alone"], ["queued", "budget after Resume"], ["queued", "task cancelled"],
+    ["queued", "pause after prefetch"], ["returned", "task cancelled"], ["queued", "task done"]] as const)(
     "checks the promoted member's %s message and session with admission closed: %s", async (extra, first) => {
     const f = await stopped(extra);
     const heartbeat = heartbeatService(db);
@@ -385,7 +402,22 @@ describe("a manual Pause during a person's Stop", () => {
     const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
     try {
       if (first === "budget alone") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
-      await lifecycle.pauseAgent(f.agentId);
+      if (first === "pause after prefetch") {
+        let paused = false;
+        const raced = await claimWithIdentity(f.companyId, f.agentId, f.issueId, async () => {
+          if (paused) return;
+          // Both sweeps finish after the dispatcher read a ready agent but before it takes the claim lock.
+          await lifecycle.pauseAgent(f.agentId);
+          await heartbeat.cancelActiveForAgent(f.agentId);
+          await work.process(f.agentId);
+          paused = true;
+        });
+        expect(paused).toBe(true);
+        expect(await state()).toBe("paused");
+        expect(raced).toEqual([]);
+        expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
+        expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
+      } else await lifecycle.pauseAgent(f.agentId);
       if (first === "unrelated") {
         // The label alone must not exempt a run with no matching predecessor.
         await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
@@ -400,9 +432,19 @@ describe("a manual Pause during a person's Stop", () => {
       if (first === "worker") await heartbeat.cancelActiveForAgent(f.agentId);
       expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
+      const closed = first === "task cancelled" ? "cancelled" : first === "task done" ? "done" : null;
+      if (closed) await issueService(db).updateForCompany(f.issueId, f.companyId, { status: closed });
       await lifecycle.resumeAgent(f.agentId);
       await work.process(f.agentId);
       expect(await state()).toBe("ready");
+      if (closed) {
+        expect(await claimWithIdentity(f.companyId, f.agentId, f.issueId)).toEqual([]);
+        expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "cancelled", startedAt: null }]);
+        expect(await wake()).toMatchObject({ status: "cancelled" });
+        const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+        expect(task).toMatchObject({ status: closed, executionRunId: null });
+        return;
+      }
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
         responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
       if (first === "budget after Resume") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
