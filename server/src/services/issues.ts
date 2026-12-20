@@ -5346,6 +5346,8 @@ async function readIssueBlockerAttentionBatch(
         anyActive = true;
         const nextFrontier = new Set<string>();
         for (const id of traversal.frontier) {
+          // The uncapped recursive read proves completeness even for a root with no edges.
+          expanded.add(id);
           traversal.expanded.add(id);
           for (const edge of edgesByIssueId.get(id) ?? []) {
             if (traversal.nodes.has(edge.blockerIssueId) || !nodesById.has(edge.blockerIssueId)) continue;
