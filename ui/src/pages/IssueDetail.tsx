@@ -4475,7 +4475,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // reads settle (upstream's budget: one fetch shared across chat switches); opening the
   // picker before that starts it at once.
   const { open: taskPickerOpen, setStatus: setTaskPickerStatus } = useTaskMentionPicker();
-  const { data: mentionIssues = EMPTY_COMPACT_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError } = useQuery({
+  const { data: mentionIssues = EMPTY_COMPACT_ISSUES, isPending: mentionIssuesPending, isError: mentionIssuesError, refetch: refetchMentionIssues } = useQuery({
     ...mentionPoolIndexQuery(resolvedCompanyId),
     enabled: !!resolvedCompanyId && (mentionPoolReady || taskPickerOpen),
   });
@@ -4483,6 +4483,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     setTaskPickerStatus(mentionIssuesPending ? "pending" : mentionIssuesError ? "error" : "ready");
     return () => setTaskPickerStatus(null);
   }, [mentionIssuesPending, mentionIssuesError, setTaskPickerStatus]);
+  // The pool preloads once the page settles, so toggling the picker no longer changes
+  // `enabled`. Reopening after a failed read retries it once; a healthy pool stays put.
+  const taskPickerWasOpenRef = useRef(false);
+  useEffect(() => {
+    const opened = taskPickerOpen && !taskPickerWasOpenRef.current;
+    taskPickerWasOpenRef.current = taskPickerOpen;
+    if (opened && mentionIssuesError) void refetchMentionIssues();
+  }, [taskPickerOpen, mentionIssuesError, refetchMentionIssues]);
 
   const { data: session, isFetched: sessionResolved, dataUpdatedAt: sessionUpdatedAt } = useQuery({
     queryKey: queryKeys.auth.session,
