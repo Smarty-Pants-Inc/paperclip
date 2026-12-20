@@ -1,9 +1,10 @@
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
-import { and, desc, eq, inArray } from "drizzle-orm";
-import { agentConfigRevisions, connectionGrants, heartbeatRuns, toolConnections, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
+import { and, desc, eq } from "drizzle-orm";
+import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
-import { connectionInstructionsWithUnavailableNotice, connectionInstructionsWithUsableConnections, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission, type InstructionSource } from "../connection-instructions.js";
+import { addUnavailableConnectionNotice, connectionInstructionsWithUnavailableNotice, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission } from "../connection-instructions.js";
+import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, previousConnectionSelection } from "./connection-availability.fork.js";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
@@ -104,58 +105,6 @@ export function priorConnectionInstructionComposition<T extends { effectiveAdapt
   const standing = candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null;
   return { ...candidate, effectiveAdapterConfig: { ...candidate.effectiveAdapterConfig,
     paperclipConnectionInstructions: connectionInstructionsWithUnavailableNotice(standing, omissions) } };
-}
-
-function omittedConnectionGrant(
-  grants: ReadonlyArray<typeof connectionGrants.$inferSelect>,
-  connection: typeof toolConnections.$inferSelect,
-  agentId: string,
-  responsibleUserId: string | null,
-) {
-  const sorted = [...grants].sort((a, b) => a.id.localeCompare(b.id));
-  if (connection.credentialPolicy === "per_agent") {
-    return sorted.find(grant => grant.kind === "agent" && grant.subjectAgentId === agentId);
-  }
-  if (connection.credentialPolicy === "per_user") {
-    return sorted.find(grant => grant.kind === "user" && grant.subjectUserId === responsibleUserId);
-  }
-  return sorted.find(grant => grant.kind === "organization" && grant.isDefault);
-}
-
-/**
- * A session saved while the omitted connections were still usable: compose the standing snapshot as it would be with
- * those connections usable, keeping the same connection ids and their current guidance. The candidate is kept only when
- * its fingerprint equals the stored one, so equality proves nothing else changed.
- */
-export async function connectionInstructionCompositionWithOmittedUsable<T extends { effectiveAdapterConfig: Record<string, unknown> }>(
-  db: Db,
-  candidate: T,
-  input: {
-    companyId: string;
-    agentId: string;
-    responsibleUserId?: string | null;
-    omissions: ReadonlyArray<ConnectionInstructionOmission>;
-  },
-): Promise<T | null> {
-  if (!input.omissions.length || !Object.prototype.hasOwnProperty.call(candidate.effectiveAdapterConfig, "paperclipConnectionInstructions")) return null;
-  const ids = [...new Set(input.omissions.map(({ id }) => id))];
-  const [connections, grants] = await Promise.all([
-    db.select().from(toolConnections).where(and(eq(toolConnections.companyId, input.companyId), inArray(toolConnections.id, ids))),
-    db.select().from(connectionGrants).where(and(eq(connectionGrants.companyId, input.companyId),
-      inArray(connectionGrants.connectionId, ids), eq(connectionGrants.status, "active"))),
-  ]);
-  const sources: InstructionSource[] = input.omissions.flatMap(({ id }) => {
-    const connection = connections.find(row => row.id === id && row.enabled && row.status === "active");
-    if (!connection) return [];
-    const grant = omittedConnectionGrant(grants.filter(row => row.connectionId === id), connection, input.agentId, input.responsibleUserId ?? null);
-    return grant ? [{ connection, grantId: grant.id }] : [];
-  });
-  if (!sources.length) return null;
-  const standing = candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null | undefined;
-  const usable = connectionInstructionsWithUsableConnections(standing ?? null, sources);
-  if (!usable || usable.digest === standing?.digest) return null;
-  return { ...candidate, effectiveAdapterConfig: { ...candidate.effectiveAdapterConfig,
-    paperclipConnectionInstructions: usable } };
 }
 
 /** Versions of this run's selected skills that differ from the saved session's last run. */
@@ -289,6 +238,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
   const compatibleInputs: SessionMetadataInput[] = [];
+  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
+  const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
+  const priorSources = taskSession?.sessionParamsJson?.__paperclipConnectionSources as Record<string, string> | undefined;
+  // Equal fingerprints need no replay. Carry their inventory forward, so an edit while hidden cannot be mistaken for availability.
+  const inventory = piSession && issueRef && (!taskSession || storedFingerprintDiffers || earlyResetTaskSession)
+    ? await connectionInventory(db, binding) : null;
+  if (piSession) sessionConfigMetadata.connectionSources = inventory ? inventoryDigests(inventory) : priorSources;
+  const availability = inventory && storedFingerprintDiffers && taskSession?.lastRunId && isNativeSessionId(taskSessionId) && issueRef
+    ? await connectionAvailabilityReplay(db, { ...binding, inventory, savedDigests: priorSources, issueId: issueRef.id,
+      sessionId: taskSessionId, savedRunId: taskSession.lastRunId, candidate: sessionConfigMetadataInput }) : null;
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
   if (importedManagedInstructions) {
     compatibleInputs.push({ ...sessionConfigMetadataInput, retainManagedInstructionPaths: true });
@@ -311,6 +270,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       ...(importedManagedInstructions ? [{ ...sessionConfigMetadataInput, ...candidate, retainManagedInstructionPaths: true }] : []),
     ]));
   }
+  if (availability) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => previousConnectionSelection(candidate, availability.saved)));
+  }
   // Sessions saved while the run's availability notice was part of the standing connection
   // instructions match the same instructions composed that way; their next publication saves the new composition.
   // Only omissions verified to mean the same connections the saved notice named (by connection id; the notice holds names).
@@ -321,17 +283,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
-  // Sessions saved while a connection now unavailable to this run's identity was still usable: compose the
-  // standing snapshot as it would be with the omitted connections usable, using the same connection ids and
-  // their current guidance. Equality with the stored fingerprint still proves nothing else changed.
-  const rawOmissions = storedFingerprintDiffers ? input.config.connectionInstructionOmissions ?? [] : [];
-  const omittedUsableInput = rawOmissions.length
-    ? await connectionInstructionCompositionWithOmittedUsable(db, sessionConfigMetadataInput, {
-        companyId: agent.companyId, agentId: agent.id,
-        responsibleUserId: input.config.responsibleUserId ?? null, omissions: rawOmissions,
-      })
-    : null;
-  if (omittedUsableInput) compatibleInputs.push(omittedUsableInput);
   // smarty-dev#25608: every Pi launch, a resumed session included, gets a fresh lease of
   // the selected skill versions (--skill), and Pi lists skills at startup. A new version
   // of the same selected skills therefore reaches the saved session; replaying the saved
@@ -382,11 +333,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     instructionsDigest(candidate) !== instructionsDigest(sessionConfigMetadataInput)
       && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
-  const omittedUsableDigest = omittedUsableInput ? instructionsDigest(omittedUsableInput) : null;
-  const keptByExactOmittedUsable = Boolean(omittedUsableInput && omittedUsableDigest !== null && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
-    instructionsDigest(candidate) === omittedUsableDigest
-      && compatibleConfigMetadata[index]!.version === storedConfig.version
-      && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));
   const configuredModel =
     readConfiguredModelFromAdapterConfig(runtimeConfig);
   if (willForceFreshForToolRefresh) {
@@ -422,8 +368,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const keptCandidate = sessionConfigFreshness.keptCandidateIndex !== undefined
     ? compatibleCandidateInputs[sessionConfigFreshness.keptCandidateIndex]! : null;
   const keptBySkillVersionReplay = keptByExactSkillVersionReplay || (keptCandidate?.previousSkillVersions !== undefined && keptCandidate !== null);
-  const omittedUsableKeptCandidate = omittedUsableDigest !== null && keptCandidate !== null && instructionsDigest(keptCandidate) === omittedUsableDigest;
-  const keptByPriorConnectionComposition = keptByExactPriorConnectionComposition || keptByExactOmittedUsable || omittedUsableKeptCandidate
+  const keptByPriorConnectionComposition = keptByExactPriorConnectionComposition
     || (omissions.length > 0 && keptCandidate !== null && instructionsDigest(keptCandidate) !== instructionsDigest(sessionConfigMetadataInput));
   const workspaceSelectionChanged = context.workspaceSelectionChanged === true;
   const resetForWake = shouldResetTaskSessionForWake(context);
@@ -451,8 +396,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const instructionsReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
     || owedBefore.includes("instructions"));
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
-  const connectionNoticeReplayed = !resetTaskSession && keptByPriorConnectionComposition
-    ? (keptByExactOmittedUsable || omittedUsableKeptCandidate ? [...rawOmissions] : [...omissions]) : [];
+  const connectionNoticeReplayed = !resetTaskSession && !availability && keptByPriorConnectionComposition ? [...omissions] : [];
   /**
    * Fork: the authorizations for a saved native context that the fingerprint did not account for. A run that was live across an install
    * and finished under a new controller leaves the row republished in the NEW composition while its checkpoint still holds the OLD one
@@ -476,7 +420,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // compatibility gate stands (a candidate matched it) but every authorization it built is revalidated against the selected source, which
     // must prove the same omissions, or its own complete skill change to this run's versions (the row's change need not equal it); on disagreement or missing proof it is dropped (fail closed).
     if (!digests.savedRunId) return { connectionNoticeReplayed: [], skillVersionsReplayed: [] };
-    if (storedFingerprintDiffers && digests.savedRunId === taskSession.lastRunId) return { connectionNoticeReplayed, skillVersionsReplayed };
+    if (storedFingerprintDiffers && digests.savedRunId === taskSession.lastRunId) {
+      return { connectionNoticeReplayed, skillVersionsReplayed, ...(availability ? { connectionAvailability: availability.authorization } : {}) };
+    }
     const sourceOmissions = (storedFingerprintDiffers ? connectionNoticeReplayed.length > 0 : true) && input.config.connectionInstructionOmissions?.length
       ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
         savedRunId: digests.savedRunId }) : [];
@@ -512,7 +458,6 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // A real stored identity change must let stock choose a new native session.
   const credentialIdentityResetRunId = taskSession?.sessionParamsJson?.paperclipAiCredentialIdentity != null &&
     !taskSessionCredentialCompatible ? run.id : null;
-  const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
@@ -551,6 +496,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (piSession) {
     const carried: SessionNoticeOwedCategory[] = [];
     if (instructionsReplayed) carried.push("instructions");
+    if (taskResumeSessionId && (owedBefore.includes("connectionInstructions") ||
+      availability?.lost.some(id => !input.config.connectionInstructionOmissions?.some(omission => omission.id === id)))) {
+      addUnavailableConnectionNotice(context);
+      carried.push("connectionInstructions");
+    }
     if (carried.length > 0) sessionConfigMetadata.noticeCarried = carried;
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }

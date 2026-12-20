@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { agents, connectionGrants, heartbeatRuns, toolConnectionInstalls, toolPolicies } from "@paperclipai/db";
+import { activityLog, agents, connectionGrantDelegations, connectionGrants, heartbeatRuns, toolConnectionInstalls, toolConnections, toolPolicies } from "@paperclipai/db";
 import { renderPaperclipWakePrompt, writePaperclipSkillSyncPreference, type PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { prepareConnectionInstructionDelivery } from "../services/connection-instructions.js";
@@ -11,6 +11,7 @@ import { attachPaperclipSessionMetadataToSessionParams } from "../services/heart
 import { applyMcpConnectionSkills } from "../services/mcp-skill-runtime.js";
 import { mcpSkillsService } from "../services/mcp-skills.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
+import { matchesRemoteWarmExecution } from "../services/native-runtime/native-session-executor.js";
 import { nativeToolContractFingerprintForTarget, rebindNativeSessionCheckpoint } from "../services/native-runtime/native-session-resume.js";
 import { materializeSelectedSkills } from "../services/native-runtime/runtime-context.js";
 import { nativeRuntimeContextFixture } from "../services/native-runtime/runtime-context.test-fixture.js";
@@ -23,7 +24,7 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes in connection availability", () => {
   const harness = createToolGatewayDbHarness();
-  async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: { legacy?: boolean; skill?: boolean; upgrade?: boolean } = {}) {
+  async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: { legacy?: boolean; skill?: boolean; upgrade?: boolean; delegated?: boolean } = {}) {
     const db = harness.db;
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, agentId = agent.id, issueId = issue.id, sessionId = randomUUID();
@@ -36,6 +37,13 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     await service.finishGalleryAppConnection(companyId, connection.id, {
       enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
     });
+    if (options.delegated) {
+      const [owner] = await db.insert(agents).values({ companyId, name: "Ledger owner", role: "engineer", adapterType: "process" }).returning();
+      await db.update(toolConnections).set({ credentialPolicy: "per_agent" }).where(eq(toolConnections.id, connection.id));
+      const [grant] = await db.update(connectionGrants).set({ kind: "agent", subjectAgentId: owner!.id, isDefault: false })
+        .where(eq(connectionGrants.connectionId, connection.id)).returning();
+      await db.insert(connectionGrantDelegations).values({ companyId, grantId: grant!.id, agentId, createdByUserId: "reviewer" });
+    }
     if (options.skill) {
       const mcp = mcpSkillsService(db);
       const uri = "skill://acme/billing/refunds/SKILL.md";
@@ -61,7 +69,7 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       const applied = await applyMcpConnectionSkills({ ...writePaperclipSkillSyncPreference(delivered, []), paperclipRuntimeSkills: [] as PaperclipSkillEntry[] }, loaded);
       const apps = await materializeSelectedSkills(applied, applied.paperclipRuntimeSkills, true);
       const hiring = { key: companyKey, runtimeName: "hiring", versionId };
-      const runtimeSkillEntries = [...applied.paperclipRuntimeSkills, hiring];
+      const runtimeSkillEntries = [hiring, ...applied.paperclipRuntimeSkills];
       const runtimeConfig = { ...applied, paperclipRuntimeSkills: runtimeSkillEntries };
       const prepared = await prepareHeartbeatSession(db, {
         run: { id: runId, createdAt: new Date() }, agent: runner,
@@ -103,14 +111,17 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     const [saved] = await db.insert(heartbeatRuns).values({ id, companyId, agentId, invocationSource: "on_demand", status: "succeeded", nativeIssueId: issueId,
       nativeSessionId: sessionId, runnerProfileJson: profile, contextSnapshot: { issueId, skillVersions: { [companyKey]: "v1" } } }).returning();
     const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId }, previous.prepared.configuredModel, previous.prepared.sessionConfigMetadata)!;
-    if (options.legacy) delete sessionParamsJson.paperclipConnectionSources;
-    const next = async () => {
+    if (options.legacy) delete sessionParamsJson.__paperclipConnectionSources;
+    const next = async (sourceId: string = id) => {
       const current = await turn(randomUUID(), options.upgrade ? "v2" : "v1", { lastRunId: id, sessionDisplayId: "provider-thread", goalSourceId: null, sessionParamsJson });
       const auth = await current.prepared.authorizeSavedContext({ saved: previous.execution.runtimeContext.aggregateDigest,
-        current: current.execution.runtimeContext.aggregateDigest, savedRunId: id });
+        current: current.execution.runtimeContext.aggregateDigest, savedRunId: sourceId });
+      const allowPiConnectionNotice = "connectionAvailability" in auth && auth.connectionAvailability
+        ? [{ availability: auth.connectionAvailability }] : auth.connectionNoticeReplayed;
       const rebind = () => rebindNativeSessionCheckpoint({ previousRun: saved!, currentExecution: current.execution,
-        allowPiConnectionNotice: auth.connectionNoticeReplayed, allowPiSkillVersionChange: auth.skillVersionsReplayed.length > 0 });
-      return { ...current, rebind, sessionId };
+        allowPiConnectionNotice, allowPiSkillVersionChange: auth.skillVersionsReplayed.length > 0 });
+      const warm = () => matchesRemoteWarmExecution(previous.execution, current.execution, false, allowPiConnectionNotice);
+      return { ...current, rebind, warm, sessionId };
     };
     return { visible, next, edit, companyId, connection, agentId };
   }
@@ -126,7 +137,9 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       expect(current.prepared.resetTaskSession).toBe(false);
       expect(current.prepared.taskResumeSessionId).toBe(current.sessionId);
       expect(current.rebind()?.sessionId).toBe("provider-thread");
+      expect(current.warm()).toBe(true);
       if (saved) expect(renderPaperclipWakePrompt(current.context.paperclipWake)).toMatch(/unavailable/i);
+      else expect(renderPaperclipWakePrompt(current.context.paperclipWake)).not.toMatch(/unavailable/i);
     });
   }
   it("keeps the conversation across a policy change with guidance alone", async () => {
@@ -136,7 +149,38 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     expect(current.prepared.resetTaskSession).toBe(false);
     expect(current.rebind()?.sessionId).toBe("provider-thread");
   });
-  for (const change of ["edit", "hidden edit", "different grant", "reassignment"] as const) it(`resets for a ${change}`, async () => {
+  it("keeps the same delegated agent grant on a policy flip but not after the share is withdrawn", async () => {
+    const f = await fixture("policy", true, { delegated: true });
+    await f.visible(false);
+    expect((await f.next()).rebind()?.sessionId).toBe("provider-thread");
+    await harness.db.delete(connectionGrantDelegations).where(eq(connectionGrantDelegations.agentId, f.agentId));
+    expect((await f.next()).prepared.resetTaskSession).toBe(true);
+  });
+  it("does not authorize a different source run or any later change to the current app skill", async () => {
+    const f = await fixture("policy", false, { skill: true });
+    await f.visible(true);
+    expect((await f.next(randomUUID())).rebind()).toBeNull();
+    const next = await f.next();
+    expect(next.rebind()?.sessionId).toBe("provider-thread");
+    const ctx = next.execution.runtimeContext;
+    ctx.skills.find(s => s.key.startsWith("mcp-skill/"))!.bundle.digest = hash("edited");
+    ctx.aggregateDigest = canonicalNativeRuntimeContextDigest(ctx);
+    expect(next.rebind()).toBeNull();
+    expect(next.warm()).toBe(false);
+  });
+  it("does not treat a new grant or an edit since a pre-update hidden save as an old source", async () => {
+    const f = await fixture("policy", false, { legacy: true });
+    await f.visible(true);
+    await harness.db.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: "owner", action: "tool_connection.updated",
+      entityType: "tool_connection", entityId: f.connection.id, details: {} });
+    expect((await f.next()).prepared.resetTaskSession).toBe(true);
+    const other = await fixture("policy", false, { legacy: true });
+    await harness.db.update(connectionGrants).set({ status: "revoked", isDefault: false }).where(eq(connectionGrants.connectionId, other.connection.id));
+    await harness.db.insert(connectionGrants).values({ companyId: other.companyId, connectionId: other.connection.id, kind: "organization", status: "active", isDefault: true });
+    await other.visible(true);
+    expect((await other.next()).prepared.resetTaskSession).toBe(true);
+  });
+  for (const change of ["edit", "hidden edit", "different grant", "reassignment"] as const) it(`resets for ${change}`, async () => {
     const f = await fixture("policy", change !== "hidden edit");
     if (change.includes("edit")) await f.edit("New returns policy.");
     if (change === "hidden edit") await f.visible(true);

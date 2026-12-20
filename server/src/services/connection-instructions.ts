@@ -21,6 +21,14 @@ const CONNECTION_INSTRUCTION_BLOCK_PREFIX = "Connection source and configuration
 /** A permitted connection whose guidance this run cannot use (its managed identity cannot use the connection). */
 export type ConnectionInstructionOmission = Pick<ToolConnection, "id" | "name"> & { reason: string };
 
+/** Internal Pi checkpoint authority: either legacy notice omissions or an exact change of available sources. */
+export type ConnectionAvailability = {
+  from: string | null; to: string | null;
+  removed: readonly (readonly [string, string, string])[];
+  added: readonly (readonly [string, string, string])[];
+};
+export type ConnectionReplay = ConnectionInstructionOmission | { availability: ConnectionAvailability };
+
 /** Authorization belongs to the gateway; this composer never selects recipients. */
 export function connectionInstructionBlock({ connection, grantId }: InstructionSource) {
   const parsed = connectionAgentInstructionsSchema.safeParse(connection.agentInstructions);
@@ -41,38 +49,26 @@ export function composeConnectionInstructions(sources: InstructionSource[]): Con
   return instructionSnapshot(`${CONNECTION_INSTRUCTIONS_HEADER}\n\n${blocks.join("\n\n---\n\n")}`);
 }
 
-/**
- * The standing snapshot as it would be composed with the given connections usable: the standing blocks kept as
- * they are, those connections' current guidance blocks added in connection-id order. Only a compatibility candidate
- * for session preparation; equality with the stored fingerprint then proves nothing else changed.
- */
-export function connectionInstructionsWithUsableConnections(
-  standing: ConnectionInstructionsSnapshot | null,
-  sources: ReadonlyArray<InstructionSource>,
-): ConnectionInstructionsSnapshot | null {
-  const blocks = new Map<string, string>();
-  if (standing?.text) {
-    const header = `${CONNECTION_INSTRUCTIONS_HEADER}\n\n`;
-    if (!standing.text.startsWith(header)) return null;
-    for (const block of standing.text.slice(header.length).split("\n\n---\n\n")) {
-      if (!block.startsWith(CONNECTION_INSTRUCTION_BLOCK_PREFIX)) return null;
-      const lineEnd = block.indexOf("\n");
-      if (lineEnd < 0) return null;
-      let connectionId: unknown;
-      try {
-        connectionId = (JSON.parse(block.slice(CONNECTION_INSTRUCTION_BLOCK_PREFIX.length, lineEnd)) as { connectionId?: unknown }).connectionId;
-      } catch { return null; }
-      if (typeof connectionId !== "string" || !connectionId) return null;
-      blocks.set(connectionId, block);
-    }
-  }
-  for (const source of sources) {
+/** Compare whole, freshly rendered blocks, not delimiters in administrator-written guidance. Connector resources are independent. */
+export function matchingConnectionSources(snapshot: ConnectionInstructionsSnapshot | null, sources: InstructionSource[]) {
+  const text = snapshot?.text ?? "";
+  if (snapshot && instructionSnapshot(text).digest !== snapshot.digest) return null;
+  const selected = sources.filter(source => {
     const block = connectionInstructionBlock(source);
-    if (block) blocks.set(source.connection.id, block);
-  }
-  if (!blocks.size) return null;
-  return instructionSnapshot(`${CONNECTION_INSTRUCTIONS_HEADER}\n\n${[...blocks.entries()]
-    .sort(([left], [right]) => left.localeCompare(right)).map(([, block]) => block).join("\n\n---\n\n")}`);
+    return block && deliveredConnectionInstructions(text, block);
+  });
+  const prefix = text.startsWith("## Assigned connector resources\n\n") ? text.split(`\n\n${CONNECTION_INSTRUCTIONS_HEADER}\n\n`, 1)[0]! : "";
+  if ([prefix, composeConnectionInstructions(selected)?.text].filter(Boolean).join("\n\n") !== text) return null;
+  return { prefix, ids: new Set(selected.map(source => source.connection.id)) };
+}
+
+/** A denied connection is not a discovery result. Name neither it nor its instructions in the wake. */
+export function addUnavailableConnectionNotice(context: Record<string, unknown>) {
+  const wake = context.paperclipWake as Record<string, unknown> | undefined;
+  const prior = wake?.connectionInstructions as ConnectionInstructionsSnapshot | null;
+  const note = "Some previously available connection guidance is unavailable this turn. Use only this turn's connections and skills.";
+  if (prior?.text.includes(note)) return;
+  context.paperclipWake = { ...wake, connectionInstructions: instructionSnapshot([prior?.text, note].filter(Boolean).join("\n\n")) };
 }
 
 /**

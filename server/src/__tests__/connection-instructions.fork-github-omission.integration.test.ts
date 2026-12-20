@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import { activityLog, companyMemberships, connectionGrants, heartbeatRuns, toolApplications, toolConnections } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { logger } from "../middleware/logger.js";
 import { composeConnectionInstructions, prepareConnectionInstructionDelivery, verifiedLegacyNoticeOmissions } from "../services/connection-instructions.js";
-import { connectionInstructionCompositionWithOmittedUsable, priorConnectionInstructionComposition } from "../services/heartbeat/session-preparation.js";
+import { priorConnectionInstructionComposition } from "../services/heartbeat/session-preparation.js";
+import { connectionInventory, connectionAvailabilityReplay, previousConnectionSelection } from "../services/heartbeat/connection-availability.fork.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
   buildEffectiveRunSessionConfigMetadata,
@@ -100,19 +101,22 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
   // As session preparation decides: the current inputs, the previous composition with this run's notice, and the
   // current connections composed as if the omitted ones were usable.
   const freshness = async (
-    ctx: { db: typeof harness.db; companyId: string; agentId: string },
+    ctx: { db: typeof harness.db; companyId: string; agentId: string; issueId: string },
     saved: unknown,
     current: unknown,
     omissions: Omission[],
   ) => {
     const currentInput = input(current);
     const prior = priorConnectionInstructionComposition(currentInput, omissions);
-    const usable = typeof connectionInstructionCompositionWithOmittedUsable === "function"
-      ? await connectionInstructionCompositionWithOmittedUsable(ctx.db, currentInput, {
-          companyId: ctx.companyId, agentId: ctx.agentId, omissions,
-        })
-      : null;
-    const candidates = [prior, usable].filter((candidate): candidate is NonNullable<typeof candidate> => candidate !== null);
+    const { db, companyId, agentId, issueId } = ctx;
+    const sessionId = randomUUID(), savedRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: savedRunId, companyId, agentId, nativeSessionId: sessionId, nativeIssueId: issueId,
+      invocationSource: "on_demand", status: "succeeded", runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" },
+        runtimeContext: { connectionInstructions: saved, skills: [] } } } });
+    const binding = { companyId, agentId, responsibleUserId: "instruction-owner" };
+    const replay = await connectionAvailabilityReplay(db, { ...binding, sessionId, issueId, savedRunId, candidate: currentInput,
+      inventory: await connectionInventory(db, binding), savedDigests: undefined });
+    const candidates = [...(prior ? [prior] : []), ...(replay ? [previousConnectionSelection(currentInput, replay.saved)] : [])];
     return resolveTaskSessionConfigFreshness({
       hasTaskSession: true, configuredModel: null,
       taskSessionParams: attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session" }, null, await buildEffectiveRunSessionConfigMetadata(input(saved))),
@@ -171,16 +175,17 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     const previousText = `${standing!.text}\n\n## Unavailable connection instructions\n\n- ${JSON.stringify(names[dropped])}: ${OMISSION_REASON}`;
     const previous = { text: previousText, digest: createHash("sha256").update(previousText).digest("hex") };
     // (i) Saved under the previous composition, with the notice: the same session.
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, previous, standing, unavailable)).toMatchObject({ reset: false });
+    const bindingIds = { db, companyId: run.company.id, agentId: run.agent.id, issueId: run.issue.id };
+    expect(await freshness(bindingIds, previous, standing, unavailable)).toMatchObject({ reset: false });
     // (ii) Saved before the connection was the agent's (no notice), and this run's identity cannot use it: the same session.
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, standing, standing, unavailable)).toMatchObject({ reset: false });
+    expect(await freshness(bindingIds, standing, standing, unavailable)).toMatchObject({ reset: false });
     // (iii) A real change to the usable connection's guidance: a new session, whichever way the saved one was composed.
     await service.updateConnection(connections[kept]!.id, { agentInstructions: { enabled: true, text: "Use the gamma release checklist." } });
     const changedUnavailable: Omission[] = [];
     const changed = await gateway.resolveConnectionInstructionsForRun(binding, changedUnavailable);
     expect(changedUnavailable).toEqual(unavailable);
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+    expect(await freshness(bindingIds, previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+    expect(await freshness(bindingIds, standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
   });
 
 
@@ -206,7 +211,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     expect(standing?.text).not.toContain(texts[1 - keptIndex]!);
     expect(standing?.text).not.toContain("## Unavailable connection instructions");
     // WANTED: the session saved while both were usable stays, and this turn's wake tells the omission.
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, saved, standing, unavailable)).toMatchObject({ reset: false });
+    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id, issueId: run.issue.id }, saved, standing, unavailable)).toMatchObject({ reset: false });
     const context: Record<string, unknown> = {};
     await prepareConnectionInstructionDelivery({ resolve: async () => standing, unavailable, context, config: {}, native: true });
     expect(renderPaperclipWakePrompt(context.paperclipWake)).toContain(
@@ -216,7 +221,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     const changedUnavailable: Omission[] = [];
     const changed = await gateway.resolveConnectionInstructionsForRun(binding, changedUnavailable);
     expect(changedUnavailable).toEqual(unavailable);
-    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id }, saved, changed, changedUnavailable))
+    expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id, issueId: run.issue.id }, saved, changed, changedUnavailable))
       .toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
   });
 

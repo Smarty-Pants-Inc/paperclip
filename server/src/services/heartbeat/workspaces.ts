@@ -2173,6 +2173,7 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
+  "__paperclipConnectionSources",
   SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
@@ -2216,6 +2217,8 @@ type EffectiveRunWorkspaceConfigCategory =
   (typeof EFFECTIVE_RUN_WORKSPACE_CONFIG_CATEGORIES)[number];
 
 export type EffectiveRunSessionConfigMetadata = {
+  /** Server-only comparison evidence for Pi, independent of tool access and the session fingerprint. */
+  connectionSources?: Record<string, string>;
   aiCredentialIdentity?: string;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
@@ -3342,6 +3345,8 @@ export function attachPaperclipSessionMetadataToSessionParams(
     next[SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY] =
       configMetadata.categoryFingerprints;
     // Every save states what is owed: a run that is not a compaction clears it, whatever the earlier params held.
+    delete next.__paperclipConnectionSources;
+    if (configMetadata.connectionSources) next.__paperclipConnectionSources = configMetadata.connectionSources;
     delete next[SESSION_NOTICE_OWED_KEY];
     if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
   }

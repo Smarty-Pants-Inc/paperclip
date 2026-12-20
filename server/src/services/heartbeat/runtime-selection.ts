@@ -1,3 +1,4 @@
+import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
 import { usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
@@ -244,6 +245,7 @@ export interface HeartbeatRuntimeSelectionInput {
     /** Fork: the authorizations for a saved native context whose digest differs from this run's (session-preparation.ts). */
     authorizeSavedContext?: (digests: { saved: string | null | undefined; current: string | null | undefined; savedRunId: string | null | undefined }) => Promise<{
       connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
+      connectionAvailability?: ConnectionAvailability;
       skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
     }>;
     isFailedChatRunRetry: boolean;
@@ -296,8 +298,8 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   nativeRunnerInstanceId: string | null;
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  /** The checkpoint selection's verified change in available connections or notice composition. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
@@ -572,7 +574,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const deliveredAssignmentDigestByPrompt = new Map<string, string | null>();
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
-  let allowPiConnectionNotice: ReadonlyArray<{ id: string; name: string; reason: string }> | undefined;
+  let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
   let getNativeFreshSessionHandoff: (() => Promise<string | null>) | undefined;
@@ -1334,7 +1336,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // native context's digest differs from this run's, the authorizations it needs are read for the source this run selected.
       const authorized = await authorizationsForSelectedSource(input.session, previousNativeRun, nativeRuntimeContext.aggregateDigest);
       const replayed = authorized.skillVersionsReplayed;
-      const noticeReplayed = authorized.connectionNoticeReplayed;
+      const noticeReplayed = authorized.connectionAvailability
+        ? [{ availability: authorized.connectionAvailability }] : authorized.connectionNoticeReplayed;
       const allowPiSkillVersionChange = replayed.length > 0 && taskResumeSessionId !== null
         && requestedNativeSessionId === taskResumeSessionId;
       // The same authority for an instructions edit. The saved conversation holds the
@@ -1777,7 +1780,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
  * by one function: the heartbeat hands it over whole, so no authorization is dropped by a hand-written copy.
  */
 export function resumeAuthorizationsFor(selection: {
-  allowPiConnectionNotice?: ReadonlyArray<{ id: string; name: string; reason: string }>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
 }) {
