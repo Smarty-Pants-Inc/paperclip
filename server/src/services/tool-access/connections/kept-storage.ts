@@ -8,9 +8,11 @@
 //
 // The instance's report (GET /api/instance/kept-storage) counts what is kept, by kind, with the bytes recorded when
 // each row was queued, and the bytes reserved by company deletions claimed but not yet torn down (a claim and its
-// teardown are separate steps). companies.deletion_reservations holds one entry per claim whose teardown is still
-// running, { claimId: bytes }: the teardown that finishes queues the rows and deletes the company row, and every entry
-// with it, in one transaction; a teardown that stops removes only its own entry. Nothing else changes them: an archive,
+// teardown are separate steps). companies.deletion_reservations holds one entry per claim whose teardown has not
+// finished, { claimId: bytes }: normally a teardown still running, but an entry outlives its teardown if the server
+// stops during it, if its release fails, or if a restore copies it. The teardown that finishes queues the rows and
+// deletes the company row, and every entry with it, in one transaction; a teardown that stops removes only its own
+// entry. A later deletion of the company is charged nothing for the room its entries hold. Nothing else changes them: an archive,
 // Emergency STOP or a status change does not stop a running teardown from queueing the bytes, and a second DELETE of
 // the same company does not stop the first. Only one teardown of a company can queue its rows (the first to delete the
 // company row; any other then finds no company), so a company counts once, at its largest entry.
@@ -245,7 +247,9 @@ export async function reserveCompanyDeletionKeptStorage(tx: WriteTx, companyIds:
   // The usage row already counts each claimed company at its largest held entry; the claim adds only what goes beyond it.
   const charged = each.reduce((sum, row) => sum + Math.max(0, row.bytes - (heldBytes.get(row.id) ?? 0)), 0);
   const limit = keptStorageLimit();
-  if (now.bytes + charged > limit.bytes) throw refusal("company_deletion", total);
+  // A claim that adds nothing beyond the entries its companies already hold is never refused, even while the count is past
+  // the limit: admitting it cannot raise the count, and its teardown is what clears an entry no teardown is running for.
+  if (charged > 0 && now.bytes + charged > limit.bytes) throw refusal("company_deletion", total);
   for (const row of each) {
     if (!row.rows) continue;
     await tx.update(companies).set({

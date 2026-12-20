@@ -997,10 +997,10 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await backupHolder`begin`;
       await backupHolder`lock table person_stop_receipts in access exclusive mode`;
       // "auto" with a transform cannot use pg_dump, so it reads each table with COPY. The table it leaves out,
-      // verification, is empty here.
+      // mcp_oauth_client_changes, is empty here.
       backup = runDatabaseBackup({
         connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
-        ...(engine === "javascript" ? { backupEngine: "javascript" as const } : { backupEngine: "auto" as const, excludeTables: ["verification"] }),
+        ...(engine === "javascript" ? { backupEngine: "javascript" as const } : { backupEngine: "auto" as const, excludeTables: ["mcp_oauth_client_changes"] }),
       });
       const deadline = Date.now() + DEADLINE_MS;
       // The backup's own wait: its row count of person_stop_receipts, which it reads after companies and the usage row.
@@ -1072,22 +1072,23 @@ describe("what is kept while connection content deletion is off, and its limit, 
       expect(restored.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes);
 
       // No teardown of A runs on the restored instance. Its 30 bytes stay counted, as reserved, until a deletion of A
-      // finishes. Deleting A again there is charged nothing for its own reservation, queues A's 30 bytes and clears it.
+      // finishes. With the count past the limit by 5, deleting A again adds nothing beyond its own reservation (A's 30
+      // bytes against its 30-byte entry), so it is admitted: it queues A's 30 bytes and clears the reservation, and the
+      // count does not move.
+      await restoredDb.insert(storedObjectDeletions).values({
+        companyId: randomUUID(), kind: "saved_response", objectKey: `fixture/runner-api/${randomUUID()}.json`,
+        byteSize: LIMIT + 5 - Number(restored.limitUsedBytes),
+      });
+      expect((await restoredReport()).limitUsedBytes).toBe(LIMIT + 5);
       const retried = await restoredServer.api("DELETE", `/companies/${a.companyId}`);
       expect(retried.status, JSON.stringify(retried.body)).toBe(200);
       expect(await restoredDb.select({ objectKey: storedObjectDeletions.objectKey, byteSize: storedObjectDeletions.byteSize })
         .from(storedObjectDeletions).where(eq(storedObjectDeletions.objectKey, savedA.objectKey))).toEqual([{ objectKey: savedA.objectKey, byteSize: 30 }]);
-      const first = await restoredReport();
-      expect(first.keptBytes).toBe(before.keptBytes + 30);
-      expect(first.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes - 30);
-
-      // Filled to the limit by what the restored database counts, the next one-byte removal is refused.
-      await restoredDb.insert(storedObjectDeletions).values({
-        companyId: randomUUID(), kind: "saved_response", objectKey: `fixture/runner-api/${randomUUID()}.json`,
-        byteSize: LIMIT - Number(first.limitUsedBytes),
-      });
       const full = await restoredReport();
-      expect(full.limitUsedBytes).toBe(LIMIT);
+      expect(full.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes - 30);
+      expect(full.limitUsedBytes).toBe(LIMIT + 5);
+
+      // Past the limit, a one-byte removal is refused.
       const restoredCompanyId = randomUUID();
       await restoredDb.insert(companies).values({ id: restoredCompanyId, name: "Kept storage", issuePrefix: `KR${restoredCompanyId.slice(0, 6).toUpperCase()}` });
       await restoredDb.insert(companyMemberships).values({
@@ -1105,7 +1106,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const refused = await restoredServer.api("DELETE", `/attachments/${link!.id}`);
       expect(refused.status, JSON.stringify(refused.body)).toBe(409);
       expect(refused.body).toMatchObject({ details: { code: "kept_storage_limit_reached", action: "attachment_removal", addingBytes: 1 } });
-      expect((await restoredReport()).limitUsedBytes).toBe(LIMIT);
+      expect((await restoredReport()).limitUsedBytes).toBe(LIMIT + 5);
     } finally {
       if (held) {
         await backupHolder`rollback`.catch(() => undefined);
@@ -1131,4 +1132,76 @@ describe("what is kept while connection content deletion is off, and its limit, 
   it("after restoring a COPY backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
     await restoreAcrossTeardown("copy");
   }, 600_000);
+  it("goes on with a COPY backup while DDL waits for a table the backup has counted", async () => {
+    // The backup counts each table's rows, then copies them. A lock held on verification (one row, no column default)
+    // stops it at that count; an ALTER-strength lock request on the same table then queues behind the backup's. When the
+    // first lock is let go, the backup counts the rows, and the DDL waits for the backup's transaction. Its COPY of those
+    // rows must not wait behind that DDL request: a second session would, while the backup waits for it.
+    const backupDir = await mkdtemp(join(home, "backup-"));
+    const verificationId = randomUUID();
+    await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+      values (${verificationId}, 'kept-storage-backup', 'fixture', now() + interval '1 hour', now(), now())`);
+    const holder = await db.$client.reserve();
+    const ddl = await db.$client.reserve();
+    let held = true;
+    let ddlRequest: Promise<unknown> | undefined;
+    let ddlPid: number | undefined;
+    let backup: Promise<{ backupFile: string }> | undefined;
+    const waiters = async () => (await db.execute(sql`select a.query, l.mode from pg_locks l join pg_stat_activity a on a.pid = l.pid
+      where l.relation = 'verification'::regclass and not l.granted`) as unknown as Array<{ query: unknown; mode: unknown }>)
+      .map((row) => `${String(row.mode)}: ${String(row.query)}`);
+    const until = async (done: (queries: string[]) => boolean, what: string) => {
+      const deadline = Date.now() + DEADLINE_MS;
+      for (;;) {
+        const queries = await waiters();
+        if (done(queries)) return;
+        if (Date.now() > deadline) throw new Error(`Not reached by the deadline: ${what}: ${JSON.stringify(queries)}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    };
+    try {
+      await holder`begin`;
+      await holder`lock table verification in access exclusive mode`;
+      backup = runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+      });
+      const countQuery = 'SELECT count(*)::int AS n FROM "public"."verification"';
+      await until((queries) => queries.some((query) => query.endsWith(countQuery)), "the backup counting verification");
+      ddlPid = Number((await ddl`select pg_backend_pid() as pid`)[0]?.pid);
+      await ddl`begin`;
+      ddlRequest = ddl`lock table verification in access exclusive mode`.execute();
+      await until((queries) => queries.some((query) => query.startsWith("AccessExclusiveLock: lock table verification")),
+        "the DDL lock request queued");
+      await holder`commit`;
+      holder.release();
+      held = false;
+
+      // The backup finishes: the DDL request, queued behind its transaction, is granted only after it commits.
+      let settled = false;
+      const finished = backup.then((result) => { settled = true; return result; });
+      const deadline = Date.now() + DEADLINE_MS;
+      while (!settled) {
+        if (Date.now() > deadline) throw new Error(`The backup did not finish while DDL waited: ${JSON.stringify(await waiters())}`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const { backupFile } = await finished;
+      const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
+      expect(archive).toContain(`COPY "public"."verification" (`);
+      expect(archive).toContain(verificationId);
+    } finally {
+      if (held) {
+        await holder`rollback`.catch(() => undefined);
+        holder.release();
+      }
+      // A DDL request still waiting (a backup that stalled behind it) is cancelled, so that both can end.
+      if (ddlPid) await db.execute(sql`select pg_cancel_backend(${ddlPid})`);
+      await ddlRequest?.catch(() => undefined);
+      await ddl`rollback`.catch(() => undefined);
+      ddl.release();
+      await backup?.catch(() => undefined);
+      await db.execute(sql`delete from verification where id = ${verificationId}`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
 });

@@ -541,12 +541,16 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   const canUsePgDump = !hasBackupTransforms(opts);
   const excludedTableNames = normalizeTableNameSet(opts.excludeTables);
   const nullifiedColumnsByTable = normalizeNullifyColumnMap(opts.nullifyColumns);
-  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+  // No connection lifetime: the driver would otherwise end this connection at a random 30 to 60 minutes, and a
+  // backup's transaction holds its one connection for as long as the backup runs.
+  const backupConnectionOptions = { max: 1, connect_timeout: connectTimeout, max_lifetime: null };
+  let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, backupConnectionOptions);
   let sqlClosed = false;
   const closeSql = async () => {
     if (sqlClosed) return;
     sqlClosed = true;
-    await sql.end();
+    // Bounded: a connection lost mid-transaction must not hold the backup's owner forever.
+    await sql.end({ timeout: 5 });
   };
   mkdirSync(opts.backupDir, { recursive: true });
   // Initial and final sleep checks can run within the same second. A failed
@@ -576,7 +580,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           throw error;
         }
         effectiveBackupEngine = "javascript";
-        sql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
+        sql = connectPostgres(opts.connectionString, backupConnectionOptions);
         sqlClosed = false;
       }
       if (dumped) {
