@@ -169,6 +169,7 @@ import {
   resolveAttentionStale,
   timestamp,
   toIso,
+  withQuestionResponsibleAudienceInput,
   type AttentionAudienceCompanyConfig,
   type AttentionAudienceInput,
   type AttentionChangeBasis,
@@ -1253,10 +1254,11 @@ function resolveBlockingIssue(
 
 /**
  * Raw audience inputs a single source branch already has in hand. The resolver
- * reads these plus the per-issue context; it deliberately has no field for
- * `responsibleUserId`, the routine creator, a connected account, the agent
- * owner, or a manual routine starter, so it is structurally impossible to route
- * a card by any of them (PAP-749 plan §1, Rule 2).
+ * reads these plus the per-issue context; it deliberately has no field for the
+ * routine creator, a connected account, the agent owner, or a manual routine
+ * starter (PAP-749 plan §1, Rule 2). `responsibleUserId` is only supplied for
+ * an unaddressed `ask_user_questions` card with no human assignee, as the
+ * last fallback before the claimable pool.
  */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
@@ -1365,6 +1367,7 @@ export async function resolveIssueAudienceContextMap(
     assigneeUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
+    responsibleUserId: string | null;
   }>();
 
   const parent1 = alias(issues, "audience_parent_1");
@@ -1412,6 +1415,13 @@ export async function resolveIssueAudienceContextMap(
               and cm.principal_id = ${projects.decisionOwnerUserId}
               and cm.status = 'active'
           ) then ${projects.decisionOwnerUserId} else null end`,
+          activeResponsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null and exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = ${companyId}
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${issues.responsibleUserId}
+              and cm.status = 'active'
+          ) then ${issues.responsibleUserId} else null end`,
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
@@ -1444,6 +1454,7 @@ export async function resolveIssueAudienceContextMap(
         assigneeUserId: row.assigneeUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
+        responsibleUserId: row.activeResponsibleUserId,
       });
       if (row.p1Id) {
         applyChainRow(row.p1Id, row.p1ParentId, row.p1CreatedByUserId, row.p1HumanCreated);
@@ -1499,6 +1510,7 @@ export async function resolveIssueAudienceContextMap(
       instigatorUserId,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
+      responsibleUserId: context?.responsibleUserId ?? null,
     });
   }
   return result;
@@ -2372,8 +2384,14 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         };
         const resolvedItems: AttentionItem[] = [];
         for (const item of dedupedItems) {
-          const input = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
-          const ctx = input.issueId ? audienceContext.get(input.issueId) ?? null : null;
+          const storedInput = audienceInputByDedupKey.get(item.dedupKey) ?? { issueId: null };
+          const ctx = storedInput.issueId ? audienceContext.get(storedInput.issueId) ?? null : null;
+          const input = item.sourceKind === "issue_thread_interaction"
+            ? withQuestionResponsibleAudienceInput(storedInput, {
+                kind: typeof item.subject.metadata?.kind === "string" ? item.subject.metadata.kind : "",
+                addresseeAgentId: item.resolverAudience?.addresseeAgentId ?? null,
+              }, ctx)
+            : storedInput;
           const change = changeBasisByDedupKey.get(item.dedupKey) ?? { content: null, since: item.createdAt };
           const keepForViewer = resolveAttentionItemAudienceState({
             item,

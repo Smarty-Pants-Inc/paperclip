@@ -17,6 +17,7 @@ import {
   readMetadataRequesterUserId,
   resolveAttentionItemAudienceState,
   timestamp,
+  withQuestionResponsibleAudienceInput,
   type DismissalState,
   type IssueAudienceContext,
 } from "./attention-item-model.js";
@@ -239,9 +240,14 @@ export async function loadTaskQuestions(
     });
     if (item.relatedIssue) Object.assign(item.relatedIssue, issue.statusProjection);
     const ctx = audienceContext.get(interaction.issueId) ?? null;
+    const input = withQuestionResponsibleAudienceInput(
+      { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId },
+      interaction,
+      ctx,
+    );
     const keepForViewer = resolveAttentionItemAudienceState({
       item,
-      input: { issueId: interaction.issueId, addresseeUserId: interaction.addresseeUserId },
+      input,
       ctx,
       change: { since: interaction.createdAt, required: interaction.required },
       audienceConfig,

@@ -41,6 +41,8 @@ export type AttentionAudienceInput = {
   reviewParticipantUserId?: string | null;
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
+  /** Only set for unaddressed `ask_user_questions` cards with no human assignee. */
+  responsibleUserId?: string | null;
 };
 
 export type IssueAudienceContext = {
@@ -49,6 +51,8 @@ export type IssueAudienceContext = {
   instigatorUserId: string | null;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
+  /** The task's responsible user when that user is an active company member. */
+  responsibleUserId?: string | null;
 };
 
 export type AttentionAudienceCompanyConfig = {
@@ -443,7 +447,32 @@ export function resolveAttentionAudience(
   if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
   const escalation = escalationOwnerAudience(ctx, companyConfig);
   if (escalation) return escalation;
+  if (input.responsibleUserId) {
+    return { kind: "user", userId: input.responsibleUserId, reason: "assignee" };
+  }
   return { kind: "pool", userId: null, reason: "none" };
+}
+
+/**
+ * An unaddressed question on a task with no human assignee belongs to the
+ * task's responsible user (when that user is an active member) instead of the
+ * claimable pool. Explicit addressees, human assignees and the existing chain
+ * stay ahead of this fallback; every other interaction kind is unchanged.
+ */
+export function withQuestionResponsibleAudienceInput(
+  input: AttentionAudienceInput,
+  interaction: { kind: string; addresseeAgentId?: string | null },
+  ctx: IssueAudienceContext | null,
+): AttentionAudienceInput {
+  if (
+    interaction.kind !== "ask_user_questions" ||
+    input.addresseeUserId ||
+    interaction.addresseeAgentId ||
+    !ctx?.responsibleUserId
+  ) {
+    return input;
+  }
+  return { ...input, responsibleUserId: ctx.responsibleUserId };
 }
 
 export function audienceMatchesView(
