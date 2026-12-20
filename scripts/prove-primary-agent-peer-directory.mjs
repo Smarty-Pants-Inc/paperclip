@@ -183,6 +183,7 @@ try {
     check(beaNewGot.wakes === 2 && beaNewGot.wakesByAnn && beaNewGot.startedRuns >= 1, "Bea-new: 2 wakes by Ann-main that started a run");
   }
   check(!beaMain.repliesNamedChat && !beaNewGot.repliesNamedChat, "no answer names a chat");
+  check([c, f, g, h1, h2, h3].every((r) => ![bea.id, beaNew.id].some((id) => JSON.stringify(r.body ?? null).includes(id))), "no answer names a receiving agent");
 } catch (error) {
   // Only this script's own step messages are printed; any other error by its kind alone.
   failures.push(error instanceof Error && /^[A-Za-z ',-]+(: HTTP \d{3})?$/.test(error.message) ? error.message : `error: ${error?.name ?? "unknown"}`);
