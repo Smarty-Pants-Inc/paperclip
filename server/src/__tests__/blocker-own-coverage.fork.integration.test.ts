@@ -198,6 +198,7 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         }
       }
       const app = express();
+      app.use(express.json());
       app.use((req, _res, next) => {
         req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
           memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
@@ -223,6 +224,35 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
         audience: { reason: "escalation_owner" } }]);
       expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
       expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(covered ? 0 : 1);
+    });
+
+  it.each(["scheduled", "running"].flatMap(phase => ["none", "person", "another agent", "same agent"].map(owner => ({ phase, owner }))))(
+    "checks the current assignee during a $phase file save: $owner", async ({ phase, owner }) => {
+      const { companyId, issueId, reviewerId, userId, app, api } = await fileRecovery(phase);
+      const parentId = await h.insertIssue({ companyId, identifier: "ATN-2", title: "Waiting on the files", status: "blocked" });
+      await h.db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: parentId, type: "blocks" });
+      if (owner === "none" || owner === "person") {
+        const assignment = { assigneeAgentId: null, assigneeUserId: owner === "person" ? userId : null };
+        const response = await request(app).patch(`/api/issues/${issueId}`).send(assignment).expect(200);
+        expect(response.body).toMatchObject({ ...assignment, status: "blocked" });
+      } else if (owner === "another agent") {
+        // No live assignment wake: it would cover the task independently of the old save.
+        await issueService(h.db).update(issueId, { assigneeAgentId: reviewerId });
+      }
+      const same = owner === "same agent";
+      for (const id of [issueId, parentId]) {
+        // A person is a waiting path for the parent even without a file save.
+        const covered = same || (id === parentId && owner === "person");
+        const state = covered ? "covered" : "needs_attention";
+        const detail = (await request(app).get(`/api/issues/${id}`).expect(200)).body;
+        const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: id }).expect(200)).body;
+        expect.soft(detail.blockerAttention).toMatchObject({ state, terminalBlockerIssueId: same && id === issueId ? null : issueId });
+        expect.soft(summary.blockerAttention.state).toBe(state);
+      }
+      const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+      expect.soft(mine.items).toMatchObject(same ? [] : [{ sourceKind: "blocker_attention", subject: { id: issueId } }]);
+      expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+      expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(same ? 0 : 1);
     });
 
   it.each(["no start", "recent attempt", "next attempt"])("bounds coverage for an old file save: %s", async progress => {
