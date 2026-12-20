@@ -243,6 +243,8 @@ async function reconnect(db: Db, connectionId: string, value: string) {
 // connection. Reached through routes: the connection is made per_user, then a
 // PATCH of its policy alone makes it shared. That PATCH names no credential,
 // so the connection and its grant keep the empty secret refs they were made with.
+// The cases refresh its catalog only after the repair: a refresh that reads the
+// grant, as the call does, may refuse it before.
 async function sharedConnectionWithEmptyGrant(db: Db, companyId: string, url: string, secretId: string) {
   const connection = await createConnectionThroughRoute(db, companyId, {
     config: { url },
@@ -393,7 +395,6 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const remote = await startRecordingMcpServer();
     try {
       const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, secret.id);
-      await refreshCatalog(db, connection.id);
 
       const replacement = `synthetic-${randomUUID()}`;
       const reconnect = await request(toolAccessApp(db))
@@ -401,6 +402,7 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
         .send({ credentialValues: { [HEADER_PATH]: replacement } });
       expect(reconnect.status, JSON.stringify(reconnect.body?.details ?? reconnect.body?.error ?? null)).toBe(200);
 
+      await expectRefreshSendsWith(db, connection.id, remote, replacement);
       await expectCallSucceedsWith(db, company.id, connection.id, remote, replacement);
     } finally {
       await remote.close();
@@ -415,7 +417,6 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const remote = await startRecordingMcpServer();
     try {
       const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, first.id);
-      await refreshCatalog(db, connection.id);
 
       const patch = await request(toolAccessApp(db))
         .patch(`/api/tool-connections/${connection.id}`)
@@ -423,6 +424,7 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
       expect(patch.status, JSON.stringify(patch.body)).toBe(200);
 
       // The gateway sends the grant's secret for the header's config path.
+      await expectRefreshSendsWith(db, connection.id, remote, value);
       await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
     } finally {
       await remote.close();
@@ -436,13 +438,13 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const remote = await startRecordingMcpServer();
     try {
       const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, secret.id);
-      await refreshCatalog(db, connection.id);
 
       const patch = await request(toolAccessApp(db))
         .patch(`/api/tool-connections/${connection.id}`)
         .send({ credentialSecretRefs: [secretRef(secret.id)] });
       expect(patch.status, JSON.stringify(patch.body)).toBe(200);
 
+      await expectRefreshSendsWith(db, connection.id, remote, value);
       await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
     } finally {
       await remote.close();
