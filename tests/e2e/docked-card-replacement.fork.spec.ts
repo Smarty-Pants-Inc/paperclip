@@ -5,7 +5,7 @@ async function json(response: APIResponse) {
   return response.json();
 }
 
-test("switching pending cards keeps the card folded and the reader in place", async ({ page, request }) => {
+for (const legacy of [true, false]) test(`switching pending cards keeps the card folded and the reader in place (${legacy ? "Legacy" : "Refresh"})`, async ({ page, request }) => {
   const company = await json(await request.post("/api/companies", { data: { name: "Reading with pending cards" } }));
   const issue = await json(await request.post(`/api/companies/${company.id}/issues`, { data: {
     title: "Review the report", status: "backlog",
@@ -20,7 +20,7 @@ test("switching pending cards keeps the card folded and the reader in place", as
       payload: { version: 1, prompt: "Approve this report?", acceptLabel: "Approve", rejectLabel: "Decline" },
     } }));
   }
-  await page.addInitScript(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+  await page.addInitScript(value => localStorage.setItem("paperclip.legacy-ui", String(value)), legacy);
   await page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`);
   const card = page.getByTestId("task-chat-composer-takeover");
   const next = card.getByRole("button", { name: "2 pending" });
@@ -28,7 +28,8 @@ test("switching pending cards keeps the card folded and the reader in place", as
   const scroller = page.getByTestId("task-chat-scroller");
   await expect.poll(() => scroller.evaluate(el => el.scrollTop > 120 && el.scrollHeight - el.clientHeight - el.scrollTop < 1)).toBe(true);
   await scroller.hover({ position: { x: 50, y: 60 } });
-  await page.mouse.wheel(0, -175);
+  // Legacy scrubs over 240px; Refresh folds after 78px of upward travel.
+  await page.mouse.wheel(0, legacy ? -250 : -175);
   await expect(card).toHaveAttribute("data-scrubbed-compact", "true");
   await card.evaluate(el => Promise.all(el.getAnimations().map(animation => animation.finished)));
   const anchor = scroller.locator('[id^="comment-"]').last();
