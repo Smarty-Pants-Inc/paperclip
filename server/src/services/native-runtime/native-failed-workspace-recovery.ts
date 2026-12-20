@@ -201,6 +201,11 @@ export async function preserveNativeFailedWorkspace(db: Db, selected: Pick<typeo
       && run.runnerProfileJson?.nativeWorkspaceSync == null
       && await releaseUnchangedRemoteWorkspaceWriterById(tx, { companyId: run.companyId,
         workspaceId: currentReference.workspaceId, runId: run.id })) return;
+    // The SSH driver has no retained sandbox. Its stopped writer is saved or
+    // handed to the board before lease release, not marked as a failed restore here.
+    if (source.provider === "ssh" && !coordinator.resultId && run.status === "cancelled"
+      && run.resultJson?.cancelledByActorType === "user" && hasAcknowledgedNativeRunStopRequest(run)
+      && run.runnerProfileJson?.nativeWorkspaceSync == null) return;
     // A stopped reusable sandbox is retained only with its exact stop receipt
     // while the workspace is still bound to this writer. Otherwise record nothing.
     if (!exhaustedAcceptedCopyback && source.status !== "active" && reusableLeasePolicies.includes(source.leasePolicy) && (!hasConfirmedSandboxStopAndRetain(source)

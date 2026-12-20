@@ -46,6 +46,23 @@ cleanup run. This includes descriptor reads that fail inside runtime selection. 
 preparation failure; another owner or a stale claim prevents cleanup. Settling
 that claim and recording file retention share a transaction.
 
+A person's Stop on SSH is different: releasing an SSH lease only updates a
+record. It does not stop the computer, prove the writer exited, or save any
+files. Before releasing a stopped native writer without an accepted result,
+Paperclip checks the original SSH binding, the suspended Runner and the host's
+process view. A detached tool using the directory also prevents a save. Only
+a verified writer can publish under the finalizer lock; publication checks
+the same owner, source, lease and workspace generation before waking waiters.
+
+If the host cannot be checked completely, capture fails, or the conversation
+seal is unverified, the next message waits on a board repair. This includes
+Pi over SSH: this path has no proof of the final history receipt. The repair
+identifies the source run, lease, host, directory and session. Have the host
+operator verify the writer stopped and copy that directory to a separate
+recovery location. Preserve the session file and verify the history end too
+before reconciling the run. Lease expiry is not permission to discard changes
+or to replay the stopped turn. A failed repair write defers lease release.
+
 Modern `remoteWorkspace` preparation references use the same failure-retention
 producer as workspace-sync descriptors. A failed native run can also retain an
 expired `awaiting_runner_reattach` coordinator after its task execution lock was
