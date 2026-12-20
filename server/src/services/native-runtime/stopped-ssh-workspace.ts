@@ -10,7 +10,7 @@ import { environmentService } from "../environments.js";
 import { preparedRemoteWorkspaceSource } from "../remote-workspace-lifecycle.js";
 import { saveRemoteWorkspace } from "../remote-workspaces.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
-import { NativeWorkspaceFinalizationBusyError, withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
+import { NativeWorkspaceFinalizationBusyError, tryLockNativeWorkspaceFinalization, withNativeWorkspaceFinalizationOwnership } from "./native-workspace-finalization-ownership.js";
 import { inspectSandboxSessionRunner } from "./sandbox-runner-port-holders.js";
 
 // A detached tool can outlive Runner. Inspect from outside the task directory;
@@ -86,6 +86,47 @@ async function recordRepair(db: Db, source: Source, reason: string) {
   });
 }
 
+/** A stopped SSH save reads the source; it never copies back into it. On
+ * loss of its lock, fence that exact claim into a board hold. This is not
+ * proof of process exit and grants no write, export or cleanup authority. */
+export async function handOffInterruptedSshStop(db: Db, selected: Run) {
+  const prior = selected.runnerProfileJson?.nativeWorkspaceFinalizationOwner as
+    { token?: string; stoppedSsh?: { issueId: string; reference: unknown } } | undefined;
+  if (!prior?.stoppedSsh || !prior.token) return false;
+  const { companyId, id: runId, nativeIssueId: issueId } = selected;
+  const ref = remoteWorkspaceRunReferenceSchema.safeParse(selected.runnerProfileJson?.remoteWorkspace);
+  if (!issueId || prior.stoppedSsh.issueId !== issueId || !ref.success || ref.data.state !== "prepared"
+    || !isDeepStrictEqual(prior.stoppedSsh.reference, ref.data)) return false;
+  const { workspaceId, epoch, remoteCwd, leaseId } = ref.data;
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    // Only a claim whose lock session has ended. A live owner keeps its save.
+    if (!await tryLockNativeWorkspaceFinalization(tx, { companyId, runId })) return false;
+    // The save's own lock order: task, coordinator, run.
+    const [task] = await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId),
+      eq(issues.id, issueId), eq(issues.executionWorkspaceId, workspaceId))).for("update");
+    const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.issueId, issueId))).for("update");
+    const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.id, runId))).for("update");
+    if (!task || !coordinator || coordinator.resultId || coordinator.leaseOwner || !run || run.status !== "cancelled"
+      || run.runtimeMode !== "native" || run.nativeIssueId !== issueId || run.resultJson?.cancelledByActorType !== "user"
+      || !hasAcknowledgedNativeRunStopRequest(run)
+      || !isDeepStrictEqual(run.runnerProfileJson?.nativeWorkspaceFinalizationOwner, prior)
+      || !isDeepStrictEqual(run.runnerProfileJson?.remoteWorkspace, selected.runnerProfileJson?.remoteWorkspace)) return false;
+    const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId),
+      eq(environmentLeases.id, leaseId), eq(environmentLeases.heartbeatRunId, runId), eq(environmentLeases.provider, "ssh")));
+    if (!lease || !await preparedRemoteWorkspaceSource(tx, lease)) return false;
+    await recordRepair(tx, { run, lease, issueId, workspaceId, epoch, remoteCwd }, "interrupted");
+    // The stale claim can no longer pass its own publication or cleanup check.
+    await tx.update(heartbeatRuns).set({
+      runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'nativeWorkspaceFinalizationOwner'`,
+    }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId),
+      sql`${heartbeatRuns.runnerProfileJson}#>>'{nativeWorkspaceFinalizationOwner,token}' = ${prior.token}`));
+    return true;
+  });
+}
+
 /** A run Stop has no accepted result to drive the ordinary export. An SSH
  * lease is only a binding, not a sandbox with a stop-and-retain receipt. */
 export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "companyId" | "id" | "runnerProfileJson">,
@@ -120,7 +161,9 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
   if (!coordinator || !driverKind || !provider || !nativeSessionId || !runnerInstanceId || !lease.environmentId || !isAcknowledgedNativeStop(run)) {
     return recordRepair(db, source, "stop_unverified");
   }
-  const result = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId, liveHeartbeat }, async ownership => {
+  if (await handOffInterruptedSshStop(db, run)) return;
+  const result = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId, liveHeartbeat,
+    stoppedSsh: { issueId, reference: ref.data } }, async ownership => {
     const service = environmentService(db);
     const environment = await service.getById(lease.environmentId!);
     const original = await service.getLeaseById(leaseId);

@@ -18,6 +18,7 @@ import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { nativeRunNeverLaunchedRunner, settleUnchangedNativeWorkspace } from "../environment-lease-release-deferral.js";
 import type { NativeRestartRecoveryClaim } from "./native-restart-recovery.js";
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
+import { handOffInterruptedSshStop } from "./stopped-ssh-workspace.js";
 import { hasAcknowledgedNativeRunStopRequest } from "../acknowledged-native-stop.js";
 import { logger } from "../../middleware/logger.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
@@ -534,6 +535,7 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
       return checkFailedWriter(entry, writer);
     }
     if (!canRun() || signal?.aborted) throw new Error("Cancelled workspace preservation stopped");
+    if (await handOffInterruptedSshStop(db, run)) return null;
     const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
     if (controllerDeadline && controllerDeadline > Date.now()) return { ...entry, dueAt: controllerDeadline };
     const [finalization] = await db.select().from(nativeRunFinalizations).where(and(

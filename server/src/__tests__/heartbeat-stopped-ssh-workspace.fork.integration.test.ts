@@ -191,6 +191,11 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             await expect.poll(async () => [...await db.$client`select evidence#>>'{sshWorkspaceRepair,reason}' as reason
               from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`],
             { timeout: 30_000 }).toEqual([{ reason: "interrupted" }]);
+            // The abandoned claim is retired, and nothing it started was published.
+            expect([...await db.$client`select runner_profile_json ? 'nativeWorkspaceFinalizationOwner' as claimed
+              from heartbeat_runs where id=${first!.id}`]).toEqual([{ claimed: false }]);
+            expect([...await db.$client`select id from workspace_operations where heartbeat_run_id=${first!.id}
+              and phase='remote_workspace_snapshot' and status='succeeded' and metadata->>'boundary'='final'`]).toEqual([]);
           } else await stop(first!.id);
           if (scenario === "repair refused") {
             await expect.poll(deferred, { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
