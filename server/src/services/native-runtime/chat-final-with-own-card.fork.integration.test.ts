@@ -1363,6 +1363,48 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
     for (const text of ["Should this move to billing?", "And also check billing."]) expect(close.task.prompt).not.toContain(text);
   }, 60_000);
 
+  // No run of the chat is live when the person cancels or withdraws the card: the held messages come back on a wake that waits for the deferred
+  // work pass, carrying the close. Before that pass, the person discards both messages. The wake keeps the close alone, and the pass that starts
+  // waiting work when nothing holds the chat must still start it: the close reaches the agent once.
+  it.each(["cancel", "withdraw"] as const)(
+    "the person discards both returned messages after a %s before the waiting wake starts, with no run live: the close still reaches the agent once",
+    async how => {
+    const settled = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "read", progressNote: true, parkedCardRecorded: true, drain: true });
+    await db.update(issueThreadInteractions).set({ continuationPolicy: "wake_assignee" }).where(eq(issueThreadInteractions.id, settled.cardId!));
+    await db.insert(companyMemberships).values({ companyId: settled.companyId, principalId: settled.userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: settled.userId }).where(eq(companies.id, settled.companyId));
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId: settled.userId, companyIds: [settled.companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(`${tmpdir()}/${settled.companyId}`))), errorHandler);
+    await request(app).post(`/api/issues/${settled.issueId}/interactions/${settled.cardId}/${how}`).send({}).expect(200);
+    const [restored] = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, settled.agentId)))
+      .filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(settled.openingId!));
+    expect(restored?.status).toBe("deferred_issue_execution");
+    const [issueBefore] = await db.select().from(issues).where(eq(issues.id, settled.issueId));
+    expect(issueBefore?.executionRunId).toBeNull();
+    for (const commentId of [settled.openingId!, settled.steerId!]) {
+      const queue = (await request(app).get(`/api/issues/${settled.issueId}/queued-comments`).expect(200)).body as { queueId: string; revision: string };
+      expect(queue.queueId).toBe(restored!.id);
+      await request(app).delete(`/api/issues/${settled.issueId}/queued-comments/${commentId}`).send({ queueId: queue.queueId, revision: queue.revision }).expect(200);
+    }
+    const [kept] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, restored!.id));
+    expect([kept?.status, queuedCommentIdsFromWakePayload(kept!.payload)]).toEqual(["deferred_issue_execution", []]);
+    // The deferred work pass, as the worker runs it once the wake has waited.
+    await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` }).where(eq(agentWakeupRequests.id, restored!.id));
+    await heartbeatService(db).resumeDeferredExecutionReceipts({ companyId: settled.companyId });
+    const named = (value: unknown) => ((value ?? {}) as Record<string, unknown>).interactionId === settled.cardId;
+    const closes = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.agentId, settled.agentId))).filter(row => named(row.contextSnapshot));
+    // The wake's own run, made and started by that pass, with the card's close and no message.
+    expect(closes.map(row => [["queued", "running"].includes(row.status), row.wakeupRequestId])).toEqual([[true, restored!.id]]);
+    expect(queuedCommentIdsFromRunContext(closes[0]!.contextSnapshot)).toEqual([]);
+    const responses = await materializeNativeInteractionResponses({ db, companyId: settled.companyId, issueId: settled.issueId, runId: closes[0]!.id,
+      agentId: settled.agentId, interactionIds: [settled.cardId!] });
+    expect(responses.map(item => [item.interactionId, item.response.status])).toEqual([[settled.cardId, "cancelled"]]);
+  }, 60_000);
+
   // The person dismisses the card while it still waits (another tab can still cancel or withdraw it): the held messages come back on the
   // dismissal's own wake, which carries no close (a dismissal has none). Then the person cancels or withdraws it. That close gives nothing back
   // (nothing is left held), so the agent's wake for it is the close's own: an earlier restoration must not stand in for it.
