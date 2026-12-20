@@ -44,3 +44,12 @@ The normal Vitest suite includes deterministic guards in
 history does not rerender or reparse markdown, changed content/gallery callbacks
 remain current, and collapsed tools mount on demand. These run in ordinary CI;
 the browser performance test is opt-in.
+
+The scroll-active restyle test opens `/tests/task-chat-scroll-active.html` in a
+real browser five times. The fixture renders the real `TaskMessageScroller`
+with 260 made-up messages inside the real query client and theme providers.
+CDP tracing with the `devtools.timeline` category records the
+`UpdateLayoutTree` event at the `data-scroll-active` clear; the test requires
+that recalc to touch only the scroller (fewer than 20 elements), not the whole
+message subtree, and checks that the scroller colour changes while descendants
+keep their idle colour.

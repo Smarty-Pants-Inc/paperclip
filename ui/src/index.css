@@ -1601,6 +1601,11 @@ html:has(.paperclip-app-shell[data-keyboard-open="true"] [data-classic-task-shel
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
 }
+/* scrollbar-color inherits. Pin direct children to the idle colour so toggling
+   the scroller's active mark restyles only the scroller, not every descendant. */
+.scrollbar-while-scrolling > * {
+  scrollbar-color: transparent transparent;
+}
 .scrollbar-while-scrolling::-webkit-scrollbar {
   width: var(--scrollbar-size);
   height: var(--scrollbar-size);
