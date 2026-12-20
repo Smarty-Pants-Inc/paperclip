@@ -72,13 +72,33 @@ function readRecords(result: unknown, runId: string): Records {
   return { mark, attempts, presses };
 }
 
+function holdsStop(press: Press, attempts: Attempt[]) {
+  if (press.target === "finalization") return true;
+  if (press.target !== "turn" && press.target !== "hold") return false;
+  return attempts.find(attempt => attempt.attemptId === press.attemptId)?.state !== "no_turn";
+}
+
+/** The run mark names only the first person. Read all effective presses on the locked run,
+ * including those that joined the same interrupt. A missed press takes no input. */
+export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) {
+  const { mark, presses, attempts } = readRecords(run.resultJson, run.id);
+  const effective = presses.filter(press => press.target === "startup" || holdsStop(press, attempts));
+  // Empty or unreadable arrays must not hide the original user's cutoff. A recorded
+  // miss still stands. Never apply the first user's clock to another user's press.
+  if (mark?.userId && mark.requestedAt && mark.interrupt?.state !== "no_turn" &&
+      !presses.some(press => press.userId === mark.userId && (press.target === "turn" || press.target === "hold" ||
+        press.target === "startup" || press.target === "finalization"))) {
+    return [...effective, { userId: mark.userId, pressedAt: mark.requestedAt }];
+  }
+  return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
+    ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
+}
+
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
  * missed, it goes, as the route's unmark makes a missed Stop a no-op, unless it carries a receipt. */
 function keptMark(result: unknown, { mark, attempts, presses }: Records): Stop | null {
   if (!mark) return null;
-  const live = (attemptId: string | null) => attempts.find(attempt => attempt.attemptId === attemptId)?.state !== "no_turn";
-  const holds = presses.length ? presses.some(press => press.target === "hold" ? !press.attemptId || live(press.attemptId)
-    : press.target === "finalization" || (press.target === "turn" && live(press.attemptId))) : attempts.some(attempt => attempt.state !== "no_turn");
+  const holds = presses.length ? presses.some(press => holdsStop(press, attempts)) : attempts.some(attempt => attempt.state !== "no_turn");
   if (!holds && !object(result).startupCancellation && !mark.returned) return null;
   // Records #468 kept inside the mark now live in the two arrays, under the same ids.
   const kept: Stop = { ...mark, ...(attempts.length ? { interrupt: attempts[attempts.length - 1] } : {}) };
