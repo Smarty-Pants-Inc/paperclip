@@ -4452,6 +4452,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Persistence may lag the next question: the answer matcher pairs this final with its saved
           // comment. With no final, a saved reply that carries none of the run's finals ends the segment.
           const carrier = final ? answerMatches.commentByFinal.get(final.id) : undefined;
+          // A deleted comment still owns the final it carried: never draw that prose again as the native fallback.
+          if (carrier && commentsById.get(carrier)?.deletedAt) return undefined;
           const reply = sourceReplies.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
