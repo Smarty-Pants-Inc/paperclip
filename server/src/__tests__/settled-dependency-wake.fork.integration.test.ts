@@ -126,6 +126,31 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     expect(await f.runs()).toMatchObject([{ wake: f.wake.id, status: "queued" }]);
   });
 
+  it.each(["version", "not owned", "legacy block", "recovery dependency"])("checks the current block before release: %s", async change => {
+    const f = await seed({ blocked: change === "version" || change === "not owned" });
+    const [task] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(f.wake.payload?.dependencyWait).toEqual({ runId: f.runId, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId });
+    if (change === "version") await issueService(ctx.db).update(f.issueId, { status: "blocked", actorUserId: f.actorId });
+    if (change === "legacy block") {
+      await ctx.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'dependencyWait'` })
+        .where(eq(agentWakeupRequests.id, f.wake.id));
+      await ctx.db.update(issues).set({ status: "blocked", blockedTransitionAt: sql`clock_timestamp()` }).where(eq(issues.id, f.issueId));
+    }
+    if (change === "not owned" || change === "recovery dependency") {
+      const [blocked] = await ctx.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId)).returning();
+      await ctx.db.update(issueRecoveryActions).set({ evidence: { ...f.hold.evidence,
+        nativeFailureBlock: { runId: f.runId, statusVersion: blocked.statusVersion },
+        completedTurnCleanupSettlement: { runId: f.runId, blockedStatus: change === "not owned" ? "not_owned" : "dependency_wait" },
+      } }).where(eq(issueRecoveryActions.id, f.hold.id));
+    }
+    await f.pass();
+    if (change === "recovery dependency") expect(await f.runs()).toMatchObject([{ wake: f.wake.id, status: "queued" }]);
+    else {
+      expect(await f.runs()).toEqual([]);
+      expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    }
+  });
+
   const descriptor = { owner: "board" as const, action: "Wait for board sign-off" };
   it("does not undo a board block that cleanup settlement deliberately kept", async () => {
     const f = await seed();

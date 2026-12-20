@@ -339,7 +339,7 @@ async function cancelledAutomaticReview(tx: Db, run: ReleaseRun) {
 }
 
 function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, run: ReleaseRun,
-  onlyWakeIds?: readonly string[]): WakeQueueTransaction {
+  onlyWakeIds?: readonly string[], settledTask?: IssueRow): WakeQueueTransaction {
   const treeControlSvc = issueTreeControlService(tx);
   const issuesSvc = issueService(tx);
   const interruptQueueId = run.runtimeMode !== "native" && run.status === "cancelled"
@@ -785,6 +785,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       const holderId = input.payload.quotaQuestionHolderRunId;
       const quotaQuestion = input.payload.mutation === "annotation_reaction" &&
         input.contextSnapshot.annotationReaction === "question" && typeof holderId === "string" && isUuidLike(holderId);
+      // Only the settled-hold release can authorize a checked dependency continuation.
+      delete input.contextSnapshot.settledDependencyDecision;
+      if (settledTask && input.contextSnapshot.wakeReason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
+          input.reason === "issue_execution_deferred" && !input.payload.executionWait) {
+        input.contextSnapshot.settledDependencyDecision = { wakeId: input.wakeId, status: settledTask.status,
+          statusVersion: settledTask.statusVersion, lastStatusDecisionId: settledTask.lastStatusDecisionId };
+      }
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1118,9 +1125,11 @@ async function recoveryHoldSettledForRun(tx: Db, input: { companyId: string; iss
   return !unfinished;
 }
 
-/** A dependency can finish while the run still owns the task, before its hold exists.
- * Match the original execution interval, not an arbitrary old hold on this task. */
+/** The dependency may finish before a hold exists. Both discovery and the locked
+ * release require the original owner and decision. For pre-stamp receipts only,
+ * require one possible source and no later block. */
 function dependencyWaitedOnRun(runId: SQL | string) {
+  const stamp = sql`${agentWakeupRequests.payload}->'dependencyWait'`;
   return sql`(${agentWakeupRequests.source} = 'automation' and ${agentWakeupRequests.reason} = 'issue_execution_deferred'
     and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}
     and ${agentWakeupRequests.payload}->'executionWait' is null and ${agentWakeupRequests.runId} is null
@@ -1130,9 +1139,45 @@ function dependencyWaitedOnRun(runId: SQL | string) {
         and source.agent_id = ${agentWakeupRequests.agentId} and source.runtime_mode = 'native'
         and source.status in ('failed', 'cancelled', 'interrupted', 'timed_out')
         and ${agentWakeupRequests.requestedAt} between source.created_at and source.finished_at
+        and ${issues.status} in ('todo', 'in_progress', 'blocked')
+        and (${issues.unblockDescriptor} is null or (${issues.status} = 'blocked'
+          and ${issues.unblockDescriptor}#>>'{owner,agentId}' = source.agent_id::text
+          and exists (select 1 from status_decisions decision
+            where decision.company_id = source.company_id and decision.issue_id = source.native_issue_id
+              and decision.id = ${issues.lastStatusDecisionId} and decision.application_state = 'applied'
+              and decision.reason_code = 'durable_dependency_blocker_bound' and decision.to_status = 'blocked'
+              and decision.decision_json->>'projectedStatusVersion' = ${issues.statusVersion}::text)))
+        and not exists (select 1 from issue_recovery_actions kept where kept.company_id = source.company_id
+          and kept.source_issue_id = source.native_issue_id and kept.evidence->>'runId' = source.id::text
+          and kept.evidence#>>'{completedTurnCleanupSettlement,blockedStatus}' = 'not_owned')
+        and case when ${stamp} is not null then ${stamp}->>'runId' = source.id::text
+          and ${stamp} ? 'lastStatusDecisionId' and (
+          (${stamp}->>'statusVersion' = ${issues.statusVersion}::text
+            and ${stamp}->>'lastStatusDecisionId' is not distinct from ${issues.lastStatusDecisionId}::text)
+          or (${issues.status} = 'blocked' and exists (select 1 from issue_recovery_actions owned
+            where owned.company_id = source.company_id and owned.source_issue_id = source.native_issue_id
+              and owned.status in ('resolved', 'cancelled') and owned.evidence->>'runId' = source.id::text
+              and owned.evidence#>>'{nativeFailureBlock,runId}' = source.id::text
+              and owned.evidence#>>'{nativeFailureBlock,statusVersion}' = ${issues.statusVersion}::text
+              and owned.evidence#>>'{completedTurnCleanupSettlement,blockedStatus}' = 'dependency_wait')))
+        else (${issues.blockedTransitionAt} is null or ${issues.blockedTransitionAt} <= ${agentWakeupRequests.createdAt})
+          and not exists (select 1 from heartbeat_runs other where other.company_id = source.company_id
+            and other.id <> source.id and (other.context_snapshot->>'issueId' = source.native_issue_id::text
+              or other.native_issue_id = source.native_issue_id or other.issue_id = source.native_issue_id)
+            and other.created_at <= ${agentWakeupRequests.requestedAt}
+            and (other.finished_at is null or other.finished_at >= ${agentWakeupRequests.requestedAt}))
+          and not exists (select 1 from status_decisions later where later.company_id = source.company_id
+            and later.issue_id = source.native_issue_id and later.to_status = 'blocked'
+            and later.application_state = 'applied' and later.applied_at > ${agentWakeupRequests.createdAt})
+          and not exists (select 1 from activity_log change where change.company_id = source.company_id
+            and change.entity_type = 'issue' and change.entity_id = source.native_issue_id::text
+            and change.created_at > ${agentWakeupRequests.createdAt} and (change.action = 'kept_task_blocked'
+              or change.details->>'status' = 'blocked' or change.details->>'toStatus' = 'blocked'
+              or change.details#>>'{changes,status,to}' = 'blocked')) end
         and coalesce(source.error_code, '') not in ('operator_interrupted', 'agent_paused')
         and not (coalesce(source.result_json, '{}'::jsonb) ?| array['personStop', 'cancellation', 'startupCancellation',
-          'nativeCancellation', 'executionCancellation', 'cancelledByActorType', 'cancelledByUserId', 'operatorInterrupted'])
+          'nativeCancellation', 'executionCancellation', 'cancelledByActorType', 'cancelledByUserId', 'operatorInterrupted',
+          'treeHoldTurnStop', 'pauseTurnStop', 'reassignmentStopRequested'])
         and not exists (select 1 from person_stop_receipts stop where stop.run_id = source.id)))`;
 }
 
@@ -1456,7 +1501,8 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
       // A park can still cancel a removal before or after retry promotion.
       // Keep incoming work on its own deliverable receipt instead.
       if ((current.status === "scheduled_retry" || current.status === "queued") &&
-          primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed") return null;
+          (current.contextSnapshot?.settledDependencyDecision ||
+            (primary?.requestedByActorType === "system" && primary.payload?.mutation === "blocker_removed"))) return null;
       const commentIds = queuedCommentIdsFromRunContext(input.mergedContextSnapshot);
       // A reviewed chat run attests one conversation. Never fold a message
       // into a run that already holds another conversation's messages; the
@@ -2056,7 +2102,8 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 
         const locked: LockedIssueExecution = { primaryIssue: toIssueSnapshot(issueRow), run: runSnapshot,
           recoveryOnly: recoveryOnly && !handoffAssigneeAgentId, ...(handoffAssigneeAgentId ? { handoffAssigneeAgentId } : {}) };
-        const result = await fn(locked, { host: buildHost(tx, deps), transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds) });
+        const result = await fn(locked, { host: buildHost(tx, deps),
+          transaction: buildTransaction(tx, deps, db, run, settledHoldWakeIds, settledHoldRelease ? issueRow : undefined) });
         if (ownRetryId && (result.outcome.kind !== "promoted" || result.outcome.run.wakeupRequestId !== ownRetryId)) {
           await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now);
         }

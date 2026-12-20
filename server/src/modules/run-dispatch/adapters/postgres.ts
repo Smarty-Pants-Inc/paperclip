@@ -53,6 +53,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
+import { settledDependencyDecision } from "../../../services/issue-dependency-wakeups.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -141,6 +142,7 @@ type LoadGateFactsResult =
   | { agentFound: true; facts: ScheduledRetryFacts }
   | { agentFound: false; issueId: string | null };
 type LoadStalenessFactsInput = {
+  dependency: ReturnType<typeof settledDependencyDecision>;
   requiresRemovalCheckout: boolean;
   responsibleUserId: string | null;
   conversationContinuation: boolean;
@@ -703,6 +705,13 @@ export function createPostgresRunDispatchAdapter(
       (rows) => rows[0] ?? null,
     );
 
+    // The only allowed version change is this run's own checkout to in_progress.
+    const dependency = input.dependency;
+    const checkedOut = issue?.checkoutRunId === input.runId && issue.status === "in_progress";
+    const decisionChanged = dependency && (!issue || issue.assigneeAgentId !== input.agentId ||
+      issue.lastStatusDecisionId !== dependency.lastStatusDecisionId ||
+      issue.status !== (checkedOut ? "in_progress" : dependency.status) ||
+      issue.statusVersion !== dependency.statusVersion + (checkedOut && dependency.status !== "in_progress" ? 1 : 0));
     const wakeCommentId = deriveCommentId(context);
     const isInteractionWake = allowsIssueInteractionWake(
       context,
@@ -808,7 +817,7 @@ export function createPostgresRunDispatchAdapter(
         : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
           ? "approval" : null,
       issueFound: issue !== null,
-      continuationDecisionChanged: Boolean(issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context)),
+      continuationDecisionChanged: Boolean(decisionChanged || (issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context))),
       issueStatus: issue?.status ?? null,
       issueAssigneeAgentId: issue?.assigneeAgentId ?? null,
       issueExecutionRunId: issue?.executionRunId ?? null,
@@ -1441,6 +1450,7 @@ export function createPostgresRunDispatchAdapter(
       }),
       loadStalenessFacts(
         {
+          dependency: settledDependencyDecision(run),
           requiresRemovalCheckout: run.status === "running" && Boolean(await removalForRun(tx, run)),
           runId: run.id,
           companyId: run.companyId,
@@ -1721,7 +1731,7 @@ export function createPostgresRunDispatchAdapter(
           // source coordinator lock after issue/run in this final phase.
           const removal = await removalForRun(tx, run);
           const facts = await loadStalenessFacts({ runId: run.id, companyId: run.companyId, agentId: run.agentId,
-            requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
+            dependency: settledDependencyDecision(run), requiresRemovalCheckout: Boolean(removal), responsibleUserId: run.responsibleUserId,
             conversationContinuation: run.runtimeMode === "legacy" && hasConversationContinuationPolicy(run.resultJson),
             issueId, contextSnapshot, scheduledRetryReason: run.scheduledRetryReason }, input.now, tx);
           const semantic = decideQueuedRunStaleness(facts, input.now);

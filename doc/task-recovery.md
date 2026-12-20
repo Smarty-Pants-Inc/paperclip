@@ -151,10 +151,13 @@ An accepted native result goes back to its existing finalizer. Recovery does
 not create a second agent to reproduce that result.
 
 If a dependency finishes while a run owns the task, the queue can save its
-wake before a recovery hold exists. Once that run's hold settles, the queue
-can deliver the saved wake once. A Stop, unfinished cleanup or an active
-execution hold still prevents release. Saving the files alone does not resolve
-a reconciliation hold.
+wake before a recovery hold exists. The wake records the run and the task's
+decision. After recovery, the queue delivers it once only if the decision
+still applies or recovery still owns the dependency block. Older receipts
+need one unambiguous run and no newer block. A board instruction, a Stop,
+unfinished cleanup or an active execution hold still prevents release.
+Checkout and dispatch recheck the decision. Saving the files alone does not
+resolve a reconciliation hold.
 
 ## Files, ownership and effects
 
