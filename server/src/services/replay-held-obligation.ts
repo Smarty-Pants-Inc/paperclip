@@ -18,8 +18,11 @@ export async function replayStopped(tx: Db, task: Task, agentId: string, sourceR
 }
 
 export function replayTurn(task: Task) {
-  return { status: task.status === "blocked" ? "todo" : task.status,
-    statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+  // The same transaction restores a failure-owned block to todo. The
+  // status trigger advances the version on that transition only.
+  const restoring = task.status === "blocked";
+  return { status: restoring ? "todo" : task.status,
+    statusVersion: task.statusVersion + (restoring ? 1 : 0), lastStatusDecisionId: task.lastStatusDecisionId };
 }
 
 /** Under the task lock, retain the original decision until the fresh wake has

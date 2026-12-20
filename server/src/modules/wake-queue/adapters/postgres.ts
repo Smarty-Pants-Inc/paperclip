@@ -1972,12 +1972,14 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // continuation in a new isolated workspace (or an abandoned remote epoch)
         // reuses none of them, so they no longer hold the task's next turn; any
         // other replacement still waits for them.
-        const replacement = settledHoldRelease || agentRunSupersededByFreshContinuation(run)
+        const superseded = agentRunSupersededByFreshContinuation(run);
+        const replacement = settledHoldRelease || superseded
           ? await freshContinuationReleaseState(tx, { companyId: input.companyId, runId: run.id }) : null;
-        if (!replacement?.isolated && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
+        const isolated = superseded && replacement?.isolated;
+        if (!isolated && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        if (input.resumeStrandedQueue && !replacement?.isolated && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
+        if (input.resumeStrandedQueue && !isolated && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
