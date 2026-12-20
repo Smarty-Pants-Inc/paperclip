@@ -20,6 +20,57 @@ type Run = typeof heartbeatRuns.$inferSelect;
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 export type PersonStop = { pressedAt: string; userId: string | null };
 
+/** Called after the cancellation wins, under the task and run locks. Stop
+ * returns the presser's text to their composer, never another author's.
+ * Return unread riders to their original receipts without granting a run. */
+export async function parkStoppedCommentReceipts(tx: Tx, run: Run, issueId: string) {
+  const result = run.resultJson, userId = result?.cancelledByUserId;
+  if (result?.cancelledByActorType !== "user" || typeof userId !== "string" || !userId || run.startedAt
+    || asRecord(result.executionRecovery)?.providerWorkStarted !== false || result.firstTurnDispatchCommitted
+    || readFirstTurnQueuedInputReceipt(run)) return;
+  const scope = and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
+    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    inArray(agentWakeupRequests.requestedByActorType, ["agent", "user"]),
+    inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment", "issue_execution_same_name"]));
+  const riders = await tx.select().from(agentWakeupRequests).where(scope).orderBy(asc(agentWakeupRequests.id)).for("update");
+  const returned = asRecord(result.personStop)?.returned;
+  const remaining = await unreadStoppedComments(tx, { companyId: run.companyId, issueId, agentId: run.agentId },
+    riders, userId, new Set(Array.isArray(returned) ? returned : []));
+  for (const wake of riders) {
+    const unread = remaining.get(wake.id);
+    if (!unread) continue;
+    await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null,
+      updatedAt: new Date(), payload: withQueuedCommentIdsInWakePayload({ ...wake.payload, preDispatchInputOnly: true,
+        preDispatchSourceRunId: run.id }, unread) }).where(and(scope, eq(agentWakeupRequests.id, wake.id)));
+  }
+}
+
+type Rider = Pick<typeof agentWakeupRequests.$inferSelect, "id" | "requestedByActorId" | "requestedByActorType" | "payload">;
+
+/** The same author and delivery checks at Stop and when a new Send takes custody. */
+export async function unreadStoppedComments(tx: Pick<Db, "select">, scope: { companyId: string; issueId: string; agentId: string },
+  riders: Rider[], stopper?: string, seen = new Set<string>()) {
+  const unread = new Map<string, string[]>();
+  const ids = [...new Set(riders.flatMap(w => queuedCommentIdsFromWakePayload(w.payload)).filter(isUuidLike))];
+  if (!ids.length) return unread;
+  const comments = await tx.select({ id: issueComments.id, type: issueComments.authorType, user: issueComments.authorUserId,
+    agent: issueComments.authorAgentId }).from(issueComments).where(and(eq(issueComments.companyId, scope.companyId),
+    eq(issueComments.issueId, scope.issueId), inArray(issueComments.id, ids), isNull(issueComments.deletedAt)));
+  const byId = new Map(comments.map(c => [c.id, c]));
+  const delivered = await deliveredQueuedCommentIds(tx, { ...scope, commentIds: ids });
+  for (const wake of riders) {
+    const owned = queuedCommentIdsFromWakePayload(wake.payload).filter(id => {
+      const c = byId.get(id);
+      return c && c.user !== stopper && c.type === wake.requestedByActorType && wake.requestedByActorId
+        && (c.agent ?? c.user) === wake.requestedByActorId && !seen.has(id) && !delivered.has(id);
+    });
+    if (owned.length) unread.set(wake.id, owned);
+    for (const id of owned) seen.add(id);
+  }
+  return unread;
+}
+
 /** Keep each source's order, including explicit queue reorders. Across sources,
  * use send order, not receipt arrival order: Steer can take a later queued item.
  * The running max makes a message wait behind its own source's earlier slots.

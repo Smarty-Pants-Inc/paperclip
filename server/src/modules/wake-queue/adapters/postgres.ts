@@ -2282,7 +2282,7 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId, personSend }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -2290,8 +2290,29 @@ export function createFreshIssueRunStore(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
       )) : [];
+      // A real Send can take the other authors' unread input from an
+      // earlier Stop. The old receipt cannot itself authorize a new run.
+      const w = agentWakeupRequests;
+      const stoppedInputForSend = personSend ? sql<boolean>`(${w.payload}->'preDispatchInputOnly' = 'true'::jsonb
+        and ${w.runId} is null and exists (select 1 from ${heartbeatRuns} stopped
+          join ${issues} task on task.company_id = stopped.company_id and task.id = ${issueId}
+          join ${issueComments} sent on sent.company_id = task.company_id and sent.issue_id = task.id
+          where stopped.company_id = ${companyId} and stopped.agent_id = ${agentId}
+            and stopped.id = ${canonicalExecutionUuid(sql`${w}.payload->>'preDispatchSourceRunId'`)}
+            and coalesce(stopped.native_issue_id, stopped.issue_id) = task.id and stopped.started_at is null
+            and stopped.status = 'cancelled' and stopped.result_json->>'cancelledByActorType' = 'user'
+            and stopped.result_json#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
+            and (stopped.context_snapshot->'queuedCommentSourceWakeIds' ? ${w}.id::text
+              or (${w}.reason = 'issue_execution_same_name'
+                and stopped.context_snapshot->'wakeCommentIds' ? (${w}.payload->>'commentId')))
+            and task.assignee_agent_id = stopped.agent_id and task.status in ('todo','in_progress')
+            and sent.id = ${personSend.commentId} and sent.author_type = 'user' and sent.author_user_id = ${personSend.userId}
+            and sent.created_by_run_id is null and sent.deleted_at is null and sent.created_at > stopped.finished_at))` : undefined;
       const candidates = receiptScope
         ? await tx.select({
+            ...(stoppedInputForSend ? { stoppedInputForSend } : {}),
+            requestedByActorType: agentWakeupRequests.requestedByActorType,
+            requestedByActorId: agentWakeupRequests.requestedByActorId,
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
@@ -2309,6 +2330,16 @@ export function createFreshIssueRunStore(
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
           : getExecutionBlocker(tx, companyId, issueId)
       );
+      if (!blocked && personSend && candidates.some(c => c.stoppedInputForSend)) {
+        const { unreadStoppedComments } = await import("../../../services/person-stop-before-turn.js");
+        const stopped = candidates.filter(c => c.stoppedInputForSend);
+        const unread = await unreadStoppedComments(tx, { companyId, issueId, agentId }, stopped);
+        for (const candidate of stopped) {
+          const ids = unread.get(candidate.id);
+          if (!ids) candidate.stoppedInputForSend = false;
+          else candidate.payload = withQueuedCommentIdsInWakePayload(candidate.payload, ids);
+        }
+      }
       return { handoffAgentId: handoff?.agentId ?? null, candidates: blocked ? [] : candidates };
     },
     readUndeliveredLegacyCommentIds(issueId, agentId, commentIds) {

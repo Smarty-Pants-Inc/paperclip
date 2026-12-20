@@ -196,9 +196,9 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
         expect(opening.messages.filter(m => m.id === id)).toMatchObject([{ body: original.body,
           authorType: original.authorType, authorId: original.authorAgentId ?? original.authorUserId }]);
       }
-      const source = receipts.filter(w => w.payload?.commentId === id);
+      const source = receipts.filter(w => w.payload?.commentId === id && w.status !== "cancelled");
       expect(source).toMatchObject([{ requestedByActorId: original.authorAgentId ?? original.authorUserId,
-        runId: owners[0]?.id ?? null, status: parked.length ? "deferred_issue_execution" : id === f.commentId ? "coalesced" : "queued" }]);
+        runId: owners[0]?.id ?? null, status: parked.length ? "deferred_issue_execution" : id === personCommentId ? "queued" : "coalesced" }]);
     }
   }
 
@@ -318,7 +318,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
-  it.each(["message", "Retry", "file evidence then Continue", "person only"])(
+  it.each(["message", "Retry", "file evidence then Continue", "person only", "already received", "system cancellation", "two peers", "repeat Stop", "peer joins queued run"])(
     "Stop before the first turn preserves each other author's input once: %s", async route => {
       const files = route === "Retry" || route === "file evidence then Continue";
       const f = await fixture(files ? "retained files" : "child diagnostic");
@@ -333,12 +333,14 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
         } }).where(eq(heartbeatRuns.id, latest.id));
       }
       await f.submit();
-      if (route === "message") await f.peer();
+      const other = route === "two peers" ? randomUUID() : null;
+      if (!files && route !== "person only" && route !== "peer joins queued run") await f.peer();
+      if (other) await f.peer(other);
       if (route === "file evidence then Continue") await f.intent();
       await f.approve();
       await f.sweep();
-      const peer = (await f.wakes()).find(w => w.payload?.commentId === f.commentId);
-      if (route !== "person only") expect(peer).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      let peer = (await f.wakes()).find(w => w.payload?.commentId === f.commentId);
+      if (route !== "person only" && route !== "peer joins queued run") expect(peer).toMatchObject({ status: "deferred_issue_execution", runId: null });
       closeProcessRunAdmission();
       try {
         let dependency: string | undefined;
@@ -367,28 +369,67 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
         const turns = async () => (await f.runs()).filter(r => r.status === "queued");
         await waitForReal(async () => expect(await turns()).toHaveLength(1));
         const [turn] = await turns();
-        if (peer) expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ status: "coalesced", runId: turn!.id });
+        if (route === "peer joins queued run") {
+          await f.peer();
+          peer = (await f.wakes()).find(w => w.payload?.commentId === f.commentId);
+          expect(peer).toBeDefined();
+        }
+        const peerId = peer?.id;
+        if (peer) expect((await f.wakes()).find(w => w.id === peerId)).toMatchObject({ status: "coalesced", runId: turn!.id });
+        if (route === "system cancellation") {
+          await f.heartbeat.cancelRun(turn!.id, "Replaced by the controller", { suppressImmediateRecovery: true });
+          expect((await f.wakes()).find(w => w.id === peer!.id)).toMatchObject({ runId: turn!.id, status: "coalesced" });
+          return;
+        }
+        if (route === "already received") {
+          await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+            status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: f.issueId,
+              wakeCommentIds: [f.commentId] }, invocationSource: "assignment" });
+          expect(await deliveredQueuedCommentIds(h.db, { ...f, commentIds: [f.commentId] })).toEqual(new Set([f.commentId]));
+        }
         const app = express();
         app.use(express.json());
         app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.userId }; next(); });
         app.use("/api", agentRoutes(h.db));
         app.use(errorHandler);
-        await request(app).post(`/api/heartbeat-runs/${turn!.id}/cancel`).send({}).expect(200);
+        const stop = () => request(app).post(`/api/heartbeat-runs/${turn!.id}/cancel`).send({}).expect(200);
+        await stop();
+        if (route === "repeat Stop") await stop();
         await f.sweep(true);
         await f.sweep();
         const stopped = (await f.runs()).find(r => r.id === turn!.id)!;
         expect(stopped.status).toBe("cancelled");
         expect((stopped.resultJson?.personStop as { returned?: string[] })?.returned ?? []).toEqual(own ? [own] : []);
         expect(await turns()).toHaveLength(0);
-        if (peer) {
-          expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ runId: null, status: "deferred_issue_execution",
+        if (route === "already received") {
+          expect((await f.wakes()).find(w => w.id === peer!.id)).toMatchObject({ runId: turn!.id, status: "coalesced" });
+        } else if (peer) {
+          expect((await f.wakes()).find(w => w.id === peerId)).toMatchObject({ runId: null, status: "deferred_issue_execution",
+            payload: { preDispatchInputOnly: true },
             requestedByActorType: "agent", requestedByActorId: f.sender });
-          await conserved(f, [f.commentId]);
+          const held = other ? [f.commentId, other] : [f.commentId];
+          await conserved(f, held);
+          expect((await api.get(`${path}/queued-comments`).expect(200)).body.state).toBe("deferred");
+          // The same assignee's next Send runs through the local process
+          // adapter so we can check the completed opening and delivery ledger.
+          await h.db.update(agents).set({ adapterType: "process" }).where(eq(agents.id, f.agentId));
           const next = (await api.post(`${path}/comments`).send({ body: "Please continue now." }).expect(201)).body.id;
           await waitForReal(async () => expect(await turns()).toHaveLength(1));
           const [fresh] = await turns();
-          expect(fresh!.contextSnapshot?.wakeCommentIds).toEqual([f.commentId, next]);
-          expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ runId: fresh!.id, status: "coalesced" });
+          expect(fresh!.contextSnapshot?.wakeCommentIds).toEqual([...held, next]);
+          await conserved(f, [...held, next], next);
+          expect((await f.wakes()).find(w => w.id === peerId)).toMatchObject({ runId: fresh!.id, status: "coalesced" });
+          resetProcessRunAdmissionForTests();
+          await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+          await f.heartbeat.drainActiveRunExecutions();
+          await f.sweep();
+          await f.sweep(true);
+          const sent = [...held, next];
+          expect(await deliveredQueuedCommentIds(h.db, { ...f, commentIds: own ? [...sent, own] : sent })).toEqual(new Set(sent));
+          const openings = (await f.runs()).flatMap(t => (t.contextSnapshot?.paperclipWake as { comments?: { id: string }[] })?.comments ?? []);
+          for (const id of sent) expect(openings.filter(c => c.id === id)).toHaveLength(1);
+          expect((await f.wakes()).some(w => !w.runId && w.status === "deferred_issue_execution"
+            && queuedCommentIdsFromWakePayload(w.payload).some(id => sent.includes(id)))).toBe(false);
         }
       } finally { resetProcessRunAdmissionForTests(); }
     });
