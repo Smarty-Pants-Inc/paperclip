@@ -60,13 +60,16 @@ type IssueQueueTx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 type IssueQueueWake = typeof agentWakeupRequests.$inferSelect;
 type IssueQueueRun = typeof heartbeatRuns.$inferSelect;
 type IssueRow = typeof issues.$inferSelect;
+type IssueQueueWakeSummary = Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
+  | "requestedByActorType" | "requestedByActorId">;
 type IssueQueueState = {
-  wake: Pick<IssueQueueWake, "id" | "companyId" | "payload" | "status" | "runId" | "agentId" | "reason"
-    | "requestedByActorType" | "requestedByActorId">;
+  wake: IssueQueueWakeSummary;
   state: "deferred" | "queued";
   queueRun: Pick<IssueQueueRun, "runtimeMode"> | null;
   /** The receipt already read for an interaction wake, reused by the queue builder. */
   response?: QueuedInteractionResponse | null;
+  /** Later deferred message wakes on the same task, in dispatch order; the board lists their held messages too. */
+  heldDeferredWakes?: IssueQueueWakeSummary[];
 };
 
 const QUEUED_INTERRUPT_HANDOFF_WAIT = { reason: "interrupt_handoff", message: "Sending your messages." } as const;
@@ -153,6 +156,7 @@ async function findQueuedCommentWake(
   let agentOnly: IssueQueueState | null = null;
   let firstTurn: IssueQueueState | null = null;
   let queuedBehindLive: IssueQueueState | null = null;
+  const deferredMessages: IssueQueueState[] = [];
   const hasMessage = async (wake: { payload: unknown }) => {
     const ids = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !claimedIds.has(id));
     if (ids.length === 0) return false;
@@ -195,18 +199,22 @@ async function findQueuedCommentWake(
       firstTurn ??= { wake, state: "deferred", queueRun: null };
       continue;
     }
-    if (isReceipt && receipt) continue;
     const readReceipt = () => readQueuedInteractionResponse(executor as Db, wake.companyId, issue.id, wake.payload);
     if (wake.status === "deferred_issue_execution") {
       if (isReceipt) {
+        // A later receipt cannot change a read that already found held messages.
+        if (deferredMessages.length > 0 || receipt) continue;
         const response = await readReceipt();
         if (response && !response.toolActionOutcome) receipt = { wake, state: "deferred", queueRun: null, response };
         continue;
       }
       const messages = await pendingMessages({ wake, state: "deferred", queueRun: null });
-      if (messages) return messages;
+      if (messages?.response !== undefined) return messages;
+      if (messages) deferredMessages.push(messages);
       continue;
     }
+    if (deferredMessages.length > 0) continue;
+    if (isReceipt && receipt) continue;
     if (!wake.runId) continue;
     const queueRun = await executor
       .select({ runtimeMode: heartbeatRuns.runtimeMode })
@@ -232,6 +240,11 @@ async function findQueuedCommentWake(
       if (messages && liveRun) queuedBehindLive ??= messages;
       else if (messages) return messages;
     }
+  }
+  const firstDeferredMessages = deferredMessages[0];
+  if (firstDeferredMessages) {
+    const heldDeferredWakes = deferredMessages.slice(1).map((state) => state.wake);
+    return heldDeferredWakes.length > 0 ? { ...firstDeferredMessages, heldDeferredWakes } : firstDeferredMessages;
   }
   return queuedBehindLive ?? receipt ?? agentOnly ?? firstTurn;
 }
@@ -717,9 +730,21 @@ export async function readBoardQueuedComments(input: {
     queueState?.state === "deferred"
       ? readActiveRun()
       : Promise.resolve(input.activeRun ?? null);
+  const heldDeferredWakes = queueState?.heldDeferredWakes ?? [];
   const [activeRun, rawComments] = await Promise.all([
     activeRunPromise,
-    queueCommentsForWake(input.executor, input.issue.id, wake, response),
+    (async () => {
+      const primary = await queueCommentsForWake(input.executor, input.issue.id, wake, response);
+      if (heldDeferredWakes.length === 0) return primary;
+      const extra = await Promise.all(heldDeferredWakes.map((extraWake) =>
+        queueCommentsForWake(input.executor, input.issue.id, extraWake, null)));
+      const seen = new Set<string>();
+      return [primary, ...extra].flat().filter((comment) => {
+        if (seen.has(comment.id)) return false;
+        seen.add(comment.id);
+        return true;
+      });
+    })(),
   ]);
   // Messages the active run took into its first turn are no longer queued.
   const claimedByFirstTurn = queueState?.state === "deferred" ? firstTurnClaimedCommentIds(activeRun) : new Set<string>();
