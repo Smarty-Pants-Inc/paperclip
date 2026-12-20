@@ -5,6 +5,7 @@ import type { AuthSession, CurrentUserProfile, UpdateCurrentUserProfile } from "
 import { authApi } from "@/api/auth";
 import { healthApi } from "@/api/health";
 import { ChangePasswordSection } from "@/components/ChangePasswordSection";
+import { OpenTimesSection } from "@/components/OpenTimesSection.fork";
 import { useCloudInstance } from "@/hooks/useCloudInstance";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { assetsApi } from "@/api/assets";
@@ -303,6 +304,8 @@ export function ProfileSettings() {
         {canChangePassword ? <ChangePasswordSection /> : null}
 
         <InboxAgentPolicyControl companyId={selectedCompanyId} />
+
+        <OpenTimesSection />
       </section>
     </div>
   );
