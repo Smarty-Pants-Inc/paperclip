@@ -10,6 +10,8 @@ import { SecretPicker } from "./SecretPicker";
 import { SecretPopoverForm } from "./CreateSecretPopover";
 import { Popover, PopoverContent } from "@/components/ui/popover";
 
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+
 // Radix (DropdownMenu/Popover) relies on Pointer Capture APIs that jsdom omits.
 const OriginalPointerEvent = globalThis.PointerEvent;
 beforeAll(() => {

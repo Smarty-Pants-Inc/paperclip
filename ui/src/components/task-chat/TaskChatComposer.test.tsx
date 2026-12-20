@@ -35,6 +35,8 @@ import { waitForStoppedRuns } from "../../lib/wait-for-stopped-runs";
 import { getLastComposerEffort } from "../../lib/recent-composer-effort";
 import type { ComposerRunSettings } from "./composer-run-settings";
 
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+
 // The session lookup never answers on its own; tests set the account directly.
 vi.mock("../../api/auth", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/auth")>();

@@ -5,7 +5,7 @@ import { expect, it, vi } from "vitest";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 import { LegacyUiSetting } from "./LegacyUiSetting";
 
-it("leaves Legacy UI off and explains a blocked preference write", () => {
+it("leaves Legacy UI on and explains a blocked preference write", () => {
   const container = document.createElement("div");
   const root = createRoot(container);
   const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
@@ -16,10 +16,10 @@ it("leaves Legacy UI off and explains a blocked preference write", () => {
     const toggle = container.querySelector<HTMLButtonElement>('[role="switch"]')!;
     const label = container.querySelector(`#${toggle.getAttribute("aria-labelledby")}`);
     expect(label?.textContent).toBe("Legacy UI");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
     flushSync(() => toggle.click());
-    expect(write).toHaveBeenCalledWith(DEVICE_STORAGE_KEYS.legacyUi, "true");
-    expect(toggle.getAttribute("aria-checked")).toBe("false");
+    expect(write).toHaveBeenCalledWith(DEVICE_STORAGE_KEYS.legacyUi, "false");
+    expect(toggle.getAttribute("aria-checked")).toBe("true");
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("Allow site storage");
   } finally {
     write.mockRestore();
