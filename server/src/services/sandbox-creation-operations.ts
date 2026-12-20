@@ -5,7 +5,14 @@ import { currentControllerProcess } from "./controller-process-identity.js";
 import { companies, environmentLeases, environments, heartbeatRuns, sandboxCreationOperations, type Db } from "@paperclipai/db";
 import { readEnvironmentCreationCleanupError, type PluginEnvironmentLease, type PluginEnvironmentLeaseObservation } from "@paperclipai/plugin-sdk";
 import { assertEnvironmentCompanyBinding, environmentService } from "./environments.js";
-import { ENVIRONMENT_CLEANUP_RETRY_MS, recoverableSandboxCreationCondition } from "./environment-cleanup-state.js";
+import {
+  ENVIRONMENT_CLEANUP_RETRY_MS,
+  SANDBOX_CREATION_RECOVERY_ATTEMPT_CAP,
+  SANDBOX_CREATION_RECOVERY_ATTEMPTS_METADATA_KEY,
+  readSandboxCreationRecoveryAttempts,
+  recoverableSandboxCreationCondition,
+} from "./environment-cleanup-state.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./heartbeat/run-terminal-statuses.js";
 import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup, writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { crashPoint } from "@paperclipai/shared/crash-points";
@@ -343,18 +350,91 @@ export async function recoverSandboxCreations(db: Db,
           .where(eq(sandboxCreationOperations.id, operation.id));
       });
     } catch {
-      const retry = await db.transaction(async tx => {
+      const recovery = await db.transaction(async tx => {
         const [company] = await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, candidate.companyId)).for("key share");
-        await notifyEnvironmentCleanup(tx, { companyId: candidate.companyId });
-        await tx.update(sandboxCreationOperations).set(company
-          ? { nextAttemptAt: new Date(Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS), updatedAt: new Date() }
-          : { state: "needs_reconciliation", updatedAt: new Date(),
-            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"company_deleted"}'::jsonb` })
-          .where(and(eq(sandboxCreationOperations.id, candidate.id), recoverableSandboxCreationCondition()));
-        return Boolean(company);
+        if (!company) {
+          await notifyEnvironmentCleanup(tx, { companyId: candidate.companyId });
+          await tx.update(sandboxCreationOperations).set({
+            state: "needs_reconciliation", updatedAt: new Date(),
+            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"company_deleted"}'::jsonb`,
+          }).where(and(eq(sandboxCreationOperations.id, candidate.id), recoverableSandboxCreationCondition()));
+          return { action: "company_deleted" as const };
+        }
+        const [operation] = await tx.select().from(sandboxCreationOperations)
+          .where(eq(sandboxCreationOperations.id, candidate.id)).for("update");
+        if (!operation || operation.state !== "pending") return { action: "none" as const };
+        const [run] = await tx.select({ status: heartbeatRuns.status }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, operation.runId), eq(heartbeatRuns.companyId, operation.companyId))).limit(1);
+        const terminalRun = run !== undefined && (HEARTBEAT_RUN_TERMINAL_STATUSES as readonly string[]).includes(run.status);
+        const providerLeaseId = typeof operation.metadata.creationProviderLeaseId === "string" && operation.metadata.creationProviderLeaseId.length > 0
+          ? operation.metadata.creationProviderLeaseId : null;
+        if (terminalRun) {
+          // A finished run cannot create again; close the operation so the sweep
+          // stops retrying it. A recorded provider resource still gets its stop.
+          if (providerLeaseId) return { action: "terminal_cleanup" as const, providerLeaseId };
+          await notifyEnvironmentCleanup(tx, { companyId: operation.companyId });
+          await tx.update(sandboxCreationOperations).set({
+            state: "needs_reconciliation", updatedAt: new Date(),
+            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"run_terminal"}'::jsonb`,
+          }).where(and(eq(sandboxCreationOperations.id, operation.id), recoverableSandboxCreationCondition()));
+          return { action: "run_terminal" as const };
+        }
+        const attempts = readSandboxCreationRecoveryAttempts(operation.metadata) + 1;
+        await notifyEnvironmentCleanup(tx, { companyId: operation.companyId });
+        if (attempts >= SANDBOX_CREATION_RECOVERY_ATTEMPT_CAP) {
+          await tx.update(sandboxCreationOperations).set({
+            state: "needs_reconciliation", updatedAt: new Date(),
+            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({
+              creationReconciliationReason: "recovery_attempts_exhausted",
+              [SANDBOX_CREATION_RECOVERY_ATTEMPTS_METADATA_KEY]: attempts,
+            })}::jsonb`,
+          }).where(and(eq(sandboxCreationOperations.id, operation.id), recoverableSandboxCreationCondition()));
+          return { action: "attempt_cap" as const, attempts };
+        }
+        await tx.update(sandboxCreationOperations).set({
+          nextAttemptAt: new Date(Date.now() + ENVIRONMENT_CLEANUP_RETRY_MS), updatedAt: new Date(),
+          metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || ${JSON.stringify({
+            [SANDBOX_CREATION_RECOVERY_ATTEMPTS_METADATA_KEY]: attempts,
+          })}::jsonb`,
+        }).where(and(eq(sandboxCreationOperations.id, operation.id), recoverableSandboxCreationCondition()));
+        return { action: "retry" as const, attempts };
       });
-      logger.warn({ errorKind: retry ? "sandbox_creation_recovery_failed" : "sandbox_creation_needs_reconciliation", operationId: candidate.id, companyId: candidate.companyId },
-        retry ? "Sandbox creation recovery will retry at its saved deadline" : "Sandbox creation company was deleted; operator reconciliation is required");
+      if (recovery.action === "terminal_cleanup") {
+        const providerMetadata = candidate.metadata.creationProviderMetadata !== null &&
+          typeof candidate.metadata.creationProviderMetadata === "object" && !Array.isArray(candidate.metadata.creationProviderMetadata)
+          ? candidate.metadata.creationProviderMetadata as Record<string, unknown> : undefined;
+        try {
+          await queueSandboxCreationCleanup(db, { id: candidate.id, companyId: candidate.companyId,
+            environmentId: candidate.originalEnvironmentId, providerLeaseId: recovery.providerLeaseId, providerMetadata });
+          logger.warn({ errorKind: "sandbox_creation_recovery_run_terminal", operationId: candidate.id,
+            companyId: candidate.companyId, state: "cleanup_pending" }, "Sandbox creation recovery queued cleanup for terminal run");
+        } catch {
+          await writeEnvironmentCleanup(db, tx => tx.update(sandboxCreationOperations).set({
+            state: "needs_reconciliation", updatedAt: new Date(),
+            metadata: sql`coalesce(${sandboxCreationOperations.metadata}, '{}'::jsonb) || '{"creationReconciliationReason":"run_terminal"}'::jsonb`,
+          }).where(and(eq(sandboxCreationOperations.id, candidate.id), recoverableSandboxCreationCondition())),
+          { companyId: candidate.companyId });
+          logger.warn({ errorKind: "sandbox_creation_recovery_run_terminal", operationId: candidate.id,
+            companyId: candidate.companyId, state: "needs_reconciliation" }, "Sandbox creation recovery closed operation for terminal run");
+        }
+        continue;
+      }
+      if (recovery.action === "run_terminal") {
+        logger.warn({ errorKind: "sandbox_creation_recovery_run_terminal", operationId: candidate.id,
+          companyId: candidate.companyId, state: "needs_reconciliation" }, "Sandbox creation recovery closed operation for terminal run");
+        continue;
+      }
+      if (recovery.action === "attempt_cap") {
+        logger.warn({ errorKind: "sandbox_creation_recovery_attempts_exhausted", operationId: candidate.id,
+          companyId: candidate.companyId, attempts: recovery.attempts }, "Sandbox creation recovery reached its attempt cap; operator reconciliation is required");
+        continue;
+      }
+      if (recovery.action === "none") continue;
+      logger.warn({ errorKind: recovery.action === "retry" ? "sandbox_creation_recovery_failed" : "sandbox_creation_needs_reconciliation",
+        operationId: candidate.id, companyId: candidate.companyId,
+        ...(recovery.action === "retry" ? { attempts: recovery.attempts } : {}) },
+        recovery.action === "retry" ? "Sandbox creation recovery will retry at its saved deadline"
+          : "Sandbox creation company was deleted; operator reconciliation is required");
     }
   }
 }
