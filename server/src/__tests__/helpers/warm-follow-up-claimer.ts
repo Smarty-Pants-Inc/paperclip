@@ -61,8 +61,6 @@ async function start(databaseUrl: string) {
         return;
       }
       const { companyId, agentId, runId } = command;
-      // Expose the five-second lease renewal race by waiting through one renewal before the deferral query.
-      await new Promise(resolve => setTimeout(resolve, 6_000));
       await heartbeat.resumeQueuedRunsAfterDrain({ companyId, agentId });
       const [row] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       // At the executor boundary use the saved pointer, native resume selector and owner wait check, not
