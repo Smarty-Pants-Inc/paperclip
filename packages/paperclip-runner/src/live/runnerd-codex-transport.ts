@@ -78,7 +78,7 @@ import type {
 import type { DurableRecoveryCoreCommand } from "../control-plane/prp-transport-types.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { NATIVE_ADOPTED_RUNNER_EXITED_CODE, NativeNotificationTransportFailure, NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
@@ -10634,7 +10634,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#publish();
           this.#failTransport(
-            new Error(
+            new NativeNotificationTransportFailure(
+              NATIVE_ADOPTED_RUNNER_EXITED_CODE,
               "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
             ),
           );

@@ -433,12 +433,33 @@ export class NativeGovernedWaitSettlementPendingError extends Error {
   }
 }
 
+/** Typed notification-transport failure codes that survive human wording changes. */
+export const NATIVE_ADOPTED_RUNNER_EXITED_CODE = "native_adopted_runner_exited" as const;
+export type NativeNotificationTransportFailureCode = typeof NATIVE_ADOPTED_RUNNER_EXITED_CODE;
+
+/** A notification-transport failure carrying a typed code alongside its human message. */
+export class NativeNotificationTransportFailure extends Error {
+  constructor(readonly code: NativeNotificationTransportFailureCode, message: string) {
+    super(message);
+    this.name = "NativeNotificationTransportFailure";
+  }
+}
+
+export function parseNotificationTransportFailureCode(value: unknown): NativeNotificationTransportFailureCode | null {
+  return value === NATIVE_ADOPTED_RUNNER_EXITED_CODE ? NATIVE_ADOPTED_RUNNER_EXITED_CODE : null;
+}
+
+export function readNotificationTransportFailureCode(error: unknown): NativeNotificationTransportFailureCode | null {
+  if (!error || typeof error !== "object" || !("code" in error)) return null;
+  return parseNotificationTransportFailureCode((error as { code?: unknown }).code);
+}
+
 /** A provider failed terminal is not a missing completion proposal. */
 export class NativeProviderTerminalFailure extends Error {
   readonly code = "native_provider_terminal_failed";
   declare readonly providerFailure?: ProviderFailure;
   constructor(readonly providerCode: string, readonly recoverable: boolean, message = "Provider session ended with a failed terminal",
-    providerFailure?: ProviderFailure | null) {
+    providerFailure?: ProviderFailure | null, readonly transportCode: NativeNotificationTransportFailureCode | null = null) {
     super(message);
     this.name = "NativeProviderTerminalFailure";
     if (providerFailure) Object.defineProperty(this, "providerFailure", { value: providerFailure, enumerable: false });

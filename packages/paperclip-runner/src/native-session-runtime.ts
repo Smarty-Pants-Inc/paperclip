@@ -23,7 +23,7 @@ import type {
   NativeSession,
   NativeSessionBackend,
 } from "./contracts/native-session-backend.js";
-import type { NativeSessionRecoveryResult, PersistedNativeSession } from "./contracts/native-session-backend.js";
+import { parseNotificationTransportFailureCode, type NativeSessionRecoveryResult, type PersistedNativeSession } from "./contracts/native-session-backend.js";
 import {
   PROVIDER_ATTACH_REFUSED,
   PROVIDER_PROCESS_CRASHED,
@@ -1686,6 +1686,7 @@ async function consumeTurn(
           failure.recoverable === true || payload.recoverable === true,
           typeof failure.message === "string" ? failure.message : undefined,
           readProviderFailure(failure.providerFailure),
+          parseNotificationTransportFailureCode(failure.transportCode),
         );
         if ((receipt?.disposition === "committed" || receipt?.disposition === "duplicate") && !providerFailure.recoverable && failure.code === "provider_exited"
           && failure.expected === false && failure.completedByExitedProcess === false

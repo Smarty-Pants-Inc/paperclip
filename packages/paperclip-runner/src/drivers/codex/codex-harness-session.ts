@@ -193,6 +193,7 @@ export class CodexHarnessSession
       this.protocolFailed = false;
       this.protocolFailureCode = null;
       this.protocolFailureMessage = null;
+      this.protocolFailureTransportCode = null;
       if (this.#deferredNotificationPump) {
         this.eventQueue.reopen();
         this.#deferredNotificationPump = false;
@@ -241,7 +242,8 @@ export class CodexHarnessSession
       throw new Error("Per-turn reasoning is not supported by this provider");
     }
     if (this.protocolFailed && this.protocolFailureCode) {
-      throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined);
+      throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined,
+        null, this.protocolFailureTransportCode);
     }
     if (
       this.terminal ||

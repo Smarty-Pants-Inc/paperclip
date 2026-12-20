@@ -288,6 +288,7 @@ import {
   NativeProviderSideEffectPendingError,
   NativeProviderStateIncompatibleError,
   NativeProviderTerminalFailure,
+  NATIVE_ADOPTED_RUNNER_EXITED_CODE,
   NativeGovernedWaitSettlementPendingError,
   NativeRunnerSourceReconciliationRequiredError,
   NativeRunnerClosedBeforeAttachmentError,
@@ -18781,7 +18782,7 @@ async function executePaperclipNativeSessionAttempt(
         && recoveryEvidence.recoveryMode === "exact_checkpoint_resume"
         && classifiedSource === "native_provider_terminal_failed" && error instanceof NativeProviderTerminalFailure
         && error.providerCode === "notification_transport_failed"
-        && error.message === "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active"
+        && error.transportCode === NATIVE_ADOPTED_RUNNER_EXITED_CODE
         ? input.restartRecovery.process : null;
       const sourceFailureCode = adopted ? "native_runner_process_exited" : classifiedSource;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
