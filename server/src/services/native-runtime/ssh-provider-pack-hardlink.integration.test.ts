@@ -1,5 +1,6 @@
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -92,13 +93,14 @@ async function writeSyntheticPack(root: string, revision = "b") {
   );
 }
 
-async function startHost(root: string) {
+async function startHost(root: string, options: { prependTargetPath?: string } = {}) {
   const home = join(root, "ssh-home");
   const bin = join(root, "bin");
   await mkdir(home, { recursive: true });
   await mkdir(bin, { recursive: true });
+  const targetPath = options.prependTargetPath ? `${options.prependTargetPath}:${runtimePath}` : runtimePath;
   // SSH sets HOME from passwd. Keep the runner cache and preinstalled packs inside this fixture.
-  const settings = shellQuote(`SetEnv=HOME=${home} PATH=${runtimePath}`);
+  const settings = shellQuote(`SetEnv=HOME=${home} PATH=${targetPath}`);
   await writeFile(join(bin, "sshd"), `#!/bin/sh\nexec ${sshd} -o PermitUserRC=no -o ${settings} "$@"\n`, { mode: 0o700 });
   const previousPath = process.env.PATH;
   try {
@@ -311,6 +313,104 @@ describe.skipIf(!sshSupport.supported)("SSH cached provider pack reuse", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 180_000);
+
+  it("falls back to a read-only full copy when cp -al is unavailable and keeps shared files read-only on removal", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-pack-cp-fallback-"));
+    const shimDir = join(root, "target-shim");
+    const shimLog = join(root, "cp-shim.log");
+    await mkdir(shimDir, { recursive: true });
+    const realCp = execFileSync("/bin/sh", ["-c", "command -v cp"], { encoding: "utf8" }).trim();
+    await writeFile(join(shimDir, "cp"), [
+      "#!/bin/sh",
+      `printf '%s\\n' "cp $*" >> ${shellQuote(shimLog)}`,
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "-al" ]; then exit 1; fi',
+      "done",
+      `exec ${shellQuote(realCp)} "$@"`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const oldSource = join(root, "old-pack");
+    const newSource = join(root, "new-pack");
+    await writeSyntheticPack(oldSource, "b");
+    await writeSyntheticPack(newSource, "d");
+    const oldSelected = resolveRemoteProviderPackSource(oldSource);
+    const newSelected = resolveRemoteProviderPackSource(newSource);
+    expect(newSelected.manifest.digest).not.toBe(oldSelected.manifest.digest);
+    let host: Awaited<ReturnType<typeof startHost>> | null = null;
+    try {
+      host = await startHost(root, { prependTargetPath: shimDir });
+      const config = await buildSshEnvLabFixtureConfig(host.state);
+      const prepare = (taskName: string, selected: typeof oldSelected) => prepareTask({
+        workspaceDir: host!.state.workspaceDir, taskName, spec: config,
+        sourceRoot: selected.configuredRoot, manifest: selected.manifest,
+      });
+
+      // No /opt pack matches the synthetic digest, so task-one uploads the old pack.
+      const first = await prepare("task-one", oldSelected);
+      expect(first).toMatchObject({
+        source: "uploaded",
+        root: join(host.state.workspaceDir, "task-one", ".paperclip-runtime/paperclip-runner/provider-pack"),
+        manifest: oldSelected.manifest,
+      });
+      const oldCache = join(host.home, ".local/share/paperclip-runner/cache/provider-pack", oldSelected.manifest.digest.replace(/^sha256:/, ""));
+      const firstTree = await walkTree(first.root);
+      const oldCacheTree = await walkTree(oldCache);
+      expect([...firstTree.values()].every(entry => !entry.writable)).toBe(true);
+      expect([...oldCacheTree.values()].every(entry => !entry.writable)).toBe(true);
+
+      // Runner session directories are traces and must survive pack maintenance.
+      const sessionDir = join(host.state.workspaceDir, "task-one", ".paperclip-runtime/paperclip-runner/sessions", "c".repeat(64));
+      await mkdir(sessionDir, { recursive: true });
+      await writeFile(join(sessionDir, "trace.txt"), "session trace\n");
+
+      // The second workspace gets the cached pack by full copy, never by links.
+      const second = await prepare("task-two", oldSelected);
+      expect(second).toMatchObject({
+        source: "preinstalled",
+        root: join(host.state.workspaceDir, "task-two", ".paperclip-runtime/paperclip-runner/provider-pack"),
+        manifest: oldSelected.manifest,
+      });
+      const secondTree = await walkTree(second.root);
+      expect([...secondTree.keys()].sort()).toEqual([...oldCacheTree.keys()].sort());
+      expect([...secondTree.entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
+      const firstInodes = new Set([...firstTree.values()].filter(entry => entry.kind === "file").map(entry => `${entry.dev}:${entry.ino}`));
+      const cacheInodes = new Set([...oldCacheTree.values()].filter(entry => entry.kind === "file").map(entry => `${entry.dev}:${entry.ino}`));
+      for (const [path, entry] of secondTree) {
+        if (entry.kind !== "file") continue;
+        expect(entry.nlink, path).toBe(1);
+        expect(firstInodes.has(`${entry.dev}:${entry.ino}`), path).toBe(false);
+        expect(cacheInodes.has(`${entry.dev}:${entry.ino}`), path).toBe(false);
+      }
+      const installedPack = JSON.parse(await readFile(join(second.root, "provider-pack.json"), "utf8")) as { payload: unknown };
+      expect(sha(canonicalProviderPackJson(installedPack.payload))).toBe(oldSelected.manifest.digest);
+      expect(await readFile(join(sessionDir, "trace.txt"), "utf8")).toBe("session trace\n");
+
+      // The release moves on: task-one clears its stale old pack and uploads the new one.
+      const replaced = await prepare("task-one", newSelected);
+      expect(replaced).toMatchObject({
+        source: "uploaded",
+        root: join(host.state.workspaceDir, "task-one", ".paperclip-runtime/paperclip-runner/provider-pack"),
+        manifest: newSelected.manifest,
+      });
+      expect(await readFile(join(sessionDir, "trace.txt"), "utf8")).toBe("session trace\n");
+      const taskTwoPack = join(host.state.workspaceDir, "task-two", ".paperclip-runtime/paperclip-runner/provider-pack");
+      expect.soft([...(await walkTree(taskTwoPack)).entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
+      expect.soft([...(await walkTree(oldCache)).entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
+
+      // The target PATH shim refused every cp -al, and the copy fallbacks ran instead.
+      const shimCalls = await readFile(shimLog, "utf8");
+      expect(shimCalls).toMatch(/^cp -al /m);
+      expect(shimCalls).toMatch(/^cp -cRp /m);
+      expect(shimCalls).toMatch(/^cp -Rp /m);
+    } finally {
+      if (host) {
+        await makeTreeWritable(root);
+        await stopSshEnvLabFixture(host.state).catch(() => undefined);
+      }
+      await makeTreeWritable(root);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 240_000);
 
   it("control: a preinstalled pack is linked without using the SSH cache", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-pack-preinstalled-"));
