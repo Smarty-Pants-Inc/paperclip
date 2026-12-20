@@ -198,6 +198,7 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
       let adopted = false;
       const heartbeat = heartbeatService(db, {
         nativeSessionBackendFactory: next => {
+          if (!("runtimeContext" in next)) throw new Error("Expected the admitted runtime context");
           const adoptedRun = next.binding.runId === runId && !adopted;
           const ready = (async () => {
             const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.binding.runId));
