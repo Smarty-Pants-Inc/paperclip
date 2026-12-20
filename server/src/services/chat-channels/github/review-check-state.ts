@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
@@ -31,7 +31,7 @@ export async function githubReviewRun(
   // Read the delivery's few comments first. A join lets the planner walk
   // the agent's whole run history by creation time; a known comment list
   // uses the wake-comment index, and no comment means no run to find.
-  const commentIds = [...new Set((await db
+  const links = await db
     .select({ commentId: chatMessageLinks.commentId })
     .from(chatDeliveries)
     .innerJoin(
@@ -44,9 +44,11 @@ export async function githubReviewRun(
         eq(chatMessageLinks.companyId, scope.companyId),
         eq(chatDeliveries.endpointId, scope.endpointId),
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${scope.deliveryId}`,
-        isNotNull(chatMessageLinks.commentId),
       ),
-    )).map(link => link.commentId!))];
+    );
+  // Drop commentless links after this narrow delivery lookup. Filtering on
+  // comment_id in SQL invites a scan of the company's whole comment index.
+  const commentIds = [...new Set(links.map(link => link.commentId).filter(id => id !== null))];
   if (commentIds.length) {
     [run] = await db
       .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
