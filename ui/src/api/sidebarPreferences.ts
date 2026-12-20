@@ -6,7 +6,9 @@ export const sidebarPreferencesApi = {
   updateCompanyOrder: (data: UpsertSidebarOrderPreference) =>
     api.put<SidebarOrderPreference>("/sidebar-preferences/me", data),
   getProjectOrder: (companyId: string) =>
-    api.get<SidebarOrderPreference>(`/companies/${companyId}/sidebar-preferences/me`),
+    api.get<SidebarOrderPreference & { userId: string }>(`/companies/${companyId}/sidebar-preferences/me`),
+  savePins: (companyId: string, expectedUserId: string, pinnedNavigation: string[], importOnly = false) =>
+    api.put<SidebarOrderPreference>(`/companies/${companyId}/sidebar-preferences/me`, { expectedUserId, pinnedNavigation, importOnly }),
   updateProjectOrder: (companyId: string, data: UpsertSidebarOrderPreference) =>
     api.put<SidebarOrderPreference>(`/companies/${companyId}/sidebar-preferences/me`, data),
 };

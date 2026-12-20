@@ -117,7 +117,7 @@ child.on('exit', code => process.exit(code ?? 0));
       } });
     }
     const edits: { holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
-      duringSetup?: () => Promise<void>; afterResume?: () => Promise<void> } = {};
+      duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void> } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -128,7 +128,11 @@ child.on('exit', code => process.exit(code ?? 0));
         const descriptor = await (await backend).descriptor();
         await edits.duringSetup?.();
         return descriptor;
-      }, openSession: async input => (await backend).openSession(input),
+      }, openSession: async input => {
+        const session = await (await backend).openSession(input);
+        await edits.afterOpen?.();
+        return session;
+      },
         recoverSession: async (session, options) => {
           const result = await (await backend).recoverSession!(session, options);
           if (result.recovered) await edits.afterResume?.();

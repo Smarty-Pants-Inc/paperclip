@@ -12,7 +12,15 @@
       "native": true
     },
     {
+      "config": "playwright-fold-under-reader.config.ts",
+      "mode": "strict"
+    },
+    {
       "config": "playwright-admin-sets-primary.config.ts",
+      "mode": "strict"
+    },
+    {
+      "config": "playwright-pinned-navigation.config.ts",
       "mode": "strict"
     },
     {

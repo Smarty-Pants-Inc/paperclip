@@ -198,6 +198,7 @@ import {
   importProviderCostsSchema,
   adjustCostSchema,
   // Sidebar
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
@@ -7809,7 +7810,7 @@ registry.registerPath({
   summary: "Update sidebar preferences for company",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(upsertSidebarOrderPreferenceSchema),
+    body: jsonBody(upsertCompanySidebarPreferenceSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
 });
