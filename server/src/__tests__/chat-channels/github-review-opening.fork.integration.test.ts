@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
-import { agents, issues, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
+import { agents, issues, nativeRunFinalizations, heartbeatRunEvents, chatDeliveries, chatGitHubConfigurations, heartbeatRuns, toolActionRequests, toolInvocations, toolPolicies, toolRateLimitCounters } from "@paperclipai/db";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { githubAutomaticReviewEvent } from "../../services/chat-github-events.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
@@ -20,6 +20,7 @@ import { companySkillService } from "../../services/company-skills.js";
 import { environmentService } from "../../services/environments.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -123,16 +124,22 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
   }
 
   /** The run's real configuration step, as the heartbeat runs it before dispatch; returns the wake it leaves. */
-  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>, options: { env?: Record<string, unknown>; aiBinding?: unknown } = {}) {
-    const { companyId, agentId, issueId, runId } = f.session;
-    await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
+  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>,
+    options: { env?: Record<string, unknown>; aiBinding?: unknown; recoveredRunId?: string } = {}) {
+    const { companyId, agentId, issueId } = f.session;
+    // A recovered run re-enters configuration as itself: its agent as it ran, its saved context and its persisted input.
+    const runId = options.recoveredRunId ?? f.session.runId;
+    if (!options.recoveredRunId) await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
       messageIds: ["41801"], cause: "chat_message" }).catch(() => undefined);
-    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
-      // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
-      ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
-      ...(options.env ? { env: options.env } : {}) } })
-      .where(eq(agents.id, agentId)).returning();
+    const [agent] = options.recoveredRunId ? await db.select().from(agents).where(eq(agents.id, agentId))
+      : await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
+        // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
+        ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
+        ...(options.env ? { env: options.env } : {}) } })
+        .where(eq(agents.id, agentId)).returning();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const persistedNativeExecutionInput = options.recoveredRunId
+      ? parseNativeExecutionInput((run.runnerProfileJson as Record<string, unknown>).nativeExecutionInput) : null;
     // A GitHub chat run is admitted checked out by the harness (as chat admission marks it).
     const context: Record<string, unknown> = { ...(run.contextSnapshot as Record<string, unknown>), paperclipHarnessCheckedOut: true };
     // The wake as the heartbeat's task-context step builds it before configuration (task-context.ts).
@@ -150,7 +157,7 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: (await environmentService(db).ensureLocalEnvironment(companyId)).id, selectedEnvironmentForConfig: null,
-        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput: null },
+        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db),
         appendRunEvent: async (source, event) => { await appendHeartbeatRunEvent(db, { companyId: source.companyId,
           agentId: source.agentId, runId: source.id, ...event }); }, finalizeAiConnectionBusyDeferral: vi.fn() },
@@ -616,5 +623,140 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(data.comments.rows.at(-1)).toMatchObject({ body: QUOTED });
       expect((await readCalls(run.id)).filter((call) => call.status === "succeeded")).toHaveLength(3);
     }, 60_000);
+    it.each([
+      ["with the opening it was admitted with", null],
+      ["with no opening, a rule having refused the read tool when it was admitted", "block"],
+    ] as const)("on restart recovery of a native run %s: no read again, and the saved opening stays as the submitted turn has it", async (_label, rule) => {
+      const comments = [commentJson(1), commentJson(2, QUOTED)];
+      const f = await reviewRun({ comments });
+      const [policy] = rule ? await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Review read rule", policyType: rule,
+        priority: 0, selectors: { catalogEntryId: (await readTool(f)).catalogEntryId! } }).returning() : [];
+      await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic" },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.session.agentId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.session.runId));
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const heartbeat = heartbeatService(db);
+      const context = structuredClone(f.run.contextSnapshot as Record<string, unknown>);
+      const wake = await heartbeat.wakeup(f.session.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
+      expect(wake).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      // The admitted run: its saved wake and the turn input stored for the runner.
+      const [admitted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      const input = (admitted.runnerProfileJson as Record<string, unknown>).nativeExecutionInput as { task: { prompt: string } };
+      expect(typeof input?.task?.prompt).toBe("string");
+      const saved = (admitted.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+      if (rule) expect(saved.githubReviewOpening ?? null).toBeNull();
+      else expect(input.task.prompt).toContain(saved.githubReviewOpening as string);
+      const callsBefore = await readCalls(admitted.id);
+      const requestsBefore = f.requests.length;
+      // Between admission and recovery GitHub's answer changes and the rule is gone: a new read would differ.
+      comments.push(commentJson(3, "A comment written after the run was admitted."));
+      if (policy) await db.delete(toolPolicies).where(eq(toolPolicies.id, policy.id));
+      // Restart recovery claims the run (running again, as its claim leaves it) and re-enters its configuration with
+      // its persisted native input.
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, error: null, errorCode: null })
+        .where(eq(heartbeatRuns.id, admitted.id));
+      const recovered = await prepareRun(f, { recoveredRunId: admitted.id });
+      expect(Object.hasOwn(recovered.wake, "githubReviewOpening")).toBe(Object.hasOwn(saved, "githubReviewOpening"));
+      expect(recovered.wake.githubReviewOpening).toEqual(saved.githubReviewOpening);
+      if (!rule) expect(input.task.prompt).toContain(recovered.opening!);
+      // Nothing was read again: no new gateway call and no GitHub request.
+      expect(await readCalls(admitted.id)).toEqual(callsBefore);
+      expect(f.requests).toHaveLength(requestsBefore);
+    }, 60_000);
+    it.each([
+      ["before its runner reached the provider", "with the opening it was admitted with", null, false],
+      ["before its runner reached the provider", "with no opening, a rule having refused the read tool when it was admitted", "block", false],
+      ["after the provider accepted its turn", "with the opening it was admitted with", null, true],
+      ["after the provider accepted its turn", "with no opening, a rule having refused the read tool when it was admitted", "block", true],
+    ] as const)("through the heartbeat's own restart recovery of a native run interrupted %s, %s: the run record it saves again keeps the submitted turn's opening", async (_when, _label, rule, submittedToProvider) => {
+      // A value registered for the issue's runs is quoted in the pull request's conversation.
+      const value = `registered-${"r".repeat(30)}`;
+      const comments = [commentJson(1, `A note with ${value} in it.`), commentJson(2, QUOTED)];
+      const f = await reviewRun({ comments });
+      await createRunOutputSecretStore(db).registerAll(f.session.companyId, f.session.runId, [value]);
+      const [policy] = rule ? await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Review read rule", policyType: rule,
+        priority: 0, selectors: { catalogEntryId: (await readTool(f)).catalogEntryId! } }).returning() : [];
+      await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic" },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.session.agentId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.session.runId));
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const heartbeat = heartbeatService(db);
+      const context = structuredClone(f.run.contextSnapshot as Record<string, unknown>);
+      const wake = await heartbeat.wakeup(f.session.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
+      expect(wake).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      // The admitted run: its saved wake and the turn input stored for the runner (the turn it submits).
+      const [admitted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      expect(admitted.runtimeMode).toBe("native");
+      const submitted = structuredClone((admitted.runnerProfileJson as Record<string, unknown>).nativeExecutionInput) as { task: { prompt: string } };
+      expect(typeof submitted?.task?.prompt).toBe("string");
+      const saved = (admitted.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+      if (rule) expect(saved.githubReviewOpening ?? null).toBeNull();
+      else expect(submitted.task.prompt).toContain(saved.githubReviewOpening as string);
+      const callsBefore = await readCalls(admitted.id);
+      const requestsBefore = f.requests.length;
+      // Between admission and the restart GitHub's answer changes and the rule is gone: a new read would differ.
+      comments.push(commentJson(3, `A comment written after the run was admitted, quoting ${value} again.`));
+      if (policy) await db.delete(toolPolicies).where(eq(toolPolicies.id, policy.id));
+      // The controller died while the run held its task: the run is still running and its runner never reached the
+      // provider. A marker in the saved wake shows below that the recovered execution rebuilt the wake and saved it again.
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, error: null, errorCode: null,
+        contextSnapshot: { ...(admitted.contextSnapshot as Record<string, unknown>), paperclipWake: { ...saved, savedBeforeRestart: true } } })
+        .where(eq(heartbeatRuns.id, admitted.id));
+      await db.update(issues).set({ executionRunId: admitted.id, status: "in_progress" }).where(eq(issues.id, f.session.issueId));
+      await db.update(nativeRunFinalizations).set({ phase: "observed", recoveryState: null, failureCode: null, failureDetail: null,
+        recoveryHistory: [] }).where(eq(nativeRunFinalizations.runId, admitted.id));
+      if (submittedToProvider) {
+        // The provider had accepted the submitted turn when the controller died: the run holds the provider's checkpoint and
+        // the runner's events for that turn, and its runner process is gone.
+        const execution = (admitted.runnerProfileJson as Record<string, unknown>).nativeExecutionInput as {
+          session: { normalizedSessionId: string; driverKind: string } };
+        const sessionId = execution.session.normalizedSessionId;
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { ...(admitted.runnerProfileJson as Record<string, unknown>), sessionCheckpoint: {
+          driverKind: execution.session.driverKind, sessionId,
+          identity: { companyId: f.session.companyId, issueId: f.session.issueId, runId: admitted.id, agentId: f.session.agentId, sessionId },
+          providerSessionId: "accepted-provider-session", activeTurnId: null, semanticResult: null,
+          terminal: { runTerminalState: "failed", turnTerminalState: "failed" },
+          terminalTurns: [{ turnId: "submitted-turn", fingerprint: JSON.stringify({ terminalState: "failed", result: null,
+            error: { code: "provider_turn_lost_on_restore", recoverable: true } }) }],
+        } } }).where(eq(heartbeatRuns.id, admitted.id));
+        for (const event of [{ eventType: "native.process_start_requested" }, { eventType: "turn.accepted", turnId: "submitted-turn" }]) {
+          await appendHeartbeatRunEvent(db, { companyId: f.session.companyId, agentId: f.session.agentId, runId: admitted.id,
+            eventType: event.eventType, stream: "system", level: "info",
+            payload: { prpEvent: { runId: admitted.id, eventType: event.eventType, sourceKind: "runner",
+              ...("turnId" in event ? { turnId: event.turnId } : {}), payload: {} } } });
+        }
+      }
+      // The run's trace as the restart left it.
+      const traceBefore = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, admitted.id)).orderBy(heartbeatRunEvents.seq);
+      // The successor's startup recovery claims the run and re-enters its execution (recovery.ts, nativeRestartRecovery).
+      const recovery = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [admitted.id]);
+      expect(recovery.claims).toEqual([expect.objectContaining({
+        kind: submittedToProvider ? "resume_dead_runner" : "bootstrap_incomplete", runId: admitted.id })]);
+      await heartbeat.drainActiveRunExecutions();
+      const [recovered] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, admitted.id));
+      const recoveredWake = (recovered.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+      // The recovered execution saved its rebuilt wake (the marker is gone) and kept the admitted input.
+      expect(recoveredWake).not.toHaveProperty("savedBeforeRestart");
+      expect((recovered.runnerProfileJson as Record<string, unknown>).nativeExecutionInput).toEqual(submitted);
+      // The run record keeps the opening the submitted turn carries, absence included.
+      expect(Object.hasOwn(recoveredWake, "githubReviewOpening")).toBe(Object.hasOwn(saved, "githubReviewOpening"));
+      expect(recoveredWake.githubReviewOpening).toEqual(saved.githubReviewOpening);
+      if (!rule) expect(submitted.task.prompt).toContain(recoveredWake.githubReviewOpening as string);
+      // The registered value is in none of the recovered run's record, its submitted turn or the gateway's records.
+      for (const text of [JSON.stringify(recovered.contextSnapshot), JSON.stringify(recovered.runnerProfileJson), await storedForRun(admitted.id)])
+        expect(text).not.toContain(value);
+      // The trace the run had before the restart is kept as it was.
+      const traceAfter = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, admitted.id)).orderBy(heartbeatRunEvents.seq);
+      expect(traceAfter.slice(0, traceBefore.length)).toEqual(traceBefore);
+      // Nothing was read again: no new gateway call and no GitHub request.
+      expect(await readCalls(admitted.id)).toEqual(callsBefore);
+      expect(f.requests).toHaveLength(requestsBefore);
+    }, 90_000);
   });
 });
