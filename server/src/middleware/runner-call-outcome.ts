@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
 import { RUNNER_API_CALL_HEADER } from "../services/native-runtime/runner-api-client.js";
 import { persistActivity } from "../services/activity-log.js";
+import { retryTransientLockContention } from "../services/transient-lock-contention.js";
 import { RUNNER_API_COMPLETED_ACTION, RUNNER_API_RECEIVED_ACTION, RUNNER_API_RELEASED_ACTION } from "../services/recovery-effect-receipts.js";
 import { logger } from "./logger.js";
 
@@ -19,11 +20,10 @@ export async function recordRunnerApiOutcome(db: Db, input: {
 }
 
 /**
- * A runner-keyed request reaches a route only after its arrival marker has committed, while its run is
- * unfinished and its call key is not released. The run's `finishedAt` and release are read after the marker,
- * so recovery that sees a finished run and no marker can be sure the call never reached a route.
- * The marker is its own commit: a crash after it and before the effect leaves the call fenced until a board
- * user comments on or changes the task. That is the conservative side; no timer lifts it.
+ * Check for a finished run or a released call key before recording arrival, even on refusal.
+ * The run's share lock keeps a concurrent finish from committing between that check and the
+ * marker commit. The route runs only after commit, outside the lock and the retry. A crash
+ * before the effect leaves the call fenced; no timer lifts it.
  */
 export function runnerCallOutcomeMiddleware(db: Db): RequestHandler {
   return async (req, res, next) => {
@@ -34,22 +34,18 @@ export function runnerCallOutcomeMiddleware(db: Db): RequestHandler {
       next();
       return;
     }
-    let finished = false;
+    let finished: boolean;
     try {
-      // The arrival marker and the finished/released decision commit together while the run row is
-      // share-locked. A run that ends after this decision cannot make a committed marker belong to a
-      // request the middleware then refused: once a marker is visible, the request was admitted to
-      // its route (or was already refused at this same commit). Without the row lock a finish that
-      // commits between the marker write and the read turns an in-flight call into a 409 refusal.
-      await db.transaction(async (tx) => {
+      // persistActivity leaves contention handling to the transaction owner. Recheck admission on each attempt.
+      finished = await retryTransientLockContention(() => db.transaction(async (tx) => {
         const [run] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, released: sql<boolean>`exists (select 1 from ${activityLog}
           where ${activityLog.companyId} = ${companyId} and ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
           and ${activityLog.details}->>'callKey' = ${callKey})` }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("share").limit(1);
-        finished = Boolean(run?.finishedAt || run?.released);
         await persistActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
           action: RUNNER_API_RECEIVED_ACTION, entityType: "heartbeat_run", entityId: runId, details: { callKey } });
-      });
+        return Boolean(run?.finishedAt || run?.released);
+      }));
     } catch (err) {
       next(err);
       return;

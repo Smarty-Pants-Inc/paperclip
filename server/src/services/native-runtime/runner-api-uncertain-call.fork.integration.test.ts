@@ -218,6 +218,35 @@ describe("an uncertain runner API call across a retry", () => {
     expect(receipts).toMatch(/"targetDigest":"[0-9a-f]{64}"/);
   });
 
+  it("retries a rolled-back arrival transaction without repeating the comment", async () => {
+    const fixture = await server.fixture();
+    const name = `arrival_${fixture.runId.replaceAll("-", "")}`;
+    // A sequence advances even on rollback. Each failed insert aborts the whole
+    // transaction, so retrying the statement on that connection cannot pass.
+    await server.db.execute(sql.raw(`
+      create sequence ${name};
+      create function ${name}() returns trigger language plpgsql as $$
+      begin
+        case nextval('${name}')
+          when 1 then raise exception 'lock unavailable' using errcode = '55P03';
+          when 2 then raise exception 'deadlock victim' using errcode = '40P01';
+          when 3 then raise exception 'serialization failure' using errcode = '40001';
+          else return new;
+        end case;
+      end $$;
+      create trigger ${name} before insert on activity_log for each row
+        when (new.action = 'runner.api_received' and new.run_id = '${fixture.runId}') execute function ${name}()`));
+    try {
+      const posted = await comment(fixture.authority, "contended", fixture.blockerId, "One copy.");
+      const [attempts] = await server.db.execute<{ count: number }>(sql.raw(`select last_value::int as count from ${name}`));
+      expect({ attempts: attempts?.count, status: posted.status }).toEqual({ attempts: 4, status: 201 });
+      expect(await activity(fixture.runId, "runner.api_received", "contended")).toHaveLength(1);
+      expect(await commentsOn(fixture.authority, fixture.blockerId)).toEqual(["One copy."]);
+    } finally {
+      await server.db.execute(sql.raw(`drop trigger ${name} on activity_log; drop function ${name}(); drop sequence ${name}`));
+    }
+  });
+
   it("admits a call whose run finishes as the arrival marker commits, and fences its retry", async () => {
     const fixture = await server.fixture();
     const releaseIssue = await hold(tx => tx.select({ id: issues.id }).from(issues).where(eq(issues.id, fixture.blockerId)).for("update"));
