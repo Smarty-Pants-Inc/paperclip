@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNotNull, isNull, ne, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { agents, authUsers, companies, companyMemberships, decisionRetention, decisionTriage, heartbeatRuns,
-  inboxDismissals, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, statusDecisions, type Db } from "@paperclipai/db";
+  inboxDismissals, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, statusDecisions, type Db } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { issuePrivacyForUserColumn } from "./authorization.js";
@@ -10,6 +10,24 @@ import { isHeartbeatWakeOnDemandEnabled } from "./heartbeat-policy.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "./issue-question-context.js";
 import { nonChatAndChannelIssueCondition, visibleIssueCondition } from "./issue-visibility.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
+import { canonicalExecutionUuid } from "./execution-identity.js";
+import { runCanDeliverCommentRevision } from "./queued-comment-delivery.js";
+
+// Delivery uses the explicit source or infers it from the questioning run's last wake comment.
+// For a held answer, count only the direct opening we can prove was already delivered.
+function heldAnswerSourceCovered() {
+  const question = issueThreadInteractions;
+  const context = heartbeatRuns.contextSnapshot;
+  const source = sql`coalesce(${question.sourceCommentId}::text, ${context}#>>'{wakeCommentIds,-1}',
+    ${context}->>'wakeCommentId', ${context}->>'commentId')`;
+  return sql`((${question.sourceRunId} is null and ${question.sourceCommentId} is null) or
+    (${question.sourceRunId} = ${heartbeatRuns.id} and (${source} is null or exists (
+      select 1 from ${issueComments} where ${issueComments.companyId} = ${issues.companyId}
+        and ${issueComments.issueId} = ${issues.id} and ${issueComments.id} = ${canonicalExecutionUuid(source)}
+        and ${context}->'wakeCommentIds' ? ${issueComments.id}::text
+        and ${runCanDeliverCommentRevision(sql`${heartbeatRuns}`)}
+    ))))`;
+}
 
 /** Only suppress a task's own generic request if a person can still see and answer
  * the question that releases this block. Return no question or recipient data. */
@@ -44,8 +62,8 @@ export async function questionCoveredRootIds(db: Db, companyId: string, candidat
       notExists(db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
-          is distinct from ${heartbeatRuns.id}::text`))),
+        sql`(coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
+          is distinct from ${heartbeatRuns.id}::text or ${heldAnswerSourceCovered()} is not true)`))),
       // A separate task blocked on this one still needs the impact card.
       notExists(db.select({ id: downstream.id }).from(issueRelations)
         .innerJoin(downstream, and(eq(downstream.companyId, issueRelations.companyId), eq(downstream.id, issueRelations.relatedIssueId)))
