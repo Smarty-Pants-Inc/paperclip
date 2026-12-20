@@ -209,18 +209,28 @@ describeEmbeddedPostgres("an agent hire commits its membership and tasks:assign 
     }
   }
 
-  for (const route of ["agent-hires", "agents"] as const) {
+  // Bundles the managed-bundle write refuses. No company prefix, so before the
+  // fix nothing checked them until after the hire.
+  const refusedBundles = [
+    ["a bundle file over the 1 MiB limit", "Bundle", "1 MiB",
+      { files: { "AGENTS.md": "# Instructions", "notes/extra.md": "a".repeat(1024 * 1024 + 1) } }],
+    ["a reserved bundle file name", "Reserved", "reserved",
+      { files: { "AGENTS.md": "# Instructions", "promptTemplate.legacy.md": "Legacy prompt" } }],
+    ["an entry file of 515 characters that is not among the files", "Entry", "relative instructions path",
+      { files: { "AGENTS.md": "# Instructions" }, entryFile: `${"e".repeat(512)}.md` }],
+  ] as const;
+
+  for (const [label, prefix, errorText, instructionsBundle] of refusedBundles) for (const route of ["agent-hires", "agents"] as const) {
     for (const kind of ["board", "agent"] as const) {
-      it(`POST /${route} by ${actorName(kind)}: a bundle file over the 1 MiB limit is refused before the hire, leaving no agent, membership or grant`, async () => {
-        const company = await seedCompany(ctx.db, `Bundle ${route} ${kind}`, kind);
-        const name = `Bundle ${route} ${kind} hire`;
+      it(`POST /${route} by ${actorName(kind)}: ${label} is refused before the hire, leaving no agent, membership or grant`, async () => {
+        const company = await seedCompany(ctx.db, `${prefix} ${route} ${kind}`, kind);
+        const name = `${prefix} ${route} ${kind} hire`;
         const response = await hire(company.app, company.headers, company.companyId, route, name, {
-          adapterType: "claude_local", adapterConfig: {},
-          instructionsBundle: { files: { "AGENTS.md": "# Instructions", "notes/extra.md": "a".repeat(1024 * 1024 + 1) } },
+          adapterType: "claude_local", adapterConfig: {}, instructionsBundle,
         });
 
         expect(response.status, JSON.stringify(response.body)).toBe(422);
-        expect(response.body.error).toContain("1 MiB");
+        expect(response.body.error).toContain(errorText);
         expect(await readHire(company.companyId, name)).toEqual([]);
         expect(await accessRowsWithoutAgent(company.companyId)).toEqual([]);
         for (const fact of company.undisclosed) expect(response.text).not.toContain(fact);
