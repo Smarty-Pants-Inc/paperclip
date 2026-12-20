@@ -52,7 +52,6 @@ export const EXECUTION_PREPARATION_SPAN_ATTRS = {
   fileCount: "paperclip.execution.fileCount",
   bytes: "paperclip.execution.bytes",
   method: "paperclip.execution.method",
-  operationCount: "paperclip.execution.operationCount",
   catalogEntryCount: "paperclip.execution.catalogEntryCount",
   connectionCount: "paperclip.execution.connectionCount",
   repositoryCacheOutcome: "paperclip.execution.repositoryCache.outcome",

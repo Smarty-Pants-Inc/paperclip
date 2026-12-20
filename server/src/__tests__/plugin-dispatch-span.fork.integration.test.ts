@@ -59,12 +59,6 @@ describe("execution.plugin_dispatch span details", () => {
           environmentId: "environment-1",
           config: {},
           lease: { providerLeaseId: "lease-1", expiresAt: null },
-          operations: [
-            { operationId: "op-1", files: [] },
-            { operationId: "op-2", files: [] },
-            { operationId: "op-3", files: [] },
-          ],
-          totalBytes: 4096,
         } as never)).rejects.toThrow("Unhandled method");
 
         await provider.forceFlush();
@@ -74,11 +68,11 @@ describe("execution.plugin_dispatch span details", () => {
           "environmentExecute",
           "environmentSyncIn",
         ]);
-        const syncSpan = dispatchSpans.find(span => span.attributes["paperclip.execution.method"] === "environmentSyncIn");
-        expect(syncSpan?.attributes).toMatchObject({
-          "paperclip.execution.operationCount": 3,
-          "paperclip.execution.bytes": 4096,
-        });
+        for (const span of dispatchSpans) {
+          expect(Object.keys(span.attributes).filter(key => key.startsWith("paperclip.execution."))).toEqual([
+            "paperclip.execution.method",
+          ]);
+        }
 
         const phases = drainRunPreparationPhases(runId).filter(phase => phase.name === "execution.plugin_dispatch");
         expect(phases).toHaveLength(2);

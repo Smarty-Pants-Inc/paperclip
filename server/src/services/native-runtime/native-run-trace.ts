@@ -227,7 +227,6 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "anchor",
   // tool.execute phase totals (native-tool-trace.ts): numbers only.
   "authorizeMs", "handlerMs", "receiptMs",
-  "bytes",
   "bytesTransferred",
   "cacheHit",
   "changedFields",
@@ -252,7 +251,6 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "observabilityMode",
   "outcome",
   "operation",
-  "operationCount",
   "provider",
   "reason",
   "runtime",
