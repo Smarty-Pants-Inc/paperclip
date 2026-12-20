@@ -627,7 +627,8 @@ describe("first save of a new repository workspace", () => {
       const outcome = await recover().then(() => "ready", (error: Error) => error.message);
       const preserved = await read();
       const state = readRemoteWorkspaceAuthority(preserved.metadata)!;
-      expect({ saved: state.snapshotId, outcome }).toMatchObject({ saved: expect.any(String) });
+      expect(state.snapshotId).toEqual(expect.any(String));
+      expect(outcome).toContain(`repository pending: ${extra.relativePath}`);
       expect(state.source.repositories).toContainEqual(extra);
       expect(preserved.metadata?.remoteWorkspaceSnapshotRepositories).toMatchObject({
         snapshotId: state.snapshotId, repositories });
@@ -649,7 +650,13 @@ describe("first save of a new repository workspace", () => {
           { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
       await git(source.paths[3]!, "branch", "requested");
       const retry = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: retry, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+      const request = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
+        idempotencyKey: randomUUID() });
+      expect(request.accepted).toBe(true);
+      const [retryRun] = await db.insert(heartbeatRuns).values({ id: retry, companyId, agentId, nativeIssueId: issueId,
+        runtimeMode: "native", status: "running", contextSnapshot: { issueId, previousRunId: runId, taskRetryRequestId: request.requestId } }).returning();
+      await db.update(agentWakeupRequests).set({ status: "coalesced", runId: retry }).where(eq(agentWakeupRequests.id, request.requestId!));
+      expect(await readFreshWorkspaceReadiness(db, retryRun!)).toMatchObject({ mode: "reuse_issue_workspace", workspaceId: workspace.id });
       const [retryLease] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: retry,
         issueId, provider: "boat", providerLeaseId: `test-${retry}`, status: "active" }).returning();
       const reserved = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId: retry,
@@ -660,6 +667,9 @@ describe("first save of a new repository workspace", () => {
         target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand });
       expect(await heads(next.remoteRoot)).toEqual(before);
       expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
+      expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
+        throw new Error("the replacement already saved its originals");
+      })).toBeNull();
       return;
     }
     const restore = recover();

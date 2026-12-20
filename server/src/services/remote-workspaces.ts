@@ -519,6 +519,26 @@ async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: I
   throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause });
 }
 
+async function reportPendingRepository(input: { db: Db; runId: string }, recipe: InitialRecipe, epoch: number) {
+  const { companyId, issueId, workspaceId } = recipe;
+  await input.db.transaction(async tx => {
+    await lockWorkspaceRunParents(tx, companyId, input.runId, issueId);
+    const workspace = await currentWorkspace(tx, companyId, workspaceId);
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!authority?.snapshotId || authority.epoch !== epoch || authority.writerRunId !== input.runId) return;
+    const clientRequestId = `recovered-repository-pending:${workspaceId}:${epoch}`;
+    const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+      eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    if (prior) return;
+    const { issueService } = await import("./issues.js");
+    await issueService(tx as unknown as Db).addComment(issueId,
+      "The original checkouts were restored and saved. An additional repository is pending. Check its branch and access, then retry.",
+      {}, { authorType: "system", clientRequestId,
+        presentation: systemNoticePresentation({ tone: "warning", title: "Additional repository pending" }) });
+  });
+}
+
 function isLocalDiskFullError(error: unknown): boolean {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     const code = (cause as { code?: unknown }).code;
@@ -680,6 +700,7 @@ export async function prepareRemoteWorkspace(input: {
     }
   }
   const sourceRepositories = checkout.repositories ?? [];
+  const additions: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
@@ -689,6 +710,12 @@ export async function prepareRemoteWorkspace(input: {
         // archive when their old local origin was intentionally omitted. New source
         // descriptors still follow normal acquisition and origin verification.
         const pin = recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+        // A new project can be unavailable independently of the recorded sources.
+        // Do not let it prevent the replacement's first verified publication.
+        if (recovering && !pin) {
+          additions.push(repository);
+          continue;
+        }
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
           restoreBranch: pin?.branch,
@@ -865,6 +892,21 @@ export async function prepareRemoteWorkspace(input: {
         ? peekStandardInitialSeed() : null;
       await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
         assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined }));
+      if (recovering && additions.length) {
+        for (const repository of additions) {
+          try {
+            // The repository service reads the newly committed authority and saves
+            // each acquired checkout. A pending one stays in source, not the receipt.
+            await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace, lease: prepared.lease, target, repository });
+          } catch (error) {
+            if (error instanceof Error && error.name === "AbortError") throw error;
+            await input.assertOwned?.();
+            await reportPendingRepository(input, recovering, initial.epoch);
+            throw new Error(`Additional repository pending: ${repository.relativePath}. Check the branch and access, then retry.`,
+              { cause: error });
+          }
+        }
+      }
       const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspace.id), eq(executionWorkspaces.companyId, input.workspace.companyId)));
       prepared.workspace = workspace!;
       prepared.reference = reference(workspace!.id, readRemoteWorkspaceAuthority(workspace!.metadata)!, "prepared");
