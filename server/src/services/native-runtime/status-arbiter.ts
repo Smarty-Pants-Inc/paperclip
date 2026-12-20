@@ -489,7 +489,7 @@ export function arbitrateNativeStatus(input: {
   if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
     && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
-      input.priorIssueStatus !== "blocked") {
+      input.priorIssueStatus === "in_progress") {
     if (input.hasQueuedChatRequest || input.hasPendingChildCompletion) {
       // The incoming request or child report owns its own delivery. Do not put a retry ahead of it.
       return {

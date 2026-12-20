@@ -22,7 +22,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
-  const [prior] = await tx.select({ status: heartbeatRuns.status,
+  const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
@@ -39,18 +39,31 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
-  const [{ issueService, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup }] = await Promise.all([
+  const [{ issueService, listIssueDependencyReadinessMap, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup, getExecutionBlocker }] = await Promise.all([
     import("../issues.js"), import("../execution-blocker.js"),
   ]);
   const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
     !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
   if (cause === "check" && sourceSettled) {
-    const [waiting] = await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
-      where company_id = ${run.companyId} and agent_id = ${run.agentId} and status = 'deferred_issue_execution'
-        and payload->>'issueId' = ${issueId}) or exists (select 1 from ${issueThreadInteractions}
+    // Use the same authorities as a new turn. Governance includes linked
+    // approvals (also revision requests); child reports can be held by a
+    // dispatcher claim or a queued run, not only by the deferred queue.
+    const [{ pendingNativeGovernance }, { hasUnstartedChildReport }, { issueTreeControlService }] = await Promise.all([
+      import("./native-governance.js"), import("./native-child-completion-delivery.js"), import("../issue-tree-control.js"),
+    ]);
+    const scope = { companyId: run.companyId, issueId, agentId: run.agentId };
+    const waiting = await pendingNativeGovernance({ db: tx, ...scope, runId: run.id, executionState: prior.executionState })
+      || await hasUnstartedChildReport(tx, scope)
+      || await issueTreeControlService(tx).getActivePauseHoldGate(run.companyId, issueId)
+      || !(await listIssueDependencyReadinessMap(tx, run.companyId, [issueId])).get(issueId)?.isDependencyReady
+      || await getExecutionBlocker(tx, run.companyId, issueId, { recoveryHoldOnly: true, resumingNativeRunId: run.id });
+    const [input] = waiting ? [] : await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
+      where company_id = ${run.companyId} and agent_id = ${run.agentId} and run_id is null
+        and status in ('queued', 'claimed', 'deferred_issue_execution') and payload->>'issueId' = ${issueId})
+      or exists (select 1 from ${issueThreadInteractions}
       where company_id = ${run.companyId} and issue_id = ${issueId} and kind = 'ask_user_questions'
         and status = 'pending' and (dismissed_at is null or source_run_id = ${source}))`);
-    if (!waiting) return "quiet";
+    if (!waiting && !input) return "quiet";
   }
   // Claim may have started sandbox setup. Fence reservation under these
   // locks, then let normal Stop settlement prove termination and drain input.
