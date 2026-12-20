@@ -3692,7 +3692,7 @@ export function heartbeatService(
       const admitReplacementRunnerLaunch = async () => {
         const admission = await runDispatch.admitReplacementRunnerLaunch({
           runId: run.id, companyId: run.companyId, expectedStatus: "running",
-          enforceContinuationOwnership: automaticCrash,
+          enforceContinuationOwnership: automaticCrash || Boolean(dependency),
           configurationFence: executionConfiguration.assertReplacementLaunchCurrent,
           ...(runOptions.nativeLeaseOwner ? { recoveryLeaseOwner: runOptions.nativeLeaseOwner } : {}),
         });

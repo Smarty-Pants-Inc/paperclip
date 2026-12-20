@@ -17,6 +17,11 @@ export function settledDependencyDecision(run: Pick<typeof heartbeatRuns.$inferS
   return value && run.wakeupRequestId && value.wakeId === run.wakeupRequestId ? value : null;
 }
 
+/** Checkout advances the decision version only when it changes the status. */
+export function dependencyCheckoutVersion(decision: { status: string; statusVersion: number }) {
+  return decision.statusVersion + (decision.status === "in_progress" ? 0 : 1);
+}
+
 const DEPENDENCY_RESOLVED_WAKE_REASONS = [ISSUE_BLOCKERS_RESOLVED_WAKE_REASON, ISSUE_CHILDREN_COMPLETED_WAKE_REASON];
 
 export const dependencyResolvedWakePayloadSql =

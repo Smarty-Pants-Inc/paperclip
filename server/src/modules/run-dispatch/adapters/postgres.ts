@@ -15,7 +15,7 @@ import { notifyInstructionCollection } from "../../../services/instruction-colle
 import { notifyScheduledRetryCancellation } from "../../../services/scheduled-retry-cancellation-notifications.js";
 import { savedStallNoticeDenied } from "../../../services/native-runtime/stall-notice-access.fork.js";
 import { readClaimedNativeStopRecovery } from "../../../services/native-runtime/native-cancellation-request.js";
-import { automaticCrashResume, crashDecisionCurrent, crashTurnStillOwned, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
+import { automaticCrashResume, automaticTurnStillOwned, crashDecisionCurrent, crashTurnTaskFields } from "../../../services/native-runtime/native-terminal-hold.js";
 import { hasConversationContinuationPolicy } from "../../../services/conversation-continuation.js";
 import { recordedUserStop, requestedRunCancellation, userStopBoundaryAt } from "../../../services/run-cancellation.js";
 import { getExecutionBlocker } from "../../../services/execution-blocker.js";
@@ -53,7 +53,7 @@ import { isCompletedOnboardingHandoffWake } from "../../../services/chat-complet
 import { isUnstartedTaskQuestionAnswer } from "../../../services/unstarted-task-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "../../../services/queued-interaction-response.js";
 import { agentBlockingQuestionState } from "../../../services/blocked-question-answer.js";
-import { settledDependencyDecision } from "../../../services/issue-dependency-wakeups.js";
+import { dependencyCheckoutVersion, settledDependencyDecision } from "../../../services/issue-dependency-wakeups.js";
 import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-policy.js";
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
@@ -711,7 +711,7 @@ export function createPostgresRunDispatchAdapter(
     const decisionChanged = dependency && (!issue || issue.assigneeAgentId !== input.agentId ||
       issue.lastStatusDecisionId !== dependency.lastStatusDecisionId ||
       issue.status !== (checkedOut ? "in_progress" : dependency.status) ||
-      issue.statusVersion !== dependency.statusVersion + (checkedOut && dependency.status !== "in_progress" ? 1 : 0));
+      issue.statusVersion !== (checkedOut ? dependencyCheckoutVersion(dependency) : dependency.statusVersion));
     const wakeCommentId = deriveCommentId(context);
     const isInteractionWake = allowsIssueInteractionWake(
       context,
@@ -1797,10 +1797,10 @@ export function createPostgresRunDispatchAdapter(
         if (run.status !== input.expectedStatus || run.costAccountedAt || dispatchStopped(run) || !claim.handedOffAt
           || (claim.recoveryLeaseOwner ?? null) !== (input.recoveryLeaseOwner ?? null))
           return { admitted: false as const, reason: "Provider dispatch no longer owns this run" };
-        if (input.enforceContinuationOwnership && automaticCrashResume(run.contextSnapshot ?? {})) {
+        if (input.enforceContinuationOwnership && (automaticCrashResume(run.contextSnapshot ?? {}) || settledDependencyDecision(run))) {
           const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
             eq(issues.companyId, run.companyId), eq(issues.id, String(run.contextSnapshot?.issueId))));
-          if (!crashTurnStillOwned(task, run)) return { admitted: false as const, reason: "The task changed before Runner launch." };
+          if (!automaticTurnStillOwned(task, run)) return { admitted: false as const, reason: "The task changed before Runner launch." };
         }
         if (input.recoveryLeaseOwner) {
           const [owner] = run.runtimeMode === "native" ? await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(

@@ -1,3 +1,4 @@
+// test-budget:allow-standalone-db: Runner startup needs real timers and its own runtime, unlike the deferred receipt suite.
 import { readFile } from "node:fs/promises";
 import { eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
@@ -13,7 +14,7 @@ describeEmbeddedPostgres("a settled dependency wake during native setup", () => 
     const t = await task();
     const { db, issueId, companyId, agentId, crashed } = t;
     await t.settle();
-    // Keep the real saved session, but only the deferred dependency owns the next turn.
+    // Use the real failed run, but only the deferred dependency owns the next turn.
     await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"invalidated"}'::jsonb` })
       .where(eq(issueRecoveryActions.sourceIssueId, issueId));
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
@@ -36,7 +37,10 @@ describeEmbeddedPostgres("a settled dependency wake during native setup", () => 
     expect({ opened: await t.opens(), turns: await readFile(t.turns, "utf8"), reserved: runs[2]?.resultJson?.firstTurnDispatchCommitted })
       .toEqual({ opened: ["thread/start:-", t.resume, ...(phase === "duringSetup" ? [] : ["thread/start:-"])],
         turns: phase === "unchanged" ? "turn\nturn\n" : "turn\n", reserved: phase === "unchanged" ? true : undefined });
-    if (phase !== "unchanged") expect(await issueService(db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+    if (phase !== "unchanged") {
+      expect(await issueService(db).getById(issueId)).toMatchObject({ status: "blocked", unblockDescriptor });
+      expect(runs[2]?.errorCode).not.toBe("native_checkpoint_resume_refused");
+    } else expect(runs[2]?.status).toBe("succeeded");
     expect((await t.holds()).filter(h => h.status === "active")).toEqual([]);
   }, 120_000);
 });

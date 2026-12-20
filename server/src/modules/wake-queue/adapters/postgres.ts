@@ -29,7 +29,7 @@ import { earlierDeclinedOutcomeReply } from "../../../services/chat-interaction-
 import { currentConversationCommentCondition, isConversation, isConversationReset } from "../../../services/agent-conversations.js";
 import { getExecutionBlocker, getExecutionOwnershipBlocker, hasPendingRunCleanup } from "../../../services/execution-blocker.js";
 import { preserveTaskRemoteWorkspaceWriter } from "../../../services/native-runtime/native-failed-workspace-recovery.js";
-import { crashTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
+import { automaticTurnStillOwned, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, systemHeldProviderCrashCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { personStoppedRun, unstartedNativeStatusRetryWhere } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import type { WakeRecoveryAdmissionStore } from "../application/recovery-admission.js";
 import { createWakeRecoveryDeferral } from "../application/recovery-deferral.js";
@@ -1147,9 +1147,12 @@ function dependencyWaitedOnRun(runId: SQL | string) {
               and decision.id = ${issues.lastStatusDecisionId} and decision.application_state = 'applied'
               and decision.reason_code = 'durable_dependency_blocker_bound' and decision.to_status = 'blocked'
               and decision.decision_json->>'projectedStatusVersion' = ${issues.statusVersion}::text)))
+        -- Resolving a sibling as blocked need not change the task version.
         and not exists (select 1 from issue_recovery_actions kept where kept.company_id = source.company_id
-          and kept.source_issue_id = source.native_issue_id and kept.evidence->>'runId' = source.id::text
-          and kept.evidence#>>'{completedTurnCleanupSettlement,blockedStatus}' = 'not_owned')
+          and kept.source_issue_id = source.native_issue_id
+          and coalesce(kept.evidence->>'runId', kept.evidence->>'sourceRunId') = source.id::text
+          and ((kept.status = 'resolved' and kept.outcome = 'blocked')
+            or kept.evidence#>>'{completedTurnCleanupSettlement,blockedStatus}' = 'not_owned'))
         and case when ${stamp} is not null then ${stamp}->>'runId' = source.id::text
           and ${stamp} ? 'lastStatusDecisionId' and (
           (${stamp}->>'statusVersion' = ${issues.statusVersion}::text
@@ -1236,7 +1239,7 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
   if (!applies || isAcknowledgedNativeStop(run) || isAcknowledgedNativeReassignmentStop(run)) return false;
   // A stale automatic start that never reserved a turn cannot replace the
   // person's newer decision with a reconciliation hold during release.
-  if (run.resultJson?.firstTurnDispatchCommitted !== true && !crashTurnStillOwned(issue, run)) return true;
+  if (run.resultJson?.firstTurnDispatchCommitted !== true && !automaticTurnStillOwned(issue, run)) return true;
   // A committed task decision stands. A cancellation receipt alone still needs explicit new input.
   const [committed] = await tx.select({ runOnly: runOnlyCancellationCondition(tx) }).from(nativeRunFinalizations)
     .where(and(eq(nativeRunFinalizations.companyId, issue.companyId), eq(nativeRunFinalizations.runId, run.id),

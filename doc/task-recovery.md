@@ -156,8 +156,10 @@ decision. After recovery, the queue delivers it once only if the decision
 still applies or recovery still owns the dependency block. Older receipts
 need one unambiguous run and no newer block. A board instruction, a Stop,
 unfinished cleanup or an active execution hold still prevents release.
-Checkout and dispatch recheck the decision. Saving the files alone does not
-resolve a reconciliation hold.
+Resolving any hold for the same run as blocked also prevents release, even
+when the task status stays the same. A worker can repeat checkout only on
+its own unchanged task. Dispatch, Runner launch and the first native turn
+recheck ownership. Saving files alone does not resolve a reconciliation hold.
 
 ## Files, ownership and effects
 
