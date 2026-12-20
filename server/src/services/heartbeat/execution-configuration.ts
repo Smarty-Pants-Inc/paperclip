@@ -7,7 +7,7 @@ import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
 import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, configurationChangedBeforeLaunch,
   executionEnvironmentConfigurationFingerprint, type PlainLaunchSources } from "./execution-configuration-fence.js";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
 import { readPaperclipSkillSyncPreference, resolvePaperclipDesiredSkillNames, resolveLegacyPaperclipDesiredSkillNames,
@@ -517,7 +517,8 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   // its run record saved it (absence included), so the record and the submitted turn agree. The task-context step has
   // rebuilt the wake by now, so the admitted opening is read from the saved record, which this run has not yet rewritten.
   const admittedGitHubReviewOpening = persistedNativeExecutionInput != null || input.task.adoptingLiveRunner === true
-    ? db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id))
+    ? db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, agent.companyId)))
       .then(([saved]) => {
         const savedWake = parseObject(parseObject(saved?.contextSnapshot).paperclipWake);
         return Object.hasOwn(savedWake, "githubReviewOpening") ? { githubReviewOpening: savedWake.githubReviewOpening } : {};
