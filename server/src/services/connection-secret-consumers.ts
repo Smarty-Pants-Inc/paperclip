@@ -24,7 +24,7 @@ export async function findSecretConsumers(db: ConsumerDb, scope: SecretConsumerS
   const wanted = [...new Set(scope.secretIds.filter((id) => typeof id === "string" && id.length > 0))];
   if (wanted.length === 0) return new Set();
   const wantedSet = new Set(wanted);
-  const held = await connectionSecretsUsedByOtherConsumers(db, wanted);
+  const held = await connectionSecretsUsedByOtherConsumers(db, scope.companyId, wanted);
   const excludedGrants = new Set(scope.excludeGrantIds ?? []);
 
   const grantFilters: SQL[] = [eq(connectionGrants.companyId, scope.companyId)];
@@ -61,6 +61,7 @@ export async function findSecretConsumers(db: ConsumerDb, scope: SecretConsumerS
   if (definitionIds.length > 0) {
     const declared = await db.select({ definitionId: userSecretDeclarations.userSecretDefinitionId }).from(userSecretDeclarations)
       .where(and(
+        eq(userSecretDeclarations.companyId, scope.companyId),
         inArray(userSecretDeclarations.userSecretDefinitionId, definitionIds),
         sql`not (${userSecretDeclarations.targetType} = 'tool_connection' and ${userSecretDeclarations.targetId} = ${scope.connectionId})`,
       ));

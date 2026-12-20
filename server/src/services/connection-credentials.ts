@@ -12,15 +12,20 @@ type CredentialDb = Parameters<typeof secretService>[0];
 type SecretActor = Parameters<ReturnType<typeof secretService>["create"]>[2];
 type ConsumerContext = NonNullable<Parameters<ReturnType<typeof secretService>["resolveUserSecretValue"]>[2]>;
 
-/** These consumers reference secrets directly, without connection bindings. */
-export async function connectionSecretsUsedByOtherConsumers(db: CredentialDb, secretIds: string[]) {
+/**
+ * These consumers reference secrets directly, without connection bindings.
+ * Only this company's rows count: a row of another company that names one of
+ * these ids is not a holder of this company's secret.
+ */
+export async function connectionSecretsUsedByOtherConsumers(db: CredentialDb, companyId: string, secretIds: string[]) {
   if (!secretIds.length) return new Set<string>();
   const profiles = await db.select({ secretId: managedAgentProfiles.apiKeySecretId }).from(managedAgentProfiles)
-    .where(inArray(managedAgentProfiles.apiKeySecretId, secretIds));
+    .where(and(eq(managedAgentProfiles.companyId, companyId), inArray(managedAgentProfiles.apiKeySecretId, secretIds)));
   const triggers = await db.select({ secretId: routineTriggers.secretId }).from(routineTriggers)
-    .where(inArray(routineTriggers.secretId, secretIds));
+    .where(and(eq(routineTriggers.companyId, companyId), inArray(routineTriggers.secretId, secretIds)));
   const proposals = await db.select({ secretId: companySecretProposals.secretId, createdSecretId: companySecretProposals.createdSecretId })
-    .from(companySecretProposals).where(or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds)));
+    .from(companySecretProposals).where(and(eq(companySecretProposals.companyId, companyId),
+      or(inArray(companySecretProposals.secretId, secretIds), inArray(companySecretProposals.createdSecretId, secretIds))));
   return new Set([...profiles, ...triggers, ...proposals, ...proposals.map((row) => ({ secretId: row.createdSecretId }))]
     .flatMap((row) => row.secretId ? [row.secretId] : []));
 }

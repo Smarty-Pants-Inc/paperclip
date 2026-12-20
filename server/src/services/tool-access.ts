@@ -4158,7 +4158,7 @@ export function toolAccessService(
         await tx
           .update(connectionGrants)
           .set({ credentialSecretRefs, updatedAt, ...authorizer })
-          .where(eq(connectionGrants.id, agentGrant.id));
+          .where(and(eq(connectionGrants.id, agentGrant.id), eq(connectionGrants.companyId, companyId)));
       }
       const [nextConnection] = await tx
         .update(toolConnections)
@@ -4172,7 +4172,7 @@ export function toolAccessService(
           lastError: null,
           updatedAt,
         })
-        .where(eq(toolConnections.id, connection.id))
+        .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
         .returning();
       // A shared or per_user_with_fallback connection's agent calls without a
       // personal grant read its active default organization grant. Bring that
@@ -5264,7 +5264,7 @@ export function toolAccessService(
             credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
             updatedAt: new Date(),
           })
-          .where(eq(toolConnections.id, connectionId))
+          .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId)))
           .returning();
       };
       const [row] = existing.transport === "chat_sdk"
