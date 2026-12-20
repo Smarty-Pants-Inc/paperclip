@@ -94,7 +94,8 @@ import {
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
 import { deferredWakeHoldsNoOtherConversation, otherConversationCommentIds, splitOtherConversationMessages } from "./chat-conversation-batch.js";
 import { hasInteractionContinuationWakeContext } from "../domain/context.js";
-import { decidePreDrain, type PreDrainFacts } from "../domain/policy.js";
+import { decidePreDrain, QUEUED_MESSAGES_DELIVERED_REASON, type PreDrainFacts } from "../domain/policy.js";
+import { remainingChatInput } from "./answered-chat-input.fork.js";
 import {
   EXECUTION_REVIEW_PARTICIPANT_RECOVERY_RETRY_REASON,
   isConfigurationIncompleteFailedRun,
@@ -413,6 +414,19 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           if (Object.hasOwn(candidate.payload, "runDetailRetryOfRunId")) {
             return { ...candidate, authorizedRunRetryId: authorizedFailedChatRetry ? null
               : await deferredRunRetrySource(tx, issueId, candidate) };
+          }
+          const remaining = !authorizedFailedChatRetry && await remainingChatInput(tx, issueId, candidate);
+          if (remaining) {
+            // An independent card close must still be delivered, even with no person messages left.
+            if (!remaining.ids.length && !remaining.carried.length && !candidate.preservesIndependentContinuation) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: QUEUED_MESSAGES_DELIVERED_REASON, now: new Date() });
+              continue;
+            }
+            const normalized = await this.normalizeDeferredWakeCommentIds({ companyId, wakeId: row.id,
+              payload: remaining.payload, liveCommentIds: remaining.ids, now: new Date() });
+            if (!normalized) continue;
+            return { ...normalized, authorizedFailedChatRetry };
           }
           return { ...candidate, authorizedFailedChatRetry };
         } catch (error) {
@@ -763,6 +777,10 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId: input.issue.id });
       await bindSavedInputContinuation(tx, { companyId: input.companyId, issueId: input.issue.id, agentId: input.deferredAgent.id,
         wakeId: input.wakeId, context: input.contextSnapshot });
+      await notifyQueuedRunDispatch(tx, {
+        companyId: input.deferredAgent.companyId,
+        agentId: input.deferredAgent.id,
+      });
       // The promoted question is a new turn, not another retry. Keep the
       // author boundary from its saved quota receipt without inheriting the
       // holder's retry chain or trusting a flag in the incoming context.
@@ -939,7 +957,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -1018,7 +1036,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         .returning()
         .then((rows) => rows[0]);
 
-      await notifyRunDispatch(tx, { companyId, issueId: issue.id });
+      await notifyRunDispatch(tx, { companyId, agentId: recoveryAgent.id, issueId: issue.id });
       const queuedRun = await tx
         .insert(heartbeatRuns)
         .values({

@@ -6,6 +6,7 @@ import { createLiveQueryRecovery } from "../lib/live-query-recovery";
 import { ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { invalidateCommentInputFacts, mergeLiveIssueActivity } from "../lib/issue-chat-history-queries";
 import { isLiveReconciledQuery, startsWithQueryKey } from "../lib/live-reconcile";
+import { reconcileEarlyAgentChat } from "../lib/early-agent-chat-bootstrap";
 import { isRestoredSavedRead } from "../lib/persisted-query-cache";
 import {
   applyAgentStatusToList,
@@ -92,7 +93,6 @@ import {
 } from "../lib/optimistic-issue-runs";
 import { useConnectivityStore } from "../lib/connectivity";
 import { queryKeys } from "../lib/queryKeys";
-import { earlyAgentChat } from "../lib/issue-detail-preload-events";
 import { isReplayWorkContentSourceChange, replayWorkContentQueryKeys } from "../lib/analytics/replay-work-content";
 import { hasLocalCommentSend } from "../lib/local-comment-send";
 import { extractCompanyPrefixFromPath, toCompanyRelativePath } from "../lib/company-routes";
@@ -1921,12 +1921,14 @@ function buildActivityToast(
   }
 
   const commentId = readString(details?.commentId);
+  const isFastResponse = readString(details?.origin) === "fast_response";
   const snippet = markdownToPlainText(readString(details?.bodySnippet) ?? "");
   const change = changeDesc ? changeDesc.charAt(0).toUpperCase() + changeDesc.slice(1) : null;
   const taskTitle = issue.title?.trim() ? title : null;
   const fallback = change ?? (taskTitle ? `Commented on ${taskTitle}` : "Added a comment");
   return {
     actor: toastActor,
+    ...(isFastResponse && toastActor ? { actorPosition: "top-right" as const } : {}),
     title: truncate(actor.replace(/\s+/g, " "), 120),
     body: truncate(snippet ? (change ? `${change}: ${snippet}` : snippet) : fallback, 240),
     tone: "info",
@@ -2530,7 +2532,7 @@ function invalidateActivityQueries(
       actorId === currentActor.agentId);
 
   if (action?.startsWith("ai_connection.") || action?.startsWith("connection_grant.")) {
-    queryClient.invalidateQueries({ queryKey: ["ai-connections", companyId] });
+    queryClient.invalidateQueries({ queryKey: queryKeys.aiConnections.all(companyId) });
   }
 
   if (isReplayWorkContentSourceChange(action)) {
@@ -3418,7 +3420,7 @@ function canUseLiveSession(sessionStatus: string, hasSession: boolean, deploymen
 export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
   const { visible } = usePageVisibility();
   const wasHidden = useRef(!visible);
-  const hasOpenedSocket = useRef(false);
+  const openedSocketScopesRef = useRef<Set<string>>(new Set());
   const hasNeededSocketRecovery = useRef(!visible);
   const { selectedCompanyId, selectedCompany } = useCompany();
   const queryClient = useQueryClient();
@@ -3600,15 +3602,15 @@ export function LiveUpdatesProvider({ children }: { children: ReactNode }) {
         // too. Reconcile that gap as well as reconnects: events are not replayed.
         // Skip freshly booted company-wide lists and seed the spaced lanes'
         // baseline so mount reads are not immediately doubled 1 second later.
-        const initialHealthyOpen = !hasOpenedSocket.current && !hasNeededSocketRecovery.current;
-        hasOpenedSocket.current = true;
+        const firstOpen = !openedSocketScopesRef.current.has(socketScopeKey);
+        if (firstOpen) reconcileEarlyAgentChat(queryClient, liveCompanyId);
+        const initialHealthyOpen = firstOpen && !hasNeededSocketRecovery.current;
+        openedSocketScopesRef.current.add(socketScopeKey);
         // Browser lists stop polling on an empty result. A reconcile that joins
         // an older read needs one more read after it. Scan before reconciling,
         // so the reconcile's own reads are not followed up again.
         refreshPendingTaskBrowserReads(queryClient);
         const openAt = Date.now();
-        const openingChat = earlyAgentChat();
-        if (openingChat && openingChat.companyId === liveCompanyId) openingChat.socketOpenedAt = openAt;
         if (initialHealthyOpen) {
           invalidationBatcher.markBaseline(openAt);
         }

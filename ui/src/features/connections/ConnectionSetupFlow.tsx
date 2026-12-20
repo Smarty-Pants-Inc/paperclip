@@ -28,7 +28,7 @@ import { RemoteMcpProductionSetup } from "./remote-mcp/RemoteMcpProductionSetup"
 import { findAggregatorApp } from "@paperclipai/shared/aggregator-app-catalog";
 import { useMemoryConnectorsEnabled } from "@/hooks/useMemoryConnectorsEnabled";
 import { useConnectorAvailability } from "@/hooks/useConnectorAvailability";
-import { AiConnectionCredentialStep } from "@/components/DeferredConnectionCards";
+import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
 import { ConnectionChoiceList } from "./ConnectionChoiceList";
 import { GenericMcpConnectStep } from "./GenericMcpConnectStep";
 import { ManualOAuthCodePanel, type ManualOAuthCodeCompletionProps } from "./ManualOAuthCodePanel";

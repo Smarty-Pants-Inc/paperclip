@@ -1,3 +1,4 @@
+import type { NativeToolCatalog } from "../../contracts/types.js";
 import type {
   HarnessRuntimeRequest,
   HarnessRuntimeRequestResolution,
@@ -98,6 +99,7 @@ export interface CodexAppServerDriverOptions {
   };
   /** Provider-specific identity retained when the Codex protocol facade is backed by runnerd. */
   driverIdentity?: {
+    toolCatalog?: NativeToolCatalog;
     kind: string;
     displayName: string;
     version: string;

@@ -1,10 +1,8 @@
 import type { Plugin } from "vite";
-import type { BoardBootstrapSession, Company, InstanceExperimentalSettingsWithManaged, Issue } from "@paperclipai/shared";
-import type { HealthStatus } from "../api/health";
 import { LOCAL_OPERATOR_FRAGMENT_KEY } from "@paperclipai/shared/local-operator-constants";
 import { DEVICE_STORAGE_KEYS } from "./device-storage";
-import type { IssueChatBootstrapEntry } from "./issueChatBootstrapCache";
 import {
+  EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL,
   EARLY_AGENT_CHAT_GLOBAL,
   type EarlyAgentChat,
   EARLY_CHAT_BOOTSTRAP_GLOBAL,
@@ -16,16 +14,9 @@ import {
   evaluateMineRouteDecision,
 } from "./task-views";
 
-// Runs in the document head, before the bundle or its local-operator fetch wrapper.
-// Keep this self-contained: the HTML receives the function source, not a module.
-function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: string, fragmentKey: string) {
-  const parts = location.pathname.split("/").filter(Boolean);
-  if (parts.length !== 3 || parts[1] !== "chats") return;
-  const prefix = decodeURIComponent(parts[0]).toUpperCase();
-  const agentRef = decodeURIComponent(parts[2]);
-  if (!prefix || !agentRef || /[/\\]/.test(agentRef) || agentRef === "." || agentRef === "..") return;
-  if (new URLSearchParams(location.hash.slice(1)).has(fragmentKey) || operatorKey in window.localStorage) return;
-
+// Runs before the app installs its fetch wrapper. The chat itself uses the single
+// by-prefix bootstrap below; only the three shell reads start here.
+function startChatShell(global: typeof EARLY_AGENT_CHAT_GLOBAL) {
   const href = location.href;
   const entryCount = history.length;
   const navigation = (window as Window & { navigation?: EventTarget & { currentEntry?: { key: string } } }).navigation;
@@ -34,12 +25,16 @@ function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: str
   const deadline = performance.now() + lifetime;
   const controller = new AbortController();
   const { signal } = controller;
+  let verify!: (valid: boolean) => void;
+  const verified = new Promise<boolean>(resolve => { verify = resolve; });
   const load: EarlyAgentChat = {
-    agentRef,
+    verified,
+    acceptSession: () => verify(true),
     current: () => !signal.aborted && performance.now() < deadline && location.href === href
       && entryCount === history.length && entryKey === navigation?.currentEntry?.key,
     discard: () => {
       if (window[global] === load) delete window[global];
+      verify(false);
       controller.abort();
     },
   };
@@ -51,47 +46,13 @@ function startAgentChat(global: typeof EARLY_AGENT_CHAT_GLOBAL, operatorKey: str
     if (!load.current()) load.discard();
   }, { signal });
   window.setTimeout(load.discard, lifetime);
-  const read = async <T>(url: string): Promise<T | undefined> => {
-    if (!load.current()) return;
-    const response = await fetch(url, {
-      signal, credentials: "include", mode: "same-origin", redirect: "error",
-      cache: "no-store", headers: { Accept: "application/json" },
-    });
-    if (response.ok && load.current()) return response.json();
-  };
-  load.session = read<BoardBootstrapSession>("/api/auth/get-session").catch(() => undefined);
-  load.health = read<HealthStatus>("/api/health").catch(() => undefined);
-  load.experimental = read<InstanceExperimentalSettingsWithManaged>("/api/instance/settings/experimental").catch(() => undefined);
-  load.chat = load.session.then(async (answer) => {
-    const userId = answer?.user?.id;
-    if (!userId || answer.session?.userId !== userId || !answer.session.id) return;
-    const board = answer.boardBootstrap;
-    if (board && (board.userId !== userId || board.boardAccess?.userId !== userId)) return;
-    if (!board) load.companies = read<Company[]>("/api/companies?scope=accessible").catch(() => undefined);
-    const companies = board ? board.companies : await load.companies;
-    if (!Array.isArray(companies)) return;
-    const matches = companies.filter((company) => company.issuePrefix.toUpperCase() === prefix);
-    if (matches.length !== 1 || !matches[0].id || !load.current()) return;
-    const companyId = matches[0].id;
-    load.companyId = companyId;
-    const issue = await read<Issue | null>(`/api/companies/${encodeURIComponent(companyId)}/chats/${encodeURIComponent(agentRef)}`);
-    if (issue === null) return null;
-    if (issue?.companyId === companyId && issue.conversationUserId === userId && issue.conversationAgentId && issue.id) return issue;
-  }).catch(() => undefined);
-  const bootstrap = {
-    startedAt: Date.now(),
-    promise: load.chat.then(async (issue) => {
-      if (!issue) return;
-      bootstrap.startedAt = Date.now();
-      const item = await read<IssueChatBootstrapEntry>(
-        `/api/issues/${encodeURIComponent(issue.id)}/chat-bootstrap`,
-      );
-      if (item?.issue?.id === issue.id && item.issue.companyId === issue.companyId
-        && item.issue.conversationUserId === issue.conversationUserId
-        && item.issue.conversationAgentId === issue.conversationAgentId) return item;
-    }).catch(() => undefined),
-  };
-  load.bootstrap = bootstrap;
+  const read = (url: string) => fetch(url, {
+    signal, credentials: "include", mode: "same-origin", redirect: "error",
+    cache: "no-store", headers: { Accept: "application/json" },
+  }).then(response => response.ok && load.current() ? response.json() : undefined).catch(() => undefined);
+  load.session = read("/api/auth/get-session");
+  load.health = read("/api/health");
+  load.experimental = read("/api/instance/settings/experimental");
 }
 
 export function preloadIssueDetail(): Plugin {
@@ -174,12 +135,8 @@ export function preloadIssueDetail(): Plugin {
           };
           const currentRoute = detailRoute(location.pathname);
           if (currentRoute) {
-            if (currentRoute === "chats") {
-              try {
-                (${startAgentChat.toString()})(${JSON.stringify(EARLY_AGENT_CHAT_GLOBAL)}, ${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)}, ${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)});
-              } catch {}
-            }
-            preload(false, currentRoute);
+            // Give the chat and shell reads a connection before modulepreload fans out.
+            if (currentRoute !== "chats") preload(false, currentRoute);
             // A hard load of a task starts the chat's first-frame data now, in
             // parallel with the app's JavaScript; the page adopts this answer.
             const parts = location.pathname.split("/").filter(Boolean);
@@ -192,7 +149,29 @@ export function preloadIssueDetail(): Plugin {
                   .then(response => response.ok ? response.json() : null)
                   .catch(() => null),
               };
+            } else if (parts.length === 3 && parts[1] === "chats" && parts[0] && parts[2]) {
+              try {
+                const decodedPrefix = decodeURIComponent(parts[0]);
+                const decodedAgentRef = decodeURIComponent(parts[2]);
+                const operator = new URLSearchParams(location.hash?.slice(1)).has(${JSON.stringify(LOCAL_OPERATOR_FRAGMENT_KEY)})
+                  || (window.localStorage && ${JSON.stringify(DEVICE_STORAGE_KEYS.localOperatorToken)} in window.localStorage);
+                if (!operator && decodedPrefix && !decodedPrefix.includes("/") && decodedAgentRef && !decodedAgentRef.includes("/")) {
+                  window[${JSON.stringify(EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL)}] = {
+                    prefix: decodedPrefix.toUpperCase(),
+                    agentRef: decodedAgentRef,
+                    startedAt: Date.now(),
+                    promise: fetch(
+                      "/api/companies/by-prefix/" + encodeURIComponent(decodedPrefix) + "/chats/" + encodeURIComponent(decodedAgentRef) + "/bootstrap",
+                      { credentials: "include", headers: { Accept: "application/json" } },
+                    )
+                      .then(response => response.ok ? response.json() : null)
+                      .catch(() => null),
+                  };
+                  (${startChatShell.toString()})(${JSON.stringify(EARLY_AGENT_CHAT_GLOBAL)});
+                }
+              } catch {}
             }
+            if (currentRoute === "chats") preload(false, currentRoute);
           } else {
             const currentCollection = collectionRoute(location.pathname);
             if (currentCollection === "inbox") {

@@ -189,7 +189,7 @@ export const authApi = {
         const session = toSession(raw);
         if (session && session.session.userId === session.user.id && (!raw?.boardBootstrap || session.boardBootstrap)
           && load.current() && matchesBrowserOwner(session.user.id)) {
-          load.account = session.session;
+          load.acceptSession();
           return session;
         }
       }

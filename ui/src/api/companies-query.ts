@@ -8,7 +8,6 @@ import { queryKeys } from "../lib/queryKeys";
 import { LIVE_EVENT_FREE_STALE_TIME_MS } from "../lib/live-reconcile";
 import { useBootstrapQuery } from "./bootstrap-query";
 import { hasUnverifiedSession } from "../lib/cached-session";
-import { earlyAgentChat } from "../lib/issue-detail-preload-events";
 import {
   COMPANY_LIVE_RUNS_STALE_TIME_MS,
   companyLiveRunsQueryOptions,
@@ -43,13 +42,6 @@ export function companyListQueryOptions(userId: string | null) {
       // dedupes concurrent fetches within a key, and *across* keys the accounts
       // differ by construction, which is exactly when sharing is wrong.
       companiesApi.detachInflightList();
-      const load = earlyAgentChat();
-      if (load?.companies && load.account?.userId === userId) {
-        const pending = load.companies;
-        delete load.companies;
-        const companies = await pending;
-        if (load.current() && Array.isArray(companies)) return { companies, unauthorized: false };
-      }
       try {
         return { companies: await companiesApi.list(), unauthorized: false };
       } catch (err) {

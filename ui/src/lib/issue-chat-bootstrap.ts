@@ -3,14 +3,20 @@ import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS } from "@paperclipai/shared";
 import { api } from "@/api/client";
 import { issuesApi } from "@/api/issues";
 import {
+  awaitEarlyAgentChatBootstrap,
+  consumeGlobalEarlyAgentChatBootstrap,
+  readAdoptedEarlyAgentChatBootstrap,
+  resetEarlyAgentChatBootstrapForTest,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+} from "@/lib/early-agent-chat-bootstrap";
+import {
   collectKnownBootstrapAliases,
   refKey,
   resolveCanonicalIssueId,
 } from "@/lib/issue-alias-cache";
-import { EARLY_CHAT_BOOTSTRAP_GLOBAL, earlyAgentChatFor } from "@/lib/issue-detail-preload-events";
+import { EARLY_CHAT_BOOTSTRAP_GLOBAL } from "@/lib/issue-detail-preload-events";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
-import { chatHistoryReadKeys, issueCommentInputFactsQueryKey } from "@/lib/issue-chat-history-queries";
-import { invalidateAfterInFlightRead } from "@/lib/reread-after-joined-invalidation";
 import { queryKeys } from "@/lib/queryKeys";
 import { whenPageSettles } from "@/lib/when-page-settles";
 import {
@@ -502,21 +508,50 @@ export async function loadIssueChatBootstraps(
 /** Set by the inline script; `startedAt` is the request's `Date.now()`. */
 type EarlyChatBootstrap = { ref: string; startedAt?: number; promise: Promise<ChatBootstrapItem | null> };
 
+export {
+  awaitEarlyAgentChatBootstrap,
+  type AdoptedAgentChatBootstrapHandle,
+  type EarlyAgentChatBootstrapPayload,
+};
+
+function seedAndTrackEarlyIssueBootstrap(
+  queryClient: QueryClient,
+  companyId: string,
+  item: ChatBootstrapItem,
+  startedAt: number,
+): boolean {
+  const owner = newOwner(queryClient);
+  if (!ownerMatches(owner, sessionAccount(queryClient))) return false;
+  if (!seedIssueChatBootstrap(queryClient, item, { companyId, requestedAt: startedAt })) return false;
+  const aliases = [item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
+  rememberBackgroundPreload(queryClient, aliases, Date.now());
+  track(queryClient, aliases, owner, startedAt, Promise.resolve(item));
+  return true;
+}
+
+export function getAdoptedEarlyAgentChatBootstrap(
+  queryClient: QueryClient,
+  companyPrefix: string | null | undefined,
+  agentRef: string | null | undefined,
+): AdoptedAgentChatBootstrapHandle | null {
+  return readAdoptedEarlyAgentChatBootstrap(
+    queryClient,
+    companyPrefix,
+    agentRef,
+    seedAndTrackEarlyIssueBootstrap,
+  );
+}
+
 /**
  * Adopt the fetch the page's inline script started on a hard load of this task
  * (see `vite-issue-detail-preload`), so the first answer needs no new request.
  */
-function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | null | undefined, ref: string, agentRef?: string) {
+function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | null | undefined, ref: string) {
   if (typeof window === "undefined") return false;
   const holder = window as unknown as Record<string, EarlyChatBootstrap | undefined>;
-  const load = companyId && agentRef ? earlyAgentChatFor(queryClient, companyId, agentRef) : undefined;
-  const early = load ? load.bootstrap : holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
-  if (!early) return false;
-  if (load) delete load.bootstrap;
-  else {
-    if (!("ref" in early) || refKey(early.ref) !== refKey(ref)) return false;
-    delete holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
-  }
+  const early = holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
+  if (!early || refKey(early.ref) !== refKey(ref)) return false;
+  delete holder[EARLY_CHAT_BOOTSTRAP_GLOBAL];
   // Staleness counts from when the server could last have read the task.
   const startedAt = typeof early.startedAt === "number" ? early.startedAt : Date.now();
   // A page that took this long to start reads the task itself.
@@ -525,25 +560,10 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
   track(queryClient, [ref], owner, startedAt, early.promise.then((item) => {
     // The answer belongs to the account that loaded the page.
     if (!item?.issue || !ownerMatches(owner, sessionAccount(queryClient))) return undefined;
-    if (load && (item.issue.id !== ref || earlyAgentChatFor(queryClient, item.issue.companyId, load.agentRef) !== load)) return undefined;
     // The route's task is the one the page opens; a known company must match it.
     const ownerCompanyId = companyId ?? item.issue.companyId;
     if (!seedIssueChatBootstrap(queryClient, item, { companyId: ownerCompanyId, requestedAt: startedAt })) return undefined;
-    const refs = [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r);
-    if (load?.socketOpenedAt !== undefined && load.socketOpenedAt >= (early.startedAt ?? startedAt)) {
-      // The socket only reconciled active queries. Mark these late seeds stale
-      // too, including any first read currently waiting on this very promise.
-      for (const alias of new Set(refs)) {
-        for (const key of [
-          [...queryKeys.issues.detail(alias), "core"],
-          [...queryKeys.issues.comments(alias), "recent"],
-          ...chatHistoryReadKeys(alias),
-          queryKeys.issues.activeRun(alias),
-          issueCommentInputFactsQueryKey(alias),
-        ]) void invalidateAfterInFlightRead(queryClient, key);
-      }
-    }
-    rememberBackgroundPreload(queryClient, refs, Date.now());
+    rememberBackgroundPreload(queryClient, [ref, item.issue.id, item.issue.identifier].filter((r): r is string => !!r), Date.now());
     return item;
   }, () => undefined));
   return true;
@@ -557,6 +577,7 @@ function adoptEarlyChatBootstrap(queryClient: QueryClient, companyId: string | n
  */
 export function adoptHardLoadChatBootstrap(queryClient: QueryClient) {
   if (typeof window === "undefined") return;
+  consumeGlobalEarlyAgentChatBootstrap(queryClient, seedAndTrackEarlyIssueBootstrap);
   const early = (window as unknown as Record<string, EarlyChatBootstrap | undefined>)[EARLY_CHAT_BOOTSTRAP_GLOBAL];
   if (!early?.ref || currentEntry(queryClient, early.ref)) return;
   const restored = queryClient.getQueryData<{ id?: unknown; identifier?: unknown; companyId?: unknown }>([...queryKeys.issues.detail(early.ref), "core"]);
@@ -600,7 +621,6 @@ export function startIssueChatBootstrap(
   companyId: string | null | undefined,
   ref: string | null | undefined,
   aliases: readonly (string | null | undefined)[] = [],
-  agentRef?: string,
 ): Promise<unknown> {
   if (!ref) return Promise.resolve();
   const knownRefs = collectKnownBootstrapAliases(queryClient, ref, aliases);
@@ -625,7 +645,7 @@ export function startIssueChatBootstrap(
     return settled();
   }
   if (existing) return settled();
-  if (adoptEarlyChatBootstrap(queryClient, companyId, ref, agentRef)) return settled();
+  if (adoptEarlyChatBootstrap(queryClient, companyId, ref)) return settled();
   if (companyId) {
     if (!hasFreshIssueChatFirstFrame(queryClient, knownRefs)) {
       void startChunk(queryClient, companyId, [{ ref, refs: knownRefs }]);
@@ -910,6 +930,7 @@ export function sameIds(a: readonly string[], b: readonly string[]) {
 /** Test seam. */
 export function resetIssueChatBootstrapsForTest() {
   entries.clear();
+  resetEarlyAgentChatBootstrapForTest();
   inFlightFallbacks = new WeakMap();
   backgroundPreloadedAt = new WeakMap();
   backgroundChains = new WeakMap();

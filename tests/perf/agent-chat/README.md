@@ -53,20 +53,24 @@ the full projection before catch-up, including older rows and late events.
 Serve the built UI, not the Vite dev server, on the disposable instance above.
 Run both Playwright projects with `PAPERCLIP_CHAT_PERF_MESSAGES=144` and the
 filter `agent-chat-first-frame.fork.spec.ts`. Use a fresh seed file for that
-message count. The test holds the entry script until the real chat bootstrap
-contains the newest comment. It then checks that the reply is visible and the
-composer is editable. Account changes, navigation, expiry and local operator
-sign-in must still permit the ordinary reads. A stalled speculative health or
+message count. The test holds the entry script until the by-prefix chat
+bootstrap contains the newest comment. It checks that the browser starts the
+session, health and experimental settings requests in parallel with that one
+bootstrap. The reply must be visible and the composer editable. Account
+changes, navigation, expiry and local operator sign-in must still permit the
+ordinary shell reads. A stalled speculative health or
 settings request must not prevent the shell from opening. The late-mount case
 requires the disposable database URL even with a retained fixture. It commits a
 reply after the document read, then lets the live socket open before the chat
-mounts. The page must show that reply without a second user action.
+mounts. The page must show that reply without a second bootstrap or user action.
 
 Count a live refresh after the first WebSocket subscription separately from the
 opening lookup. The subscription rechecks a chat that could have changed after
 the first read. For latency comparisons, keep live events enabled, measure the
 first API request and the newest visible reply from navigation, and repeat the
-alternating runs with 100 and 200 ms of emulated latency and no throughput cap.
+alternating runs with 0, 100 and 200 ms of emulated latency and no throughput cap.
+Report the sum of long-task durations starting before the newest reply appears
+separately from the time to that first visible frame.
 
 ### Local comparison, 2026-11-06
 

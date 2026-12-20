@@ -1,14 +1,13 @@
-import type { BoardBootstrapSession, Company, InstanceExperimentalSettingsWithManaged, Issue } from "@paperclipai/shared";
+import type { BoardBootstrapSession, InstanceExperimentalSettingsWithManaged } from "@paperclipai/shared";
 import type { HealthStatus } from "../api/health";
-import type { QueryClient } from "@tanstack/react-query";
-import { hasUnverifiedSession } from "./cached-session";
-import { queryKeys } from "./queryKeys";
-import type { IssueChatBootstrapEntry } from "./issueChatBootstrapCache";
 
 export const TASK_COLLECTION_PAINTED_EVENT = "paperclip:task-collection-painted";
 
 /** Window property holding a hard load's early chat bootstrap fetch: `{ ref, promise }`. */
 export const EARLY_CHAT_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_CHAT_BOOTSTRAP__";
+
+/** Window property holding a hard load's early agent chat bootstrap fetch: `{ prefix, agentRef, startedAt, promise }`. */
+export const EARLY_AGENT_CHAT_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_AGENT_CHAT_BOOTSTRAP__";
 
 /** Window property holding a hard load's early Mine snapshot fetch: `{ prefix, startedAt, promise }`. */
 export const EARLY_MINE_BOOTSTRAP_GLOBAL = "__PAPERCLIP_EARLY_MINE_BOOTSTRAP__";
@@ -18,16 +17,11 @@ export const EARLY_AGENT_CHAT_GLOBAL = "__PAPERCLIP_EARLY_AGENT_CHAT__";
 export interface EarlyAgentChat {
   current(): boolean;
   discard(): void;
-  agentRef: string;
   session?: Promise<BoardBootstrapSession | undefined>;
-  account?: BoardBootstrapSession["session"];
+  verified: Promise<boolean>;
+  acceptSession(): void;
   health?: Promise<HealthStatus | undefined>;
   experimental?: Promise<InstanceExperimentalSettingsWithManaged | undefined>;
-  companies?: Promise<Company[] | undefined>;
-  companyId?: string;
-  socketOpenedAt?: number;
-  chat?: Promise<Issue | null | undefined>;
-  bootstrap?: { startedAt: number; promise: Promise<IssueChatBootstrapEntry | undefined> };
 }
 
 declare global {
@@ -53,19 +47,11 @@ export async function takeEarlyShellRead<K extends "health" | "experimental">(ke
     const deadline = new Promise<undefined>((resolve) => {
       timeout = window.setTimeout(resolve, 200);
     });
-    const answer = await Promise.race([pending, deadline]);
-    if (load.account && load.current()) return answer;
+    // The settings response can beat session validation. Share the existing
+    // deadline rather than treating that ordering as a failed read.
+    const result = await Promise.race([Promise.all([pending, load.verified]), deadline]);
+    if (result?.[1] && load.current()) return result[0];
   } finally {
     window.clearTimeout(timeout);
   }
-}
-
-/** Only the session actually adopted by this QueryClient can use the dependent reads. */
-export function earlyAgentChatFor(client: QueryClient, companyId: string, agentRef: string) {
-  const load = earlyAgentChat();
-  if (!load?.account || load.companyId !== companyId || load.agentRef !== agentRef) return;
-  const state = client.getQueryState<BoardBootstrapSession | null>(queryKeys.auth.session);
-  if (state?.status !== "success" || state.isInvalidated || hasUnverifiedSession(client)
-    || state.data?.user.id !== load.account.userId || state.data.session.id !== load.account.id) return;
-  return load;
 }
