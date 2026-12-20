@@ -31,7 +31,8 @@ import {
   type ActivityPublication,
 } from "../services/index.js";
 import { environmentService } from "../services/environments.js";
-import { announcePrimaryAgentLinksAfterSwitch } from "../services/primary-agent-links.js";
+// Loads the links' switch hooks, which the settings service calls on a real change of their kill switch or guard.
+import "../services/primary-agent-links.js";
 import { assertEnvironmentSelectionForCompany } from "./environment-selection.js";
 import { assertBoard, assertBoardOrgAccess, getActorInfo } from "./authz.js";
 
@@ -240,7 +241,6 @@ export function instanceSettingsRoutes(
         });
       }
       const updated = await svc.updateGeneral(req.body);
-      if (changesLinkKillSwitch) await announcePrimaryAgentLinksAfterSwitch(db, null);
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
       await Promise.all(
@@ -297,7 +297,6 @@ export function instanceSettingsRoutes(
           hidden.has("instance.experimental") || hidden.has(`instance.experimental.${field}`),
       );
       const updated = await svc.updateExperimental(req.body);
-      if (changesLinkGuard) await announcePrimaryAgentLinksAfterSwitch(db, null);
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
       await Promise.all(
