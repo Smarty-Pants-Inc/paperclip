@@ -1,13 +1,17 @@
 import { and, eq, ne, sql } from "drizzle-orm";
+import express from "express";
+import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { settleCompletedTurnCleanupHolds } from "../services/native-runtime/completed-turn-cleanup-hold-settlement.js";
 import { stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
-import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
+import { buildIssueBlockersResolvedWakeIdempotencyKey, settledDependencyDecision } from "../services/issue-dependency-wakeups.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { setupDeferredReceiptSuite } from "./helpers/deferred-execution-receipt-harness.js";
 
@@ -151,6 +155,32 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     }
   });
 
+  it.each(["stamped", "legacy", "sibling"])("keeps the board's same-status recovery decision: %s", async scenario => {
+    const f = await seed({ blocked: true, active: "complete" });
+    const { db } = ctx;
+    if (scenario === "legacy") await db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'dependencyWait'` })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    if (scenario === "sibling") await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "active_run_watchdog", cause: f.hold.cause, fingerprint: `restored:${f.runId}`, status: "resolved", outcome: "restored",
+      resolvedAt: new Date(), ownerType: "system", nextAction: "Files saved.", evidence: { runId: f.runId } });
+    await db.update(issueRecoveryActions).set({ ownerType: "board", evidence: scenario === "sibling"
+      ? { sourceRunId: f.runId } : { runId: f.runId } }).where(eq(issueRecoveryActions.id, f.hold.id));
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.actorId }; next(); });
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    const result = await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.hold.id,
+      outcome: "blocked", sourceIssueStatus: "blocked", resolutionNote: "Wait for board sign-off." }).expect(200);
+    expect(result.body.recoveryAction).toMatchObject({ status: "resolved", outcome: "blocked", resolutionNote: "Wait for board sign-off." });
+    expect(result.body.issue.status).toBe("blocked");
+    expect(await getExecutionBlocker(db, f.companyId, f.issueId)).toBeNull();
+    await f.pass();
+    await f.pass();
+    expect(await f.runs()).toEqual([]);
+    expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+  });
+
   const descriptor = { owner: "board" as const, action: "Wait for board sign-off" };
   it("does not undo a board block that cleanup settlement deliberately kept", async () => {
     const f = await seed();
@@ -174,14 +204,25 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
   });
 
-  it.each(["before claim", "before checkout", "before dispatch", "unchanged"])("checks the task decision: %s", async point => {
+  it.each(["before claim", "before checkout", "before dispatch", "unchanged", "redispatch", "reblocked on redispatch", "lost checkout"])("checks the task decision: %s", async point => {
     const f = await seed({ blocked: true });
     await f.pass();
     expect(await f.runs()).toHaveLength(1);
     const block = () => issueService(ctx.db).update(f.issueId, { status: "blocked", unblockDescriptor: descriptor, actorUserId: f.actorId });
     if (point === "before claim") await block();
     const heartbeat = heartbeatService(ctx.db, {
-      beforeRunAttempt: async () => { if (point === "before checkout") await block(); },
+      beforeRunAttempt: async id => {
+        if (point === "before checkout") await block();
+        if (!point.includes("redispatch") && point !== "lost checkout") return;
+        // A worker can yield the run after it has already checked out the task.
+        const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id));
+        const state = settledDependencyDecision(run)!;
+        const first = await issueService(ctx.db).checkout(f.issueId, f.agentId, [state.status], id,
+          { companyId: f.companyId, continuationState: state });
+        expect(first).toMatchObject({ status: "in_progress", statusVersion: state.statusVersion + 1, checkoutRunId: id, executionRunId: id });
+        if (point === "reblocked on redispatch") await block();
+        if (point === "lost checkout") await ctx.db.update(issues).set({ checkoutRunId: null }).where(eq(issues.id, f.issueId));
+      },
       beforeResolvedInteractionContinuationDispatchCheck: async () => { if (point === "before dispatch") await block(); },
     });
     resetProcessRunAdmissionForTests();
@@ -191,7 +232,8 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     } finally { closeProcessRunAdmission(); }
     const [task] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
     const turns = (await f.runs()).filter(r => r.wake === f.wake.id);
-    if (point === "unchanged") expect(turns.map(r => r.status)).toEqual(["succeeded"]);
+    if (point === "unchanged" || point === "redispatch") expect(turns.map(r => r.status)).toEqual(["succeeded"]);
+    else if (point === "lost checkout") expect(turns.map(r => r.status)).toEqual(["cancelled"]);
     else {
       expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
       expect(turns.map(r => r.status)).toEqual(["cancelled"]);
