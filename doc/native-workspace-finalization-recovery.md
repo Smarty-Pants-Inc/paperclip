@@ -59,9 +59,18 @@ seal is unverified, the next message waits on a board repair. This includes
 Pi over SSH: this path has no proof of the final history receipt. The repair
 identifies the source run, lease, host, directory and session. Have the host
 operator verify the writer stopped and copy that directory to a separate
-recovery location. Preserve the session file and verify the history end too
-before reconciling the run. Lease expiry is not permission to discard changes
-or to replay the stopped turn. A failed repair write defers lease release.
+recovery location. Preserve the session file and verify the history end too.
+Lease expiry is not permission to discard changes or to replay the stopped
+turn. A failed repair write defers lease release.
+
+The task read marks this hold as a required repair, so the task page shows it
+before and after the person writes again, with no Retry. Recording an outcome
+for the stopped run (with or without a note about the files) is refused: it
+cannot release this hold or deliver the held message. If a stopped save's
+controller ends after it claimed the run, the next pass takes the same lock,
+checks the exact task, run, workspace and lease, records the same repair and
+retires the claim. It does not save, copy or clean the files, and the retired
+claim cannot publish. It does not prove that processes on the host stopped.
 
 Modern `remoteWorkspace` preparation references use the same failure-retention
 producer as workspace-sync descriptors. A failed native run can also retain an

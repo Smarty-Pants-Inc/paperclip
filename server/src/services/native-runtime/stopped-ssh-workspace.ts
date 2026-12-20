@@ -75,7 +75,8 @@ async function recordRepair(db: Db, source: Source, reason: string) {
     const now = new Date();
     const pi = reason === "history_unverified";
     const nextAction = "Stopped. Changes on the SSH host could not be saved. Your next message will wait. " +
-      "Ask the host operator to verify the writer stopped and copy the task directory to a separate recovery location before reconciling this run." +
+      "Ask the host operator to verify the writer stopped and copy the task directory to a separate recovery location. " +
+      "Recording an outcome for the stopped run does not release this hold." +
       (pi ? " Pi conversation seal not verified. Preserve the session file and check its end too." : "");
     await tx.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, fingerprint: fingerprint(runId),
       kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", status: "resolved", outcome: "blocked",
