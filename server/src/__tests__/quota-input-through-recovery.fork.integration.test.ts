@@ -358,6 +358,38 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       expect((await runs(f)).filter(run => inputOf(run).includes(fromC)).map(run => run.id)).toEqual([own!.id]);
     });
 
+    it("keeps another person's saved comment out of a run that sends someone else's queued message", async () => {
+      const f = await seed();
+      await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      const fromB = await comment(f, f.userB, "B asks");
+      const fromC = await comment(f, f.userC, "C asks");
+      // A's run ended (an ordinary failed run), and the task waits; B's and C's comments are saved.
+      const ended = new Date();
+      await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "legacy", startedAt: ended, finishedAt: ended,
+        errorCode: "adapter_failed", error: "failed" }).where(eq(heartbeatRuns.id, first!.id));
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: ended }).where(eq(agentWakeupRequests.id, first!.wakeupRequestId!));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null, status: "blocked" }).where(eq(issues.id, f.task.id));
+      // C presses Send on the queue the board shows (the queued-comments interrupt route); its head is B's saved message.
+      const queue = await request(f.app).get(`/api/issues/${f.task.id}/queued-comments`).set("x-user", f.userC);
+      expect(queue.status, JSON.stringify(queue.body)).toBe(200);
+      const sent = await request(f.app).post(`/api/issues/${f.task.id}/queued-comments/interrupt`).set("x-user", f.userC)
+        .send({ queueId: queue.body.queueId, revision: queue.body.revision });
+      expect([200, 202], JSON.stringify(sent.body)).toContain(sent.status);
+      for (const until = Date.now() + 15_000; Date.now() < until && !(await live(f)).length;) await new Promise(resolve => setTimeout(resolve, 50));
+      await expectOnePersonPerEnvelope(f);
+      const [next, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      // The run sends B's message alone; C's own saved comment keeps its own turn, once.
+      expect(inputOf(next!)).toEqual([fromB]);
+      await finishAndRelease(f, next!);
+      await expectOnePersonPerEnvelope(f);
+      const [own, ...others] = await live(f);
+      expect(others).toEqual([]);
+      expect(inputOf(own!)).toEqual([fromC]);
+      expect((await runs(f)).filter(run => inputOf(run).includes(fromC)).map(run => run.id)).toEqual([own!.id]);
+    });
+
     it("does not carry one person's comment into another person's Retry", async () => {
       const f = await seed();
       await comment(f, f.userA, "A asks");

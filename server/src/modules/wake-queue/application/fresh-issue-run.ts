@@ -177,15 +177,22 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
+    // (the required receipt), else the requesting person, else the author of the first saved comment.
+    const userOf = (wake: DeferredCommentCandidate | undefined) =>
+      wake?.requestedByActorType === "user" ? readNonEmptyString(wake.requestedByActorId) : null;
     const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput
-      ? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
-        ?? readNonEmptyString(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) &&
-          wake.requestedByActorType === "user")?.requestedByActorId)
+      ? userOf(candidates.find(wake => wake.id === requiredReceiptId))
+        ?? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
+        ?? userOf(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) && wake.requestedByActorType === "user"))
       : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
-        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))));
+        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
+      // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
+      // own turn. System and agent wakes are unchanged.
+      .filter(wake => !onlyAuthorId || wake.requestedByActorType !== "user" || wake.requestedByActorId === onlyAuthorId);
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId

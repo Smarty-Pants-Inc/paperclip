@@ -35,7 +35,7 @@ describe.skipIf(!support.supported)("the server owns a wake's quota question hol
   });
 
   /** A Gemini task whose execution run is a parked quota retry holding a person's input. */
-  async function seed() {
+  async function seed(optedIn = true) {
     const companyId = randomUUID(), agentId = randomUUID(), fallbackId = randomUUID(), userId = `user-${randomUUID()}`;
     await db.insert(companies).values({ id: companyId, name: "Holder", issuePrefix: `H${companyId.replaceAll("-", "").slice(0, 7)}`,
       defaultResponsibleUserId: userId });
@@ -45,7 +45,7 @@ describe.skipIf(!support.supported)("the server owns a wake's quota question hol
     await db.insert(agents).values({ id: fallbackId, companyId, name: "Fallback", status: "idle" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Gemini", status: "idle", adapterType: "paperclip_runner",
       adapterConfig: { provider: "acpx", acpxAgent: "antigravity", model: "gemini-4-neon-high" },
-      runtimeConfig: { quotaFallbackAgentId: fallbackId } });
+      runtimeConfig: optedIn ? { quotaFallbackAgentId: fallbackId } : {} });
     const [task] = await db.insert(issues).values({ companyId, title: "Held", status: "in_progress", assigneeAgentId: agentId,
       responsibleUserId: userId }).returning();
     const [holder] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: task!.id, status: "scheduled_retry",
@@ -82,6 +82,25 @@ describe.skipIf(!support.supported)("the server owns a wake's quota question hol
     // The board user's wake is saved behind the holder; the agent's wakes join it. Each keeps its own row.
     expect(wakes.map(wake => wake.requestedByActorType).sort()).toEqual(["agent", "agent", "user"]);
     expect(wakes.find(wake => wake.requestedByActorType === "user")!.status).toBe("deferred_issue_execution");
+    expect(wakes.map(wake => wake.payload?.quotaQuestionHolderRunId ?? null)).toEqual(wakes.map(() => null));
+  });
+
+  it("control: an agent without the setting saves the same wake through both routes, apart from a client-sent holder", async () => {
+    const f = await seed(false);
+    const sent = { issueId: f.task.id, taskId: f.task.id, mutation: "annotation_reaction", note: "kept" };
+    const routes = [[f.board, "wakeup"], [f.board, "heartbeat/invoke"], [f.self, "wakeup"], [f.self, "heartbeat/invoke"]] as const;
+    for (const holder of [false, true]) {
+      for (const [app, path] of routes) {
+        const payload = holder ? { ...sent, quotaQuestionHolderRunId: f.holder.id } : sent;
+        const res = await request(app).post(`/api/agents/${f.agentId}/${path}`).send({ reason: `client wake ${holder}`, payload });
+        expect([200, 202], `${path}: ${JSON.stringify(res.body)}`).toContain(res.status);
+      }
+    }
+    const wakes = await wakesFor(f.companyId, f.task.id);
+    // Every caller key except the holder is saved as sent, with and without a holder in the request.
+    const callerKeys = (payload: Record<string, unknown> | null) =>
+      Object.fromEntries(Object.keys(sent).map(key => [key, payload?.[key]]));
+    for (const wake of wakes) expect(callerKeys(wake.payload)).toEqual(sent);
     expect(wakes.map(wake => wake.payload?.quotaQuestionHolderRunId ?? null)).toEqual(wakes.map(() => null));
   });
 
