@@ -32,9 +32,7 @@ import {
 describeAttentionEmbeddedPostgres("blocked task coverage at the blocker graph budget", () => {
   const h = createAttentionServiceHarness();
 
-  it("a file save does not cover a task whose edges were cut off by the budget", async () => {
-    // Fills the real BLOCKER_ATTENTION_MAX_NODES budget with blocked roots. The
-    // budget constant is not lowered for this test.
+  async function inbox(fillerCount: number, withDependency: boolean) {
     const { companyId, workerId, reviewerId, errorAgentId } = await h.seedCompany("BUD");
     await h.db.update(agents).set({ status: "idle", errorReason: null }).where(eq(agents.id, errorAgentId));
     const userId = "decision-owner";
@@ -47,7 +45,6 @@ describeAttentionEmbeddedPostgres("blocked task coverage at the blocker graph bu
     });
     await h.db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
 
-    const fillerCount = BLOCKER_ATTENTION_MAX_NODES - 1;
     const fillerIds = Array.from({ length: fillerCount }, () => randomUUID());
     await h.db.insert(issues).values(fillerIds.map((id, index) => ({
       id,
@@ -112,25 +109,23 @@ describeAttentionEmbeddedPostgres("blocked task coverage at the blocker graph bu
     expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: "system" });
     expect(readSystemRecovery(hold!.evidence)).toMatchObject({ state: "scheduled", sourceRunId: run!.id });
 
-    const dependencyId = await h.insertIssue({
-      companyId,
-      identifier: `BUD-${BLOCKER_ATTENTION_MAX_NODES + 1}`,
-      title: "Cancelled dependency",
-      status: "backlog",
-      assigneeAgentId: reviewerId,
-    });
-    await h.db.insert(issueRelations).values({
-      companyId,
-      issueId: dependencyId,
-      relatedIssueId: taskId,
-      type: "blocks",
-    });
-    await h.db.update(issues).set({
-      status: "blocked",
-      blockedTransitionAt: new Date(),
-      unblockDescriptor: { owner: { agentId: reviewerId }, action: "Finish the dependency" },
-    }).where(eq(issues.id, taskId));
-    await issueService(h.db).update(dependencyId, { status: "cancelled" });
+    let dependencyId: string | null = null;
+    if (withDependency) {
+      dependencyId = await h.insertIssue({
+        companyId,
+        identifier: `BUD-${BLOCKER_ATTENTION_MAX_NODES + 1}`,
+        title: "Cancelled dependency",
+        status: "backlog",
+        assigneeAgentId: reviewerId,
+      });
+      await h.db.insert(issueRelations).values({ companyId, issueId: dependencyId, relatedIssueId: taskId, type: "blocks" });
+      await h.db.update(issues).set({
+        status: "blocked",
+        blockedTransitionAt: new Date(),
+        unblockDescriptor: { owner: { agentId: reviewerId }, action: "Finish the dependency" },
+      }).where(eq(issues.id, taskId));
+      await issueService(h.db).update(dependencyId, { status: "cancelled" });
+    }
 
     const app = express();
     app.use(express.json());
@@ -155,9 +150,26 @@ describeAttentionEmbeddedPostgres("blocked task coverage at the blocker graph bu
 
     const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
     const blockers = mine.items.filter((item: { sourceKind: string }) => item.sourceKind === "blocker_attention");
+    const summary = (await request(app).get(`${api}/attention/summary`).expect(200)).body;
+    return { taskId, dependencyId, blockers, summary };
+  }
+
+  it("a file save does not cover a task whose edges were cut off by the budget", async () => {
+    const { taskId, dependencyId, blockers, summary } = await inbox(BLOCKER_ATTENTION_MAX_NODES - 1, true);
+    expect.soft(summary.totalCount).toBe(1);
     expect(blockers).toHaveLength(1);
     expect([taskId, dependencyId]).toContain(blockers[0].subject.id);
-    const summary = (await request(app).get(`${api}/attention/summary`).expect(200)).body;
+  }, 120_000);
+
+  it("one free node lets the reader show the cancelled dependency itself", async () => {
+    const { dependencyId, blockers, summary } = await inbox(BLOCKER_ATTENTION_MAX_NODES - 2, true);
+    expect(blockers).toMatchObject([{ subject: { id: dependencyId } }]);
     expect(summary.totalCount).toBe(1);
+  }, 120_000);
+
+  it("one free node lets the reader confirm a save is the task's only wait", async () => {
+    const { blockers, summary } = await inbox(BLOCKER_ATTENTION_MAX_NODES - 2, false);
+    expect(blockers).toEqual([]);
+    expect(summary.totalCount).toBe(0);
   }, 120_000);
 });
