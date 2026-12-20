@@ -577,6 +577,38 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
+  it.each(["check first", "Retry first", "no check", "Stop", "approval"] as const)(
+    "keeps a person's accepted Retry on the queued workspace run: %s", async order => {
+      const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
+      const slot = await occupyAgent(f);
+      const idempotencyKey = randomUUID();
+      const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey });
+      if (order !== "Retry first" && order !== "no check") await saveBoardCheck(f);
+      const first = await click().expect(202);
+      expect(first.body).toMatchObject({ accepted: true, requestId: expect.any(String), observedRunId: retry.id });
+      if (order === "Retry first") await saveBoardCheck(f);
+      if (order === "Stop") await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } })
+        .where(eq(heartbeatRuns.id, f.holderId));
+      if (order === "approval") await linkAfterScheduling(f, "pending");
+      const claim = await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
+      const replay = await click().expect(202);
+      expect(replay.body).toMatchObject({ accepted: true, requestId: first.body.requestId, observedRunId: retry.id });
+      expect(await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId, status: agentWakeupRequests.status })
+        .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.reason, "task_retry"))))
+        .toEqual([{ id: first.body.requestId, runId: retry.id, status: "coalesced" }]);
+      const blocked = order === "Stop" || order === "approval";
+      expect.soft(claim.outcome).toBe(blocked ? "cancelled" : "not_stale");
+      const starts: string[] = [];
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot));
+      const worker = heartbeatService(db, { beforeRunAttempt: async id => {
+        starts.push(id);
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+      } });
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await worker.drainActiveRunExecutions();
+      expect(starts).toEqual(blocked ? [] : [retry.id]);
+    });
+
   it("keeps the queued fresh reviewer when a board check is saved and cleared before startup", async () => {
     const { f, stages, executionState, gate, input, retry, sweep } = await queuedWorkspace(false, undefined, "fresh reviewer");
     expect(retry).toMatchObject({ runtimeMode: "legacy", startedAt: null });
