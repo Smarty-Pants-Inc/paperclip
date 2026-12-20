@@ -53,7 +53,8 @@ import { assertAssignableAgent } from "../agent-assignability.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
-import { buildLowTrustSourceTrust, buildSourceTrustReader, isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, redactComment, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, type SourceTrustReader } from "../source-trust.js";
+import { buildLowTrustSourceTrust, buildSourceTrustReader, isLowTrustQuarantined, redactComment, redactQuarantinedBodyForHigherTrust, resolveActorSourceTrustForIssue, type SourceTrustReader } from "../source-trust.js";
+import { resolveDocumentRevisionTrust } from "../document-revision-trust.js";
 import { handoffPlanContext } from "./handoff-plan-context.js";
 import { callCreateSkillTool, callUpdateSkillDetailsTool, callUpdateSkillTool } from "../skill-tools.js";
 import { callProjectTool } from "../project-tools.js";
@@ -262,7 +263,6 @@ const toolInputDigest = (value: unknown) => createHash("sha256").update(canonica
 
 type NativeIssueDocument = NonNullable<Awaited<ReturnType<ReturnType<typeof documentService>["getIssueDocumentByKey"]>>>;
 type NativeDocumentContent = { id: string | null; documentId: string; body: string; changeSummary?: string | null };
-const UNKNOWN_DOCUMENT_REVISION_BODY = "[Document revision content omitted: historical source trust could not be established.]";
 
 type Binding = {
   /** Server-derived scope for one addressed native completion review. */
@@ -3495,103 +3495,38 @@ export class PaperclipRunnerToolAuthority {
   ): Promise<T[]> {
     if (entries.length === 0) return entries;
     if (await this.#isLowTrustReader(readerIssue)) return entries;
-    const ids = entries.flatMap(entry => entry.id ? [entry.id] : []);
-    const [provenance, sourceIssue] = await Promise.all([
-      ids.length === 0 ? Promise.resolve([]) : this.db.select({
-        id: documentRevisions.id, documentId: documentRevisions.documentId,
-        createdByAgentId: documentRevisions.createdByAgentId, createdByUserId: documentRevisions.createdByUserId,
-        createdByRunId: documentRevisions.createdByRunId, userId: authUsers.id,
-        writerCompanyId: agents.companyId, writerPermissions: agents.permissions,
-        runId: heartbeatRuns.id, runCompanyId: heartbeatRuns.companyId, runAgentId: heartbeatRuns.agentId,
-        runIssueId: heartbeatRuns.nativeIssueId, runExecutionPolicy: sql<unknown>`${heartbeatRuns.contextSnapshot}->'executionPolicy'`,
-      }).from(documentRevisions)
-        .leftJoin(authUsers, eq(authUsers.id, documentRevisions.createdByUserId))
-        .leftJoin(agents, and(eq(agents.id, documentRevisions.createdByAgentId), eq(agents.companyId, this.binding.companyId)))
-        .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, documentRevisions.createdByRunId), eq(heartbeatRuns.companyId, this.binding.companyId)))
-        .where(and(eq(documentRevisions.companyId, this.binding.companyId), inArray(documentRevisions.id, ids))),
-      sourceIssueId === readerIssue.id
-        ? Promise.resolve({ companyId: readerIssue.companyId, projectId: readerIssue.projectId, executionPolicy: readerIssue.executionPolicy })
-        : this.db.select({
-          companyId: issues.companyId, projectId: issues.projectId, executionPolicy: issues.executionPolicy,
-        }).from(issues)
-          .where(and(eq(issues.id, sourceIssueId), eq(issues.companyId, this.binding.companyId)))
-          .then(rows => rows[0] ?? null),
-    ]);
-    const sourceProject = sourceIssue?.projectId
-      ? await this.db.select({
-        companyId: projects.companyId, executionWorkspacePolicy: projects.executionWorkspacePolicy,
-      }).from(projects)
-        .where(and(eq(projects.id, sourceIssue.projectId), eq(projects.companyId, this.binding.companyId)))
-        .then(rows => rows[0] ?? null)
-      : null;
-    const byRevision = new Map(provenance.map(row => [row.id, row]));
-    const byDocument = new Map(currentDocuments.filter(document => document.companyId === this.binding.companyId
-      && document.issueId === sourceIssueId).map(document => [document.id, document]));
     const withhold = (entry: T, body: string): T => ({ ...entry, body,
       ...("title" in entry ? { title: null } : {}),
       ...("changeSummary" in entry ? { changeSummary: null } : {}) });
-    return entries.map(entry => {
-      const document = byDocument.get(entry.documentId);
-      const original = entry.id ? byRevision.get(entry.id) : undefined;
-      const current = Boolean(document && document.latestRevisionId === entry.id);
-      if (current && document && isLowTrustQuarantined(document.sourceTrust)) return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-      if (current && document && document.sourceTrust?.disposition === "promoted"
-        && document.sourceTrust.promotedFrom?.artifactKind === "document"
-        && document.sourceTrust.promotedFrom.artifactId === document.id) return entry;
-      if (this.binding.museRuntime) {
-        if (!document || !original || original.documentId !== document.id) return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        if (original.createdByUserId && original.userId === original.createdByUserId
-          && !original.createdByAgentId && !original.createdByRunId) return entry;
-        if (!original.createdByAgentId || !original.createdByRunId || original.runId !== original.createdByRunId
-          || original.writerCompanyId !== this.binding.companyId || original.runCompanyId !== this.binding.companyId
-          || original.runAgentId !== original.createdByAgentId
-          || original.runIssueId !== sourceIssueId) return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        const policy = original.runExecutionPolicy;
-        if (policy !== null && policy !== undefined && (typeof policy !== "object" || Array.isArray(policy))) {
-          return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-        }
-        const trust = resolveCoreTrustPreset({
-          companyId: this.binding.companyId,
-          agent: original.writerCompanyId ? { companyId: original.writerCompanyId, permissions: original.writerPermissions } : null,
-          project: sourceProject,
-          issue: sourceIssue ? { companyId: sourceIssue.companyId, executionPolicy: sourceIssue.executionPolicy } : null,
-          run: { companyId: original.runCompanyId, executionPolicy: policy },
-        });
-        if (trust.kind === "low_trust_review") return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        if (trust.kind === "standard" && ((current && document.sourceTrust === null)
-          || trust.sourcePresets.run === trust.preset)) return entry;
-        return withhold(entry, UNKNOWN_DOCUMENT_REVISION_BODY);
-      }
-      if (!original) {
-        return document && isLowTrustQuarantined(document.sourceTrust) ? withhold(entry, LOW_TRUST_QUARANTINED_BODY) : entry;
-      }
-      if (original.createdByUserId && original.userId === original.createdByUserId
-        && !original.createdByAgentId && !original.createdByRunId) return entry;
-      if (original.createdByRunId && (
-        original.runId !== original.createdByRunId
-        || original.runCompanyId !== this.binding.companyId
-        || (original.createdByAgentId && original.runAgentId !== original.createdByAgentId)
-      )) {
-        return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-      }
-      if (original.createdByAgentId || original.createdByRunId) {
-        const policy = original.runExecutionPolicy;
-        if (policy !== null && policy !== undefined && (typeof policy !== "object" || Array.isArray(policy))) {
-          return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        }
-        const trust = resolveCoreTrustPreset({
-          companyId: this.binding.companyId,
-          agent: original.writerCompanyId ? { companyId: original.writerCompanyId, permissions: original.writerPermissions } : null,
-          project: sourceProject,
-          issue: sourceIssue ? { companyId: sourceIssue.companyId, executionPolicy: sourceIssue.executionPolicy } : null,
-          run: original.runId && original.runCompanyId ? { companyId: original.runCompanyId, executionPolicy: policy } : null,
-        });
-        if (trust.kind === "low_trust_review" || trust.kind === "denied") {
-          return withhold(entry, LOW_TRUST_QUARANTINED_BODY);
-        }
-      }
-      return entry;
+    const byDocument = new Map(currentDocuments.filter(document => document.companyId === this.binding.companyId
+      && document.issueId === sourceIssueId).map(document => [document.id, document]));
+    const groups = new Map<string, number[]>();
+    entries.forEach((entry, index) => {
+      const indices = groups.get(entry.documentId) ?? [];
+      indices.push(index);
+      groups.set(entry.documentId, indices);
     });
+    const visible = [...entries];
+    for (const [documentId, indices] of groups) {
+      const decisions = await resolveDocumentRevisionTrust({
+        db: this.db,
+        companyId: this.binding.companyId,
+        sourceIssueId,
+        document: byDocument.get(documentId) ?? null,
+        revisions: indices.map(index => ({ id: entries[index]!.id, documentId: entries[index]!.documentId })),
+        museRuntime: Boolean(this.binding.museRuntime),
+        ...(sourceIssueId === readerIssue.id ? { sourceIssue: {
+          companyId: readerIssue.companyId,
+          projectId: readerIssue.projectId,
+          executionPolicy: readerIssue.executionPolicy,
+        } } : {}),
+      });
+      indices.forEach((index, decisionIndex) => {
+        const decision = decisions[decisionIndex]!;
+        if (decision.withheldBody !== null) visible[index] = withhold(entries[index]!, decision.withheldBody);
+      });
+    }
+    return visible;
   }
 
   async #sourcePlanApproval(context: { issue: typeof issues.$inferSelect; run: Pick<typeof heartbeatRuns.$inferSelect, "responsibleUserId"> }) {
