@@ -1,3 +1,4 @@
+import type { ConnectionAvailability } from "../connection-instructions.js";
 import { parseObject } from "../../adapters/utils.js";
 
 /**
@@ -6,6 +7,7 @@ import { parseObject } from "../../adapters/utils.js";
  * conversation, not a run, and a failed run can follow the selected source and write the row).
  */
 type Authorizations = {
+  connectionAvailability?: ConnectionAvailability;
   connectionNoticeReplayed: ReadonlyArray<{ id: string; name: string; reason: string }>;
   skillVersionsReplayed: ReadonlyArray<{ key: string; from: string; to: string }>;
 };
