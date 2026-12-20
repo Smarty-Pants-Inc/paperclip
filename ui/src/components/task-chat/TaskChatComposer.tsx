@@ -78,7 +78,7 @@ import {
   AttachmentTitle,
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
-import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
+import { LazyMarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/LazyMarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -155,6 +155,8 @@ interface TaskChatComposerProps {
   ) => Promise<IssueComment | void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
+    /** Creation surfaces bring their eager editor without putting it in the chat bundle. */
+    Editor?: typeof import("@/components/MarkdownEditor").MarkdownEditor;
     value: string;
     onChange: (value: string) => void;
     onSubmit: (body: string, mode: IssueWorkMode, settings: ComposerRunSettings | null) => Promise<void>;
@@ -1672,8 +1674,7 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
-  // Swapping editors can lose a new task's draft. Stop also needs synchronous setValue and caret restore.
-  const ComposerEditor = MarkdownEditor;
+  const ComposerEditor = creation?.Editor ?? LazyMarkdownEditor;
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
@@ -1695,6 +1696,7 @@ export function TaskChatComposer({
     >
       <ComposerEditor
         ref={editorRef}
+        {...(!creation ? { deferLoad: "idle-or-focus" as const } : {})}
         value={body}
         // A message is the agent's prompt: stored as typed, shown as Markdown in
         // the thread. A new task's description keeps the Markdown editor.

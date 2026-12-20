@@ -4743,6 +4743,12 @@ const IssueChatComposer = forwardRef<
   // the stored draft. The effect below handles subsequent task-key changes.
   const [body, setBody] = useState(() => (draftKey ? loadDraft(draftKey) : ""));
   const [submitting, setSubmitting] = useState(false);
+  const [waitingForPaste, setWaitingForPaste] = useState(false);
+  const reopenAfterPaste = useRef(false);
+  useEffect(() => {
+    setWaitingForPaste(false);
+    reopenAfterPaste.current = false;
+  }, [draftKey]);
   const [uncertainSubmission, setUncertainSubmission] =
     useState<ComposerDraftSubmission | null>(() =>
       draftKey ? loadDraftSubmission(draftKey) : null,
@@ -5080,6 +5086,10 @@ const IssueChatComposer = forwardRef<
 
   async function handleSubmit(reopenTask = false) {
     if (composerPause) return;
+    if (editorRef.current?.queuePendingSubmit?.()) {
+      reopenAfterPaste.current = reopenTask;
+      return;
+    }
     const trimmed = body.trim();
     if (
       (!trimmed && attachedFiles.length === 0) ||
@@ -5104,7 +5114,7 @@ const IssueChatComposer = forwardRef<
 
   async function submitComment(reopenTask = false) {
     if (composerPause) return;
-    const trimmed = body.trim();
+    const trimmed = (editorRef.current?.literalFallback?.() ?? body).trim();
     if (
       (!trimmed && attachedFiles.length === 0) ||
       submitting ||
@@ -5399,6 +5409,7 @@ const IssueChatComposer = forwardRef<
 
   const canSubmit =
     !submitting &&
+    !waitingForPaste &&
     !uploadUnsettled &&
     !uncertainSubmission &&
     (!!body.trim() || attachedFiles.length > 0);
@@ -5569,13 +5580,19 @@ const IssueChatComposer = forwardRef<
         />
       ) : null}
       <MarkdownEditor
+        key={draftKey}
         ref={editorRef}
         readOnly={!!uncertainSubmission}
         value={body}
         onChange={changeBody}
         placeholder="Reply"
         mentions={mentions}
-        onSubmit={handleSubmit}
+        onSubmitWaiting={setWaitingForPaste}
+        onSubmit={() => {
+          const reopen = reopenAfterPaste.current;
+          reopenAfterPaste.current = false;
+          return handleSubmit(reopen);
+        }}
         submitKey={submitKey}
         imageUploadHandler={
           canAcceptFiles
@@ -5801,9 +5818,10 @@ const IssueChatComposer = forwardRef<
             <Button
               size="sm"
               disabled={!canSubmit}
+              aria-busy={submitting || waitingForPaste}
               onClick={() => void handleSubmit()}
             >
-              {submitting ? "Posting..." : noteOnly ? "Add note" : "Send"}
+              {submitting || waitingForPaste ? "Posting..." : noteOnly ? "Add note" : "Send"}
             </Button>
           </>
         )}

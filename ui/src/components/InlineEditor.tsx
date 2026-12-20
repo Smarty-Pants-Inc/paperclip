@@ -357,7 +357,8 @@ function OwnedInlineEditor({
 
   /** Save the draft if it changed. Never rejects; a failed save keeps the text. */
   const commit = useCallback(async (nextValue = draft) => {
-    const valueToSave = nextValue.trim();
+    if (markdownRef.current?.queuePendingSubmit?.()) return;
+    const valueToSave = (markdownRef.current?.literalFallback?.() ?? nextValue).trim();
     const valueChanged = valueToSave !== editValue;
     const shouldSave = nullable
       ? valueChanged

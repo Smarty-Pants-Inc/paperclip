@@ -264,6 +264,13 @@ export function createChunkLoadRecovery(options: ChunkLoadRecoveryOptions = {}) 
   function startChunkLoadRecovery(target: Pick<Window, "addEventListener" | "removeEventListener"> = window) {
     const onPreloadError = (event: Event) => {
       const payload = (event as Event & { payload?: unknown }).payload;
+      // These imports have local fallbacks. The speculative New task import
+      // also fails when its editor dependency does. Don't tear down a live
+      // native draft before the editor's catch can finish a queued submit.
+      if (payload instanceof Error && /\/(?:MarkdownEditor|NewIssueDialog)-[\w-]+\.js(?:[?#]\S*)?$/.test(payload.message)
+        && typeof document !== "undefined"
+        && Array.from(document.querySelectorAll<HTMLTextAreaElement>("textarea[data-native-markdown-draft]"))
+          .some((field) => !field.readOnly && field.value.length > 0)) return;
       if (!isOnline()) {
         reloadForChunkLoadError(payload);
         event.preventDefault();
