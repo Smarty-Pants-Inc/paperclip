@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { authUsers, companyMemberships, completionContracts, heartbeatRuns, issueAccessGrants, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { authUsers, companyMemberships, completionContracts, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
+  nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
+import { heartbeatService } from "../heartbeat.js";
+import { issueService } from "../issues.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+import { NATIVE_TOOL_CALL_LIMIT_CODE as CAP } from "./native-tool-call-limit.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
@@ -19,8 +24,10 @@ import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 // blocked-notification test proves this intermediate state with the board Stop.
 describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () => {
   const environment = nativeRestartFixture();
-  realProcessIt.each(["ordinary", "Stop", "permitted", "trigger revoked", "co-blocker revoked"])("checks authority after opening: %s", async scenario => {
-    const stopped = scenario === "Stop", denied = scenario.endsWith("revoked");
+  realProcessIt.each(["ordinary", "Stop", "permitted", "trigger revoked", "co-blocker revoked",
+    "cap quiet", "cap question", "cap block", "cap done"])("checks authority after opening: %s", async scenario => {
+    const cap = scenario.startsWith("cap ");
+    const stopped = scenario === "Stop" || (cap && scenario !== "cap quiet"), denied = scenario.endsWith("revoked");
     const notice = scenario === "permitted" || denied;
     const fixture = await environment.seedRun(`FIRST-${randomUUID()}`);
     const { db, issueId, runId, native } = fixture;
@@ -43,6 +50,30 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
     }
     const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    // The cap has already been verified and committed. This exercises the
+    // shared Runner reservation after setup, not the Pi driver's warning.
+    const source = randomUUID();
+    if (cap) {
+      const resultId = randomUUID(), assessmentId = randomUUID(), decisionId = randomUUID(), contractId = contract!.id;
+      // seedRun created the successor first; keep the source earlier for the
+      // same latest-run selection Retry uses on a real scheduled turnover.
+      const earlier = sql`(select created_at - interval '5 seconds' from heartbeat_runs where id = ${runId})`;
+      await db.insert(heartbeatRuns).values({ id: source, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native",
+        status: "succeeded", createdAt: earlier, finishedAt: earlier, completionContractId: contractId,
+        completionContractSha256: contract!.canonicalSha256 });
+      await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId: source, completionContractId: contractId,
+        serverFingerprint: resultId, schemaStatus: "accepted", resultJson: {}, canonicalSha256: resultId });
+      await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId: source, contractId, resultId,
+        triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: issue!.statusVersion,
+        policyVersion: "fixture", assessmentJson: { blocker: { unblockAction: "Continue the work." } }, inputDigest: assessmentId });
+      await db.insert(statusDecisions).values({ id: decisionId, companyId, issueId, runId: source, assessmentId, decisionVersion: 1,
+        policyVersion: "fixture", fromStatus: "in_progress", toStatus: "in_progress", reasonCode: CAP,
+        decisionJson: {}, decisionDigest: decisionId, applicationState: "applied" });
+      await db.insert(nativeRunFinalizations).values({ runId: source, companyId, issueId, phase: "committed", resultId, assessmentId, decisionId });
+      await db.update(heartbeatRuns).set({ retryOfRunId: source, scheduledRetryReason: CAP, contextSnapshot: { issueId,
+        livenessContinuationSourceRunId: source, livenessContinuationReason: CAP } }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ checkoutRunId: runId }).where(eq(issues.id, issueId));
+    }
     const root = join(runtimeRoot, runId), home = join(runtimeRoot, `home-${runId}`);
     await mkdir(root);
     await mkdir(home);
@@ -83,11 +114,19 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
             expect(revoked).toHaveLength(1);
             expect(await savedStallNoticeDenied(db, admitted!)).toBe(true);
           }
-          if (stopped) await db.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user",
+          if (scenario === "cap question") await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: source,
+            createdByAgentId: agentId, kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only",
+            title: "Choose format", payload: { version: 1, questions: [{ id: "format", prompt: "Which format?",
+              selectionMode: "single", required: true, options: [{ id: "text", label: "Text" }] }] } });
+          if (scenario === "cap block") await issueService(db).updateForCompany(issueId, companyId,
+            { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for approval." } });
+          if (scenario === "cap done") await issueService(db).updateForCompany(issueId, companyId, { status: "done" });
+          if (scenario === "Stop") await db.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user",
             executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
           return null;
         } });
-      if (stopped) await expect(outcome).rejects.toThrow("native_cancellation_pending_recovery");
+      if (cap && stopped) await expect.soft(outcome).rejects.toThrow("native_cancellation_pending_recovery");
+      else if (stopped) await expect(outcome).rejects.toThrow("native_cancellation_pending_recovery");
       else if (denied) await expect.soft(outcome).rejects.toThrow("The saved notification is no longer permitted");
       else await expect(outcome).resolves.toMatchObject({ exitCode: 0 });
       expect(openings).toBe(1);
@@ -97,6 +136,21 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
       expect.soft(methods.filter(method => method === "turn/start")).toHaveLength(stopped || denied ? 0 : 1);
       const requests = await readFile(join(root, "requests.log"), "utf8");
       for (const { title } of summaries) expect.soft(requests.includes(title)).toBe(notice && !denied);
+      if (cap && stopped) {
+        const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
+        if (scenario === "cap done") expect(current!.status).toBe("done");
+        if (scenario === "cap block") expect(current!.unblockDescriptor?.action).toBe("Wait for approval.");
+        if (scenario === "cap question") {
+          expect(current).toMatchObject({ status: "blocked", executionRunId: runId, checkoutRunId: runId,
+            unblockDescriptor: { owner: "board", action: "Continue the work." } });
+          await heartbeatService(db).cancelRun(runId, "Recovered durable native run cancellation", {
+            nativeStopRecovery: { exitedBeforeDispatch: false },
+          });
+          const [released] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(released).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null });
+          expect(await taskInterruptionPresentation(db, released!)).toMatchObject({ canRetry: true });
+        }
+      }
       if (denied) {
         expect.soft(run!.errorCode).toBe(INTERACTION_DELIVERY_DENIED);
         const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
