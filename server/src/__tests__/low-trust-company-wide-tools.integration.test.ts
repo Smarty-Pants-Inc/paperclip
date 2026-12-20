@@ -144,12 +144,12 @@ describeDb("low-trust company-wide tool gateway access", () => {
         name: inputConnection.name,
         uid: `test/${randomUUID()}`,
         transport: "mcp_remote",
-        authKind: inputConnection.authKind ?? "none",
+        authKind: (inputConnection.authKind ?? "none") as (typeof toolConnections.$inferInsert)["authKind"],
         credentialPolicy: "shared",
         status: "active",
         enabled: true,
         healthStatus: "ok",
-        config: inputConnection.config,
+        config: inputConnection.config as (typeof toolConnections.$inferInsert)["config"],
       }).returning().then((rows) => rows[0]!);
       await db.insert(connectionGrants).values({
         companyId: company.id,
@@ -761,11 +761,11 @@ describeDb("low-trust company-wide tool gateway access", () => {
       gatewayId: named.id,
       body: { name: "Context client", clientLabel: "Context client", ownerNote: "" },
     });
-    const list = () => gateway.executeContextForNamedGateway({
+    const list = async () => (await gateway.executeContextForNamedGateway({
       gatewayPublicId: named.gatewayPublicId,
       bearerToken: token.token,
       method: "resources/list",
-    });
+    })) as { resources: unknown[] };
     // The named allow alone lets the agent see the connection's resources.
     expect((await list()).resources.length).toBeGreaterThan(0);
     // A company approval ahead of the named allow hides them too: resources have no approval step.
