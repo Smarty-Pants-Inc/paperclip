@@ -96,7 +96,15 @@ export async function syncConnectionCredentialBindings(
       userDeclarations,
       { replaceAll: true, db: dbClient },
     );
-    const companyBindings = bindings.filter((ref) => secretById.get(ref.secretId)?.scope !== "user");
+    // The unique index holds one company binding per config path, so two
+    // company secrets at one path (a header credentialRef and a different
+    // credentialSecretRef) failed the insert below. The last entry at a path
+    // wins, so a grant's ref is kept over the connection's credentialSecretRefs,
+    // and both over its credentialRefs. The gateway resolves a credential from
+    // the grant's secret ref at that path, so that is the secret to bind.
+    const companyBindings = [...new Map(rawBindings
+      .filter((ref) => secretById.get(ref.secretId)?.scope !== "user")
+      .map((ref) => [ref.configPath, ref])).values()];
     if (companyBindings.length === 0) return;
     await dbClient.insert(companySecretBindings).values(companyBindings.map((ref) => ({
       companyId: connection.companyId,
