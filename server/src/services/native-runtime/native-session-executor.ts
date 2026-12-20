@@ -12489,6 +12489,11 @@ async function readSavedNativeAcceptedOutcome(db: Db, binding: { runId: string; 
   return readNativeAcceptedOutcome(row?.resultJson);
 }
 
+function verifiedAdoptedRunnerExit(error: unknown) {
+  return error instanceof NativeProviderTerminalFailure && error.providerCode === "notification_transport_failed"
+    && error.message === "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active";
+}
+
 export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDiskFull = false) {
   return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
@@ -12613,8 +12618,8 @@ function classifyNativeSessionFailure(
     // The event stream closed because the runner process itself exited. The
     // runner transport names that cause first in the closed-stream message; it
     // is runner loss, not a provider verdict on its session.
-    if (error.providerCode === "notification_transport_failed"
-      && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
+    if (verifiedAdoptedRunnerExit(error) || (error.providerCode === "notification_transport_failed"
+      && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message)))
       return "native_runner_process_exited";
     if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
@@ -19065,6 +19070,22 @@ async function executePaperclipNativeSessionAttempt(
             eq(heartbeatRuns.error, message),
           ),
         );
+        // The adoption requested a start (the attempt watermark), but did not spawn. Retain the exact
+        // local identity under this claim so the reaper can check the PID and group before clearing them.
+        // This is not stop evidence. In particular it cannot release a live or remote writer.
+        const adopted = input.restartRecovery?.kind === "reattach_existing_runner" ? input.restartRecovery.process : null;
+        const lostAdoption = phase === "retryable_failure" && sourceFailureCode === "native_runner_process_exited"
+          && recoveryEvidence.recoveryMode === "exact_checkpoint_resume" && verifiedAdoptedRunnerExit(error);
+        if (lostAdoption && adopted && input.runnerExecutionTarget?.kind !== "remote"
+          && updatedRun.processPid === adopted.pid && updatedRun.processGroupId === adopted.processGroupId
+          && updatedRun.processStartedAt?.toISOString() === adopted.startedAt
+          && (!updatedRun.processHostHash || updatedRun.processHostHash === currentProcessSpaceHash())) {
+          await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId,
+            eventType: PROCESS_IDENTITY_RECORDED, stream: "system", level: "info",
+            message: "The adopted Runner exited. Verify its original process group before resuming.",
+            payload: { targetKind: "local", hostname: hostname(), processPid: adopted.pid,
+              processGroupId: adopted.processGroupId, processStartedAt: adopted.startedAt } });
+        }
         const [updated] = await tx.update(nativeRunFinalizations)
           .set({
             phase,
@@ -19087,10 +19108,9 @@ async function executePaperclipNativeSessionAttempt(
                 error instanceof NativeProviderTerminalFailure
                   ? error.providerCode
                   : sourceFailureCode,
-              recoverable:
-                error instanceof NativeProviderTerminalFailure
-                  ? error.recoverable
-                  : phase === "retryable_failure",
+              // A closed notification stream cannot recover, but the verified checkpoint can.
+              recoverable: error instanceof NativeProviderTerminalFailure
+                ? lostAdoption || error.recoverable : phase === "retryable_failure",
               recoveryMode: recoveryEvidence.recoveryMode,
               providerSessionEstablished:
                 recoveryEvidence.providerSessionEstablished,
