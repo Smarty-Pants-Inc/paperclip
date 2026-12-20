@@ -3,6 +3,7 @@ import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryAc
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
+import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
 import { requestedRunCancellation } from "../run-cancellation.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -27,6 +28,8 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
+    decisionId: statusDecisions.id, assessmentId: workAssessments.id, appliedAt: statusDecisions.appliedAt,
+    externalBlock: sql<boolean>`${workAssessments.assessmentJson}->'blocker' @> '{"ownerKind":"external","scope":"task_wide"}'::jsonb`,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
     .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(nativeRunFinalizations.runId, heartbeatRuns.id))
     .innerJoin(statusDecisions, eq(statusDecisions.id, nativeRunFinalizations.decisionId))
@@ -78,9 +81,26 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   }
   if (!ownsTask) return "superseded";
   const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
-  await issueService(tx).updateForCompany(issueId, run.companyId, { status: "blocked", unblockDescriptor: { owner: "board", action },
+  // Restore the reporting run's block, not a new wait by the cancelled attempt.
+  // Dependency recovery needs both the author and the original boundary: only a
+  // prerequisite completed after that decision should wake this task again.
+  const restored = await issueService(tx).updateForCompany(issueId, run.companyId, {
+    status: "blocked", unblockDescriptor: { owner: "board", action },
+    beforeLockedUpdate: async (_tx, _issue, patch) => {
+      if (prior.appliedAt) patch.blockedTransitionAt = prior.appliedAt;
+    },
     expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId,
       keepUntilSettlement: run.status === "running" || !sourceSettled } }, tx, publications);
+  if (!restored) return "superseded";
+  const { logActivityAfterCommit } = await import("../activity-log.js");
+  await logActivityAfterCommit(tx, {
+    companyId: run.companyId, actorType: "system", actorId: "native-status-committer", action: "issue.updated",
+    entityType: "issue", entityId: issueId, issueId, runId: source,
+    details: { source: "native_status_decision", assessmentId: prior.assessmentId, decisionId: prior.decisionId,
+      fromStatus: "in_progress", toStatus: "blocked",
+      reasonCode: prior.externalBlock ? NATIVE_AGENT_BLOCKER_HANDOFF_CODE : CAP_START_REFUSED,
+      effectCount: 2 }, // status projection and board blocker binding
+  });
   return "restored";
 }
 
