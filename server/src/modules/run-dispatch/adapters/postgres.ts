@@ -57,7 +57,7 @@ import { isHeartbeatWakeOnDemandEnabled } from "../../../services/heartbeat-poli
 import { notifyChatRunMilestones } from "../../../services/chat-run-milestone-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../../services/delivery-work-notifications.js";
 import { connectionContinuationPendingResponse } from "../../../services/satisfied-connection-intents.js";
-import { workspaceDispatchWait } from "../../../services/recovery/workspace-wait.js";
+import { hasPendingLinkedApproval } from "../../../services/issue-approvals.js";
 import { collectDispositionRepairSourceState } from "../../../services/recovery/disposition-repair.js";
 import { legacyDispositionEpisode, legacyDispositionFingerprint } from "../../../services/recovery/legacy-continuation.js";
 import { appendHeartbeatRunEvent } from "../../../services/heartbeat-run-events.js";
@@ -493,8 +493,9 @@ export function createPostgresRunDispatchAdapter(
     if (input.conversationContinuation || retryReason === "interrupted_preparation") {
       facts.pendingResponse = await connectionContinuationPendingResponse(dbOrTx as unknown as Db,
         issue, input.responsibleUserId, input.runId);
-    } else {
-      facts.pendingResponse = await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, input.runId, input.contextSnapshot, now);
+    } else if (input.contextSnapshot.workspaceWaitIssueId === issueId &&
+      await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)) {
+      facts.pendingResponse = "approval";
     }
     facts.reviewParticipant = await readNativeReviewParticipantFacts(dbOrTx, {
       companyId: input.companyId, issueId, agentId: input.agentId,
@@ -674,7 +675,7 @@ export function createPostgresRunDispatchAdapter(
 
   async function loadStalenessFacts(
     input: LoadStalenessFactsInput,
-    now: Date,
+    _now: Date,
     tx?: unknown,
   ): Promise<QueuedRunFacts> {
     const dbOrTx = (tx as Db | undefined) ?? db;
@@ -803,8 +804,9 @@ export function createPostgresRunDispatchAdapter(
         unresolvedBlockerCount: readiness.unresolvedBlockerCount,
       } : null,
       pendingResponse: issue && (input.conversationContinuation || retryReason === "interrupted_preparation" || context.connectionIntentResolution === "existing_connection")
-        ? await connectionContinuationPendingResponse(dbOrTx, issue, input.responsibleUserId, input.runId)
-        : issue ? await workspaceDispatchWait(dbOrTx, input.companyId, issueId, input.agentId, input.runId, context, now) : null,
+        ? await connectionContinuationPendingResponse(dbOrTx as unknown as Db, issue, input.responsibleUserId, input.runId)
+        : issue && context.workspaceWaitIssueId === issueId && await hasPendingLinkedApproval(dbOrTx as unknown as Db, input.companyId, issueId)
+          ? "approval" : null,
       issueFound: issue !== null,
       continuationDecisionChanged: Boolean(issue && automaticCrashResume(context) && !crashDecisionCurrent(issue, context)),
       issueStatus: issue?.status ?? null,
@@ -1580,18 +1582,15 @@ export function createPostgresRunDispatchAdapter(
   async function dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>> {
-    // A distinct reviewer need not own the assignee's execution lock. Check
-    // the same waits at both handoffs without requiring that ownership.
-    const cancelForWorkspaceWait = async (tx: Db, run: HeartbeatRun) => {
+    // Full continuation checks already include pendingResponse. For a plain
+    // workspace retry, check only the linked approval at both handoffs.
+    const cancelForApproval = async (tx: Db, run: HeartbeatRun) => {
       const context = parseObject(run.contextSnapshot);
       const issueId = readNonEmptyString(context.issueId);
-      if (!issueId) return null;
-      const pendingResponse = await workspaceDispatchWait(tx, run.companyId, issueId, run.agentId, run.id, context, input.now);
-      if (!pendingResponse) return null;
+      if (!issueId || context.workspaceWaitIssueId !== issueId || !await hasPendingLinkedApproval(tx, run.companyId, issueId)) return null;
       return cancelStaleRunInTx(tx, run, issueId, {
-        stale: true, errorCode: "issue_waiting_for_response",
-        reason: pendingResponse === "monitor" ? "The task is waiting for its scheduled check" : "The task is waiting for a linked approval",
-        details: { issueId, pendingResponse },
+        stale: true, errorCode: "issue_waiting_for_response", reason: "The task is waiting for a linked approval",
+        details: { issueId, pendingResponse: "approval" },
       }, input.expectedStatus, input.now, true);
     };
     const dispatchLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
@@ -1643,7 +1642,7 @@ export function createPostgresRunDispatchAdapter(
           return { dispatched: false as const, cancellation };
         }
       } else if (!stopRecovery) {
-        const cancellation = await cancelForWorkspaceWait(tx, run);
+        const cancellation = await cancelForApproval(tx, run);
         if (cancellation) return { dispatched: false as const, cancellation };
       }
 
@@ -1747,7 +1746,7 @@ export function createPostgresRunDispatchAdapter(
             cancellation: await cancelStaleRunInTx(tx, run, issueId, decision, input.expectedStatus, input.now, true) };
         }
       } else if (!stopRecovery) {
-        const cancellation = await cancelForWorkspaceWait(tx, run);
+        const cancellation = await cancelForApproval(tx, run);
         if (cancellation) return { dispatched: false as const, cancellation };
       }
       const budgetBlock = stopRecovery ? null : await recheckAdmittedRunBudgetReadOnly(tx, { companyId: run.companyId, agentId: run.agentId,

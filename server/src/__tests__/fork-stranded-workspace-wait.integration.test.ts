@@ -14,12 +14,9 @@ import { requeueNativePreDispatchInput, takeParkedInputIntoOpening } from "../se
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
-import { nativeEnvironmentSettlementWork } from "../services/native-runtime/native-environment-settlement-work.js";
 import { createRunDispatch } from "../modules/run-dispatch/index.js";
 import { reserveRunBudget } from "../services/budget-reservations.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
-import { requestTaskRetry } from "../services/task-retry.js";
 import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/legacy-execution-recovery.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
@@ -27,9 +24,9 @@ import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-u
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { environmentService, toEnvironmentLease } from "../services/environments.js";
-import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
-import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
+import { nativeEnvironmentSettlementWork } from "../services/native-runtime/native-environment-settlement-work.js";
+import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { issueService } from "../services/issues.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
@@ -170,114 +167,6 @@ describe("a stranded task waiting for a shared workspace", () => {
         eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
     } finally { await restarted.$client.end(); }
   });
-
-  it.each(["scheduled", "Check now", "late cleanup", "claimed", "turn started", "untagged", "cleanup pending"] as const)(
-    "delivers a saved check after native workspace selection: %s", async scenario => {
-      const { f, run, work, sweep } = await withheldNativeWorkspace(false, undefined, "assignee", true);
-      if (scenario === "claimed") await db.update(nativeRunFinalizations).set({ attempt: 1 }).where(eq(nativeRunFinalizations.runId, run.id));
-      if (scenario === "turn started") await db.insert(heartbeatRunEvents).values({ companyId: f.companyId,
-        runId: run.id, agentId: f.agentId, eventType: "turn.started", seq: 9999 });
-      if (scenario === "untagged") await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} - 'workspaceWaitIssueId'` })
-        .where(eq(heartbeatRuns.id, run.id));
-      const deliver = scenario === "scheduled" || scenario === "Check now" || scenario === "late cleanup";
-      await finishPreparation(f, run.id, deliver, scenario === "late cleanup" || scenario === "cleanup pending" ? scenario : "released");
-      await sweep();
-      expect(await work()).toEqual([]);
-      const heartbeat = heartbeatService(db);
-      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-      expect(task.monitorNextCheckAt).toBeTruthy();
-      if (scenario === "Check now") {
-        expect(await heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).toMatchObject({ outcome: "triggered" });
-      } else {
-        const due = task.monitorNextCheckAt!;
-        const result = await heartbeat.tickIssueMonitors(due);
-        if (!deliver) {
-          expect(result.triggered).toBe(0);
-          await expect(heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).rejects.toThrow(/previous run/);
-          return;
-        }
-        expect(result.triggered).toBe(1);
-        expect((await heartbeat.tickIssueMonitors(due)).triggered).toBe(0);
-      }
-      expect(await work()).toMatchObject([{ agentId: f.agentId, status: "queued" }]);
-    });
-
-  it.each(["scheduled", "Check now"] as const)("keeps an inherited warm process on its original dispatch path: %s", async scenario => {
-    const { f, gate, run, input } = await selectedWorkspace(false, undefined, "assignee", true);
-    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    await saveBoardCheck(f);
-    let calls = 0;
-    const dispatch = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
-      reservationId: budget.id, dispatch: async () => { calls++; } });
-    const heartbeat = heartbeatService(db);
-    if (dispatch.dispatched) {
-      await dispatch.resultPromise;
-      expect(await db.select({ status: heartbeatRuns.status, pid: heartbeatRuns.processPid }).from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, run.id))).toEqual([{ status: "running", pid: 11_356 }]);
-      // Stand in for successful completion after dispatch, without starting a provider.
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
-      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.id));
-      await heartbeat.releaseEnvironmentLeasesForRun({ companyId: f.companyId, agentId: f.agentId, runId: run.id, status: "succeeded" });
-    } else {
-      expect(dispatch).toMatchObject({ cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" } });
-      await finishPreparation(f, run.id, false);
-    }
-    expect.soft(calls).toBe(1);
-    await occupyAgent(f);
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task.monitorNextCheckAt).toBeTruthy();
-    if (scenario === "scheduled") expect((await heartbeat.tickIssueMonitors(task.monitorNextCheckAt!)).triggered).toBe(1);
-    else expect(await heartbeat.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).toMatchObject({ outcome: "triggered" });
-    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
-  });
-
-  it.each(["monitor", "failed"] as const)("keeps ordinary fresh reviewer dispatch and escalation: %s", async scenario => {
-    const { f, stages, run, sweep, gate, input } = await selectedWorkspace(false, undefined, "fresh reviewer");
-    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    if (scenario === "monitor") await saveBoardCheck(f, stages);
-    let calls = 0;
-    const result = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
-      reservationId: budget.id, dispatch: async () => { calls++; } });
-    if (result.dispatched) await result.resultPromise;
-    expect(calls).toBe(1);
-    if (scenario === "failed") {
-      await db.update(heartbeatRuns).set({ status: "failed", errorCode: "adapter_failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
-      await db.update(nativeRunFinalizations).set({ phase: "terminal_failure" }).where(eq(nativeRunFinalizations.runId, run.id));
-    }
-    await sweep();
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task.status).toBe(scenario === "failed" ? "blocked" : "in_review");
-    expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual(scenario === "failed" ? [{ cause: "execution_review_participant_recovery" }] : []);
-  });
-
-  async function finishPreparation(f: Awaited<ReturnType<typeof seed>>, runId: string, shouldSettle: boolean,
-    cleanup: "released" | "late cleanup" | "cleanup pending" = "released") {
-    const heartbeat = heartbeatService(db);
-    const scope = { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, runId };
-    const release = () => heartbeat.releaseEnvironmentLeasesForRun({ ...scope, status: "cancelled" });
-    if (cleanup === "released") await release();
-    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
-      .where(eq(heartbeatRuns.id, runId));
-    const phase = async () => (await db.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
-      .where(eq(nativeRunFinalizations.runId, runId)))[0]?.phase;
-    if (cleanup === "late cleanup") {
-      const errors: unknown[] = [];
-      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: err => errors.push(err) });
-      try {
-        await heartbeat.registerNativeEnvironmentSettlementWork(coordinator, () => true).ready;
-        expect(await phase()).toBe("observed");
-        await release(); // The real lease notification must wake the already registered worker.
-        await expect.poll(phase, { timeout: 10_000 }).toBe("terminal_failure");
-      } finally { await coordinator.stop(); }
-      expect(errors).toEqual([]);
-    } else {
-      const worker = nativeEnvironmentSettlementWork(db, release);
-      for (const entry of await worker.load(scope)) await worker.check(entry);
-      expect(await phase()).toBe(shouldSettle ? "terminal_failure" : "observed");
-    }
-  }
 
   it.each(["live", "no retry", "earlier row"] as const)("keeps the last finisher's monitor: %s", async scenario => {
     const f = await sweep(scenario);
@@ -650,167 +539,8 @@ describe("a stranded task waiting for a shared workspace", () => {
     }
   });
 
-  it.each(["check first", "Retry first", "no check", "Stop", "approval"] as const)(
-    "keeps a person's accepted Retry on the queued workspace run: %s", async order => {
-      const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
-      const slot = await occupyAgent(f);
-      const idempotencyKey = randomUUID();
-      const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey });
-      if (order !== "Retry first" && order !== "no check") await saveBoardCheck(f);
-      const first = await click().expect(202);
-      expect(first.body).toMatchObject({ accepted: true, requestId: expect.any(String), observedRunId: retry.id });
-      if (order === "Retry first") await saveBoardCheck(f);
-      if (order === "Stop") await db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } })
-        .where(eq(heartbeatRuns.id, f.holderId));
-      if (order === "approval") await linkAfterScheduling(f, "pending");
-      const claim = await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
-      const replay = await click().expect(202);
-      expect(replay.body).toMatchObject({ accepted: true, requestId: first.body.requestId, observedRunId: retry.id });
-      expect(await db.select({ id: agentWakeupRequests.id, runId: agentWakeupRequests.runId, status: agentWakeupRequests.status })
-        .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.reason, "task_retry"))))
-        .toEqual([{ id: first.body.requestId, runId: retry.id, status: "coalesced" }]);
-      const blocked = order === "Stop" || order === "approval";
-      expect.soft(claim.outcome).toBe(blocked ? "cancelled" : "not_stale");
-      const starts: string[] = [];
-      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot));
-      const worker = heartbeatService(db, { beforeRunAttempt: async id => {
-        starts.push(id);
-        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
-      } });
-      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-      await worker.drainActiveRunExecutions();
-      expect(starts).toEqual(blocked ? [] : [retry.id]);
-    });
-
-  it("keeps a deliberate Retry through scheduled promotion and same-key replay", async () => {
-    const f = await seed("retry");
-    await occupyAgent(f);
-    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
-    expect(retry.status).toBe("scheduled_retry");
-    await saveBoardCheck(f);
-    const idempotencyKey = randomUUID();
-    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey }).expect(202);
-    const first = await click();
-    expect(first.body).toMatchObject({ accepted: true, scheduledRetry: { outcome: "promoted" } });
-    expect((await click()).body).toMatchObject({ accepted: true, requestId: first.body.requestId });
-    expect(await createRunDispatch(db).cancelStaleQueuedRun({ ...f, runId: retry.id, expectedStatus: "queued" }))
-      .toMatchObject({ outcome: "not_stale" });
-  });
-
-  it.each(["automatic", "another run"])("does not override the saved check for a Retry from %s", async scenario => {
-    const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
-    await saveBoardCheck(f);
-    const receipt = await requestTaskRetry({ db, companyId: f.companyId, issueId: f.issueId, actorId: "board",
-      idempotencyKey: randomUUID(), observedRunId: retry.id, ...(scenario === "automatic" ? { initiatedBy: "restart_recovery" } : {}) });
-    expect(receipt.accepted).toBe(true);
-    if (scenario === "another run") await db.update(agentWakeupRequests).set({ runId: f.retryId }).where(eq(agentWakeupRequests.id, receipt.requestId!));
-    expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" }))
-      .toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
-  });
-
-  it("sees the Retry that already held the issue when the queued gate took its snapshot", async () => {
-    const { f, gate, input, retry } = await queuedWorkspace(false, undefined, "assignee");
-    await occupyAgent(f);
-    await saveBoardCheck(f);
-    const idempotencyKey = randomUUID();
-    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: retry.id, idempotencyKey });
-    await db.execute(sql`create function pause_workspace_retry() returns trigger language plpgsql as $$begin
-      perform pg_advisory_xact_lock(285504); return new; end$$`);
-    await db.execute(sql`create trigger pause_workspace_retry before insert on agent_wakeup_requests for each row
-      when (new.reason = 'task_retry') execute function pause_workspace_retry()`);
-    let response: Promise<number> | undefined, claim: ReturnType<typeof gate.cancelStaleQueuedRun> | undefined;
-    try {
-      await db.transaction(async tx => {
-        await tx.execute(sql`select pg_advisory_xact_lock(285504)`);
-        response = click().then(res => res.status);
-        const blocked = async (on: number | null) => (await tx.execute<{ pid: number }>(sql`select pid from pg_stat_activity
-          where datname = current_database() and coalesce(${on}::int, pg_backend_pid()) = any(pg_blocking_pids(pid))`))[0]?.pid;
-        await expect.poll(() => blocked(null), { timeout: 5000 }).toBeDefined();
-        const owner = await blocked(null);
-        claim = gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
-        await expect.poll(() => blocked(owner!), { timeout: 5000 }).toBeDefined();
-      });
-      expect(await response).toBe(202);
-      expect((await claim)?.outcome).toBe("not_stale");
-    } finally {
-      await Promise.allSettled([response, claim]);
-      await db.execute(sql`drop trigger pause_workspace_retry on agent_wakeup_requests`);
-      await db.execute(sql`drop function pause_workspace_retry()`);
-    }
-  });
-
-  it.each(["plain", "ownership"] as const)("honors the joined Retry at the last provider gate: %s", async mode => {
-    const { f, gate, input, run } = await selectedWorkspace(false, undefined, "assignee");
-    await db.update(issues).set({ executionRunId: run.id }).where(eq(issues.id, f.issueId));
-    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    const idempotencyKey = randomUUID();
-    const click = () => request(app).post(`/api/issues/${f.issueId}/retry`).send({ observedRunId: run.id, idempotencyKey }).expect(202);
-    const first = await click();
-    let calls = 0;
-    const dispatch = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: mode === "ownership",
-      configurationFence: async (_tx, _issue, lock) => { await saveBoardCheck(f); await lock(); },
-      reservationId: budget.id, dispatch: async () => { calls++; } });
-    if (dispatch.dispatched) await dispatch.resultPromise;
-    expect((await click()).body).toMatchObject({ accepted: true, requestId: first.body.requestId });
-    expect(calls).toBe(1);
-  });
-
-  it("keeps the queued fresh reviewer when a board check is saved and cleared before startup", async () => {
-    const { f, stages, executionState, gate, input, retry, sweep } = await queuedWorkspace(false, undefined, "fresh reviewer");
-    expect(retry).toMatchObject({ runtimeMode: "legacy", startedAt: null });
-    await saveBoardCheck(f, stages);
-    const claim = await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
-    await request(app).patch(`/api/issues/${f.issueId}`).send({ executionPolicy: { mode: "normal", commentRequired: true, stages } }).expect(200);
-    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-    expect(task).toMatchObject({ status: "in_review", monitorNextCheckAt: null, executionState: { currentStageId: executionState.currentStageId } });
-    await sweep();
-    expect.soft(claim.outcome).toBe("not_stale");
-    expect.soft(await db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ status: "in_review" }]);
-    expect(await db.select({ cause: issueRecoveryActions.cause }).from(issueRecoveryActions)
-      .where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toEqual([]);
-    expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
-  });
-
-  it.each(["ordinary", "ownership", "before handoff"] as const)("does not cancel the claimed native bootstrap resume for a saved check: %s", async scenario => {
-    const { f, gate, run, input } = await selectedWorkspace(false, undefined, "assignee");
-    const attempt = scenario === "before handoff" ? 0 : 1;
-    if (attempt) {
-      const original = await reserveRunBudget(db, f.companyId, run.id, null);
-      expect(await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
-        reservationId: original.id, dispatch: async () => {} })).toMatchObject({ dispatched: true });
-    }
-    const due = new Date(Date.now() + 60_000);
-    await db.update(nativeRunFinalizations).set({ phase: "retryable_failure", attempt, nextAttemptAt: due,
-      failureCode: "local_runtime_api_listener_unavailable", failureDetail: { recoveryMode: "bootstrap_retry", providerSessionEstablished: false } })
-      .where(eq(nativeRunFinalizations.runId, run.id));
-    await db.update(heartbeatRuns).set({ nativePhase: "retryable_failure" }).where(eq(heartbeatRuns.id, run.id));
-    await saveBoardCheck(f);
-    const [claim] = await claimNativeSessionResumptions({ db, runnerInstanceId: "sweeper", runIds: [run.id], now: due });
-    expect(claim).toMatchObject({ runId: run.id, attempt });
-    const budget = await reserveRunBudget(db, f.companyId, run.id, null, {}, claim.leaseOwner);
-    let calls = 0;
-    const result = await gate.dispatchResolvedInteractionIfCurrent({ ...input, now: due, expectedStatus: "running",
-      enforceContinuationOwnership: scenario === "ownership", recoveryLeaseOwner: claim.leaseOwner, reservationId: budget.id, dispatch: async () => { calls++; } });
-    if (result.dispatched) await result.resultPromise;
-    const [current] = await db.select({ status: heartbeatRuns.status, phase: nativeRunFinalizations.phase, error: heartbeatRuns.errorCode })
-      .from(heartbeatRuns).innerJoin(nativeRunFinalizations, eq(heartbeatRuns.id, nativeRunFinalizations.runId)).where(eq(heartbeatRuns.id, run.id));
-    expect.soft(current).toEqual({ status: "running", phase: "observed", error: null });
-    expect(calls).toBe(1);
-  });
-
-  type WorkspaceRole = "reviewer" | "assignee" | "fresh reviewer";
-  async function queuedWorkspace(spent: boolean, prior: Awaited<ReturnType<typeof reviewFixture>> | undefined, role: WorkspaceRole) {
+  async function queuedWorkspace(spent: boolean, prior: Awaited<ReturnType<typeof reviewFixture>> | undefined, role: "reviewer" | "assignee") {
     const { f, executionState, ownerId } = prior ?? await reviewFixture();
-    const fresh = role === "fresh reviewer";
-    const slot = fresh ? await occupyAgent(f) : null;
-    const stages = fresh ? [{ id: executionState.currentStageId, type: "review", approvalsNeeded: 1,
-      participants: [{ id: randomUUID(), ...executionState.currentParticipant }] }] : [];
-    if (fresh) {
-      await db.update(heartbeatRuns).set({ finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.holderId));
-      await db.update(issues).set({ assigneeAgentId: f.agentId, executionPolicy: { mode: "normal", commentRequired: true, stages } })
-        .where(eq(issues.id, f.issueId));
-    }
     if (role === "assignee") await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.agentId, executionState: null })
       .where(eq(issues.id, f.issueId));
     if (spent) await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot} || ${JSON.stringify({
@@ -820,17 +550,15 @@ describe("a stranded task waiting for a shared workspace", () => {
     const sweep = () => heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
     await sweep();
     const [retry] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
-      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, fresh ? "queued" : "scheduled_retry")));
+      eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "scheduled_retry")));
     const gate = createRunDispatch(db);
-    const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt ?? new Date() };
-    if (fresh) expect(retry).toMatchObject({ retryOfRunId: f.holderId, scheduledRetryReason: null, contextSnapshot: {
-      retryReason: "execution_review_participant_recovery", workspaceWaiterId: f.retryId, workspaceReviewStageId: executionState.currentStageId } });
-    else expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
-    return { f, stages, executionState, gate, input, retry, sweep, ownerId, slot, agent };
+    const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
+    expect(await gate.promoteScheduledRetry(input)).toMatchObject({ outcome: "promoted" });
+    return { f, agent, gate, retry, input, executionState, ownerId, sweep };
   }
 
-  async function selectedWorkspace(spent: boolean, prior: Awaited<ReturnType<typeof reviewFixture>> | undefined, role: WorkspaceRole, warm = false) {
-    const queued = await queuedWorkspace(spent, prior, role);
+  async function selectedWorkspace(...args: Parameters<typeof queuedWorkspace>) {
+    const queued = await queuedWorkspace(...args);
     const { f, agent, gate, input, retry } = queued;
     expect(await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" })).toMatchObject({ outcome: "not_stale" });
     const [run] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id)).returning();
@@ -841,12 +569,12 @@ describe("a stranded task waiting for a shared workspace", () => {
     const home = createIsolatedTestHome(), previous = process.env.PAPERCLIP_HOME;
     process.env.PAPERCLIP_HOME = home.home;
     try {
-      const select = (run: typeof heartbeatRuns.$inferSelect, lease: typeof environmentLeases.$inferSelect, taskResumeSessionId: string | null) => selectHeartbeatRuntime(db, {
+      const selected = await selectHeartbeatRuntime(db, {
         run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
           runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
         task: { issueRef: issue, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: issue.title },
           executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
-        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId,
+        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: null,
           isFailedChatRunRetry: false, getFreshSessionHandoff: undefined },
         workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home.home, repoUrl: null, repoRef: null, branchName: null },
           executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: toEnvironmentLease(lease) } },
@@ -855,29 +583,7 @@ describe("a stranded task waiting for a shared workspace", () => {
         recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
         onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
       });
-      let sessionId: string | null = null;
-      if (warm) {
-        const [holder] = await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.holderId)).returning();
-        const [priorLease] = await db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
-          heartbeatRunId: holder.id, environmentId, provider: "local" }).returning();
-        const prior = await select(holder, priorLease, null);
-        if (!prior.selected || !prior.nativeExecution) throw new Error("Expected warm selection");
-        expect(prior.nativeExecution.session.lifecyclePolicy?.mode).toBe("warm");
-        sessionId = prior.nativeExecution.session.normalizedSessionId;
-        const sessionCheckpoint = { backendKind: "runner", driverKind: "codex_app_server", sessionId: "retained-thread",
-          providerSessionId: "retained-thread", identity: { ...prior.nativeExecution.binding, sessionId } };
-        await db.update(heartbeatRuns).set({ status: "succeeded", processPid: 11_356, processGroupId: 11_356, processStartedAt: holder.startedAt,
-          runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} || ${JSON.stringify({ sessionCheckpoint })}::jsonb` }).where(eq(heartbeatRuns.id, holder.id));
-        await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, holder.id));
-        await environmentService(db).releaseLease(priorLease.id, "released", { cleanupStatus: "success" });
-      }
-      const selected = await select(run, lease, sessionId);
       expect(selected.selected).toBe(true);
-      if (warm) {
-        const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-        expect(saved).toMatchObject({ nativeSessionId: sessionId, processPid: 11_356, processGroupId: 11_356,
-          runnerProfileJson: { inheritedProcessIdentityRunId: f.holderId } });
-      }
     } finally {
       if (previous === undefined) delete process.env.PAPERCLIP_HOME;
       else process.env.PAPERCLIP_HOME = previous;
@@ -888,12 +594,10 @@ describe("a stranded task waiting for a shared workspace", () => {
     return { ...queued, run, lease };
   }
 
-  async function withheldNativeWorkspace(spent = false, prior?: Awaited<ReturnType<typeof reviewFixture>>,
-    role: WorkspaceRole = "reviewer", monitor = false) {
-    const { f, run, lease, executionState, ownerId, sweep, gate, input, stages, slot } = await selectedWorkspace(spent, prior, role);
+  async function withheldNativeWorkspace(spent = false, prior?: Awaited<ReturnType<typeof reviewFixture>>, role: "reviewer" | "assignee" = "reviewer") {
+    const { f, gate, input, run, lease, executionState, ownerId, sweep } = await selectedWorkspace(spent, prior, role);
     const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    if (monitor) await saveBoardCheck(f, stages);
-    const approvalId = monitor ? "" : await linkAfterScheduling(f, "pending");
+    const approvalId = await linkAfterScheduling(f, "pending");
     let calls = 0;
     expect(await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
       reservationId: budget.id, dispatch: async () => { calls++; } })).toMatchObject({ dispatched: false,
@@ -902,16 +606,16 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
     expect(cancelled).toMatchObject({ runtimeMode: "native", nativeIssueId: f.issueId, status: "cancelled",
       resultJson: { preDispatchResponseWait: { version: 1, providerWorkStarted: false } } });
-    const capacity = slot ?? await occupyAgent(f);
+    const capacity = await occupyAgent(f);
     const work = () => db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, parent: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
     return { f, run, lease, executionState, ownerId, work, sweep, approvalId, capacity };
   }
 
-  async function saveBoardCheck(f: Awaited<ReturnType<typeof seed>>, stages: unknown[] = []) {
+  async function saveBoardCheck(f: Awaited<ReturnType<typeof seed>>) {
     const check = new Date(Date.now() + 86_400_000);
     await request(app).patch(`/api/issues/${f.issueId}`).send({ executionPolicy: {
-      mode: "normal", commentRequired: true, stages, monitor: { nextCheckAt: check.toISOString(), notes: "Check tomorrow." },
+      mode: "normal", commentRequired: true, stages: [], monitor: { nextCheckAt: check.toISOString(), notes: "Check tomorrow." },
     } }).expect(200);
     const [current] = await db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(current).toMatchObject({ monitorNextCheckAt: check, monitorScheduledBy: "board" });
@@ -968,78 +672,12 @@ describe("a stranded task waiting for a shared workspace", () => {
         if (scenario === "new approval") await linkAfterScheduling(f, "revision_requested");
         await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, capacity));
         const started: string[] = [];
-        const heartbeat = heartbeatService(db, { beforeRunAttempt: async id => {
-          started.push(id);
-          await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
-        } });
+        const heartbeat = recordStarts(started);
         await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
         await heartbeat.drainActiveRunExecutions();
         expect(started).toEqual(scenario === "new approval" ? [] : [live[0].id]);
         expect(await work()).toEqual([]);
       } else expect(await work()).toEqual([]);
-    });
-
-  it.each(["promotion", "queued", "dispatch", "handoff", "ownership", "new input", "received", "approval", "Stop", "ordinary"] as const)(
-    "honors a board check saved during workspace backoff or dispatch: %s", async point => {
-      const f = await seed("retry");
-      const heartbeat = heartbeatService(db);
-      await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-      const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
-      expect(retry).toMatchObject({ status: "scheduled_retry", scheduledRetryReason: "transient_failure" });
-      const input = { runId: retry.id, companyId: f.companyId, now: retry.scheduledRetryAt! };
-      const gate = createRunDispatch(db);
-      const allowed = point === "new input" || point === "ordinary";
-      if (point === "ordinary") await db.update(heartbeatRuns).set({ contextSnapshot: sql`${heartbeatRuns.contextSnapshot}
-        - 'workspaceWaitIssueId' - 'workspaceWaiterId'` }).where(eq(heartbeatRuns.id, retry.id));
-      const withInput = ["new input", "received", "approval", "Stop"].includes(point);
-      if (point === "promotion" || allowed || withInput) await saveBoardCheck(f);
-      if (withInput) {
-        const [message] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId,
-          authorType: "user", authorUserId: "board", body: "Continue now." }).returning();
-        if (point === "approval") await linkAfterScheduling(f, "pending");
-        if (point === "received" || point === "Stop") await db.update(heartbeatRuns).set({ resultJson: point === "received"
-          ? { queuedSteeringAcknowledgements: { [message.id]: true } } : { personStop: { userId: "board" } } })
-          .where(eq(heartbeatRuns.id, f.holderId));
-      }
-      const promotion = await gate.promoteScheduledRetry(input);
-      if (point === "promotion" || (withInput && !allowed)) expect(promotion).toMatchObject({ outcome: "gate_suppressed", errorCode: "issue_waiting_for_response" });
-      else {
-        expect(promotion).toMatchObject({ outcome: "promoted" });
-        if (point === "queued") await saveBoardCheck(f);
-        const claim = await gate.cancelStaleQueuedRun({ ...input, expectedStatus: "queued" });
-        if (point === "queued") expect(claim).toMatchObject({ outcome: "cancelled", errorCode: "issue_waiting_for_response" });
-        else {
-          expect(claim).toMatchObject({ outcome: "not_stale" });
-          await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, retry.id));
-          await db.update(issues).set({ executionRunId: retry.id }).where(eq(issues.id, f.issueId));
-          const budget = await reserveRunBudget(db, f.companyId, retry.id, null);
-          if (point === "dispatch") await saveBoardCheck(f);
-          let calls = 0;
-          const result = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running",
-            enforceContinuationOwnership: point === "ownership", reservationId: budget.id,
-            configurationFence: async (_tx, _issueId, lock) => {
-              if (point === "handoff" || point === "ownership") await saveBoardCheck(f);
-              await lock();
-            }, dispatch: async () => { calls++; } });
-          if (result.dispatched) await result.resultPromise;
-          expect.soft(calls).toBe(allowed ? 1 : 0);
-          expect(result).toMatchObject(allowed ? { dispatched: true } : { dispatched: false,
-            cancellation: { outcome: "cancelled", errorCode: "issue_waiting_for_response" } });
-        }
-      }
-      if (!allowed) {
-        await heartbeat.reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
-        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, retry.id))).toHaveLength(0);
-        expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId))).toHaveLength(0);
-        if (point === "promotion") {
-          await occupyAgent(f);
-          const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
-          expect(task.monitorNextCheckAt).toBeTruthy();
-          expect(await heartbeat.triggerIssueMonitor(f.issueId, { now: task.monitorNextCheckAt! })).toMatchObject({ outcome: "triggered" });
-          expect(await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
-            eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
-        }
-      }
     });
 
   it("explains an exhausted withheld workspace review without blaming the reviewer", async () => {
