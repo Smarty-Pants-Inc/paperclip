@@ -316,6 +316,14 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
     });
   }, 120_000);
 
+  it("does not accept a matching notification without an adopted local Runner claim", async () => {
+    const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
+      "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active");
+    const { run, coordinator } = await seedFailedProviderRun(`NO-ADOPTION-${randomUUID()}`, failure);
+    expect(run.errorCode).toBe("native_provider_terminal_failed");
+    expect(coordinator).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+  });
+
   it("does not treat an exit before authentication as a verified adopted exit", async () => {
     const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
       "Notification transport failed closed: native_adopted_runner_exited: runner exited before PRP authentication");
