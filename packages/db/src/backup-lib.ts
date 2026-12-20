@@ -1002,6 +1002,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           for await (const chunk of copyStream) {
             await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
           }
+          // The driver pauses this connection's socket when a COPY row fills the stream's buffer, and resumes it only
+          // from the stream's read callback. When the end of the COPY arrives in the same input as such a row, the
+          // stream ends with the socket still paused, and the next query on this connection would wait for ever. The
+          // stream has ended, so calling its read callback once more only resumes the socket.
+          copyStream._read(0);
           await writer.writeRaw("\\.\n");
           emitStatementBoundary();
           emit("");

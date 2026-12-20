@@ -55,8 +55,9 @@ const companyReservedSql = (deletionReservations: SQL) =>
 /**
  * What counts against the limit, from the instance-owned row kept_storage_usage: the kept queue rows' recorded bytes and
  * the bytes reserved by claimed company deletions. Database triggers (migration 0596) keep that row in step with every
- * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission reads
- * this one row and no company's records. A teardown queues a company's rows and deletes its reservation in one commit,
+ * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission
+ * compares this one row and no company's records (until a reconciliation of its server process has committed, it also
+ * sets the row from every company's sums first: setKeptStorageUsageOnce). A teardown queues a company's rows and deletes its reservation in one commit,
  * which moves its bytes from reserved to kept in one change of the row: they are never missed, nor counted twice.
  * Each admission runs before its own transaction queues or reserves anything, so the row's committed figures are all
  * that is already kept.
@@ -332,4 +333,3 @@ export async function keptObjectKeys(db: Pick<Db, "select">, companyId: string, 
 export function keepsRemovedObject(kind: "saved_response" | "file") {
   return kind === "saved_response" && connectionContentDeletionDisabled();
 }
-

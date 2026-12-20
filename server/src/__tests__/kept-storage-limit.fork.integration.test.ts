@@ -1342,6 +1342,40 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
+  it("finishes a COPY backup whose table ends in a row larger than the stream's buffer, and reads on", async () => {
+    // A row of 100 KiB, more than a stream's 64 KiB buffer, is the last row COPY sends for verification. The backup
+    // reads it on its transaction's own connection, then must go on to the next tables and commit within the deadline.
+    const verificationId = randomUUID();
+    const large = "x".repeat(100 * 1024);
+    await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+      values (${verificationId}, 'kept-storage-large-row', ${large}, now() + interval '1 hour', now(), now())`);
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-large-row-"));
+    try {
+      let settled = false;
+      let failure: unknown = null;
+      const backup = runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+      }).then((result) => { settled = true; return result; }, (error: unknown) => { settled = true; failure = error; return null; });
+      const deadline = Date.now() + DEADLINE_MS;
+      while (!settled) {
+        if (Date.now() > deadline) throw new Error("The backup did not finish after a large final COPY row");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(failure).toBeNull();
+      const result = await backup;
+      const archive = gunzipSync(await readFile(result!.backupFile)).toString("utf8");
+      expect(archive).toContain(`COPY "public"."verification" (`);
+      expect(archive).toContain(`${verificationId}\tkept-storage-large-row\t${large}\t`);
+      // The backup went on past the row: its last statement is the COMMIT written after every table and sequence.
+      const statements = archive.split(/\n-- paperclip statement breakpoint [0-9a-f-]+\n/).map((part) => part.trim()).filter(Boolean);
+      expect(statements.at(-1)).toBe("COMMIT;");
+    } finally {
+      await db.execute(sql`delete from verification where id = ${verificationId}`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
   it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
     // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second
     // connection lifetime (its max_lifetime option). Its manual backup (POST /api/instance/database-backups) is stopped
