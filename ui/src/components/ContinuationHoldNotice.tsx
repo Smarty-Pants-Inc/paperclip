@@ -52,9 +52,11 @@ export function ContinuationHoldNotice({ hold, canResolve, onRecorded, className
     <section aria-label="Board decision needed" className={cn("flex flex-wrap items-center gap-3 rounded-lg bg-muted p-3 text-sm", className)}>
       <div className="min-w-0 flex-1 basis-64 break-words">
         <p className="font-medium">This task needs a board decision</p>
-        <p>{action.nextAction} {stoppedChannel
-          ? "A board member must check the run, then close the task or request the remaining work in the original channel."
-          : "A board member must check what the agent did before work can continue."}</p>
+        <p>{hold.repairStatus && canContinue
+          ? "Check the stopped run and verify the repaired files before recording the outcome. Recording the repair won’t restart the task."
+          : <>{action.nextAction} {stoppedChannel
+            ? "A board member must check the run, then close the task or request the remaining work in the original channel."
+            : !action.evidence.replayDisposition && "A board member must check what the agent did before work can continue."}</>}</p>
       </div>
       {canResolve && agentId && runId && (
         <div className="flex flex-wrap items-center gap-2">
