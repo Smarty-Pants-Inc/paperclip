@@ -25,7 +25,9 @@ import {
 import type { PrpStructuredRunResult, PrpTerminalState } from "@paperclipai/paperclip-runner";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import { extractAgentMentionIds, extractUserMentionIds } from "@paperclipai/shared";
 import { attentionService } from "../services/attention.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "../services/native-runtime/completion-contracts.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
@@ -136,7 +138,7 @@ describe.skipIf(!support.supported)("low-trust completion report review card", (
     });
 
     type Report = {
-      requestReview: boolean; summary?: string; reviewer?: string; wakeId?: string;
+      requestReview: boolean; summary?: string; question?: string; reviewer?: string; wakeId?: string;
       needsReview?: boolean; yield?: boolean; containedRun?: boolean;
     };
     const report = (input: Report): PrpStructuredRunResult => ({
@@ -153,7 +155,7 @@ describe.skipIf(!support.supported)("low-trust completion report review card", (
       evidence: [],
       verification: [],
       attentionRequests: [
-        ...(input.requestReview ? [{ kind: "review" as const, summary: "Please review the finished report.", ownerClass: "human" as const }] : []),
+        ...(input.requestReview ? [{ kind: "review" as const, summary: input.question ?? "Please review the finished report.", ownerClass: "human" as const }] : []),
         ...(input.reviewer ? [{ kind: "review" as const, summary: "Check the totals.", ownerClass: "agent" as const, targetAgentId: input.reviewer }] : []),
       ],
       artifacts: [],
@@ -387,21 +389,87 @@ describe.skipIf(!support.supported)("low-trust completion report review card", (
     expect((await f.issue()).status).toBe("in_progress");
   });
 
-  it("a trusted resubmission keeps the person who took the card by explicit transfer", async () => {
+  it.each([
+    { requestReview: false, creator: false, contained: false },
+    { requestReview: true, creator: false, contained: false },
+    { requestReview: false, creator: true, contained: false },
+    { requestReview: true, creator: true, contained: false },
+    { requestReview: true, creator: false, contained: true },
+    { requestReview: false, creator: false, contained: true },
+  ])("honors an explicit transfer: new ask $requestReview, to creator $creator, contained $contained", async scenario => {
     const f = await fixture({ lowTrust: false, responsibleUserId: "board" });
-    await f.finishWithReport({ requestReview: true });
-    const [first] = await f.cards();
     const recipient = randomUUID();
     await db.insert(authUsers).values({ id: recipient, name: "Reviewer", email: `${recipient}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId: f.companyId, principalType: "user", principalId: recipient,
       membershipRole: "member", status: "active" });
+    if (scenario.creator) await db.update(issues).set({ createdByUserId: recipient }).where(eq(issues.id, f.issueId));
+    await f.finishWithReport({ requestReview: true });
+    const [first] = await f.cards();
     await attentionService(db).transfer(f.companyId, {
       sourceKind: "issue_thread_interaction", sourceId: first!.id, toUserId: recipient,
       actor: { type: "board", userId: f.boardUserId, source: "session", companyIds: [f.companyId], isInstanceAdmin: false },
     });
-    const revised = await f.finishWithReport({ requestReview: false });
-    expect((await f.cards()).filter(card => card.status === "pending"))
-      .toMatchObject([{ sourceRunId: revised.runId, addresseeUserId: recipient }]);
+    if (scenario.contained) await f.containWorker();
+    const revised = await f.finishWithReport({ requestReview: scenario.requestReview, question: "Review the revised totals." });
+    const pending = async () => (await f.cards()).filter(card => card.status === "pending");
+    if (scenario.contained && !scenario.requestReview) {
+      expect(await pending()).toEqual([]);
+      expect((await f.issue()).status).toBe("in_progress");
+      return;
+    }
+    const expected = scenario.contained ? f.boardUserId : recipient;
+    const other = scenario.contained ? recipient : f.boardUserId;
+    const cards = await pending();
+    expect(cards).toMatchObject([{ sourceRunId: revised.runId, addresseeUserId: expected }]);
+    if (scenario.requestReview) expect(cards[0]!.summary).toBe("Review the revised totals.");
+    // A later round must not mistake a verified transfer back to the creator for an old default.
+    if (scenario.creator) await f.finishWithReport({ requestReview: false });
+    const [current] = await pending();
+    const accept = (userId: string) => issueThreadInteractionService(db).acceptInteraction(
+      { id: f.issueId, companyId: f.companyId, projectId: null, goalId: null, status: "in_review" }, current!.id, {}, { userId });
+    expect(current!.addresseeUserId).toBe(expected);
+    await expect(accept(other)).rejects.toMatchObject({ status: 403, details: { code: "interaction_addressee_mismatch" } });
+    await accept(expected);
+    expect((await f.issue()).status).toBe("done");
+  });
+
+  it("a creator binding with no routing change is not proof of a transfer", async () => {
+    const f = await fixture({ lowTrust: false, responsibleUserId: "board" });
+    await f.finishWithReport({ requestReview: true });
+    // Same saved binding as a creator fallback written before the change.
+    await db.update(issues).set({ responsibleUserId: null }).where(eq(issues.id, f.issueId));
+    await f.finishWithReport({ requestReview: false });
+    expect((await f.cards()).filter(row => row.status === "pending")).toMatchObject([{ addresseeUserId: null }]);
+  });
+
+  it("keeps a trusted pool claim when a new report asks the reviewer another question", async () => {
+    const f = await fixture({ lowTrust: false, responsibleUserId: null });
+    await db.update(issues).set({ createdByUserId: null, createdByAgentId: f.agentId }).where(eq(issues.id, f.issueId));
+    await f.finishWithReport({ requestReview: true });
+    const [card] = await f.cards();
+    await attentionService(db).claim(f.companyId, {
+      sourceKind: "issue_thread_interaction", sourceId: card!.id, userId: f.boardUserId,
+      actor: { type: "board", userId: f.boardUserId, source: "session", companyIds: [f.companyId], isInstanceAdmin: false },
+    });
+    const revised = await f.finishWithReport({ requestReview: true, question: "Check the correction." });
+    expect((await f.cards()).filter(row => row.status === "pending"))
+      .toMatchObject([{ sourceRunId: revised.runId, addresseeUserId: f.boardUserId, summary: "Check the correction." }]);
+  });
+
+  it("does not leave a mention or an active link in a contained fallback comment", async () => {
+    const f = await fixture({ lowTrust: true, responsibleUserId: null });
+    const { runId } = await f.finishWithReport({ requestReview: true,
+      summary: `Totals for @everyone and [member](user://${f.boardUserId}).\n\n\`\`\`\`\n[Open](https://example.test)`,
+      question: `Ask [reviewer](agent://${f.agentId}). [Details](/issues/example) <https://example.test>` });
+    const comments = await f.comments(runId);
+    expect(comments).toMatchObject([{ sourceTrust: { disposition: "quarantined" }, authorAgentId: f.agentId }]);
+    const body = comments[0]!.body;
+    expect(body).toContain("Totals for");
+    expect(body).toContain("Details");
+    expect(extractUserMentionIds(body)).toEqual([]);
+    expect(extractAgentMentionIds(body)).toEqual([]);
+    expect(body).not.toMatch(/@|:\/\/|\]\(/);
+    expect(await f.cards()).toEqual([]);
   });
 
   it("a superseded worker cannot retire the live owner's only review", async () => {
