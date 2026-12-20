@@ -91,6 +91,7 @@ import {
   liveBlockerWakeCondition,
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
+  pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
@@ -5457,13 +5458,14 @@ async function readIssueBlockerAttentionBatch(
     const holdRuns = preloaded?.holdRuns ?? await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
       row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
     ));
+    // A save covers the task itself, not its dependencies. Do not let it
+    // short-circuit traversal or make an independently blocked path live.
+    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
+    }
     for (const row of recoveryActionRows) {
-      // A save covers the task itself, not its dependencies. Do not let it
-      // short-circuit traversal or make an independently blocked path live.
-      if (row.status === "resolved" && row.systemHeld) {
-        savingFilesIssueIds.add(row.sourceIssueId);
-        continue;
-      }
+      if (row.status === "resolved") continue;
       const coverage = blockerHoldCoverage(row, holdRuns);
       if (coverage === "resumed") continue;
       if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
