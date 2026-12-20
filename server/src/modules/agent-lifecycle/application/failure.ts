@@ -84,7 +84,8 @@ export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error
   const code = lifecycleFailureCode(error) ?? "";
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
+      && (configurationFailures.has(code) || lifecycleEnvironmentCheck(error) === "environment_target_unsupported"
+        || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
 }
 
 export function lifecycleFailureCode(error: unknown): string | undefined {
