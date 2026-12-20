@@ -808,7 +808,7 @@ export async function readBoardQueuedComments(input: {
     for (const id of laterIds) {
       const comment = byId.get(id);
       if (comment) queue.entries.push({ comment: { ...comment, authorType: "user" }, position: queue.entries.length,
-        canEdit: false, canDiscard: false });
+        canEdit: false, canDiscard: false, heldForLaterWake: true });
     }
   }
   if (group) queue.revision = group.revision;
