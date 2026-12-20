@@ -76,19 +76,21 @@ describe("a Runner lost in the middle of a tool call names it in the failed turn
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    const wake = wakes.find(entry => (((entry.payload as Record<string, unknown> | null)?._paperclipWakeContext as
+      Record<string, unknown> | undefined)?.nativeStatusRetry as Record<string, unknown> | undefined)?.sourceRunId === runId) ?? null;
     const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-    return { run: run!, wakes, decision: decision!, finalization: finalization!, issueId, runId };
+    return { run: run!, wake, decision: decision!, finalization: finalization!, issueId, runId };
   }
 
   it("names the lost Runner, its tool call and the one-batch advice in the failed turn and the continuation", async () => {
-    const { run, wakes, decision, issueId } = await failedTurn({ loss: "mid_tool_call", toolCalls: ["vitest"] });
+    const { run, wake, decision, issueId } = await failedTurn({ loss: "mid_tool_call", toolCalls: ["vitest"] });
     expect(decision.reasonCode).toBe("run_failed_partial_evidence_preserved");
     expect(run.error).toContain("runner was lost in the middle of the previous turn's tool call \"vitest\"");
     expect(run.error).toContain("Run heavy work one batch at a time");
     expect(run.errorCode).toBe("native_run_failed");
-    expect(wakes).toHaveLength(1);
-    const context = (wakes[0]!.payload as Record<string, unknown>)._paperclipWakeContext as Record<string, unknown>;
+    expect(wake).not.toBeNull();
+    const context = (wake!.payload as Record<string, unknown>)._paperclipWakeContext as Record<string, unknown>;
     expect(context.nativeStatusRetry).toMatchObject({ cause: "native_run_failed", summary: run.error });
     const prompt = renderPaperclipWakePrompt({ ...context, reason: "issue_status_changed",
       issue: { id: issueId, identifier: "RUN-1", title: "Run the heavy checks", status: "in_progress" } });
@@ -103,17 +105,19 @@ describe("a Runner lost in the middle of a tool call names it in the failed turn
   }, 120_000);
 
   it("keeps the disk-full turn message unchanged", async () => {
-    const { run, wakes } = await failedTurn({ loss: "disk_full" });
+    const { run, wake } = await failedTurn({ loss: "disk_full" });
     expect(run.error).toBe(NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE);
     expect(run.error).not.toContain("runner was lost");
-    const context = (wakes[0]!.payload as Record<string, unknown>)._paperclipWakeContext as Record<string, unknown>;
+    expect(wake).not.toBeNull();
+    const context = (wake!.payload as Record<string, unknown>)._paperclipWakeContext as Record<string, unknown>;
     expect(context).toMatchObject({ nativeStatusRetry: { summary: NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } });
   }, 120_000);
 
   it("adds no runner-lost note to an ordinary failed turn", async () => {
-    const { run, wakes } = await failedTurn();
+    const { run, wake } = await failedTurn();
     expect(run.error).toBe("The native run ended in a failed state without a classified provider error. Inspect the run events for the last recorded step.");
     expect(run.error).not.toContain("runner was lost");
-    expect(JSON.stringify(wakes[0]!.payload)).not.toContain("runner was lost");
+    expect(wake).not.toBeNull();
+    expect(JSON.stringify(wake!.payload)).not.toContain("runner was lost");
   }, 120_000);
 });
