@@ -13,7 +13,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { parkConfigurationSupersession } from "../services/heartbeat/configuration-supersession.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { START_EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
+import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS as START_EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
 
 const CAP = "pi_tool_call_limit_reached";
 const ACTION = "Wait for the release owner to confirm the environment.";
