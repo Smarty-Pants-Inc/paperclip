@@ -542,6 +542,66 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       commentIds: ids })).toEqual(new Set(ids));
   });
 
+  it.each(["issue_status_changed", "issue_children_completed"].flatMap(reason =>
+    [{ peer: true, block: true }, { peer: false, block: true }, { peer: true, block: false }].map(row => ({ reason, ...row }))))(
+    "a later $reason behind queued Retry respects the latest decision (peer: $peer, block: $block)", async ({ reason, peer, block }) => {
+    const f = await repaired();
+    const api = board(f), path = `/api/issues/${f.issueId}`;
+    const unblockDescriptor = { owner: "board", action: "Wait for the final approval" };
+    const commentId = randomUUID(), ids = peer ? [f.commentId, commentId] : [f.commentId];
+    const ledger = () => deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids });
+    let peerWakeId: string | undefined, childId: string | undefined;
+    closeProcessRunAdmission();
+    try {
+      await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
+      await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["queued"]));
+      const [carrier] = await f.runs();
+      if (peer) {
+        await h.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, id: commentId,
+          authorType: "agent", authorAgentId: f.sender, body: "The follow-up report is ready." });
+        await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "agent", requestedByActorId: f.sender, payload: { issueId: f.issueId, commentId, mutation: "comment" },
+          contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeCommentId: commentId, source: "issue.comment" } });
+        const later = (await f.wakes()).find(w => w.payload?.commentId === commentId)!;
+        expect(later).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { replayCarrierRunId: carrier!.id } });
+        peerWakeId = later.id;
+      }
+      if (reason === "issue_status_changed") {
+        await api.patch(path).send({ status: "blocked", unblockDescriptor: { owner: "board", action: "First review" } }).expect(200);
+        await api.patch(path).send({ status: "todo" }).expect(200);
+      } else {
+        childId = await h.insertIssue({ companyId: f.companyId, parentId: f.issueId, identifier: "RPL-5",
+          title: "Nonblocking child", status: "todo", responsibleUserId: f.userId });
+        await api.patch(`/api/issues/${childId}`).send({ status: "done" }).expect(200);
+      }
+      // The PATCH queues work after commit. Observe the exact later signal before the next decision.
+      await waitForReal(async () => expect((await f.wakes()).some(w => w.status === "deferred_issue_execution" &&
+        (w.payload?._paperclipWakeContext as { wakeReason?: string })?.wakeReason === reason)).toBe(true));
+      expect((await f.runs()).map(r => r.status)).toEqual(["queued"]);
+      if (block) await api.patch(path).send({ status: "blocked", unblockDescriptor }).expect(200);
+      resetProcessRunAdmissionForTests();
+      await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await f.heartbeat.drainActiveRunExecutions();
+    } finally { resetProcessRunAdmissionForTests(); }
+    await f.sweep(true);
+    await f.sweep();
+    if (block) {
+      expect.soft((await f.runs()).map(r => r.status)).toEqual(["cancelled"]);
+      expect.soft((await h.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor });
+      expect.soft(await ledger()).toEqual(new Set());
+      if (peer) expect((await f.wakes()).find(w => w.id === peerWakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        requestedByActorType: "agent", requestedByActorId: f.sender, payload: { commentId, preDispatchInputOnly: true } });
+      await resume(f, "continue");
+    }
+    const turns = (await f.runs()).filter(r => r.status === "succeeded");
+    if (block || !childId) expect.soft(turns).toHaveLength(1);
+    if (peer) expect.soft((await f.wakes()).find(w => w.id === peerWakeId)).toMatchObject({
+      runId: turns.find(t => (t.contextSnapshot?.wakeCommentIds as string[])?.includes(commentId))?.id, requestedByActorId: f.sender });
+    if (childId) expect.soft(turns.filter(t => t.contextSnapshot?.completedChildIssueId === childId)).toHaveLength(1);
+    expect.soft(turns.flatMap(t => t.contextSnapshot?.wakeCommentIds ?? []).sort()).toEqual([...ids].sort());
+    expect(await ledger()).toEqual(new Set(ids));
+  });
+
   it.each([false, true])("a board block after the continuation decision survives release, drain first: %s", async drainFirst => {
     const f = await fixture();
     await f.peer();
