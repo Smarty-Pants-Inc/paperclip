@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import { completionContracts, environmentLeases, environments, heartbeatRuns, nativeRunFinalizations, piCustodyDebts } from "@paperclipai/db";
 import type { NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import { heartbeatService, type HeartbeatEnvironmentRuntime } from "../services/heartbeat.js";
+import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "../services/heartbeat/run-terminal-statuses.js";
 import { hasStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
 import { describeEmbeddedPostgres, nativeRestartFixture } from "./helpers/native-restart.js";
 import { completingBackend } from "./helpers/completing-native-backend.js";
@@ -22,7 +23,7 @@ const { FakeCodexTransport } = await import(new URL("../../../packages/paperclip
 // sweep. Do not replace cancel or close: a protocol failure is already terminal before the server sees it.
 describeEmbeddedPostgres("Pi supervision lost before a result", () => {
   const environment = nativeRestartFixture();
-  it.each(["unconfirmed", "runner exit", "warm successor", "rebound box", "stop refused", "answered then close failed"])("contains only the permanent owner after quarantine: %s", async cause => {
+  it.each(["unconfirmed", "Boat monitor lost", "runner exit", "warm successor", "rebound box", "stop refused", "answered then close failed"])("contains only the permanent owner after quarantine: %s", async cause => {
     const warm = cause === "warm successor" || cause === "rebound box";
     const { db, runId, issueId, native, preparedProfile } = await environment.seedRun(`pi-stop-${randomUUID()}`);
     const { companyId, agentId, runtimeRoot } = environment.current;
@@ -94,16 +95,40 @@ describeEmbeddedPostgres("Pi supervision lost before a result", () => {
       if (method === "turn/start") {
         if (cause === "rebound box") await db.update(environmentLeases).set({ providerLeaseId: "bx_other" }).where(eq(environmentLeases.id, leaseId));
         const code = cause === "runner exit" ? "native_runner_process_exited" : "runner_process_termination_unconfirmed";
-        setImmediate(() => transport.queue.fail(new Error(`${code}: supervisor lost`)));
+        const detail = cause === "Boat monitor lost"
+          ? "runnerd process supervision failed: Boat command result_unconfirmed, evidence=unknown (possibly ran)."
+          : "supervisor lost";
+        setImmediate(() => transport.queue.fail(new Error(`${code}: ${detail}`)));
       }
       return result;
     };
     const failure = await executePaperclipNativeSession({ db, execution, runnerInstanceId: native.runnerInstanceId, backend, useRunnerd: warm,
       runnerExecutionTarget: { kind: "remote", transport: "sandbox", remoteCwd: runtimeRoot, environmentId, leaseId,
         providerKey: "boat", reusableLeaseConfigured: warm, sandboxLeaseAcquisition: { outcome: warm ? "resumed" : "created", providerLeaseId } } as never }).catch(error => error);
-    if (!(failure instanceof NativeProviderTerminalFailure)) throw failure;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const [debt] = await db.select().from(piCustodyDebts).where(eq(piCustodyDebts.leaseId, leaseId));
+    if (cause === "Boat monitor lost") {
+      // The monitor lost its answer after the turn started. Neither a closed queue nor a stop intent proves exit.
+      expect(transport.calls.some(call => call.method === "turn/start")).toBe(true);
+      expect(transport.queue.closed).toBe(true);
+      expect(coordinator?.failureDetail?.originalFailureCode).toBe("notification_transport_failed");
+      expect(coordinator?.runnerRetirement?.stoppedAt).toBeUndefined();
+      expect(coordinator?.runnerRetirement?.stopEvidence).toBeUndefined();
+      const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+      expect(lease?.metadata?.remoteExecutionTermination).toBeUndefined();
+      expect(debt).toMatchObject({ status: "open", evidence: { unquiesced_at_stop: true } });
+      expect(hasStopOnlyCleanup(lease!)).toBe(true);
+      const [run] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+        errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(run).toBeDefined();
+      expect.soft(HEARTBEAT_RUN_TERMINAL_STATUSES).not.toContain(run!.status);
+      expect.soft(run!.finishedAt).toBeNull();
+      expect.soft(run!.errorCode).not.toBe("native_provider_terminal_failed");
+      expect.soft(coordinator?.phase).not.toBe("terminal_failure");
+      expect.soft(coordinator?.failureCode).not.toBe("native_provider_terminal_failed");
+      return;
+    }
+    if (!(failure instanceof NativeProviderTerminalFailure)) throw failure;
     if (cause === "unconfirmed" || cause === "warm successor" || cause === "stop refused") {
       expect(coordinator?.phase).toBe("terminal_failure");
       // This test supplies the transport backend, so it does not own a required Runner close receipt.
