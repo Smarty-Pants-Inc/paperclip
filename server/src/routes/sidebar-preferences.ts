@@ -51,8 +51,14 @@ export function sidebarPreferenceRoutes(db: Db) {
       const savingPins = req.body.pinnedNavigation !== undefined;
       if (savingPins && req.body.expectedUserId !== userId) throw forbidden("The signed-in account changed");
       const result = savingPins
-        ? await svc.savePins(companyId, userId, req.body.pinnedNavigation, req.body.importOnly)
+        ? await svc.savePins(companyId, userId, req.body.pinnedNavigation, req.body.importOnly ? null : req.body.expectedPinnedNavigation)
         : await svc.upsertProjectOrder(companyId, userId, req.body.orderedIds);
+      if (!result) {
+        const current = await svc.getProjectOrder(companyId, userId);
+        // Late imports adopt the server list. Edits must reapply their change to it.
+        if (req.body.importOnly) return res.json(current);
+        return res.status(409).json({ error: "Pinned items changed", pinnedNavigation: current.pinnedNavigation });
+      }
       const actor = getActorInfo(req);
       await logActivity(db, {
         companyId,

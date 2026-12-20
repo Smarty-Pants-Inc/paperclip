@@ -1,4 +1,4 @@
-import { expect, test, type APIRequestContext, type APIResponse, type Response } from "@playwright/test";
+import { expect, test, type APIRequestContext, type APIResponse, type Page, type Response } from "@playwright/test";
 
 async function json(response: APIResponse | Response) {
   expect(response.ok(), `${response.url()}: ${response.status()}`).toBe(true);
@@ -11,6 +11,38 @@ async function workspace(request: APIRequestContext, name: string) {
   await json(await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
   return { id, root, url: `/${issuePrefix}/issues`, prefs: `${root}/sidebar-preferences/me` };
 }
+
+test("two browsers adding different pins keep both edits after reload", async ({ page, browser, request }) => {
+  const { url, prefs } = await workspace(request, "Concurrent pins");
+  const pin = async (tab: Page, name: string) => {
+    await tab.getByRole("button", { name: "More workspace pages" }).click();
+    const saved = tab.waitForResponse(r => r.url().endsWith(prefs) && r.request().method() === "PUT" && r.ok());
+    await tab.getByRole("button", { name: `Pin ${name}`, exact: true }).click();
+    await saved;
+    await tab.keyboard.press("Escape");
+  };
+  const other = await browser.newPage();
+  try {
+    await page.goto(url);
+    await other.goto(new URL(url, page.url()).href);
+    for (const tab of [page, other]) {
+      await expect(tab.getByRole("button", { name: "Reorder pinned Plugins" })).toBeVisible();
+    }
+    await pin(page, "Search");
+    await expect(other.getByRole("button", { name: "Reorder pinned Search" })).toHaveCount(0);
+    const conflict = other.waitForResponse(r => r.url().endsWith(prefs) && r.status() === 409);
+    await pin(other, "Projects");
+    expect((await (await conflict).json()).pinnedNavigation).toEqual(["new-task", "/issues", "/decisions", "/apps", "/search"]);
+    const missing = await request.put(prefs, { data: { expectedUserId: "local-board", pinnedNavigation: [] } });
+    expect(missing.status()).toBe(400);
+    await Promise.all([page.reload(), other.reload()]);
+    for (const tab of [page, other]) {
+      await expect(tab.locator(".design-sidebar-pinned-row a")).toHaveText(["Tasks", "Inbox", "Plugins", "Search", "Projects"]);
+    }
+  } finally {
+    await other.close();
+  }
+});
 
 test("a failed pin read leaves the main pages usable but not editable", async ({ page, request }) => {
   const { url, prefs } = await workspace(request, "Read failure");
@@ -36,7 +68,7 @@ test("a failed pin read leaves the main pages usable but not editable", async ({
 
 test("a failed cross-tab refetch keeps the last saved order visible and read-only", async ({ page, request }) => {
   const { url, prefs } = await workspace(request, "Saved navigation");
-  await json(await request.put(prefs, { data: { expectedUserId: "local-board", pinnedNavigation: ["/projects", "/search"] } }));
+  await json(await request.put(prefs, { data: { expectedUserId: "local-board", expectedPinnedNavigation: null, pinnedNavigation: ["/projects", "/search"] } }));
   const sidebar = page.locator("aside.coordinator-sidebar");
   const links = sidebar.locator(".design-sidebar-pinned-row a");
   await page.goto(url);
@@ -66,13 +98,15 @@ test("a failed cross-tab refetch keeps the last saved order visible and read-onl
 
 test("only this account’s cached pins appear before the server replaces them", async ({ page, request }) => {
   const { id, url, prefs } = await workspace(request, "Warm navigation");
-  const save = async (pinnedNavigation: string[]) => json(await request.put(prefs, { data: { expectedUserId: "local-board", pinnedNavigation } }));
-  await save(["/decisions", "/issues", "/projects"]);
+  const save = async (pinnedNavigation: string[], expectedPinnedNavigation: string[] | null) =>
+    json(await request.put(prefs, { data: { expectedUserId: "local-board", expectedPinnedNavigation, pinnedNavigation } }));
+  const original = ["/decisions", "/issues", "/projects"];
+  await save(original, null);
   await page.goto(url);
   const sidebar = page.locator("aside.coordinator-sidebar");
   await expect(sidebar.getByRole("button", { name: "Reorder pinned Projects" })).toBeVisible();
   await page.evaluate(company => localStorage.setItem(`paperclip.coordinator.pins:${company}:other`, '["/apps"]'), id);
-  await save(["/search"]);
+  await save(["/search"], original);
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
   await page.route(`**${prefs}`, async route => { await hold; await route.continue(); });
