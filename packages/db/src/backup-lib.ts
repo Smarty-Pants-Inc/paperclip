@@ -600,10 +600,12 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // and rows that triggers keep in step with others, are copied as of the same moment. The client has one
     // connection and no connection lifetime, so BEGIN, every read below (the COPY reads included) and COMMIT run on
     // that one session. If the driver ever replaced it, later reads would run outside the snapshot: the backup reads
-    // its session's process id before BEGIN and again before COMMIT, and fails if they differ.
+    // its session's process id inside the transaction, right after BEGIN and again before COMMIT, and fails if they
+    // differ.
     const sessionProcessId = async () => (await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]?.pid;
-    const snapshotSession = await sessionProcessId();
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    // Read inside the transaction, so a pooler that serves each transaction on its own backend compares one backend.
+    const snapshotSession = await sessionProcessId();
     await (async () => {
 
       const emit = (line: string) => writer.emit(line);

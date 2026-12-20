@@ -43,7 +43,9 @@ company scope here.
   instance's limit on them. Company scope does not fit, because the limit is one
   instance's storage budget and most kept rows belong to companies already
   deleted. Only an instance admin can read it; it returns kinds, counts, bytes
-  and timestamps only: no object keys, names or IDs. It changes nothing.
+  and timestamps only: no object keys, names or IDs. It changes no record a
+  company owns; its first call in a server process may set the instance-owned
+  usage row below from its sums, as any first checked action does.
 - **The kept-storage usage row** (`kept_storage_usage`, migration 0596, read
   by `kept-storage.ts`: `refuseOverKeptStorageLimit` and
   `reserveCompanyDeletionKeptStorage`) is one instance-owned row: the bytes of
@@ -56,14 +58,14 @@ company scope here.
   refusal names only what the caller's own action would add (its bytes, objects
   and action), never the instance's totals, its limit or any other company's
   figures. What a caller can learn is only that the instance is too full for
-  that addition. It writes nothing of another company. Once in each server
-  process, before the process's first admission or report reads the row, the
-  server sets the row from the sums it stands for, over every company's kept
-  queue rows and reservations, in a transaction of its own
-  (`ensureKeptStorageUsageSet`, through `reconcileKeptStorageUsage`), so that a
-  restored database's row agrees with the rows it counts. The action that
-  starts it gets nothing from it: the step returns nothing to any caller, logs
-  only the instance figures, and writes only the usage row. The demo reseed
+  that addition. It writes nothing of another company. Until one such
+  transaction of a server process has committed, each admission, and each
+  report before its snapshot, sets the row from the sums it stands for, over
+  every company's kept queue rows and reservations, in its own transaction
+  under the limit's lock (`setKeptStorageUsageOnce`), so that a restored
+  database's row agrees with the rows it counts. The action that runs it gets
+  nothing from it: the step returns nothing to any caller, logs only the
+  instance figures, and writes only the usage row. The demo reseed
   (`scripts/seed-needs-you-demo.ts`), which claims companies without a server,
   runs the same step before its claim.
 

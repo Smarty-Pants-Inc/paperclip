@@ -14649,7 +14649,7 @@ export function issueService(db: Db) {
           await notifyRoutineExecutionStatus(tx, id);
           if (owner) {
             // While connection content deletion is off its saved responses stay stored: refuse past the kept-storage limit.
-            await refuseOverKeptStorageLimit(db, tx as unknown as Db,
+            await refuseOverKeptStorageLimit(tx as unknown as Db,
               () => taskKeptAddition(tx as unknown as Db, { companyId: owner.companyId, issueId: id }), "task_removal");
             await requestIssueConnectionContentDeletion(tx as unknown as Db, { companyId: owner.companyId, issueId: id, actorAgentId });
           }
@@ -17133,7 +17133,7 @@ export function issueService(db: Db) {
           .where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId))).for("update");
         const byteSize = sized?.byteSize ?? existing.byteSize;
         if (cleanupKind === "saved_response") {
-          await refuseOverKeptStorageLimit(db, tx as unknown as Db, async () => ({ rows: 1, bytes: byteSize }), "attachment_removal");
+          await refuseOverKeptStorageLimit(tx as unknown as Db, async () => ({ rows: 1, bytes: byteSize }), "attachment_removal");
         }
         await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
         // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
