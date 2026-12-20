@@ -78,7 +78,6 @@ import {
   AttachmentTitle,
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
-import { LazyMarkdownEditor } from "@/components/LazyMarkdownEditor";
 import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
@@ -1673,8 +1672,8 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
-  // Stop restores messages and the caret synchronously via setValue, which the lazy ref lacks.
-  const ComposerEditor = creation ? LazyMarkdownEditor : MarkdownEditor;
+  // Swapping editors can lose a new task's draft. Stop also needs synchronous setValue and caret restore.
+  const ComposerEditor = MarkdownEditor;
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
@@ -1696,7 +1695,6 @@ export function TaskChatComposer({
     >
       <ComposerEditor
         ref={editorRef}
-        {...(creation ? { deferLoad: "idle-or-focus" as const } : {})}
         value={body}
         // A message is the agent's prompt: stored as typed, shown as Markdown in
         // the thread. A new task's description keeps the Markdown editor.
