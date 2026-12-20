@@ -83,7 +83,7 @@ for (const legacy of [true, false]) test.describe(legacy ? "Legacy" : "Refresh",
       await expect(card).not.toHaveAttribute("aria-label", label!);
       await afterLayout();
       expect.soft(await scroller.evaluate(el => el.scrollTop), `${up}px above latest`).toBe(before);
-      expect.soft(await body.evaluate(el => el.inert)).toBe(folded);
+      expect.soft(await body.evaluate(el => (el as HTMLElement).inert)).toBe(folded);
       if (folded) expect.soft(await card.getAttribute("data-scrubbed-compact")).toBe("true");
       else expect.soft(await body.evaluate(el => el.clientHeight)).toBe(bodyHeight);
     }
