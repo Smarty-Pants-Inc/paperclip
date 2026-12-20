@@ -7,8 +7,8 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, environmentLeases,
-  heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
-  personStopReceipts, workspaceOperations,
+  executionWorkspaces, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
+  personStopReceipts,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -16,21 +16,27 @@ import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { attentionService } from "../services/attention.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
+import { buildExecutionContinuation } from "../services/execution-continuation.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { queuedCommentIdsFromWakePayload } from "../services/issue-queued-comment-queue.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
+import { recordRetainedSourceFallbackDeferral } from "../services/workspace-recovery-fallback.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
+import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 describeAttentionEmbeddedPostgres("board review of terminal refusals after recovery", () => {
   const h = createAttentionServiceHarness();
-  async function retainedHold(companyId: string, issueId: string, runId: string, state: "complete" | "exhausted") {
+  async function retainedHold(companyId: string, issueId: string, runId: string) {
     const db = h.db, providerLeaseId = randomUUID();
     const [lease] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, provider: "daytona",
       providerLeaseId, status: "active", leasePolicy: "ephemeral", metadata: { driver: "sandbox", remoteCwd: "/work" } }).returning();
@@ -43,23 +49,13 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     expect(hold).toMatchObject({ fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked", returnOwnerAgentId: null });
     const saved = readSystemRecovery(hold!.evidence)!;
     const source = { companyId, issueId, runId, actionId: hold!.id };
-    const preservationOperationIds: string[] = [];
-    if (state === "complete") {
-      const [op] = await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
-        phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: { recoveryActionId: hold!.id, leaseId: lease!.id } }).returning();
-      preservationOperationIds.push(op!.id);
-      await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId, phase: "workspace_finalize",
-        status: "succeeded", finishedAt: new Date(), metadata: { owningService: "workspace_recovery", preservationOperationIds } });
-    }
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
       metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
-    expect(await updateSystemRecovery(db, source, saved, { ...saved, state, revision: saved.revision + 1, preservationOperationIds,
-      phase: state === "complete" ? "reconcile_effects" : "preserve_files", attempts: 1,
-      failure: state === "complete" ? null : { code: "source_binding_invalid", retryClass: "service_required", evidenceFingerprint: "changed" },
+    expect(await updateSystemRecovery(db, source, saved, { ...saved, state: "exhausted", revision: saved.revision + 1,
+      phase: "preserve_files", attempts: 1,
+      failure: { code: "source_binding_invalid", retryClass: "service_required", evidenceFingerprint: "changed" },
     })).toBe(true);
-    if (state === "exhausted") await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
-      retainedSourceFallbackCheck: { generationId: saved.generationId, reason: "workspace_authority_changed", nextCheckAt: null },
-    })}::jsonb` }).where(eq(issueRecoveryActions.id, hold!.id));
+    await recordRetainedSourceFallbackDeferral(db, source, "workspace_authority_changed");
   }
 
   type Shape = "dependency and peer" | "retained files" | "child diagnostic" | "bare cancellation";
@@ -85,7 +81,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
       error: "native_retry_source_superseded", invocationSource: "assignment", contextSnapshot: { issueId },
       createdAt: ago(4), startedAt: ago(4), finishedAt: ago(3) });
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", recoveryState: "blocked", failureCode: cause });
-    if (files) await retainedHold(companyId, issueId, runId, "exhausted");
+    if (files) await retainedHold(companyId, issueId, runId);
     else await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
       cause, fingerprint: `native-continuation:${runId}`, status: "active", ownerType: "system", returnOwnerAgentId: agentId,
       nextAction: "Preserve the last save", createdAt: ago(3), evidence: { runId, originalFailureCode: "native_restart_recovery_blocked",
@@ -94,7 +90,13 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     const actionId = action!.id;
     const readAction = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)))[0]!;
     // The save finishes before either input exists. A separate approval prevents immediate continuation.
-    if (!files) await settleUnrecoverableExecutions(db, ago(2));
+    if (!files) {
+      await settleUnrecoverableExecutions(db, ago(2));
+      // Also cover a watchdog written before the backlog worker kept check times.
+      if (shape !== "child diagnostic") await db.update(issueRecoveryActions).set({
+        evidence: sql`${issueRecoveryActions.evidence} - 'freshContinuationCheck'`,
+      }).where(eq(issueRecoveryActions.id, actionId));
+    }
     expect(await readAction()).toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { runId, replay: "blocked" } } });
     await db.update(issues).set({ status: "in_progress", blockedTransitionAt: null, updatedAt: ago(1) }).where(eq(issues.id, issueId));
     expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: actionId });
@@ -123,6 +125,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     async function sweep(drainFirst = false) {
       const worker = heartbeatService(db);
       await worker.checkAssignedWorkInvariant(scope);
+      await settleUnrecoverableExecutions(db);
       await continueHeldExecutions(db);
       if (drainFirst) await worker.resumeDeferredExecutionReceipts({ companyId });
       await deliverReconciledExecutions(db, worker.wakeup);
@@ -149,7 +152,7 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
       else await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
         requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId } });
     }
-    return { ...scope, actionId, agentId, userId, sender, commentId, runId, attemptId, readAction, heartbeat, submit, wakes, runs, approve, sweep, cards };
+    return { ...scope, actionId, agentId, userId, sender, commentId, runId, attemptId, readAction, heartbeat, submit, intent, peer, wakes, runs, approve, sweep, cards };
   }
 
   function board(f: Awaited<ReturnType<typeof fixture>>) {
@@ -166,6 +169,40 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
   }
 
   const cases: Shape[] = ["dependency and peer", "retained files", "child diagnostic", "bare cancellation"];
+  // A turn awaiting its provider is still an owner, not a delivery. Count
+  // the saved receipt and the consuming turn separately, even on a restart.
+  async function conserved(f: Awaited<ReturnType<typeof fixture>>, ids: string[], personCommentId?: string) {
+    const receipts = await f.wakes();
+    const turns = await f.runs();
+    const delivered = await deliveredQueuedCommentIds(h.db, { ...f, commentIds: ids });
+    const thread = (await board(f).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[];
+    for (const id of ids) {
+      const parked = receipts.filter(w => w.status === "deferred_issue_execution" && !w.runId && queuedCommentIdsFromWakePayload(w.payload).includes(id));
+      const owners = turns.filter(t => (t.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(id)
+        || (t.contextSnapshot?.paperclipWake as { comments?: { id: string }[] })?.comments?.some(c => c.id === id)
+        || (t.status === "queued" && receipts.some(w => w.runId === t.id && w.status === "coalesced"
+          && queuedCommentIdsFromWakePayload(w.payload).includes(id))));
+      expect(parked.length + owners.length).toBe(1);
+      expect(delivered.has(id)).toBe(false);
+      const original = thread.find(c => c.id === id)!;
+      expect(original.body).toBeTruthy();
+      expect(original.authorAgentId ?? original.authorUserId).toBe(id === personCommentId ? f.userId : f.sender);
+      if (owners.length) {
+        const [turn] = owners;
+        expect(turn!.status).toBe("queued");
+        // Retry may bind a receipt before preparing the run. Assert its
+        // dispatch envelope, not just the historical thread row.
+        const opening = await buildExecutionContinuation({ db: h.db, companyId: f.companyId, agentId: f.agentId,
+          issueId: f.issueId, runId: turn!.id, context: turn!.contextSnapshot!, summary: null, exposeLowTrustRaw: false });
+        expect(opening.messages.filter(m => m.id === id)).toMatchObject([{ body: original.body,
+          authorType: original.authorType, authorId: original.authorAgentId ?? original.authorUserId }]);
+      }
+      const source = receipts.filter(w => w.payload?.commentId === id);
+      expect(source).toMatchObject([{ requestedByActorId: original.authorAgentId ?? original.authorUserId,
+        runId: owners[0]?.id ?? null, status: parked.length ? "deferred_issue_execution" : id === f.commentId ? "coalesced" : "queued" }]);
+    }
+  }
+
   it.each(cases)("%s: one board decision, no automatic turn or input transfer", async shape => {
     const f = await fixture(shape);
     const prior = await f.readAction();
@@ -180,7 +217,8 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     await f.sweep();
     resetBacklogContinuationPacingForTests(h.db);
     await f.sweep(true);
-    expect((await f.runs()).filter(r => r.status !== "cancelled")).toHaveLength(0);
+    expect(await f.runs()).toHaveLength(shape === "retained files" ? 3 : shape === "bare cancellation" ? 1 : 4);
+    if (!diagnostic) await conserved(f, [f.commentId]);
     for (const row of saved) expect((await waiting()).find(w => w.id === row.id)).toMatchObject({ status: row.status, runId: null,
       requestedByActorId: row.requestedByActorId, requestedByActorType: row.requestedByActorType, payload: row.payload });
     expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active", metadata: { ownerType: "board" } },
@@ -190,21 +228,230 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
       evidence: { automaticRecovery: prior.evidence.automaticRecovery, priorDisposition: { outcome: "blocked", automaticRecovery: prior.evidence.automaticRecovery },
         freshContinuationCheck: { nextCheckAt: null } } });
     expect(action.evidence.freshContinuation).toBeUndefined();
-    expect(action.evidence.continuationDelivery).toBeUndefined();
+    // The retained-file writer recorded 'invalidated' when refusing the save.
+    expect(action.evidence.continuationDelivery).toBe(prior.evidence.continuationDelivery);
     expect(action.nextAction).toMatch(diagnostic ? /stopped/i : /message/i);
     if (shape === "dependency and peer") expect(action.nextAction).toMatch(/dependenc/i);
     if (diagnostic) expect(action.nextAction).not.toMatch(/message waiting/i);
+    expect((await f.cards())[0]?.subject.title).toBe(action.nextAction);
     const { body } = await board(f).get(`/api/issues/${f.issueId}`).expect(200);
     expect(body).toMatchObject({ activeRecoveryAction: { id: f.actionId }, executionBlocker: { recoveryActionId: f.actionId, runId: f.runId } });
     expect(await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
-      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.execution_recovery_handed_off"),
+      sql`${activityLog.details}->>'reason' = ${shape === "retained files" ? "workspace_authority_changed" : "later_run_cancelled"}`))).toHaveLength(1);
   });
 
-  it.each(["approval", "Stop", "real successor", "changed owner", "board", "dependency", "cleanup", "foreign source"])(
+  it.each(cases)("%s: a person's message clears the veto only after the files are safe", async shape => {
+    const f = await fixture(shape);
+    await h.db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, f.agentId));
+    // A confirmed dead local Runner, including a terminal cancellation with
+    // neither a Retry offer nor any person's Stop. No new provider is run.
+    if (shape !== "retained files") await h.db.update(heartbeatRuns).set({ processPid: 999999999,
+      ...(shape === "bare cancellation" ? { status: "cancelled", errorCode: "cancelled" } : {}),
+    }).where(eq(heartbeatRuns.id, f.runId));
+    await f.submit();
+    await f.approve();
+    await f.sweep();
+    expect(await f.cards()).toHaveLength(1);
+    const api = board(f);
+    const task = (await api.get(`/api/issues/${f.issueId}`).expect(200)).body;
+    closeProcessRunAdmission();
+    try {
+      const { body } = await api.post(`/api/issues/${f.issueId}/comments`).send({ body: "I verified the changes. Finish the remaining work." }).expect(201);
+      await waitForReal(async () => expect((await f.wakes()).some(w => w.requestedByActorId === f.userId)).toBe(true));
+      const action = await f.readAction();
+      const turns = (await f.runs()).filter(r => r.status === "queued");
+      await conserved(f, shape === "retained files" || shape === "dependency and peer" ? [f.commentId, body.id] : [body.id], body.id);
+      if (shape === "retained files") {
+        expect(task.interruption?.canRetry).toBe(true);
+        expect(action.status).toBe("active");
+        expect((await f.wakes()).find(w => w.payload?.commentId === body.id)?.payload?.executionWait)
+          .toMatchObject({ reason: "workspace_repair_required", recoveryActionId: f.actionId });
+        expect(turns).toHaveLength(0);
+      } else {
+        if (shape === "bare cancellation") {
+          expect(task.executionBlocker.canRetry).toBe(false);
+        }
+        expect(action.evidence.automaticRecovery).toMatchObject({ replay: "explicit_user_continuation" });
+        expect(action.status).toBe("resolved");
+        expect(turns).toMatchObject([{ contextSnapshot: { wakeCommentId: body.id } }]);
+        expect(await f.cards()).toHaveLength(0);
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
+
+  it.each(["linked", "unlinked", "unverified"])("the board's Retry respects retained-save ancestry: %s", async kind => {
+    const f = await fixture("retained files");
+    await h.db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, f.agentId));
+    // The dispatcher separately proves that a later refused attempt did
+    // not run. Only a committed retry edge gives the click a save owner.
+    const latest = (await f.runs()).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+    if (kind !== "unverified") await h.db.update(heartbeatRuns).set({ retryOfRunId: kind === "linked" ? f.runId : null, resultJson: {
+      stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate",
+      executionWait: { issueId: f.issueId, recoveryActionId: f.actionId },
+    } }).where(eq(heartbeatRuns.id, latest.id));
+    await f.submit();
+    await f.approve();
+    await f.sweep();
+    const previous = await f.readAction();
+    expect(previous.status).toBe("active");
+    const api = board(f), path = `/api/issues/${f.issueId}`;
+    const task = (await api.get(path).expect(200)).body;
+    expect(task.interruption.canRetry).toBe(true);
+    closeProcessRunAdmission();
+    try {
+      const clicked = await api.post(`${path}/retry`).send({ observedRunId: task.interruption.observedRunId, idempotencyKey: randomUUID() });
+      expect(clicked.body).toMatchObject({ accepted: kind !== "unverified", stale: false });
+      const action = await f.readAction();
+      const save = readSystemRecovery(action.evidence)!;
+      await conserved(f, [f.commentId]);
+      if (kind === "linked") {
+        expect(save.generationId).not.toBe(readSystemRecovery(previous.evidence)!.generationId);
+        expect(save.intentId).toBe(clicked.body.requestId);
+        expect(action.evidence.freshContinuationCheck).toBeUndefined();
+        expect((await f.runs()).filter(r => r.status === "queued")).toHaveLength(1);
+      } else {
+        expect(save.generationId).toBe(readSystemRecovery(previous.evidence)!.generationId);
+        expect(await f.runs()).toHaveLength(3);
+        if (kind === "unverified") expect(clicked.body.refused.reason).toBe("previous_execution_unverified");
+        else expect(clicked.body.presentation.retryWait.reason).toBe("workspace_repair_required");
+      }
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
+
+  // Cross the arrival orders and both sides of the drain. These receipts
+  // stay with their own queues; there is no operator turn to adopt them.
+  it.each(["peer first", "dependency first"].flatMap(order => [true, false].map(drainFirst => ({ order, drainFirst }))))(
+    "$order, drain before disposition: $drainFirst — admission after aging still needs a person", async ({ order, drainFirst }) => {
+      const f = await fixture("dependency and peer");
+      for (const send of order === "peer first" ? [f.peer, f.intent] : [f.intent, f.peer]) await send();
+      await f.approve();
+      await f.sweep(drainFirst);
+      const ids = [f.commentId, randomUUID()];
+      await f.peer(ids[1]);
+      const before = (await f.wakes()).filter(w => w.status === "deferred_issue_execution");
+      const earlier = new Date(Date.now() - 3_600_000);
+      await h.db.update(agentWakeupRequests).set({ createdAt: earlier, requestedAt: earlier, updatedAt: earlier })
+        .where(eq(agentWakeupRequests.companyId, f.companyId));
+      await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        requestedByActorType: "system", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+      await f.sweep(!drainFirst);
+      await f.sweep(drainFirst);
+      expect((await f.readAction()).evidence.continuationDelivery).toBeUndefined();
+      expect(await f.cards()).toHaveLength(1);
+      expect(await f.runs()).toHaveLength(4);
+      for (const row of before) expect((await f.wakes()).find(w => w.id === row.id)).toMatchObject({ status: row.status, runId: null, payload: row.payload });
+      await conserved(f, ids);
+    });
+
+  it.each(["child diagnostic", "retained files"] as const)("%s: two completed children stay distinct while the board decides", async shape => {
+    const f = await fixture(shape);
+    await f.submit();
+    await f.approve();
+    await f.sweep();
+    const api = board(f);
+    const reports = new Map<string, string>();
+    for (const n of [1, 2]) {
+      const summary = `Report from child ${n}: checks passed.`;
+      const id = await h.insertIssue({ companyId: f.companyId, parentId: f.issueId, identifier: `RPL-${n + 10}`,
+        title: `Child ${n}`, status: "todo", responsibleUserId: f.userId });
+      await api.patch(`/api/issues/${id}`).send({ status: "done", comment: summary }).expect(200);
+      await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.completedChildIssueId === id)).toBe(true));
+      reports.set(id, summary);
+      if (n === 1) await api.patch(`/api/issues/${id}`).send({ parentId: null }).expect(200);
+    }
+    await f.sweep(true);
+    await f.sweep();
+    expect((await f.cards()).map(c => c.subject.title)).toEqual([expect.stringContaining("completed child reports")]);
+    expect((await f.runs()).some(r => r.status !== "cancelled")).toBe(false);
+    for (const [id, summary] of reports) {
+      // HTTP completion writes a wait diagnostic, not a delivery receipt.
+      expect((await f.wakes()).filter(w => w.payload?.completedChildIssueId === id)).toMatchObject([{
+        status: "skipped", runId: null, reason: "execution_reconciliation_required", payload: {
+          executionWait: { recoveryActionId: f.actionId }, childIssueSummaries: expect.arrayContaining([expect.objectContaining({ id, summary })]),
+        },
+      }]);
+      const comments = (await api.get(`/api/issues/${id}/comments`).expect(200)).body as { body: string }[];
+      expect(comments.filter(c => c.body === summary)).toHaveLength(1);
+    }
+  });
+
+  it.each(["intent", "skip"])("%s first: an exhausted save cannot start work before the wait is written", async kind => {
+    const f = await fixture("retained files");
+    await f.approve();
+    if (kind === "intent") await f.intent();
+    else await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect((await f.readAction()).evidence.freshContinuation).toBeUndefined();
+    await f.sweep();
+    expect(await f.runs()).toHaveLength(3);
+    expect(await f.cards()).toHaveLength(1);
+  });
+
+  it.each(["different refusal", "older check"])("%s keeps normal system admission", async variant => {
+    const f = await fixture("retained files");
+    const key = variant === "older check" ? "generationId" : "reason";
+    const value = variant === "older check" ? randomUUID() : "not_remote_workspace_source";
+    await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
+      array['retainedSourceFallbackCheck', ${key}::text], to_jsonb(${value}::text))` }).where(eq(issueRecoveryActions.id, f.actionId));
+    await f.approve();
+    await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+    expect(await f.readAction()).toMatchObject({ evidence: { freshContinuation: { trigger: "continuation_wake", delivery: "recorded" } } });
+    expect(await f.cards()).toHaveLength(0);
+  });
+
+  it.each(["intent", "skip", "peer"])("the %s receipt notifies the disposition owner", async kind => {
+    const f = await fixture(kind === "intent" ? "dependency and peer" : kind === "skip" ? "child diagnostic" : "retained files");
+    let notifications = 0;
+    const stop = subscribeDeliveryWork(h.db, DELIVERY_QUEUES.executionDisposition, () => { notifications++; });
+    try { await (kind === "intent" ? f.intent() : f.submit()); } finally { stop(); }
+    expect(notifications).toBe(1);
+  });
+
+  async function moveEpoch(f: Awaited<ReturnType<typeof fixture>>) {
+    const workspaceId = randomUUID(), snapshotId = randomUUID();
+    const [workspace] = await h.db.insert(executionWorkspaces).values({ id: workspaceId, companyId: f.companyId, sourceIssueId: f.issueId, mode: "isolated_workspace",
+      strategyType: "git_worktree", name: "Task files", providerType: "cloud_sandbox", metadata: { remoteWorkspace: {
+        schema: "paperclip.remote-workspace.v1", epoch: 2, dirty: false, source: { kind: "empty" }, location: null, snapshotId, writerRunId: null } } }).returning();
+    await h.db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, f.issueId));
+    const remoteWorkspace = { schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId: randomUUID(),
+      providerLeaseId: randomUUID(), remoteCwd: "/workspace", epoch: 1, state: "prepared", snapshotId };
+    await h.db.update(heartbeatRuns).set({ runnerProfileJson: sql`coalesce(${heartbeatRuns.runnerProfileJson}, '{}'::jsonb) || ${JSON.stringify({ remoteWorkspace })}::jsonb` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    return workspace!;
+  }
+
+  it("a final workspace authority refusal surfaces the decision without touching the newer epoch", async () => {
+    const f = await fixture("retained files");
+    const workspace = await moveEpoch(f);
+    await f.submit();
+    await f.approve();
+    await f.sweep();
+    expect(await f.cards()).toHaveLength(1);
+    expect(await f.runs()).toHaveLength(3);
+    expect(await h.db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id))).toEqual([workspace]);
+    await conserved(f, [f.commentId]);
+  });
+
+  it.each(["approval", "Stop", "earlier Stop", "real successor", "changed owner", "board", "dependency", "cleanup", "foreign source",
+    "other hold", "changed epoch", "provider work", "typed wait", "newer live run", "operator resolution"])(
     "does not take over a different wait: %s", async guard => {
       const f = await fixture("child diagnostic");
       await f.submit();
       if (guard === "Stop") await h.db.insert(personStopReceipts).values({ runId: f.attemptId });
+      if (guard === "earlier Stop") await h.db.update(heartbeatRuns).set({ resultJson: { personStopHeld: true } }).where(eq(heartbeatRuns.id, f.runId));
+      if (guard === "provider work" || guard === "typed wait") await h.db.update(heartbeatRuns).set({
+        resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: guard === "provider work" } },
+      }).where(eq(heartbeatRuns.id, f.attemptId));
+      if (guard === "newer live run") await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        issueId: f.issueId, invocationSource: "automation", status: "running", startedAt: new Date() });
+      if (guard === "operator resolution") await h.db.update(issueRecoveryActions).set({ outcome: "restored",
+        evidence: sql`${issueRecoveryActions.evidence} - 'automaticRecovery' || '{"executionReconciliation": {"actionOutcome":"completed"}}'::jsonb`,
+      }).where(eq(issueRecoveryActions.id, f.actionId));
+      if (guard === "other hold") await h.db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", cause: "execution_pending", fingerprint: randomUUID(), ownerType: "system", status: "active", nextAction: "Wait" });
+      if (guard === "changed epoch") await moveEpoch(f);
       if (guard === "real successor") await h.db.update(heartbeatRuns).set({ status: "succeeded", errorCode: null }).where(eq(heartbeatRuns.id, f.attemptId));
       if (guard === "changed owner") await h.db.update(issues).set({ assigneeAgentId: f.sender }).where(eq(issues.id, f.issueId));
       if (guard === "board") await h.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(), unblockDescriptor: { owner: "board", action: "Check first" } }).where(eq(issues.id, f.issueId));
