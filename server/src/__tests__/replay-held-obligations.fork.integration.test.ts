@@ -164,33 +164,41 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect(started[0]).toMatchObject({ retryOfRunId: f.runId, contextSnapshot: { wakeCommentIds: [f.commentId] } });
   });
 
-  it.each(["workspace_busy", "unproved workspace_busy", "cancelled", "exhausted"])("late work after %s", async shape => {
+  it.each(["workspace_busy", "busy with usage", "busy diagnostic", "busy at admission", "busy without proof", "busy missing legacy proof", "cancelled", "unverified", "later Stop", "exhausted"])("late work after %s", async shape => {
     const f = await fixture("native_restart_recovery_blocked");
     const { companyId, agentId, issueId, runId } = f;
     const at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
     if (shape === "exhausted") {
       const action = await f.readAction();
+      const recovery = createSystemRecovery(runId);
       await h.db.update(issueRecoveryActions).set({ evidence: { ...action.evidence,
-        systemRecovery: { ...createSystemRecovery(runId), state: "exhausted", phase: "preserve_files", attempts: 3,
-          failure: { code: "source_binding_invalid", retryClass: "user_action_required", evidenceFingerprint: "workspace_authority_changed" } } } })
+        retainedSourceFallbackCheck: { generationId: recovery.generationId, reason: "workspace_authority_changed", nextCheckAt: null },
+        systemRecovery: { ...recovery, state: "exhausted", phase: "preserve_files", attempts: 3,
+          failure: { code: "source_binding_invalid", retryClass: "service_required", evidenceFingerprint: "workspace_authority_changed" } } } })
         .where(eq(issueRecoveryActions.id, f.actionId));
     } else {
+      const busy = shape.includes("busy");
       await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, runtimeMode: "legacy", invocationSource: "automation",
-        status: "cancelled", errorCode: shape === "cancelled" ? "cancelled" : "workspace_busy", createdAt: at(155), startedAt: at(154), finishedAt: at(153),
-        usageJson: { ledgerScope: { issueId } }, resultJson: shape === "workspace_busy"
-          ? { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } } : null,
-        contextSnapshot: { issueId, wakeReason: "issue_blockers_resolved" } });
+        status: "cancelled", errorCode: busy ? "workspace_busy" : "cancelled", createdAt: at(155), startedAt: at(154), finishedAt: at(153),
+        usageJson: shape === "workspace_busy" || shape === "busy missing legacy proof" ? null : { ledgerScope: { issueId } },
+        resultJson: shape === "unverified" ? null : {
+          ...(busy && !shape.endsWith("proof") ? { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } } : {}),
+          ...(shape === "later Stop" ? { cancelledByActorType: "user", cancelledByUserId: f.userId } : {}),
+          cancellation: { source: busy ? "control_plane" : "unknown", expected: busy, initiator: { type: "system" },
+            reason: busy ? "Workspace busy" : "Native session cancelled", recordedAt: at(153).toISOString() },
+        }, contextSnapshot: { issueId, wakeReason: shape === "busy diagnostic" ? "issue_children_completed" : "issue_blockers_resolved" } });
     }
-    if (shape !== "cancelled") for (const [i, wakeReason] of [shape === "exhausted" ? "issue_assigned" : "workspace_busy_retry",
+    if (shape.includes("busy") || shape === "exhausted") for (const [i, wakeReason] of [shape === "exhausted" ? "issue_assigned" : "workspace_busy_retry",
       "transient_failure_retry", "transient_failure_retry"].entries()) {
       await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "automation", status: "cancelled",
         errorCode: "execution_reconciliation_required", createdAt: at(140 - i), finishedAt: at(140 - i), contextSnapshot: { issueId, wakeReason } });
     }
-    if (shape === "workspace_busy") await f.intent();
-    if (shape === "cancelled" || shape === "unproved workspace_busy") await f.heartbeat.wakeup(agentId, { source: "automation",
+    if (shape === "busy at admission") await f.approve();
+    if (shape === "workspace_busy" || shape === "busy with usage" || shape === "busy at admission") await f.intent();
+    if (["cancelled", "unverified", "later Stop", "busy diagnostic", "busy without proof", "busy missing legacy proof"].includes(shape)) await f.heartbeat.wakeup(agentId, { source: "automation",
       triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId } });
     else await f.peer();
-    await f.approve();
+    if (shape !== "busy at admission") await f.approve();
     await f.sweep();
     await f.sweep();
     const started = (await f.runs()).filter(r => r.status !== "cancelled");
@@ -199,7 +207,10 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       expect(started[0]).toMatchObject({ retryOfRunId: runId, contextSnapshot: { wakeCommentIds: [f.commentId] } });
     } else {
       expect(started).toHaveLength(0);
-      expect(await f.cards()).toHaveLength(shape === "exhausted" ? 1 : 0);
+      if (shape === "unverified" || shape === "later Stop") expect(await f.cards()).toHaveLength(0);
+      else expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active", metadata: { ownerType: "board" } },
+        decisionVerbs: [{ id: "open_recovery" }] }]);
+      expect((await f.readAction()).evidence.automaticRecovery).toMatchObject({ runId, replay: "blocked" });
     }
   });
 
