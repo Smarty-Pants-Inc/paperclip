@@ -526,7 +526,7 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "retry missing"] as const)(
+    "authorized addition", "authorized tag", "deleted addition", "retry missing"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
@@ -589,8 +589,9 @@ describe("first save of a new repository workspace", () => {
     const binding = { companyId, issueId, agentId, projectId: input.workspace.projectId,
       projectWorkspaceId: input.workspace.projectWorkspaceId };
     let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
-    const adding = scenario === "authorized addition" || scenario === "authorized tag";
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || scenario === "deleted addition";
     if (adding) {
+      if (scenario === "deleted addition") await git(source.paths[3]!, "branch", "requested");
       if (scenario === "authorized tag") {
         // A newly requested tag can be outside the origin's branches. It is not an original pin.
         await git(source.paths[3]!, "tag", "release");
@@ -598,7 +599,8 @@ describe("first save of a new repository workspace", () => {
       }
       const [project] = await db.insert(projects).values({ companyId, name: "Later" }).returning();
       await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Later",
-        sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: scenario === "authorized tag" ? "release" : "main" });
+        sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: scenario === "authorized tag" ? "release"
+          : scenario === "deleted addition" ? "requested" : "main" });
       await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board",
         body: `Also use [@Later](${buildProjectMentionHref(project!.id)}).` });
       const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId, responsibleUserId: null,
@@ -619,6 +621,47 @@ describe("first save of a new repository workspace", () => {
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
+    if (scenario === "deleted addition") {
+      const extra = requested.repositories!.at(-1)!;
+      await git(source.paths[3]!, "branch", "-d", "requested");
+      const outcome = await recover().then(() => "ready", (error: Error) => error.message);
+      const preserved = await read();
+      const state = readRemoteWorkspaceAuthority(preserved.metadata)!;
+      expect({ saved: state.snapshotId, outcome }).toMatchObject({ saved: expect.any(String) });
+      expect(state.source.repositories).toContainEqual(extra);
+      expect(preserved.metadata?.remoteWorkspaceSnapshotRepositories).toMatchObject({
+        snapshotId: state.snapshotId, repositories });
+      const saved = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: workspace.id, snapshotId: state.snapshotId! });
+      try {
+        expect(await heads(saved.root)).toEqual(before);
+        expect(await branches(saved.root)).toEqual(originalBranches);
+        await expect(fs.stat(path.join(saved.root, extra.relativePath))).rejects.toMatchObject({ code: "ENOENT" });
+      } finally { await saved.cleanup(); }
+      const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(1);
+      expect(await identitySnapshot(companyId, issueId)).toEqual(beforeRestore);
+      // End the failed attempt without a turn, then repair only the new ref and use a different worker.
+      const settled = await saveRemoteWorkspace({ db, storage: input.storage, workspace: preserved, runId, target, lease,
+        assertOwned: async () => {} });
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+        executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+          { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
+      await git(source.paths[3]!, "branch", "requested");
+      const retry = randomUUID();
+      await db.insert(heartbeatRuns).values({ id: retry, companyId, agentId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
+      const [retryLease] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: retry,
+        issueId, provider: "boat", providerLeaseId: `test-${retry}`, status: "active" }).returning();
+      const reserved = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId: retry,
+        existingWorkspaceId: workspace.id, source: requested });
+      expect(readRemoteWorkspaceAuthority(reserved.metadata)?.snapshotId).toBe(settled.snapshotId);
+      const nextLease = retryLease! as EnvironmentLease;
+      const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
+        target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand });
+      expect(await heads(next.remoteRoot)).toEqual(before);
+      expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
+      return;
+    }
     const restore = recover();
     const succeeds = scenario === "detached" || scenario === "configured branches" || adding;
     if (succeeds) {
