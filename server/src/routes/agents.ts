@@ -5232,6 +5232,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       onboardingFirstAgent: hireOnboardingFirstAgent,
       // This intent flag is consumed below and must never reach agent create.
       inheritRuntimeFrom,
+      // The start-paused ask is consumed below and is never an agent column.
+      startPaused: hireStartPaused,
       setupAgentId,
       runner: hireRunner,
       ...hireInput
@@ -5433,7 +5435,8 @@ function inlineAgentFileMimeType(filename: string): string | null {
       }
 
       const requiresApproval = company.requireBoardApprovalForNewAgents;
-      const status = requiresApproval ? "pending_approval" : "idle";
+      const startPaused = hireStartPaused === true;
+      const status = requiresApproval ? "pending_approval" : startPaused ? "paused" : "idle";
       const managedHireBinding = normalizedHireInput.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(normalizedHireInput.runtimeConfig.aiConnection) : undefined;
       if ((normalizedHireInput.runtimeConfig as Record<string, unknown> | undefined)?.cloudTrialInference === true) {
         await assertCloudTrialInferenceEligible(db, companyId);
@@ -5541,6 +5544,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
                 : agent.budgetMonthlyCents,
             desiredSkills: desiredSkillAssignment.desiredSkills,
             metadata: requestedMetadata,
+            ...(startPaused ? { startPaused: true } : {}),
             agentId: agent.id,
             requestedByAgentId: actor.actorType === "agent" ? actor.actorId : null,
             requestedConfigurationSnapshot: {
