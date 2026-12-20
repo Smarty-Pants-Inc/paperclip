@@ -22,11 +22,13 @@ export function createWakeRecoveryDeferral<Publication>(
   store: WakeRecoveryDeferralStore<Publication>,
 ) {
   return async function defer({
-    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, onReceiptSaved,
+    request, existingRequestId, commentId, contextSnapshot, condition, nextAction, coalesce, publications, onReceiptSaved, replayInputOnly,
   }: {
     request: ReceiptSeed;
     existingRequestId?: string;
     commentId?: string | null;
+    /** A verified input with no permission to run, including a child report without a comment. */
+    replayInputOnly?: boolean;
     contextSnapshot: Record<string, unknown>;
     condition: DeferralCondition;
     nextAction: string;
@@ -40,15 +42,17 @@ export function createWakeRecoveryDeferral<Publication>(
       if (saved) onReceiptSaved?.();
       return saved ? { kind: "deferred", admitted: true } : { kind: "deferred" };
     }
-    if (durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
+    if (replayInputOnly || durableChat || commentId || hasInteractionContinuationWakeContext(contextSnapshot) ||
       readNonEmptyString(contextSnapshot.nativeStatusWakeIntentId)) {
-      const commentIds = [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
+      const commentIds = replayInputOnly ? (commentId ? [commentId] : [])
+        : [...new Set([...queuedCommentIdsFromRunContext(contextSnapshot), ...(commentId ? [commentId] : [])])];
       await store.insertDeferred({
         ...request,
         payload: withQueuedCommentIdsInWakePayload({
           ...request.payload, issueId,
           [DEFERRED_WAKE_CONTEXT_KEY]: contextSnapshot,
           executionWait: condition,
+          ...(replayInputOnly ? { preDispatchInputOnly: true, replayInputOnlyAt: Date.now() } : {}),
         }, commentIds),
       });
       onReceiptSaved?.();

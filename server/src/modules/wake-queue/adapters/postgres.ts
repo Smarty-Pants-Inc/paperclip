@@ -15,7 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { parkGrantMessage } from "../../../services/replay-held-obligation.js";
+import { parkGrantMessage, returnReplayInputs } from "../../../services/replay-held-obligation.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -2127,6 +2127,13 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
             )).limit(1)
           : [];
         const cancellation = readRunCancellation(run.resultJson);
+        // Stop retires the turn, not another author's unread input. Normal
+        // cancellation bypasses the stale-claim writer; use its same handoff
+        // boundary before releasing the task without draining the queue.
+        if (runSnapshot.operatorStopped && issueRow?.id === contextIssueId && issueRow?.assigneeAgentId === run.agentId &&
+            savedDecision(run)?.wait?.reason === "replay_continuation") {
+          await returnReplayInputs(tx, run, issueRow.id, input.now);
+        }
         const queuedOperatorStop = run.runtimeMode === "legacy" && run.status === "cancelled" &&
           run.runtimeModeResolvedAt === null && run.startedAt === null && run.processStartedAt === null &&
           run.processPid === null && run.processGroupId === null &&

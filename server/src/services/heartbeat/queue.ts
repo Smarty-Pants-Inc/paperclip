@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { beforeReplayHandoff, parkReplayInputs, personReplayGrant, replayAdmission, replayTurn, replayWait } from "../replay-held-obligation.js";
+import { beforeReplayHandoff, personReplayGrant, replayAdmission, replayInput, replayTurn, replayWait } from "../replay-held-obligation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -5760,12 +5760,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let continuationWait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
           const deferBlockedExecution = async (
             executionBlocker: Pick<NonNullable<Awaited<ReturnType<typeof getExecutionBlocker>>>, "recoveryActionId" | "cause" | "nextAction">,
+            replayInputOnly = false,
           ) => {
             opts.issueStateGuard?.onExecutionDeferred?.(executionBlocker.cause, executionBlocker.recoveryActionId ?? null);
             const deferred = await recovery.defer({
               onReceiptSaved,
               existingRequestId: executionWaitRequestId,
               commentId: wakeCommentId,
+              replayInputOnly,
               contextSnapshot: enrichedContextSnapshot,
               condition: { recoveryActionId: executionBlocker.recoveryActionId, ...continuationWait },
               nextAction: executionBlocker.nextAction,
@@ -5828,6 +5830,21 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : null,
             shouldCheckUndeliveredContinuation && !maintenance ? readPending() : null,
           ]);
+          const report = reason === "issue_children_completed";
+          const waiting = !executionReconciliationWake && issue.assigneeAgentId === agentId && !isConversation(issue)
+            ? await replayWait(tx as unknown as Db, issue, agentId, report ? executionBlocker?.recoveryActionId : null) : null;
+          const keepReplayInput = async (actionId: string) => {
+            const childId = readNonEmptyString(enrichedContextSnapshot.completedChildIssueId);
+            if (!await replayInput(tx as unknown as Db, issue, { reason, actorType: opts.requestedByActorType,
+              actorId: opts.requestedByActorId, commentId: wakeCommentId, childId: isUuidLike(childId) ? childId : null })) {
+              return { kind: "skipped" as const };
+            }
+            return deferBlockedExecution({ recoveryActionId: actionId, cause: "native_continuation_requires_reconciliation",
+              nextAction: "Wait for the board to continue this task." }, true);
+          };
+          // A child's report is input even when the pending outbox already
+          // owns the automatic start. Don't reduce it to a skipped diagnostic.
+          if (waiting && report) return keepReplayInput(waiting.id);
           if ((systemWake || maintenance) && await recoveryOwnsAutomaticWake(tx as unknown as Db,
               issue.companyId, issue.id, agentId, maintenance || !executionBlocker)) {
             if (isManualContextCompactionWake()) throw new ContextCompactionError("agent_busy",
@@ -5844,28 +5861,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Run detail names one failed run. Never substitute another run's crash decision.
           const continuationToDeliver = pendingContinuation?.requireSameSession && opts.failedRunId &&
             opts.failedRunId !== pendingContinuation.sourceRunId ? null : pendingContinuation;
-          const waiting = !executionReconciliationWake && issue.assigneeAgentId === agentId && !isConversation(issue)
-            ? await replayWait(tx as unknown as Db, issue, agentId) : null;
           if (waiting) {
             // A pending continuation can ride this wake, but cannot lend it a
             // way past a newer board decision. Check before busy coalescing.
             if (continuationToDeliver?.recoveryActionId === waiting.id) {
-              const current = await replayAdmission(tx as unknown as Db, issue, agentId, continuationToDeliver.sourceRunId, waiting.evidence);
-              if (!current) return { kind: "skipped" as const };
-              replay = current;
+              replay = await replayAdmission(tx as unknown as Db, issue, agentId, continuationToDeliver.sourceRunId, waiting.evidence) || null;
             } else if (opts.requestedByActorType === "user" && opts.requestedByActorId && !personRetryQuestionSource?.automatic &&
                 await personReplayGrant(tx as unknown as Db, issue, waiting.evidence, { actorId: opts.requestedByActorId,
                   requestedAt: incomingRequestedAt, reason, retry: Boolean(taskRetryActorId || opts.failedRunId), commentId: wakeCommentId })) {
               replay = { ...replayTurn(issue), kind: "comment", sourceRunId: null,
                 wait: { reason: "replay_continuation", recoveryActionId: waiting.id } };
-            } else if (waiting.repair || !["todo", "in_progress"].includes(issue.status)) {
-              if (opts.requestedByActorType === "agent" && reason === "issue_commented" && wakeCommentId) {
-                const deferred = await deferBlockedExecution({ recoveryActionId: waiting.id, cause: "native_continuation_requires_reconciliation",
-                  nextAction: "Wait for the board to continue this task." });
-                await parkReplayInputs(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id, agentId, actionId: waiting.id }, new Date());
-                return deferred;
-              }
-              return { kind: "skipped" as const };
+            }
+            // Losing authority to start never loses the input. In particular, a
+            // peer can move the task to To do but cannot grant a board turn.
+            if (!replay && (waiting.repair || continuationToDeliver?.recoveryActionId === waiting.id ||
+                !["todo", "in_progress"].includes(issue.status) || wakeCommentId)) {
+              return keepReplayInput(waiting.id);
             }
           }
           if (continuationToDeliver) {
