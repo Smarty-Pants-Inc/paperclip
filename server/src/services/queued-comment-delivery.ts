@@ -6,7 +6,7 @@ import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-l
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
-import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
+import { agentDirectoryPreparationWaitPredicate, preDispatchResourceWaitSql } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
@@ -36,10 +36,23 @@ export async function isCapDeferredMessage(db: Db, input: {
         or (${w.requestedByActorType} = 'system' and ${w.requestedByActorId} = 'agentmail' and ${issueComments.authorType} = 'system'
           and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'email_received'))`));
   if (!receipt?.capId || !isUuidLike(receipt.capId)) return false;
-  const [cap] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-    eq(heartbeatRuns.id, receipt.capId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId),
-    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE)));
-  return Boolean(cap);
+  // A resource wait replaces the holder and its reason, not the decision
+  // that scheduled it. Follow only pre-provider replacements in this scope.
+  // UNION visits each predecessor at most once, even on malformed history.
+  const [cap] = await db.execute(sql`with recursive lineage(id, retry_of_run_id) as (
+    select id, retry_of_run_id from heartbeat_runs
+      where company_id = ${companyId} and issue_id = ${issueId} and agent_id = ${agentId} and id = ${receipt.capId}
+    union
+    select r.id, r.retry_of_run_id from lineage child join heartbeat_runs r on r.id = child.retry_of_run_id
+      where r.company_id = ${companyId} and r.issue_id = ${issueId} and r.agent_id = ${agentId}
+        and ${preDispatchResourceWaitSql("r")} and not (r.result_json ? 'personStop')
+  ) select d.id from lineage s
+    join native_run_finalizations f on f.run_id = s.retry_of_run_id and f.company_id = ${companyId} and f.issue_id = ${issueId}
+    join status_decisions d on d.id = f.decision_id and d.company_id = f.company_id and d.issue_id = f.issue_id
+    join status_decision_effects e on e.decision_id = d.id and e.company_id = d.company_id and e.issue_id = d.issue_id
+    where f.phase = 'committed' and d.application_state = 'applied' and d.reason_code = ${NATIVE_TOOL_CALL_LIMIT_CODE}
+      and e.effect_kind = 'schedule_retry' and e.target_type = 'heartbeat_run' and e.target_id = s.id::text limit 1`);
+  return Boolean(cap) && !(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [commentId] })).has(commentId);
 }
 
 /** Validate the whole saved queue, preserving order and original authors.
