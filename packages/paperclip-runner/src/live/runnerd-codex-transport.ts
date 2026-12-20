@@ -7536,12 +7536,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: resolve(this.#root, "control-plane"),
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
+      onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
@@ -8108,12 +8109,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: controlPlaneDirectory,
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
+      onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
