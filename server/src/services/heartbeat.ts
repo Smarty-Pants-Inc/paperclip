@@ -1133,7 +1133,11 @@ export function heartbeatService(
       // The scheduler's own lane verdict, so the sweep reports exhaustion even
       // when its lane (for example interrupted_preparation after cleanup)
       // differs from the synchronous budget check below.
-      if (outcome && result.outcome === "retry_exhausted") outcome.retryExhausted = true;
+      if (outcome && result.outcome === "retry_exhausted") {
+        outcome.retryExhausted = true;
+        // The task-wide cap can refuse an attempt that still fits this chain.
+        outcome.retryChainExhausted = result.attempt > result.maxAttempts;
+      }
       if (outcome && result.outcome === "not_scheduled" && "errorCode" in result) {
         if (result.errorCode === "continuation_user_authorization_missing") outcome.continuationRefused = true;
         if (result.errorCode === "person_stopped") outcome.personStopped = true;
