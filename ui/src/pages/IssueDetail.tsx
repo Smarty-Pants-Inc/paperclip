@@ -1563,6 +1563,8 @@ type IssueDetailChatTabProps = {
     options?: { allowSharing?: boolean; reason?: string },
   ) => Promise<void>;
   onAdd: TaskChatThreadProps["onAdd"];
+  /** Sends a message from the plain chat composer (stored in plain format). */
+  onPlainAdd: TaskChatThreadProps["onAdd"];
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
@@ -1723,6 +1725,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   queuedCommentReason,
   onVote,
   onAdd,
+  onPlainAdd,
   onImageUpload,
   onAttachImage,
   onInterruptQueued,
@@ -3431,7 +3434,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             composerDisabledReason={readOnlyLine ? null : conversationReadOnlyNotice ?? composerAvailability?.reason ?? composerDisabledReason ?? (composerPausePending ? "Checking whether this task is paused…" : null)}
             composerHint={composerHint}
             onVote={viewedPrimaryConversation ? undefined : onVote}
-            onAdd={onAdd}
+            // The task chat's composer is plain text: its messages are shown exactly as typed.
+            onAdd={classicTaskInterfaceEnabled ? onAdd : onPlainAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
             onInterruptQueued={interruptQueuedComments}
@@ -6287,8 +6291,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery }: {
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
       body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
+      bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
       const draft = chatDraftKey && clientRequestId ? loadDraftSubmission(chatDraftKey) : null;
       const resubmitted = draft && draft.attemptId === clientRequestId ? draft.stoppedCommentIds : undefined;
@@ -6319,9 +6324,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted);
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted, bodyFormat);
     },
-    onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery }) => {
+    onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery, bodyFormat }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -6345,6 +6350,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            bodyFormat,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -6789,6 +6795,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds,
       clientRequestId,
       runSettings,
+      bodyFormat,
     }: {
       body: string;
       reopen?: boolean;
@@ -6797,6 +6804,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       attachmentIds?: string[];
       clientRequestId?: string;
       runSettings?: ComposerRunSettings;
+      bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
       const freshIssue = runSettings && !reassignment
         ? await issuesApi.getCore(issueId!, { cache: "no-store", fresh: true })
@@ -6806,6 +6814,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         comment: body,
         // The composer's exact text: the route keeps a literal `\n` in it (the flag is not stored).
         literalComment: true,
+        ...(bodyFormat ? { commentBodyFormat: bodyFormat } : {}),
         commentClientRequestId: clientRequestId,
         ...(attachmentIds?.length ? { attachmentIds } : {}),
         ...(reassignment ? {
@@ -6827,7 +6836,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         ...(interrupt ? { interrupt } : {}),
       });
     },
-    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId }) => {
+    onMutate: async ({ body, reopen, reassignment, interrupt, clientRequestId, bodyFormat }) => {
       // Cache cancellation can wait on an active request for several seconds.
       // Start it now, but paint the optimistic echo before awaiting it so a
       // reassignment never clears the composer into an empty thread.
@@ -6850,6 +6859,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
             companyId: issue.companyId,
             issueId: issue.id,
             body,
+            bodyFormat,
             authorUserId: currentUserId,
             clientStatus: queuedComment ? "queued" : "pending",
             queueTargetRunId: queuedComment?.id ?? null,
@@ -8376,8 +8386,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [feedbackDataSharingPreference, feedbackVoteMutation],
   );
-  const handleChatAdd = useCallback(
+  const submitChatMessage = useCallback(
     async (
+      bodyFormat: "plain" | undefined,
       body: string,
       reopen?: boolean,
       reassignment?: CommentReassignment,
@@ -8392,7 +8403,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       }
       // A swarm request always uses the comments endpoint, which checks it.
       const submission = nativeCommand
-        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand })
+        ? addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, nativeCommand, bodyFormat })
         : !issue?.conversationAgentId && (reassignment || runSettings)
           ? addCommentAndReassign.mutateAsync({
               body,
@@ -8401,9 +8412,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               attachmentIds,
               clientRequestId,
               runSettings,
+              bodyFormat,
             }).then(result => result.comment ?? undefined)
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
-              chatDelivery: issue?.conversationAgentId ? delivery : undefined });
+              chatDelivery: issue?.conversationAgentId ? delivery : undefined, bodyFormat });
       pendingCommentSubmissionRef.current = submission;
       try {
         return await submission;
@@ -8415,6 +8427,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [addComment, addCommentAndReassign, issue?.conversationAgentId],
   );
+  const handleChatAdd = useCallback<TaskChatThreadProps["onAdd"]>(
+    (...args) => submitChatMessage(undefined, ...args), [submitChatMessage]);
+  const handlePlainChatAdd = useCallback<TaskChatThreadProps["onAdd"]>(
+    (...args) => submitChatMessage("plain", ...args), [submitChatMessage]);
   const handleCommentImageUpload = useCallback(
     async (file: File) => {
       const attachment = await uploadAttachment.mutateAsync({ file });
@@ -10487,6 +10503,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   queuedCommentReason={queuedCommentReason}
                   onVote={handleCommentVote}
                   onAdd={handleChatAdd}
+                  onPlainAdd={handlePlainChatAdd}
                   onImageUpload={handleCommentImageUpload}
                   onAttachImage={handleCommentAttachImage}
                   onInterruptQueued={handleInterruptQueuedRun}
