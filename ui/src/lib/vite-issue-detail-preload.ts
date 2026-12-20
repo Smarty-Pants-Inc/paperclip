@@ -79,6 +79,24 @@ export function preloadIssueDetail(): Plugin {
             if (parts.length === 3 && second === "issues" && ["all", "active", "backlog", "done", "recent"].includes(parts[2])) return "issues_collection";
             return null;
           };
+          const publicRoute = pathname => {
+            const parts = pathname.split("/").filter(Boolean);
+            const first = parts[0] ?? null;
+            return first !== null && [
+              "auth",
+              "sign-in",
+              "sign-up",
+              "login",
+              "invite",
+              "board-claim",
+              "cli-auth",
+              "mcp-connect",
+              "dot-connect",
+              "mcp-device",
+              "assistant-connections",
+              "oauth-handoff",
+            ].includes(first);
+          };
           const evaluateMineRoute = ${evaluateMineRouteDecision.toString()};
           const mineRouteConstants = ${JSON.stringify(MINE_ROUTE_EVALUATION_CONSTANTS)};
           const minePrefix = (pathname, search) => evaluateMineRoute(pathname, search, undefined, mineRouteConstants).minePrefix;
@@ -158,6 +176,11 @@ export function preloadIssueDetail(): Plugin {
           } else {
             const currentCollection = collectionRoute(location.pathname);
             if (currentCollection) {
+              startEarlyShellBootstrap();
+            } else if (!publicRoute(location.pathname)) {
+              // Every authenticated board route starts the shell reads now, in
+              // parallel with the entry module; route-specific reads stay with
+              // the pages themselves.
               startEarlyShellBootstrap();
             }
             if (currentCollection === "inbox") {
