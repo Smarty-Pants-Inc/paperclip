@@ -130,7 +130,98 @@ function processAlive(pid: number) {
   }
 }
 
+const processConfig = {
+  command: process.execPath,
+  args: ["-e", "console.log('stop fixture ready'); setInterval(() => console.log('working'), 200);"],
+  // The child only runs this script; server-only fixture loaders must not follow NODE_OPTIONS.
+  env: { NODE_OPTIONS: "" },
+  graceSec: 1,
+};
+
 test.setTimeout(120_000);
+
+test.describe("Stop while the message editor loads", () => {
+  test.use({ serviceWorkers: "block" });
+
+  for (const scenario of ["repeated text", "next keystroke", "edit and blur"] as const) {
+    test(scenario, async ({ page, request }) => {
+      const company = await json(await request.post("/api/companies", { data: { name: "Returning drafts" } }));
+      const api = `/api/companies/${company.id}`;
+      const agent = await json(await request.post(`${api}/agents`, { data: {
+        name: "Reader", adapterType: "process", adapterConfig: processConfig,
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } },
+      } }));
+      const chat = await json(await request.post(`${api}/chats/${agent.id}`, { data: {} }));
+      // Occupy the agent's one slot. Stop returns a queued message it hasn't taken yet.
+      const blocker = await task(request, company.id, { status: "todo", assigneeAgentId: agent.id });
+      const live = async (id: string) => json(await request.get(`/api/issues/${id}/live-runs`));
+      const input = page.getByTestId("task-chat-composer-input");
+      const shell = input.locator("textarea");
+      const rich = input.locator('[contenteditable="true"]');
+      const repeated = scenario === "repeated text";
+      const draft = repeated ? "abab" : "draft";
+      const message = repeated ? "abab" : "returned";
+      const queue = async () => {
+        await json(await request.post(`/api/issues/${chat.id}/comments`, {
+          data: { body: message, clientRequestId: crypto.randomUUID() },
+        }));
+        await expect.poll(async () => (await live(chat.id))[0]?.status).toBe("queued");
+      };
+      let upgrade!: () => void;
+      const downloading = new Promise<void>(resolve => { upgrade = resolve; });
+      try {
+        await running(request, blocker.id, "process");
+        await queue();
+        await page.route("**/MarkdownEditor-*.js", async route => {
+          await downloading;
+          await route.continue();
+        });
+        await page.goto(`/${company.issuePrefix}/chats/${agent.id}`, { waitUntil: "domcontentloaded" });
+        await expect(shell).toBeEditable();
+        await shell.fill(draft);
+        await shell.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(2, 2));
+        const stop = page.getByTestId("task-chat-composer-stop");
+        let prefix = "";
+        const returnMessage = async () => {
+          if (prefix) await queue();
+          // Activate without moving the draft caret to the button.
+          await expect(stop).toBeEnabled();
+          await stop.evaluate(button => (button as HTMLButtonElement).click());
+          prefix += `${message}\n\n`;
+        };
+        for (let i = 0; i < (repeated ? 2 : 1); i++) {
+          await returnMessage();
+          await expect(shell).toHaveValue(prefix + draft);
+          expect(await shell.evaluate(el => (el as HTMLTextAreaElement).selectionStart)).toBe(prefix.length + 2);
+        }
+        if (!repeated) await page.keyboard.type("X");
+        if (scenario === "edit and blur") await shell.blur();
+        upgrade();
+        await expect(rich).toBeEditable();
+        await rich.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())));
+        if (scenario === "edit and blur") await expect(rich).not.toBeFocused();
+        else await expect(rich).toBeFocused();
+        if (repeated) await page.keyboard.type("X");
+        const typed = draft.slice(0, 2) + "X" + draft.slice(2);
+        await expect.poll(() => rich.innerText()).toBe(prefix + typed);
+        if (repeated) {
+          // A return after the swap goes to the live rich editor at the same caret.
+          await returnMessage();
+          await expect.poll(() => rich.innerText()).toBe(prefix + typed);
+          await page.keyboard.type("Y");
+          await expect.poll(() => rich.innerText()).toBe(prefix + "abXYab");
+        }
+      } finally {
+        upgrade();
+        for (const issue of [chat, blocker]) {
+          for (const run of await live(issue.id)) {
+            await json(await request.post(`/api/heartbeat-runs/${run.id}/cancel`));
+          }
+        }
+      }
+    });
+  }
+});
 
 for (const adapter of ["process", "paperclip_runner"] as const) {
   test(`${adapter}: queue, composer Stop, subtree pause/cancel, and resume`, async ({
@@ -211,19 +302,7 @@ for (const adapter of ["process", "paperclip_runner"] as const) {
               role: "engineer",
               adapterType: adapter,
               adapterConfig:
-                adapter === "process"
-                  ? {
-                      command: process.execPath,
-                      args: [
-                        "-e",
-                        "console.log('stop fixture ready'); setInterval(() => console.log('working'), 200);",
-                      ],
-                      // The child only runs this script; server-only fixture
-                      // loaders must not follow NODE_OPTIONS into the adapter.
-                      env: { NODE_OPTIONS: "" },
-                      graceSec: 1,
-                    }
-                  : { provider: "codex", model: "gpt-5.1-codex-mini" },
+                adapter === "process" ? processConfig : { provider: "codex", model: "gpt-5.1-codex-mini" },
               runtimeConfig: {
                 heartbeat: { enabled: false, wakeOnDemand: true },
               },
