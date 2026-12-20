@@ -4652,8 +4652,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);
+            // An execution wait without a named hold still needs ordinary
+            // explicit-continuation admission and comment adoption below.
+            const wait = parseObject(pending?.payload?.executionWait);
             if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
-                parseObject(pending.payload?.executionWait).reason === "execution_recovery" && pending.payload?.queuedCommentInterrupt == null) {
+                wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
               savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
               if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
                 return { kind: "deferred" as const };
