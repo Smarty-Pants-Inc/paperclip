@@ -141,8 +141,8 @@ import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../s
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
-import { instructionBytes, instructionPath } from "../services/agent-instruction-files.js";
-import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
+import { instructionPath } from "../services/agent-instruction-files.js";
+import { agentInstructionsBundleMode, assertManagedBundleInput, deriveBundleState } from "../services/agent-instructions.js";
 import {
   agentService,
   agentInstructionsService,
@@ -2796,13 +2796,11 @@ export function agentRoutes(
     agent: { role: string; adapterType: string; adapterConfig?: unknown },
     input?: { files: Record<string, string>; entryFile?: string },
   ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
-    // Each file the managed bundle will write is checked here, before the agent
-    // row exists: a file the write would refuse after the hire fails the hire.
+    // The bundle the hire will write is checked here with the write's own checks,
+    // before the agent row exists: a bundle the write would refuse fails the hire.
+    // The entry is the one the write uses (materializeDefaultInstructionsBundleForNewAgent).
     const checked = (bundle?: { files: Record<string, string>; entryFile?: string }) => {
-      for (const [relativePath, content] of Object.entries(bundle?.files ?? {})) {
-        instructionPath(relativePath);
-        instructionBytes(content);
-      }
+      if (bundle) assertManagedBundleInput(bundle.files, bundle.entryFile ?? "AGENTS.md");
       return bundle;
     };
     if (!adapterSupportsInstructionsBundle(agent.adapterType)) return input;
