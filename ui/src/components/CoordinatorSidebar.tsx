@@ -187,9 +187,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     enabled: !!companyId && !!userId,
     gcTime: 0,
   });
-  // Only an explicit null means unrestricted. Don't flash chat rows while the mark loads.
-  // Keep the full chat list for unread counts, even when this read fails.
-  const markedIds = principals.isSuccess ? principals.data.agentIds : undefined;
+  // Wait for the mark before drawing chat rows. If the read fails, use the same
+  // roster as an unset mark. This filter only affects sidebar navigation.
+  const markedIds = principals.isError ? null : principals.data?.agentIds;
   const chatAgents = useMemo(() => {
     if (markedIds === undefined) return NO_AGENTS;
     if (markedIds === null) return agentList;
@@ -290,7 +290,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>
       </SidebarSection>
       {principals.isError && <p role="alert" className="px-4 py-2 text-xs text-destructive">
-        Couldn't load sidebar chats. <button type="button" className="underline" disabled={principals.isFetching} onClick={() => void principals.refetch()}>Retry</button>
+        Couldn't load the chat filter. <button type="button" className="underline" disabled={principals.isFetching} onClick={() => void principals.refetch()}>Retry</button>
       </p>}
       {pinnedNavigation.error && <p role="alert" className="px-4 py-2 text-xs text-destructive">{pinnedNavigation.error}</p>}
       {session.isSuccess && recentTasksSettled && recents.length > 0 && <div className="design-sidebar-recents"><SidebarSection label="Recents" collapsible={{ open: recentsOpen, onOpenChange: setRecentsOpen }}>
