@@ -39,7 +39,7 @@ export function SmartiesListingControl({ agent }: { agent: Pick<Agent, "id" | "c
       <div className="space-y-0.5">
         <div id={labelId} className="font-semibold text-foreground">{SMARTIES_LISTING_LABEL}</div>
         <p id={descriptionId} className="text-xs text-muted-foreground">
-          When on, other people and their Smarties see it in their SMARTIES list.
+          When on, other people see it in their SMARTIES list.
           When off, it still gets messages, and you still see it. Only you can change this.
         </p>
       </div>
