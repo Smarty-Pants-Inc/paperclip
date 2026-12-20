@@ -12,6 +12,9 @@ import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse } f
 import { issueService } from "../services/issues.js";
 import { initializeRunIdentity } from "../services/run-identity.js";
 import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
+import { issueReferenceService } from "../services/issue-references.js";
+import { externalObjectService } from "../services/external-objects.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -254,6 +257,54 @@ describe("a manual Pause during a person's Stop", () => {
           contextSnapshot: { wakeCommentIds: expectedIds } }] : []);
       } finally { await work.stop(); }
     });
+
+  it.each(["ordinary task", "reordered chat"])("keeps dispatch order outside Stop handback: %s", async kind => {
+    const { companyId, agentId, issueId, member, runId, original } = await stopped();
+    const chat = kind === "reordered chat";
+    const heartbeat = heartbeatService(db);
+    const [issue] = await db.update(issues).set(chat ? { conversationAgentId: agentId,
+      conversationUserId: member, conversationState: "active" } : { status: "in_progress" }).where(eq(issues.id, issueId)).returning();
+    const ids = [randomUUID(), randomUUID()];
+    const start = Date.now() - 5000;
+    for (const [index, id] of ids.entries()) {
+      await db.insert(issueComments).values({ id, companyId, issueId, authorType: "user", authorUserId: member,
+        body: `Input ${index}`, createdAt: new Date(start + index) });
+      // The task's ordinary receipts arrived in reverse order. The chat's owner swaps the two slots below.
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "issue_comment", reason: "issue_commented",
+        status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: member,
+        requestedAt: new Date(start + 1000 + (chat ? index : -index)), idempotencyKey: chat ? `conversation-comment:${id}` : null,
+        payload: { issueId, commentId: id, _paperclipWakeContext: { issueId, commentId: id, wakeCommentId: id, wakeCommentIds: [id],
+          wakeReason: "issue_commented", ...(chat ? { conversationSessionGeneration: issue!.conversationSessionGeneration } : {}) } } });
+    }
+    if (chat) {
+      const references = issueReferenceService(db);
+      const queue = createQueuedCommentQueue(db, { syncCommentReferences: references.syncComment,
+        deleteCommentReferenceSource: references.deleteCommentSource, syncCommentExternalObjectsSafely: externalObjectService(db).syncCommentSafely });
+      const actor = { actorType: "user", actorId: member, agentId: null, agentApiKeyId: null, runId: null } as const;
+      const initial = await queue.readBoardQueue({ executor: db, issue: issue!, actor, activeRun: await heartbeat.getRunIssueControl(runId) });
+      expect(initial.entries.map(e => e.comment.id)).toEqual(ids);
+      const ordered = await queue.reorderQueuedComments({ issue: issue!, actor, queueId: initial.queueId!, revision: initial.revision,
+        orderedCommentIds: [...ids].reverse(), now: new Date() });
+      expect(ordered.queue.entries.map(e => e.comment.id)).toEqual([...ids].reverse());
+    }
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, runId));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, original.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+    const expected = [ids[1]!];
+    if (chat) await heartbeat.resumeDeferredExecutionReceipts({ companyId });
+    else {
+      // A fresh task wake adopts both waiting receipts in dispatch order, then its own comment.
+      const { id } = await issueService(db).addComment(issueId, "Follow-up", { userId: member });
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        payload: { issueId, commentId: id }, requestedByActorType: "user", requestedByActorId: member,
+        contextSnapshot: { issueId, taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+          commentId: id, wakeCommentId: id, wakeCommentIds: [id] } });
+      expected.push(ids[0]!, id);
+    }
+    const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${runId}`));
+    expect(next.map(run => queuedCommentIdsFromRunContext(run.contextSnapshot))).toEqual([expected]);
+  });
 
   // At the first committed claim, use the executor's identity writer with the claimed
   // message order, then stop before starting a provider. Check the persisted active revision.

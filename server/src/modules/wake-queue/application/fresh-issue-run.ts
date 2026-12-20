@@ -160,12 +160,17 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (!primary) return undefined;
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
-    // not become A, A, B: the last instruction selects the active user. Only reorder the
-    // adopted task comments, never a new arrival or a person's reordered chat queue.
-    if (!issue.isConversation && adopted.length > 1 && adopted.some(wake =>
-      wake.idempotencyKey?.startsWith("continuous-unanswered:") &&
-      parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true)) {
-      adoptedCommentIds = await store.orderCommentIds?.(issue.id, adoptedCommentIds) ?? adoptedCommentIds;
+    // not become A, A, B: the last instruction selects the active user. Leave other
+    // receipts in their dispatch slots, including a person's reordered chat queue.
+    if (!issue.isConversation && adopted.length > 1 && store.orderCommentIds) {
+      const handbacks = adopted.filter(wake => wake.idempotencyKey?.startsWith("continuous-unanswered:") &&
+        parseObject(parseObject(wake.payload).executionWait).savedAtPauseStop === true);
+      if (handbacks.length > 1) {
+        const ids = new Set(handbacks.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload)));
+        const ordered = await store.orderCommentIds(issue.id, [...ids]);
+        let index = 0;
+        adoptedCommentIds = [...new Set(adoptedCommentIds)].map(id => ids.has(id) ? ordered[index++]! : id);
+      }
     }
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];
     if (input.queuedCommentRequestId || input.boardRetryReceiptId || handoffAgentId) {
