@@ -9,6 +9,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { config as loadDotenv } from "dotenv";
 import { resolvePaperclipEnvPath } from "./paths.js";
+import { resolveRunLogFlushMs } from "./services/run-log-flush-interval.js";
 import { maybeRepairLegacyWorktreeConfigAndEnvFiles } from "./worktree-config.js";
 import { shouldLoadWorkingDirectoryEnv } from "./env-file-policy.js";
 import { applyEmptyWorktreeSigningSecrets } from "./dev-runner-worktree.js";
@@ -120,6 +121,7 @@ export interface Config extends StorageConfig {
   feedbackExportBackendToken: string | undefined;
   heartbeatSchedulerEnabled: boolean;
   heartbeatSchedulerIntervalMs: number;
+  runLogFlushMs: number;
   /** Whole MCP tool listings that run at once in this process. */
   toolDiscoveryConcurrency: number;
   /** Queued listings before HTTP listing requests receive 503 `tool_discovery_busy`. */
@@ -181,6 +183,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
   const secretsProvider: SecretProvider = providerFromEnv ?? providerFromFile ?? "local_encrypted";
 
   const storage = loadStorageConfig(fileConfig);
+  const runLogFlushMs = resolveRunLogFlushMs();
   validateManagedCloudPrerequisites({ ...storage,
     storageS3Bucket: process.env.PAPERCLIP_STORAGE_S3_BUCKET
       ?? (configFile?.explicitStorageS3Bucket ? fileConfig?.storage.s3.bucket : undefined),
@@ -463,6 +466,7 @@ export function loadConfig(override?: PaperclipConfig | null): Config {
     feedbackExportBackendToken,
     heartbeatSchedulerEnabled: process.env.HEARTBEAT_SCHEDULER_ENABLED !== "false",
     heartbeatSchedulerIntervalMs: Math.max(10000, Number(process.env.HEARTBEAT_SCHEDULER_INTERVAL_MS) || 30000),
+    runLogFlushMs,
     toolDiscoveryConcurrency,
     toolDiscoveryQueueLimit,
     companyDeletionEnabled,
@@ -481,6 +485,7 @@ export type CloudBootstrapConfig = {
 
 export function loadCloudBootstrapConfig(): CloudBootstrapConfig {
   if (!isCloudManagedInstance()) throw new Error("Cloud bootstrap configuration requires a managed instance");
+  resolveRunLogFlushMs();
   const url = process.env.DATABASE_URL?.trim();
   if (!url) throw new StartupRefusalError("database-contract-unmet", "Cloud bootstrap requires DATABASE_URL from the environment");
   const migrationUrl = process.env.DATABASE_MIGRATION_URL?.trim() || undefined;
