@@ -1,4 +1,4 @@
-import { appendOpen, chatOpen } from "./open-timing-store.fork";
+import { chatOpen, prepareOpen, type Outcome } from "./open-timing-store.fork";
 
 const QUIET_MS = 2_000;
 const DEADLINE_MS = 30_000;
@@ -6,7 +6,7 @@ const MISSING = -1;
 
 function visible(element: Element) {
   return !element.closest('[inert],[aria-hidden="true"]') &&
-    element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    element.checkVisibility?.({ opacityProperty: true, visibilityProperty: true });
 }
 
 function usable(input: HTMLElement) {
@@ -42,6 +42,13 @@ function classicBody(viewport: Element) {
 
 function observeOpen(chat: boolean, reload: boolean) {
   const initialPath = location.pathname;
+  let save: ReturnType<typeof prepareOpen> | undefined;
+  // A frame after the first measured milestone. No IndexedDB work in the head
+  // or on the reveal frame. A page that gets no frame at all is best effort.
+  const prepare = () => { save ??= prepareOpen(chat, reload); };
+  const controller = new AbortController();
+  const { signal } = controller;
+  let reloading = false;
   let newest = MISSING;
   let editable = MISSING;
   let count = MISSING;
@@ -50,7 +57,6 @@ function observeOpen(chat: boolean, reload: boolean) {
   let lastWork = 0;
   let frame = 0;
   let timer = 0;
-  let stopped = false;
   let settling = false;
   let observer: PerformanceObserver | undefined;
 
@@ -65,31 +71,31 @@ function observeOpen(chat: boolean, reload: boolean) {
     }
   }
 
-  function cancel() {
-    stopped = true;
+  function stop(outcome: Outcome) {
+    if (signal.aborted) return;
+    controller.abort();
     cancelAnimationFrame(frame);
     clearTimeout(timer);
     observer?.disconnect();
-    document.removeEventListener("visibilitychange", cancel);
-    window.removeEventListener("pagehide", cancel);
-    window.removeEventListener("popstate", cancel);
+    if (save && outcome === "complete") save(outcome, newest, editable, count, total, longest);
+    else if (save) save(outcome, newest, editable);
+    else requestAnimationFrame(() => prepareOpen(chat, reload)(outcome, newest, editable));
   }
 
   function finish() {
-    if (stopped || document.hidden || location.pathname !== initialPath) return cancel();
+    if (location.pathname !== initialPath) return stop("navigated-away");
     if (observer) record(observer.takeRecords());
-    const remaining = Math.min(DEADLINE_MS, lastWork + QUIET_MS) - performance.now();
-    if (remaining > 0) {
-      timer = window.setTimeout(finish, remaining);
-      return;
-    }
-    cancel();
-    if (settling) appendOpen(chat, reload, newest, editable, count, total, longest);
+    const now = performance.now();
+    if (settling && now >= lastWork + QUIET_MS) return stop("complete");
+    if (now >= DEADLINE_MS) return stop("timeout");
+    const end = settling ? Math.min(DEADLINE_MS, lastWork + QUIET_MS) : DEADLINE_MS;
+    timer = window.setTimeout(finish, end - now);
   }
 
   function sample() {
-    if (stopped || location.pathname !== initialPath) return cancel();
+    if (location.pathname !== initialPath) return stop("navigated-away");
     const now = performance.now();
+    if (!save && (newest !== MISSING || editable !== MISSING || settling)) prepare();
     // History and the dock are siblings. A loading shell is not an editable composer.
     const thread = document.querySelector('[data-testid="task-chat-thread"]');
     const viewport = thread
@@ -118,20 +124,35 @@ function observeOpen(chat: boolean, reload: boolean) {
       finish();
     }
     lastWork = Math.max(lastWork, newest, editable);
-    if (!ready && !stopped) frame = requestAnimationFrame(sample);
+    if (!signal.aborted && !ready) frame = requestAnimationFrame(sample);
+    else if (!signal.aborted && !save) frame = requestAnimationFrame(prepare);
   }
 
+  if (document.hidden) return stop("hidden");
   if (typeof PerformanceObserver !== "undefined") {
     observer = new PerformanceObserver(list => record(list.getEntries()));
     if (PerformanceObserver.supportedEntryTypes?.includes("longtask")) {
       observer.observe({ type: "longtask", buffered: true });
       count = total = longest = 0;
     }
-    observer.observe({ type: "resource", buffered: true });
+    if (PerformanceObserver.supportedEntryTypes?.includes("resource")) {
+      observer.observe({ type: "resource", buffered: true });
+    }
   }
-  document.addEventListener("visibilitychange", cancel);
-  window.addEventListener("pagehide", cancel);
-  window.addEventListener("popstate", cancel);
+  // The Navigation API can distinguish an early reload before the old document
+  // goes away. Older browsers only report the departure. Never re-arm on Back.
+  window.navigation?.addEventListener("navigate", event => {
+    reloading = event.navigationType === "reload";
+  }, { signal });
+  window.navigation?.addEventListener("navigateerror", () => { reloading = false; }, { signal });
+  window.navigation?.addEventListener("currententrychange", () => {
+    if (location.pathname !== initialPath) stop("navigated-away");
+  }, { signal });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) stop("hidden");
+  }, { signal });
+  window.addEventListener("pagehide", () => stop(reloading ? "reload-before-quiet" : "navigated-away"), { signal });
+  window.addEventListener("popstate", () => stop("navigated-away"), { signal });
   timer = window.setTimeout(finish, Math.max(0, DEADLINE_MS - performance.now()));
   frame = requestAnimationFrame(sample);
 }
@@ -139,7 +160,7 @@ function observeOpen(chat: boolean, reload: boolean) {
 // Run once in the document head. No history patches, SPA re-arming or BFCache restart.
 Object.assign(window, { chatOpen });
 const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
-if (!document.hidden && window === window.top && (navigation?.type === "navigate" || navigation?.type === "reload")) {
+if (window === window.top && (navigation?.type === "navigate" || navigation?.type === "reload")) {
   const route = /^\/(?:[^/]+\/)?(chats|issues)\/[^/]+\/?$/.exec(location.pathname)?.[1];
   if (route && !(route === "issues" && /\/(all|active|backlog|done|recent)\/?$/.test(location.pathname))) {
     observeOpen(route === "chats", navigation.type === "reload");
