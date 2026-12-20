@@ -15,41 +15,62 @@ function defaultGrantSecretRefs(
     : connection.credentialSecretRefs;
 }
 
+type SharedCredentialRefs = {
+  credentialRefs: McpConnectionCredentialRef[];
+  credentialSecretRefs: ToolCredentialSecretRef[];
+};
+
 /**
- * An agent's call to a shared connection takes each header or URL credential
- * only from the default organization grant's secret refs, and that grant copies
- * the connection's `credentialSecretRefs`. A connection made with
- * `credentialRefs` alone would leave the grant empty and every call refused.
- * Add a secret ref for each header or URL credential whose config path has
- * none. Only a company secret is added: an organization grant never carries a
- * personal one.
+ * Decides, once, which secret is current at each header or URL credential of
+ * a shared connection. Every reader must take that one secret: an agent's call
+ * takes it from the default organization grant, which copies the connection's
+ * `credentialSecretRefs`; the catalog refresh and health check take it from
+ * `credentialRefs`; and a company binding holds one secret per config path.
+ * So both lists must name the same secret at that path.
+ *
+ * `chosen` is the list this write names. Where the two lists name different
+ * secrets at one path, the chosen list's secret is current and the other list
+ * follows it. A header or URL credential whose path has no secret ref gets
+ * one. Only a company secret is made current here: an organization grant never
+ * carries a personal one.
  */
-export async function withSharedCredentialSecretRefs(
+export async function alignSharedCredentialRefs(
   dbClient: Pick<Db, "select">,
   companyId: string,
-  credentialRefs: McpConnectionCredentialRef[],
-  credentialSecretRefs: ToolCredentialSecretRef[],
-): Promise<ToolCredentialSecretRef[]> {
-  const covered = new Set(credentialSecretRefs.map((ref) => ref.configPath));
-  const candidates = credentialRefs.filter((ref) =>
-    (ref.placement === "header" || ref.placement === "url") && !covered.has(connectionCredentialConfigPath(ref)));
-  if (candidates.length === 0) return credentialSecretRefs;
+  refs: SharedCredentialRefs,
+  chosen: keyof SharedCredentialRefs,
+): Promise<SharedCredentialRefs> {
+  const placed = refs.credentialRefs.filter((ref) => ref.placement === "header" || ref.placement === "url");
+  if (placed.length === 0) return refs;
   const companyScoped = new Set((await dbClient
     .select({ id: companySecrets.id })
     .from(companySecrets)
     .where(and(
       eq(companySecrets.companyId, companyId),
       eq(companySecrets.scope, "company"),
-      inArray(companySecrets.id, [...new Set(candidates.map((ref) => ref.secretId))]),
+      inArray(companySecrets.id, [...new Set([...placed, ...refs.credentialSecretRefs].map((ref) => ref.secretId))]),
     ))).map((row) => row.id));
-  const filled = [...credentialSecretRefs];
-  for (const ref of candidates) {
+  const credentialSecretRefs = [...refs.credentialSecretRefs];
+  const credentialRefs = refs.credentialRefs.map((ref) => {
+    if (ref.placement !== "header" && ref.placement !== "url") return ref;
     const configPath = connectionCredentialConfigPath(ref);
-    if (covered.has(configPath) || !companyScoped.has(ref.secretId)) continue;
-    covered.add(configPath);
-    filled.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
-  }
-  return filled;
+    const index = credentialSecretRefs.findIndex((candidate) => candidate.configPath === configPath);
+    const secretRef = credentialSecretRefs[index];
+    if (!secretRef) {
+      if (companyScoped.has(ref.secretId))
+        credentialSecretRefs.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
+      return ref;
+    }
+    if (secretRef.secretId === ref.secretId) return ref;
+    if (chosen === "credentialSecretRefs")
+      return companyScoped.has(secretRef.secretId)
+        ? { ...ref, secretId: secretRef.secretId, version: secretRef.versionSelector ?? "latest" }
+        : ref;
+    if (companyScoped.has(ref.secretId))
+      credentialSecretRefs[index] = { ...secretRef, secretId: ref.secretId, versionSelector: ref.version ?? "latest" };
+    return ref;
+  });
+  return { credentialRefs, credentialSecretRefs };
 }
 
 /**
