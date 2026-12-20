@@ -116,7 +116,7 @@ it("chooses the latest two owned runs before unpacking wide history rows", async
     await db.execute(sql`analyze heartbeat_runs`);
     const queries: { query: string; parameters: unknown[] }[] = [];
     db.$client.options.debug = (_, query, parameters) => {
-      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+      if (query.startsWith("select ") && query.includes("select matched_runs.run_id")) {
         queries.push({ query, parameters: [...parameters] });
       }
     };
@@ -219,7 +219,7 @@ it("checks chat ownership on the distinct activity candidates, not every agent's
     await db.execute(sql`analyze activity_log`);
     const queries: { query: string; parameters: unknown[] }[] = [];
     db.$client.options.debug = (_, query, parameters) => {
-      if (query.startsWith("select ") && query.includes("from heartbeat_run_events e")) {
+      if (query.startsWith("select ") && query.includes("select matched_runs.run_id")) {
         queries.push({ query, parameters: [...parameters] });
       }
     };

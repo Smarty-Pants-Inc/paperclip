@@ -502,6 +502,8 @@ export interface PersistedHarnessSession {
   pendingRuntimeRequests?: HarnessRuntimeRequest[];
   goal?: HarnessThreadGoal | null;
   lineage?: HarnessThreadLineageEntry[];
+  /** Owning root turn id per known descendant thread, preserved across recovery. */
+  descendantOwnerTurns?: Record<string, string>;
   lastSourceSequence?: number;
   /**
    * Set by recovery, never saved by a driver: the transcript's highest source

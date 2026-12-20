@@ -2405,11 +2405,12 @@ export async function claimNativeRestartRecoveries(input: {
       // review run for the same pending card owns nothing.
       const recoveringOwnRetry = row.run.status === "failed" && row.coordinator.phase === "retryable_failure"
         && row.coordinator.resultId === null && row.issueExecutionRunId === row.run.id;
+      const taskClosed = ["done", "cancelled"].includes(row.issueStatus);
       const ownsTask = row.issueAssigneeAgentId === row.run.agentId
-        || await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
+        || !taskClosed && await getNativeReviewAssignment(tx as unknown as Db, { companyId: row.run.companyId, issueId: issue.id,
           agentId: row.run.agentId, contextSnapshot: row.run.contextSnapshot,
           actingRunId: row.run.id, issueExecutionRunId: row.issueExecutionRunId, recoveringOwnRetry }) !== null;
-      const ownershipChanged = !ownsTask || ["done", "cancelled"].includes(row.issueStatus);
+      const ownershipChanged = !ownsTask || taskClosed;
       if (recoveringOwnRetry && row.issueAssigneeAgentId !== row.run.agentId && !ownershipChanged && !needsResumptionAdmission
         && !admission.exhausted && !exhaustedRemoteRetry && !interruptionExpired && classification.claimKind !== null
         && !await readNativeSessionResumptionAgent(tx as unknown as Db, { issue, run: row.run, coordinator: row.coordinator })) {

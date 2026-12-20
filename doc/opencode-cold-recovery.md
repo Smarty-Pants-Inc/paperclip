@@ -155,13 +155,12 @@ image in GHCR, or retaining a verified source cache. Deleting both keeps the
 session blocked with its original state intact; an S3 provider-state backup alone
 does not reconstruct legacy image-owned executable code.
 
-Artifact cleanup uses the existing bounded checkpoint and backup expiration
-owners. It requires closed work, settled native ownership, and exact stopped
-remote execution receipts. Backup retirement releases only that backup reference.
-The separate run reference lasts until fenced checkpoint expiration, including
-when an interrupted backup upload is retired while a resume handle still exists.
-A remaining backup or run reference keeps the object. A failed external delete keeps its receipt and reference for a later normal
-expiration attempt. There is no new idle scan or timer.
+Durable backup retention reports candidates without releasing artifact references,
+including those of interrupted uploads. The separate run reference lasts until
+fenced checkpoint expiration. That cleanup requires closed work, settled native
+ownership, and exact stopped remote execution receipts. A remaining backup or run
+reference keeps the object. A failed external artifact delete keeps its receipt
+and reference for a later checkpoint expiration attempt.
 
 Checkpoint expiration checks current resume handles under its existing locks.
 It then fences old generations and atomically replaces the expired header with

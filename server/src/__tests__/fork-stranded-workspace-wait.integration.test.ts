@@ -5,7 +5,7 @@ import * as schema from "@paperclipai/db/schema/index";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
+import { activityLog, agents, agentWakeupRequests, approvals, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns,
   issueApprovals, issueComments, issueRecoveryActions, issues,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { hasCommittedNativeResponseWakeWait } from "../services/native-runtime/native-response-wake-wait.js";
@@ -21,6 +21,8 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../services/lega
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { automaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
+import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
+import { ASSIGNED_WORK_CONTINUED_ACTION, transientRetryWithinTaskCap } from "../services/recovery/task-automatic-attempts.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { toEnvironmentLease } from "../services/environments.js";
@@ -507,7 +509,7 @@ describe("a stranded task waiting for a shared workspace", () => {
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, run.id));
     expect(coordinator).toMatchObject({ phase: "observed", attempt: 0, issueId: f.issueId });
     const budget = await reserveRunBudget(db, f.companyId, run.id, null);
-    await linkAfterScheduling(f, "pending");
+    const approvalId = await linkAfterScheduling(f, "pending");
     let calls = 0;
     expect(await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
       reservationId: budget.id, dispatch: async () => { calls++; } })).toMatchObject({ dispatched: false,
@@ -519,8 +521,50 @@ describe("a stranded task waiting for a shared workspace", () => {
     await occupyAgent(f);
     const work = () => db.select({ agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, parent: heartbeatRuns.retryOfRunId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.issueId, f.issueId), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"])));
-    return { f, run, lease, executionState, ownerId, work, sweep };
+    return { f, run, lease, executionState, ownerId, work, sweep, approvalId };
   }
+
+  it("explains an exhausted withheld workspace review without blaming the reviewer", async () => {
+    const { f, run, lease, sweep, approvalId } = await withheldNativeReviewer(true);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
+      .where(eq(heartbeatRuns.id, run.id));
+    await issueApprovalService(db).unlink(f.issueId, approvalId);
+    await sweep();
+    await sweep();
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    expect(actions).toMatchObject([{ ownerType: "board", cause: "execution_review_participant_recovery", evidence: { latestRunId: run.id } }]);
+    const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+    expect(notices).toHaveLength(1);
+    expect.soft(actions[0].nextAction).toMatch(/workspace/i);
+    expect.soft(notices[0].body).toMatch(/workspace/i);
+    expect(JSON.stringify([actions[0].nextAction, notices[0].body, notices[0].metadata])).not.toMatch(/choose a reviewer|did not finish the review/i);
+  });
+
+  it("keeps the ordinary review notice when only the task cap prevents retry", async () => {
+    const { f, run, lease, sweep, approvalId, work } = await withheldNativeReviewer();
+    expect(run.scheduledRetryAttempt).toBeLessThan(BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS);
+    await db.update(environmentLeases).set({ status: "released", cleanupStatus: "success", releasedAt: new Date() }).where(eq(environmentLeases.id, lease.id));
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || jsonb_build_object('startupPreparationSettledAt', now())` })
+      .where(eq(heartbeatRuns.id, run.id));
+    await issueApprovalService(db).unlink(f.issueId, approvalId);
+    expect(await transientRetryWithinTaskCap(db, f.companyId, f.issueId, new Date())).toBe(true);
+    await db.insert(activityLog).values(Array.from({ length: CONTINUATION_CAP }, () => ({
+      companyId: f.companyId, actorType: "system", actorId: "system", action: ASSIGNED_WORK_CONTINUED_ACTION,
+      entityType: "issue", entityId: f.issueId, details: { outcome: "queued" },
+    })));
+    expect(await transientRetryWithinTaskCap(db, f.companyId, f.issueId, new Date())).toBe(false);
+    await sweep();
+    await sweep();
+    expect(await work()).toEqual([]);
+    const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, f.issueId));
+    const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
+    expect(actions).toMatchObject([{ ownerType: "board", cause: "execution_review_participant_recovery", evidence: { latestRunId: run.id } }]);
+    expect(notices).toHaveLength(1);
+    expect.soft(actions[0].nextAction).toMatch(/choose a reviewer/i);
+    expect.soft(notices[0].body).toMatch(/choose a reviewer/i);
+    expect(JSON.stringify([actions[0].nextAction, notices[0].body, notices[0].metadata])).not.toMatch(/shared workspace/i);
+  });
 
   it("keeps a second selected native refusal bounded when another approval arrives", async () => {
     const first = await withheldNativeReviewer();

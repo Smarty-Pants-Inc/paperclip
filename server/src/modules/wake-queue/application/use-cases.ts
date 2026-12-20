@@ -368,6 +368,15 @@ async function runReleaseDrain(
       workingCandidate = normalized;
     }
 
+    // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
+    // it saved for the next pass: neither promoted nor cancelled.
+    if (await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
+      agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
+      activePauseHold: pauseHold.activePauseHold })) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
@@ -639,7 +648,7 @@ async function runReleaseRecoveryTail(
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
   const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
-  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || Boolean(
+  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || run.automaticRecoveryRefused || operatorStopped || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"
   );
