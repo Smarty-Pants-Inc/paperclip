@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { expect, it } from "vitest";
-import { activityLog, agents, connectionGrantDelegations, connectionGrants, heartbeatRuns, toolConnectionInstalls, toolConnections, toolPolicies } from "@paperclipai/db";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { startEmbeddedPostgresTestDatabase, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "./helpers/embedded-postgres.js";
+import { activityLog, agents, completionContracts, createDb, connectionGrantDelegations, connectionGrants, heartbeatRuns, issues, nativeRunFinalizations, toolApplications, toolConnectionInstalls, toolConnections, toolPolicies } from "@paperclipai/db";
+import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
+import { PaperclipControlPlanePort } from "../services/native-runtime/paperclip-control-plane-port.js";
+import { applyRunnerGoalPrpEvent } from "../services/runner-goals.js";
 import { renderPaperclipWakePrompt, writePaperclipSkillSyncPreference, type PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { canonicalNativeRuntimeContextDigest } from "../vendor/paperclip-runner/index.js";
 import { prepareConnectionInstructionDelivery } from "../services/connection-instructions.js";
@@ -24,8 +28,8 @@ const hash = (s: string) => createHash("sha256").update(s).digest("hex");
 
 describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes in connection availability", () => {
   const harness = createToolGatewayDbHarness();
-  async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: { legacy?: boolean; skill?: boolean; upgrade?: boolean; delegated?: boolean } = {}) {
-    const db = harness.db;
+  type Options = { legacy?: boolean; skill?: boolean; upgrade?: boolean; delegated?: boolean };
+  async function task(mode: "policy" | "grant", options: Options, db = harness.db) {
     const { company, agent, issue, run } = await createRunFixture(db);
     const companyId = company.id, agentId = agent.id, issueId = issue.id, sessionId = randomUUID();
     const config = { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" };
@@ -60,8 +64,8 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       else if (allow) await db.delete(toolPolicies).where(eq(toolPolicies.id, blockId));
       else await db.insert(toolPolicies).values({ id: blockId, companyId, name: "Pause ledger", policyType: "block", priority: 1000, selectors: { connectionId: connection.id } });
     }
-    async function turn(runId: string, versionId: string, taskSession: Record<string, unknown> | null) {
-      const binding = { companyId, agentId, runId: run.id };
+    async function turn(runId: string, versionId: string, taskSession: Record<string, unknown> | null, gatewayRunId = run.id) {
+      const binding = { companyId, agentId, runId: gatewayRunId };
       const context: Record<string, unknown> = { issueId, taskKey: issueId };
       const standing = await gateway.resolveConnectionInstructionsForRun(binding);
       const delivered = await prepareConnectionInstructionDelivery({ resolve: async () => standing, context, config, native: true });
@@ -97,6 +101,10 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       execution.session.driverKind = "pi_rpc";
       return { execution, prepared, standing, apps, context, runtimeConfig };
     }
+    return { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service, run };
+  }
+  async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: Options = {}) {
+    const { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection } = await task(mode, options);
     if (!savedVisible) await visible(false);
     const id = randomUUID();
     const previous = await turn(id, "v1", null);
@@ -125,6 +133,82 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     };
     return { visible, next, edit, companyId, connection, agentId };
   }
+
+  // Publish the task pointer through the control plane after each accepted turn. A later preparation
+  // must read that saved pointer, not the in-memory metadata of the turn before the policy changed.
+  describe("a hidden app across successive checkpoint publications", () => {
+    // Publication writes durable result rows that outlive the gateway harness's per-case cleanup.
+    let store: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+    let db: ReturnType<typeof createDb>;
+    beforeAll(async () => {
+      store = await startEmbeddedPostgresTestDatabase("pi-hidden-source-", { localOnly: true });
+      db = createDb(store.connectionString);
+    }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
+    afterAll(async () => { await db?.$client.end(); await store?.cleanup(); });
+    it.each(["different grant", "edit", "unchanged"])("keeps the first app's evidence when a second disappears: %s", async change => {
+      const { companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service, run } = await task("policy", {}, db);
+      await db.update(toolApplications).set({ name: "First ledger" }).where(eq(toolApplications.id, connection.applicationId));
+      await db.update(toolConnections).set({ name: "First ledger connection" }).where(eq(toolConnections.id, connection.id));
+      const second = await createRemoteMcpToolFixture(db, companyId);
+      await service.updateConnection(second.connection.id, { agentInstructions: { enabled: true, text: "Check the second ledger." } });
+      await service.finishGalleryAppConnection(companyId, second.connection.id, {
+        enabledCatalogEntryIds: [second.catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+      });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      const contractId = randomUUID(), adapterType = "paperclip_runner";
+      const scope = { companyId, agentId, issueId };
+      const contract = { completionContractId: contractId, completionContractSha256: "publication-contract" };
+      await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1", policyVersion: "standalone-v1", risk: "standard",
+        completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
+        canonicalSha256: contract.completionContractSha256, createdByActorType: "system", createdByActorId: "test" });
+      const pointer = () => createHeartbeatRunState(db).getTaskSession(companyId, agentId, adapterType, issueId);
+      async function publish(expected: string[]) {
+        const runId = randomUUID(), sourceInstanceId = randomUUID();
+        const prior = await pointer();
+        await db.insert(heartbeatRuns).values({ ...scope, ...contract, id: runId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
+          nativeSessionId: sessionId, runnerInstanceId: sourceInstanceId, startedAt: new Date(), contextSnapshot: { issueId } });
+        await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+        const current = await turn(runId, "v1", prior, runId);
+        expect([connection.id, second.connection.id].filter(id => current.standing?.text.includes(id))).toEqual(expected);
+        expect(current.prepared.resetTaskSession).toBe(false);
+        if (prior) expect(current.prepared.taskResumeSessionId).toBe(sessionId);
+        await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: current.execution } }).where(eq(heartbeatRuns.id, runId));
+        const identity = { ...scope, runId, sessionId };
+        const owner = { companyId, issueId, runId, authorityRunId: runId, bootId: randomUUID(), generation: 1, leaseOwner: randomUUID() };
+        await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", controllerBootId: owner.bootId,
+          controllerGeneration: 1, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
+        const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId }, current.prepared.configuredModel, current.prepared.sessionConfigMetadata);
+        const port = new PaperclipControlPlanePort(db, { ...identity, ...contract, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() },
+          { taskSessionPublicationOwner: owner, taskSessionPublication: { taskKey: issueId, adapterType, sessionParamsJson } });
+        await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId });
+        await applyRunnerGoalPrpEvent(db, { ...scope, adapterType }, { eventType: "turn.completed", sourceRunId: runId,
+          sourceInstanceId, sourceSeq: 1, payload: { status: "completed" } });
+        await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL, turnId: "turn" });
+        await port.checkpointSession({ backendKind: "runner", identity, sessionId: "provider-thread", providerSessionId: "provider-thread",
+          activeTurnId: null, pendingRuntimeRequests: [], goal: null, semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL });
+        const [published] = await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning();
+        expect(published!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+        expect(await pointer()).toMatchObject({ lastRunId: runId, sessionParamsJson: { sessionId } });
+      }
+      await publish([connection.id, second.connection.id]);
+      await visible(false);
+      await publish([second.connection.id]);
+      if (change === "different grant") await service.addConnectionInstallation(connection.id, { isDefault: true });
+      if (change === "edit") await edit("Use the replacement ledger.");
+      await db.insert(toolPolicies).values({ companyId, policyType: "block", name: "Pause second ledger", selectors: { connectionId: second.connection.id } });
+      await publish([]);
+      await visible(true);
+      const finalId = randomUUID();
+      await db.insert(heartbeatRuns).values({ ...scope, id: finalId, status: "running", runtimeMode: "native", nativeIssueId: issueId, contextSnapshot: { issueId } });
+      const restored = await turn(finalId, "v1", await pointer(), finalId);
+      expect(restored.standing?.text).toContain(connection.id);
+      expect(restored.standing?.text).not.toContain(second.connection.id);
+      expect(restored.prepared.resetTaskSession).toBe(change !== "unchanged");
+      expect(restored.prepared.taskResumeSessionId).toBe(change === "unchanged" ? sessionId : null);
+    });
+  });
 
   for (const mode of ["policy", "grant"] as const) for (const saved of [true, false]) {
     for (const legacy of [true, false]) it(`${mode} ${saved ? "hides" : "restores"} guidance and an app skill on a ${legacy ? "pre-update" : "current"} save with a company skill upgrade`, async () => {
