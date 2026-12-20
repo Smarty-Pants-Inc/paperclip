@@ -58,6 +58,23 @@ async function drain(server: Server, seconds: number) {
   }
   await settleClock(server);
 }
+/**
+ * Advances the server's clock a second at a time until `done` holds, without waiting for the whole server to go quiet:
+ * once the saved messages get their run, that run keeps the server busy (there is no provider here, so it fails and its
+ * recovery runs), and a slower host never sees quiet.
+ */
+async function advanceUntil(server: Server, seconds: number, done: () => Promise<boolean>) {
+  for (let step = 0; step < seconds; step++) {
+    if (await done()) return true;
+    await server.advance(1_000);
+    await delay(50);
+  }
+  for (let poll = 0; poll < 100; poll++) {
+    if (await done()) return true;
+    await delay(200);
+  }
+  return false;
+}
 
 describeDatabase("a refused waiter's handed-back messages over the board's real HTTP routes", () => {
   let home: ReturnType<typeof createIsolatedTestHome>;
@@ -192,17 +209,19 @@ describeDatabase("a refused waiter's handed-back messages over the board's real 
 
       // 5. The board releases the task to in_review (real route; no wake from this move). The workers give one run.
       await server.api("PATCH", `/issues/${task!.id}`, { status: "in_review" });
-      let runs: Awaited<ReturnType<typeof carrying>> = [];
-      for (let pass = 0; pass < 6 && !runs.length; pass++) {
-        await drain(server, 31);
-        runs = await carrying();
-      }
-      await drain(server, 31);
-      runs = await carrying();
+      await advanceUntil(server, 6 * 31, async () => (await receipt())?.run_id != null);
       const after = await receipt();
-      // Delivered once, in the person's order, as the receipt's own run (the run may not succeed: no provider here).
-      expect({ runs: runs.map(run => run.ids), receiptRun: after?.run_id === runs[0]?.id, receipt: after?.status }, await facts())
-        .toEqual({ runs: [ids], receiptRun: true, receipt: expect.not.stringMatching(/^deferred_issue_execution$/) });
+      const runs = await carrying();
+      const fromReceipt = await fixture.$client<{ n: number }[]>`select count(*)::int as n from heartbeat_runs
+        where company_id=${company.id} and wakeup_request_id=${receiptId}`;
+      const [promoted] = after?.run_id ? await fixture.$client<{ status: string; error_code: string | null }[]>`
+        select status, error_code from heartbeat_runs where id=${after.run_id}` : [];
+      // Delivered once, in the person's order, as the receipt's own run (the run may not succeed: no provider here). The
+      // clock advance that waited for it did not fail it (for example by outrunning its controller lease).
+      expect({ runs: runs.map(run => run.ids), receiptRun: after?.run_id === runs[0]?.id, fromReceipt: fromReceipt[0]?.n,
+        receipt: after?.status, promotedFailed: promoted?.status === "failed", promotedError: promoted?.error_code ?? null }, await facts())
+        .toEqual({ runs: [ids], receiptRun: true, fromReceipt: 1, receipt: expect.not.stringMatching(/^deferred_issue_execution$/),
+          promotedFailed: false, promotedError: null });
     } finally { await server.stop(); await fixture.$client.end(); }
   }, 240_000);
 });
