@@ -7,7 +7,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
-  issueComments, issues, issueThreadInteractions, statusDecisions } from "@paperclipai/db";
+  issueComments, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -690,7 +690,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
   });
 
-  it.each(["configuration", "controller loss"])("a cap cannot escape through %s re-preparation", async order => {
+  it.each(["configuration", "configuration at launch", "controller loss"])("a cap cannot escape through %s re-preparation", async order => {
     const { issueId, runId, cap, due, routes, runs } = await pendingCap(order);
     await release(runId);
     if (cap) {
@@ -698,8 +698,18 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId));
       const [current] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), executionStage: "preparing",
         runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }).where(eq(heartbeatRuns.id, cap.id)).returning();
-      if (order === "configuration") {
-        const result = await parkConfigurationSupersession(db, current!);
+      if (order.startsWith("configuration")) {
+        const claim = order === "configuration at launch" ? { leaseOwner: randomUUID(), attempt: 1 } : undefined;
+        if (claim) {
+          await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: randomUUID(),
+            runnerInstanceId: randomUUID(), usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } })
+            .where(eq(heartbeatRuns.id, cap.id));
+          await db.insert(nativeRunFinalizations).values({ ...claim, companyId, issueId, runId: cap.id, phase: "observed" });
+          expect(await parkConfigurationSupersession(db, current!, { beforeRunnerLaunch: true,
+            claim: { ...claim, leaseOwner: randomUUID() } })).toBe("claim_lost");
+          expect((await runs()).find(r => r.id === cap.id)?.resultJson?.startupCancellation).toBeUndefined();
+        }
+        const result = await parkConfigurationSupersession(db, current!, { beforeRunnerLaunch: Boolean(claim), claim });
         if (result === "parked") await requeueConfigurationSupersession(db, current!);
         else {
           expect(result).toBe("cap_withdrawn");
@@ -716,8 +726,10 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       }
       expect.soft((await runs()).filter(r => ["scheduled_retry", "queued", "running"].includes(r.status))).toHaveLength(0);
     }
-    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
-      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+    const [restored] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(restored).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null,
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+    if (cap) expect(await taskInterruptionPresentation(db, restored!)).toMatchObject({ canRetry: true });
   });
 
   it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
@@ -771,8 +783,29 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           expect(retry.accepted).toBe(true);
           await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
         }
+        // A run reading thread history is not proof of delivery, nor may
+        // a relay substitute the board user for the actual author.
+        const original = (await wakes()).find(w => w.payload?.commentId === first ||
+          (w.payload?._paperclipWakeContext as { wakeCommentId?: string })?.wakeCommentId === first ||
+          (route === "chat" && w.idempotencyKey?.startsWith("chat-inbound:")));
         await free();
         await runSaved(task, wanted);
+        if (order === "scheduled" || order === "queued") {
+          const [author] = await db.select().from(issueComments).where(eq(issueComments.id, first));
+          const actor = route === "email" ? { requestedByActorType: "system", requestedByActorId: "agentmail" }
+            : route === "plugin-peer" || route === "agent" ? { requestedByActorType: "agent", requestedByActorId: author!.authorAgentId }
+            : { requestedByActorType: "user", requestedByActorId: userId };
+          expect(original).toMatchObject({ companyId, agentId: worker, ...actor });
+          const [delivered] = (await runs()).filter(r => r.status === "succeeded" && r.contextSnapshot?.wakeCommentId === first);
+          // The POST can also wake via supersession. Its second receipt
+          // must name the very same successful consumer, never the cap.
+          const receipts = await wakes();
+          const saved = receipts.find(w => w.id === original!.id);
+          expect(saved).toMatchObject({ ...actor, companyId, agentId: worker, runId: delivered!.id });
+          expect(route === "board" ? ["completed", "coalesced"] : ["completed"]).toContain(saved!.status);
+          expect(receipts.find(w => w.id === delivered!.wakeupRequestId)).toMatchObject({ companyId, agentId: worker,
+            runId: delivered!.id, status: "completed" });
+        }
       } finally { await routes.close(); }
     });
   });
