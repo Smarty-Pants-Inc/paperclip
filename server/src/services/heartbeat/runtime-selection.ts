@@ -1368,13 +1368,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           companyId: agent.companyId, agentId: agent.id, issueId: issueRef.id, runId: run.id,
           remoteCwd: executionTarget.remoteCwd, leaseId: executionTarget.leaseId });
       }
-      const resumeSource = previousNativeRun && workspaceRebind ? { ...previousNativeRun, workspaceRebind } : previousNativeRun;
       const nativeExecutionWithCheckpoint = buildNativeExecutionWithCheckpoint({
         vetoPiPromptComposition,
         allowPiSkillVersionChange,
         allowPiInstructionChange,
         allowPiConnectionNotice,
-        previousRun: resumeSource,
+        previousRun: previousNativeRun,
+        workspaceRebind,
         normalizedSessionId: nativeSessionId,
         executionTargetKind: executionTarget?.kind ?? "local",
         assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,
@@ -1406,7 +1406,8 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
           allowPiSkillVersionChange,
           allowPiInstructionChange,
           allowPiConnectionNotice,
-          previousRun: resumeSource,
+          previousRun: previousNativeRun,
+          workspaceRebind,
           normalizedSessionId: nativeSessionId,
           executionTargetKind: executionTarget?.kind ?? "local",
           assignedRemoteRoot: executionTarget?.kind === "remote" ? executionTarget.remoteCwd : null,

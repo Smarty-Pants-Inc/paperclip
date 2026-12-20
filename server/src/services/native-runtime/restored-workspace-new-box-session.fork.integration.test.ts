@@ -215,8 +215,18 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       await db.update(workspaceOperations).set({ metadata: save!.metadata }).where(eq(workspaceOperations.id, op));
       expect(await readMove()).toEqual(workspaceRebind);
     }
+    const initial = (await workspace(reserved.id)).metadata!;
+    const changeWriter = async (changed: boolean) => {
+      await db.update(executionWorkspaces).set({ metadata: changed
+        ? sql`jsonb_set(metadata, '{remoteWorkspace,writerRunId}', to_jsonb(${randomUUID()}::text))` : initial })
+        .where(eq(executionWorkspaces.id, reserved.id));
+    };
+    await changeWriter(true);
+    await expect(readMove()).rejects.toMatchObject({ reason: "workspace_rebind_unproven" });
+    await changeWriter(false);
+    expect(await readMove()).toEqual(workspaceRebind);
     const built = buildNativeExecutionWithCheckpoint({
-      previousRun: { ...selected!, workspaceRebind },
+      previousRun: selected!, workspaceRebind,
       normalizedSessionId: sessionId,
       executionTargetKind: "remote",
       assignedRemoteRoot: prepared.remoteRoot,
@@ -262,6 +272,9 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(await restore(restoredRoot)).toBe(true);
     const rebind = (dir: string, proof = move) => prepareNativeWorkspaceRebind({ db, root: path.dirname(dir), execution: built.execution, runnerInstanceId, move: proof });
     await expect(rebind(restoredRoot, { ...move, manifestDigest: "0".repeat(64) })).rejects.toMatchObject({ code: "native_checkpoint_resume_refused" });
+    await changeWriter(true);
+    await expect(rebind(restoredRoot)).rejects.toMatchObject({ reason: "workspace_rebind_unproven" });
+    await changeWriter(false);
     expect(await fs.readdir(restoredRoot)).toEqual(["current"]);
     expect(await fs.readFile(path.join(restoredRoot, "current/manifest.json"))).toEqual(original);
     await fs.mkdir(path.join(restoredRoot, "previous"));

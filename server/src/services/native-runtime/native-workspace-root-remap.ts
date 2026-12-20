@@ -60,11 +60,12 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
       and s.id::text = o.metadata->>'snapshotId' and s.status = 'committed'
     join environment_leases l on l.company_id = r.company_id and l.heartbeat_run_id = r.id
       and l.id::text = o.metadata#>>'{exportCleanup,leaseId}' and l.provider_lease_id = o.metadata#>>'{exportCleanup,providerLeaseId}'
-    where r.company_id = ${companyId} and r.agent_id = ${agentId} and r.native_issue_id = ${issueId}
+    where r.company_id = ${companyId} and r.agent_id = ${agentId}
       and o.status = 'succeeded' and o.issue_id = ${issueId} and (
-        (r.id = ${previousRun.id} and o.phase = 'remote_workspace_snapshot' and o.metadata->>'boundary' = 'final'
+        (r.id = ${previousRun.id} and r.native_issue_id = ${issueId} and o.phase = 'remote_workspace_snapshot' and o.metadata->>'boundary' = 'final'
           and r.runner_profile_json->'sessionCheckpoint' = ${JSON.stringify(checkpoint)}::jsonb)
-        or (r.id = ${runId} and o.phase = 'remote_workspace_restore' and l.id = ${input.leaseId} and l.status = 'active'))
+        or (r.id = ${runId} and r.issue_id = ${issueId} and (r.native_issue_id is null or r.native_issue_id = ${issueId})
+          and o.phase = 'remote_workspace_restore' and l.id = ${input.leaseId} and l.status = 'active'))
     limit 3`);
   const source = rows.find(row => row.run === previousRun.id), target = rows.find(row => row.run === runId);
   if (rows.length !== 2 || !source || !target || source.workspace !== target.workspace || source.snapshot !== target.snapshot ||

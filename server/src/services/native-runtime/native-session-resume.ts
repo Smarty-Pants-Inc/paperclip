@@ -949,6 +949,7 @@ function sameWorkspaceScope(input: {
 export function buildNativeExecutionWithCheckpoint(input: {
   previousRun:
     Parameters<typeof rebindNativeSessionCheckpoint>[0]["previousRun"] | null;
+  workspaceRebind?: NativeWorkspaceRebind | null;
   normalizedSessionId: string;
   executionTargetKind?: NativeToolExecutionTargetKind;
   /** The Runner's own working directory for this run; absent when the caller cannot name it. */
@@ -992,6 +993,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
       const retainedCheckpoint = rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: retainedFormat,
+        workspaceRebind: input.workspaceRebind,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1011,6 +1013,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     ? rebindNativeSessionCheckpoint({
         previousRun: input.previousRun,
         currentExecution: execution,
+        workspaceRebind: input.workspaceRebind,
         vetoPiPromptComposition: input.vetoPiPromptComposition,
         executionTargetKind: input.executionTargetKind,
         assignedRemoteRoot: input.assignedRemoteRoot,
@@ -1035,7 +1038,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
     warnNativeCheckpointNotAccepted("fresh_execution", execution.binding.runId,
       input.previousRun?.nativeSessionId, "accepted", input.previousRun ? "rejected" : "missing");
   } catch { /* measuring only */ }
-  if (input.previousRun?.workspaceRebind) unprovenWorkspaceMove();
+  if (input.workspaceRebind) unprovenWorkspaceMove();
   // No bootstrap fallback for this delivery. The executor settles the missing rebind as a
   // permanent checkpoint refusal under its lease, before it dispatches to the provider.
   if (input.keptPiCrash !== undefined) return { execution, checkpoint: null, normalizedSessionId: input.normalizedSessionId };
@@ -1233,8 +1236,8 @@ export function rebindNativeSessionCheckpoint(input: {
     errorCode?: string | null;
     supersededByFreshContinuation?: boolean;
     runnerProfileJson: unknown;
-    workspaceRebind?: NativeWorkspaceRebind | null;
   };
+  workspaceRebind?: NativeWorkspaceRebind | null;
   currentExecution: NativeExecutionInput;
   executionTargetKind?: NativeToolExecutionTargetKind;
   /** The Runner's own working directory for this run; absent when the caller cannot name it. */
@@ -1428,9 +1431,9 @@ export function rebindNativeSessionCheckpoint(input: {
     rawGoal !== undefined &&
     record(rawGoal).status !== "complete";
   // The Runner's two paths, not the controller cwd. A move must belong to this
-  // exact pair of runs; it cannot authorize a provider/session change.
+  // source and destination; it cannot authorize a provider/session change.
   const savedRoot = rawCheckpoint.workingDirectory, assignedRoot = input.assignedRemoteRoot;
-  const move = input.previousRun.workspaceRebind;
+  const move = input.workspaceRebind;
   if (move && (move.companyId !== current.binding.companyId || move.agentId !== current.binding.agentId ||
       move.issueId !== current.binding.issueId || move.runId !== current.binding.runId ||
       move.sourceRunId !== input.previousRun.id || move.workspaceId !== current.binding.executionWorkspaceId ||
