@@ -484,6 +484,7 @@ import {
   nativeManualAdmissionHoldMatches,
   nativeManualAdmissionOwnerColumns,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
+  NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE,
   NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
 } from "./native-runner-ownership.js";
 import {
@@ -11517,6 +11518,7 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "runner_remote_provider_artifact_incompatible" ||
     sourceFailureCode === "runner_remote_provider_verification_unavailable" && !options.freshBootstrap ||
     sourceFailureCode === "native_provider_terminal_failed" ||
+    sourceFailureCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE ||
     sourceFailureCode === "native_provider_output_without_result" ||
     sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE ||
     sourceFailureCode === NATIVE_PROVIDER_SIDE_EFFECT_PENDING ||
@@ -11567,11 +11569,12 @@ export function nativeUnansweredRunnerReplacementDisposition(
 }
 
 export function nativeSessionRecoveryProjection(input: {
-  phase: "retryable_failure" | "terminal_failure";
+  phase: "observed" | "retryable_failure" | "terminal_failure" | "quarantined";
   failureCode: string;
   agentId: string;
 }) {
   const exhausted = input.phase === "terminal_failure";
+  const boardOwned = input.phase === "terminal_failure" || input.phase === "quarantined";
   return {
     exhausted,
     issueStatus:
@@ -11579,13 +11582,13 @@ export function nativeSessionRecoveryProjection(input: {
       input.failureCode !== NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT
         ? ("blocked" as const)
         : null,
-    recoveryOwner: exhausted
+    recoveryOwner: boardOwned
       ? { kind: "board" as const }
       : { kind: "agent" as const, agentId: input.agentId },
-    recoveryActionOwnerType: exhausted
+    recoveryActionOwnerType: boardOwned
       ? ("board" as const)
       : ("agent" as const),
-    recoveryActionOwnerAgentId: exhausted ? null : input.agentId,
+    recoveryActionOwnerAgentId: boardOwned ? null : input.agentId,
     recoveryActionCause: input.failureCode,
     supersedeOnIdentityChange: true as const,
   };
@@ -11598,6 +11601,8 @@ export function nativeSessionRecoveryProjection(input: {
  * the board offers Retry (a new run with a fresh provider session). A start the
  * Runner proved never dispatched is not classified and still retries.
  */
+export const NATIVE_RUNNER_EXIT_UNVERIFIED_ACTION =
+  "The Pi runner's exit could not be verified after the monitor was lost. The sandbox is quarantined with a stop-only request and no result is final. Verify the runner's exit or record its stop confirmation before deciding whether to retry or replace the run.";
 export const NATIVE_PROVIDER_SESSION_CLOSED = "native_provider_session_closed";
 export const NATIVE_PROVIDER_SESSION_CLOSED_ACTION =
   "The provider session closed after a turn start that may have reached the provider, and this run cannot reopen it. Retry starts a new run with a fresh provider conversation and the saved task context.";
@@ -11640,6 +11645,15 @@ function runnerExitBeforeSessionOpenMessage(error: unknown, depth = 0): boolean 
 
 export function nativeRunnerExitedBeforeSessionOpen(error: unknown): boolean {
   return nativeRunnerExitConfirmed(error) && runnerExitBeforeSessionOpenMessage(error);
+}
+
+/** The monitor lost the Boat command answer after turn.start and no runner exit evidence exists. */
+function nativeRunnerMonitorLossUnconfirmed(error: unknown): boolean {
+  return error instanceof NativeProviderTerminalFailure
+    && error.providerCode === "notification_transport_failed"
+    && !nativeRunnerExitConfirmed(error)
+    && /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)
+    && /Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\./.test(error.message);
 }
 
 export function nativeRecoveryCommandUnanswered(error: unknown, depth = 0): boolean {
@@ -11787,6 +11801,7 @@ function classifyNativeSessionFailure(
   | "native_provider_approval_required"
   | "native_provider_usage_limit"
   | typeof NATIVE_PROVIDER_SESSION_CLOSED
+  | typeof NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE
   | typeof NATIVE_PROVIDER_STARTUP_REJECTED
   | typeof NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
   | typeof NATIVE_HARNESS_STATE_MISMATCH
@@ -11882,6 +11897,8 @@ function classifyNativeSessionFailure(
     if (error.providerCode === "notification_transport_failed"
       && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
       return "native_runner_process_exited";
+    if (nativeRunnerMonitorLossUnconfirmed(error))
+      return NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE;
     if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
   }
@@ -17490,9 +17507,14 @@ async function executePaperclipNativeSessionAttempt(
     }
     const protocolIntegrityFailure =
       error instanceof NativeSessionProtocolIntegrityError ? error : null;
+    const classifiedFailure = nativeSessionFailureSourceCode(error);
     const ownershipUnverified =
-      nativeSessionFailureSourceCode(error) ===
-      NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT;
+      classifiedFailure === NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT;
+    // The monitor was lost after turn/start and the transport named its runner
+    // exit unconfirmed. Only proven exit or a person's repair decision may end it.
+    const quarantinedRunnerExit =
+      classifiedFailure === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE;
+    const keepRunNonTerminal = ownershipUnverified || quarantinedRunnerExit;
     const attemptFailureStep = async (operation: () => unknown) => {
       try {
         await operation();
@@ -17788,12 +17810,14 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
-      const phase =
-        recoveryEvidence.recoveryMode === "ambiguous_state"
+      const phase = quarantinedRunnerExit
+        ? ("quarantined" as const)
+        : recoveryEvidence.recoveryMode === "ambiguous_state"
           ? ("terminal_failure" as const)
           : disposition.phase;
-      const failureCode =
-        recoveryEvidence.recoveryMode === "ambiguous_state"
+      const failureCode = quarantinedRunnerExit
+        ? NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE
+        : recoveryEvidence.recoveryMode === "ambiguous_state"
           ? sourceFailureCode
           : disposition.failureCode;
       const providerRefusedResume = deadlineArmed && sourceFailureCode === NATIVE_PROVIDER_STATE_INCOMPATIBLE && !input.restartRecovery
@@ -17843,7 +17867,7 @@ async function executePaperclipNativeSessionAttempt(
           : null;
       const providerCooldownAt = startupRetry?.providerCooldownAt ?? null;
       const nextAttemptAt =
-        recoveryEvidence.recoveryMode === "ambiguous_state"
+        quarantinedRunnerExit || recoveryEvidence.recoveryMode === "ambiguous_state"
           ? null
           : startupRetry
             ? startupRetry.nextAttemptAt
@@ -17968,7 +17992,7 @@ async function executePaperclipNativeSessionAttempt(
           .for("update");
         const unusedTerminal = !!recoveryEvidence.unclaimedBootstrap && phase === "terminal_failure"
           && !runBeforeWrite?.costAccountedAt;
-        const executionStatusDeliveryId = ownershipUnverified ? null : randomUUID();
+        const executionStatusDeliveryId = keepRunNonTerminal ? null : randomUUID();
         // Check the lease on the running version: an untouched lapsed local
         // lease can still settle, but its predicate stops matching once we write.
         const writableFailureOwner = and(preResultFailureOwner, nativeExecutionLeaseHeldCondition({
@@ -18007,7 +18031,9 @@ async function executePaperclipNativeSessionAttempt(
                 : sql`'{}'::jsonb`}`,
             errorCode: ownershipUnverified
               ? NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE
-              : sourceFailureCode,
+              : quarantinedRunnerExit
+                ? NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE
+                : sourceFailureCode,
             updatedAt: now,
           })
           .where(and(boundFailureRun, eq(heartbeatRuns.status, "running"),
@@ -18049,7 +18075,9 @@ async function executePaperclipNativeSessionAttempt(
             eq(heartbeatRuns.status, "failed"), eq(heartbeatRuns.executionStatusDeliveryId, executionStatusDeliveryId),
           ) : and(
             eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.nativePhase, phase),
-            eq(heartbeatRuns.nativePhaseUpdatedAt, now), eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE),
+            eq(heartbeatRuns.nativePhaseUpdatedAt, now),
+            eq(heartbeatRuns.errorCode, ownershipUnverified
+              ? NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE : NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE),
             eq(heartbeatRuns.error, message),
           ),
         );
@@ -18060,7 +18088,8 @@ async function executePaperclipNativeSessionAttempt(
             leaseOwner: null,
             leaseExpiresAt: null,
             recoveryState:
-              phase === "retryable_failure" ? "resuming_session" : "blocked",
+              phase === "retryable_failure" ? "resuming_session"
+                : quarantinedRunnerExit ? "quarantined" : "blocked",
             failureCode,
             failureDetail: outputRedactor.redact({
               message,
@@ -18091,6 +18120,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(input.runnerExecutionTarget?.kind === "remote" && nativeRunnerExitedBeforeSessionOpen(error)
                 ? { runnerExitedBeforeSessionOpen: true } : {}),
               ...(adoptedRunnerUnanswered ? { adoptedRunnerUnanswered: true } : {}),
+              ...(quarantinedRunnerExit ? { runnerExitUnverified: true, custodyQuarantine: "stop_only" } : {}),
               ...(providerCooldownAt ? { providerCooldownAt: providerCooldownAt.toISOString() } : {}),
               ...(providerLimit?.plan.resetAt ? { providerLimitResetAt: providerLimit.plan.resetAt.toISOString() } : {}),
               recoveryOwner: recoveryProjection.recoveryOwner,
@@ -18139,6 +18169,8 @@ async function executePaperclipNativeSessionAttempt(
                     ? NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION
                   : sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
                     ? NATIVE_PROVIDER_PROCESS_CRASHED_ACTION
+                  : quarantinedRunnerExit
+                    ? NATIVE_RUNNER_EXIT_UNVERIFIED_ACTION
                     : recoveryEvidence.recoveryMode === "ambiguous_state"
                       ? "Inspect the original provider failure and durable events; state is ambiguous and a replacement provider session is forbidden."
                       : integrityFailure
@@ -18210,10 +18242,10 @@ async function executePaperclipNativeSessionAttempt(
         await notifyExecutionRunWork(tx, { companyId, runId });
         await notifyNativeFinalizationWork(tx, input.execution.binding);
         if (unusedTerminal) await notifyDeliveryWork(tx, DELIVERY_QUEUES.accounting, companyId);
-        if (!ownershipUnverified) await notifyExternalAgentSettlement(tx, input.execution.binding);
-        if (!ownershipUnverified) await notifyInstructionCollection(tx, { companyId, runId });
-        if (!ownershipUnverified) await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
-        if (!ownershipUnverified) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
+        if (!keepRunNonTerminal) await notifyExternalAgentSettlement(tx, input.execution.binding);
+        if (!keepRunNonTerminal) await notifyInstructionCollection(tx, { companyId, runId });
+        if (!keepRunNonTerminal) await notifyCancelledWorkspacePreservation(tx, { companyId, runId });
+        if (!keepRunNonTerminal) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId, issueId });
         if (configurationTurnTimedOut) {
           // The stock timeout ended provider work; don't interrupt or retry the obsolete admission.
           await recordHeldNativeTurnClose(tx as unknown as Db, input.execution.binding);
@@ -18222,11 +18254,13 @@ async function executePaperclipNativeSessionAttempt(
             message: "This answer reached the native turn time limit. Saved configuration will apply to the next message.",
             payload: { reason: "configuration_retire_turn_timeout", turnTimeoutMs: input.turnTimeoutMs } });
         }
-        if (exhausted && !ownershipUnverified && !updated.resultId) {
+        if (exhausted && !keepRunNonTerminal && !updated.resultId) {
           updatedRun = await preserveNativeFailedWorkspace(tx as unknown as Db, updatedRun) ?? updatedRun;
+        }
+        if ((exhausted || quarantinedRunnerExit) && !ownershipUnverified && !updated.resultId) {
           const target = input.runnerExecutionTarget, providerLeaseId = sandboxProviderLeaseId(target);
           // The retained Runner's authority can still name the workspace, not the successor's database lease.
-          if (phase === "terminal_failure" && input.execution.provider.kind === "pi_rpc" && target?.kind === "remote" &&
+          if ((phase === "terminal_failure" || quarantinedRunnerExit) && input.execution.provider.kind === "pi_rpc" && target?.kind === "remote" &&
             target.transport === "sandbox" && target.leaseId && providerLeaseId && error instanceof NativeProviderTerminalFailure &&
             error.providerCode === "notification_transport_failed" &&
             /^Notification transport failed closed: runner_process_termination_unconfirmed:/.test(error.message)) {
@@ -18249,7 +18283,7 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const resumeRefusedSuccessor = !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const resumeRefusedSuccessor = !keepRunNonTerminal && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
           && !findNativeCheckpointResumeRefusal(error)
@@ -18277,7 +18311,7 @@ async function executePaperclipNativeSessionAttempt(
           }
         }
         if (
-          !ownershipUnverified &&
+          !keepRunNonTerminal &&
           stillOwnsTask &&
           phase === "terminal_failure"
         ) {
@@ -18335,6 +18369,7 @@ async function executePaperclipNativeSessionAttempt(
             ...(pluginTaskError ? { pluginTaskError } : {}),
             recoveryDisposition: failureCode,
             recoveryMode: recoveryEvidence.recoveryMode,
+            ...(quarantinedRunnerExit ? { custodyQuarantine: "stop_only", runnerExitUnverified: true } : {}),
             providerSessionEstablished:
               recoveryEvidence.providerSessionEstablished,
             ...(providerCooldownAt ? { providerCooldownAt: providerCooldownAt.toISOString() } : {}),
@@ -18387,6 +18422,8 @@ async function executePaperclipNativeSessionAttempt(
                 ? NATIVE_PROVIDER_SIDE_EFFECT_PENDING_ACTION
               : sourceFailureCode === NATIVE_PROVIDER_PROCESS_CRASHED
                 ? NATIVE_PROVIDER_PROCESS_CRASHED_ACTION
+              : quarantinedRunnerExit
+                ? NATIVE_RUNNER_EXIT_UNVERIFIED_ACTION
                 : recoveryEvidence.recoveryMode === "ambiguous_state"
                   ? "Inspect the original provider failure and explicitly resolve the ambiguous session state; do not open a replacement provider session."
                   : integrityFailure
@@ -18419,7 +18456,7 @@ async function executePaperclipNativeSessionAttempt(
           // A refused settlement on a live run grants no teardown authority.
           await boundedExecutionCleanup(async () => {
             await stoppedLeaseRenewal;
-            if (failure === noFailureSettlement && !ownershipUnverified && warmSessionId !== null &&
+            if (failure === noFailureSettlement && !keepRunNonTerminal && warmSessionId !== null &&
                 lifecyclePolicy.mode === "warm" && !nativeRunsDetachingForRestart.has(runId)) {
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
@@ -18469,7 +18506,7 @@ async function executePaperclipNativeSessionAttempt(
           // skips the cleanup that would release it, and a busy owner is never closed
           // (no idle timer, every close road skips it), so its backup is never written.
           await boundedExecutionCleanup(async () => {
-            if (!ownershipUnverified && warmSessionId !== null && lifecyclePolicy.mode === "warm"
+            if (!keepRunNonTerminal && warmSessionId !== null && lifecyclePolicy.mode === "warm"
                 && !nativeRunsDetachingForRestart.has(runId)) {
               await releaseWarmNativeSession(warmSessionId, warmSessionOwnerToken, lifecyclePolicy.idleTimeoutMs, true);
             }
@@ -18510,7 +18547,7 @@ async function executePaperclipNativeSessionAttempt(
           );
         }
         if (
-          !ownershipUnverified &&
+          !keepRunNonTerminal &&
           warmSessionId !== null &&
           lifecyclePolicy.mode === "warm"
         ) {
@@ -18532,7 +18569,8 @@ async function executePaperclipNativeSessionAttempt(
     } finally {
       // Neither a refused settlement nor a secondary error can authorize
       // heartbeat to release the retained process or its task ownership.
-      if (ownershipUnverified) throw new NativeRunnerOwnershipUnverifiedError();
+      if (keepRunNonTerminal) throw new NativeRunnerOwnershipUnverifiedError(
+        quarantinedRunnerExit ? "runner_exit_unverified" : "adopted_runner_authentication_timeout");
       if (protocolIntegrityFailure !== null) throw protocolIntegrityFailure;
     }
   } finally {

@@ -111,6 +111,7 @@ import { parseObject } from "../../adapters/utils.js";
 import {
   isNativeRunnerOwnershipHeld,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
+  NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE,
 } from "../native-runtime/native-runner-ownership.js";
 import { performance } from "node:perf_hooks";
 import { buildProcessLossDiagnostic } from "../process-loss-diagnostics.js";
@@ -2320,7 +2321,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         | "live_process_identifier"
         | "observed_owner_unverified"
         | "adopted_runner_authentication_timeout"
-        | "native_chat_workspace_scope_mismatch";
+        | "native_chat_workspace_scope_mismatch"
+        | "runner_exit_unverified";
       processPidAlive?: boolean;
       processGroupAlive?: boolean;
       /**
@@ -2334,6 +2336,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     const durableOwnershipHold =
       evidence.reason === "adopted_runner_authentication_timeout" ||
       evidence.reason === "native_chat_workspace_scope_mismatch";
+    if (
+      evidence.reason === "runner_exit_unverified" &&
+      run.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE &&
+      run.nativePhase === "quarantined"
+    )
+      return run;
     if (
       run.errorCode === NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE &&
       run.error === NATIVE_OWNERSHIP_UNVERIFIED_MESSAGE &&

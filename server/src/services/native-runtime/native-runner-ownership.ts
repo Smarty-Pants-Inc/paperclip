@@ -112,6 +112,8 @@ export async function nativePendingResumeHoldsExecution(db: Db, scope: { company
 
 export const NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE =
   "native_execution_ownership_unverified";
+export const NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE =
+  "native_runner_exit_unverified";
 export const NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT =
   "native_adopted_runner_authentication_timeout";
 
@@ -120,7 +122,8 @@ export class NativeRunnerOwnershipUnverifiedError extends Error {
   constructor(
     readonly reason:
       | "adopted_runner_authentication_timeout"
-      | "native_chat_workspace_scope_mismatch" = "adopted_runner_authentication_timeout",
+      | "native_chat_workspace_scope_mismatch"
+      | "runner_exit_unverified" = "adopted_runner_authentication_timeout",
   ) {
     super(NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE);
     this.name = "NativeRunnerOwnershipUnverifiedError";
@@ -138,6 +141,8 @@ export function isNativeRunnerOwnershipHeld(run: {
     run.status === "running" &&
     ((run.errorCode === NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE &&
       run.nativePhase === "terminal_failure") ||
+      (run.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE &&
+        run.nativePhase === "quarantined") ||
       run.errorCode === NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT)
   );
 }
@@ -150,6 +155,8 @@ export function nativeRunnerOwnershipNotHeldCondition() {
     and (
       (${heartbeatRuns.errorCode} = ${NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE}
         and ${heartbeatRuns.nativePhase} = 'terminal_failure')
+      or (${heartbeatRuns.errorCode} = ${NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE}
+        and ${heartbeatRuns.nativePhase} = 'quarantined')
       or ${heartbeatRuns.errorCode} = ${NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT}
     ), false
   )`;
