@@ -18,7 +18,7 @@ import {
 } from "./native-speed-budgets.js";
 import { noteRunStartupStep } from "../run-startup-stage.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
-import { readProviderPackFailure } from "./provider-pack-compatibility.js";
+import { normalizeProviderPackCheck, readProviderPackFailure } from "./provider-pack-compatibility.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
@@ -265,7 +265,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
 
 export function nativeRunFailureCheck(error: unknown): string | undefined {
   const check = (error as { failureCheck?: unknown } | null)?.failureCheck;
-  return typeof check === "string" && /^[A-Za-z0-9_.:,@/-]{1,120}$/.test(check) ? check : undefined;
+  return check === undefined ? undefined : normalizeProviderPackCheck(check);
 }
 
 function finiteMs(value: number): number {

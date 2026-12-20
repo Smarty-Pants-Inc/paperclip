@@ -80,7 +80,7 @@ describe("native runner performance trace", () => {
     await expect(trace.measure("provider_pack.verify",async()=>{throw Object.assign(new Error("x"),{failureCheck:"has space"});})).rejects.toThrow("x");
     await trace.finish("ok");
     expect(events.find(event=>event.span==="provider_pack.compatibility")).toMatchObject({outcome:"failed",target:"image",check:"contract_digest"});
-    expect(events.find(event=>event.span==="provider_pack.verify")).not.toHaveProperty("check");
+    expect(events.find(event=>event.span==="provider_pack.verify")).toMatchObject({outcome:"failed",check:"unknown"});
   });
   it("projects a full durable diagnostic batch without waiting on duplicate run-log writes", async () => {
     const {traceContext, spans}=createRecordingTraceContext();

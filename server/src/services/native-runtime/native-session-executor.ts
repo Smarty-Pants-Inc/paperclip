@@ -18923,7 +18923,10 @@ async function executePaperclipNativeSessionAttempt(
         const preResultFailureOwner = and(failureCoordinatorOwner, isNull(nativeRunFinalizations.resultId));
         // Issue → coordinator → run. Lock only our pre-result coordinator;
         // a current accepted-result owner is diagnosed separately with NOWAIT.
-        const [failureCoordinator] = await tx.select({ phase: nativeRunFinalizations.phase }).from(nativeRunFinalizations)
+        const [failureCoordinator] = await tx.select({
+          phase: nativeRunFinalizations.phase,
+          failureDetail: nativeRunFinalizations.failureDetail,
+        }).from(nativeRunFinalizations)
           .where(preResultFailureOwner).for("update");
         const rejectStaleFailureOwner = (): never => {
           // The remote Runner stays with the next owner; end as a hand-over.
@@ -18969,6 +18972,18 @@ async function executePaperclipNativeSessionAttempt(
           .from(heartbeatRuns)
           .where(boundFailureRun)
           .for("update");
+        const storedPackFailure = (value: unknown): Record<string, unknown> | null => {
+          const container = value && typeof value === "object" && !Array.isArray(value)
+            ? value as Record<string, unknown> : null;
+          const failure = container?.providerPackFailure;
+          return failure && typeof failure === "object" && !Array.isArray(failure)
+            ? failure as Record<string, unknown> : null;
+        };
+        const priorProviderPackFailure = storedPackFailure(runBeforeWrite?.resultJson)
+          ?? storedPackFailure(failureCoordinator?.failureDetail);
+        const resultProviderPackFailure = priorProviderPackFailure ?? providerPackFailure;
+        const coordinatorProviderPackFailure = storedPackFailure(failureCoordinator?.failureDetail)
+          ?? resultProviderPackFailure;
         // A proven exit before reservation must not re-arm the same turn
         // either. Check the reservation under the issue and run locks, not
         // on the executor's initial snapshot (recovery can resume a turn).
@@ -19008,11 +19023,11 @@ async function executePaperclipNativeSessionAttempt(
               costAccountingPending: true,
             } : {}),
             error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError' - 'providerPackFailure')
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
-                ...(providerPackFailure ? { providerPackFailure } : {}),
+                ...(resultProviderPackFailure ? { providerPackFailure: resultProviderPackFailure } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -19088,7 +19103,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(providerCrash ? { providerCrash } : {}),
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
-              ...(providerPackFailure ? { providerPackFailure } : {}),
+              ...(coordinatorProviderPackFailure ? { providerPackFailure: coordinatorProviderPackFailure } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
               originalFailureCode:
                 error instanceof NativeProviderTerminalFailure

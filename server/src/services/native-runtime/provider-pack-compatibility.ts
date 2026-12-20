@@ -31,7 +31,33 @@ export type ProviderPackIdentity = {
 };
 
 const PROVIDER_PACK_DIGEST = /^sha256:[a-f0-9]{64}$/;
-const PROVIDER_PACK_CHECK = /^[A-Za-z0-9_.:,@/-]{1,120}$/;
+const PROVIDER_PACK_ARTIFACTS = [
+  "grokLauncher", "nodeCommand", "productionLock", "opencodeCommand",
+  "opencodeExecutable", "opencodeProxy", "piProxy", "piExecutable", "acpxSidecar",
+] as const;
+const PROVIDER_PACK_PACKAGES = [
+  "acpx", "@agentclientprotocol/claude-agent-acp", "@agentclientprotocol/codex-acp", "opencode-ai",
+] as const;
+const KNOWN_PROVIDER_PACK_CHECKS = new Set<string>([
+  "installation_unprotected", "installation_root", "manifest_missing", "schema",
+  "manifest_digest", "target", "exact_identity", "expected_compatibility_missing",
+  "compatibility_revision", "expected_contract_digest_missing", "contract_digest_missing",
+  "contract_digest", "opencode_pin_missing", "opencode_proxy", "acpx_profile",
+  "opencode_version", "installed_manifest_invalid",
+  "pack_verifier_failed", "pack_verifier_unavailable",
+  "opencode_verifier_failed", "opencode_verifier_unavailable",
+  "manifest_unreadable", "manifest_invalid", "manifest_mismatch:runnerSourceRevision",
+  "dist_digest", "candidate_digest", "node_version", "link_failed", "verification_failed",
+  ...PROVIDER_PACK_ARTIFACTS.map(name => `artifact:${name}`),
+  ...PROVIDER_PACK_ARTIFACTS.filter(name => name !== "piProxy" && name !== "piExecutable")
+    .map(name => `artifact_digest:${name}`),
+  ...PROVIDER_PACK_PACKAGES.map(name => `package_version:${name}`),
+]);
+
+/** Only fixed, known check names enter diagnostics; all others are reported as unknown. */
+export function normalizeProviderPackCheck(value: unknown): string {
+  return typeof value === "string" && KNOWN_PROVIDER_PACK_CHECKS.has(value) ? value : "unknown";
+}
 
 export type ProviderPackFailure = {
   check: string;
@@ -47,9 +73,8 @@ export function readProviderPackFailure(error: unknown): ProviderPackFailure | n
   const value = (error as { providerPackFailure?: unknown } | null)?.providerPackFailure;
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const record = value as Record<string, unknown>;
-  if (typeof record.check !== "string" || !PROVIDER_PACK_CHECK.test(record.check)) return null;
   return {
-    check: record.check,
+    check: normalizeProviderPackCheck(record.check),
     installedDigest: packDigest(record.installedDigest),
     expectedDigest: packDigest(record.expectedDigest),
   };
@@ -60,8 +85,9 @@ export function providerPackIncompatible(
   detail: string,
   identity?: { installedDigest?: unknown; expectedDigest?: unknown },
 ): Error & { failureCheck: string; providerPackFailure: ProviderPackFailure } {
+  const normalizedCheck = normalizeProviderPackCheck(check);
   const providerPackFailure: ProviderPackFailure = {
-    check,
+    check: normalizedCheck,
     installedDigest: packDigest(identity?.installedDigest),
     expectedDigest: packDigest(identity?.expectedDigest),
   };
@@ -69,8 +95,8 @@ export function providerPackIncompatible(
     ? `, installedDigest=${providerPackFailure.installedDigest ?? "unavailable"}, expectedDigest=${providerPackFailure.expectedDigest ?? "unavailable"}`
     : "";
   return Object.assign(
-    new Error(`runner_remote_provider_artifact_incompatible: ${detail} (check=${check}${digests})`),
-    { failureCheck: check, providerPackFailure },
+    new Error(`runner_remote_provider_artifact_incompatible: ${detail} (check=${normalizedCheck}${digests})`),
+    { failureCheck: normalizedCheck, providerPackFailure },
   );
 }
 
@@ -201,7 +227,10 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
     : payload.contractDigest === undefined ? "contract_digest_missing"
     : payload.contractDigest !== expected.payload.contractDigest ? "contract_digest"
     : null;
-  const identity = { installedDigest: actual?.digest, expectedDigest: expected.digest };
+  const identity = {
+    installedDigest: actual?.digest,
+    expectedDigest: pinnedReceipt?.providerPackDigest ?? expected.digest,
+  };
   const incompatible = (check: string, detail: string) =>
     providerPackIncompatible(check, detail, identity);
   if (failed || !actual || !payload || !piRpcOnlyPackPayload(payload) && typeof payload.pins?.opencode !== "string") {

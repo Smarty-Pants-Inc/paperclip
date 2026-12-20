@@ -135,12 +135,20 @@ describe("provider pack refusal detail on a failed run", () => {
     await temporary?.cleanup();
   });
 
-  it("records the failed check and both pack digests on the run and a run event", async () => {
-    const installedManifest = buildPackManifest("a", { nodeChar: "1", proxyChar: "2" });
-    const deployedManifest = buildPackManifest("b", { nodeChar: "3", proxyChar: "4" });
+  type PackManifest = ReturnType<typeof buildPackManifest>;
+
+  async function runPackRefusalScenario(input: {
+    title: string;
+    prompt: string;
+    installedManifest: PackManifest;
+    deployedManifest: PackManifest;
+    admittedReceipt?: PackManifest;
+    priorResultProviderPackFailure?: unknown;
+    injectCoordinatorProviderPackFailure?: unknown;
+  }) {
     fixture.bundledPackManifestPath = join(root, "provider-pack.json");
     fixture.bundledRunnerBinary = join(root, "linux-paperclip-runnerd");
-    await writeFile(fixture.bundledPackManifestPath, JSON.stringify(deployedManifest));
+    await writeFile(fixture.bundledPackManifestPath, JSON.stringify(input.deployedManifest));
     const daemon = Buffer.alloc(64);
     daemon.set([0x7f, 0x45, 0x4c, 0x46, 2, 1]);
     daemon.writeUInt16LE(62, 18);
@@ -150,7 +158,7 @@ describe("provider pack refusal detail on a failed run", () => {
     await db.insert(issues).values({
       id: issueId,
       companyId,
-      title: "Attach the remote runner",
+      title: input.title,
       status: "in_progress",
       workMode: "standard",
       assigneeAgentId: agentId,
@@ -171,6 +179,9 @@ describe("provider pack refusal detail on a failed run", () => {
       invocationSource: "automation",
       triggerDetail: "system",
       contextSnapshot: { issueId, wakeCommentId: "original-message" },
+      ...(input.priorResultProviderPackFailure !== undefined
+        ? { resultJson: { providerPackFailure: input.priorResultProviderPackFailure } }
+        : {}),
     }).returning();
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const native = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId });
@@ -186,7 +197,7 @@ describe("provider pack refusal detail on a failed run", () => {
       schema: "paperclip.native-execution-input.v1",
       binding: { companyId, runId, issueId, agentId, executionWorkspaceId: runId },
       provider: { kind: "opencode", model: "test-model" },
-      task: { identifier: issueId, title: issue.title, description: null, prompt: "Attach the remote runner.", workMode: "standard" },
+      task: { identifier: issueId, title: issue.title, description: null, prompt: input.prompt, workMode: "standard" },
       workspace: { cwd: root, repoUrl: null, repoRef: null, branchName: null },
       session: {
         normalizedSessionId: native.normalizedSessionId,
@@ -204,7 +215,31 @@ describe("provider pack refusal detail on a failed run", () => {
       credentialBindings: [],
     };
     await db.update(heartbeatRuns).set({
-      runnerProfileJson: { nativeExecutionInput: execution, sessionCheckpoint: { providerSessionId: "saved-session" } },
+      runnerProfileJson: {
+        nativeExecutionInput: execution,
+        sessionCheckpoint: { providerSessionId: "saved-session" },
+        ...(input.admittedReceipt ? {
+          nativeProviderPackAdmission: {
+            schema: "paperclip.native-provider-pack-admission.v1",
+            stage: "session_admitted",
+            authority: "core_verified_selection",
+            companyId,
+            agentId,
+            runId,
+            sessionId: native.normalizedSessionId,
+            runnerInstanceId: native.runnerInstanceId,
+            runnerEnvironmentLeaseId: environmentLeaseId,
+            providerPackDigest: input.admittedReceipt.digest,
+            opencodeProxySha256: input.admittedReceipt.payload.artifacts.opencodeProxy.sha256,
+            sourceRevision: input.admittedReceipt.payload.runnerSourceRevision,
+          },
+          nativeProviderPackAdmissionState: {
+            schema: "paperclip.native-provider-pack-admission-state.v1",
+            state: "verified",
+            admissionEpoch: randomUUID(),
+          },
+        } : {}),
+      },
     }).where(eq(heartbeatRuns.id, runId));
     const scopedRoot = scopedRunnerdStateRoot(execution);
     await mkdir(join(scopedRoot, "control-plane"), { recursive: true });
@@ -241,10 +276,17 @@ describe("provider pack refusal detail on a failed run", () => {
 
     const remoteCwd = "/workspace";
     const workspacePackRoot = `${remoteCwd}/.paperclip-runtime/paperclip-runner/provider-pack`;
+    let injectedCoordinatorFailure = false;
     fixture.execute.mockImplementation(async (request: { command: string; args?: string[] }) => {
       const args = request.args ?? [];
       if (args[2] === "paperclip-runner-recovery-check") return { exitCode: 45, timedOut: false, stderr: "", stdout: "" };
       if (args[0] === "--build-metadata") {
+        if (input.injectCoordinatorProviderPackFailure !== undefined && !injectedCoordinatorFailure) {
+          injectedCoordinatorFailure = true;
+          await db.update(nativeRunFinalizations).set({
+            failureDetail: { providerPackFailure: input.injectCoordinatorProviderPackFailure },
+          }).where(eq(nativeRunFinalizations.runId, runId));
+        }
         return {
           exitCode: 0,
           timedOut: false,
@@ -258,7 +300,7 @@ describe("provider pack refusal detail on a failed run", () => {
             prpTransportModes: ["listen_ws"],
             providerPacks: [
               { root: workspacePackRoot, manifest: null, immutable: false },
-              { root: "/opt/paperclip-runner/provider-pack", manifest: installedManifest, immutable: true },
+              { root: "/opt/paperclip-runner/provider-pack", manifest: input.installedManifest, immutable: true },
             ],
           }),
         };
@@ -345,6 +387,18 @@ describe("provider pack refusal detail on a failed run", () => {
     const span = events.map(row => row.payload as Record<string, unknown>)
       .find(payload => payload.span === "provider_pack.compatibility"
         && payload.outcome === "failed" && payload.check === "exact_identity");
+    return { failedRun, coordinator, span };
+  }
+
+  it("records the failed check and both pack digests on the run and a run event", async () => {
+    const installedManifest = buildPackManifest("a", { nodeChar: "1", proxyChar: "2" });
+    const deployedManifest = buildPackManifest("b", { nodeChar: "3", proxyChar: "4" });
+    const { failedRun, coordinator, span } = await runPackRefusalScenario({
+      title: "Attach the remote runner",
+      prompt: "Attach the remote runner.",
+      installedManifest,
+      deployedManifest,
+    });
 
     expect(failedRun).toMatchObject({
       status: "failed",
@@ -371,6 +425,82 @@ describe("provider pack refusal detail on a failed run", () => {
       check: "exact_identity",
       installedDigest: installedManifest.digest,
       expectedDigest: deployedManifest.digest,
+    });
+  }, 120_000);
+
+  it("reports the admission receipt digest the exact_identity check compared on a retained reattach", async () => {
+    const admittedManifest = buildPackManifest("a", { nodeChar: "1", proxyChar: "2" });
+    const deployedManifest = buildPackManifest("b", { nodeChar: "3", proxyChar: "4" });
+    const { failedRun, coordinator, span } = await runPackRefusalScenario({
+      title: "Reattach the retained session",
+      prompt: "Reattach the retained session.",
+      installedManifest: deployedManifest,
+      deployedManifest,
+      admittedReceipt: admittedManifest,
+    });
+
+    expect(failedRun).toMatchObject({
+      status: "failed",
+      errorCode: "runner_remote_provider_artifact_incompatible",
+    });
+    expect(failedRun!.error).toContain("exact_identity");
+    expect(failedRun!.error).toContain(`installedDigest=${deployedManifest.digest}`);
+    expect(failedRun!.error).toContain(`expectedDigest=${admittedManifest.digest}`);
+    expect(failedRun!.error).not.toContain(`expectedDigest=${deployedManifest.digest}`);
+    expect(failedRun!.resultJson).toMatchObject({
+      providerPackFailure: {
+        check: "exact_identity",
+        installedDigest: deployedManifest.digest,
+        expectedDigest: admittedManifest.digest,
+      },
+    });
+    expect(coordinator?.failureDetail).toMatchObject({
+      providerPackFailure: {
+        check: "exact_identity",
+        installedDigest: deployedManifest.digest,
+        expectedDigest: admittedManifest.digest,
+      },
+    });
+    expect(span).toMatchObject({
+      check: "exact_identity",
+      installedDigest: deployedManifest.digest,
+      expectedDigest: admittedManifest.digest,
+    });
+  }, 120_000);
+
+  it("keeps an earlier provider pack failure already held by the run result and coordinator detail", async () => {
+    const admittedManifest = buildPackManifest("a", { nodeChar: "1", proxyChar: "2" });
+    const deployedManifest = buildPackManifest("b", { nodeChar: "3", proxyChar: "4" });
+    const earlier = {
+      check: "manifest_digest",
+      installedDigest: "sha256:" + "c".repeat(64),
+      expectedDigest: "sha256:" + "d".repeat(64),
+    };
+    const earlierCoordinator = {
+      check: "contract_digest",
+      installedDigest: "sha256:" + "e".repeat(64),
+      expectedDigest: "sha256:" + "f".repeat(64),
+    };
+    const { failedRun, coordinator, span } = await runPackRefusalScenario({
+      title: "Keep the earlier pack refusal",
+      prompt: "Keep the earlier pack refusal.",
+      installedManifest: deployedManifest,
+      deployedManifest,
+      admittedReceipt: admittedManifest,
+      priorResultProviderPackFailure: earlier,
+      injectCoordinatorProviderPackFailure: earlierCoordinator,
+    });
+
+    expect(failedRun).toMatchObject({
+      status: "failed",
+      errorCode: "runner_remote_provider_artifact_incompatible",
+    });
+    expect(failedRun!.resultJson).toMatchObject({ providerPackFailure: earlier });
+    expect(coordinator?.failureDetail).toMatchObject({ providerPackFailure: earlierCoordinator });
+    expect(span).toMatchObject({
+      check: "exact_identity",
+      installedDigest: deployedManifest.digest,
+      expectedDigest: admittedManifest.digest,
     });
   }, 120_000);
 });
