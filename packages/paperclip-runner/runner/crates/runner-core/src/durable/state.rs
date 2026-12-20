@@ -2223,7 +2223,7 @@ fn preserve_bounded_display_content(
 fn preserve_transcript_text(
     event_type: &str,
     original: &Value,
-    sanitized: Value,
+    mut sanitized: Value,
     max_frame_bytes: usize,
 ) -> Value {
     if !matches!(
