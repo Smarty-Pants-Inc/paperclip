@@ -171,7 +171,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     const secondLeaseId = randomUUID();
     const currentCreatedAt = new Date();
     await db.insert(heartbeatRuns).values({ id: currentRunId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
-      nativeIssueId: ids.issue, runtimeMode: "native", status: "running", createdAt: currentCreatedAt, contextSnapshot: { issueId: ids.issue } });
+      status: "running", createdAt: currentCreatedAt, contextSnapshot: { issueId: ids.issue } });
     const [secondLease] = await db.insert(environmentLeases).values({ id: secondLeaseId, companyId: ids.company,
       environmentId: ids.environment, heartbeatRunId: currentRunId, issueId: ids.issue, provider: "daytona",
       providerLeaseId: `allocation-${secondLeaseId}`, status: "active" }).returning();
@@ -203,8 +203,18 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       expect(prior!.runnerProfileJson!.sessionCheckpoint).toEqual(selected!.runnerProfileJson.sessionCheckpoint);
       return;
     }
+    const [unselected] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, currentRunId));
+    expect(unselected!.nativeIssueId).toBeNull();
     const workspaceRebind = await readMove();
     expect(workspaceRebind).toMatchObject({ snapshotId: saved.snapshotId, sourceRunId: ids.run, runId: currentRunId });
+    const op = workspaceRebind!.saveOperationId;
+    const [save] = await db.select().from(workspaceOperations).where(eq(workspaceOperations.id, op));
+    for (const value of [sql`jsonb_set(metadata, '{manifestDigest}', to_jsonb(repeat('0',64)))`, sql`metadata - 'manifestDigest'`]) {
+      await db.update(workspaceOperations).set({ metadata: value }).where(eq(workspaceOperations.id, op));
+      await expect(readMove()).rejects.toMatchObject({ code: "native_checkpoint_resume_refused", reason: "workspace_rebind_unproven" });
+      await db.update(workspaceOperations).set({ metadata: save!.metadata }).where(eq(workspaceOperations.id, op));
+      expect(await readMove()).toEqual(workspaceRebind);
+    }
     const built = buildNativeExecutionWithCheckpoint({
       previousRun: { ...selected!, workspaceRebind },
       normalizedSessionId: sessionId,
@@ -244,7 +254,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       phase: "observed", controllerBootId: bootId, controllerGeneration: 1, leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) });
     const owner = await nativeHarnessBackupOwner(db, { companyId: ids.company, issueId: ids.issue, runId: ids.run, bootId });
     await persistNativeHarnessBackup({ db, storage, owner, scopeDigest, root: current });
-    await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId,
+    await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId, nativeIssueId: ids.issue, runtimeMode: "native",
       runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: move, sessionCheckpoint: built.checkpoint })}::jsonb` })
       .where(eq(heartbeatRuns.id, currentRunId));
     const restoredRoot = path.join(root, "cache-loss", "failover-backups");
@@ -306,7 +316,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, secondLeaseId));
     const runId = randomUUID(), leaseId = randomUUID();
     await db.insert(heartbeatRuns).values({ id: runId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
-      nativeIssueId: ids.issue, runtimeMode: "native", status: "running", runnerInstanceId, nativeSessionId: sessionId });
+      status: "running" });
     await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment,
       heartbeatRunId: runId, issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
     const third = await target("box-third", leaseId);
@@ -319,7 +329,8 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
       agentId: ids.agent, issueId: ids.issue, runId, remoteCwd: third.remoteCwd, leaseId });
     const nextExecution = execution(provider, { runId, sessionId, workspaceId: reserved.id, cwd: third.remoteCwd,
       companyId: ids.company, agentId: ids.agent, issueId: ids.issue });
-    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: nextMove })}::jsonb` })
+    await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId, nativeIssueId: ids.issue, runtimeMode: "native",
+      runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: nextMove })}::jsonb` })
       .where(eq(heartbeatRuns.id, runId));
     await prepareNativeWorkspaceRebind({ db, root: path.dirname(again), execution: nextExecution, runnerInstanceId, move: nextMove! });
     expect(await fs.readFile(path.join(again, receipt))).toEqual(firstReceipt);
@@ -327,10 +338,5 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(secondReceipt).toMatchObject({ old: { workingDirectory: expectedRoot }, next: { workingDirectory: third.remoteCwd } });
     expect(await hashes(path.join(again, "current"))).toEqual(trace);
     expect(await fs.readFile(path.join(again, "previous/manifest.json"), "utf8")).toBe(JSON.stringify(normal));
-    const op = workspaceRebind!.saveOperationId;
-    for (const value of [sql`jsonb_set(metadata, '{manifestDigest}', to_jsonb(repeat('0',64)))`, sql`metadata - 'manifestDigest'`]) {
-      await db.update(workspaceOperations).set({ metadata: value }).where(eq(workspaceOperations.id, op));
-      await expect(readMove()).rejects.toMatchObject({ code: "native_checkpoint_resume_refused", reason: "workspace_rebind_unproven" });
-    }
   }, 120_000);
 });
