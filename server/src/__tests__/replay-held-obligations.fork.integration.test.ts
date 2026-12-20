@@ -717,18 +717,31 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   // One instance of each event, plus a second block to supersede either kind of move.
   // Only Blocked can be reopened or continued. When Retry isn't first it addresses
   // the already queued recovery; no order relies on a pre-inserted input receipt.
-  const events = ["block", "child", "person", "peer", "retry", "continue"] as const;
+  const events = ["block", "child", "person", "peer", "retry", "continue", "stop", "block after promotion", "handoff"] as const;
   type Step = typeof events[number];
   function* orders(steps: Step[] = [], blocked = false): Generator<{ order: string; steps: Step[] }> {
     if (steps.length) yield { order: steps.join("/"), steps };
-    if (steps.length === 4) return;
+    if (steps.length === 4 || steps.includes("stop") || steps.includes("block after promotion")) return;
     for (const step of events) {
       if (step === "block" ? steps.filter(s => s === step).length === 2 : steps.includes(step)) continue;
       if ((step === "peer" || step === "continue") && !blocked) continue;
+      if (step === "block after promotion" && (blocked || steps.indexOf("continue") <= steps.lastIndexOf("block"))) continue;
+      // A handed-off turn owns earlier inputs. Test only new arrivals during its cancellation.
+      if (step === "handoff" && steps.length) continue;
+      if (steps.includes("handoff") && !(steps.length === 1 ? step === "block" : ["person", "child"].includes(step))) continue;
       yield* orders([...steps, step], step === "block" || (blocked && step !== "peer" && step !== "continue"));
     }
   }
-  it.each([...orders()])("replay order $order", async ({ steps }) => {
+  // All short prefixes and all promotion/hand-off edges. Sample the other
+  // four-step permutations reproducibly to keep the embedded database run bounded.
+  let seed = 2954;
+  const matrix = [...orders()].filter(({ steps }) => {
+    if (steps.includes("handoff")) return steps.length >= 3;
+    if (steps.length < 4 || steps.includes("block after promotion") || steps.includes("peer") && steps[0] === "retry") return true;
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed % 5 === 0;
+  });
+  it.each(matrix)("replay order $order (seed 2954)", async ({ steps }) => {
     const retryFirst = steps[0] === "retry";
     const f = retryFirst ? await repaired() : await fixture();
     const { issueId, companyId, agentId } = f, path = `/api/issues/${issueId}`, api = board(f);
@@ -749,7 +762,21 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         expect(await f.runs()).toMatchObject([{ status: "queued" }]);
       }
       for (const [i, step] of steps.entries()) {
-        if (step === "retry") {
+        if (step === "stop") {
+          const [turn] = (await f.runs()).filter(r => r.agentId === agentId);
+          const app = express();
+          app.use(express.json());
+          app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.userId }; next(); });
+          app.use("/api", agentRoutes(h.db));
+          app.use(errorHandler);
+          await request(app).post(`/api/heartbeat-runs/${turn!.id}/cancel`).send({}).expect(200);
+        } else if (step === "handoff") {
+          const [turn] = await f.runs();
+          await h.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(),
+            usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, turn!.id));
+        } else if (step === "block after promotion") {
+          break; // Inject at the dispatch boundary below.
+        } else if (step === "retry") {
           const observedRunId = retryFirst ? f.runId : (await f.runs()).find(r => r.agentId === agentId)!.id;
           await api.post(`${path}/retry`).send({ observedRunId, idempotencyKey: randomUUID() }).expect(202);
           await waitForReal(async () => expect((await f.runs()).filter(r => r.agentId === agentId)).toMatchObject([{ status: "queued" }]));
@@ -790,16 +817,26 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         }
         if (block) expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: block });
       }
+      const [carrier] = (await f.runs()).filter(r => r.agentId === agentId);
+      if (steps.includes("handoff")) expect(await createPostgresRunDispatchAdapter(h.db).cancelStaleQueuedRun({ companyId,
+        runId: carrier!.id, expectedStatus: "running", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+      const worker = heartbeatService(h.db, { beforeResolvedInteractionContinuationDispatchCheck: async ({ runId }) => {
+        if (steps.includes("block after promotion") && carrier!.id !== runId) {
+          block = { owner: "board", action: "A new decision during promotion" };
+          await api.patch(path).send({ status: "blocked", unblockDescriptor: block }).expect(200);
+        }
+      } });
       resetProcessRunAdmissionForTests();
-      await f.heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
-      await f.heartbeat.drainActiveRunExecutions();
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
     } finally { resetProcessRunAdmissionForTests(); }
     await f.sweep(true);
+    if (steps.includes("block after promotion")) expect(block).not.toBeNull();
     const successes = async () => (await f.runs()).filter(r => r.agentId === agentId && r.status === "succeeded");
     const ids = [...messages.keys()];
     const ledger = () => deliveredQueuedCommentIds(h.db, { companyId, issueId, agentId, commentIds: ids });
-    if (block || (steps.includes("peer") && !steps.includes("continue"))) {
-      expect(await successes()).toHaveLength(0);
+    if (block || steps.includes("stop") || steps.indexOf("peer") > steps.indexOf("continue")) {
+      expect((await f.runs()).filter(r => r.agentId === agentId && r.status !== "cancelled")).toHaveLength(0);
       if (block) expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: block });
       expect(await ledger()).toEqual(new Set());
       const receipts = await f.wakes();
@@ -810,11 +847,24 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         expect(receipts.filter(w => w.payload?.commentId === id && w.requestedByActorId === actor)).toMatchObject([parked]);
         expect(thread.find(c => c.id === id && (c.authorAgentId ?? c.authorUserId) === actor)?.body).toBeTruthy();
       }
+      // The queue API projects the head receipt only. The original authors and
+      // messages above remain visible in the thread for every queued receipt.
+      if (messages.size) {
+        const queue = (await api.get(`${path}/queued-comments`).expect(200)).body;
+        expect(queue.state).toBe("deferred");
+        expect(ids).toContain(queue.entries[0]?.comment.id);
+      }
       if (childId) expect(receipts.filter(w => w.payload?.completedChildIssueId === childId)).toMatchObject([parked]);
       if (!messages.size && !childId) return;
-      if (!block) await api.patch(path).send({ status: "blocked", unblockDescriptor: { owner: "board", action: "Check first" } }).expect(200);
-      await api.patch(path).send({ status: "todo" }).expect(200);
-      await waitForReal(async () => expect(await successes()).toHaveLength(1), { timeout: 10_000 });
+      closeProcessRunAdmission();
+      try {
+        if (!block) await api.patch(path).send({ status: "blocked", unblockDescriptor: { owner: "board", action: "Check first" } }).expect(200);
+        await api.patch(path).send({ status: "todo" }).expect(200);
+        await waitForReal(async () => expect((await f.runs()).filter(r => r.status === "queued")).toHaveLength(1));
+      } finally { resetProcessRunAdmissionForTests(); }
+      await f.heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+      await f.heartbeat.drainActiveRunExecutions();
+      expect(await successes()).toHaveLength(1);
     }
     const turns = await successes();
     // A fresh continuation may also read a later comment as part of its retry
@@ -827,6 +877,44 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     if (childId) expect(turns.filter(r => r.contextSnapshot?.completedChildIssueId === childId)).toMatchObject([
       { contextSnapshot: { childIssueSummaries: [{ id: childId, summary: "The findings are ready." }] } }]);
     expect(await ledger()).toEqual(new Set(ids));
+  });
+
+  it.each(["before repair", "pending delivery"])("a child report is input, not authority: %s", async stage => {
+    const repair = stage === "before repair";
+    const f = repair ? await fixture("native_session_interrupted", 0, "exhausted") : await fixture();
+    const { companyId, issueId, agentId } = f;
+    await f.peer();
+    await f.approve();
+    await continueHeldExecutions(h.db);
+    const api = board(f), path = `/api/issues/${issueId}`;
+    const turns = async () => (await f.runs()).filter(r => r.contextSnapshot?.issueId === issueId);
+    let childId: string;
+    if (repair) {
+      expect((await f.readAction()).status).toBe("active");
+      childId = await h.insertIssue({ companyId, parentId: issueId, identifier: "RPL-7", title: "Last report",
+        status: "todo", responsibleUserId: f.userId });
+      await api.patch(`/api/issues/${childId}`).send({ status: "done", comment: "The report is ready." }).expect(200);
+      await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.completedChildIssueId === childId)).toBe(true));
+      await api.post(`${path}/recovery-actions/resolve`).send({ actionId: f.actionId, outcome: "restored",
+        sourceIssueStatus: "in_progress", executionReconciliation: { runId: f.runId, providerStopped: true,
+          actionOutcome: "not_performed", outcomeEvidence: "No external writes were submitted.",
+          workspaceRepairEvidence: "Copied the retained files and checked the staged changes." } }).expect(200);
+      await f.sweep(true);
+    } else {
+      expect((await f.readAction()).evidence.continuationDelivery).toBe("pending");
+      childId = (await completeNativeChild(f)).childId;
+      await f.heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
+    }
+    expect(await turns()).toHaveLength(0);
+    const receipt = (await f.wakes()).find(w => w.payload?.completedChildIssueId === childId && w.status === "deferred_issue_execution");
+    expect(receipt).toMatchObject({ agentId, runId: null, payload: { preDispatchInputOnly: true,
+      executionWait: { reason: "execution_recovery", recoveryActionId: f.actionId } } });
+    if (repair) await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
+    else await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
+    await waitForReal(async () => expect(await turns()).toMatchObject([{ status: "succeeded" }]), { timeout: 10_000 });
+    await f.sweep();
+    expect(await turns()).toMatchObject([{ contextSnapshot: { completedChildIssueId: childId } }]);
+    expect((await f.wakes()).find(w => w.id === receipt!.id)?.runId).toBe((await turns())[0]!.id);
   });
 
   it.each([false, true])("a board block after the continuation decision survives release, drain first: %s", async drainFirst => {
