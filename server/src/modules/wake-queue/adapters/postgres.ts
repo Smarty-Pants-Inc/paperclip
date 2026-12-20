@@ -40,7 +40,7 @@ import { alias } from "drizzle-orm/pg-core";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
-import { freshContinuationIsolatesRun } from "../../../services/fresh-continuation-fallback.js";
+import { freshContinuationReleaseState } from "../../../services/fresh-continuation-fallback.js";
 import { bindSavedInputContinuation } from "../../../services/fresh-continuation-fallback.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds, EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON, undeliveredLegacyUserCommentIds } from "../../../services/queued-comment-delivery.js";
@@ -1845,12 +1845,12 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // continuation in a new isolated workspace (or an abandoned remote epoch)
         // reuses none of them, so they no longer hold the task's next turn; any
         // other replacement still waits for them.
-        const isolatedReplacement = agentRunSupersededByFreshContinuation(run)
-          ? await freshContinuationIsolatesRun(tx, { companyId: input.companyId, runId: run.id }) : false;
-        if (!isolatedReplacement && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
+        const replacement = agentRunSupersededByFreshContinuation(run)
+          ? await freshContinuationReleaseState(tx, { companyId: input.companyId, runId: run.id }) : null;
+        if (!replacement?.isolated && await nativeManualAdmissionHoldsExecution(tx, { companyId: input.companyId, runId: run.id })) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        if (input.resumeStrandedQueue && !isolatedReplacement && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
+        if (input.resumeStrandedQueue && !replacement?.isolated && await hasPendingRunCleanup(tx, input.companyId, run.id)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
@@ -2013,7 +2013,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         const holdBranch = !runSnapshot.configurationRestored && !handoffAssigneeAgentId && !agentRunSupersededByFreshContinuation(run)
           && !settledHoldRelease && !obsoleteStall;
         const ownRetryId = holdBranch ? await ownRetryTheDrainPromotes(tx, deps, db, run, issueRow,
-          Boolean(isolatedReplacement && isolatedReplacement.continuationPending)) : null;
+          Boolean(replacement?.continuationPending)) : null;
         if (holdBranch && !ownRetryId && await recordNativeTerminalRecoveryIfNeeded(tx, run, issueRow, input.now)) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
@@ -2021,13 +2021,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         // A release must leave deferred messages intact while execution is held.
         // The finishing conversation may still own its lease until finally cleanup.
         // Allow only bounded retry planning in that case; admission stays gated.
-        // The fallback's isolated continuation runs before any saved input: it
-        // alone carries the marker that prepares the new workspace and binds it.
-        // Promoting the follow-up now would make it the task's next run without
-        // that isolation (and the delivery worker would then skip the
-        // continuation). The follow-up stays deferred and is promoted behind
-        // the continuation when that run is released.
-        if (isolatedReplacement && isolatedReplacement.continuationPending) {
+        // Let the recorded continuation admit its saved input. Promotion here
+        // would bypass its workspace isolation or its no-replay decision.
+        if (replacement?.continuationPending) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
         const executionBlocker = await getExecutionBlocker(tx, issueRow.companyId, issueRow.id);

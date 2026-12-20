@@ -520,25 +520,19 @@ export async function isFreshIsolatedContinuationWake(db: Db, input: { companyId
     contextSnapshot: input.contextSnapshot ?? {} }, input.issueId)) !== null;
 }
 
-/**
- * True when the fallback replaced this run and its continuation reuses none of
- * the run's workspace: a new isolated workspace or an abandoned remote epoch.
- * Holds that only protect the old executor's resources then no longer stand
- * between the task and its next turn.
- */
-export async function freshContinuationIsolatesRun(db: Db, input: { companyId: string; runId: string }): Promise<false | {
-  /** The isolated continuation is recorded but not yet delivered as a run. */
-  continuationPending: boolean;
-}> {
+/** Only an isolated continuation can pass the old resource holds. Separately,
+ * a recorded recovery of a no-replay hold owns the next turn even when the
+ * workspace is reusable: only its admission carries the fresh decision. */
+export async function freshContinuationReleaseState(db: Db, input: { companyId: string; runId: string }) {
   const [record] = await db.select({ isolation: sql<string>`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}'`,
-    delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'` }).from(issueRecoveryActions).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId),
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${input.runId}`,
-    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,isolation}' in ('fresh_isolated_workspace', 'remote_epoch')`)).limit(1);
-  if (!record) return false;
-  // Only the recorded continuation carries the isolation marker that prepares
-  // the new workspace, so while it is pending it must be the task's next run.
-  return { continuationPending: record.isolation === "fresh_isolated_workspace" && record.delivery === "pending" };
+    delivery: sql<string | null>`${issueRecoveryActions.evidence}->>'continuationDelivery'`,
+    replay: sql<string | null>`${issueRecoveryActions.evidence}#>>'{automaticRecoveryHistory,replay}'`,
+  }).from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, input.companyId),
+    sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${input.runId}`)).limit(1);
+  return {
+    isolated: record?.isolation === "fresh_isolated_workspace" || record?.isolation === "remote_epoch",
+    continuationPending: record?.delivery === "pending" && (record.isolation === "fresh_isolated_workspace" || record.replay === "blocked"),
+  };
 }
 
 /**
