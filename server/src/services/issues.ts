@@ -4192,7 +4192,7 @@ type IssueBlockerAttentionInputNode = Pick<
   | "status"
   | "assigneeAgentId"
   | "assigneeUserId"
-> & { executionRunId?: string | null; hasOpenRecovery?: boolean };
+> & { executionRunId?: string | null; hasOpenRecovery?: boolean; hasPendingPersonQuestion?: boolean };
 
 const blockerAttentionRootSelect = {
   id: issues.id,
@@ -4231,6 +4231,7 @@ type IssueBlockerAttentionAgentRow = {
 };
 
 export type PreloadedBlockerAttentionFacts = {
+  pendingPersonQuestionIssueIds?: ReadonlySet<string>;
   activeRuns?: readonly {
     id: string;
     companyId: string;
@@ -4810,12 +4811,13 @@ async function readIssueBlockerAttentionBatch(
     const remainingGraphRoots: IssueBlockerAttentionInputNode[] = [];
     for (const root of admittedRoots) {
       const probe = probeById.get(root.id);
-      if (probe && !probe.has_blocker_edge && !probe.has_active_work && probe.has_open_recovery) {
+      const covered = probe?.has_active_work || (root.assigneeAgentId != null && probe?.has_pending_question);
+      if (probe && !probe.has_blocker_edge && !covered && probe.has_open_recovery) {
         bareHeldRoots.add(root.id);
       } else if (probe && !probe.has_blocker_edge) {
         attentionMap.set(
           root.id,
-          probe.has_active_work
+          covered
             ? createIssueBlockerAttention({ state: "covered", blockingTreeLive: true })
             : createIssueBlockerAttention({
                 state: "needs_attention",
@@ -5695,7 +5697,10 @@ async function readIssueBlockerAttentionBatch(
         pendingFinalizeBlockerIssueIds.has(edge.blockerIssueId)
       );
     });
-    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
+    // A person's answer covers only the task itself, not an independent or unread dependency.
+    const waitingForAnswer = topLevelEdges.length === 0 && expanded.has(root.id) && root.assigneeAgentId != null
+      && preloaded?.pendingPersonQuestionIssueIds?.has(root.id) === true;
+    const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id) || waitingForAnswer;
     if (topLevelEdges.length === 0) {
       if (rootCovered) {
         attentionMap.set(

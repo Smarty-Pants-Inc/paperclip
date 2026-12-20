@@ -828,6 +828,10 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
       const shared = includeAllSources && pre.fastBlockedRoots.length > 0 ? await sharedLivenessFactsPromise : null;
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
+        pendingPersonQuestionIssueIds: new Set(pre.visibleInteractionRows.filter(row =>
+          row.kind === "ask_user_questions" && row.addresseeAgentId === null &&
+          (row.continuationPolicy === "wake_assignee" || row.continuationPolicy === "wake_assignee_on_accept"),
+        ).map(row => row.issueId)),
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
