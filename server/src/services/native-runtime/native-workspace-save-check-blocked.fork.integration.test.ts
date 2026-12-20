@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -85,7 +85,7 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
         const payload = row.payload as { outcome?: string; reason?: string | null };
         return `${payload.outcome}${payload.reason ? `:${payload.reason}` : ""}`;
       });
-    return { workspace, finish, outcomes };
+    return { workspace, runId, finish, outcomes };
   }
 
   const repair = /a filtered fetch by URL recorded a partial-clone remote with no url setting/;
@@ -110,20 +110,36 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
 
   // The hand-back's mark is the run's own record. When the database cannot answer whether the refusal was already
   // handed back, that is unknown: the blocked report must go through (the save after the turn still holds the task),
-  // never fail the finish report.
-  it("RED: a blocked report goes through when its hand-back mark cannot be read", async () => {
+  // never fail the finish report, and its record says the mark was unreadable.
+  it("RED: a blocked report goes through when its hand-back mark cannot be read, and records that", async () => {
     const box = await seed();
-    // The finish's own connections wait at most 300 ms for a lock.
+    // The finish's own connections wait at most 1 s for a lock.
     const address = new URL(temporary!.connectionString);
-    address.searchParams.set("lock_timeout", "300");
+    address.searchParams.set("lock_timeout", "1000");
     const via = createDb(address.toString(), { maxConnections: 2 });
+    let result: string | undefined;
     try {
-      // Another session holds the run events table, so the mark's read fails with a real lock time-out.
-      const result = await db.transaction(async tx => {
+      let finishing: Promise<unknown> = Promise.resolve();
+      // Another session holds the run events table, so the mark's read fails with a real lock time-out. The table is
+      // held until the finish settles or starts writing its record (its read has failed by then), then released.
+      await db.transaction(async tx => {
         await tx.execute(sql`lock table ${heartbeatRunEvents} in access exclusive mode`);
-        return box.finish({ blocked: true, via });
+        finishing = box.finish({ blocked: true, via }).then(settled => { result = settled; });
+        await vi.waitFor(async () => {
+          if (result !== undefined) return;
+          const writing = await db.execute(sql`select 1 from pg_locks where relation = 'heartbeat_run_events'::regclass
+            and mode = 'RowExclusiveLock' and not granted`);
+          if (!writing.length) throw new Error("the finish has not settled or started its record");
+        }, { timeout: 30_000, interval: 10 });
       });
-      expect(result).toBe("went through");
+      await finishing;
+      const records = (await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, box.runId), eq(heartbeatRunEvents.eventType, WORKSPACE_SAVE_CHECK_EVENT_TYPE))))
+        .map(row => row.payload as Record<string, unknown>);
+      expect({ result, records: records.map(({ outcome, reason, disposition, handedBack, handedBackReason }) =>
+        ({ outcome, reason, disposition, handedBack, handedBackReason })) }).toEqual({ result: "went through",
+        records: [{ outcome: "refused", reason: "unsupported_git_setting:promisor_remote_without_url", disposition: "blocked",
+          handedBack: false, handedBackReason: "check_unreadable" }] });
     } finally {
       await via.$client.end({ timeout: 1 });
     }
