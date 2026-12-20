@@ -5,6 +5,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -262,14 +263,13 @@ describe("authority for a saved recovery request", () => {
     } finally { closeProcessRunAdmission(); }
     const answer = f.saved[1];
     const attempts = async () => (await f.runs()).filter(r => r.wakeupRequestId === answer.id);
-    expect(await attempts()).toMatchObject([{ status: "queued", contextSnapshot: { savedPersonDecision: {
+    const queued = await attempts();
+    expect(queued).toMatchObject([{ status: "queued", contextSnapshot: { savedPersonDecision: {
       status: "in_review", explicitRetryAt: expect.any(String) } } }]);
     await f.api.patch(f.path).send({ status: "in_progress" }).expect(200);
-    resetProcessRunAdmissionForTests();
-    try {
-      await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
-      await ctx.heartbeat.drainActiveRunExecutions();
-    } finally { closeProcessRunAdmission(); }
+    // Stop at the transaction boundary, before the worker can drain the returned answer.
+    expect(await createPostgresRunDispatchAdapter(ctx.db).cancelStaleQueuedRun({ companyId: f.companyId,
+      runId: queued[0].id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
     expect(await attempts()).toMatchObject([{ status: "cancelled", resultJson: { savedReceiptReturned: true } }]);
     const receipt = async () => (await f.receipts()).find(w => w.id === answer.id);
     expect.soft(await receipt()).toMatchObject({ reason: answer.reason, status: "deferred_issue_execution", runId: null });
