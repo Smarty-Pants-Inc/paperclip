@@ -71,7 +71,7 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     return response.body.id as string;
   };
 
-  // Hold the finalizer at insertion of the scheduled run, with the task
+  // Hold the finalizer at insertion of its status decision, with the task
   // locked. The POST sees no committed retry and waits at its comment write.
   async function boardRace(issueId: string, commit: () => Promise<void>) {
     const key = `cap_${issueId.replaceAll("-", "")}`;
@@ -80,8 +80,8 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     await db.execute(sql.raw(`create function ${key}() returns trigger language plpgsql as $$begin
       perform pg_advisory_xact_lock(hashtextextended('${key}', 0)); return NEW; end $$`));
     try {
-      await db.execute(sql.raw(`create trigger ${key} before insert on heartbeat_runs for each row
-        when (NEW.status = 'scheduled_retry' and NEW.agent_id = '${agentId}') execute function ${key}()`));
+      await db.execute(sql.raw(`create trigger ${key} before insert on status_decisions for each row
+        when (NEW.issue_id = '${issueId}') execute function ${key}()`));
       await db.transaction(async tx => {
         await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
         finishing = commit();
@@ -100,7 +100,7 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
       await finishing;
       return await posted!;
     } finally {
-      await db.execute(sql.raw(`drop trigger if exists ${key} on heartbeat_runs`));
+      await db.execute(sql.raw(`drop trigger if exists ${key} on status_decisions`));
       await db.execute(sql.raw(`drop function if exists ${key}()`));
     }
   }
