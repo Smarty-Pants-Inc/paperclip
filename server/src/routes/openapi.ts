@@ -74,6 +74,7 @@ import {
   AGENT_PALETTE_IDS,
   AGENT_AVATAR_SIZES,
   CHARACTER_STATES,
+  CHARACTER_VERSIONS,
   agentAppearanceSchema,
   setAgentAvatarSchema,
   createAgentSchema,
@@ -3560,10 +3561,10 @@ registry.registerPath({
   path: "/api/agent-avatars/{version}/{palette}/{file}",
   tags: ["agents"],
   summary: "Render or retrieve a public preset agent portrait",
-  description: "On-demand PNG artwork; no agent or company lookup. Logical size determines face detail independently of density. View defaults to front; portrait tilts the character upward and slightly to the side for larger card artwork. Background defaults to transparent; paperclip-dark supplies the opaque Paperclip dark-mode background for Slack exports. Successful URLs are immutable for one year and return a content-derived ETag. Cache entries regenerate after deletion.",
+  description: "On-demand PNG artwork; no agent or company lookup. Logical size determines face detail independently of density. Version is cap-v1, or a character set added by this server's character pack; any other version returns 400. View defaults to front; for cap-v1, portrait tilts the character upward and slightly to the side for larger card artwork, and a pack's set serves its front still for both views. Background defaults to transparent; paperclip-dark supplies the opaque Paperclip dark-mode background for Slack exports. Successful URLs are immutable for one year and return a content-derived ETag. Cache entries regenerate after deletion.",
   request: {
     params: z.object({
-      version: z.literal("cap-v1"),
+      version: z.enum(CHARACTER_VERSIONS),
       palette: z.enum([...AGENT_PALETTE_IDS, "muted-dream"]),
       file: z.enum(CHARACTER_STATES.map(pose => `${pose}.png`)),
     }),
