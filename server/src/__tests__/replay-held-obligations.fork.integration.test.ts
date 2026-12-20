@@ -431,11 +431,16 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect((await f.wakes()).find(w => w.id === diagnostic!.id)).toMatchObject({ status: "skipped", runId: null });
   });
 
-  it.each(["approval", "stop", "later work", "new owner", "board", "closed", "dependency", "cleanup", "other hold", "wrong source", "new epoch", "no proof"])("does not bypass %s", async guard => {
-    const f = await fixture(guard === "stop" ? "operator_cancelled" : undefined);
+  it.each(["approval", "stop", "later work", "provider started", "conflicting return owner", "new owner", "board", "closed", "dependency", "cleanup", "other hold", "wrong source", "new epoch", "no proof"])("does not bypass %s", async guard => {
+    const f = await fixture(guard === "stop" ? "operator_cancelled" : undefined, 0, guard === "conflicting return owner" ? "complete" : undefined);
     await f.peer();
     if (guard === "later work") await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } });
+    if (guard === "provider started") await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      status: "cancelled", runtimeMode: "legacy", errorCode: "ai_connection_busy", startedAt: new Date(), finishedAt: new Date(),
+      contextSnapshot: { issueId: f.issueId }, resultJson: { executionRecovery: { kind: "ai_connection_wait", providerWorkStarted: true } } });
+    if (guard === "conflicting return owner") await h.db.update(issueRecoveryActions).set({ returnOwnerAgentId: f.sender })
+      .where(eq(issueRecoveryActions.id, f.actionId));
     if (guard === "new owner") await h.db.update(issues).set({ assigneeAgentId: f.sender }).where(eq(issues.id, f.issueId));
     if (guard === "board") await h.db.update(issues).set({ status: "blocked", statusVersion: 2, blockedTransitionAt: new Date(),
       unblockDescriptor: { owner: "board", action: "Decide whether to proceed" } }).where(eq(issues.id, f.issueId));
@@ -471,6 +476,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await f.sweep();
     expect((await f.runs()).map(r => r.id)).toEqual(before);
     expect((await f.readAction()).evidence.freshContinuation).toBeUndefined();
+    if (guard === "provider started" || guard === "conflicting return owner") expect(await f.cards()).toHaveLength(0);
   });
 
   it("does not convert a wait on an active action into a fresh turn", async () => {
