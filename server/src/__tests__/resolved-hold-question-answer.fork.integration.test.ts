@@ -6,9 +6,11 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, completionContracts, heartbeatRuns, issueComments, issueQuestionResponseDeliveries,
   issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
@@ -52,7 +54,8 @@ describe("a person's answer behind a recovery hold", () => {
     await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, note.id));
   }
 
-  const cases = ["resolved", "decision", "no hold", "comment", "Stop", "turn Stop", "wrong actor", "unassigned", "closed", "already delivered"];
+  const cases = ["resolved", "decision", "no hold", "comment", "Stop", "turn Stop", "wrong actor", "unassigned", "closed", "already delivered",
+    "intervening Stop", "review Stop", "dependency only", "board reblock", "board descriptor"];
   it.each(cases)("preserves the saved input: %s", async scenario => {
     const { companyId, issue, source, agent, actorId } = await ctx.fixture();
     const { db, heartbeat } = ctx;
@@ -65,7 +68,17 @@ describe("a person's answer behind a recovery hold", () => {
       payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?", selectionMode: "single", required: true,
         options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
     }, { agentId, runId });
-    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    const dependency = ["dependency only", "board reblock", "board descriptor"].includes(scenario);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: actorId }; next(); });
+    if (scenario === "review Stop") app.use("/api", agentRoutes(db));
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    if (dependency) {
+      const [blocker] = await db.insert(issues).values({ companyId, title: "Await source data", status: "todo" }).returning();
+      await request(app).patch(`/api/issues/${issueId}`).send({ status: "blocked", blockedByIssueIds: [blocker.id] }).expect(200);
+    } else await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     if (scenario === "decision" || scenario === "no hold") await commitBlock(companyId, issueId, runId, actorId, card!.id);
     else await db.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure", errorCode: "native_session_interrupted",
       finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
@@ -73,22 +86,19 @@ describe("a person's answer behind a recovery hold", () => {
       kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", ownerType: "system",
       fingerprint: `native-terminal:${runId}`, nextAction: "Recover workspace", evidence: { runId } }).returning();
     if (hold) await adoptSystemRecovery(db, { companyId, issueId, runId, actionId: hold.id });
+    const stopFirst = scenario === "intervening Stop" || scenario === "review Stop";
+    if (!card || stopFirst) {
+      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: actorId, body: "Continue the report." }).returning();
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        requestedByActorType: "user", requestedByActorId: actorId, payload: { issueId, commentId: comment.id },
+        contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: comment.id, wakeCommentIds: [comment.id] } });
+    }
     if (card) {
-      const app = express();
-      app.use(express.json());
-      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: actorId }; next(); });
-      app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
-      app.use(errorHandler);
       const reply = await request(app).post(`/api/issues/${issueId}/interactions/${card.id}/respond`)
         .send({ answers: [{ questionId: "scope", optionIds: ["current"] }] }).expect(200);
       expect(reply.body.status).toBe("answered");
       const [delivery] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id));
       expect(delivery).toMatchObject({ status: "fallback_queued", deliveryMode: "wake_fallback", targetRunId: hold ? null : expect.any(String) });
-    } else {
-      const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: actorId, body: "Continue the report." }).returning();
-      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
-        requestedByActorType: "user", requestedByActorId: actorId, payload: { issueId, commentId: comment.id },
-        contextSnapshot: { issueId, wakeReason: "issue_commented", wakeCommentId: comment.id, wakeCommentIds: [comment.id] } });
     }
     const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       card ? eq(agentWakeupRequests.idempotencyKey, `question-response:${card.id}`) : undefined));
@@ -100,6 +110,12 @@ describe("a person's answer behind a recovery hold", () => {
       expect(saved).toMatchObject({ status: "deferred_issue_execution", requestedByActorType: "user", runId: null,
         payload: { executionWait: { reason: "execution_recovery", recoveryActionId: hold.id } } });
       expect(await runs()).toEqual([]);
+      if (scenario.startsWith("board ")) {
+        const prior = await issueService(db).getById(issueId);
+        const updated = await issueService(db).update(issueId, { status: "blocked", actorUserId: actorId,
+          ...(scenario === "board descriptor" ? { unblockDescriptor: { owner: "board" as const, action: "Wait for sign-off." } } : {}) });
+        expect(updated!.statusVersion).toBeGreaterThan(prior!.statusVersion);
+      }
       if (scenario === "Stop") {
         const stop = new Date(saved.requestedAt.getTime() + 1);
         await db.update(heartbeatRuns).set({ finishedAt: stop, resultJson: { cancellation: {
@@ -127,12 +143,30 @@ describe("a person's answer behind a recovery hold", () => {
         expect(await runs()).toEqual([]);
         expect(await wakes()).toMatchObject([{ id: saved.id, status: "deferred_issue_execution", runId: null }]);
       }
-      if (scenario !== "closed" && scenario !== "decision") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      if (!dependency && scenario !== "closed" && scenario !== "decision") await db.update(issues)
+        .set({ status: scenario === "review Stop" ? "in_review" : "in_progress" }).where(eq(issues.id, issueId));
+      if (stopFirst) {
+        await pass();
+        const first = await runs();
+        expect(first).toMatchObject([{ context: { wakeCommentId: expect.any(String) } }]);
+        if (scenario === "review Stop") {
+          const stop = await request(app).post(`/api/heartbeat-runs/${first[0].id}/cancel`).send({}).expect(200);
+          expect(stop.body.status).toBe("cancelled");
+        } else {
+          expect(await heartbeat.cancelRun(first[0].id, "Cancelled by a user", {
+            resultJson: { cancelledByActorType: "user", cancelledByUserId: actorId },
+          })).toMatchObject({ status: "cancelled" });
+        }
+        expect(await runs()).toHaveLength(1);
+      }
     }
     const before = await runs();
     await Promise.all([pass(), pass()]);
     await pass();
-    if (!["resolved", "decision", "no hold", "comment"].includes(scenario)) {
+    if (!["resolved", "decision", "no hold", "comment", "dependency only"].includes(scenario)) {
+      if (scenario === "board descriptor") expect(await issueService(db).getById(issueId)).toMatchObject({
+        status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for sign-off." },
+      });
       expect(await runs()).toEqual(before);
       expect(await wakes()).toMatchObject([{ id: saved.id, status: "deferred_issue_execution", runId: null }]);
     } else if (card) {
@@ -142,7 +176,8 @@ describe("a person's answer behind a recovery hold", () => {
       expect((await wakes())[0].payload?.executionWait).toBeUndefined();
       const responses = await materializeNativeInteractionResponses({ db, companyId, issueId, runId: queued[0].id, agentId,
         interactionIds: [String(queued[0].context?.interactionId)] });
-      expect(responses).toMatchObject([{ interactionId: card.id, response: { status: "answered" } }]);
+      expect(responses).toMatchObject([{ interactionId: card.id, response: { status: "answered",
+        result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
       resetProcessRunAdmissionForTests();
       try {
         await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
