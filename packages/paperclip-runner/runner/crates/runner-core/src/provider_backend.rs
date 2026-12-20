@@ -41,6 +41,18 @@ const PROVIDER_STATE_SCHEMA: &str = "paperclip.runner.codex-provider-state.v1";
 pub const CODEX_PROVIDER_STATE_FILE: &str = "codex-provider-state.json";
 const MAX_PROVIDER_STATE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EVENTS_PER_POLL: usize = 128;
+/// How long the runner may hold streamed text deltas to merge them, in ms.
+/// Unset, unparsable or 0 means off: one event per provider chunk, as before.
+/// The server sets it from its own environment only (never from an agent).
+pub const RUN_EVENT_COALESCE_ENV: &str = "PAPERCLIP_RUN_EVENT_COALESCE_MS";
+const MAX_RUN_EVENT_COALESCE_MS: u64 = 1_000;
+
+/// The hold the runner's environment asks for, bounded to 0..=1000 ms.
+pub(crate) fn run_event_coalesce_ms(value: Option<&str>) -> u64 {
+    value
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or(0, |ms| ms.min(MAX_RUN_EVENT_COALESCE_MS))
+}
 // One accepted semantic call can produce an input and a result event. Normal
 // traffic cannot consume the additional capacity required to diagnose a
 // receipt-limit stop, settle every retained call, and record the provider plus
@@ -2367,6 +2379,8 @@ pub struct CodexCommandExecutor {
     unsaved_trace_interpretations: Vec<NormalizationTrace>,
     /// Turn-local and rebuilt from the stream, so it is never saved.
     reasoning_owners: CodexReasoningOwners,
+    /// The delta hold in ms (RUN_EVENT_COALESCE_ENV); 0 is off.
+    delta_coalesce_hold_ms: u64,
     #[cfg(test)]
     persist_count: std::cell::Cell<usize>,
 }
@@ -2392,6 +2406,7 @@ impl CodexCommandExecutor {
             unsaved_acknowledgement: std::cell::Cell::new(false),
             unsaved_trace_interpretations: Vec::new(),
             reasoning_owners: CodexReasoningOwners::default(),
+            delta_coalesce_hold_ms: 0,
             #[cfg(test)]
             persist_count: std::cell::Cell::new(0),
         }
@@ -2399,6 +2414,8 @@ impl CodexCommandExecutor {
 
     pub fn with_runner_config(state_dir: impl Into<PathBuf>, config: &DurableRunnerConfig) -> Self {
         let mut executor = Self::new(state_dir);
+        executor.delta_coalesce_hold_ms =
+            run_event_coalesce_ms(std::env::var(RUN_EVENT_COALESCE_ENV).ok().as_deref());
         executor.event_identity = Some(ProviderEventIdentity::from_config(config));
         executor.opencode_launch_profile = config.opencode_launch_profile.clone();
         executor.cursor_cloud_launch_profile = config.cursor_cloud_launch_profile.clone();
@@ -11043,3 +11060,7 @@ mod assigned_tool_validation_tests;
 #[cfg(all(test, unix))]
 #[path = "tests/opencode_warm_park.rs"]
 mod opencode_warm_park_tests;
+
+#[cfg(all(test, unix))]
+#[path = "tests/provider_delta_coalescing.rs"]
+mod delta_coalescing_tests;
