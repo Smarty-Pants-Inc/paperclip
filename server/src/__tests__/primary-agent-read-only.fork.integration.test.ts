@@ -59,7 +59,7 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     if (signIn) cookies.set(id, await server.humanSession(id));
     return id;
   }
-  async function agent(createdByUserId: string) {
+  async function agent(createdByUserId: string | null) {
     const id = randomUUID();
     await server.db.insert(agents).values({
       id, companyId, name: `Agent ${id.slice(0, 6)}`, adapterType: "paperclip_runner", adapterConfig: { provider: "codex" },
@@ -1318,6 +1318,11 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
       .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, member)));
     const shared = await agent(admin), own = await agent(member), second = await agent(member);
 
+    const provisioned = await choose(member, await agent(null));
+    expect(provisioned.status, "a provisioned agent with no creator").toBe(403);
+    expect(await provisioned.json()).toMatchObject({ details: { reason: "deny_primary_agent_choice" } });
+    expect(await primaryOf(member)).toBeNull();
+
     const sharedPick = await choose(member, shared);
     expect.soft(sharedPick.status, "a member picks a shared agent someone else created").toBe(403);
     expect.soft(await sharedPick.text()).toContain("only an agent you created");
@@ -1327,7 +1332,9 @@ describe.skipIf(!support.supported)("another person's primary agent is read-only
     const again = await choose(member, own);
     expect.soft(again.status, "the same one again").toBe(403);
     expect.soft(await again.text()).toContain("Only an instance admin can change it");
-    expect.soft((await choose(member, second)).status, "a second one they created").toBe(403);
+    const change = await choose(member, second);
+    expect.soft(change.status, "a second one they created").toBe(403);
+    expect.soft(await change.json()).toMatchObject({ details: { reason: "deny_primary_agent_choice" } });
     expect(await primaryOf(member), "their first choice stands").toBe(own);
 
     expect(await (await choose(admin, shared)).status, "an instance admin picks any agent").toBe(200);
