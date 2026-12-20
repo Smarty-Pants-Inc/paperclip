@@ -72,6 +72,9 @@ describeEmbeddedPostgres("a person's message to an idle native chat, and the tas
       status: res.status,
       // The admission read of the task's recovery actions: the long statement that ends in FOR UPDATE.
       longActionReads: actionReads.filter(query => query.length > 10_000 && /for update\s*$/.test(query)).length,
+      // Whether the task has any recovery action at all: one row of the task's own, by company and task only.
+      presenceProbes: actionReads.filter(query => query === 'select "id" from "issue_recovery_actions" where'
+        + ' ("issue_recovery_actions"."company_id" = $1 and "issue_recovery_actions"."source_issue_id" = $2) limit $3').length,
       actionReadChars: actionReads.map(query => query.length),
       wakes: wakes!.n, runs: runs!.n, comments: comments!.n, wakeStates,
     };
@@ -123,6 +126,8 @@ describeEmbeddedPostgres("a person's message to an idle native chat, and the tas
     const first = await send(f, clientRequestId);
     expect(first).toMatchObject({ status: 201, wakes: 1, runs: 1, comments: 1 });
     expect(first.longActionReads).toBe(0);
+    // It still asked whether the task has any recovery action; it did not skip the question.
+    expect(first.presenceProbes).toBe(1);
     const replay = await send(f, clientRequestId);
     expect(replay).toMatchObject({ status: 201, longActionReads: 0, wakes: 1, runs: 1, comments: 1 });
   }, 60_000);
