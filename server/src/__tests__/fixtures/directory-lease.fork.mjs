@@ -22,6 +22,8 @@ runWorker(definePlugin({
     const response = await fetch(`http://127.0.0.1:${admissionPort}/ready`, { method: "HEAD" });
     if (!response.ok) throw new Error(`Request failed with status code ${response.status}`);
     if (cwd !== remoteCwd) throw new Error("Wrong lease directory");
+    // Get a real ENOSPC from the kernel without filling the host or creating a file.
+    if (lease.metadata.diskFull) await writeFile("/dev/full", "x", { flag: "r+" });
     const { stdout, stderr } = await promisify(execFile)(command, args, {
       cwd, env: { PATH: process.env.PATH, HOME: cwd, ...env }, timeout: timeoutMs,
     });

@@ -534,7 +534,7 @@ describe("first save of a new repository workspace", () => {
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
     "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
-    "addition offline", "addition missing ref", "addition worker stopped", "addition provider draining",
+    "addition offline", "addition missing ref", "addition worker stopped", "addition provider draining", "addition provider disk full",
     "addition upload blocked", "addition upload blocked moves pin",
     "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
@@ -543,7 +543,8 @@ describe("first save of a new repository workspace", () => {
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
     const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
-    const providerFailure = scenario === "addition worker stopped" || scenario === "addition provider draining";
+    const providerFailure = scenario === "addition worker stopped" || scenario === "addition provider draining"
+      || scenario === "addition provider disk full";
     const recordFailure = scenario === "addition offline" || scenario === "addition missing ref" || providerFailure;
     const blockedUpload = scenario === "addition upload blocked" || scenario === "addition upload blocked moves pin";
     const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || blockedUpload
@@ -668,7 +669,7 @@ describe("first save of a new repository workspace", () => {
         title: "Check the additional checkout", status: "in_progress" }).returning();
       if (providerFailure) {
         // The SDK worker probes the new checkout successfully. Before it can
-        // clone, stop the worker or put its loopback host into HTTP drain.
+        // clone, stop the worker, drain its host or refuse a write on the worker.
         const server = createServer();
         server.on("request", withLiveRunCallAdmission(server, (_req, res) => res.end()));
         server.listen(0, "127.0.0.1");
@@ -691,13 +692,15 @@ describe("first save of a new repository workspace", () => {
         const runner = (target as Extract<AdapterExecutionTarget, { transport: "sandbox" }>).runner!;
         const execute = runner.execute;
         const addition = requested.repositories!.at(-1)!;
+        let diskFull = false;
         runner.execute = async command => {
           if (!command.args?.some(arg => arg.endsWith(`/${addition.relativePath}`))) return execute(command);
           const result = await provider.execute({ ...command, environment: environment! as Environment, lease: { ...lease,
-            metadata: { sandboxProviderPlugin: true, pluginId, provider: "directory-lease", admissionPort, remoteCwd: command.cwd } } });
+            metadata: { sandboxProviderPlugin: true, pluginId, provider: "directory-lease", admissionPort, diskFull, remoteCwd: command.cwd } } });
           expect(JSON.parse(result.stdout)).toMatchObject({ cloneRequired: true });
           if (scenario === "addition worker stopped") await worker.stop();
-          else admitOnlyLiveRunCalls(server);
+          else if (scenario === "addition provider draining") admitOnlyLiveRunCalls(server);
+          else diskFull = true;
           return { ...result, signal: result.signal ?? null, pid: null, startedAt: null };
         };
       }
@@ -718,6 +721,7 @@ describe("first save of a new repository workspace", () => {
       expect(persisted).not.toContain(path.basename(requested.repositories!.at(-1)!.relativePath));
       expect(persisted).not.toMatch(/private-checkout|private-missing-ref|\.paperclip-repositories|git:\/\/|fatal:|Connection refused|pathspec/i);
       const code = scenario === "addition worker stopped" ? "plugin_worker_unavailable"
+        : scenario === "addition provider disk full" ? "sandbox_disk_full"
         : scenario === "addition provider draining" ? "environment_provider_unavailable"
         : scenario === "addition offline" ? "provider_transport_failed" : "setup_failed";
       expect.soft(failed?.errorCode).toBe(code);
@@ -725,8 +729,10 @@ describe("first save of a new repository workspace", () => {
         expect.soft(failed?.resultJson?.providerFailure).toMatchObject({ httpStatus: 503, retryability: "transient" });
         expect(persisted).not.toContain("Request failed with status code");
       }
+      if (scenario === "addition provider disk full") expect(persisted).not.toMatch(/ENOSPC|no space left on device|\/dev\/full/i);
       const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
-      expect(retries.map(row => row.status)).toEqual(code === "setup_failed" ? [] : ["scheduled_retry"]);
+      const manual = code === "setup_failed" || code === "sandbox_disk_full";
+      expect(retries.map(row => row.status)).toEqual(manual ? [] : ["scheduled_retry"]);
       return;
     }
     if (scenario === "addition moves pin") {
