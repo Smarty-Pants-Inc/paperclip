@@ -22,7 +22,7 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
   child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut: false, pid: child.pid ?? null, startedAt: null }));
 });
 
-realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reassigned", "unreadable binding", "persistence failure", "expiry"] as const)(
+realProcessIt.each(["reconnect", "pending probe", "unknown", "archived", "different lease", "reassigned", "unreadable binding", "persistence failure", "expiry"] as const)(
   "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
@@ -48,6 +48,8 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
   let disconnectedAt = 0;
   let releaseLateRead!: () => void;
   const lateRead = new Promise<void>(resolve => { releaseLateRead = resolve; });
+  let reverified!: () => void, authenticatedDuringProbe = false;
+  const freshRead = new Promise<void>(resolve => { reverified = resolve; });
   server.on("upgrade", (request, socket, head) => {
     if (offline) { socket.destroy(); return; }
     if (lost) reconnects++;
@@ -81,12 +83,20 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
       if (kind === "paperclip-runner-launch") launches++;
       const result = await execute(request);
       if (kind === "paperclip-runner-monitor" && result.exitCode === 0) {
-        if (!offline) { markVerified(); return result; }
+        if (!offline) {
+          if (authenticatedDuringProbe) reverified();
+          markVerified();
+          return result;
+        }
         // Stop withholding at the next observation window. The last attempts of the first
         // window have the remaining budget, not the full per-command allowance.
         if (sawTail && request.timeoutMs === 10_000) {
           nextWindow = true;
-          if (scenario !== "expiry" && scenario !== "persistence failure") { offline = false; return result; }
+          if (scenario !== "expiry" && scenario !== "persistence failure") {
+            offline = false;
+            if (scenario === "pending probe") await lateRead;
+            return result;
+          }
           // An add-on may still be inspecting its command history after the requested
           // timeout. A late successful read must neither extend grace nor restart work.
           if (scenario === "expiry") { await lateRead; return result; }
@@ -104,6 +114,14 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
     runnerProcessLauncher: spec => handle = launch(spec), runnerReconnectGraceMs: 120_000, runnerProcessReconnectGraceMs: null,
     prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId, normalizedSessionId: "monitor-session",
       turnId: "monitor-turn", itemId: "monitor-item" },
+    onAccountingEvent: async event => {
+      if (scenario !== "pending probe" || event.eventType !== "semantic_tool.result") return;
+      // Keep the turn open after the real reconnect. A new PID check must be serviced
+      // while the old monitor reply is still held, not after its deadline kills the turn.
+      authenticatedDuringProbe = nextWindow && core.activeRunnerConnectionCount() === 1;
+      handle!.requestExitVerification!();
+      await Promise.race([freshRead, lateRead]);
+    },
     controlPlaneRegistration: async authority => {
       core = authority;
       return { connectUrl: `ws://127.0.0.1:${address.port}/runner`, release: () => undefined };
@@ -138,7 +156,7 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
       outcome = { failure: error.message };
       throw error;
     });
-    if (scenario !== "reconnect" && scenario !== "unknown") {
+    if (scenario !== "reconnect" && scenario !== "unknown" && scenario !== "pending probe") {
       let guard: ReturnType<typeof setTimeout> | undefined;
       try {
         await expect(Promise.race([observed, new Promise<never>((_, reject) => {
@@ -168,6 +186,7 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
       return;
     }
     expect(await observed).toMatchObject({ params: { turn: { status: "completed" } } });
+    if (scenario === "pending probe") expect(authenticatedDuringProbe).toBe(true);
     expect(inspections).toBe(1);
     expect(bindingReads).toBeGreaterThan(0);
     expect(lost).toBeGreaterThan(0);
@@ -180,7 +199,7 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
     try {
       if (trace && before) await writeFile(join(tmpdir(), `${runnerInstanceId}.json`), JSON.stringify({
         runId, runnerInstanceId, scenario, pid: handle?.child.pid, providerPid: bundle.evidence().codexPid,
-        launches, tools, lost, reconnects, inspections, bindingReads, elapsedMs: Date.now() - disconnectedAt,
+        launches, tools, lost, reconnects, inspections, bindingReads, authenticatedDuringProbe, elapsedMs: Date.now() - disconnectedAt,
         calls: await readFile(join(root, "calls.log"), "utf8"), before, after: await readBack(), outcome,
       }), { mode: 0o600, flag: "wx" });
     } finally {
