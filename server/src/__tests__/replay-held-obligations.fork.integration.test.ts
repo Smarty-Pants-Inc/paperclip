@@ -1019,23 +1019,25 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   // Generate only transitions the board can actually perform: Reorder needs
   // two queued messages; final Discard needs one; Stop targets the new run.
   type Event = "operator" | "pending" | "repair" | "deliver" | "opening" | "board opening" | "child" | "late peer" |
-    "discard" | "reorder" | "block" | "peer reopen" | "person" | "continue" | "stop" | "aged sweep";
+    "discard" | "discard opening" | "discard rider" | "reorder" | "block" | "peer reopen" | "person" | "continue" | "stop" |
+    "aged sweep" | "sweep admission";
   function* crossings(prefix: Event[] = []): Generator<{ order: string; steps: Event[] }> {
     const last = prefix.at(-1);
     const next: Event[] = [];
     if (!last) next.push("operator", "pending", "repair");
     if (last === "operator") next.push("deliver", "block");
-    if (last === "deliver") next.push("late peer", "child");
+    if (last === "deliver") next.push("late peer", "child", "block");
     if (last === "late peer" && !prefix.includes("child")) next.push("child");
     if (last === "child" && !prefix.includes("late peer")) next.push("discard", "late peer");
     if (last === "pending") next.push("opening", "board opening");
     if (last === "opening" || last === "board opening") next.push("reorder", "block");
-    if (last === "reorder" || last === "repair") next.push("block");
+    if (last === "reorder") next.push("block", "discard opening", "discard rider");
+    if (last === "discard opening" || last === "discard rider" || last === "repair") next.push("block");
     if (last === "block" && prefix.includes("operator")) next.push("peer reopen");
     if (last === "block" && prefix.includes("repair")) next.push("person");
     if (last === "person") next.push("continue");
     if (last === "continue") next.push("stop");
-    if (last === "peer reopen" || last === "discard") next.push("aged sweep");
+    if (last === "peer reopen" || last === "discard") next.push("aged sweep", "sweep admission");
     if (!next.length || last && ["child", "late peer", "discard", "reorder", "peer reopen", "continue"].includes(last)) {
       yield { order: prefix.join("/"), steps: prefix };
     }
@@ -1076,14 +1078,16 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
             status: "todo", responsibleUserId: f.userId });
           await api.patch(`/api/issues/${childId}`).send({ status: "done", comment: "Ready." }).expect(200);
           await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.completedChildIssueId === childId)).toBe(true));
-        } else if (step === "discard" || step === "reorder") {
+        } else if (step === "discard" || step === "discard opening" || step === "discard rider" || step === "reorder") {
           const { body } = await api.get(`${path}/queued-comments`).expect(200);
           const { queueId, revision } = body;
           expect(body.state).toBe("queued");
-          expect(body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(ids);
-          if (step === "discard") {
-            await api.delete(`${path}/queued-comments/${f.commentId}`).send({ queueId, revision }).expect(200);
-            discarded.push(f.commentId);
+          const partial = step === "discard opening" || step === "discard rider";
+          expect(body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(partial ? [...ids].reverse() : ids);
+          if (step !== "reorder") {
+            const id = step === "discard opening" ? ids[1]! : f.commentId;
+            await api.delete(`${path}/queued-comments/${id}`).send({ queueId, revision }).expect(200);
+            discarded.push(id);
           } else {
             const orderedCommentIds = [...ids].reverse();
             const response = await api.put(`${path}/queued-comments/order`).send({ queueId, revision, orderedCommentIds }).expect(200);
@@ -1098,12 +1102,25 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           ids.push(note.body.id);
           await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.commentId === note.body.id)).toBe(true));
           await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
-          expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
+          if (!steps.includes("deliver")) expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
           blocked = false;
-        } else if (step === "aged sweep") {
+        } else if (step === "aged sweep" || step === "sweep admission") {
+          if (steps.includes("deliver")) {
+            await drain(f);
+            closeProcessRunAdmission();
+            const past = new Date(Date.now() - 600_000);
+            await h.db.update(heartbeatRuns).set({ createdAt: past, finishedAt: past, updatedAt: past }).where(and(
+              eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, f.agentId), ne(heartbeatRuns.id, f.runId),
+              eq(heartbeatRuns.status, "cancelled")));
+          }
           await h.db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - 600_000) })
             .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
-          await f.heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+          if (step === "sweep admission") {
+            // A sweep can have selected the task before the newer decision.
+            await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+              requestedByActorType: "system", payload: { issueId, mutation: "assigned_work_invariant" },
+              contextSnapshot: { issueId, taskId: issueId, source: "issue.assigned_work_invariant", wakeReason: "issue_continuation_needed" } });
+          } else await f.heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
         } else if (step === "person") {
           const dep = await h.insertIssue({ companyId, identifier: "RPL-8", title: "Check", status: "todo" });
           await h.db.insert(issueRelations).values({ companyId, issueId: dep, relatedIssueId: issueId, type: "blocks" });
@@ -1125,7 +1142,20 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       await drain(f);
       await conserved(f, grants, ids, childId, discarded);
       if (blocked) expect((await api.get(path).expect(200)).body).toMatchObject({ status: "blocked", unblockDescriptor: hold });
-      if (blocked || steps.includes("peer reopen") || steps.includes("stop")) expect(await ownTurns(f)).toHaveLength(0);
+      if (blocked || steps.includes("peer reopen") || steps.includes("stop") || steps.includes("discard")) {
+        expect(await ownTurns(f)).toHaveLength(0);
+        if (steps.includes("stop")) return;
+        closeProcessRunAdmission();
+        if (!blocked) await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
+        await api.patch(path).send({ status: "todo" }).expect(200);
+        await queued("person");
+        await drain(f);
+        await conserved(f, grants, ids, childId, discarded);
+        expect(await ownTurns(f)).toMatchObject([{ status: "succeeded" }]);
+        const live = ids.filter(id => !discarded.includes(id));
+        expect(await deliveredQueuedCommentIds(h.db, { ...f, commentIds: ids })).toEqual(new Set(live));
+        if (childId) expect((await ownTurns(f))[0]!.contextSnapshot?.completedChildIssueId).toBe(childId);
+      }
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
