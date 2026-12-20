@@ -262,7 +262,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     }, []);
 
     const pastes = useRef<NativePaste[]>([]);
-    const readyForPaste = useRef(false);
+    const editorReady = useRef(false);
     const loadFailed = useRef(false);
     const submitQueued = useRef(false);
     const [submitReady, setSubmitReady] = useState(false);
@@ -295,7 +295,9 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     }, [submitReady, onSubmitWaiting, onSubmit]);
 
     const applyLoadedEditor = useCallback((mod: MarkdownEditorComponent) => {
-      if (!mountedRef.current) return;
+      // Typing again in a staged source draft must not clear the handoff
+      // waiting for blur just because the module is already cached.
+      if (!mountedRef.current || editorReady.current) return;
       if (composingRef.current) {
         pendingUpgradeRef.current = true;
         return;
@@ -367,7 +369,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     const reveal = useCallback(() => {
       const field = fallbackRef.current;
       if (!composingRef.current) {
-        readyForPaste.current = true;
+        editorReady.current = true;
         finishPastes();
       }
       if (composingRef.current || (field && focusedFallbackRef.current && !restProps.plainText
@@ -513,7 +515,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       field.setRangeText(paste.text, field.selectionStart, field.selectionEnd, "end");
       pastes.current = keepUntouchedPastes(pastes.current, previous, field.value);
       pastes.current.push(paste);
-      if (readyForPaste.current) finishPastes();
+      if (editorReady.current) finishPastes();
       else {
         latestValueRef.current = field.value;
         onChange(field.value);
