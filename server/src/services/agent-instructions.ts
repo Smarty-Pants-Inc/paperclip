@@ -132,7 +132,7 @@ function normalizeRelativeFilePath(candidatePath: string): string {
  * Returns the normalized entry file. A hire runs it before the agent row exists.
  */
 export function assertManagedBundleInput(files: Record<string, string>, entryFile?: string): string {
-  const entry = entryFile ? normalizeRelativeFilePath(entryFile) : ENTRY_FILE_DEFAULT;
+  const entry = entryFile ? agentFilePath(entryFile) : ENTRY_FILE_DEFAULT;
   for (const [relativePath, content] of Object.entries(files)) {
     instructionBytes(content);
     agentFilePath(relativePath);
@@ -919,7 +919,9 @@ export function agentInstructionsService(db?: Db) {
       await fs.writeFile(absolutePath, content, "utf8");
     }
     if (!normalizedEntries.some(([relativePath]) => relativePath === entryFile)) {
-      await fs.writeFile(resolvePathWithinRoot(rootPath, entryFile), "", "utf8");
+      const absoluteEntryPath = resolvePathWithinRoot(rootPath, entryFile);
+      await fs.mkdir(path.dirname(absoluteEntryPath), { recursive: true });
+      await fs.writeFile(absoluteEntryPath, "", "utf8");
     }
 
     const adapterConfig = applyBundleConfig(asRecord(agent.adapterConfig), {
