@@ -4,7 +4,8 @@ import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
-import { handedBackInputRefusal, isHandedBackInputPayload } from "../../../services/native-runtime/handed-back-input-authority.js";
+import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
+import { savedReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -539,11 +540,14 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       return rows.length > 0;
     },
 
-    async handedBackInputRefusal({ companyId, issueId, agentId, payload, activePauseHold }) {
-      if (!isHandedBackInputPayload(payload)) return null;
+    async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
+      const decision = handedBackDecision(wakeId, payload);
+      if (!decision) return null;
       // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.
       if (activePauseHold) return "pause_hold";
-      return handedBackInputRefusal(tx, { companyId, issueId, agentId, payload });
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+      if (!task) return "task_missing";
+      return await savedReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
     },
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {

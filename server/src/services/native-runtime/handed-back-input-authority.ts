@@ -1,65 +1,73 @@
 import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { boundRunIssueIdSql } from "../run-task-binding.js";
 
-/** The payload mark of input a run handed back unsent (refused-waiter-handback.ts): saved input, not a new person's act. */
-export const HANDED_BACK_INPUT_KEY = "handedBackInput";
+/** The task's board decision a saved receipt was written under, as the shared saved-receipt authority check reads it. */
+export type SavedDecision = {
+  wakeId: string;
+  sourceRunId: string;
+  kind: "answer" | "comment" | "dependency";
+  status: string;
+  statusVersion: number;
+  lastStatusDecisionId: string | null;
+  wait?: unknown;
+  explicitRetryAt?: string | null;
+};
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-export function isHandedBackInputPayload(payload: unknown): boolean {
-  const mark = record(record(payload)[HANDED_BACK_INPUT_KEY]);
-  return typeof mark.sourceRunId === "string" && typeof mark.requestedAt === "string";
-}
-
 /**
- * Whether the task's current authority still admits a new run for handed-back input, read under the task lock.
- * Returns the refusal, or null to admit. A refusal keeps the receipt saved (deferred): it is neither promoted nor
- * cancelled, and the saved-receipt worker asks again when the task changes (every reconstruction pass).
+ * Whether a saved receipt is still the task's current authority for a new run of `agentId`, read under the task lock
+ * (`task` is the locked row). False keeps the receipt saved: the caller neither promotes nor cancels it, and the
+ * saved-receipt worker asks again on its next pass.
  *
- * This is the local stand-in for the shared current-board-authority check, with the same semantics: swap the body for
- * that function once it lands. Refused while either holds:
- *  (a) a person's Stop on a run of this task by this agent came at or after the input's request, in either order of
- *      the Stop's run and the input;
+ * A local stand-in with the shared check's signature and semantics (the shared check is not landed yet): the swap is
+ * this module's import. Only the promotion form (four arguments) and the handed-back comment kind are used here; the
+ * claim (`runId`) and checkout/dispatch (`requireExecution`) forms are the shared check's. Not current while either
+ * holds:
+ *  (a) a person's Stop on a run of this task by this agent came at or after the receipt's request, in either order of
+ *      the Stop's run and the receipt;
  *  (b) the board's current decision does not admit the agent's next turn: the task is done or cancelled, belongs to
- *      another assignee, or is blocked by a block newer than the input (a block the input was written into is the
- *      task the person wrote to, and stays admitted).
- * The caller keeps the existing holds (recovery actions, pause holds), which refuse before this is asked.
+ *      another assignee, or is blocked by a block newer than the receipt's request (a block decided since the receipt
+ *      was saved, or the block current then if it came after the request). A block the input was written into is the
+ *      task the person wrote to, and stays admitted.
  */
-export async function handedBackInputRefusal(tx: Db, input: {
-  companyId: string; issueId: string; agentId: string; payload: unknown;
-}): Promise<string | null> {
-  const requestedAt = new Date(String(record(record(input.payload)[HANDED_BACK_INPUT_KEY]).requestedAt));
-  if (!Number.isFinite(requestedAt.getTime())) return "handed_back_input_unreadable";
-  const [issue] = await tx.select({ status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId })
-    .from(issues).where(and(eq(issues.companyId, input.companyId), eq(issues.id, input.issueId)));
-  if (!issue || ["done", "cancelled"].includes(issue.status)) return "task_closed";
-  if (issue.assigneeAgentId !== input.agentId || issue.assigneeUserId) return "task_reassigned";
-  // (a) A person's Stop since the input's request.
+export async function savedReceiptCurrent(tx: Db, task: typeof issues.$inferSelect, agentId: string, decision: SavedDecision,
+  _runId?: string, _requireExecution = false): Promise<boolean> {
+  if (decision.kind !== "comment") return false;
+  if (["done", "cancelled"].includes(task.status)) return false;
+  if (task.assigneeAgentId !== agentId || task.assigneeUserId) return false;
+  const [wake] = await tx.select({ requestedAt: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, task.companyId), eq(agentWakeupRequests.id, decision.wakeId)));
+  if (!wake) return false;
+  const requestedAt = wake.requestedAt;
+  // (a) A person's Stop since the receipt's request.
   const stopped = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt, resultJson: heartbeatRuns.resultJson })
-    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.agentId, input.agentId),
-      eq(boundRunIssueIdSql(), input.issueId), inArray(heartbeatRuns.status, ["cancelled", "failed", "succeeded", "timed_out"]),
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, task.companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(boundRunIssueIdSql(), task.id), inArray(heartbeatRuns.status, ["cancelled", "failed", "succeeded", "timed_out"]),
       gte(heartbeatRuns.finishedAt, requestedAt), sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`));
   for (const run of stopped) {
     const boundary = recordedUserStop(run) ? userStopBoundaryAt(run) : null;
-    if (boundary && requestedAt <= boundary) return "person_stopped";
+    if (boundary && requestedAt <= boundary) return false;
     if (!personStopOutcome(run.resultJson)) continue;
     const pressed = Date.parse(String(record(record(run.resultJson).personStop).requestedAt ?? ""));
-    if (!Number.isFinite(pressed) || pressed >= requestedAt.getTime()) return "person_stopped";
+    if (!Number.isFinite(pressed) || pressed >= requestedAt.getTime()) return false;
   }
-  // (b) The current block, when the task is blocked: admitted only if it is older than the input.
-  if (issue.status === "blocked") {
+  // (b) The current block, when the task is blocked: admitted only if it is the one saved with the receipt and older
+  // than the receipt's request.
+  if (task.status === "blocked") {
+    if (task.statusVersion !== decision.statusVersion || task.lastStatusDecisionId !== decision.lastStatusDecisionId) return false;
     const [block] = await tx.select({ createdAt: activityLog.createdAt }).from(activityLog).where(and(
-      eq(activityLog.companyId, input.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, input.issueId),
+      eq(activityLog.companyId, task.companyId), eq(activityLog.entityType, "issue"), eq(activityLog.entityId, task.id),
       inArray(activityLog.action, ["issue.created", "issue.updated"]),
       // The block entries interruption-block-release.ts's blockedStatusDetailsSql reads.
       sql`(${activityLog.details}->>'status' = 'blocked' or ${activityLog.details}->>'toStatus' = 'blocked'
         or ${activityLog.details}->'changes'->'status'->>'to' = 'blocked')`,
     )).orderBy(desc(activityLog.createdAt), desc(activityLog.id)).limit(1);
-    if (!block || block.createdAt >= requestedAt) return "task_blocked_after_input";
+    if (!block || block.createdAt >= requestedAt) return false;
   }
-  return null;
+  return true;
 }
