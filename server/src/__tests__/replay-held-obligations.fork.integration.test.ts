@@ -8,9 +8,11 @@ import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, environmentLeases, environments,
   executionWorkspaces, heartbeatRuns, issueApprovals,
-  issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, workspaceOperations,
+  issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, personStopReceipts, workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -183,6 +185,57 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === issueId);
     return { ...scope, actionId, agentId, userId, sender, commentId, runId, readAction, heartbeat, intent, peer, wakes, runs, approve, sweep, cards };
   }
+
+  it.each(["before decision", "after decision", "queued", "before checkout", "before dispatch"])(
+    "a Stop %s wins over a saved obligation and its fresh turn", async stage => {
+    const f = await fixture();
+    const { db } = h;
+    await f.peer();
+    await f.approve();
+    const [saved] = await f.wakes();
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      if (stage === "before decision") {
+        await db.insert(personStopReceipts).values({ runId: f.runId });
+        return;
+      }
+      const [other] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+        status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.userId }; next(); });
+      app.use("/api", agentRoutes(db));
+      app.use(errorHandler);
+      await request(app).post(`/api/heartbeat-runs/${other!.id}/cancel`).send({}).expect(200);
+    };
+    closeProcessRunAdmission();
+    try {
+      if (stage === "before decision") await stop();
+      await continueHeldExecutions(db);
+      if (stage === "after decision") await stop();
+      await deliverReconciledExecutions(db, f.heartbeat.wakeup);
+      if (stage === "queued") await stop();
+      const worker = heartbeatService(db, {
+        beforeRunAttempt: async () => { if (stage === "before checkout") await stop(); },
+        beforeResolvedInteractionContinuationDispatchCheck: async () => { if (stage === "before dispatch") await stop(); },
+      });
+      resetProcessRunAdmissionForTests();
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await worker.drainActiveRunExecutions();
+    } finally { resetProcessRunAdmissionForTests(); }
+    expect(stopped).toBe(true);
+    await f.sweep(true);
+    await f.sweep();
+    expect((await f.runs()).filter(r => r.status !== "cancelled").map(r => r.status)).toEqual([]);
+    expect(await f.cards()).toHaveLength(0);
+    expect((await f.wakes()).find(row => row.id === saved!.id)).toMatchObject({
+      requestedByActorId: f.sender, payload: { commentId: f.commentId },
+    });
+    expect(await deliveredQueuedCommentIds(db, { companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, commentIds: [f.commentId] })).toEqual(new Set());
+  });
 
   it.each(["complete", "exhausted"] as const)("the retained-file writer leaves the return owner empty: %s", async state => {
     const f = await fixture("native_session_interrupted", 0, state);
