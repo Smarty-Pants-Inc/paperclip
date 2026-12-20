@@ -8,7 +8,7 @@ import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.j
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
+import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
 import { issueService } from "../services/issues.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
@@ -87,21 +87,27 @@ describe("a manual Pause during a person's Stop", () => {
     if (extra === "both") {
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, sourceEventId: "other-entered",
         eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${other}`, payload: { kind: "userMessage" } } } });
-      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3, sourceEventId: "only-other", eventType: "item.completed",
+      if (scenario === "steer only") await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3,
+        sourceEventId: "only-other", eventType: "item.completed",
         payload: { prpEvent: { turnId: "turn-1", payload: { kind: "agentMessage", channel: "final", answers: [other] } } } });
     }
     if (scenario.startsWith("explicit")) {
       const writer = issueService(db);
       const posted = await writer.addComment(issueId, scenario === "explicit marker" ? "Stopped." : "The answer is blue.", { agentId, runId });
       const latest = scenario === "explicit earlier" ? await writer.addComment(issueId, "A later note.", { agentId, runId }) : posted;
+      const answers = scenario === "explicit names steer" || scenario === "explicit steer only" ? [other!]
+        : scenario === "explicit names opening" ? [opening] : scenario === "explicit names both" ? [opening, other!] : undefined;
+      const [final] = scenario === "explicit status" ? [] : await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3,
+        eventType: "item.completed", sourceEventId: "final", payload: { prpEvent: { runId, turnId: "turn-1", itemId: "reply", sourceEventId: "final",
+          payload: { kind: "agentMessage", channel: "final", text: posted.body, answers } } } }).returning();
       const { decision } = resolveHeartbeatRunResponse({ resultJson: null, nativeFinalAnswer: true, existingComment: latest,
-        runComments: [latest, posted], finalAgentMessage: { channel: "final", sourceEventId: "final", text: posted.body } });
-      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id });
+        runComments: [latest, posted], finalAgentMessage: final && readCompletedAssistantMessageCandidate({ seq: final.seq, prpEvent: final.payload?.prpEvent }) });
+      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id, sourceEventId: null });
       if (scenario === "explicit earlier") expect(decision.reasonCodes).toContain("run_comment_holds_final_answer");
       const semanticToolReceipts = scenario === "explicit progress" ? { note: { operationId: "report_progress", result: { commentId: posted.id } } } : {};
-      const continuousReplies = scenario === "explicit steer only" ? { steer: { questionCommentIds: [other], commentId: posted.id } } : {};
       await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, presentationDecision: decision,
-        semanticToolReceipts, continuousReplies } }).where(eq(heartbeatRuns.id, runId));
+        semanticToolReceipts, ...(scenario === "explicit steer only" ? { continuousReplies: { steer: { questionCommentIds: [other], commentId: posted.id } } } : {})
+      } }).where(eq(heartbeatRuns.id, runId));
     }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
@@ -145,9 +151,19 @@ describe("a manual Pause during a person's Stop", () => {
   }, 60_000);
 
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
-    "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed"] as const)(
+    "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed",
+    "explicit names steer", "explicit names opening", "explicit names both", "explicit unnamed", "explicit status",
+    "empty presses", "malformed presses", "bad press time"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
-      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario.endsWith("steer only") ? "both" : "none", scenario);
+      const both = scenario.endsWith("steer only") || scenario.startsWith("explicit names") || scenario === "explicit unnamed";
+      const own = ["empty presses", "malformed presses", "bad press time"].includes(scenario);
+      const f = await stopped(own ? "own" : scenario === "steer" || scenario === "own" ? scenario : both ? "both" : "none", scenario);
+      if (own) {
+        const presses = scenario === "empty presses" ? [] : scenario === "malformed presses" ? [{}]
+          : [{ ...((await f.readRun()).resultJson!.personStopPresses as object[])[0], pressedAt: "bad" }];
+        await db.update(heartbeatRuns).set({ resultJson: sql`jsonb_set(${heartbeatRuns.resultJson}, '{personStopPresses}', ${JSON.stringify(presses)}::jsonb)` })
+          .where(eq(heartbeatRuns.id, f.runId));
+      }
       const lifecycle = createAgentLifecycle(db);
       await lifecycle.pauseAgent(f.agentId);
       const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
@@ -181,7 +197,9 @@ describe("a manual Pause during a person's Stop", () => {
         const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
         expect(await state()).toBe("paused");
         const owed = ["opening", "steer", "stopped marker", "steer only", "explicit steer only", "explicit marker", "explicit progress",
-          "joined later", "missed"].includes(scenario);
+          "joined later", "missed", "explicit names steer", "explicit names opening", "explicit unnamed", "explicit status"].includes(scenario);
+        const expectedIds = scenario === "explicit unnamed" ? [f.opening, f.other]
+          : [f.later ?? (scenario === "steer" || scenario === "explicit names opening" ? f.other : f.opening)];
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
         expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
@@ -196,7 +214,7 @@ describe("a manual Pause during a person's Stop", () => {
         }
         const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
         expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
-          contextSnapshot: { wakeCommentIds: [f.later ?? (scenario === "steer" ? f.other : f.opening)] } }] : []);
+          contextSnapshot: { wakeCommentIds: expectedIds } }] : []);
       } finally { await work.stop(); }
     });
 
