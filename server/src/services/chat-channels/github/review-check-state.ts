@@ -25,7 +25,7 @@ export async function githubReviewRun(
     ? await db
         .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
         .from(heartbeatRuns)
-        .where(eq(heartbeatRuns.id, review.runId))
+        .where(and(eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.id, review.runId)))
     : [];
   if (run) return run;
   // Read the delivery's few comments first. A join lets the planner walk
@@ -40,6 +40,8 @@ export async function githubReviewRun(
     )
     .where(
       and(
+        eq(chatDeliveries.companyId, scope.companyId),
+        eq(chatMessageLinks.companyId, scope.companyId),
         eq(chatDeliveries.endpointId, scope.endpointId),
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${scope.deliveryId}`,
         isNotNull(chatMessageLinks.commentId),
@@ -85,6 +87,8 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       and(
         eq(chatEndpoints.id, action.endpointId),
         eq(chatEndpoints.companyId, action.companyId),
+        eq(chatGitHubConfigurations.companyId, action.companyId),
+        eq(chatEndpointResources.companyId, action.companyId),
         eq(chatEndpointResources.providerResourceId, event.repository),
       ),
     );
@@ -101,19 +105,23 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [review] = await db
+  const [latest] = await db
     .select()
     .from(chatGitHubReviews)
     .where(
       and(
+        eq(chatGitHubReviews.companyId, action.companyId),
         eq(chatGitHubReviews.endpointId, action.endpointId),
         eq(chatGitHubReviews.repositoryId, event.repositoryId),
         eq(chatGitHubReviews.pullNumber, event.pullNumber),
         eq(chatGitHubReviews.headSha, event.headSha),
       ),
     )
-    .orderBy(desc(chatGitHubReviews.createdAt))
+    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
     .limit(1);
+  // Enqueue precedes delivery processing. Until the new receipt exists, the
+  // replaced review is still the latest but cannot supply this check's run.
+  const review = latest?.id === action.payload.replacesReviewId ? undefined : latest;
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
   const run = review
     ? await githubReviewRun(db, {
@@ -128,6 +136,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .from(chatDeliveries)
     .where(
       and(
+        eq(chatDeliveries.companyId, action.companyId),
         eq(chatDeliveries.endpointId, action.endpointId),
         sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
       ),

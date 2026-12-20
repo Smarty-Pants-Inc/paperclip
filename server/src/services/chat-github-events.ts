@@ -311,6 +311,7 @@ export async function githubAutomaticAdmission(
         eq(chatExternalPrincipals.companyId, endpoint.companyId),
         eq(chatExternalPrincipals.provider, "github"),
         eq(chatExternalPrincipals.externalId, context.author.id),
+        eq(chatIdentityLinks.companyId, endpoint.companyId),
         eq(chatIdentityLinks.endpointId, endpoint.id),
       ),
     );
@@ -395,15 +396,16 @@ export async function githubPendingReview(
   ));
   // A reopen advances the row version to fence a worker that saw the pull
   // closed but hasn't committed cancellation yet. Preserve its retry state.
-  const [pending] = event.event === "reopened"
-    ? await tx.update(chatActions).set({ updatedAt: new Date() }).where(pendingCheck).returning({ id: chatActions.id })
-    : await tx.select({ id: chatActions.id }).from(chatActions).where(pendingCheck).limit(1);
-  if (pending) return pending;
+  const identity = { id: chatActions.id, providerActionId: chatActions.providerActionId };
+  const pending = event.event === "reopened"
+    ? await tx.update(chatActions).set({ updatedAt: new Date() }).where(pendingCheck).returning(identity)
+    : await tx.select(identity).from(chatActions).where(pendingCheck).for("update");
 
   // Follow the newest review as the check worker does. Its original webhook
   // ID addresses one action without scanning the endpoint's cancelled history.
   const [review] = await tx
     .select({
+      id: chatGitHubReviews.id,
       deliveryId: sql<string>`${chatGitHubReviews.event}->>'deliveryId'`,
       runId: chatGitHubReviews.runId,
       state: chatGitHubReviews.state,
@@ -417,16 +419,22 @@ export async function githubPendingReview(
       eq(chatGitHubReviews.pullNumber, event.pullNumber),
       eq(chatGitHubReviews.headSha, event.headSha),
     ))
-    .orderBy(desc(chatGitHubReviews.createdAt))
+    .orderBy(desc(chatGitHubReviews.createdAt), desc(chatGitHubReviews.id))
     .limit(1);
-  if (!review || review.assessed || !["queued", "running"].includes(review.state)) return null;
-  // The row's state is the check's projection, and a cancelled check stops
-  // advancing it. Read the run itself: one that ended without an assessment
-  // leaves no one reviewing this head, so the event is admitted as usual.
+  // Another delivery can already own a check but not yet have a review row.
+  // Never attribute this review's terminal run to that new admission.
+  if (!review || review.assessed || pending.some(row => row.providerActionId !== `github-check:${review.deliveryId}`)) {
+    return { pending: pending.length > 0 };
+  }
+  // Both a pending and a cancelled check can lag behind the run. Retire the
+  // matching action only if policy actually admits a replacement, in enqueue.
   if (githubReviewRunEnded(await githubReviewRun(tx, {
     companyId: endpoint.companyId, endpointId: endpoint.id,
     assignedAgentId: endpoint.assignedAgentId, deliveryId: review.deliveryId,
-  }, review))) return null;
+  }, review))) {
+    return { pending: false, replacement: { reviewId: review.id, checkId: pending[0]?.id } };
+  }
+  if (pending.length || !["queued", "running"].includes(review.state)) return { pending: pending.length > 0 };
 
   await notifyGitHubReviewChecks(tx, {
     companyId: endpoint.companyId, endpointId: endpoint.id,
@@ -443,7 +451,7 @@ export async function githubPendingReview(
       sql`${chatActions.payload}->>'runtimeGeneration' = ${String(generation)}`,
     ))
     .returning({ id: chatActions.id });
-  return resumed ?? null;
+  return { pending: !!resumed };
 }
 
 export async function githubPreviousAssessment(

@@ -23,15 +23,15 @@ export async function notifyGitHubReviewChecks(tx: object, scope: Scope) {
 export function registerGitHubReviewCheckWork(
   db: Db,
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  dispatch: (id: string, canContinue: () => boolean) => Promise<unknown>,
+  dispatch: (action: Pick<Entry, "companyId" | "id">, canContinue: () => boolean) => Promise<unknown>,
   canRun: () => boolean,
 ) {
   const reviewIssueId = sql<string | null>`(select r.issue_id from ${chatGitHubReviews} r
-    where r.endpoint_id = ${chatActions.endpointId}
+    where r.company_id = ${chatActions.companyId} and r.endpoint_id = ${chatActions.endpointId}
       and r.repository_id = ${chatActions.payload}->'event'->>'repositoryId'
       and r.pull_number = (${chatActions.payload}->'event'->>'pullNumber')::integer
       and r.head_sha = ${chatActions.payload}->'event'->>'headSha'
-    order by r.created_at desc limit 1)`;
+    order by r.created_at desc, r.id desc limit 1)`;
   async function page(scope?: Scope, cursor?: string, actionId?: string) {
     return db.select({ action: chatActions, reviewIssueId,
       leaseExpiresAt: sql<string | null>`(select max(l.expires_at) from ${chatEndpointLeases} l
@@ -97,11 +97,12 @@ export function registerGitHubReviewCheckWork(
       throw signal?.reason ?? new Error("GitHub review check recovery stopped");
     },
     check: async (value: Entry, signal?: AbortSignal) => {
-      const [row] = await page(undefined, undefined, value.id);
+      const scope = { companyId: value.companyId };
+      const [row] = await page(scope, undefined, value.id);
       const current = row ? await entry(row) : null;
       if (!current || current.dueAt > Date.now() || !canRun() || signal?.aborted) return current;
-      await dispatch(current.id, () => canRun() && !signal?.aborted);
-      const [remaining] = await page(undefined, undefined, value.id);
+      await dispatch(current, () => canRun() && !signal?.aborted);
+      const [remaining] = await page(scope, undefined, value.id);
       return remaining ? entry(remaining) : null;
     },
   }, canRun);

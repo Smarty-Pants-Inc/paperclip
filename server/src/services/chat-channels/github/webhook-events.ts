@@ -133,7 +133,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
         return new Response("ignored", { status: 200 });
       }
       const admission = await db.transaction(async tx => {
-        const pending = await githubPendingReview(tx, endpoint, event);
+        const { pending, replacement } = await githubPendingReview(tx, endpoint, event);
         // Marking a pull request ready, reopening it or labeling it does not change its code. When this
         // exact head is already assessed, its review and check stand as they are. This is read after the
         // pending check: a check settles only once its assessment is committed, so a head whose check
@@ -144,7 +144,7 @@ export function createGitHubWebhookEvents(db: Db, options: EventOptions) {
         }
         if (pending) return { allowed: false as const, reason: "review_already_pending" };
         const decision = await githubAutomaticAdmission(tx, endpoint, event);
-        if (decision) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, decision.allowed, decision.reason, tx);
+        if (decision) await githubReviewCheckService(db, fetchImpl).enqueue(endpoint, event, decision.allowed, decision.reason, tx, replacement);
         return decision;
       });
       if (!admission?.allowed) {
