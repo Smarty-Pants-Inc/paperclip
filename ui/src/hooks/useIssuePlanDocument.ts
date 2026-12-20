@@ -319,16 +319,20 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
     !planState?.isInvalidated &&
-    // A fresh live null already answers the question. A stale absence still
-    // waits for a pending metadata read before deciding whether to fetch.
-    (planState?.data === undefined ||
-      (planState.data === null && Date.now() - planState.dataUpdatedAt >= PLAN_DOCUMENT_STALE_TIME_MS) ||
-      isRestoredSavedRead(queryClient, queryKey));
+    (planState?.data == null || isRestoredSavedRead(queryClient, queryKey));
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
       if (!shouldDeferWhileMetadataFetching) return () => {};
-      return queryClient.getQueryCache().subscribe(onStoreChange);
+      // A mounted null can go stale without a render. Follow only the metadata
+      // reads that can change the wait, including reads under an issue alias.
+      return queryClient.getQueryCache().subscribe(event => {
+        if (event.type !== "updated" && event.type !== "removed") return;
+        const [scope, kind, , view] = event.query.queryKey;
+        if (scope !== "issues") return;
+        if ((kind === "documents" && (!view || view === "list")) ||
+            (kind === "detail" && (!view || view === "core"))) onStoreChange();
+      });
     },
     [queryClient, shouldDeferWhileMetadataFetching],
   );
