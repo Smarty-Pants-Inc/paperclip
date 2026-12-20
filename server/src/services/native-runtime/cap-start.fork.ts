@@ -3,7 +3,6 @@ import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, na
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
-import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
@@ -35,7 +34,10 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
   if (!prior || [prior.executionRunId, prior.checkoutRunId].some(id => id && id !== run.id && id !== source)) return "superseded";
 
-  const { issueService, TERMINAL_HEARTBEAT_RUN_STATUSES } = await import("../issues.js");
+  // Both services depend on heartbeat. Resolve them only on the cap path.
+  const [{ issueService, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup }] = await Promise.all([
+    import("../issues.js"), import("../execution-blocker.js"),
+  ]);
   if (cause === "check" && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
       !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" })) {
     const [waiting] = await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
