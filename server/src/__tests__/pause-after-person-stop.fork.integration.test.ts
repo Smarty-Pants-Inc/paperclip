@@ -2,10 +2,12 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, budgetIncidents, budgetPolicies, budgetResumeClaims,
+  companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { applyAgentBudgetHoldInTransaction, configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
+import { budgetService } from "../services/budgets.js";
 import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
@@ -342,7 +344,25 @@ describe("a manual Pause during a person's Stop", () => {
     }
   }
 
-  it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"]] as const)(
+  async function stopAndRaiseBudget(companyId: string, agentId: string, runId: string, owner: string,
+    work: ReturnType<typeof configureAgentLifecycle>) {
+    const scope = { companyId, scopeType: "agent" as const, scopeId: agentId, windowKind: "calendar_month_utc" as const };
+    const [policy] = await db.insert(budgetPolicies).values({ ...scope, amount: 1, hardStopEnabled: true, isActive: true }).returning();
+    const [incident] = await db.insert(budgetIncidents).values({ ...scope, policyId: policy!.id, metric: "billed_cents",
+      windowStart: new Date(Date.now() - 86_400_000), windowEnd: new Date(Date.now() + 86_400_000),
+      thresholdType: "hard", amountLimit: 1, amountObserved: 0, createdAt: new Date(Date.now() - 1000) }).returning();
+    await db.transaction(tx => applyAgentBudgetHoldInTransaction(tx as unknown as typeof db, companyId, agentId, true));
+    await work.process(agentId);
+    const [cancelled] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(cancelled?.status).toBe("cancelled");
+    expect.soft(cancelled?.resultJson?.pauseStop).toMatchObject({ holds: ["budget"] });
+    await budgetService(db).resolveIncident(companyId, incident!.id, { action: "raise_budget_and_resume", amount: 500 }, owner, "local_implicit");
+    const claims = await db.select().from(budgetResumeClaims).where(eq(budgetResumeClaims.runId, runId));
+    expect(claims).toMatchObject([{ runId, incidentId: incident!.id }]);
+  }
+
+  it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"],
+    ["queued", "budget alone"], ["queued", "budget after Resume"]] as const)(
     "checks the promoted member's %s message and session with admission closed: %s", async (extra, first) => {
     const f = await stopped(extra);
     const heartbeat = heartbeatService(db);
@@ -364,6 +384,7 @@ describe("a manual Pause during a person's Stop", () => {
     const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
     const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
     try {
+      if (first === "budget alone") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
       await lifecycle.pauseAgent(f.agentId);
       if (first === "unrelated") {
         // The label alone must not exempt a run with no matching predecessor.
@@ -384,6 +405,7 @@ describe("a manual Pause during a person's Stop", () => {
       expect(await state()).toBe("ready");
       expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
         responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+      if (first === "budget after Resume") return await stopAndRaiseBudget(f.companyId, f.agentId, queued[0]!.id, f.owner, work);
       const claims = await claimWithIdentity(f.companyId, f.agentId, f.issueId);
       expect(claims).toMatchObject([{ active: f.member, message: f.other, run: {
         id: queued[0]!.id, status: "running", startedAt: expect.any(Date), responsibleUserId: f.member,
