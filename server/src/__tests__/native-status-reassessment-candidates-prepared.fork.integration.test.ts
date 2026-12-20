@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companies, createDb, issues } from "@paperclipai/db";
+import { agents, companies, completionContracts, createDb, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults,
+  statusDecisionEffects, statusDecisions, workAssessments } from "@paperclipai/db";
 import { nativeStatusReassessmentWork } from "../services/native-runtime/native-status-reassessment-work.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -73,4 +74,86 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(texts).toHaveLength(4);
     expect(texts.every(text => text.chars <= 8_192)).toBe(true);
   });
+
+  /** A task whose status changed after `runs` finished native runs, each with its result, assessment and finalization, so that
+   * each run is a candidate. `decision` gives each run a status decision whose effect is delivered or pending, or none. */
+  async function changedTask(company: string, agent: string, runs: number, decision: "delivered" | "pending" | "none") {
+    const issue = randomUUID();
+    await db.insert(issues).values({ id: issue, companyId: company, title: "Changed", status: "blocked", statusVersion: runs + 10,
+      assigneeAgentId: agent });
+    const [contract] = await db.insert(completionContracts).values({ companyId: company, issueId: issue, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard", completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: { revision: "test", objective: "Work", criteria: [] },
+      canonicalSha256: randomUUID().replaceAll("-", ""), createdByActorType: "system", createdByActorId: "test" })
+      .returning({ id: completionContracts.id });
+    const rows = Array.from({ length: runs }, (_, index) => ({ index, run: randomUUID(), result: randomUUID(), assessment: randomUUID(),
+      decision: decision === "none" ? null : randomUUID(), at: new Date(Date.now() - (runs - index) * 60_000) }));
+    await db.insert(heartbeatRuns).values(rows.map(row => ({ id: row.run, companyId: company, agentId: agent, invocationSource: "assignment",
+      status: "succeeded", runtimeMode: "native", nativeIssueId: issue, completionContractId: contract!.id, contextSnapshot: { issueId: issue },
+      createdAt: row.at, startedAt: row.at, finishedAt: new Date(row.at.getTime() + 5_000) })));
+    await db.insert(nativeRunResults).values(rows.map(row => ({ id: row.result, companyId: company, issueId: issue, runId: row.run,
+      completionContractId: contract!.id, turnId: `turn-${row.index}`, serverFingerprint: `fp-${row.result}`, canonicalSha256: `sha-${row.result}`,
+      schemaStatus: "accepted", resultJson: { result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "yielded", summary: "ok" },
+        terminal: { state: "succeeded", reportedWorkDisposition: "yielded" } }, createdAt: row.at })));
+    await db.insert(workAssessments).values(rows.map(row => ({ id: row.assessment, companyId: company, issueId: issue, runId: row.run,
+      contractId: contract!.id, resultId: row.result, triggerKind: "run_result", triggerActorCompanyId: company, policyVersion: "v1",
+      priorIssueStatus: "in_progress", priorStatusVersion: row.index, assessmentJson: { attentionRequests: [] },
+      inputDigest: `input-${row.assessment}`, createdAt: row.at })));
+    const decided = rows.filter(row => row.decision !== null);
+    if (decided.length) {
+      await db.insert(statusDecisions).values(decided.map(row => ({ id: row.decision!, companyId: company, issueId: issue, runId: row.run,
+        assessmentId: row.assessment, decisionVersion: row.index + 1, policyVersion: "v1", fromStatus: "in_progress", toStatus: "in_progress",
+        reasonCode: "live_continuation_registered", decisionJson: { statusAction: "transition", projectedStatusVersion: row.index + 1 },
+        decisionDigest: `digest-${row.decision}`, applicationState: "applied", appliedAt: row.at, createdAt: row.at })));
+      await db.insert(statusDecisionEffects).values(decided.map(row => ({ companyId: company, issueId: issue, decisionId: row.decision!,
+        ordinal: 0, effectKind: "enqueue_continuation", targetType: "agent_wakeup_request", idempotencyKey: `effect-${row.decision}`, payload: {},
+        deliveryState: decision === "pending" ? "pending" : "delivered", deliveredAt: decision === "pending" ? null : row.at })));
+    }
+    await db.insert(nativeRunFinalizations).values(rows.map(row => ({ runId: row.run, companyId: company, issueId: issue, phase: "committed",
+      resultId: row.result, assessmentId: row.assessment, decisionId: row.decision, createdAt: row.at, updatedAt: row.at })));
+    return { issue, runs: rows.map(row => row.run) };
+  }
+
+  it("reads the same candidates on its prepared texts under custom and generic plans, past a page, and skips a pending decision", async () => {
+    const company = randomUUID(), agent = randomUUID();
+    await db.insert(companies).values({ id: company, name: "Reassessment candidates", issuePrefix: "RSB" });
+    await db.insert(agents).values({ id: agent, companyId: company, name: "Agent" });
+    // More than one page of candidates (a page is 100), a run whose decision's effect is still pending, one whose effect
+    // was delivered, and one without a decision.
+    const paged = await changedTask(company, agent, 105, "delivered");
+    const eligible = await changedTask(company, agent, 1, "delivered");
+    const pendingTask = await changedTask(company, agent, 1, "pending");
+    const undecided = await changedTask(company, agent, 1, "none");
+    await db.execute(sql`analyze`);
+    const expected = [...paged.runs, ...eligible.runs, ...undecided.runs].sort();
+    const ids = (entries: Array<{ id: string }>) => entries.map(entry => entry.id);
+    const reads = async (target: ReturnType<typeof createDb>) => {
+      const work = nativeStatusReassessmentWork(target);
+      return {
+        company: ids(await work.load({ companyId: company })),
+        pending: ids(await work.load({ companyId: company, issueId: pendingTask.issue })),
+        eligible: ids(await work.load({ companyId: company, issueId: eligible.issue })),
+        undecided: ids(await work.load({ companyId: company, issueId: undecided.issue })),
+        check: await work.check({ id: pendingTask.runs[0]!, companyId: company, issueId: pendingTask.issue, agentId: agent, dueAt: 0 }),
+      };
+    };
+    const want = { company: expected, pending: [], eligible: eligible.runs, undecided: undecided.runs, check: null };
+    // Without prepared statements, as a reference.
+    expect(await reads(db)).toEqual(want);
+    const pagedTexts = async () => (await candidateTexts()).filter(text => text.text.includes('"native_run_finalizations"."run_id" > $'));
+    expect(await pagedTexts()).toEqual([]);
+    try {
+      for (const mode of ["force_custom_plan", "force_generic_plan", "force_generic_plan"]) {
+        await prepared.execute(sql.raw(`set plan_cache_mode = ${mode}`));
+        expect({ mode, ...await reads(prepared) }).toEqual({ mode, ...want });
+      }
+    } finally {
+      await prepared.execute(sql`reset plan_cache_mode`);
+    }
+    // The page after the first is held prepared and ran on its generic plan twice on this connection, the second time reusing it.
+    const after = await pagedTexts();
+    expect(after).toHaveLength(1);
+    expect(after[0]!.chars).toBeLessThanOrEqual(8_192);
+    expect({ generic: after[0]!.generic, custom: after[0]!.custom }).toEqual({ generic: 2, custom: 1 });
+  }, 120_000);
 });
