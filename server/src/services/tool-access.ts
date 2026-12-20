@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, syncActiveDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -3981,45 +3981,51 @@ export function toolAccessService(
         },
       );
     }
-    const sourceTemplateKey =
-      typeof connection.config.sourceTemplateKey === "string"
-        ? connection.config.sourceTemplateKey
+    // The fields this reconnect replaces, read from a connection row. They are
+    // read again from the row under the lock below: an edit may have moved a
+    // header to another path since `connection` was read.
+    const providedFieldsFor = (row: typeof connection) => {
+      const sourceTemplateKey =
+        typeof row.config.sourceTemplateKey === "string"
+          ? row.config.sourceTemplateKey
+          : null;
+      const galleryEntry = sourceTemplateKey
+        ? getConnectableAppDefinition(sourceTemplateKey)
         : null;
-    const galleryEntry = sourceTemplateKey
-      ? getConnectableAppDefinition(sourceTemplateKey)
-      : null;
-    const storedCredentialFields = connection.credentialRefs
-      .filter((ref) => ref.placement === "header" || ref.placement === "url")
-      .map((ref) => ({
-        label: ref.placement === "url" ? "MCP server URL" : ref.prefix === "Bearer " ? "App key" : ref.key ?? ref.name,
-        configPath: credentialRefConfigPath(ref),
-        helpUrl: "",
-        required: false,
-        placement: ref.placement,
-        key: ref.key,
-        prefix: ref.prefix,
-      }));
-    const galleryCredentialFields = galleryEntry
-      ? credentialFieldsForMethod(connectionMethodForConnection(galleryEntry, connection))
-      : [];
-    const credentialFields = galleryCredentialFields.length > 0
-      ? galleryCredentialFields
-      : storedCredentialFields.length > 0 ? storedCredentialFields : [
-          {
-            label: "App key",
-            configPath: "credentials.authorization",
-            helpUrl: "",
-            required: false,
-            placement: "header" as const,
-            key: "Authorization",
-            prefix: "Bearer ",
-          },
-        ];
+      const storedCredentialFields = row.credentialRefs
+        .filter((ref) => ref.placement === "header" || ref.placement === "url")
+        .map((ref) => ({
+          label: ref.placement === "url" ? "MCP server URL" : ref.prefix === "Bearer " ? "App key" : ref.key ?? ref.name,
+          configPath: credentialRefConfigPath(ref),
+          helpUrl: "",
+          required: false,
+          placement: ref.placement,
+          key: ref.key,
+          prefix: ref.prefix,
+        }));
+      const galleryCredentialFields = galleryEntry
+        ? credentialFieldsForMethod(connectionMethodForConnection(galleryEntry, row))
+        : [];
+      const credentialFields = galleryCredentialFields.length > 0
+        ? galleryCredentialFields
+        : storedCredentialFields.length > 0 ? storedCredentialFields : [
+            {
+              label: "App key",
+              configPath: "credentials.authorization",
+              helpUrl: "",
+              required: false,
+              placement: "header" as const,
+              key: "Authorization",
+              prefix: "Bearer ",
+            },
+          ];
 
-    const providedFields = credentialFields.filter(
-      (field) =>
-        (input.credentialValues[field.configPath]?.trim().length ?? 0) > 0,
-    );
+      return credentialFields.filter(
+        (field) =>
+          (input.credentialValues[field.configPath]?.trim().length ?? 0) > 0,
+      );
+    };
+    const providedFields = providedFieldsFor(connection);
     if (providedFields.length === 0)
       throw badRequest("Enter a replacement credential to reconnect this app");
 
@@ -4054,6 +4060,17 @@ export function toolAccessService(
         .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, companyId)))
         .for("update");
       const current = locked ?? connection;
+      const lockedFields = providedFieldsFor(current);
+      if (lockedFields.map((field) => field.configPath).join("\n") !== providedFields.map((field) => field.configPath).join("\n")) {
+        throw conflict("This connection's credentials changed while it was being reconnected. Reload it and reconnect again.", {
+          code: "connection_credentials_changed",
+        });
+      }
+      // The reconnect replaces the organization grant's refs at these paths
+      // only. Refuse before writing anything when a ref it keeps is not a
+      // company secret of this company.
+      if (!grantIdentity) await assertDefaultOrganizationGrantKeeps(tx, current, lockedFields.map((field) => field.configPath));
+      const replaced = new Map<string, ToolCredentialSecretRef>();
       const credentialSecretRefs = [
         ...(personalIdentity?.grant?.credentialSecretRefs ??
           agentGrant?.credentialSecretRefs ??
@@ -4062,9 +4079,9 @@ export function toolAccessService(
       const credentialRefs: McpConnectionCredentialRef[] = [
         ...(current.credentialRefs ?? []),
       ];
-      for (const field of providedFields) {
+      for (const field of lockedFields) {
         const value = input.credentialValues[field.configPath]!.trim();
-        if (field.placement === "url" && !remoteUrlCredentialMatchesPublicUrl(String(connection.config.url ?? ""), value)) {
+        if (field.placement === "url" && !remoteUrlCredentialMatchesPublicUrl(String(current.config.url ?? ""), value)) {
           throw badRequest("The replacement server URL must use the same endpoint as this connection.", {
             code: "mcp_remote_url_credential_mismatch",
           });
@@ -4090,6 +4107,7 @@ export function toolAccessService(
         const refIndex = credentialSecretRefs.findIndex((ref) => ref.configPath === field.configPath);
         if (refIndex >= 0) credentialSecretRefs[refIndex] = nextRef;
         else credentialSecretRefs.push(nextRef);
+        replaced.set(field.configPath, nextRef);
         if ((field.placement === "header" && field.key) || field.placement === "url") {
           const nextCredentialRef = {
             name: field.configPath,
@@ -4156,17 +4174,13 @@ export function toolAccessService(
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
-      // A shared reconnect rotates the connection's credential, and agent
-      // calls read it from the default organization grant. Bring that grant
-      // into line here, before the bindings are rebuilt from active grants.
-      if (!grantIdentity && nextConnection.credentialPolicy === "shared")
-        await ensureDefaultOrganizationGrant(nextConnection, tx);
-      // A per_user_with_fallback connection's calls without a personal grant
-      // read its active default organization grant. A reconnect that gives
-      // the connection a new secret must reach that grant as well; it never
-      // creates or reactivates one.
-      if (!grantIdentity && nextConnection.credentialPolicy === "per_user_with_fallback")
-        await syncActiveDefaultOrganizationGrant(nextConnection, tx);
+      // A shared or per_user_with_fallback connection's agent calls without a
+      // personal grant read its active default organization grant. Bring that
+      // grant into line at the paths this reconnect replaced, and only there,
+      // before the bindings are rebuilt from active grants. This never
+      // creates or reactivates a grant.
+      if (!grantIdentity)
+        await reconcileDefaultOrganizationGrant(tx, nextConnection, replaced);
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
@@ -5190,25 +5204,33 @@ export function toolAccessService(
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
       ]);
-      // Agent calls to a shared connection read its credentials from the
-      // default organization grant, so a credential edit must reach it.
+      // Agent calls to a shared connection, and those without a personal grant
+      // to a per_user_with_fallback one, read its credentials from the default
+      // organization grant, so a credential edit must reach it.
       const credentialEdit = input.credentialRefs !== undefined || input.credentialSecretRefs !== undefined;
+      const nextPolicy = input.credentialPolicy ?? existing.credentialPolicy;
       const grantFollowsCredentials = credentialEdit
-        && (input.credentialPolicy ?? existing.credentialPolicy) === "shared";
+        && (nextPolicy === "shared" || nextPolicy === "per_user_with_fallback");
       const alignsCredentials = grantFollowsCredentials && existing.transport !== "chat_sdk";
-      // The grant copies these refs, and an organization grant resolves only
+      // The grant takes these refs, and an organization grant resolves only
       // company secrets: refuse any other before anything is written.
       if (alignsCredentials && input.credentialSecretRefs !== undefined)
-        await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialSecretRefs);
+        await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialSecretRefs, "credentialSecretRefs");
+      if (alignsCredentials && input.credentialRefs !== undefined)
+        await assertCompanyScopedSecretRefs(db, existing.companyId, input.credentialRefs, "credentialRefs");
       await managementContext?.reauthorize();
+      // The connection's secret refs as read under the lock: the grant follows
+      // the paths at which this edit changes them.
+      let lockedCredentialSecretRefs = existing.credentialSecretRefs;
       // Credential columns are written only by an edit that names them, and
       // then from the row read under its lock: an edit that read the row
       // before a reconnect committed must not write the earlier refs back.
       const credentialsUnderLock = async (database: Db) => {
         if (!credentialEdit) return {};
         const [locked] = await database.select().from(toolConnections)
-          .where(eq(toolConnections.id, connectionId)).for("update");
+          .where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId))).for("update");
         const current = locked ?? existing;
+        lockedCredentialSecretRefs = current.credentialSecretRefs;
         const requestedCredentials = {
           credentialRefs: input.credentialRefs ?? current.credentialRefs,
           credentialSecretRefs: input.credentialSecretRefs !== undefined
@@ -5268,7 +5290,8 @@ export function toolAccessService(
             }
             if (existing.transport === "voice") await notifyVoiceChange(tx, { kind: "connection", id: existing.id });
             const rows = await write(tx);
-            if (grantFollowsCredentials) await syncActiveDefaultOrganizationGrant(rows[0]!, tx);
+            if (grantFollowsCredentials)
+              await reconcileDefaultOrganizationGrant(tx, rows[0]!, changedCredentialPaths(lockedCredentialSecretRefs, rows[0]!.credentialSecretRefs));
             await syncCredentialBindings(rows[0]!, [], tx);
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;
