@@ -50,6 +50,90 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
   }
 });
 
+test.describe("Classic task comments", () => {
+  test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] });
+
+  test("selection and a submitted rich paste survive the editor handoff", async ({ page, request, context }) => {
+    const company = await json(await request.post("/api/companies", { data: { name: "Comment handoff" } }));
+    const preferences = `/api/companies/${company.id}/workspace-preferences/me`;
+    const settings = "/api/instance/settings/experimental";
+    const { coordinatorWorkspaceEnabled } = await json(await request.get("/api/workspace-preferences/me"));
+    const { enableClassicTaskInterface, enableLegacyComposerSubmit } = await json(await request.get(settings));
+    let release!: () => void;
+    const typing = new Promise<void>(resolve => { release = resolve; });
+    try {
+      await json(await request.put(preferences, { data: { coordinatorWorkspaceEnabled: false } }));
+      await json(await request.patch(settings, { data: { enableClassicTaskInterface: true, enableLegacyComposerSubmit: false } }));
+      const issue = await json(await request.post(`/api/companies/${company.id}/issues`, {
+        data: { title: "Review the report", description: "Add a comment", status: "backlog" },
+      }));
+      const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
+        name: "Reader", adapterType: "process", adapterConfig: { command: "true" },
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      } }));
+      const reply = await json(await request.post(`/api/companies/${company.id}/issues`, {
+        data: { title: "Send the report", description: "Rich paste", status: "backlog", assigneeAgentId: agent.id },
+      }));
+      const second = await context.newPage();
+      await context.route("**/MarkdownEditor-*.js", async route => {
+        await typing;
+        await route.continue();
+      });
+      await Promise.all([
+        page.goto(`/${company.issuePrefix}/issues/${issue.identifier}`, { waitUntil: "domcontentloaded" }),
+        second.goto(`/${company.issuePrefix}/issues/${reply.identifier}`, { waitUntil: "domcontentloaded" }),
+      ]);
+      await page.bringToFront();
+      const composer = page.getByTestId("issue-chat-composer");
+      const shell = composer.locator("textarea");
+      await expect(shell).toBeEditable();
+      await shell.fill("Alpha");
+      await page.keyboard.type("Bravo");
+      await expect(shell).toHaveValue("AlphaBravo");
+      await shell.evaluate(el => (el as HTMLTextAreaElement).setSelectionRange(5, 10, "backward"));
+
+      // Both tabs wait for the same real chunk. Enter cannot post the
+      // clipboard's plain flavor before the rich conversion is available.
+      const paste = second.getByTestId("issue-chat-composer");
+      await second.bringToFront();
+      await paste.locator("textarea").focus();
+      await second.evaluate(() => navigator.clipboard.write([new ClipboardItem({
+        "text/plain": new Blob(["Report: value"], { type: "text/plain" }),
+        "text/html": new Blob(["<b>Report</b>: value"], { type: "text/html" }),
+      })]));
+      const posts: string[] = [];
+      second.on("request", req => {
+        if (req.method() === "POST" && req.url().endsWith("/comments")) posts.push(req.postDataJSON().body);
+      });
+      await second.keyboard.press("Control+v");
+      await second.keyboard.press("Enter");
+      await expect(paste.getByRole("button", { name: "Posting..." })).toBeDisabled();
+      expect(posts).toEqual([]);
+      release();
+      await expect.poll(async () => {
+        const comments = await json(await request.get(`/api/issues/${reply.id}/comments`));
+        return comments.map((comment: { body: string }) => comment.body);
+      }).toEqual(["**Report**: value"]);
+      expect(posts).toEqual(["**Report**: value"]);
+      await page.bringToFront();
+      const rich = composer.locator('[contenteditable="true"]');
+      await expect(rich).toBeFocused();
+      await expect(rich).toHaveText("AlphaBravo");
+      expect(await rich.evaluate(() => {
+        const range = window.getSelection();
+        return [range?.anchorOffset, range?.focusOffset];
+      })).toEqual([10, 5]);
+      await page.keyboard.type("X");
+      await expect(rich).toHaveText("AlphaX");
+    } finally {
+      release();
+      await json(await request.patch(settings, { data: { enableClassicTaskInterface, enableLegacyComposerSubmit } }));
+      await json(await request.put(preferences, { data: { coordinatorWorkspaceEnabled } }));
+      await request.delete(`/api/companies/${company.id}`);
+    }
+  });
+});
+
 test("Coordinator is standard and Classic is an explicit personal experiment", async ({ page, request }) => {
   const original = await json(await request.get("/api/workspace-preferences/me"));
   const f = await setup(request);

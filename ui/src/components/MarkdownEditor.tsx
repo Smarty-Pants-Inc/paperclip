@@ -48,6 +48,7 @@ import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/me
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
+import { importRichPaste, rememberRealmClass } from "../lib/rich-clipboard-markdown";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
 import {
   escapeUnsupportedAngleBrackets,
@@ -59,7 +60,11 @@ import { unescapeEqualsSigns } from "../lib/equals-markdown";
 import { preserveTrailingMarkdownSpaces, restoreTrailingMarkdownSpaces } from "../lib/trailing-markdown-spaces";
 import { isSafeMarkdownLinkUrl, markdownEditorPlugins } from "../lib/markdown-editor-plugins";
 import { $selectPlainOffset, loadPlainText, movedPlainOffset, plainTextEditorPlugin, readPlainCaret } from "../lib/plain-text-editor";
-import { $getRoot, $getSelection, $isRangeSelection, type LexicalEditor } from "lexical";
+import type { PlainTextSelection } from "../lib/plain-text-caret";
+import {
+  $getRoot, $getSelection, $isLineBreakNode, $isParagraphNode, $isRangeSelection, $isTextNode,
+  getNearestEditorFromDOMNode, type LexicalEditor,
+} from "lexical";
 import { cn } from "../lib/utils";
 import { useOptionalToastActions } from "../context/ToastContext";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -119,7 +124,14 @@ export interface MarkdownEditorProps {
 }
 
 export interface MarkdownEditorRef {
-  focus: () => void;
+  /** A Markdown source range is portable only if it maps exactly to the rendered text. */
+  canRestoreSelection?: (source: string) => boolean;
+  /** A native paste can outlive the click or key that submits it. */
+  queuePendingSubmit?: () => boolean;
+  /** If the rich editor failed to load, save what the native field shows as literal text. */
+  literalFallback?: () => string | undefined;
+  formatPaste?: (data: DataTransfer) => ((following: string) => string) | null;
+  focus: (selection?: PlainTextSelection) => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
   /** Give the editor a new value now, before the owner's re-render, so a keystroke in between edits it.
@@ -1001,10 +1013,12 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
     const lexical = plainTextRef.current ? lexicalEditorRef.current : null;
     const old = latestValueRef.current, caret = lexical ? readPlainCaret(lexical) : null;
     setEditorContent(next);
+    // The discrete caret update also notifies the plain-text listener. It is
+    // still part of the external transfer, not an edit by the user.
+    latestValueRef.current = next;
     if (lexical && caret !== null) {
       lexical.update(() => $selectPlainOffset(movedPlainOffset(old, next, caret, insertedAt)), { discrete: true });
     }
-    latestValueRef.current = next;
   }, [setEditorContent]);
 
   useImperativeHandle(forwardedRef, () => ({
@@ -1013,12 +1027,49 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       // The raw fallback shows the stored markdown: give it the text now too.
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
     },
-    focus: () => {
+    formatPaste: (data) => {
+      const markdown = importRichPaste(data);
+      if (!markdown) return null;
+      // The next typed character may make a trailing underscore intraword.
+      return (following) => {
+        const adjacent = following.match(/^[\p{L}\p{N}]/u)?.[0] ?? "";
+        const stored = toStoredForm(markdown + adjacent);
+        return stored.slice(0, stored.length - adjacent.length);
+      };
+    },
+    canRestoreSelection: (source) => {
+      if (richEditorError) return fallbackTextareaRef.current?.value === source;
+      const editor = getNearestEditorFromDOMNode(containerRef.current?.querySelector("[data-lexical-editor]") ?? null);
+      if (!editor) return false;
+      // Reject formatting nodes, decorators and Markdown normalization rather
+      // than interpreting a source offset as a position in a different string.
+      return editor.getEditorState().read(() => {
+        const blocks = $getRoot().getChildren();
+        return blocks.every((block) => $isParagraphNode(block) && block.getChildren().every((node) =>
+          $isLineBreakNode(node) || ($isTextNode(node) && node.isSimpleText() && node.getFormat() === 0),
+        )) && blocks.map((block) => block.getTextContent()).join("\n") === source;
+      });
+    },
+    focus: (selection?: PlainTextSelection) => {
       if (richEditorError) {
         fallbackTextareaRef.current?.focus();
+        if (selection) fallbackTextareaRef.current?.setSelectionRange(selection.start, selection.end, selection.direction);
         return;
       }
-      ref.current?.focus(undefined, { defaultSelection: "rootEnd" });
+      const restoreSelection = selection
+        ? () => {
+            const editor = lexicalEditorRef.current ?? getNearestEditorFromDOMNode(
+              containerRef.current?.querySelector("[data-lexical-editor]") ?? null,
+            );
+            const { start, end, direction } = selection;
+            editor?.getRootElement()?.focus({ preventScroll: true });
+            editor?.update(() => {
+              if (direction === "backward") $selectPlainOffset(end, start);
+              else $selectPlainOffset(start, end);
+            }, { discrete: true });
+          }
+        : undefined;
+      ref.current?.focus(restoreSelection, { defaultSelection: "rootEnd" });
     },
     insertMarkdown,
     clear: () => {
@@ -1027,7 +1078,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setEditorContent("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent]);
+  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent, toStoredForm]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1167,6 +1218,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
       codeBlockLanguages: CODE_BLOCK_LANGUAGES,
     }).slice(0, -1);
+    all.push({ init: rememberRealmClass });
     if (formattingToolbar) {
       all.push(toolbarPlugin({
         toolbarContents: () => <>

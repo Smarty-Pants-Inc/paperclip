@@ -1,6 +1,6 @@
 import * as mdxeditor from "@mdxeditor/editor";
 import { exportVisitors$, usedLexicalNodes$, type RealmPlugin } from "@mdxeditor/editor";
-import { $generateNodesFromSerializedNodes } from "@lexical/clipboard";
+import { $generateNodesFromSerializedNodes, $insertDataTransferForRichText } from "@lexical/clipboard";
 import {
   $createParagraphNode,
   $getRoot,
@@ -168,7 +168,7 @@ function faithful(markdown: string, parts: SourceParts): boolean {
   return written.length === parts.rowCells.length && written.every((cells, index) => cells === parts.rowCells[index]);
 }
 
-export function richClipboardMarkdown(serialized: unknown[]): string | null {
+function clipboardEditor() {
   const { corePlugin, exportMarkdownFromLexical: exportMarkdown, toMarkdownExtensions$, toMarkdownOptions$ } = mdxeditor as unknown as UntypedExports;
   if (!realmConstructor || !corePlugin || !exportMarkdown || !toMarkdownExtensions$ || !toMarkdownOptions$) {
     if (!reportedMissingExport) {
@@ -177,15 +177,51 @@ export function richClipboardMarkdown(serialized: unknown[]): string | null {
     }
     return null;
   }
+  const realm = new realmConstructor();
+  for (const plugin of richPlugins(corePlugin)) (plugin as { init?: (realm: RealmLike) => void }).init?.(realm);
+  const nodes = realm.getValue<Array<Klass<LexicalNode> | LexicalNodeReplacement>>(usedLexicalNodes$);
+  const editor = createEditor({
+    namespace: "paperclip-rich-clipboard",
+    nodes: [...nodes, MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
+    onError: (error) => { throw error; },
+  });
+  return { editor, exportMarkdown, realm, toMarkdownOptions$, toMarkdownExtensions$ };
+}
+
+/** Use the rich editor's own paste and export rules, including Markdown escapes. */
+export function importRichPaste(data: DataTransfer): string | null {
   try {
-    const realm = new realmConstructor();
-    for (const plugin of richPlugins(corePlugin)) (plugin as { init?: (realm: RealmLike) => void }).init?.(realm);
-    const nodes = realm.getValue<Array<Klass<LexicalNode> | LexicalNodeReplacement>>(usedLexicalNodes$);
-    const editor = createEditor({
-      namespace: "paperclip-rich-clipboard",
-      nodes: [...nodes, MentionAwareLinkNode, mentionAwareLinkNodeReplacement],
-      onError: (error) => { throw error; },
-    });
+    const context = clipboardEditor();
+    if (!context) return null;
+    const { editor, exportMarkdown, realm, toMarkdownOptions$, toMarkdownExtensions$ } = context;
+    let markdown = "";
+    editor.update(() => {
+      const root = $getRoot();
+      const paragraph = $createParagraphNode();
+      root.append(paragraph);
+      $insertDataTransferForRichText(data, paragraph.selectStart(), editor);
+      markdown = exportMarkdown({
+        root,
+        visitors: realm.getValue<unknown[]>(exportVisitors$),
+        toMarkdownExtensions: realm.getValue<unknown[]>(toMarkdownExtensions$),
+        toMarkdownOptions: realm.getValue<Record<string, unknown>>(toMarkdownOptions$),
+        jsxComponentDescriptors: [],
+        jsxIsAvailable: false,
+      });
+    }, { discrete: true });
+    // The exporter terminates its document; a clipboard fragment does not.
+    const trailing = data.getData("text/plain").match(/\n+$/)?.[0] ?? "";
+    return markdown.replace(/\n+$/, "") + trailing || null;
+  } catch {
+    return null;
+  }
+}
+
+export function richClipboardMarkdown(serialized: unknown[]): string | null {
+  try {
+    const context = clipboardEditor();
+    if (!context) return null;
+    const { editor, exportMarkdown, realm, toMarkdownOptions$, toMarkdownExtensions$ } = context;
     let markdown = "";
     editor.update(() => {
       const root = $getRoot();
