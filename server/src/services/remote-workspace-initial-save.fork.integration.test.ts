@@ -529,22 +529,29 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "deleted addition", "retry missing", "swept missing", "swept located"] as const)(
+    "authorized addition", "authorized tag", "deleted addition", "addition moves pin", "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || scenario === "deleted addition" || scenario === "addition moves pin";
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
+      : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
       : "printf provisioned > prepared.txt";
-    const runtimeProvisionCommand = scenario === "authorized addition" || scenario === "deleted addition"
-      ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
+    const runtimeProvisionCommand = scenario === "addition moves pin" ? "git merge --ff-only origin/main"
+      : scenario === "authorized addition" || scenario === "deleted addition"
+        ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
     const ready = await prepareRemoteWorkspace({ ...input, provisionCommand, runtimeProvisionCommand });
     const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
     const checkouts = (root: string) => [root, ...repositories.map(repo => path.join(root, repo.relativePath))];
     const heads = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "HEAD")));
     const branches = (root: string) => Promise.all(checkouts(root).map(repo => git(repo, "rev-parse", "--abbrev-ref", "HEAD")));
+    // Ordinary fresh setup sees every configured checkout, not just the primary.
+    if (adding) for (const dir of checkouts(ready.remoteRoot)) {
+      expect(await fs.readFile(path.join(dir, "prepared.txt"), "utf8")).toBe("provisioned");
+    }
     const before = await heads(ready.remoteRoot), originalBranches = await branches(ready.remoteRoot);
     if (configured) expect(originalBranches).toEqual(["task-branch", "main", "main"]);
     const boundary = saveRemoteWorkspace({ ...input, workspace: ready.workspace, assertOwned: async () => {} });
@@ -595,7 +602,6 @@ describe("first save of a new repository workspace", () => {
     const binding = { companyId, issueId, agentId, projectId: input.workspace.projectId,
       projectWorkspaceId: input.workspace.projectWorkspaceId };
     let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
-    const adding = scenario === "authorized addition" || scenario === "authorized tag" || scenario === "deleted addition";
     if (adding) {
       if (scenario === "deleted addition") await git(source.paths[3]!, "branch", "requested");
       if (scenario === "authorized tag") {
@@ -627,6 +633,18 @@ describe("first save of a new repository workspace", () => {
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand, runtimeProvisionCommand });
+    if (scenario === "addition moves pin") {
+      await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      const originalOnly = await read();
+      const checkpoint = readRemoteWorkspaceAuthority(originalOnly.metadata)!.snapshotId;
+      expect(checkpoint).toEqual(expect.any(String));
+      await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: originalOnly, runId, target, lease,
+        assertOwned: async () => {} })).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(checkpoint);
+      const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(notes.filter(n => n.authorType === "system" && n.body.includes("provisioning moved"))).toHaveLength(1);
+      return;
+    }
     if (scenario === "deleted addition") {
       const extra = requested.repositories!.at(-1)!;
       await git(source.paths[3]!, "branch", "-d", "requested");
@@ -645,6 +663,8 @@ describe("first save of a new repository workspace", () => {
         expect(await heads(saved.root)).toEqual(before);
         expect(await branches(saved.root)).toEqual(originalBranches);
         await expect(fs.stat(path.join(saved.root, extra.relativePath))).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fs.readFile(path.join(saved.root, "prepared.txt"), "utf8")).toBe("provisioned");
+        await expect(fs.stat(path.join(saved.root, "setup.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       } finally { await saved.cleanup(); }
       const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
       expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(1);
@@ -674,7 +694,9 @@ describe("first save of a new repository workspace", () => {
       const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
         target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand, runtimeProvisionCommand });
       expect(await heads(next.remoteRoot)).toEqual(before);
-      expect(await fs.readFile(path.join(next.remoteRoot, extra.relativePath, "setup.txt"), "utf8")).toBe("setup");
+      for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
+        expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
+      }
       expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(await git(source.paths[3]!, "rev-parse", "requested"));
       expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
         throw new Error("the replacement already saved its originals");
@@ -701,9 +723,14 @@ describe("first save of a new repository workspace", () => {
           for (const root of [remoteRoot, saved.root]) {
             const addition = path.join(root, added.relativePath);
             expect(await git(addition, "rev-parse", "HEAD")).toBe(head);
+            // Project setup belongs to the originals' checkpoint. A snapshot retry won't run it again.
+            for (const checkout of checkouts(root)) {
+              expect(await fs.readFile(path.join(checkout, "prepared.txt"), "utf8")).toBe("provisioned");
+            }
+            await expect(fs.stat(path.join(addition, "prepared.txt"))).rejects.toMatchObject({ code: "ENOENT" });
             if (runtimeProvisionCommand) {
               for (const checkout of [...checkouts(root), addition]) {
-                expect.soft(await fs.readFile(path.join(checkout, "setup.txt"), "utf8").catch(() => null)).toBe("setup");
+                expect(await fs.readFile(path.join(checkout, "setup.txt"), "utf8")).toBe("setup");
               }
             }
           }
