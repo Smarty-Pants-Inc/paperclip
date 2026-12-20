@@ -61,6 +61,7 @@ export async function retireNativeRunnerIncarnation(db: Db, owner: NativeRunnerR
     leaseOwner: owner.leaseOwner,
   };
   const writer = checkpointDb(db);
+  // A stop, unlike a renewal, must wait for intake's KEY SHARE before checking the lease.
   const locked = writer.$with("locked_owner").as(writer.select({
     runId: nativeRunFinalizations.runId,
     leaseOwner: nativeRunFinalizations.leaseOwner,
@@ -72,7 +73,7 @@ export async function retireNativeRunnerIncarnation(db: Db, owner: NativeRunnerR
     eq(nativeRunFinalizations.runId, owner.authorityRunId),
     eq(nativeRunFinalizations.controllerBootId, owner.bootId),
     eq(nativeRunFinalizations.controllerGeneration, owner.generation),
-  )).for("no key update"));
+  )).for("update"));
   const retired = await writer.with(locked).update(nativeRunFinalizations)
     .set({ runnerRetirement: sql`jsonb_build_object('retiredAt', clock_timestamp()) || ${JSON.stringify(decision)}::jsonb` })
     .from(locked)

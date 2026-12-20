@@ -11,6 +11,7 @@ import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCited
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
+import { preparedStatement, supportsPreparedStatements } from "../prepared-statements.js";
 import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
@@ -243,12 +244,23 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
           else false end)))`;
 }
 
+function preDispatchSourceQuery(db: Db, scope: Record<"id" | "companyId", string | ReturnType<typeof sql.placeholder>>) {
+  return db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
+    ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+}
+
+const preDispatchSourceStatement = preparedStatement((db: Db) =>
+  preDispatchSourceQuery(db, { id: sql.placeholder("id"), companyId: sql.placeholder("companyId") })
+    .prepare("native_predispatch_source_issue"),
+);
+
 /** Issue-release hook: settle proved Pi input, park input from a failed start, or save
  * a manual Pause's unanswered input for Resume. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
-  const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
-    ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
-    .where(and(eq(heartbeatRuns.id, scope.id), eq(heartbeatRuns.companyId, scope.companyId)));
+  const [source] = supportsPreparedStatements(db)
+    ? await preDispatchSourceStatement(db).execute(scope)
+    : await preDispatchSourceQuery(db, scope);
   if (!source?.issueId) return;
   await db.transaction(async tx => {
     // Serialize issue ownership without blocking a run event writer's FK KEY SHARE.
