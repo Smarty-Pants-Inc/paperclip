@@ -4,8 +4,8 @@
 # Every rule, the revert one too, requires a passing `review` on the PR's head before it lands; a PR
 # labelled v2-review also needs the Paperclip Review check to pass. The one exception, on the full and
 # ordinary fix-line rules and on future-line: a labelled PR may land on the Paperclip Review check while
-# `review` has not failed, unless it changes credential, secret or access-boundary code (those always need
-# `review` to pass first). A pending or missing review otherwise holds the PR.
+# `review` has not failed, unless it changes credential, secret or access-boundary code, by path or by a
+# title that names it (those always need `review` to pass first). A pending or missing review otherwise holds the PR.
 # The full run still happens after, on the merged line, with a revert on a red.
 #
 # The fix-line rules other than fix-line-revert also need the switchover-fix label. fix-line feeds the
@@ -116,7 +116,11 @@ queue_rules:
               - '#files >= 1'
               # A change to credential, secret or access-boundary code is checked before it lands (the stack rule
               # checks a credential before the act): it never takes this early path and needs check-success = review.
-              - &review_before_credentials '-files ~= (?i)(secret|credential|oauth|api[-_]?key|redact|organization-grant|connection-access|tool-access|tool-gateway|authorization|permission|trust-preset|provider-input)'
+              # The title catches masking or credential code that lives in a file not named for it.
+              - &review_before_credentials
+                and:
+                  - '-files ~= (?i)(secret|credential|oauth|api[-_]?key|redact|organization-grant|connection-access|tool-access|tool-gateway|authorization|permission|trust-preset|provider-input)'
+                  - '-title ~= (?i)(secret|credential|redact|mask|oauth|api[-_]?key|token)'
               - check-success = ci / Typecheck + Release Registry
               - check-success = @smarty-boat-fixture-reviewbot22106/Paperclip Review
               - -check-failure = review
