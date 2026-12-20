@@ -68,6 +68,8 @@ export type NativeStatusEffect =
       requestKey?: string;
       prompt: string;
       detailsMarkdown?: string | null;
+      /** The locked card's addressee was changed by Claim or Transfer after binding. */
+      routedByPerson?: true;
       ownerUserId?: string | null;
       ownerAgentId?: string | null;
     }

@@ -819,6 +819,7 @@ async function materializeDecisionEffect(input: {
         interactionKind: interaction.kind,
         ownerUserId: effect.ownerUserId,
         ownerAgentId: effect.ownerAgentId ?? null,
+        ...(effect.routedByPerson ? { routedByPerson: true } : {}),
         reviewerWakeId,
       },
     };
@@ -2495,7 +2496,8 @@ export async function commitNativeStatusDecision(input: {
     const review = originRun && input.decision.statusAction === "in_review" && (renewedReview || reasonCode === "actionable_attention_pending")
       ? await planNativePersonReview(tx as unknown as Db, {
           issue, agentId: originRun.agentId, runId: input.runId, assessmentId: input.assessmentId, decision: input.decision,
-          carryingPerson: renewedReview?.carryingPerson === true, retiringIds: renewedReview?.interactions.map(row => row.id) ?? [],
+          asksPerson: renewedReview?.asksPerson === true, carryingPerson: renewedReview?.carryingPerson === true,
+          retiringIds: renewedReview?.interactions.map(row => row.id) ?? [],
         }) : null;
     if (review) {
       if (review.keepRound) renewedReview = null;

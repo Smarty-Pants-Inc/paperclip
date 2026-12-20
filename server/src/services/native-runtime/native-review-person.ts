@@ -11,6 +11,16 @@ import { heldByAnotherRun, incompleteNativeWorkDecision, nativeDependencyWaitDec
 
 type Task = typeof issues.$inferSelect;
 
+/** The board renders Markdown, but mention readers also scan the raw comment, including code.
+ * Keep both inert. A worker-supplied fence must not end the literal block. */
+function quarantinedReviewComment(text: string) {
+  const literal = redactNativeReplyText(text).replaceAll("@", "＠").replaceAll("://", ": //").replaceAll("](", "] (");
+  let size = 3;
+  for (const ticks of literal.matchAll(/`+/g)) size = Math.max(size, ticks[0].length + 1);
+  const fence = "`".repeat(size);
+  return `${fence}text\n${literal}\n${fence}`;
+}
+
 /** The responsible person, not the task creator or a board default. Keep membership through the card write. */
 async function canAnswer(tx: Db, issue: Task, userId: string) {
   if (userId === "local-board" || userId !== issue.responsibleUserId) return false;
@@ -33,7 +43,7 @@ async function canAnswer(tx: Db, issue: Task, userId: string) {
  * question can ask a person again on a contained resubmission. No change is made to the saved report. */
 export async function planNativePersonReview(tx: Db, input: {
   issue: Task; agentId: string; runId: string; assessmentId: string; decision: NativeStatusDecision;
-  carryingPerson: boolean; retiringIds: string[];
+  asksPerson: boolean; carryingPerson: boolean; retiringIds: string[];
 }): Promise<{ decision: NativeStatusDecision; comment: string | null; keepRound?: boolean } | null> {
   const { issue, agentId, runId, decision } = input;
   const person = decision.effects.find(effect => effect.kind === "bind_reviewer" && !effect.ownerAgentId);
@@ -47,7 +57,7 @@ export async function planNativePersonReview(tx: Db, input: {
   if (trust.kind === "standard") {
     // Keep a named reviewer (including a transfer) and normal assignment checks. An old
     // creator default, unlike a transfer, must not become an address in the new round.
-    const named = person.ownerUserId === issue.responsibleUserId ||
+    const named = person.routedByPerson || person.ownerUserId === issue.responsibleUserId ||
       (input.retiringIds.length > 0 && person.ownerUserId !== issue.createdByUserId);
     if (!person.ownerUserId || (person.ownerUserId !== "local-board" && named)) return null;
     const effects = decision.effects.map(effect => effect.kind === "bind_reviewer" && !effect.ownerAgentId
@@ -59,9 +69,19 @@ export async function planNativePersonReview(tx: Db, input: {
     return { comment: null, keepRound: true, decision: { ...decision, statusAction: "preserve", toStatus: priorIssueStatus,
       reasonCode: "completion_owner_superseded", effects: [] } };
   }
-  if (trust.kind === "low_trust_review" && !input.carryingPerson && person.ownerUserId &&
+  const userId = input.asksPerson ? issue.responsibleUserId : person.ownerUserId;
+  if (trust.kind === "low_trust_review" && !input.carryingPerson && userId &&
       resolveAgentInteractionPermissions(worker.permissions.interactions).canAssignTasksToHumans &&
-      await canAnswer(tx, issue, person.ownerUserId)) return null;
+      await canAnswer(tx, issue, userId)) {
+    if (person.ownerUserId === userId) return null;
+    // This is a new ask to the responsible user, not a transfer of the previous card.
+    const effects = decision.effects.map(effect => {
+      if (effect.kind !== "bind_reviewer" || effect.ownerAgentId) return effect;
+      const { routedByPerson: _priorRouting, ...request } = effect;
+      return { ...request, ownerUserId: userId };
+    });
+    return { comment: null, decision: { ...decision, effects } };
+  }
 
   const [source] = await tx.select({ assessment: workAssessments.assessmentJson, wake: agentWakeupRequests.payload })
     .from(workAssessments).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, workAssessments.runId),
@@ -74,7 +94,7 @@ export async function planNativePersonReview(tx: Db, input: {
   const { assessment } = source;
 
   const requests = Array.isArray(assessment.attentionRequests) ? assessment.attentionRequests : [];
-  const comment = redactNativeReplyText([assessment.summary, ...requests.filter(request => request.ownerClass !== "agent")
+  const comment = quarantinedReviewComment([assessment.summary, ...requests.filter(request => request.ownerClass !== "agent")
     .map(request => request.summary)].filter(text => typeof text === "string" && text.trim()).join("\n\n"));
   const effects = decision.effects.filter(effect => effect.kind !== "bind_reviewer" || effect.ownerAgentId);
   if (effects.some(effect => effect.kind === "bind_reviewer")) return { comment, decision: { ...decision, effects } };
