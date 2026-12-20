@@ -359,7 +359,12 @@ export async function reserveRemoteWorkspace(input: {
       if (hold.kind === "unattributed") throw conflict(REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE, { code: "remote_workspace_writer_pending" });
       if (authority.writerRunId === input.runId) return existing;
       const next: RemoteWorkspaceAuthority = { ...authority, source, epoch: authority.epoch + 1, writerRunId: input.runId };
+      // A failed checkout can leave the originals as the final save. Transfer
+      // the unfinished work only when this writer takes that exact snapshot.
+      const receipt = object(existing.metadata?.remoteWorkspaceSnapshotRepositories);
       const [saved] = await tx.update(executionWorkspaces).set({ metadata: { ...existing.metadata, remoteWorkspace: next,
+        ...(authority.snapshotId && receipt.snapshotId === authority.snapshotId && receipt.pendingSetupRunId
+          ? { remoteWorkspaceSnapshotRepositories: { ...receipt, pendingSetupRunId: input.runId } } : {}),
         ...(authority.snapshotId && existing.metadata?.remoteWorkspaceSnapshotRepositories === undefined
           ? { remoteWorkspaceSnapshotRepositories: { snapshotId: authority.snapshotId, repositories: authority.source.repositories ?? [] } } : {}),
       }, updatedAt: new Date() })
@@ -487,7 +492,8 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
 }
 
 // The originals-only checkpoint protects a failed acquisition, but it is not yet
-// the handoff. Keep checking the pins until this writer saves the completed setup.
+// the handoff. Keep checking the pins until a writer saves the completed setup.
+const RECOVERED_REPOSITORIES = "recovered_repositories";
 function awaitingRecoverySetup(workspace: Workspace, authority: RemoteWorkspaceAuthority) {
   const receipt = object(workspace.metadata?.remoteWorkspaceSnapshotRepositories);
   return !!authority.snapshotId && receipt.snapshotId === authority.snapshotId && !!authority.writerRunId
@@ -879,9 +885,8 @@ export async function prepareRemoteWorkspace(input: {
       runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned, commands: steps }));
     // A snapshot retry skips project setup, so checkpoint its effects with the
     // originals. Per-run setup must instead see every checkout, at journal index 1.
-    const deferRuntime = additions.length > 0 && !!input.runtimeProvisionCommand?.trim();
-    if (resumeSetup && !deferRuntime) throw new Error("remote_workspace_provision_unverified");
-    if (!resumeSetup) await provision(deferRuntime ? [input.provisionCommand] : commands);
+    if (resumeSetup && !additions.length) throw new Error("remote_workspace_provision_unverified");
+    if (!resumeSetup) await provision(additions.length ? [input.provisionCommand] : commands);
     if (!initial.snapshotId) {
       const pending = initialRecipe(prepared.workspace);
       const reprovisioned = commands.some(command => command?.trim());
@@ -910,17 +915,16 @@ export async function prepareRemoteWorkspace(input: {
         ? peekStandardInitialSeed() : null;
       await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
         assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined,
-        pendingRecoverySetup: deferRuntime }));
+        pendingRecoverySetup: additions.length > 0 }));
     }
     if (initialSetup) {
       if (recovering && additions.length) {
         const acquired: typeof additions = [];
         for (const repository of additions) {
           try {
-            // When runtime setup is due, save all the new checkouts with its effects.
-            // Otherwise the repository service can save each as it is acquired.
+            // Publish the complete checkout set and any setup output together.
             const { pinnedCommit } = await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace,
-              lease: prepared.lease, target, repository, deferSave: deferRuntime });
+              lease: prepared.lease, target, repository, deferSave: true });
             acquired.push({ ...repository, pinnedCommit });
           } catch (error) {
             if (error instanceof Error && error.name === "AbortError") throw error;
@@ -929,11 +933,9 @@ export async function prepareRemoteWorkspace(input: {
             throw new Error("Additional repository pending. Check the branch and access, then retry.");
           }
         }
-        if (deferRuntime) {
-          await provision([null, input.runtimeProvisionCommand]);
-          await saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
-            assertOwned: input.assertOwned ?? (async () => undefined), boundary: "recovered_repositories", repositories: acquired });
-        }
+        if (input.runtimeProvisionCommand?.trim()) await provision([null, input.runtimeProvisionCommand]);
+        await saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
+          assertOwned: input.assertOwned ?? (async () => undefined), boundary: RECOVERED_REPOSITORIES, repositories: acquired });
       }
       const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspace.id), eq(executionWorkspaces.companyId, input.workspace.companyId)));
       prepared.workspace = workspace!;
@@ -1268,6 +1270,9 @@ export async function saveRemoteWorkspace(input: {
       await loadWorkspaceSnapshotArchive({ storage: input.storage ?? getStorageService(), reference: saved, targetPath: publicationArchive });
     }
     const capturedDirectories = await readRemoteWorkspaceArchiveDirectories(publicationArchive, saved.manifestDigest);
+    if (boundary === RECOVERED_REPOSITORIES && !input.repositories?.every(repo => capturedDirectories.has(repo.relativePath))) {
+      throw new Error("remote_workspace_repository_missing");
+    }
     const at = new Date();
     await input.db.transaction(async tx => {
       await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, operation.issueId);
@@ -1328,7 +1333,8 @@ export async function saveRemoteWorkspace(input: {
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories,
-          ...(input.pendingRecoverySetup ? { pendingSetupRunId: input.runId } : {}) },
+          ...(input.pendingRecoverySetup || (boundary !== RECOVERED_REPOSITORIES && awaitingRecoverySetup(workspace, current))
+            ? { pendingSetupRunId: input.runId } : {}) },
         ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));

@@ -701,8 +701,9 @@ describe("first save of a new repository workspace", () => {
         existingWorkspaceId: workspace.id, source: requested });
       expect(readRemoteWorkspaceAuthority(reserved.metadata)?.snapshotId).toBe(settled.snapshotId);
       const nextLease = retryLease! as EnvironmentLease;
+      const retryTarget = sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease);
       const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
-        target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand, runtimeProvisionCommand });
+        target: retryTarget, provisionCommand, runtimeProvisionCommand });
       expect(await heads(next.remoteRoot)).toEqual(before);
       expect(await fs.readFile(path.join(next.remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
       if (runtimeProvisionCommand) for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
@@ -711,10 +712,11 @@ describe("first save of a new repository workspace", () => {
       const addedHead = await git(source.paths[3]!, "rev-parse", "requested");
       expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
       // The next writer must publish the completed checkout, not just prepare it on disk.
+      expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(next.reference.snapshotId);
       const retried = await createSavedWorkspaceLoader(db, input.storage)({ companyId, workspaceId: workspace.id,
         snapshotId: next.reference.snapshotId! });
       try {
-        expect.soft(next.reference.snapshotId).not.toBe(settled.snapshotId);
+        expect(next.reference.snapshotId).not.toBe(settled.snapshotId);
         expect(await heads(retried.root)).toEqual(before);
         expect(await git(path.join(retried.root, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
         if (runtimeProvisionCommand) for (const dir of [...checkouts(retried.root), path.join(retried.root, extra.relativePath)]) {
@@ -724,6 +726,9 @@ describe("first save of a new repository workspace", () => {
       expect(await initialSaveDispatch(db, next.workspace, retry, "native", async () => {
         throw new Error("the replacement already saved its originals");
       })).toBeNull();
+      // Once the new writer has published setup, the turn may change its own branches and save.
+      await saveTurnCommits(next.remoteRoot, { db, storage: input.storage, workspace: next.workspace, runId: retry,
+        lease: nextLease, target: retryTarget, assertOwned: async () => {} });
       return;
     }
     const restore = recover();
