@@ -1,4 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { isWorkspaceReboundCopy } from "./native-workspace-rebind-backup.js";
 import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
@@ -414,7 +415,8 @@ async function restoreCurrentNativeHarnessBackup(input: {
   const localManifest = await readFile(join(current, "manifest.json")).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null; throw error;
   });
-  if (localManifest && !input.replaceLocal && `sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256) {
+  if (localManifest && !input.replaceLocal && (`sha256:${createHash("sha256").update(localManifest).digest("hex")}` === ref.manifestSha256 ||
+      await isWorkspaceReboundCopy(input.db, input.companyId, input.scopeDigest, current, localManifest, ref.manifestSha256))) {
     if (canonicalProviderPackJson(JSON.parse(localManifest.toString("utf8")).providerArtifacts)
       !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,

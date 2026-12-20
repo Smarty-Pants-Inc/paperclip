@@ -44,6 +44,8 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { type NativeWorkspaceRebind, unprovenWorkspaceMove } from "./native-workspace-root-remap.js";
+import { assertReboundCheckpoints, publishWorkspaceRebind } from "./native-workspace-rebind-backup.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -10891,6 +10893,7 @@ export interface NativeHarnessPersistenceProfile {
 
 export interface NativeHarnessBackupManifest {
   schema: "paperclip.native-harness-backup.v1";
+  workspaceRebindRunId?: string;
   normalizedSessionId: string;
   runnerInstanceId: string;
   providerKind: NativeProviderKind;
@@ -11722,6 +11725,45 @@ export async function verifyNativeHarnessBackupStreamed(input: {
     if (valid) return { root: candidateRoot, manifest, bytes };
   }
   return null;
+}
+
+export const workspaceRebindSchemas = { runner: RUNNERD_STATE_SCHEMA, provider: CODEX_PROVIDER_STATE_SCHEMA };
+
+function moveSourceExecution(execution: NativeExecutionInput, move: NativeWorkspaceRebind): NativeExecutionInput {
+  if (execution.provider.kind !== "codex" || execution.binding.companyId !== move.companyId ||
+      execution.binding.runId !== move.runId || execution.binding.agentId !== move.agentId ||
+      execution.binding.issueId !== move.issueId || execution.binding.executionWorkspaceId !== move.workspaceId ||
+      nativeSessionKey(execution) !== move.normalizedSessionId || execution.workspace.cwd !== move.next.workingDirectory) unprovenWorkspaceMove();
+  return { ...execution, workspace: { ...execution.workspace, cwd: move.old.workingDirectory } } as NativeExecutionInput;
+}
+
+async function workspaceMoveSource(root: string, execution: NativeExecutionInput, runnerInstanceId: string, move: NativeWorkspaceRebind) {
+  const source = moveSourceExecution(execution, move);
+  const current = [resolve(harnessBackupRoot(root), "current")];
+  const backup = await verifyNativeHarnessBackupStreamed({ root, execution: source, runnerInstanceId }, current)
+    ?? await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId }, current);
+  if (!backup) unprovenWorkspaceMove();
+  return backup;
+}
+
+/** The scope claim already owns staging. Do not change or rotate any durable object. */
+export async function prepareNativeWorkspaceRebind(input: {
+  db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string; move: NativeWorkspaceRebind;
+  controllerState?: Parameters<typeof nativeHarnessBackupCursorConflict>[0]["controllerState"];
+}) {
+  const { db, root, execution, runnerInstanceId, move } = input;
+  const original = await workspaceMoveSource(root, execution, runnerInstanceId, move);
+  const conflict = nativeHarnessBackupCursorConflict({ backupRoot: original.root, stateRoot: root, controllerState: input.controllerState });
+  if (conflict) throw new NativeCheckpointResumeRefusedError("stale_backup", conflict);
+  const { manifest } = original;
+  await publishWorkspaceRebind({ db, directory: harnessBackupRoot(root), move, manifest, schemas: workspaceRebindSchemas,
+    scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"),
+    rebuild: (backupRoot, moved) => buildNativeHarnessBackupManifestStreamed({ backupRoot, runnerInstanceId,
+      execution: moved ? execution : moveSourceExecution(execution, move), providerSessionIdentity: manifest.providerSessionIdentity,
+      sourceProviderLeaseId: manifest.sourceProviderLeaseId, completedAt: manifest.completedAt }) });
+  const result = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId }, [original.root]);
+  if (!result || result.manifest.workspaceRebindRunId !== move.runId) unprovenWorkspaceMove();
+  return result;
 }
 
 export function verifyNativeHarnessBackup(input: {
@@ -15441,6 +15483,7 @@ async function executePaperclipNativeSessionAttempt(
   let toolCatalogMode: NativeToolCatalogStartup["mode"] = "initial";
   const providerPackAdmissionEpoch = randomUUID();
   let providerPackAdmissionSource: NativeProviderPackAdmissionSource | undefined;
+  let workspaceRebind: NativeWorkspaceRebind | undefined;
   let confirmedLeaseDeadline = 0;
   let claimedStartupContext: NativeExecutionContext | undefined;
   let freshClaimAttempt: number | undefined;
@@ -15687,6 +15730,7 @@ async function executePaperclipNativeSessionAttempt(
             .returning({ runId: nativeRunFinalizations.runId })
             .then((rows) => rows[0] ?? null);
           if (!claimed) throw new Error("native_session_lease_lost");
+          workspaceRebind = boundRun.runnerProfileJson?.workspaceRebind as NativeWorkspaceRebind | undefined;
           if (!stopRecovery) toolCatalogMode = nativeToolCatalogFallbackMode(boundRun.runnerProfileJson, coordinator.runId);
           const providerPackAdmission = prepareNativeProviderPackAdmission(coordinator.runId, boundRun.runnerProfileJson, providerPackAdmissionEpoch);
           providerPackAdmissionSource = providerPackAdmission.source;
@@ -16948,7 +16992,7 @@ async function executePaperclipNativeSessionAttempt(
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
       onDiagnosticLease: ownDiagnosticLease,
-      providerPackAdmissionSource,
+      providerPackAdmissionSource, workspaceRebind,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
       onAccountingEvent: producerUsage?.capture,
@@ -17560,7 +17604,7 @@ async function executePaperclipNativeSessionAttempt(
           toolCatalogStartup,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
-          providerPackAdmissionSource,
+          providerPackAdmissionSource, workspaceRebind,
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
           onAccountingEvent: producerUsage?.capture,
           runnerInstanceId: effectiveRunnerInstanceId,
@@ -23040,6 +23084,7 @@ export async function createRunnerdBackend(input: {
   allowPiSkillVersionChange?: boolean;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
+  workspaceRebind?: NativeWorkspaceRebind;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
     /** This attempt's loss handler: its close was refused the Runner stop. */
     onOwnerLost?: () => void };
@@ -25500,7 +25545,8 @@ async function createRunnerdBackendWithinSessionClaim(
   // hashed once.
   let retiredSourceBackup: VerifiedHarnessBackup | null = null;
   const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
-    const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
+    const backup = input.workspaceRebind ? await workspaceMoveSource(root, input.execution, input.runnerInstanceId, input.workspaceRebind)
+      : await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
     retiredSourceBackup = backup;
@@ -25516,7 +25562,9 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!remoteTarget || !remoteCommandRunner) {
       throw new Error("runner_harness_backup_unavailable");
     }
-    const backup = retiredSourceBackup ?? interruptedStart ?? await verifyNativeHarnessBackupStreamed({
+    const backup = input.workspaceRebind ? await prepareNativeWorkspaceRebind({ db: input.db, root, execution: input.execution,
+      runnerInstanceId: input.runnerInstanceId, move: input.workspaceRebind, controllerState: runnerControlPlane?.store.state })
+      : retiredSourceBackup ?? interruptedStart ?? await verifyNativeHarnessBackupStreamed({
       db: input.db,
       root,
       execution: input.execution,
@@ -25541,6 +25589,7 @@ async function createRunnerdBackendWithinSessionClaim(
         for (const directory of runnerStateLast) {
           const targetPath = remotePersistencePath(directory);
           if (!targetPath) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+          if (input.workspaceRebind) await assertReboundCheckpoints(input.db, input.workspaceRebind);
           await stageRemoteRunnerDirectory({
             target: remoteTarget,
             runner: remoteCommandRunner,
@@ -25725,6 +25774,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     (candidate) =>
                       existsSync(resolve(candidate, "manifest.json")),
                   );
+                  if (input.workspaceRebind && (!backupAvailable || input.workspaceRebind.restored.leaseId !== remoteTarget.leaseId ||
+                      input.workspaceRebind.next.workingDirectory !== remoteTarget.remoteCwd ||
+                      input.workspaceRebind.restored.providerLeaseId !== sandboxLeaseAcquisition?.providerLeaseId)) unprovenWorkspaceMove();
                   // Workspace replacement is independent of provider-session
                   // continuity. Decide the source before recording acquisition.
                   const freshReplacement =
