@@ -26,19 +26,14 @@ function lerp(start: number, end: number, t: number): number {
   return start + (end - start) * t;
 }
 
-function resolveCssLengthPx(element: HTMLElement, tokenName: string, fallbackPx: number): number {
-  const probe = document.createElement("div");
-  probe.style.position = "absolute";
-  probe.style.visibility = "hidden";
-  probe.style.pointerEvents = "none";
-  probe.style.height = `var(${tokenName})`;
-  element.appendChild(probe);
-  const px = Number.parseFloat(window.getComputedStyle(probe).height);
-  probe.remove();
-  return Number.isFinite(px) && px > 0 ? px : fallbackPx;
-}
-
 function readScrubSpacingTokens(takeoverEl: HTMLElement, headerEl: HTMLElement | null): ScrubSpacingTokens {
+  // Resolve all lengths in one style pass, only when the card first shrinks.
+  const probe = document.createElement("div");
+  probe.style.cssText = `position:absolute; visibility:hidden; pointer-events:none;
+    padding-top:var(--tc-takeover-pad-expanded); padding-right:var(--tc-takeover-pad-y-compact);
+    padding-bottom:var(--tc-takeover-pad-x-compact); padding-left:var(--tc-takeover-header-mb-expanded)`;
+  takeoverEl.appendChild(probe);
+  const lengths = window.getComputedStyle(probe);
   const cardStyle = window.getComputedStyle(takeoverEl);
   const headerStyle = headerEl ? window.getComputedStyle(headerEl) : null;
   const computedPadY = Number.parseFloat(cardStyle.paddingTop) || 0;
@@ -47,11 +42,13 @@ function readScrubSpacingTokens(takeoverEl: HTMLElement, headerEl: HTMLElement |
     ? Number.parseFloat(headerStyle.marginBottom) || 0
     : 0;
 
-  const padYExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-expanded", computedPadY);
-  const padXExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-expanded", computedPadX);
-  const padYCompact = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-y-compact", Math.round(padYExpanded * 0.55));
-  const padXCompact = resolveCssLengthPx(takeoverEl, "--tc-takeover-pad-x-compact", Math.round(padXExpanded * 0.78));
-  const headerMbExpanded = resolveCssLengthPx(takeoverEl, "--tc-takeover-header-mb-expanded", computedHeaderMb);
+  const expanded = Number.parseFloat(lengths.paddingTop);
+  const padYExpanded = expanded || computedPadY;
+  const padXExpanded = expanded || computedPadX;
+  const padYCompact = Number.parseFloat(lengths.paddingRight) || Math.round(padYExpanded * 0.55);
+  const padXCompact = Number.parseFloat(lengths.paddingBottom) || Math.round(padXExpanded * 0.78);
+  const headerMbExpanded = Number.parseFloat(lengths.paddingLeft) || computedHeaderMb;
+  probe.remove();
 
   return {
     padYExpanded,
@@ -201,7 +198,7 @@ export function useTakeoverScrollScrub({
           scrubbedCompactRef.current = false;
           setScrubbedCompact(false);
         }
-        updateLiveDockHeight();
+        if (typeof ResizeObserver === "undefined") updateLiveDockHeight();
         return;
       }
 
@@ -220,13 +217,14 @@ export function useTakeoverScrollScrub({
         takeoverEl.style.padding = "";
         if (headerEl) headerEl.style.marginBottom = "";
       } else {
+        const headerInFlow = headerEl && window.getComputedStyle(headerEl).position !== "absolute";
         const tokens = spacingTokensRef.current ?? readScrubSpacingTokens(takeoverEl, headerEl);
         spacingTokensRef.current = tokens;
         const padY = Math.round(lerp(tokens.padYExpanded, tokens.padYCompact, p));
         const padX = Math.round(lerp(tokens.padXExpanded, tokens.padXCompact, p));
         const headerMb = Math.round(lerp(tokens.headerMbExpanded, 0, p));
         takeoverEl.style.padding = `${padY}px ${padX}px`;
-        if (headerEl && window.getComputedStyle(headerEl).position !== "absolute") {
+        if (headerInFlow) {
           headerEl.style.marginBottom = `${headerMb}px`;
         }
       }
@@ -242,7 +240,7 @@ export function useTakeoverScrollScrub({
         scrubbedCompactRef.current = nextCompact;
         setScrubbedCompact(nextCompact);
       }
-      updateLiveDockHeight();
+      if (typeof ResizeObserver === "undefined") updateLiveDockHeight();
     },
     [takeoverRef, headerRef, bodyRef, clearInlineScrubStyles, updateLiveDockHeight],
   );
@@ -282,10 +280,7 @@ export function useTakeoverScrollScrub({
 
     threadRef.current = thread;
     dockRef.current = dock;
-    if (resizeOnScroll) {
-      scrollerRef.current = scroller;
-      spacingTokensRef.current = readScrubSpacingTokens(takeoverEl, headerRef.current);
-    }
+    if (resizeOnScroll) scrollerRef.current = scroller;
 
     const measureResting = () => {
       if (!resizeOnScroll) return updateLiveDockHeight();
@@ -304,19 +299,13 @@ export function useTakeoverScrollScrub({
       }
     };
 
-    const wasPinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 48;
-    measureResting();
     thread.dataset.takeoverScrollScrub = "true";
-    // Keep the reader pinned to the bottom when switching into overlay mode at rest.
-    if (wasPinned) {
-      scroller.scrollTop = scroller.scrollHeight;
-    }
 
-    const syncFromScroll = (delta: number) => {
+    const distanceToBottom = () => Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
+    const syncFromScroll = (delta: number, dist = distanceToBottom()) => {
       const s = optsRef.current;
       if (!s.active || s.manualCollapsed) return;
 
-      const dist = Math.max(0, scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight);
       if (dist <= BOTTOM_RESET_PX) {
         pinnedExpandedRef.current = false;
       } else if (delta < UNPIN_SCROLL_DELTA_PX && dist > UNPIN_DISTANCE_PX && pinnedExpandedRef.current) {
@@ -338,7 +327,7 @@ export function useTakeoverScrollScrub({
       applyProgress(dist / range);
     };
 
-    let lastScrollTop = scroller.scrollTop;
+    let lastScrollTop = 0;
     let scheduled = false;
     let rafId: number | null = null;
 
@@ -348,6 +337,8 @@ export function useTakeoverScrollScrub({
       rafId = requestAnimationFrame(() => {
         scheduled = false;
         rafId = null;
+        // A pending scroll can arrive before the replacement's first resize.
+        if (firstMeasure) return measureDock();
         const delta = scroller.scrollTop - lastScrollTop;
         lastScrollTop = scroller.scrollTop;
         syncFromScroll(delta);
@@ -415,22 +406,25 @@ export function useTakeoverScrollScrub({
       touchTarget = null;
     };
 
-    const resizeObserver =
-      typeof ResizeObserver === "undefined"
-        ? null
-        : new ResizeObserver(() => {
-            if (!optsRef.current.manualCollapsed && progressRef.current <= 0.01) {
-              measureResting();
-            } else {
-              updateLiveDockHeight();
-            }
-          });
+    // The first resize notification runs after layout and before paint. The thread
+    // scroller follows the bottom as the overlay spacer changes size.
+    let firstMeasure = true;
+    const measureDock = () => {
+      // A hidden conversation is parked at the top, not at a reader's place.
+      const restore = firstMeasure && resizeOnScroll && !scroller.closest("[inert]");
+      firstMeasure = false;
+      if (restore) lastScrollTop = scroller.scrollTop;
+      if (!optsRef.current.manualCollapsed && progressRef.current <= 0.01) measureResting();
+      else updateLiveDockHeight();
+      // The previous card's folded padding understates the distance until the spacer is restored.
+      const distance = restore ? distanceToBottom() : 0;
+      if (distance > 48) syncFromScroll(0, distance);
+    };
+    const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
     resizeObserver?.observe(dock);
+    const initialFrame = resizeObserver ? null : requestAnimationFrame(measureDock);
 
-    if (resizeOnScroll) {
-      scroller.addEventListener("scroll", onScroll, { passive: true });
-      if (!scroller.closest("[inert]")) syncFromScroll(0); // a hidden conversation is parked at the top, not at a reader's place
-    }
+    if (resizeOnScroll) scroller.addEventListener("scroll", onScroll, { passive: true });
     takeoverEl.addEventListener("wheel", onWheel, { passive: false });
     takeoverEl.addEventListener("touchstart", onTouchStart, { passive: true });
     takeoverEl.addEventListener("touchmove", onTouchMove, { passive: false });
@@ -439,6 +433,7 @@ export function useTakeoverScrollScrub({
 
     return () => {
       if (rafId !== null) cancelAnimationFrame(rafId);
+      if (initialFrame !== null) cancelAnimationFrame(initialFrame);
       resizeObserver?.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       takeoverEl.removeEventListener("wheel", onWheel);
