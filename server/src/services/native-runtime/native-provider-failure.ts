@@ -30,6 +30,56 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * Deterministic Antigravity account refusals, keyed only by their closed error
+ * code. No provider text selects them. Each needs the person to repair the
+ * account, so a same-run retry would repeat the same refusal.
+ */
+const ANTIGRAVITY_ACCOUNT_REFUSALS = new Map<string, {
+  category: "authentication" | "permission";
+  message: string;
+}>([
+  ["AGY_CREDITS_NOT_OFF", {
+    category: "permission",
+    message: "Google Antigravity requires credits to be turned off in the signed-in account's settings (useG1Credits and userSettings.useAiCredits). Turn them off, then Retry.",
+  }],
+  ["AGY_SIGN_IN_REQUIRED", {
+    category: "authentication",
+    message: "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.",
+  }],
+]);
+
+export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  if (typeof value.code === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(value.code)) return value.code;
+  const result = record(record(value.runnerCommandResult).result);
+  const rejectionCode = record(result.sidecarRejection).code;
+  if (typeof rejectionCode === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(rejectionCode)) return rejectionCode;
+  const providerCode = record(result.providerFailure).providerCode ?? record(value.providerFailure).providerCode;
+  if (typeof providerCode === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(providerCode)) return providerCode;
+  const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
+  if (causeCode) return causeCode;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const code = antigravityAccountRefusalCode(item, depth + 1);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+/** The typed refusal for a deterministic Antigravity account refusal, by error code. */
+export function withAntigravityAccountRefusal(error: unknown, failure: ProviderFailure | null): ProviderFailure | null {
+  const code = antigravityAccountRefusalCode(error);
+  const refusal = code ? ANTIGRAVITY_ACCOUNT_REFUSALS.get(code) : undefined;
+  if (!code || !refusal) return failure;
+  return readProviderFailure({
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+    category: refusal.category, message: refusal.message, providerCode: code, retryability: "requires_action",
+  }) ?? failure;
+}
+
 /** Classify only a committed provider terminal, never model prose or tool output. */
 export function nativeProviderUsageLimitFromEvent(
   event: Pick<PrpEvent, "sourceKind" | "eventType" | "payload">,
