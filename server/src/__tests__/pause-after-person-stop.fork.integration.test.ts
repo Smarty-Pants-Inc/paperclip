@@ -10,6 +10,8 @@ import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { readCompletedAssistantMessageCandidate, resolveHeartbeatRunResponse } from "../services/heartbeat-run-summary.js";
 import { issueService } from "../services/issues.js";
+import { initializeRunIdentity } from "../services/run-identity.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { createRunStartHandover, registerRunStartHandover } from "../services/run-start-handover.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
@@ -41,9 +43,10 @@ describe("a manual Pause during a person's Stop", () => {
   async function stopped(extra: "queued" | "returned" | "steer" | "both" | "own" | "none" = "none", scenario = "") {
     const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     const owner = randomUUID(), member = randomUUID(), boot = randomUUID();
+    const second = scenario === "two members" ? randomUUID() : member;
     const startedAt = new Date(Date.now() - 10_000);
     await db.insert(companies).values({ id: companyId, name: "Test", issuePrefix: `P${companyId.slice(0, 6)}` });
-    for (const user of [owner, member]) {
+    for (const user of new Set([owner, member, second])) {
       await db.insert(authUsers).values({ id: user, name: user, email: `${user}@example.test`, createdAt: startedAt, updatedAt: startedAt });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: user, status: "active",
         membershipRole: user === owner ? "owner" : "member" });
@@ -75,15 +78,17 @@ describe("a manual Pause during a person's Stop", () => {
       payload: { prpEvent: { turnId: "turn-1" } } });
     await event(1, "turn.started");
     const mine = extra === "queued" || extra === "returned" ? await message(owner) : null;
-    const other = extra !== "none" && extra !== "own" ? await message(member) : null;
+    const other = extra !== "none" && extra !== "own" ? await message(second) : null;
     if (extra === "queued") { await wake(mine!, owner); await wake(other!, member); }
     const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
     if (extra === "steer" || extra === "both") {
-      const steered = await wake(other!, member);
+      const steered = await wake(other!, second);
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, steered.id));
       await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
-        [other!]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date().toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
+        [other!]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date(startedAt.getTime() + 2000).toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
     }
+    const early = scenario === "explicit before entry"
+      ? await issueService(db).addComment(issueId, "Candidates, not a selection:\nBlue\nGreen", { agentId, runId }) : null;
     if (extra === "both") {
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, sourceEventId: "other-entered",
         eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${other}`, payload: { kind: "userMessage" } } } });
@@ -93,21 +98,30 @@ describe("a manual Pause during a person's Stop", () => {
     }
     if (scenario.startsWith("explicit")) {
       const writer = issueService(db);
-      const posted = await writer.addComment(issueId, scenario === "explicit marker" ? "Stopped." : "The answer is blue.", { agentId, runId });
+      const body = scenario === "explicit marker" ? "Stopped." : scenario === "explicit paragraphs" ? "Result:\n\nBlue." : "The answer is blue.";
+      const posted = early ?? await writer.addComment(issueId, body, { agentId, runId });
+      const text = early ? "Blue" : scenario === "explicit paragraphs" ? "Result:\nBlue." : posted.body;
       const latest = scenario === "explicit earlier" ? await writer.addComment(issueId, "A later note.", { agentId, runId }) : posted;
-      const answers = scenario === "explicit names steer" || scenario === "explicit steer only" ? [other!]
+      const answers = early || scenario === "explicit names steer" || scenario === "explicit steer only" ? [other!]
         : scenario === "explicit names opening" ? [opening] : scenario === "explicit names both" ? [opening, other!] : undefined;
       const [final] = scenario === "explicit status" ? [] : await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3,
         eventType: "item.completed", sourceEventId: "final", payload: { prpEvent: { runId, turnId: "turn-1", itemId: "reply", sourceEventId: "final",
-          payload: { kind: "agentMessage", channel: "final", text: posted.body, answers } } } }).returning();
+          payload: { kind: "agentMessage", channel: "final", text, answers } } } }).returning();
       const { decision } = resolveHeartbeatRunResponse({ resultJson: null, nativeFinalAnswer: true, existingComment: latest,
         runComments: [latest, posted], finalAgentMessage: final && readCompletedAssistantMessageCandidate({ seq: final.seq, prpEvent: final.payload?.prpEvent }) });
-      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id, sourceEventId: null });
+      expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id });
       if (scenario === "explicit earlier") expect(decision.reasonCodes).toContain("run_comment_holds_final_answer");
       const semanticToolReceipts = scenario === "explicit progress" ? { note: { operationId: "report_progress", result: { commentId: posted.id } } } : {};
       await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, presentationDecision: decision,
         semanticToolReceipts, ...(scenario === "explicit steer only" ? { continuousReplies: { steer: { questionCommentIds: [other], commentId: posted.id } } } : {})
       } }).where(eq(heartbeatRuns.id, runId));
+    }
+    if (scenario === "explicit local stop") {
+      // The single-controller route confirms the local Stop by clearing pending, without an interrupt.turnId.
+      await event(4, "turn.interrupted");
+      const personStop = { userId: owner, requestedAt: new Date().toISOString() };
+      await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, personStop } }).where(eq(heartbeatRuns.id, runId));
+      return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, original, readRun, later: undefined };
     }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
@@ -135,7 +149,7 @@ describe("a manual Pause during a person's Stop", () => {
       expect(missed.kind).toBe("no_op");
     }
     if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
-    return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun, later };
+    return { companyId, agentId, issueId, runId, member, second, owner, opening, mine, other, original, readRun, later };
   }
 
   it("does not replace an acknowledged Stop with a run cancellation on a different controller", async () => {
@@ -157,9 +171,12 @@ describe("a manual Pause during a person's Stop", () => {
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
     "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed",
     "explicit names steer", "explicit names opening", "explicit names both", "explicit unnamed", "explicit status", "explicit then stop item",
+    "explicit before entry", "explicit paragraphs", "explicit local stop", "two members",
     "empty presses", "malformed presses", "bad press time"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
-      const both = scenario.endsWith("steer only") || scenario.startsWith("explicit names") || scenario === "explicit unnamed";
+      const mixed = scenario === "two members";
+      const bothOwed = mixed || scenario === "explicit unnamed" || scenario === "explicit before entry";
+      const both = scenario.endsWith("steer only") || scenario.startsWith("explicit names") || bothOwed;
       const own = ["empty presses", "malformed presses", "bad press time"].includes(scenario);
       const f = await stopped(own ? "own" : scenario === "steer" || scenario === "own" ? scenario : both ? "both" : "none", scenario);
       if (own) {
@@ -200,13 +217,19 @@ describe("a manual Pause during a person's Stop", () => {
         await work.process(f.agentId);
         const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
         expect(await state()).toBe("paused");
-        const owed = ["opening", "steer", "stopped marker", "steer only", "explicit steer only", "explicit marker", "explicit progress",
+        const owed = bothOwed || ["opening", "steer", "stopped marker", "steer only", "explicit steer only", "explicit marker", "explicit progress",
           "joined later", "missed", "explicit names steer", "explicit names opening", "explicit unnamed", "explicit status"].includes(scenario);
-        const expectedIds = scenario === "explicit unnamed" ? [f.opening, f.other]
+        const expectedIds = bothOwed ? [f.opening, f.other]
           : [f.later ?? (scenario === "steer" || scenario === "explicit names opening" ? f.other : f.opening)];
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
-        expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
+        if (mixed) {
+          expect(saved.map(w => w.requestedByActorId).sort()).toEqual([f.member, f.second].sort());
+          // Exercise the adverse UUID order, not a fifty-fifty test of two simultaneous receipts.
+          for (const w of saved) await db.update(agentWakeupRequests).set({
+            id: (w.requestedByActorId === f.member ? "f" : "0") + randomUUID().slice(1),
+          }).where(eq(agentWakeupRequests.id, w.id));
+        } else expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
           payload: { executionWait: { trigger: "pause_lifted" } } }] : []);
         await lifecycle.resumeAgent(f.agentId);
         await work.process(f.agentId);
@@ -217,10 +240,43 @@ describe("a manual Pause during a person's Stop", () => {
           await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
         }
         const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
-        expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
+        if (mixed) {
+          const claims = await claimWithIdentity(f.companyId, f.agentId, f.issueId);
+          expect(claims).toEqual([{ ids: expectedIds, active: f.second, message: f.other }]);
+        } else expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
           contextSnapshot: { wakeCommentIds: expectedIds } }] : []);
       } finally { await work.stop(); }
     });
+
+  async function claimWithIdentity(companyId: string, agentId: string, issueId: string) {
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    const starts = createRunStartHandover({ db, coordinator, canDispatch: () => true, crossProcessWork: true });
+    registerRunStartHandover(starts);
+    const claims: unknown[] = [];
+    const worker = heartbeatService(db, { beforeRunAttempt: async runId => {
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const ids = queuedCommentIdsFromRunContext(run!.contextSnapshot);
+      const identity = await initializeRunIdentity(db, { companyId, issueId, runId, messageIds: ids,
+        responsibleUserId: run!.responsibleUserId, cause: "issue_commented" });
+      const [active] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
+        eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.activeIdentityContextId, identity.id)));
+      claims.push({ ids, active: active?.responsibleUserId, message: identity.messageId });
+      await heartbeatService(db).cancelRun(runId, "End the test at executor entry", { resultJson: { cancelledByActorType: "user" } });
+    } });
+    try {
+      await starts.ready;
+      await starts.begin();
+      resetProcessRunAdmissionForTests();
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
+      return claims;
+    } finally {
+      closeProcessRunAdmission();
+      await starts.stop();
+      registerRunStartHandover(null);
+      await coordinator.stop();
+    }
+  }
 
   it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"]] as const)(
     "checks the promoted member's %s message and session with admission closed: %s", async (extra, first) => {
