@@ -47,7 +47,7 @@ export function keptStorageLimit(): { bytes: number; from: "setting" | "default"
 const kept = sql`not (${notTraceSql})`;
 const bytesOf = sql<number>`coalesce(sum(${storedObjectDeletions.byteSize}), 0)`.mapWith(Number);
 
-/** One company's reserved bytes: its largest running claim's entry, as only one teardown of a company queues its rows. */
+/** One company's reserved bytes: its largest claim entry, as only one teardown of a company queues its rows. */
 const companyReservedSql = (deletionReservations: SQL) =>
   sql`(select coalesce(max(entry.value::bigint), 0) from jsonb_each_text(${deletionReservations}) entry)`;
 

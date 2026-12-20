@@ -34,16 +34,53 @@ export async function requestIssueAttachmentObjectDeletion(tx: Db, input: { comp
       where link.company_id = ${input.companyId} and link.issue_id = ${input.issueId} and asset.company_id = ${input.companyId}`);
 }
 
-export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: string) {
+/** A queue row a company teardown wrote for one of the company's assets, while it still read the asset's record. */
+export type CompanyAssetCopy = { id: string; objectKey: string };
+
+/**
+ * Queues a company's stored objects, early in its teardown, while their records still say what they are. Returns the
+ * rows written for its assets: the teardown deletes the assets only later, and an asset another transaction removes in
+ * between (an attachment removal, a task removal, capture retention) is queued by that transaction too. The teardown
+ * then hands these rows to retractCompanyAssetCopiesQueuedElsewhere.
+ */
+export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: string): Promise<CompanyAssetCopy[]> {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
   await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, log_store, object_key, byte_size)
     select company_id, 'run_log', log_store, log_ref, log_bytes from ${heartbeatRuns}
       where company_id = ${companyId} and log_ref is not null and log_store is not null
     union all
-    select asset.company_id, ${assetKindSql}, null, asset.object_key, asset.byte_size from ${assets} asset where asset.company_id = ${companyId}
-    union all
     select company_id, 'saved_response', null, pending_delete_object_key, reserved_bytes from ${runnerApiResponseReservations}
       where company_id = ${companyId} and pending_delete_object_key is not null`);
+  const copied = await tx.execute(sql`insert into ${storedObjectDeletions} (company_id, kind, log_store, object_key, byte_size)
+    select asset.company_id, ${assetKindSql}, null, asset.object_key, asset.byte_size from ${assets} asset where asset.company_id = ${companyId}
+    returning id, object_key`);
+  const rows = (Array.isArray(copied) ? copied : (copied as { rows?: unknown[] }).rows ?? []) as Array<{ id: string; object_key: string }>;
+  return rows.map((row) => ({ id: row.id, objectKey: row.object_key }));
+}
+
+/**
+ * Takes back the teardown's own queue row for each asset it did not delete itself, when another queue row of the
+ * company now names the same object: the transaction that deleted the asset in between queued it already. Without this
+ * one stored object is queued twice, and counted twice against the kept-storage limit for good. Only the teardown's
+ * duplicate is removed: the object stays stored and stays queued once, so no stored object and no record of one is
+ * lost. `deletedKeys` are the object keys of the assets the teardown's own DELETE removed; a row for one of them is
+ * never taken back. A copy with no other row is kept, counting more than is kept, never less.
+ */
+export async function retractCompanyAssetCopiesQueuedElsewhere(tx: Db, companyId: string, copied: CompanyAssetCopy[],
+  deletedKeys: ReadonlySet<string>) {
+  const candidates = copied.filter((row) => !deletedKeys.has(row.objectKey)).map((row) => row.id);
+  if (!candidates.length) return 0;
+  // Ids go as one JSON parameter, however many assets the company had.
+  const ownIds = JSON.stringify(copied.map((row) => row.id));
+  const removed = await tx.execute(sql`delete from ${storedObjectDeletions} mine
+    where mine.company_id = ${companyId}
+      and mine.id in (select value::uuid from jsonb_array_elements_text(${JSON.stringify(candidates)}::jsonb))
+      and exists (select 1 from ${storedObjectDeletions} other where other.company_id = mine.company_id
+        and other.object_key = mine.object_key
+        and other.id not in (select value::uuid from jsonb_array_elements_text(${ownIds}::jsonb)))
+    returning mine.id`);
+  const rows = Array.isArray(removed) ? removed : (removed as { rows?: unknown[] }).rows ?? [];
+  return rows.length;
 }
 
 // Rows known not to be traces: only those queued as "file". A row queued as "asset" (before this kind existed) may be a

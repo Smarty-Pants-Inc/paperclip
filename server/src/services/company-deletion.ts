@@ -26,7 +26,7 @@ import type { Db } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
-import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
+import { requestCompanyStoredObjectDeletion, retractCompanyAssetCopiesQueuedElsewhere } from "./tool-access/connections/stored-object-deletion.js";
 import { releaseCompanyDeletionKeptStorage, reserveCompanyDeletionKeptStorage } from "./tool-access/connections/kept-storage.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
@@ -287,7 +287,7 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         if (!existing) return null;
         // A late write must still veto the transaction; never purge it.
         await refuseWhileRetained(tx, id);
-        await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
+        const assetCopies = await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
         await notifyExternalObjectRefresh(tx, id);
@@ -354,7 +354,11 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await tx.delete(documents).where(eq(documents.companyId, id));
         await tx.delete(issues).where(eq(issues.companyId, id));
         await tx.delete(companyLogos).where(eq(companyLogos.companyId, id));
-        await tx.delete(assets).where(eq(assets.companyId, id));
+        // An asset removed by another transaction since the copy above is not deleted here, and that transaction queued
+        // it: take back this teardown's second row for it, so one stored object is counted once.
+        const deletedAssetKeys = new Set((await tx.delete(assets).where(eq(assets.companyId, id))
+          .returning({ objectKey: assets.objectKey })).map((row) => row.objectKey));
+        await retractCompanyAssetCopiesQueuedElsewhere(tx as unknown as Db, id, assetCopies, deletedAssetKeys);
         await tx.delete(goals).where(eq(goals.companyId, id));
         await requestRestorePointDeletion(tx, { companyId: id });
         await tx.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, id));

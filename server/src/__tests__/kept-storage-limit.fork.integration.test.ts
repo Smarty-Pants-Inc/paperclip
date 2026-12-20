@@ -475,6 +475,74 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 120_000);
 
+  it("counts a saved attachment once when the board removes it while its company's teardown is queuing it", async () => {
+    // Company A has one task with a 30-byte saved-response attachment, at LIMIT - 70 kept. A's DELETE claims (30
+    // reserved), and its teardown copies the attachment's asset into the queue: a trigger on that copy then waits on a
+    // lock this test holds, before the teardown locks A's tasks or deletes the asset. Meanwhile the board removes the
+    // same attachment: it deletes the asset and queues it itself. When A's teardown finishes, the object must be queued
+    // once and counted once (LIMIT - 40), so that company B's 20-byte attachment removal, which fits, is admitted.
+    const suffix = randomUUID().replaceAll("-", "");
+    const hold = `kept_storage_copy_hold_${suffix}`;
+    const key = 1 + Math.floor(Math.random() * 2_000_000_000);
+    const a = await company();
+    const issueA = await task(a.companyId);
+    const savedA = await attachment(a.companyId, issueA, "saved_response", 30);
+    const b = await company();
+    const savedB = await attachment(b.companyId, await task(b.companyId), "saved_response", 20);
+    let removeFill: (() => Promise<unknown>) | null = null;
+    let release: () => void = () => undefined;
+    let holder: Promise<unknown> | null = null;
+    let deletion: Promise<{ status: number; body: Record<string, any> }> | null = null;
+    try {
+      removeFill = await keepUpTo(LIMIT - 70);
+      // Only the first queue row for A's object waits: the teardown's copy. The board's own row, written later, does not.
+      await db.execute(sql.raw(`create sequence ${hold};
+        create function ${hold}() returns trigger language plpgsql as $$ begin
+          if nextval('${hold}') = 1 then perform pg_advisory_xact_lock_shared(${key}); end if; return new; end $$;
+        create trigger ${hold} after insert on stored_object_deletions for each row
+          when (new.company_id = '${a.companyId}' and new.object_key = '${savedA.objectKey}') execute function ${hold}();`));
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let taken: () => void = () => undefined;
+      const lockTaken = new Promise<void>((resolve) => { taken = resolve; });
+      holder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(${key})`);
+        taken();
+        await gate;
+      });
+      await lockTaken;
+      let answer: { status: number; body: Record<string, any> } | null = null;
+      deletion = server.api("DELETE", `/companies/${a.companyId}`).then((response) => (answer = response));
+      await waitingOn(key, "company A's teardown copying its asset into the queue", () => answer);
+      expect((await report()).limitUsedBytes, "A's claim reserved its 30 bytes").toBe(LIMIT - 40);
+
+      const removed = await server.api("DELETE", `/attachments/${savedA.attachmentId}`);
+      expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+      expect(answer).toBeNull();
+
+      release();
+      await holder;
+      const finished = await deletion;
+      expect(finished.status, JSON.stringify(finished.body)).toBe(200);
+      expect((await db.select().from(companies).where(eq(companies.id, a.companyId)))).toEqual([]);
+      expect(await exists(savedA.objectKey)).toBe(true);
+      expect(await keptQueued(a.companyId), "A's object queued once")
+        .toEqual([{ kind: "saved_response", objectKey: savedA.objectKey, byteSize: 30 }]);
+      const after = await report();
+      expect(after.limitUsedBytes, "A's 30 bytes counted once, and A's reservation gone").toBe(LIMIT - 40);
+
+      const fits = await server.api("DELETE", `/attachments/${savedB.attachmentId}`);
+      expect(fits.status, JSON.stringify(fits.body)).toBe(200);
+      expect((await report()).limitUsedBytes).toBe(LIMIT - 20);
+    } finally {
+      release();
+      await holder?.catch(() => undefined);
+      await deletion?.catch(() => undefined);
+      await db.execute(sql.raw(`drop trigger if exists ${hold} on stored_object_deletions; drop function if exists ${hold}();
+        drop sequence if exists ${hold};`));
+      await removeFill?.();
+    }
+  }, 120_000);
+
   it("releases a stopped teardown's reservation, so it does not come back after Emergency STOP and a second archive", async () => {
     // Company A's teardown stops after its claim (a fault injected on its queue insert), as a teardown can, leaving it
     // archived for a retry. Nothing of it was queued and no teardown is still going to queue it, so its 30 bytes are no
@@ -943,10 +1011,12 @@ describe("what is kept while connection content deletion is off, and its limit, 
   }, 180_000);
 
   /**
-   * Restores a backup taken while a company deletion's teardown and an attachment removal committed, with the backup
-   * engine `engine`: "javascript" (rows read as INSERTs) or "auto" with a transform, which reads rows with COPY.
+   * Takes a backup while a company deletion's teardown and an attachment removal commit, with the backup engine
+   * `engine`. "javascript" (rows read as INSERTs): the backup is restored into a new database and served by a second
+   * server. "copy" ("auto" with a transform, which reads rows with COPY): the archive is read, not restored, as
+   * restoring it needs psql.
    */
-  async function restoreAcrossTeardown(engine: "javascript" | "copy") {
+  async function backupAcrossTeardown(engine: "javascript" | "copy") {
     // Company A's DELETE is held after its claim (30 bytes reserved), as above. A JavaScript backup is then stopped by a
     // lock on person_stop_receipts, which it reads after companies and kept_storage_usage and before
     // stored_object_deletions. While it waits, A's teardown finishes (its 30 bytes move from reserved to kept) and an
@@ -1126,11 +1196,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
   }
 
   it("after restoring a JavaScript backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
-    await restoreAcrossTeardown("javascript");
+    await backupAcrossTeardown("javascript");
   }, 600_000);
 
-  it("after restoring a COPY backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
-    await restoreAcrossTeardown("copy");
+  it("after a COPY backup taken while a teardown and a removal committed, holds in its archive the instance as the backup began", async () => {
+    await backupAcrossTeardown("copy");
   }, 600_000);
   it("goes on with a COPY backup while DDL waits for a table the backup has counted", async () => {
     // The backup counts each table's rows, then copies them. A lock held on verification (one row, no column default)
@@ -1201,6 +1271,64 @@ describe("what is kept while connection content deletion is off, and its limit, 
       ddl.release();
       await backup?.catch(() => undefined);
       await db.execute(sql`delete from verification where id = ${verificationId}`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("returns from a backup whose connection outlived its lifetime and then dropped, and its owner takes the next one", async () => {
+    // The server's backup owner runs a backup on a connection string that asks the driver for a one-second connection
+    // lifetime (its max_lifetime option). A lock held on verification stops the backup there, past that lifetime;
+    // then the backup's database session is ended, as a dropped connection would be. The failed backup must return
+    // within the deadline, so that the same owner, which runs one backup at a time, takes the next request.
+    const { createDatabaseBackupOwner } = await import("../services/database-backup-owner.js");
+    const backupDir = await mkdtemp(join(home, "backup-"));
+    const url = new URL(database.connectionString);
+    url.searchParams.set("max_lifetime", "1");
+    const quiet = { info: () => undefined, warn: () => undefined, error: () => undefined };
+    const owner = createDatabaseBackupOwner({ connectionString: url.toString(), backupDir, logger: quiet,
+      getRetention: async () => ({ dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 }) });
+    const holder = await db.$client.reserve();
+    let held = true;
+    let first: Promise<unknown> | undefined;
+    try {
+      await holder`begin`;
+      await holder`lock table verification in access exclusive mode`;
+      const holderPid = Number((await holder`select pg_backend_pid() as pid`)[0]?.pid);
+      let settled: { ok: boolean; error?: unknown } | null = null;
+      first = owner("manual").then(() => { settled = { ok: true }; }, (error: unknown) => { settled = { ok: false, error }; });
+      const waiting = async () => (await db.execute(sql`select l.pid from pg_locks l
+        where l.relation = 'verification'::regclass and not l.granted and l.pid <> ${holderPid}`) as unknown as Array<{ pid: unknown }>)
+        .map((row) => Number(row.pid));
+      let backupPid: number | undefined;
+      const reachedBy = Date.now() + DEADLINE_MS;
+      while (backupPid === undefined) {
+        backupPid = (await waiting())[0];
+        if (settled) throw new Error(`The backup ended before it reached verification: ${JSON.stringify(settled)}`);
+        if (Date.now() > reachedBy) throw new Error("Not reached by the deadline: the backup waiting on verification");
+        if (backupPid === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      // Past the one-second lifetime, its connection still in the backup's transaction; then it drops.
+      await new Promise((resolve) => setTimeout(resolve, 2_500));
+      expect(settled).toBeNull();
+      await db.execute(sql`select pg_terminate_backend(${backupPid})`);
+      const returnedBy = Date.now() + 30_000;
+      while (!settled) {
+        if (Date.now() > returnedBy) throw new Error("The backup did not return after its connection dropped");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect((settled as { ok: boolean }).ok, "the backup whose connection dropped fails").toBe(false);
+
+      await holder`commit`;
+      holder.release();
+      held = false;
+      const next = await owner("manual");
+      expect(next?.backupFile, "the same owner takes the next backup").toBeTruthy();
+      expect((await stat(next!.backupFile)).size).toBeGreaterThan(0);
+    } finally {
+      if (held) {
+        await holder`rollback`.catch(() => undefined);
+        holder.release();
+      }
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
