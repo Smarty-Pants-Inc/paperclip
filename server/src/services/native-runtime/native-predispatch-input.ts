@@ -177,25 +177,22 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
   return !boundary || boundary.createdAt > at;
 }
 
-/** A reused task comment has no sourceEventId in the decision. Require the actual final
- * on the stopped turn, not a status note or an earlier answer that happens to name this id. */
+/** Follow the resolver's exact final, not the Stop (a local Stop has no turn id).
+ * An acknowledgement alone does not show the provider read the input before posting. */
 function reusedFinalCoversInput() {
   const id = sql`${issueComments.id}::text`;
   const opening = sql`stopped.context_snapshot->>'wakeCommentId' = ${id}`;
   const ack = sql`stopped.result_json->'queuedSteeringAcknowledgements'->(${id})`;
   return sql`exists (select 1 from lateral (
-    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id,
-      e.payload#>>'{prpEvent,payload,text}' body, e.payload#>'{prpEvent,payload,answers}' answers
+    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id, e.payload#>'{prpEvent,payload,answers}' answers
     from heartbeat_run_events e where e.company_id = stopped.company_id and e.run_id = stopped.id
       and e.agent_id = stopped.agent_id and e.event_type = 'item.completed'
       and e.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and e.payload#>>'{prpEvent,payload,channel}' = 'final'
-      and e.payload#>>'{prpEvent,turnId}' = stopped.result_json#>>'{personStop,interrupt,turnId}'
-      -- A Stop can append its own final after the answer. It cannot replace or prove one.
+      and e.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}'
+      and e.payload#>>'{prpEvent,sourceEventId}' = e.source_event_id
       and coalesce(e.payload#>>'{prpEvent,itemId}', '') not like '%:stopped'
       and btrim(e.payload#>>'{prpEvent,payload,text}') !~ 'Stopped[.]$'
-    order by e.seq desc limit 1
-  ) final where btrim(final.body) <> ''
-    and strpos(chr(10) || btrim(reply.body) || chr(10), chr(10) || btrim(final.body) || chr(10)) > 0
+  ) final where nullif(final.turn_id, '') is not null
     and (case when final.answers is null or final.answers = '[]'::jsonb then
       ${opening} and not exists (select 1 from jsonb_each(stopped.result_json->'queuedSteeringAcknowledgements') a
         where a.value->>'status' = 'acknowledged')
@@ -203,7 +200,8 @@ function reusedFinalCoversInput() {
       ${ack}->>'status' = 'acknowledged' and ${ack}->>'turnId' = final.turn_id
       and reply.created_at > (${ack}->>'acknowledgedAt')::timestamptz
       and exists (select 1 from heartbeat_run_events en where en.company_id = stopped.company_id and en.run_id = stopped.id
-        and en.event_type = 'item.started' and en.seq < final.seq and en.payload#>>'{prpEvent,turnId}' = final.turn_id
+        and en.event_type = 'item.started' and en.seq < final.seq and en.created_at < reply.created_at
+        and en.agent_id = stopped.agent_id and en.payload#>>'{prpEvent,turnId}' = final.turn_id
         and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
         and en.payload#>>'{prpEvent,itemId}' = final.turn_id || ':input:' || ${id}))) end))`;
 }
@@ -373,7 +371,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // copied into a run context. Stop-returned inputs were removed above.
     const person = issue.conversationUserId ?? row.run.responsibleUserId;
     if (!ids.length || (!person && !stopper)) return;
-    const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments).where(and(
+    const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId,
+      created: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(and(
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
       stopper ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(), isNull(issueComments.sourceTrust),
         issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
@@ -387,7 +386,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // One receipt per author, in a single transaction. The first keeps the run's replay key.
     const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [row.run.responsibleUserId];
     for (const [index, author] of authors.entries()) {
-      const input = remaining.filter(comment => !stopper || comment.author === author).map(comment => comment.id);
+      const batch = remaining.filter(comment => !stopper || comment.author === author);
+      const input = batch.map(comment => comment.id);
       const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
         wakeReason: "issue_commented", forceFreshSession: false,
         ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
@@ -402,7 +402,9 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
             : { preDispatchInputOnly: true }),
           preDispatchSourceRunId: scope.id }, input),
         requestedByActorType: author ? "user" : "system", requestedByActorId: author,
-        ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
+        // A shared run's wake time would tie every author and order them by random receipt id.
+        ...(stopper ? { requestedAt: sql`${batch[0]!.created}::timestamptz` }
+          : pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
         idempotencyKey: `continuous-unanswered:${scope.id}${index ? `:${input[0]}` : ""}` });
     }
   });
