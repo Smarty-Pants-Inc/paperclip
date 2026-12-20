@@ -2056,6 +2056,12 @@ export function createFreshIssueRunStore(
 ): FreshIssueRunStore<HeartbeatRunRow> {
   const tx = rawTx as unknown as Db;
   return {
+    async refuseAutomaticSuccessor(issueId, runId, reconciliationActionId) {
+      const [source] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        issueId: heartbeatRuns.issueId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.issueId, issueId)));
+      return !!source && refuseCapRetry(tx, source, reconciliationActionId);
+    },
     async saveReceipt(input) {
       if (input.kind === "insert") {
         const [receipt] = await tx.insert(agentWakeupRequests).values({

@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents, agentWakeupRequests, companies, controllerInstances, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
@@ -10,6 +10,7 @@ import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
@@ -153,8 +154,11 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
       resultJson: reserved ? { firstTurnDispatchCommitted: true } : {} }).where(eq(heartbeatRuns.id, f.runId));
     // A first task without a prior decision: the legacy timing test would give
     // this receipt-less file hold authority over either block in the same window.
-    if (!reserved) await db.update(issues).set({ unblockDescriptor: { owner: "board", action },
-      ...(order === "newer block" ? { statusVersion: sql`${issues.statusVersion} + 1` } : {}) }).where(eq(issues.id, f.issueId));
+    if (!reserved) await db.update(issues).set({ unblockDescriptor: { owner: "board", action: "Confirm the release environment." } })
+      .where(eq(issues.id, f.issueId));
+    if (order === "newer block") await issueService(db).updateForCompany(f.issueId, f.companyId, {
+      actorUserId: "responsible-user", status: "blocked", unblockDescriptor: { owner: "board", action },
+    });
     return { f, reserved, action };
   }
 
@@ -162,6 +166,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     const { f, reserved, action } = await capAttempt(order);
     const before = await readFacts(f);
     expect(before.task.lastStatusDecisionId).toBeNull();
+    if (!reserved) expect(before.task.unblockDescriptor).toMatchObject({ owner: "board", action });
     expect(await settle(f)).toBe(true);
     const after = await readFacts(f);
     expect(after.authority).toMatchObject({ epoch: 4, writerRunId: null, snapshotId: f.snapshotId, location: null });

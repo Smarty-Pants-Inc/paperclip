@@ -5110,8 +5110,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [reconciledRun] = await tx.select().from(heartbeatRuns).where(and(
               eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, sourceRunId),
             ));
-            if (action.evidence.freshContinuation && reconciledRun?.issueId === issueId && reconciledRun.agentId === agentId &&
-                await refuseCapRetry(tx as unknown as Db, reconciledRun)) return { kind: "skipped" as const };
             if (decision.workspaceReconstruction) {
               await validateNativeWorkspaceReconstruction(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, runId: sourceRunId, actionId,
@@ -6526,6 +6524,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               for (const id of liveRestartIds) if (!retryQuestionCommentIds.includes(id)) retryQuestionCommentIds.push(id);
             }
           }
+          const authorizedRetryRunId = failedChatRetry ? durableRequest!.failedRunRetry!.failedRunId : opts.failedRunId;
           const newRun = await freshRecovery.admitFresh({
             receipt: {
               agentId,
@@ -6552,9 +6551,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ownsReconstructionContinuation: Boolean(ownsReconstructionContinuation),
             conversationResetCommentId: recovery.conversationResetCommentId,
             explicitContinuationRunId: explicitContinuation ? explicitContinuationRunId : null,
-            retryOfRunId: failedChatRetry
-              ? durableRequest!.failedRunRetry!.failedRunId
-              : opts.failedRunId ?? automaticParentRunId,
+            retryOfRunId: authorizedRetryRunId ?? automaticParentRunId,
+            authorizedRetryRunId,
+            reconciledActionId: reconciledRecoveryActionId,
             contextSnapshot: workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
             continuationAttempt,

@@ -364,6 +364,10 @@ export async function markExecutionReconciliation(
           automaticRecovery: undefined,
           executionReconciliation: {
             ...decision,
+            // Only this validated operator decision can authorize its own
+            // successor, not a file settlement on the same run.
+            ...(!options?.workspaceRepairOnly && !options?.controllerContainmentOnly && !deliveryOwner
+              ? { operatorActionId: action.id } : {}),
             actorId,
             recordedAt: new Date().toISOString(),
           },
@@ -630,7 +634,7 @@ export async function deliverReconciledExecutions(
         ));
         // Revalidate a previously recorded automatic continuation as well.
         // A separate operator reconciliation has its own authority.
-        if (fresh && retried && await refuseCapRetry(db, retried)) {
+        if (retried && await refuseCapRetry(db, retried, action.id)) {
           await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
             continuationDelivery: "invalidated", continuationInvalidatedReason: CAP_START_REFUSED })}::jsonb` }).where(pendingDecision);
           await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });

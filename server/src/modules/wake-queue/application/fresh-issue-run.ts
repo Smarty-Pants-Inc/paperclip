@@ -39,6 +39,7 @@ type DeferredCommentCandidate = {
 };
 
 export type FreshIssueRunStore<Run> = {
+  refuseAutomaticSuccessor(issueId: string, runId: string, reconciliationActionId?: string | null): Promise<boolean>;
   saveReceipt(input: SaveWakeReceipt): Promise<{ id: string } | undefined>;
   readCommentCandidates(input: {
     issueId: string;
@@ -86,6 +87,9 @@ type FreshIssueRunInput = {
   explicitContinuationRunId: string | null;
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
+  reconciledActionId?: string | null;
+  /** Only the exact failed-run or failed-chat Retry validated by admission. */
+  authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
   resolveResponsibleUserId(): Promise<string>;
   recordContinuationDelivery(runId: string): Promise<void>;
@@ -108,6 +112,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
   return async function admitFreshIssueRun(input: FreshIssueRunInput): Promise<Run | undefined> {
     const { receipt, durableReceipt, durableChatReceiptId, executionWaitRequestId, issue, contextSnapshot } = input;
     const { agentId, source, triggerDetail, reason, payload } = receipt;
+    // Check the very predecessor we will insert, under the admission lock,
+    // before saving a primary receipt or adopting any independent input.
+    const retryOfRunId = input.reconciledSourceRunId || input.retryOfRunId;
+    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === retryOfRunId;
+    if (retryOfRunId && !explicitRetry &&
+        await store.refuseAutomaticSuccessor(issue.id, retryOfRunId, input.reconciledActionId)) return undefined;
 
     // Only a verified reassignment can bring a previous executor's saved comments.
     const interruptedRunId = readNonEmptyString(contextSnapshot.interruptedRunId);
@@ -190,7 +200,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       triggerDetail,
       responsibleUserId,
       wakeupRequestId: primary.id,
-      retryOfRunId: input.reconciledSourceRunId || input.retryOfRunId,
+      retryOfRunId,
       contextSnapshot: adopted.length ? withQueuedCommentIdsInRunContext(contextSnapshot, commentIds, adoptedWakeIds) : contextSnapshot,
       sessionIdBefore: input.explicitContinuationRunId ? null : await input.resolveSessionIdBefore(),
       continuationAttempt: input.continuationAttempt,

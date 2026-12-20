@@ -1,5 +1,5 @@
-import { and, eq, sql } from "drizzle-orm";
-import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, nativeRunFinalizations,
+import { and, eq, exists, sql } from "drizzle-orm";
+import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
@@ -105,9 +105,31 @@ export async function withdrawCapForRetry(tx: Db, candidate: Run) {
   return withdrawn;
 }
 
+/** An operator can independently authorize delivery. Only the operator
+ * writer stamps this exact action. On older decisions the coordinator's
+ * receipt is run-wide, so also require a board identity on this action. */
+async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
+  const decision = sql`${issueRecoveryActions.evidence}->'executionReconciliation'`;
+  const [action] = await tx.select({ stamp: sql<string | null>`${decision}->>'operatorActionId'`,
+    actor: sql<string | null>`${decision}->>'actorId'` }).from(issueRecoveryActions).where(and(
+    eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, run.issueId!),
+    eq(issueRecoveryActions.id, actionId), eq(issueRecoveryActions.status, "resolved"),
+    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`, sql`${decision}->>'runId' = ${run.id}`));
+  if (!action?.actor) return false;
+  if (action.stamp !== null) return action.stamp === actionId;
+  const [legacy] = await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
+    sql`${nativeRunFinalizations.failureDetail}->>'replacementDenied' = 'operator_reconciled'`,
+    action.actor === "local-board" ? undefined : exists(tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+      eq(companyMemberships.companyId, run.companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, action.actor))))));
+  return Boolean(legacy);
+}
+
 /** A terminal attempt that never reserved the turn cannot lend its cap
  * authority to a replacement, regardless of the scheduler's retry reason. */
-export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">) {
+export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
+  reconciliationActionId?: string | null) {
   if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   return db.transaction(async tx => {
@@ -115,6 +137,7 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
       eq(heartbeatRuns.id, candidate.id))).for("update");
     if (!run || run.issueId !== issueId || !beforeCapTurn(run)) return false;
+    if (reconciliationActionId && await operatorAuthorized(tx as unknown as Db, run, reconciliationActionId)) return false;
     // A late disposition may still name this attempt after another run
     // took over. It may not enqueue, but no longer owns a status change.
     if (!["cancelled", "failed", "interrupted", "timed_out"].includes(run.status) ||
