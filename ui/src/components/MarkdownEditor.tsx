@@ -48,6 +48,7 @@ import { MentionAwareLinkNode, mentionAwareLinkNodeReplacement } from "../lib/me
 import { mentionDeletionPlugin } from "../lib/mention-deletion";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
 import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
+import { importRichPaste, rememberRealmClass } from "../lib/rich-clipboard-markdown";
 import { normalizeMarkdown } from "../lib/normalize-markdown";
 import {
   escapeUnsupportedAngleBrackets,
@@ -125,6 +126,11 @@ export interface MarkdownEditorProps {
 export interface MarkdownEditorRef {
   /** A Markdown source range is portable only if it maps exactly to the rendered text. */
   canRestoreSelection?: (source: string) => boolean;
+  /** A native paste can outlive the click or key that submits it. */
+  queuePendingSubmit?: () => boolean;
+  /** If the rich editor failed to load, save what the native field shows as literal text. */
+  literalFallback?: () => string | undefined;
+  formatPaste?: (data: DataTransfer) => ((following: string) => string) | null;
   focus: (selection?: PlainTextSelection) => void;
   insertMarkdown: (markdown: string) => void;
   clear: () => void;
@@ -1021,6 +1027,16 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       // The raw fallback shows the stored markdown: give it the text now too.
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = next;
     },
+    formatPaste: (data) => {
+      const markdown = importRichPaste(data);
+      if (!markdown) return null;
+      // The next typed character may make a trailing underscore intraword.
+      return (following) => {
+        const adjacent = following.match(/^[\p{L}\p{N}]/u)?.[0] ?? "";
+        const stored = toStoredForm(markdown + adjacent);
+        return stored.slice(0, stored.length - adjacent.length);
+      };
+    },
     canRestoreSelection: (source) => {
       if (richEditorError) return fallbackTextareaRef.current?.value === source;
       const editor = getNearestEditorFromDOMNode(containerRef.current?.querySelector("[data-lexical-editor]") ?? null);
@@ -1062,7 +1078,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       setEditorContent("");
       if (fallbackTextareaRef.current) fallbackTextareaRef.current.value = "";
     },
-  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent]);
+  }), [applyExternalValue, insertMarkdown, richEditorError, setEditorContent, toStoredForm]);
 
   const autoSizeFallbackTextarea = useCallback((element: HTMLTextAreaElement | null) => {
     if (!element) return;
@@ -1202,6 +1218,7 @@ export const MarkdownEditor = forwardRef<MarkdownEditorRef, MarkdownEditorProps>
       codeBlockEditorDescriptors: [FALLBACK_CODE_BLOCK_DESCRIPTOR],
       codeBlockLanguages: CODE_BLOCK_LANGUAGES,
     }).slice(0, -1);
+    all.push({ init: rememberRealmClass });
     if (formattingToolbar) {
       all.push(toolbarPlugin({
         toolbarContents: () => <>

@@ -48,7 +48,7 @@
     "tests/e2e/chat-adapters-ui-providers-catalog.spec.ts": 135650,
     "tests/e2e/chat-adapters-ui-providers.spec.ts": 141232,
     "tests/e2e/chunk-load-recovery.spec.ts": 25150,
-    "tests/e2e/classic-workspace.spec.ts": 10300,
+    "tests/e2e/classic-workspace.spec.ts": 10400,
     "tests/e2e/cloud-auth.spec.ts": 55000,
     "tests/e2e/company-context-refresh.spec.ts": 3650,
     "tests/e2e/completed-task-paused-assignee.spec.ts": 38400,

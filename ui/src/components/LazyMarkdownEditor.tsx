@@ -7,6 +7,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
 } from "react";
@@ -19,6 +20,8 @@ import type {
   MentionOption,
 } from "./MarkdownEditor";
 import { applyTextareaListKeyDown } from "../lib/textarea-list-editing";
+import { finishNativePastes, keepUntouchedPastes, literalMarkdown, snapshotPaste, type NativePaste } from "../lib/native-markdown-paste";
+import { looksLikeMarkdownPaste } from "../lib/markdownPaste";
 import { movedPlainOffset, type PlainTextSelection } from "../lib/plain-text-caret";
 import { FILE_DROP_TARGET_ATTRIBUTE } from "../lib/file-drop-target";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -75,6 +78,7 @@ export interface LazyMarkdownEditorProps extends MarkdownEditorProps {
    *   after first paint idle so initial route render stays fast.
    */
   deferLoad?: "immediate" | "idle-or-focus";
+  onSubmitWaiting?: (waiting: boolean) => void;
 }
 
 function isSubmitKeyEvent(
@@ -191,6 +195,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
   function LazyMarkdownEditor(props, ref) {
     const {
       deferLoad = "immediate",
+      onSubmitWaiting,
       value,
       onChange,
       ariaLabel,
@@ -256,6 +261,39 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       };
     }, []);
 
+    const pastes = useRef<NativePaste[]>([]);
+    const readyForPaste = useRef(false);
+    const loadFailed = useRef(false);
+    const submitQueued = useRef(false);
+    const [submitReady, setSubmitReady] = useState(false);
+    const queuePendingSubmit = useCallback(() => {
+      if (!pastes.current.length) return false;
+      submitQueued.current = true;
+      onSubmitWaiting?.(true);
+      return true;
+    }, [onSubmitWaiting]);
+    const resumeSubmit = useCallback(() => {
+      if (!submitQueued.current) return;
+      submitQueued.current = false;
+      setSubmitReady(true);
+    }, []);
+    const finishPastes = useCallback(() => {
+      const field = fallbackRef.current;
+      if (!field || !pastes.current.length) return;
+      const text = finishNativePastes(field, pastes.current, innerRef.current?.formatPaste);
+      pastes.current = [];
+      latestValueRef.current = text;
+      latestOnChangeRef.current(text);
+      resumeSubmit();
+    }, [resumeSubmit]);
+    // The owner must have committed the converted draft before onSubmit reads it.
+    useEffect(() => {
+      if (!submitReady) return;
+      setSubmitReady(false);
+      onSubmitWaiting?.(false);
+      onSubmit?.();
+    }, [submitReady, onSubmitWaiting, onSubmit]);
+
     const applyLoadedEditor = useCallback((mod: MarkdownEditorComponent) => {
       if (!mountedRef.current) return;
       if (composingRef.current) {
@@ -263,6 +301,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
         return;
       }
       pendingUpgradeRef.current = false;
+      loadFailed.current = false;
       setEditor((current: MarkdownEditorComponent | null) => current ?? mod);
     }, []);
 
@@ -271,17 +310,23 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
         applyLoadedEditor(loadedEditor);
         return;
       }
-      if (loadingStartedRef.current) return;
+      // Reimporting a failed module on every keystroke just replays its
+      // cached failure, potentially after Send has cleared the live draft.
+      if (loadingStartedRef.current || (loadFailed.current && fallbackRef.current?.value)) return;
       loadingStartedRef.current = true;
       void loadMarkdownEditor()
         .then((mod) => {
           applyLoadedEditor(mod);
         })
         .catch(() => {
-          // Keep the interactive textarea fallback usable if the chunk fails to load.
+          // Leave the draft and its selection untouched. Escape for storage
+          // only when the owner reads it for submission, not in the field.
           loadingStartedRef.current = false;
+          loadFailed.current = true;
+          pastes.current = [];
+          if (mountedRef.current) resumeSubmit();
         });
-    }, [applyLoadedEditor]);
+    }, [applyLoadedEditor, resumeSubmit]);
 
     useEffect(() => {
       if (Editor) return;
@@ -321,6 +366,10 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     // guess where a caret inside Markdown syntax belongs after formatting.
     const reveal = useCallback(() => {
       const field = fallbackRef.current;
+      if (!composingRef.current) {
+        readyForPaste.current = true;
+        finishPastes();
+      }
       if (composingRef.current || (field && focusedFallbackRef.current && !restProps.plainText
         && innerRef.current?.canRestoreSelection?.(field.value) === false)) {
         pendingUpgradeRef.current = true;
@@ -328,7 +377,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
       }
       pendingUpgradeRef.current = false;
       setStaging(false);
-    }, [restProps.plainText]);
+    }, [finishPastes, restProps.plainText]);
     useLayoutEffect(() => {
       if (!Editor || !staging || !stage) return;
       const ready = () => stage.querySelector('[data-lexical-editor], [role="textbox"], textarea');
@@ -378,6 +427,9 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
     useImperativeHandle(
       ref,
       () => ({
+        queuePendingSubmit,
+        literalFallback: () => loadFailed.current && !restProps.plainText && fallbackRef.current
+          ? literalMarkdown(fallbackRef.current.value) : undefined,
         focus: () => {
           if (!fallbackRef.current && innerRef.current) {
             innerRef.current.focus();
@@ -401,6 +453,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           if (!textarea) return;
           const { value: old, selectionStart, selectionEnd, selectionDirection } = textarea;
           textarea.value = next;
+          textarea.dataset.nativeMarkdownDraft = "";
           if (document.activeElement === textarea) {
             textarea.setSelectionRange(
               movedPlainOffset(old, next, selectionStart, insertedAt),
@@ -446,8 +499,27 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           latestOnChangeRef.current("");
         },
       }),
-      [startLoading],
+      [queuePendingSubmit, restProps.plainText, startLoading],
     );
+
+    function handlePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+      if (readOnly || restProps.plainText || loadFailed.current) return;
+      const field = event.currentTarget;
+      const paste = snapshotPaste(event.clipboardData, field.selectionStart);
+      if (!paste || (!paste.data.types.includes("text/html") && looksLikeMarkdownPaste(paste.text))) return;
+      event.preventDefault();
+      const previous = field.value;
+      field.dataset.nativeMarkdownDraft = "";
+      field.setRangeText(paste.text, field.selectionStart, field.selectionEnd, "end");
+      pastes.current = keepUntouchedPastes(pastes.current, previous, field.value);
+      pastes.current.push(paste);
+      if (readyForPaste.current) finishPastes();
+      else {
+        latestValueRef.current = field.value;
+        onChange(field.value);
+        startLoading();
+      }
+    }
 
     const canDropFile = fileDropTarget !== "parent" && Boolean(imageUploadHandler || onDropFile);
 
@@ -609,9 +681,16 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
           onChange={(event) => {
             if (readOnly) return;
             pendingValueRef.current = null;
+            event.currentTarget.dataset.nativeMarkdownDraft = "";
+            if (pastes.current.length) {
+              pastes.current = keepUntouchedPastes(pastes.current, latestValueRef.current, event.target.value);
+              if (!pastes.current.length) resumeSubmit();
+            }
+            latestValueRef.current = event.target.value;
             onChange(event.target.value);
             startLoading();
           }}
+          onPaste={handlePaste}
           onDragOver={handleDragOver}
           onDrop={handleDrop}
           onKeyDown={(event) => {
@@ -619,7 +698,7 @@ export const LazyMarkdownEditor = forwardRef<MarkdownEditorRef, LazyMarkdownEdit
             if (onSubmit && isSubmitKeyEvent(event, submitKey, composingRef.current)) {
               event.preventDefault();
               event.stopPropagation();
-              onSubmit();
+              if (!queuePendingSubmit()) onSubmit();
               return;
             }
             const textarea = event.currentTarget;
