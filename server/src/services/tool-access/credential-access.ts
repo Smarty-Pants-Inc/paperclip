@@ -330,6 +330,72 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return headers;
   }
 
+  /**
+   * The header credentials an agent's call sends for a shared connection: those of its active default
+   * organization grant, which the tool gateway reads and refuses without. resolveCredentialHeaders reads a
+   * shared API-key connection's own refs instead. Undefined when the connection does not take that path
+   * (OAuth, Vercel Connect, AWS, a GitHub App, a personal or agent connection), has no header credential,
+   * or has no active default grant.
+   */
+  async function resolveSharedGrantCredentialHeaders(
+    connection: typeof toolConnections.$inferSelect,
+    actor?: ActorInfo,
+  ): Promise<Record<string, string> | undefined> {
+    if (
+      connection.credentialPolicy !== "shared" || connection.authKind === "oauth" ||
+      connection.credentialSource === "vercel_connect" || isAwsMcpConnection(connection) ||
+      isGitHubAppConnection(connection) || Object.keys(oauthConfig(connection)).length > 0
+    ) return undefined;
+    const headerRefs = connection.credentialRefs.filter((ref) => ref.placement === "header");
+    if (headerRefs.length === 0) return undefined;
+    const [grant] = await db.select().from(connectionGrants).where(and(
+      eq(connectionGrants.companyId, connection.companyId),
+      eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+      eq(connectionGrants.status, "active"),
+    )).limit(1);
+    if (!grant) return undefined;
+    const scope = credentialScope(connection);
+    const details = {
+      credentialCount: connection.credentialRefs.length,
+      credentialSecretRefCount: connection.credentialSecretRefs.length,
+      credentialScopeType: scope.type,
+      credentialScopeHash: scope.hash,
+    };
+    const headers: Record<string, string> = {};
+    try {
+      for (const ref of headerRefs) {
+        const grantRef = connectionGrantCredentialRef(grant, ref);
+        // The gateway refuses the call with this code and marks the connection missing_secret.
+        if (!grantRef) throw unprocessable("A configured credential secret could not be resolved.", {
+          code: "mcp_remote_missing_secret", connectionId: connection.id,
+        });
+        headers[ref.key] = `${ref.prefix ?? ""}${(await resolveOAuthGrantSecret(connection, grant, grantRef, actor, undefined)).value}`;
+      }
+    } catch (error) {
+      await audit({
+        companyId: connection.companyId,
+        connectionId: connection.id,
+        action: "tool_connection.credential_resolution",
+        outcome: "failure",
+        reasonCode: error instanceof HttpError
+          ? String(asRecord(error.details).code ?? "secret_resolution_failed")
+          : "secret_resolution_failed",
+        details,
+      });
+      throw error;
+    }
+    await audit({
+      companyId: connection.companyId,
+      connectionId: connection.id,
+      action: "tool_connection.credential_resolution",
+      outcome: "success",
+      details,
+    });
+    return headers;
+  }
+
   async function resolvedRemoteEndpoint(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -372,7 +438,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       badRequest(message, { code }),
     ).toString();
   }
-  return { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint };
+  return { vaultGrantForConnection, resolveCredentialHeaders, resolveSharedGrantCredentialHeaders, resolvedRemoteEndpoint };
 }
 
 export type ConnectionCredentialAccess = ReturnType<typeof createConnectionCredentialAccess>;
