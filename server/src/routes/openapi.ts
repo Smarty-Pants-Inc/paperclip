@@ -19,6 +19,12 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
+import {
+  makePrimaryAgentLinkSchema,
+  primaryAgentLinkEmptyBodySchema,
+  primaryAgentLinkExchangeEnvelopeSchema,
+  reissuePrimaryAgentLinkSchema,
+} from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1471,6 +1477,9 @@ const PUBLIC_OPERATIONS = new Set([
   // Outside clouds fetch a company's workload identity issuer anonymously (routes/workload-identity.ts).
   "GET /oidc/companies/{companyId}/.well-known/openid-configuration",
   "GET /oidc/companies/{companyId}/jwks.json",
+  // The other server of a primary agent link reads a company's link key set and calls the exchange with a signed statement.
+  "GET /oidc/companies/{companyId}/primary-agent-links/jwks.json",
+  "POST /api/primary-agent-link-exchange",
 ]);
 
 const BOARD_ONLY_PREFIXES = [
@@ -1635,6 +1644,9 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/primary-agent/me",
   "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
+  "GET /api/companies/{companyId}/primary-agent-links/me",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/stop",
+  "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/restart",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/projects/{projectId}",
@@ -1735,9 +1747,16 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
+  "POST /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links",
+  "GET /api/companies/{companyId}/primary-agent-links/audit",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart",
+  "POST /api/companies/{companyId}/primary-agent-links/{linkId}/reissue",
 ]);
 
 const CREATED_OPERATIONS = new Set([
+  "POST /api/companies/{companyId}/primary-agent-links",
   "POST /api/companies/{companyId}/agent-setup-progress",
   "POST /api/adapters/install",
   "POST /api/companies/{companyId}/agent-hires",
@@ -2446,6 +2465,85 @@ registry.registerPath({
     body: jsonBody(updateCompanyPrimaryAgentsCrossCompanySchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+const primaryAgentLinkParams = z.object({ companyId: z.string() });
+const primaryAgentLinkItemParams = z.object({ companyId: z.string(), linkId: z.string() });
+const primaryAgentLinkAdminNote = "Instance admins only (a session, an unscoped board key, or the local board); never an agent and never an assistant connection (403 instance_admin_required).";
+const primaryAgentLinkPersonNote = "The signed-in person only (a session, or the local board), for their own links; agents and API keys are refused (403 signed_in_person_required) and another person's link answers 404.";
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "Make a link between a person's primary agents in this company and another company",
+  description: `${primaryAgentLinkAdminNote} Makes this company's half of the link for the named local person and the other company (on this server or another, given as an https origin). Answers 201 for a new half. For a half that exists for this person and other company it answers 200 and changes nothing (created false, remade false), in any state; it remakes it (remade true) only after a recorded end (membership ended, primary agent replaced) with a checkedAt later than the end, and never clears a person's or an admin's stop. Refusals: 409 peer_conflict (with the existing link), 422 links_disabled, company_setting_off, kill_switch_on, member_inactive, no_primary_agent, self_link, invalid_peer_server, no_public_origin, checked_at_in_future.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(makePrimaryAgentLinkSchema) },
+  responses: { 200: r.ok(), 201: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links", tags: ["primary-agent-links"],
+  summary: "List this company's primary agent link halves",
+  description: `${primaryAgentLinkAdminNote} Each half with its state (open, waiting_for_peer, stopped, paused, needs_reissue), its blocks, its stops, its stop generation and whether both generations are confirmed. The label given for the other company is left out. Filter by userId.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ userId: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/audit", tags: ["primary-agent-links"],
+  summary: "This company's primary agent link audit",
+  description: `${primaryAgentLinkAdminNote} Newest first. Ids, results, reasons and generations only: never message text, a key or a signed statement.`,
+  request: { params: primaryAgentLinkParams, query: z.object({ linkId: z.string().optional(), limit: z.string().optional() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  ["admin-stop", "Stop one primary agent link half as an instance admin"],
+  ["admin-restart", "Clear an instance admin's stop of one primary agent link half"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkAdminNote} Affects only an instance admin's stop; the person's own Stop and recorded ends stay. Advances the half's stop generation. A stop tells the other server once, only while contact is on here; a restart says hello when the half is usable.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links/{linkId}/reissue", tags: ["primary-agent-links"],
+  summary: "Re-issue a primary agent link half",
+  description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict, 422 invalid_peer_server, links_disabled.`,
+  request: { params: primaryAgentLinkItemParams, body: jsonBody(reissuePrimaryAgentLinkSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/companies/{companyId}/primary-agent-links/me", tags: ["primary-agent-links"],
+  summary: "My primary agent links in this company",
+  description: `${primaryAgentLinkPersonNote} Each link with the label given for the other company, its state, which stop applies, and whether the person can stop or restart it.`,
+  request: { params: primaryAgentLinkParams },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+for (const [action, summary] of [
+  ["stop", "Stop one of my primary agent links"],
+  ["restart", "Restart one of my primary agent links that I stopped"],
+] as const) {
+  registry.registerPath({
+    method: "post", path: `/api/companies/{companyId}/primary-agent-links/me/{linkId}/${action}`, tags: ["primary-agent-links"],
+    summary,
+    description: `${primaryAgentLinkPersonNote} Affects only the person's own Stop; an admin's stop and recorded ends stay. Returns the person's links.`,
+    request: { params: primaryAgentLinkItemParams, body: jsonBody(primaryAgentLinkEmptyBodySchema) },
+    responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  });
+}
+
+registry.registerPath({
+  method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
+  summary: "A call from the other server of a primary agent link",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid.",
+  request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable },
 });
 
 registry.registerPath({
@@ -10377,6 +10475,16 @@ registry.registerPath({
     response_types_supported: z.array(z.string()), subject_types_supported: z.array(z.string()),
     id_token_signing_alg_values_supported: z.array(z.string()), claims_supported: z.array(z.string()),
   }).strict()), ...workloadIdentityPublicNotFound },
+});
+
+registry.registerPath({
+  method: "get", path: "/oidc/companies/{companyId}/primary-agent-links/jwks.json", tags: ["primary-agent-links"],
+  summary: "Company link-only public key set",
+  description: "Unauthenticated. The public ES256 keys a company signs primary agent link statements with: never the keys that sign connection tokens, and never private key members. 404 while links are not enabled on this server or before the company has signed one.",
+  request: { params: workloadIdentityParams },
+  responses: { 200: r.ok(z.object({ keys: z.array(z.object({
+    kty: z.literal("EC"), crv: z.string(), x: z.string(), y: z.string(), kid: z.string(), alg: z.literal("ES256"), use: z.literal("sig"),
+  }).strict()) }).strict()), ...workloadIdentityPublicNotFound },
 });
 
 registry.registerPath({
