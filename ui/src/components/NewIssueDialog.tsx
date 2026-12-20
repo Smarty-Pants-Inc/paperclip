@@ -40,7 +40,7 @@ import { assigneeValueFromSelection, currentUserAssigneeOption, parseAssigneeVal
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Paperclip, FileText, Flag, PauseCircle, ListTree, X, ShieldAlert, Folder, ChevronDown, Lock } from "lucide-react";
-import type { MentionOption } from "./MarkdownEditor";
+import { MarkdownEditor, type MentionOption } from "./MarkdownEditor";
 import { TaskChatComposer } from "./task-chat/TaskChatComposer";
 import { ComposerWorktreePicker } from "./task-chat/ComposerWorktreePicker";
 import { sandboxLabel } from "./task-chat/ComposerAddMenu";
@@ -1611,6 +1611,7 @@ function AccountNewIssueDialog({ ignoreDefaults }: { ignoreDefaults: boolean }) 
                 if (value && status === "backlog") setStatus("todo");
               }}
               creation={{
+                Editor: MarkdownEditor,
                 value: description,
                 onChange: handleDescriptionChange,
                 onSubmit: handleSubmit,

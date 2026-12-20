@@ -4,6 +4,7 @@ import type { Agent } from "@paperclipai/shared";
 import { X } from "lucide-react";
 import { authApi } from "@/api/auth";
 import { describeError } from "@/api/errors";
+import { MarkdownEditor } from "@/components/MarkdownEditor";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { CloudTrialBlockedBanner } from "@/components/CloudTrialBlockedBanner";
@@ -137,6 +138,7 @@ export function DashboardChatComposer({
           setError(null);
         }}
         creation={{
+          Editor: MarkdownEditor,
           value: body,
           onChange: (next) => {
             setBody(next);

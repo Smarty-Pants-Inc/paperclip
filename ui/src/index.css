@@ -1196,7 +1196,9 @@ select:where(:not([multiple]):not(.appearance-none)):where(:not([size]), [size="
   :where(a[data-slot="button"]:not([data-variant="link"])),
   input,
   select,
-  textarea,
+  /* The editor's outer control owns its touch target. Its temporary text
+     field must size like the contenteditable that takes its place. */
+  textarea:not(.paperclip-mdxeditor-content),
   [data-slot="select-trigger"] {
     min-height: 44px;
   }

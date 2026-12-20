@@ -13,6 +13,13 @@ export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail()],
   build: {
     minify: "esbuild",
+    modulePreload: {
+      // The chat editor loads after paint. Appending its JS preload links
+      // then invalidates styles across the already-visible conversation.
+      resolveDependencies(filename, deps, { hostType }) {
+        return hostType === "js" && /(?:^|\/)MarkdownEditor-[\w-]+\.js$/.test(filename) ? [] : deps;
+      },
+    },
     rolldownOptions: {
       output: {
         codeSplitting: {
