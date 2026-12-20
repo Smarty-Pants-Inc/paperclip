@@ -1,5 +1,6 @@
 import { settleOwnableKind } from "../recovery/ownership-invariant-report.js";
 import { HEARTBEAT_RUN_TERMINAL_STATUSES } from "./terminal-status.js";
+import { ACTIVE_RUN_STALE_THRESHOLD_MS, RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
 import { isRunHandedOffForShutdown, admittedRunCallsSettled, markRunHandedOffForShutdown } from "./shutdown-handoff.js";
 import { ORPHANED_RUN_LEASE_FAILURE_REASON } from "../environment-run-lease-settlement.js";
 import { ENVIRONMENT_LEASE_CONTROLLER_KEY } from "../environment-lease-controller.js";
@@ -2709,7 +2710,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     staleThresholdMs?: number; resumedRunIds?: Set<string>;
   } = {}) {
     const now = new Date();
-    const staleThresholdMs = options.staleThresholdMs ?? 5 * 60_000;
+    // Output moves updated_at at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+    const staleThresholdMs = options.staleThresholdMs ?? ACTIVE_RUN_STALE_THRESHOLD_MS;
     const resumedRunIds = options.resumedRunIds ?? new Set<string>();
     // Find all runs stuck in "running" state (queued runs are legitimately waiting; resumeQueuedRuns handles them)
     const activeRuns = await db
@@ -2752,7 +2754,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         || nativeLeaseOwner || activeRunExecutions.has(run.id) || runningProcesses.has(run.id)) continue;
       const owner = readControllerProcess(run.controllerProcess);
       if (!owner || owner.bootId === legacyControllerBootId) continue;
-      const preparingSince = (run.nativePhaseUpdatedAt ?? run.updatedAt).getTime();
+      // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+      const preparingSince = run.nativePhaseUpdatedAt?.getTime() ?? run.updatedAt.getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS;
       const ownerClaimsBy = preparingSince + LEGACY_LIVE_OWNER_SETTLE_GRACE_MS;
       if (now.getTime() >= ownerClaimsBy) continue;
       if ((await proveOwnerGone(preparingControllerOwnerStamp(owner))).verdict !== "alive") continue;
@@ -2982,7 +2985,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         ? await proveRunProcessGone(run, "legacy_run_process") : null;
       // Apply staleness threshold to avoid false positives
       if (staleThresholdMs > 0 && !priorBootSetupExpired && !legacyControllerGone && legacyProcessProof?.verdict !== "gone") {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+        // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS : 0;
         if (now.getTime() - refTime < staleThresholdMs) {
           scope.onDeferredDeadline?.(refTime + staleThresholdMs);
           continue;
@@ -3071,7 +3075,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       // applies the age guard to that dispatched run.
       if (priorBootSetupExpired && !legacyControllerGone && staleThresholdMs > 0 && (revokedState.executionStage !== "preparing"
         || revokedState.processPid || revokedState.processGroupId)) {
-        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() : 0;
+        const refTime = run.updatedAt ? new Date(run.updatedAt).getTime() + RUN_ACTIVITY_TOUCH_INTERVAL_MS : 0;
         scope.onDeferredDeadline?.(Math.max(refTime + staleThresholdMs, Date.now() + 60_000));
         continue;
       }
