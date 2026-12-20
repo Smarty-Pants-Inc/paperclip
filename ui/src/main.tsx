@@ -40,6 +40,7 @@ import { captureQueryException } from "./lib/sentry";
 import { startPersistedQueryCache } from "./lib/persisted-query-cache";
 import { startBrowserDataOwnerGuard } from "./lib/account-browser-data";
 import { adoptHardLoadChatBootstrap } from "./lib/issue-chat-bootstrap";
+import { startChatOpenClock } from "./lib/chat-open-clock";
 import { preloadRouteChunkForPathname } from "./lib/route-chunk-preload";
 import { hasPendingWrites, subscribePendingWrites } from "./lib/reload-safety";
 import {
@@ -124,6 +125,8 @@ startPersistedQueryCache(queryClient, {
 startBrowserDataOwnerGuard(queryClient);
 // Readers that start before the task page mounts share a hard load's bootstrap.
 adoptHardLoadChatBootstrap(queryClient);
+// The chat page times its own opens; the numbers stay in this browser (chat-open-clock.ts).
+startChatOpenClock(queryClient);
 // Begin resolving the hard-loaded route chunk immediately while access checks run.
 preloadRouteChunkForPathname(window.location.pathname);
 window.addEventListener("load", () => {

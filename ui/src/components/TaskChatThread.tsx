@@ -26,6 +26,7 @@ import {
   useScheduleIssueDetailContentPaint,
 } from "@/lib/issue-detail-performance";
 import { markAgentChatPainted } from "@/hooks/useChatInitialLoadSettled";
+import { noteChatConversationShown } from "@/lib/chat-open-clock";
 import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { relativizeInventedHostLinks } from "@paperclipai/shared/agent-invented-host-links";
 import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
@@ -6563,6 +6564,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   useEffect(() => {
     if (conversationMode && historyRevealed) {
       markAgentChatPainted();
+      noteChatConversationShown();
     }
   }, [conversationMode, historyRevealed]);
 
