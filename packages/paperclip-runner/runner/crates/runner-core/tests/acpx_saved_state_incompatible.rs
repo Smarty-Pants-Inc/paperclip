@@ -4,6 +4,9 @@
 //! process (`ANTIGRAVITY_SAVED_STATE_INCOMPATIBLE`) names the restore failure
 //! `provider_state_incompatible`, so the server starts a replacement
 //! conversation instead of retrying a generic interruption.
+//!
+//! A refused open also keeps the diagnostic the sidecar emitted before the
+//! refusal (the record of an operator-owned agy launch) as a run event.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -48,9 +51,10 @@ impl Fixture {
         fs::write(
             &sidecar,
             format!(
-                "#!/bin/sh\nexec '{}' --open-rejection '{}' \"$@\"\n",
+                "#!/bin/sh\nexec '{}' --open-rejection '{}' --open-diagnostic '{}' \"$@\"\n",
                 native.display(),
-                directory.join("open-rejection").display()
+                directory.join("open-rejection").display(),
+                directory.join("open-diagnostic").display()
             ),
         )
         .unwrap();
@@ -294,4 +298,56 @@ fn a_fresh_open_with_the_same_code_is_not_named_incompatible() {
         Some(PROVIDER_STATE_INCOMPATIBLE),
         "{error}"
     );
+}
+
+const LAUNCH_RECORD: &str = r#"{"argv":["agy","--settings","{\"useG1Credits\":false}","acp"],"updateSwitch":{"AGY_CLI_DISABLE_AUTO_UPDATE":"1"},"binarySha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#;
+
+/// The launch-record diagnostics the runner publishes as run events.
+fn launch_records(executor: &mut AcpxCommandExecutor) -> Vec<Value> {
+    executor
+        .poll_events()
+        .unwrap()
+        .into_iter()
+        .filter(|event| {
+            event.event_type == "harness.diagnostic" && event.payload["code"] == "acpx_agy_launch"
+        })
+        .map(|event| serde_json::from_str(event.payload["message"].as_str().unwrap()).unwrap())
+        .collect()
+}
+
+/// The sidecar records an operator-owned agy launch when its process starts,
+/// before the session is opened. When that session is refused, the record
+/// still reaches the run's events, once.
+#[test]
+fn a_refused_open_keeps_the_launch_record_emitted_before_the_refusal() {
+    let fixture = Fixture::new("refused-open-launch-record");
+    fs::write(fixture.directory.join("open-diagnostic"), LAUNCH_RECORD).unwrap();
+    fixture.reject_open("any", "AGY_SIGN_IN_REQUIRED");
+    let mut executor = fixture.executor();
+    executor
+        .execute(&command(
+            1,
+            "run.prepare",
+            json!({"provider": fixture.descriptor}),
+        ))
+        .unwrap();
+    let error = executor
+        .execute(&command(2, "session.open", json!({})))
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("failed to start ACPX provider"),
+        "{error}"
+    );
+    let expected: Value = serde_json::from_str(LAUNCH_RECORD).unwrap();
+    assert_eq!(launch_records(&mut executor), vec![expected]);
+}
+
+/// Control: an open that succeeds publishes the same record once.
+#[test]
+fn an_opened_session_publishes_its_launch_record_once() {
+    let fixture = Fixture::new("opened-launch-record");
+    fs::write(fixture.directory.join("open-diagnostic"), LAUNCH_RECORD).unwrap();
+    let mut executor = fixture.opened();
+    let expected: Value = serde_json::from_str(LAUNCH_RECORD).unwrap();
+    assert_eq!(launch_records(&mut executor), vec![expected]);
 }
