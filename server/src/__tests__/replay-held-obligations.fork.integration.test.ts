@@ -1161,6 +1161,9 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       if (blocked || steps.includes("peer reopen") || steps.includes("stop") || steps.includes("discard")) {
         expect(await ownTurns(f)).toHaveLength(0);
         if (steps.includes("stop")) return;
+        const directions = async () => ((await api.get(`${path}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[])
+          .filter(row => row.authorType === "system" && /Send a new message/.test(row.body));
+        if (!blocked) expect.soft(await directions(), "tell the board why work is waiting").toHaveLength(1);
         closeProcessRunAdmission();
         if (!blocked) await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
         await api.patch(path).send({ status: "todo" }).expect(200);
@@ -1168,6 +1171,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         await drain(f);
         await conserved(f, grants, ids, childId, discarded);
         expect(await ownTurns(f)).toMatchObject([{ status: "succeeded" }]);
+        expect(await directions(), "remove old instructions on release").toHaveLength(0);
         const live = ids.filter(id => !discarded.includes(id));
         expect(await deliveredQueuedCommentIds(h.db, { ...f, commentIds: ids })).toEqual(new Set(live));
         if (childId) expect((await ownTurns(f))[0]!.contextSnapshot?.completedChildIssueId).toBe(childId);
