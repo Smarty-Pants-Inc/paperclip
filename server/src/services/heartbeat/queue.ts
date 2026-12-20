@@ -67,6 +67,8 @@ import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
+import { agentBlockingQuestionState } from "../blocked-question-answer.js";
+import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
 import { normalizeAgentNameKey } from "./retries.js";
@@ -5669,6 +5671,16 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 issueId: issue.id, agentId, context: enrichedContextSnapshot }),
             );
 
+          // Keep the receipt until the task can accept this exact answer. Dispatch
+          // would cancel a run queued against a different or newer block.
+          if (heldAnswerId && issue.status !== "in_progress" && issue.status !== "in_review") {
+            const eligible = issue.status === "blocked"
+              ? blockedInteractionWake || await agentBlockingQuestionState(tx, { companyId: issue.companyId,
+                issueId: issue.id, agentId, context: enrichedContextSnapshot })
+              : issue.status === "todo" && await isUnstartedTaskQuestionAnswer(tx as unknown as Db, {
+                companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId });
+            if (!eligible) return { kind: "deferred" as const };
+          }
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
             enrichedContextSnapshot.unresolvedBlockerIssueIds =
