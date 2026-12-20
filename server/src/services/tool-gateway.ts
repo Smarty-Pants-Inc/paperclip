@@ -6350,15 +6350,14 @@ export function createToolGatewayService(
       const grantRef = grantRefForCredential(grant, ref);
       if (!grantRef) continue;
       handledSecretConfigPaths.add(grantRef.configPath);
+      let value: string;
       try {
-        const value = await resolveGrantSecretValue(
+        value = await resolveGrantSecretValue(
           session,
           connection,
           grant,
           grantRef,
         );
-        headers[ref.key] = `${ref.prefix ?? ""}${value}`;
-        setHeaderNames.add(ref.key.toLowerCase());
       } catch (error) {
         await markRemoteConnectionHealth(
           connection,
@@ -6373,12 +6372,39 @@ export function createToolGatewayService(
           { connectionId: connection.id, credential: ref.name },
         );
       }
+      const headerValue = `${ref.prefix ?? ""}${value}`;
+      const nameCheck = checkMcpRemoteHeaderName(ref.key);
+      if (!nameCheck.ok) {
+        throw new ToolGatewayHttpError(
+          422,
+          mcpRemoteHeaderRejectionMessage(ref.key, nameCheck.reason!),
+          "mcp_header_rejected",
+          { connectionId: connection.id, credential: ref.name },
+        );
+      }
+      const valueCheck = checkMcpRemoteHeaderValue(headerValue);
+      if (!valueCheck.ok) {
+        throw new ToolGatewayHttpError(
+          422,
+          mcpRemoteHeaderRejectionMessage(ref.key, valueCheck.reason!),
+          "mcp_header_rejected",
+          { connectionId: connection.id, credential: ref.name },
+        );
+      }
+      headers[ref.key] = headerValue;
+      setHeaderNames.add(ref.key.toLowerCase());
     }
+    const oauthAccessRef = grant.credentialSecretRefs.find(
+      (ref) => ref.configPath === "oauth.access_token",
+    );
     if (connection.transport === "mcp_remote") {
       for (const secretRef of grant.credentialSecretRefs ?? []) {
         if (handledSecretConfigPaths.has(secretRef.configPath)) continue;
         const headerName = mcpRemoteHeaderNameFromConfigPath(secretRef.configPath);
         if (!headerName || setHeaderNames.has(headerName.toLowerCase())) continue;
+        // The Authorization header belongs to an existing OAuth sign-in. A
+        // stored headers.Authorization secret must never switch that identity.
+        if (oauthAccessRef && headerName.toLowerCase() === "authorization") continue;
         const nameCheck = checkMcpRemoteHeaderName(headerName);
         if (!nameCheck.ok) {
           throw new ToolGatewayHttpError(
@@ -6423,9 +6449,6 @@ export function createToolGatewayService(
         setHeaderNames.add(headerName.toLowerCase());
       }
     }
-    const oauthAccessRef = grant.credentialSecretRefs.find(
-      (ref) => ref.configPath === "oauth.access_token",
-    );
     if (
       oauthAccessRef &&
       !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")

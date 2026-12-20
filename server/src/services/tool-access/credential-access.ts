@@ -305,16 +305,41 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         throw error;
       }
       if (ref.placement === "header") {
-        headers[ref.key] = `${ref.prefix ?? ""}${value}`;
+        const headerValue = `${ref.prefix ?? ""}${value}`;
+        const nameCheck = checkMcpRemoteHeaderName(ref.key);
+        if (!nameCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(ref.key, nameCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName: ref.key,
+            connectionId: connection.id,
+            credential: configPath,
+          });
+        }
+        const valueCheck = checkMcpRemoteHeaderValue(headerValue);
+        if (!valueCheck.ok) {
+          throw badRequest(mcpRemoteHeaderRejectionMessage(ref.key, valueCheck.reason!), {
+            code: "mcp_header_rejected",
+            headerName: ref.key,
+            connectionId: connection.id,
+            credential: configPath,
+          });
+        }
+        headers[ref.key] = headerValue;
         setHeaderNames.add(ref.key.toLowerCase());
       }
     }
+    const oauthAccessRef = grant?.credentialSecretRefs.find(
+      (ref) => ref.configPath === "oauth.access_token",
+    );
     if (connection.transport === "mcp_remote") {
       const secretRefs = grant?.credentialSecretRefs ?? connection.credentialSecretRefs;
       for (const secretRef of secretRefs ?? []) {
         if (handledSecretConfigPaths.has(secretRef.configPath)) continue;
         const headerName = mcpRemoteHeaderNameFromConfigPath(secretRef.configPath);
         if (!headerName || setHeaderNames.has(headerName.toLowerCase())) continue;
+        // The Authorization header belongs to an existing OAuth sign-in. A
+        // stored headers.Authorization secret must never switch that identity.
+        if (oauthAccessRef && headerName.toLowerCase() === "authorization") continue;
         const nameCheck = checkMcpRemoteHeaderName(headerName);
         if (!nameCheck.ok) {
           throw badRequest(mcpRemoteHeaderRejectionMessage(headerName, nameCheck.reason!), {
@@ -372,9 +397,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
         setHeaderNames.add(headerName.toLowerCase());
       }
     }
-    const oauthAccessRef = grant?.credentialSecretRefs.find(
-      (ref) => ref.configPath === "oauth.access_token",
-    );
     if (
       oauthAccessRef &&
       !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")

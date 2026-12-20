@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { and, eq, inArray } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
@@ -7,14 +8,12 @@ import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   activityLog,
   agents,
-  applyPendingMigrations,
-  authUsers,
-  closeRegisteredClients,
   companies,
   companyMemberships,
   companySecretBindings,
   companySecrets,
   companySecretVersions,
+  connectionGrants,
   createDb,
   heartbeatRuns,
   issueThreadInteractions,
@@ -48,10 +47,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 
-const externalTestDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL?.trim();
-const embeddedPostgresSupport = externalTestDatabaseUrl
-  ? { supported: true }
-  : await getEmbeddedPostgresTestSupport();
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 type Db = ReturnType<typeof createDb>;
@@ -227,61 +223,69 @@ async function createIssueAndRun(db: Db, companyId: string, agentId: string) {
   return { project, issue, run };
 }
 
+async function cleanupCompany(db: Db, companyId: string) {
+  await db.delete(toolCallEvents).where(eq(toolCallEvents.companyId, companyId));
+  await db.delete(activityLog).where(eq(activityLog.companyId, companyId));
+  await db.delete(toolRuntimeSlots).where(eq(toolRuntimeSlots.companyId, companyId));
+  await db.delete(toolGatewaySessions).where(eq(toolGatewaySessions.companyId, companyId));
+  await db.delete(toolActionRequests).where(eq(toolActionRequests.companyId, companyId));
+  await db.delete(toolInvocations).where(eq(toolInvocations.companyId, companyId));
+  await db.delete(toolAccessAuditEvents).where(eq(toolAccessAuditEvents.companyId, companyId));
+  await db.delete(toolMcpGatewayTokens).where(eq(toolMcpGatewayTokens.companyId, companyId));
+  await db.delete(toolMcpGateways).where(eq(toolMcpGateways.companyId, companyId));
+  await db.delete(toolProfileEntries).where(eq(toolProfileEntries.companyId, companyId));
+  await db.delete(toolProfileBindings).where(eq(toolProfileBindings.companyId, companyId));
+  await db.delete(toolProfiles).where(eq(toolProfiles.companyId, companyId));
+  await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.companyId, companyId));
+  await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.companyId, companyId));
+  await db.delete(toolOauthStates).where(eq(toolOauthStates.companyId, companyId));
+  await db.delete(connectionGrants).where(eq(connectionGrants.companyId, companyId));
+  await db.delete(toolConnections).where(eq(toolConnections.companyId, companyId));
+  await db.delete(toolApplications).where(eq(toolApplications.companyId, companyId));
+  await db.delete(secretAccessEvents).where(eq(secretAccessEvents.companyId, companyId));
+  await db.delete(companySecretBindings).where(eq(companySecretBindings.companyId, companyId));
+  const secretIds = await db
+    .select({ id: companySecrets.id })
+    .from(companySecrets)
+    .where(eq(companySecrets.companyId, companyId));
+  if (secretIds.length > 0) {
+    await db
+      .delete(companySecretVersions)
+      .where(inArray(companySecretVersions.secretId, secretIds.map((row) => row.id)));
+  }
+  await db.delete(companySecrets).where(eq(companySecrets.companyId, companyId));
+  await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, companyId));
+  await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+  await db.delete(issues).where(eq(issues.companyId, companyId));
+  await db.delete(projects).where(eq(projects.companyId, companyId));
+  await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+  await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+  await db.delete(agents).where(eq(agents.companyId, companyId));
+  await db.delete(companies).where(eq(companies.id, companyId));
+}
+
 describeEmbeddedPostgres("remote MCP credential header controls", () => {
   let db!: Db;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+  const createdCompanyIds: string[] = [];
 
   beforeAll(async () => {
-    if (externalTestDatabaseUrl) {
-      db = createDb(externalTestDatabaseUrl);
-      await applyPendingMigrations(externalTestDatabaseUrl);
-      return;
-    }
     tempDb = await startEmbeddedPostgresTestDatabase("paperclip-remote-mcp-header-controls-");
     db = createDb(tempDb.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
   afterEach(async () => {
-    await db.delete(activityLog);
-    await db.delete(toolCallEvents);
-    await db.delete(toolRuntimeSlots);
-    await db.delete(toolGatewaySessions);
-    await db.delete(toolActionRequests);
-    await db.delete(toolInvocations);
-    await db.delete(toolAccessAuditEvents);
-    await db.delete(toolMcpGatewayTokens);
-    await db.delete(toolMcpGateways);
-    await db.delete(toolProfileEntries);
-    await db.delete(toolProfileBindings);
-    await db.delete(toolProfiles);
-    await db.delete(toolConnectionInstalls);
-    await db.delete(toolCatalogEntries);
-    await db.delete(toolOauthStates);
-    await db.delete(toolConnections);
-    await db.delete(toolApplications);
-    await db.delete(secretAccessEvents);
-    await db.delete(companySecretBindings);
-    await db.delete(companySecretVersions);
-    await db.delete(companySecrets);
-    await db.delete(issueThreadInteractions);
-    await db.delete(heartbeatRuns);
-    await db.delete(issues);
-    await db.delete(projects);
-    await db.delete(principalPermissionGrants);
-    await db.delete(companyMemberships);
-    await db.delete(agents);
-    await db.delete(companies);
-    await db.delete(authUsers);
+    for (const companyId of createdCompanyIds.splice(0)) await cleanupCompany(db, companyId);
   });
 
   afterAll(async () => {
-    if (externalTestDatabaseUrl) await closeRegisteredClients(externalTestDatabaseUrl);
     await tempDb?.cleanup();
   });
 
   it("keeps the product connect flow bearer header working and picks up rotation on the next call", async () => {
     const stub = await startHeaderLoggingMcpStub();
     const company = await createCompany(db);
+    createdCompanyIds.push(company.id);
     const agent = await createAgent(db, company.id);
     const { run } = await createIssueAndRun(db, company.id, agent.id);
     const initialToken = "synthetic-connect-flow-bearer-token";
@@ -336,6 +340,10 @@ describeEmbeddedPostgres("remote MCP credential header controls", () => {
       const [connectionRow] = await db
         .select({ refs: toolConnections.credentialSecretRefs })
         .from(toolConnections)
+        .where(and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, company.id),
+        ))
         .limit(1);
       const secretId = connectionRow!.refs.find(
         (ref) => ref.configPath === "credentials.authorization",
@@ -360,6 +368,7 @@ describeEmbeddedPostgres("remote MCP credential header controls", () => {
   it("sends a credentialSecretRefs header during discovery and picks up rotation on the next call", async () => {
     const stub = await startHeaderLoggingMcpStub();
     const company = await createCompany(db);
+    createdCompanyIds.push(company.id);
     const agent = await createAgent(db, company.id);
     const { run } = await createIssueAndRun(db, company.id, agent.id);
     const initialValue = "synthetic-direct-secret-ref-initial";
@@ -444,6 +453,72 @@ describeEmbeddedPostgres("remote MCP credential header controls", () => {
       const secondCall = stub.requests.filter((stubRequest) => stubRequest.method === "tools/call").at(-1);
       expect(secondCall).not.toBe(firstCall);
       expect(secondCall?.headers.authorization).toBe(rotatedValue);
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it("never echoes a rejected header value in health, publication or failure text", async () => {
+    const stub = await startHeaderLoggingMcpStub();
+    const company = await createCompany(db);
+    createdCompanyIds.push(company.id);
+    const initialValue = "synthetic-echo-initial-value";
+    const marker = "synthetic-echo-marker-4f9c";
+
+    try {
+      const app = createRouteApp(db);
+      const connected = await request(app)
+        .post(`/api/companies/${company.id}/tools/apps/connect`)
+        .send({
+          link: stub.url,
+          name: "Synthetic echo header MCP",
+          authMode: "custom_headers",
+          credentialValues: { "headers.X-Synthetic": initialValue },
+        })
+        .expect(201);
+      const connectionId = connected.body.connectionId as string;
+
+      const [connectionRow] = await db
+        .select({ refs: toolConnections.credentialSecretRefs })
+        .from(toolConnections)
+        .where(and(
+          eq(toolConnections.id, connectionId),
+          eq(toolConnections.companyId, company.id),
+        ))
+        .limit(1);
+      const headerRef = connectionRow!.refs.find(
+        (ref) => ref.configPath === "headers.X-Synthetic",
+      );
+      expect(headerRef).toBeTruthy();
+      await secretService(db).rotate(headerRef!.secretId, {
+        value: `${marker}\r\nX-Injected: yes`,
+      });
+
+      const health = await request(app)
+        .post(`/api/tool-connections/${connectionId}/health-check`)
+        .send({});
+      expect(health.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(health.body)).not.toContain(marker);
+      const afterHealth = await request(app)
+        .get(`/api/tool-connections/${connectionId}`)
+        .expect(200);
+      expect(JSON.stringify({
+        healthMessage: afterHealth.body.healthMessage,
+        lastError: afterHealth.body.lastError,
+      })).not.toContain(marker);
+
+      const refresh = await request(app)
+        .post(`/api/tool-connections/${connectionId}/catalog/refresh`)
+        .send({});
+      expect(refresh.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(refresh.body)).not.toContain(marker);
+      const afterRefresh = await request(app)
+        .get(`/api/tool-connections/${connectionId}`)
+        .expect(200);
+      expect(JSON.stringify({
+        healthMessage: afterRefresh.body.healthMessage,
+        lastError: afterRefresh.body.lastError,
+      })).not.toContain(marker);
     } finally {
       await stub.close();
     }

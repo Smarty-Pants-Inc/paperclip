@@ -77,7 +77,7 @@ import { createToolProfileResolver } from "./tool-access/profiles/resolution.js"
 import { toProfile, toProfileEntry, toProfileBinding } from "./tool-access/profiles/projection.js";
 import { lockConnectionManagedProfiles, lockManagedAppPolicies, lockToolAssignmentAgents } from "./tool-access/assignment-locks.js";
 export { lockToolConnectionRuntimeInputs } from "./tool-access/assignment-locks.js";
-import type { ActorInfo } from "./tool-access/types.js";
+import type { ActorInfo, ToolAccessMutationDb } from "./tool-access/types.js";
 import { normalizeKey, connectionUid } from "./tool-access/identifiers.js";
 import { createOAuthEndpointPolicy } from "./tool-access/oauth/endpoint-policy.js";
 import { createOAuthDiscovery } from "./tool-access/oauth/discovery.js";
@@ -940,6 +940,39 @@ function invalidateGitHubRepositoryCatalog(db: Db, companyId: string | null | un
   }
   for (const [key, pending] of cache.inflight) {
     if (pending.companyId === companyId) cache.inflight.delete(key);
+  }
+}
+
+async function syncDefaultOrganizationGrantRefs(
+  database: ToolAccessMutationDb,
+  connection: typeof toolConnections.$inferSelect,
+) {
+  const defaultGrants = await database
+    .select()
+    .from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.companyId, connection.companyId),
+      eq(connectionGrants.connectionId, connection.id),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+    ));
+  for (const grant of defaultGrants) {
+    const credentialSecretRefs = isRailwayConnection(connection)
+      ? [
+          ...connection.credentialSecretRefs,
+          ...grant.credentialSecretRefs.filter((ref) =>
+            ref.configPath === RAILWAY_SSH_SECRET_PATH
+            && !connection.credentialSecretRefs.some((candidate) => candidate.configPath === ref.configPath),
+          ),
+        ]
+      : connection.credentialSecretRefs;
+    await database
+      .update(connectionGrants)
+      .set({ credentialSecretRefs, updatedAt: new Date() })
+      .where(and(
+        eq(connectionGrants.id, grant.id),
+        eq(connectionGrants.companyId, connection.companyId),
+      ));
   }
 }
 
@@ -5852,6 +5885,11 @@ export function toolAccessService(
         ? await db.transaction(async tx => {
             await notifyChatEndpointWork(tx, existing.id, existing.companyId);
             const rows = await write(tx as unknown as Db);
+            // Keep the default grant mirror in the same transaction as the
+            // connection refs so a removed header is never projected again.
+            if (input.credentialSecretRefs !== undefined) {
+              await syncDefaultOrganizationGrantRefs(tx, rows[0]!);
+            }
             // Credential resolution must never observe the binding rebuild's
             // delete/insert gap after a configuration wake.
             await syncCredentialBindings(rows[0]!, [], tx);
@@ -5865,6 +5903,11 @@ export function toolAccessService(
             }
             if (existing.transport === "voice") await notifyVoiceChange(tx, { kind: "connection", id: existing.id });
             const rows = await write(tx);
+            // Keep the default grant mirror in the same transaction as the
+            // connection refs so a removed header is never projected again.
+            if (input.credentialSecretRefs !== undefined) {
+              await syncDefaultOrganizationGrantRefs(tx, rows[0]!);
+            }
             await syncCredentialBindings(rows[0]!, [], tx);
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;
