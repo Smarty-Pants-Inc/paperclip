@@ -252,24 +252,39 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   }
 
   async function checkFenced(f: Awaited<ReturnType<typeof fixture>>, drainFirst: boolean, descriptor?: Record<string, unknown>) {
-    const saved = (await f.wakes()).find(w => w.payload?.commentId === f.commentId)!;
+    const saved = (await f.wakes()).filter(w => w.status === "deferred_issue_execution");
+    expect(saved.map(row => row.reason).sort()).toEqual(descriptor ? ["issue_commented"] : ["issue_blockers_resolved", "issue_commented"]);
     await f.sweep(drainFirst);
     await f.sweep(!drainFirst);
     expect.soft(await f.runs()).toHaveLength(0);
-    expect.soft((await f.wakes()).find(w => w.id === saved.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
-      requestedByActorId: f.sender, requestedByActorType: "agent", payload: { commentId: f.commentId } });
+    const receipts = await f.wakes();
+    for (const row of saved) expect.soft(receipts.find(w => w.id === row.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      requestedByActorId: row.requestedByActorId, requestedByActorType: row.requestedByActorType, payload: row.payload });
+    expect(receipts.find(w => w.requestedByActorId === f.sender)).toMatchObject({ payload: { commentId: f.commentId } });
     const [issue] = await h.db.select().from(issues).where(eq(issues.id, f.issueId));
     expect(issue).toMatchObject(descriptor ? { status: "blocked", unblockDescriptor: descriptor } : { status: "in_progress" });
   }
 
-  async function newMessage(f: Awaited<ReturnType<typeof fixture>>) {
-    const result = await board(f).post(`/api/issues/${f.issueId}/comments`).send({ body: "The review is complete. Continue the task." }).expect(201);
-    await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["succeeded"]), { timeout: 10_000 });
+  async function resume(f: Awaited<ReturnType<typeof fixture>>, grant: "message" | "retry" | "continue") {
+    const api = board(f), path = `/api/issues/${f.issueId}`;
+    const waiting = (await f.wakes()).filter(w => w.status === "deferred_issue_execution");
+    const ids = [f.commentId];
+    if (grant === "message") {
+      const result = await api.post(`${path}/comments`).send({ body: "The review is complete. Continue the task." }).expect(201);
+      ids.push(result.body.id);
+    } else if (grant === "continue") {
+      await api.patch(path).send({ status: "todo" }).expect(200);
+    } else {
+      await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
+    }
+    const starts = async () => (await f.runs()).filter(r => r.status !== "cancelled");
+    await waitForReal(async () => expect((await starts()).map(r => r.status)).toEqual(["succeeded"]), { timeout: 10_000 });
     await f.sweep();
-    const runs = await f.runs();
+    const runs = await starts();
     expect(runs).toHaveLength(1);
-    expect((await f.wakes()).find(w => w.payload?.commentId === f.commentId && w.requestedByActorId === f.sender)).toMatchObject({ runId: runs[0]!.id });
-    const ids = [f.commentId, result.body.id];
+    const receipts = await f.wakes();
+    for (const row of waiting) expect(receipts.find(w => w.id === row.id)).toMatchObject({ runId: runs[0]!.id,
+      requestedByActorId: row.requestedByActorId, requestedByActorType: row.requestedByActorType });
     expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids })).toEqual(new Set(ids));
   }
 
@@ -283,6 +298,36 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await board(f).patch(`/api/issues/${f.issueId}`).send({ status: "blocked", unblockDescriptor }).expect(200);
     await checkFenced(f, drainFirst, unblockDescriptor);
     expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
+    await resume(f, "continue");
+  });
+
+  it.each(["queued", "before dispatch"])("a board block on the admitted turn (%s) keeps its peer input for a later continue", async stage => {
+    const f = await fixture();
+    await f.peer();
+    const [peer] = await f.wakes();
+    await f.approve();
+    const unblockDescriptor = { owner: "board", action: "Wait for sign-off" };
+    const block = () => board(f).patch(`/api/issues/${f.issueId}`).send({ status: "blocked", unblockDescriptor }).expect(200);
+    closeProcessRunAdmission();
+    try {
+      await continueHeldExecutions(h.db);
+      await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
+      expect(await f.runs()).toMatchObject([{ status: "queued" }]);
+      if (stage === "queued") await block();
+      const worker = heartbeatService(h.db, { beforeResolvedInteractionContinuationDispatchCheck: async () => {
+        if (stage === "before dispatch") await block();
+      } });
+      resetProcessRunAdmissionForTests();
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await worker.drainActiveRunExecutions();
+    } finally { resetProcessRunAdmissionForTests(); }
+    await f.sweep(true);
+    await f.sweep();
+    expect(await f.runs()).toMatchObject([{ status: "cancelled" }]);
+    expect((await h.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor });
+    expect((await f.wakes()).find(w => w.id === peer!.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      requestedByActorId: f.sender, payload: { commentId: f.commentId } });
+    await resume(f, "continue");
   });
 
   it.each([["complete", false], ["exhausted", false], ["exhausted", true]] as const)(
@@ -313,7 +358,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       expect(await f.readAction()).toMatchObject({ status: "resolved", evidence: { continuationDelivery: "not_requested" } });
       expect(await f.runs()).toHaveLength(0);
       await checkFenced(f, peerFirst);
-      await newMessage(f);
+      await resume(f, peerFirst ? "retry" : "message");
     }
     expect((await f.readAction()).returnOwnerAgentId).toBe(f.agentId);
   });
