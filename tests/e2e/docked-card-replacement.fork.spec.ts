@@ -6,7 +6,10 @@ async function json(response: APIResponse) {
   return response.json();
 }
 
-async function openTask(page: Page, request: APIRequestContext, legacy: boolean, titles: string[], chat = false) {
+async function openTask(
+  page: Page, request: APIRequestContext, legacy: boolean, titles: string[],
+  chat = false, prompt = "Approve this report?",
+) {
   const company = await json(await request.post("/api/companies", { data: { name: "Reading with pending cards" } }));
   const agent = chat && await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "Reader", adapterType: "process", adapterConfig: { command: "false" },
@@ -22,7 +25,7 @@ async function openTask(page: Page, request: APIRequestContext, legacy: boolean,
   for (const title of titles) {
     await json(await request.post(`${base}/interactions`, { data: {
       kind: "request_confirmation", title, continuationPolicy: "none",
-      payload: { version: 1, prompt: "Approve this report?", acceptLabel: "Approve", rejectLabel: "Decline" },
+      payload: { version: 1, prompt, acceptLabel: "Approve", rejectLabel: "Decline" },
     } }));
   }
   await page.addInitScript(value => localStorage.setItem("paperclip.legacy-ui", String(value)), legacy);
@@ -54,6 +57,36 @@ for (const legacy of [true, false]) test.describe(legacy ? "Legacy" : "Refresh",
     await afterLayout();
     await expect(card.getByRole("button", { name: "Approve", exact: true })).toBeInViewport();
     expect(await page.evaluate(() => (window as unknown as { folds: string[] }).folds)).toEqual([]);
+  });
+
+  test("switching tall pending cards keeps the reader in place after scrolling stops", async ({ page, request }) => {
+    const options = Array.from({ length: 8 }, (_, i) => `Option ${i + 1}: include this item in the report.`);
+    const prompt = ["Approve this report?", ...options].join("  \n");
+    const { card, scroller, distance, afterLayout } = await openTask(page, request, legacy, ["First question", "Other question"], false, prompt);
+    const body = card.getByTestId("task-chat-composer-takeover-body");
+    for (const up of [250, 120]) {
+      await scroller.evaluate(el => { el.scrollTop = el.scrollHeight; });
+      await expect.poll(distance).toBeLessThan(1);
+      await expect(card.getByRole("button", { name: "Approve", exact: true })).toBeInViewport();
+      const label = await card.getAttribute("aria-label");
+      expect(label).toBeTruthy();
+      await scroller.hover({ position: { x: 50, y: 60 } });
+      await page.mouse.wheel(0, -up);
+      await expect.poll(distance).toBeCloseTo(up, 0);
+      // At 120px Legacy is halfway through its scrub, not folded yet.
+      const folded = !legacy || up === 250;
+      await expect(body).toHaveJSProperty("inert", folded);
+      await expect(scroller).not.toHaveAttribute("data-scroll-active", "true");
+      const before = await scroller.evaluate(el => el.scrollTop);
+      const bodyHeight = await body.evaluate(el => el.clientHeight);
+      await card.getByRole("button", { name: "2 pending", exact: true }).click();
+      await expect(card).not.toHaveAttribute("aria-label", label!);
+      await afterLayout();
+      expect.soft(await scroller.evaluate(el => el.scrollTop), `${up}px above latest`).toBe(before);
+      expect.soft(await body.evaluate(el => el.inert)).toBe(folded);
+      if (folded) expect.soft(await card.getAttribute("data-scrubbed-compact")).toBe("true");
+      else expect.soft(await body.evaluate(el => el.clientHeight)).toBe(bodyHeight);
+    }
   });
 
   for (const indicator of [false, true]) test(indicator
