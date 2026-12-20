@@ -669,12 +669,58 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
         out.push(...await appendHeartbeatRunEventBatch(db, Array.from({ length: 6 }, (_, index) => nativeEvent(runId, start + index))));
       } return out; })(),
     ]);
-    // Every acknowledgement was true when it was given, and the last fill acknowledges everything.
-    // 41..100 were appended in ten batches of six.
-    for (const receipt of [...filler, ...appender]) expect(receipt.highestContiguousSourceSeq).toBeLessThanOrEqual(100);
-    expect(filler.at(-1)!.highestContiguousSourceSeq).toBeGreaterThanOrEqual(40);
+    // The run lock orders the commits as their event sequences do. Replayed in that order, each
+    // acknowledgement is exactly what was stored from 1 when it was given.
+    const stored = new Set(Array.from({ length: 40 }, (_, index) => index + 1).filter(sourceSeq => !holes.includes(sourceSeq)));
+    const contiguous = () => { let end = 0; while (stored.has(end + 1)) end += 1; return end; };
+    for (const receipt of [...filler, ...appender].sort((a, b) => a.row.seq - b.row.seq)) {
+      expect(receipt.disposition).toBe("committed");
+      stored.add(receipt.row.sourceSeq!);
+      expect([receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]).toEqual([receipt.row.sourceSeq, contiguous()]);
+    }
     expect((await appendHeartbeatRunEvent(db, nativeEvent(runId, 101))).highestContiguousSourceSeq).toBe(101);
     expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 101 });
+  });
+
+  /** Stores source events the way a writer that keeps no cursor does (the run coordinator store, an older server). */
+  const storeWithoutCursor = async (runId: string, sourceSeqs: number[], cursor?: number) => db.transaction(async tx => {
+    const [run] = await tx.select({ nextEventSeq: heartbeatRuns.nextEventSeq }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, runId)).for("update");
+    await tx.insert(heartbeatRunEvents).values(sourceSeqs.map((sourceSeq, index) => ({
+      companyId, agentId, runId, seq: run!.nextEventSeq + index, eventType: "item.delta", stream: "system", level: "info",
+      payload: { prpEvent: { sourceSeq } }, sourceInstanceId: "native-writer", sourceEventId: `native-writer:${sourceSeq}`,
+      sourceSeq, sourcePayloadSha256: nativeSha256({ sourceSeq }), protocolSchemaVersion: 1,
+    })));
+    await tx.update(heartbeatRuns).set({ nextEventSeq: run!.nextEventSeq + sourceSeqs.length,
+      ...(cursor === undefined ? {} : { nativeSourceCursors: { "native-writer": cursor } }) }).where(eq(heartbeatRuns.id, runId));
+  });
+
+  it("acknowledges everything stored from 1 when a replay falls at or below a cursor that another writer left behind", async () => {
+    const runId = await makeRun();
+    await appendHeartbeatRunEvent(db, nativeEvent(runId, 1));
+    await storeWithoutCursor(runId, [2, 3]);
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 1 });
+    const replayed = await appendHeartbeatRunEventBatch(db, [2, 1].map(sourceSeq => nativeEvent(runId, sourceSeq)));
+    expect(replayed.map(receipt => [receipt.disposition, receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]))
+      .toEqual([["duplicate", 2, 3], ["duplicate", 1, 3]]);
+    // The same replay through the locked path of a waking event.
+    const task = await nativeTaskRun("Stale cursor replay");
+    await appendHeartbeatRunEvent(db, nativeEvent(task, 1));
+    await storeWithoutCursor(task, [2, 3]);
+    expect((await appendHeartbeatRunEvent(db, nativeEvent(task, 1, "tool.execution.progressed")))
+      .highestContiguousSourceSeq).toBe(3);
+  });
+
+  it("acknowledges everything stored from 1 after an older server fills a hole below the cursor and moves it", async () => {
+    const runId = await makeRun();
+    await appendHeartbeatRunEventBatch(db, [1, 3].map(sourceSeq => nativeEvent(runId, sourceSeq)));
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ "native-writer": 1 });
+    // A server from before this change fills 2 as an in-order event: it moves the cursor to 2 without looking past it.
+    await storeWithoutCursor(runId, [2], 2);
+    const replayed = await appendHeartbeatRunEventBatch(db, [3, 2].map(sourceSeq => nativeEvent(runId, sourceSeq)));
+    expect(replayed.map(receipt => [receipt.disposition, receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]))
+      .toEqual([["duplicate", 3, 3], ["duplicate", 2, 3]]);
+    expect((await appendHeartbeatRunEvent(db, nativeEvent(runId, 4))).highestContiguousSourceSeq).toBe(4);
   });
 
   it("appends an event whose only wake is chat progress in one statement and wakes progress after it commits", async () => {
