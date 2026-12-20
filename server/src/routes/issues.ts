@@ -9425,17 +9425,19 @@ export function issueRoutes(
     return visible ?? { id: card.id, status: card.status };
   }
 
+  type ResumeReviewIssue = Pick<
+    NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    | "id" | "companyId" | "status" | "reviewPolicy"
+    | "createdByAgentId" | "createdByUserId" | "conversationAgentId" | "conversationUserId"
+  >;
+
   async function readChatBootstrapPayload<
-    TIssue extends {
-      id: string;
-      companyId: string;
-      status: string;
+    TIssue extends ResumeReviewIssue & {
       description: string | null;
       channelId?: string | null;
       assigneeAgentId: string | null;
       executionRunId: string | null;
       executionWorkspaceId: string | null;
-      conversationAgentId?: string | null;
     },
   >(
     req: Request,
@@ -20606,7 +20608,7 @@ export function issueRoutes(
 
   async function projectResumeReviewActions(
     req: Request,
-    issue: NonNullable<Awaited<ReturnType<typeof svc.getById>>>,
+    issue: ResumeReviewIssue,
     stored: Awaited<ReturnType<ReturnType<typeof issueThreadInteractionService>["listForIssue"]>>,
     visible?: Awaited<ReturnType<typeof interactionsVisibleToActor>>,
   ) {
