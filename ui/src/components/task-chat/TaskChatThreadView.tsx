@@ -1,5 +1,7 @@
 import { TaskChatAnswerSlot, TaskChatChronologicalItem, TaskChatQuestionGroup, TaskChatQuestionOrder, taskChatAuthoredAt, taskChatAuthoredEventSeq, useTaskChatAnswerQuestions } from "./TaskChatAnswerPlacement";
 import { groupImageResources } from "./image-resources";
+import { groupFastReplies } from "./task-chat-adapter";
+import type { IssueChatComment } from "@/lib/issue-chat-messages";
 import { authoredBeforeHeard, type RunHeardPoint } from "./transcript-adapter";
 import { McpAppTurnViews } from "@/components/mcp-app/McpAppTurnViews";
 import { PluginChatTurnEmbeds } from "@/components/plugin-chat-embed/PluginChatTurnEmbeds";
@@ -49,6 +51,8 @@ const EMPTY_ATTACHMENTS: IssueAttachment[] = [];
 
 interface TaskChatThreadViewProps {
   scrollingHistory?: ScrollingHistory;
+  transcriptKind?: "task" | "agent";
+  entryFocusBlocked?: boolean;
   onboardingWelcomeAnimation?: WelcomeAnimation;
   historyVisible?: boolean;
   items: TaskChatItem[];
@@ -102,7 +106,14 @@ interface TaskChatThreadViewProps {
   /** Renders an interrupt action beside a queued human message. */
   renderQueuedAction?: (item: TaskChatMessageItem) => ReactNode;
   /** A streaming turn keeps its chronological keyed slot when it settles. */
-  renderTurn?: (item: TaskChatTurnItem) => ReactNode;
+  renderTurn?: (item: TaskChatTurnItem, opening?: string) => ReactNode;
+  fastReplies?: {
+    comments: ReadonlyMap<string, IssueChatComment>;
+    initialRunId?: string;
+    tailRunId?: string | null;
+    tailAgentId?: string | null;
+    segmentId?: string | null;
+  };
   /** Renders the authorized Pause action for an eligible stopped turn. */
   renderStoppedRunPause?: (item: TaskChatTurnItem) => ReactNode;
   /** One execution notice, replacing its current slot or following the last turn. */
@@ -113,7 +124,7 @@ interface TaskChatThreadViewProps {
   onRetryFailedRun?: (runId: string) => Promise<void> | void;
   retryFailedRunId?: string | null;
   /** Content appended inside the transcript scroller after the settled thread. */
-  tail?: ReactNode;
+  tail?: ReactNode | ((opening?: string) => ReactNode);
   /** Optional streaming-aware key when `tail` changes without changing `items`. */
   contentKey?: unknown;
   /** Identifies the reader's latest send, so the scroller brings it into view. */
@@ -285,6 +296,7 @@ function renderItem(
         <TaskChatTurn
           item={attachedTurnItem}
           hideFooter={attachedTurnItem.standaloneHeader}
+          hideHeader={Boolean(item.fastReplyText)}
           timestampPrefix={
             attachedTurnItem.standaloneHeader ? undefined : item.timestamp
           }
@@ -334,10 +346,11 @@ function renderItem(
                 : actions
           }
           queuedAction={renderQueuedAction?.(item)}
-          beforeTurn={item.attachedTurn?.standaloneHeader ? <>{turn}{appViews}</> : undefined}
+          beforeTurn={item.attachedTurn?.standaloneHeader && !item.fastReplyText ? <>{turn}{appViews}</> : undefined}
+          afterBody={item.attachedTurn?.standaloneHeader && item.fastReplyText ? <>{turn}{appViews}</> : undefined}
           attachedTurn={item.attachedTurn?.standaloneHeader ? undefined : turn}
-          hideAgentIdentity={Boolean(item.attachedTurn?.standaloneHeader)}
-          footer={attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter placedWithAnswer runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} cancelled={attachedTurnItem.summary.cancelled} waiting={Boolean(attachedTurnItem.waitingLabel)}
+          hideAgentIdentity={Boolean(item.fastReplyText || item.attachedTurn?.standaloneHeader)}
+          footer={!item.hasContinuation && attachedTurnItem?.standaloneHeader && attachedTurnItem.settled ? <TaskChatAnswerFooter placedWithAnswer runId={attachedTurnItem.id.split(":turn")[0]} failed={attachedTurnItem.summary.failed && !attachedTurnItem.summary.personStopped} cancelled={attachedTurnItem.summary.cancelled} waiting={Boolean(attachedTurnItem.waitingLabel)}
             duration={attachedTurnItem.summary.durationLabel}
             state={answerEndState({ ...attachedTurnItem.summary, duration: attachedTurnItem.summary.durationLabel, waitingLabel: attachedTurnItem.waitingLabel })}
             endPending={attachedTurnItem.finalResponse?.nativeEndPending ?? item.nativeEndPending}
@@ -420,6 +433,8 @@ function renderItem(
         <>
           <TaskChatTurn
             item={item}
+            leading={item.finalResponse?.fastReplyText ? renderMessageActions?.(item.finalResponse) : undefined}
+            hideFooter={item.finalResponse?.hasContinuation}
             footerRetry={footerActionFor(item)}
             renderChild={(child) =>
               renderItem(
@@ -468,11 +483,15 @@ function isSystemLikeItem(item: TaskChatItem): boolean {
   );
 }
 
+function followsFastReply(previous?: TaskChatItem | null) {
+  return previous?.kind === "message" ? previous.hasContinuation : previous?.kind === "turn" && previous.finalResponse?.hasContinuation;
+}
+
 export function taskChatItemSpacingClass(
   item: TaskChatItem,
   previousItem: TaskChatItem | null,
 ): string | undefined {
-  if (!previousItem) return undefined;
+  if (!previousItem || followsFastReply(previousItem)) return undefined;
   const currentIsSystemLike = isSystemLikeItem(item);
   const previousIsSystemLike = isSystemLikeItem(previousItem);
   if (currentIsSystemLike && previousIsSystemLike) return "mt-2";
@@ -491,6 +510,8 @@ export function taskChatItemSpacingClass(
  */
 export function TaskChatThreadView({
   scrollingHistory,
+  transcriptKind,
+  entryFocusBlocked,
   items,
   onboardingWelcomeAnimation,
   historyVisible = true,
@@ -514,7 +535,8 @@ export function TaskChatThreadView({
   tryAgainNoLiveExecutionPathPending = false,
   onRetryFailedRun,
   retryFailedRunId = null,
-  tail,
+  tail: renderTail,
+  fastReplies,
   contentKey,
   followKey,
   className,
@@ -553,7 +575,7 @@ export function TaskChatThreadView({
       return item.kind === "turn" ? decorated : { ...item, attachedTurn: decorated };
     });
   }, [compactedItems, retryMarkers, executionNotice]);
-  const visibleItems = useMemo(() => {
+  const { items: visibleItems, tailOpening, segmentOpening } = useMemo<{ items: TaskChatItem[]; tailOpening?: string; segmentOpening?: string }>(() => {
     const visible = groupedItems.filter(item => !pinnedInputIds?.has(item.id));
     // At the receipt, the bubble is already below everything authored before
     // it. Freeze it there; later run items can then be placed after it. This
@@ -566,8 +588,16 @@ export function TaskChatThreadView({
         authoredBeforeHeard(taskChatAuthoredAt(item) ?? Infinity, taskChatAuthoredEventSeq(item), point));
       visible.splice(Math.max(index, before + 1), 0, input!);
     }
-    return visible;
-  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns]);
+    // Adjacency is a property of the drawn rows, after pinning and heard-point
+    // placement. A streaming segment occupies the tail's slot before its final.
+    if (!fastReplies) return { items: visible };
+    const last = visible.at(-1);
+    const openSegment = last?.kind === "turn" && last.id === fastReplies.segmentId &&
+      last.sourceRunId === fastReplies.tailRunId && !last.finalResponse && !last.summary.failed;
+    const grouped = groupFastReplies(openSegment ? visible.slice(0, -1) : visible, fastReplies.comments, fastReplies);
+    return openSegment ? { items: [...grouped.items, last], segmentOpening: grouped.tailOpening } : grouped;
+  }, [groupedItems, pinnedInputIds, inputHeardPoints, runOutputRuns, fastReplies]);
+  const tail = typeof renderTail === "function" ? renderTail(tailOpening) : renderTail;
   const pinnedItems = useMemo(() => groupedItems.filter(item => pinnedInputIds?.has(item.id)), [groupedItems, pinnedInputIds]);
   const pluginEmbedRunByItemId = useMemo(() => {
     const drawnByRunnerSegment = new Set<string>();
@@ -592,7 +622,7 @@ export function TaskChatThreadView({
   const history = useMemo(() => {
     const renderVisibleItem = (item: TaskChatItem) => {
       if (executionNotice?.itemId === item.id) return executionNotice.content;
-      const renderedTurn = item.kind === "turn" ? renderTurn?.(item) : undefined;
+      const renderedTurn = item.kind === "turn" ? renderTurn?.(item, item === visibleItems.at(-1) ? segmentOpening : undefined) : undefined;
       if (renderedTurn !== undefined) return renderedTurn;
       const marker = item.id === retryableMarkerId ? retryMarkers.get(item.id) : undefined;
       const runId = marker?.retryable !== false ? marker?.runId : undefined;
@@ -680,6 +710,7 @@ export function TaskChatThreadView({
                 }
                 id={item.kind === "message" ? `comment-${item.id}` : undefined}
                 className={cn(
+                  followsFastReply(visibleItems[index - 1]) && "-mt-5",
                   index > 0 &&
                     item.kind === "interaction" &&
                     item.interaction.status !== "pending" &&
@@ -697,7 +728,7 @@ export function TaskChatThreadView({
       </>
     );
   }, [
-    visibleItems, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
+    visibleItems, segmentOpening, retryMarkers, streamlined, answerQuestions, onApprovalDecision, onRuntimeRequestDecision,
     renderInteraction, renderBrief, renderMessageActions, renderQueuedAction, renderTurn, renderStoppedRunPause, executionNotice, onboardingWelcomeAnimation, historyVisible,
     onTryAgainNoLiveExecutionPath, tryAgainNoLiveExecutionPathPending,
     retryableMarkerId, onRetryFailedRun, retryFailedRunId, attachments, onOpenSkill, onOpenBrowser,
@@ -751,7 +782,7 @@ export function TaskChatThreadView({
       ) : null}
       <TaskChatQuestionOrder items={visibleItems}>
       {history}
-      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
+      {tail ? <TaskChatQuestionGroup questionId={[...visibleItems].reverse().find(item => item.kind === "message" && (item.author === "human" || answerQuestions?.has(item.id)))?.id}><div data-conversation-typography="" className={cn("empty:hidden", streamlined && !followsFastReply(visibleItems.at(-1)) && "mt-4", !streamlined && followsFastReply(visibleItems.at(-1)) && "-mt-5", replayMask && ANALYTICS_MASK_CLASS)}>{tail}</div></TaskChatQuestionGroup> : null}
       {executionNotice && !executionNotice.itemId ? <div data-conversation-typography="" className={cn(streamlined && "mt-4", replayMask && ANALYTICS_MASK_CLASS)}>{executionNotice.content}</div> : null}
       {pinnedItems.map((item, index) => <div key={item.id} id={`comment-${item.id}`} data-conversation-typography="" data-thread-anchor={item.id} data-pinned-input="" data-thread-item-kind="human" className={cn(streamlined && taskChatItemSpacingClass(item, pinnedItems[index - 1] ?? visibleItems.at(-1) ?? null), replayMask && ANALYTICS_MASK_CLASS)}>
         <TaskChatQuestionGroup questionId={item.id}>
@@ -765,7 +796,8 @@ export function TaskChatThreadView({
   if (!scroll) return body;
 
   return (
-    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} followKey={followKey} scrollingHistory={scrollingHistory}>
+    <TaskMessageScroller contentKey={contentKey ?? taskChatContentKey(items)} followKey={followKey}
+      scrollingHistory={scrollingHistory} transcriptKind={transcriptKind} entryFocusBlocked={entryFocusBlocked}>
       {body}
     </TaskMessageScroller>
   );

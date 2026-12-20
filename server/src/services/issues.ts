@@ -84,6 +84,7 @@ import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-depend
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
+  blockerHoldCondition,
   blockerHoldCoverage,
   blockerHoldFields,
   type BlockerHoldRuns,
@@ -91,6 +92,7 @@ import {
   liveBlockerWakeCondition,
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
+  pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
@@ -315,6 +317,7 @@ import {
   readIssueCommentRunLogText,
   redactIssueComment,
 } from "./issue-comment-enrichment.js";
+import { conversationCommentLimit, recentReplyWindow, taskCommentLimit } from "./recent-comment-window.js";
 export { deriveIssueCommentRunLogAttribution, readIssueCommentRunLogText };
 import {
   DEFAULT_INSERT_CHUNK_ROWS,
@@ -5080,6 +5083,7 @@ async function readIssueBlockerAttentionBatch(
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
   const coveredByHoldIssueIds = new Set<string>();
+  const savingFilesIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5283,7 +5287,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated") &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5318,7 +5322,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(issueRecoveryActions.companyId, companyId),
-                    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                    blockerHoldCondition(),
                     inArray(issueRecoveryActions.sourceIssueId, chunk),
                   ),
                 )),
@@ -5456,7 +5460,14 @@ async function readIssueBlockerAttentionBatch(
     const holdRuns = preloaded?.holdRuns ?? await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
       row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
     ));
+    // A save covers the task itself, not its dependencies. Do not let it
+    // short-circuit traversal or make an independently blocked path live.
+    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
+    }
     for (const row of recoveryActionRows) {
+      if (row.status === "resolved") continue;
       const coverage = blockerHoldCoverage(row, holdRuns);
       if (coverage === "resumed") continue;
       if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
@@ -5623,6 +5634,9 @@ async function readIssueBlockerAttentionBatch(
       };
     }
 
+    if (node.status === "blocked" && savingFilesIssueIds.has(node.id)) {
+      return { covered: true, stalled: false, sampleBlockerIdentifier: nodeSample, sampleStalledBlockerIdentifier: null };
+    }
     if (node.assigneeAgentId) {
       const assignee = agentsById.get(node.assigneeAgentId);
       if (
@@ -5698,7 +5712,10 @@ async function readIssueBlockerAttentionBatch(
     });
     const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (rootCovered) {
+      // An empty edge list can also mean the graph ran out of budget. Only the
+      // direct probe or a complete expansion proves the save is the only wait.
+      const confirmedBare = bareHeldRoots.has(root.id) || expanded.has(root.id);
+      if (rootCovered || (confirmedBare && savingFilesIssueIds.has(root.id))) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
@@ -11928,7 +11945,7 @@ export function issueService(db: Db) {
           : { type: "agent", agentId: issueData.createdByAgentId ?? issueData.assigneeAgentId, companyId });
         let workspaceIntent: TaskWorkspaceIntent | null = null;
         if (workspaceSelection && (workspaceSelectionSource === "explicit" || !inheritedWorkspaceSelection)) {
-          const projection = await executionWorkspaceService(db).validateSelection({ companyId,
+          const projection = await executionWorkspaceService(tx as unknown as Db).validateSelection({ companyId,
             actor: workspaceActor,
             selection: workspaceSelection, parentIssueId: issueData.parentId,
             taskCreation: { parentIssueId: issueData.parentId, projectId: issueData.projectId,
@@ -12019,7 +12036,7 @@ export function issueService(db: Db) {
             isolatedWorkspacesEnabled,
             existingExecutionWorkspaceSettings: executionWorkspaceSettings,
             resolveSourceWorkspaceStrategy: (input, reader) =>
-              executionWorkspaceService(db).resolveSourceWorkspaceStrategy(input, reader),
+              executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy(input, reader),
           });
           projectWorkspaceId = derived.projectWorkspaceId;
           if (derived.workspaceSelection) workspaceIntent = derived.workspaceSelection;
@@ -12029,7 +12046,7 @@ export function issueService(db: Db) {
             .innerJoin(projects, eq(projects.id, projectWorkspaces.projectId))
             .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, companyId), await projectReadSqlCondition(tx, workspaceActor)));
           if (!readableSource) throw notFound("Workspace source is unavailable or inaccessible");
-          await executionWorkspaceService(db).resolveSourceWorkspaceStrategy({ companyId,
+          await executionWorkspaceService(tx as unknown as Db).resolveSourceWorkspaceStrategy({ companyId,
             assigneeAgentId: issueData.assigneeAgentId, assigneeAdapterOverrides: issueData.assigneeAdapterOverrides,
             executionWorkspaceSettings, executionWorkspacePolicy: readableSource.executionWorkspacePolicy, sourceWorkspaceId: projectWorkspaceId,
             typedSelection: Boolean(workspaceIntent), projectId: issueData.projectId, executionPolicy: issueData.executionPolicy }, tx);
@@ -13247,7 +13264,7 @@ export function issueService(db: Db) {
           issueData.executionWorkspacePreference !== undefined ||
           issueData.executionWorkspaceSettings !== undefined;
         if (explicitWorkspaceFieldsChanged) {
-          Object.assign(patch, await executionWorkspaceService(db).prepareTaskWorkspaceUpdate({
+          Object.assign(patch, await executionWorkspaceService(tx as unknown as Db).prepareTaskWorkspaceUpdate({
             companyId: receiptExisting.companyId, issueId: receiptExisting.id, patch,
           }, tx));
         }
@@ -13334,7 +13351,7 @@ export function issueService(db: Db) {
         if (effectiveNextProjectId !== receiptExisting.projectId && !explicitWorkspaceFieldsChanged) {
           Object.assign(
             patch,
-            await executionWorkspaceService(db).reconcileProjectWorkspaceForProjectMove(
+            await executionWorkspaceService(tx as unknown as Db).reconcileProjectWorkspaceForProjectMove(
               {
                 companyId: receiptExisting.companyId,
                 task: receiptExisting,
@@ -13593,7 +13610,7 @@ export function issueService(db: Db) {
           await assertAssigneesNotRetired(tx, updated.companyId, [updated.assigneeAgentId]);
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
-          await executionWorkspaceService(db).assertTaskWorkspaceUpdateAccess({
+          await executionWorkspaceService(tx as unknown as Db).assertTaskWorkspaceUpdateAccess({
             task: updated, actor: workspaceSelectionActor,
           }, tx);
         }
@@ -15139,14 +15156,14 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(21);
-        const comments = await enrichIssueComments(recent.slice(0, 20));
+          .limit(conversationCommentLimit);
+        const comments = await enrichIssueComments(recentReplyWindow(recent, true));
         return {
           conversation: true as const,
           comments,
           latestCommentId: comments[0]?.id ?? null,
           oldestCommentId: comments.at(-1)?.id ?? null,
-          hasMore: recent.length > 20,
+          hasMore: recent.length > comments.length,
         };
       }
 
@@ -15163,7 +15180,7 @@ export function issueService(db: Db) {
           .from(issueComments)
           .where(baseCondition)
           .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
-          .limit(7),
+          .limit(taskCommentLimit),
         db
           .select(commentReadFields)
           .from(issueComments)
@@ -15181,7 +15198,7 @@ export function issueService(db: Db) {
       ]);
       const dedupedRaw = [
         ...new Map(
-          [...firstInstruction, ...human, ...recent.slice(0, 4)].map((comment) => [comment.id, comment]),
+          [...firstInstruction, ...human, ...recentReplyWindow(recent, false)].map((comment) => [comment.id, comment]),
         ).values(),
       ];
       const comments = await enrichIssueComments(dedupedRaw);
@@ -15190,7 +15207,7 @@ export function issueService(db: Db) {
         conversation: false as const,
         comments,
         latestCommentId: recent[0]?.id ?? null,
-        hasMore: recent.slice(4).some((comment) => !included.has(comment.id)),
+        hasMore: recent.some((comment) => !included.has(comment.id)),
       };
     },
 

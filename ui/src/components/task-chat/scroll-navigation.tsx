@@ -2,7 +2,7 @@ import { parseDocumentAnnotationHash } from "@/lib/document-annotation-hash";
 import { type ThreadScrollAnchor, findThreadScrollAnchorDelta } from "./scroll-anchor";
 import { createContext, useContext } from "react";
 
-export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string } | null>(null);
+export const TaskChatScrollNavigation = createContext<{ key: string; restore: boolean; hash: string; pathname?: string } | null>(null);
 export const TaskChatScrollReady = createContext(true);
 // Measured while concealed; lets the first bottom-follow scrollbar color be
 // committed with reveal, rather than invalidating the whole history afterward.
@@ -45,6 +45,7 @@ export function useTaskChatScrollNavigation() {
     initialScrollActive: initialOverflow && !navigation?.hash && (!saved || saved.followBottom),
     key: navigation?.key,
     hash: navigation?.hash,
+    pathname: navigation?.pathname,
     ready,
     initialPosition(root: Element, viewportTop: number, scrollTop: number, options?: { restore?: boolean }): number | null {
       if (!navigation) return null;
