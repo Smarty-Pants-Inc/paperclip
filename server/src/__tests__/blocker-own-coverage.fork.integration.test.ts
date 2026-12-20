@@ -5,7 +5,7 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, companyMemberships, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, companyMemberships, environmentLeases, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { attentionRoutes } from "../routes/attention.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -15,6 +15,10 @@ import { attentionService } from "../services/attention.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
+import { recordRequiredWorkspaceRestoreFailure } from "../services/legacy-execution-recovery.js";
+import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
+import { updateSystemRecovery } from "../services/system-recovery.js";
+import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure } from "../services/system-recovery-state.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
@@ -148,6 +152,72 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect((await coverage(companyId, issueId))?.state).toBe("covered");
     expect(await cards(companyId)).toEqual([]);
   });
+
+  it.each(["scheduled", "running", "none", "active terminal", "exhausted", "complete", "awaiting evidence", "not adopted", "different run"])(
+    "reads a blocked task while its saved files are being recovered: %s", async (phase) => {
+      const { companyId, workerId } = await seedCompany();
+      const userId = "decision-owner";
+      await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
+        status: "active", membershipRole: "admin" });
+      await h.db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
+      const issueId = await h.insertIssue({ companyId, identifier: "ATN-1", title: "Recover changes", status: "blocked", assigneeAgentId: workerId });
+      const [run] = await h.db.insert(heartbeatRuns).values({ companyId, issueId, agentId: workerId, scopeKind: "issue",
+        runtimeMode: "native", nativeIssueId: issueId, nativePhase: "terminal_failure", status: "failed",
+        errorCode: "native_session_interrupted", contextSnapshot: { issueId }, finishedAt: new Date() }).returning();
+      const runId = run!.id;
+      if (phase === "active terminal") {
+        await h.db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+          ownerType: "system", cause: NATIVE_TERMINAL_HOLD_CAUSE, fingerprint: `native-terminal:${runId}`,
+          nextAction: "Continue the interrupted task.", evidence: { runId } });
+      } else if (phase !== "none") {
+        const [lease] = await h.db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+          provider: "daytona", providerLeaseId: randomUUID(), status: "active", leasePolicy: "ephemeral",
+          metadata: { driver: "sandbox", pluginId: randomUUID(), sandboxProviderPlugin: true, remoteCwd: "/work" } }).returning();
+        await recordRequiredWorkspaceRestoreFailure(h.db, run!, { workspaceRestoreFailure: "restore_failed" }, lease,
+          { ownedBySystem: phase !== "not adopted" });
+        const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+        expect(hold).toMatchObject({ status: "resolved", outcome: "blocked", ownerType: phase === "not adopted" ? "board" : "system",
+          evidence: { automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId } } });
+        if (phase !== "not adopted") {
+          const source = { companyId, issueId, runId, actionId: hold!.id };
+          const state = readSystemRecovery(hold!.evidence)!;
+          expect(state).toMatchObject({ state: "scheduled", sourceRunId: runId });
+          if (phase === "different run") {
+            await h.db.update(issueRecoveryActions).set({ evidence: { ...hold!.evidence,
+              systemRecovery: { ...state, sourceRunId: randomUUID() } } }).where(eq(issueRecoveryActions.id, hold!.id));
+          } else if (phase !== "scheduled") {
+            const running = reserveSystemRecoveryAttempt(state)!;
+            expect(await updateSystemRecovery(h.db, source, state, running)).toBe(true);
+            if (phase !== "running") {
+              const next = phase === "complete" ? { ...running, revision: running.revision + 1, state: "complete" as const }
+                : failSystemRecovery(running, phase === "exhausted" ? new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy")
+                  : new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"));
+              expect(await updateSystemRecovery(h.db, source, running, next)).toBe(true);
+            }
+          }
+        }
+      }
+      const app = express();
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", source: "session", userId, companyIds: [companyId], isInstanceAdmin: false,
+          memberships: [{ companyId, membershipRole: "admin", status: "active" }] };
+        next();
+      });
+      app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))), attentionRoutes(h.db));
+      app.use(errorHandler);
+      const api = `/api/companies/${companyId}`;
+      const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
+      const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+      const covered = ["scheduled", "running", "active terminal"].includes(phase);
+      const state = covered ? "covered" : "needs_attention";
+      expect.soft(detail.blockerAttention).toMatchObject({ state, terminalBlockerIssueId: covered ? null : issueId });
+      expect.soft(summary.blockerAttention.state).toBe(state);
+      const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+      expect.soft(mine.items).toMatchObject(covered ? [] : [{ sourceKind: "blocker_attention", subject: { id: issueId },
+        audience: { reason: "escalation_owner" } }]);
+      expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+      expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(covered ? 0 : 1);
+    });
 
   it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
     const { companyId, workerId } = await seedCompany();
