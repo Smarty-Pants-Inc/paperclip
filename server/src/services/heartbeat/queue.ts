@@ -6537,6 +6537,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
+            // A verified explicit continuation owns its own run and adopts the
+            // saved comments. Do not promote their carrier as another primary.
+            if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
