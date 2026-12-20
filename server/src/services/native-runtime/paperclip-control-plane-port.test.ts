@@ -1062,7 +1062,10 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(await readTaskPanelActivations(db, randomUUID(), identity.runId)).toEqual([]);
   });
 
-  it("persists each streamed event in one statement and rejects the receipt of a writer revoked while it commits", async () => {
+  it("persists each streamed event in one statement and rejects the receipt of a writer revoked while it commits", async ({ onTestFinished }) => {
+    // The debug hook counts the whole pool, including steering reads still running from earlier tests.
+    const db = createDb(external ?? temporary!.connectionString);
+    onTestFinished(() => db.$client.end());
     const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
     const runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({
