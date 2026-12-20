@@ -85,7 +85,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   // Dependency recovery needs both the author and the original boundary: only a
   // prerequisite completed after that decision should wake this task again.
   const restored = await issueService(tx).updateForCompany(issueId, run.companyId, {
-    status: "blocked", unblockDescriptor: { owner: "board", action },
+    status: "blocked", lastStatusDecisionId: prior.decisionId, unblockDescriptor: { owner: "board", action },
     beforeLockedUpdate: async (_tx, _issue, patch) => {
       if (prior.appliedAt) patch.blockedTransitionAt = prior.appliedAt;
     },
