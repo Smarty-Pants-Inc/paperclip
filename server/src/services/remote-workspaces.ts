@@ -477,7 +477,7 @@ function isLocalDiskFullError(error: unknown): boolean {
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
-  source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
+  source?: RemoteWorkspaceSource; signal?: AbortSignal; assertOwned?: () => Promise<void>;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
 }) {
@@ -899,7 +899,7 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
 
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
-  assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
+  assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string; signal?: AbortSignal;
   repositories?: NonNullable<RemoteWorkspaceSource["repositories"]>;
   /** Offered only by preparation for a folder it just made; elected only when this call creates generation 1. */
   initialSeed?: InitialWorkspaceSeed;
@@ -1037,7 +1037,8 @@ export async function saveRemoteWorkspace(input: {
     captured = existingUpload ? null : seed ? await materializeInitialWorkspaceSeed(seed) : await captureRemoteWorkspaceArchive({ remoteCwd: expected.location.remoteCwd,
       // Test-only DF1 hook (sandbox-disk-full-fault.ts): the target itself unless a harness armed this save.
       target: sandboxDiskFullFaultTarget(target, { boundary, issueId: operation.issueId, runId: input.runId }),
-      operationId: operation.id, timing, ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
+      operationId: operation.id, timing, ...(input.signal ? { signal: input.signal } : {}),
+      ...(reusable ? { reusesSavedArchive: async receipt => Boolean(await findUnchanged(receipt)) } : {}) });
     await input.assertOwned();
     const uploadStarted = performance.now();
     if (captured && reusable && unchangedFor !== `${captured.manifestDigest}:${captured.sha256}:${captured.byteSize}`) await findUnchanged(captured);
