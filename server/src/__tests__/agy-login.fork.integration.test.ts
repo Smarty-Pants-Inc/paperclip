@@ -11,7 +11,7 @@ import pino from "pino";
 import request from "supertest";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { buildSshEnvLabFixtureConfig, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
-import { activityLog, agents, companies, companyMemberships, connectionGrants, createDb, environments, instanceUserRoles,
+import { activityLog, agents, companies, companyMemberships, connectionGrantMembers, connectionGrants, createDb, environments, instanceUserRoles,
   startEmbeddedPostgresTestDatabase, toolConnectionInstalls, toolConnections } from "@paperclipai/db";
 import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
 import type { Config } from "../config.js";
@@ -42,6 +42,8 @@ const replies: string[] = [];
 let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
 let db: ReturnType<typeof createDb>;
 let connectionId: string;
+let grantId: string;
+let ownerUserId: string;
 let host: Awaited<ReturnType<typeof startAgyHost>> | undefined;
 let stored: Record<string, unknown>;
 let keyFragment: string;
@@ -67,14 +69,15 @@ beforeAll(async () => {
   app.use(actorMiddleware(db, { deploymentMode: "authenticated", resolveSession: req => resolveBetterAuthSession(auth, req) }));
   app.use("/api", boardMutationGuard(), aiConnectionRoutes(db));
   app.use(errorHandler);
-  const userId = await member(owner, "creator"), otherUser = await member(second, "manager");
+  ownerUserId = await member(owner, "creator");
+  const otherUser = await member(second, "manager");
   expect(await db.select({ role: instanceUserRoles.role }).from(instanceUserRoles)).toEqual([]);
   await db.insert(companies).values([
-    { id: companyId, name: "Test", issuePrefix: "AGY", defaultResponsibleUserId: userId },
-    { id: otherCompany, name: "Other", issuePrefix: "OTH", defaultResponsibleUserId: userId },
+    { id: companyId, name: "Test", issuePrefix: "AGY", defaultResponsibleUserId: ownerUserId },
+    { id: otherCompany, name: "Other", issuePrefix: "OTH", defaultResponsibleUserId: ownerUserId },
   ]);
-  await db.insert(companyMemberships).values([{ companyId, principalId: userId }, { companyId, principalId: otherUser },
-    { companyId: otherCompany, principalId: userId }].map(row => ({ ...row, principalType: "user", membershipRole: "owner", status: "active" })));
+  await db.insert(companyMemberships).values([{ companyId, principalId: ownerUserId }, { companyId, principalId: otherUser },
+    { companyId: otherCompany, principalId: ownerUserId }].map(row => ({ ...row, principalType: "user", membershipRole: "owner", status: "active" })));
   await db.insert(agents).values([agentId, otherAgent].map((id, i) => ({ id, companyId, name: `Agent ${i}`, adapterType: "paperclip_runner" })));
   if (supportsSsh) {
     host = await startAgyHost(root);
@@ -97,7 +100,10 @@ beforeAll(async () => {
     ownership: "shared", agentIds: [id], agyOsUser: assignment.agyOsUser, agyEnvironmentId: assignment.agyEnvironmentId,
     agyPath: assignment.agyPath, agyAccountEmail: "account@example.test" });
   await create(otherAgent).expect(403);
-  connectionId = (await create(agentId).expect(201)).body.connectionId;
+  const created = await create(agentId).expect(201);
+  connectionId = created.body.connectionId;
+  grantId = created.body.grantId;
+  await db.insert(connectionGrantMembers).values({ companyId, grantId, subjectType: "user", subjectId: ownerUserId });
 }, 90_000);
 
 afterAll(async () => {
@@ -126,6 +132,7 @@ it("keeps one visible, owner-only grant when two forms submit the same assignmen
       agentIds: [otherAgent], agyOsUser: pending.agyOsUser, agyEnvironmentId: pending.agyEnvironmentId, agyAccountEmail: "new@example.test" };
     const [created, repeated] = await Promise.all([owner.post(base).send(input).expect(201), owner.post(base).send(input).expect(201)]);
     expect(repeated.body).toEqual(created.body);
+    await db.insert(connectionGrantMembers).values({ companyId, grantId: created.body.grantId, subjectType: "user", subjectId: ownerUserId });
     await second.post(base).send(input).expect(403);
     const grants = await db.select({ grantId: connectionGrants.id, connectionId: connectionGrants.connectionId })
       .from(connectionGrants).innerJoin(toolConnectionInstalls, eq(toolConnectionInstalls.connectionId, connectionGrants.connectionId))
