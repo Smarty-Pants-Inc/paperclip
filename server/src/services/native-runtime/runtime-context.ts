@@ -49,7 +49,9 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
-import { agentInstructionsService, agentInstructionsBundleMode } from "../agent-instructions.js";
+import { agentInstructionsService, agentInstructionsBundleMode, deriveBundleState } from "../agent-instructions.js";
+import { ConfigurationIncompleteFailure, INSTRUCTION_ENTRY_MISSING_REASON } from "../configuration-incomplete.js";
+import { readInstructionSetupDigest } from "../instruction-setup-digest.js";
 import { agentInstructionRevisionService } from "../agent-instruction-revisions.js";
 import { readDurableAgentFileBytes, resolveDurableAgentFileEntry } from "../agent-file-durability.js";
 import {
@@ -423,10 +425,25 @@ export async function publishSkillVersion(db: Db, version: StoredSkillVersion, m
   return preparedSkillSource(await materializeSkillVersion(db, version, markdown));
 }
 
+async function instructionEntryMissingFailure(db: Db, agent: RuntimeAgent, entryFile: string) {
+  const setupDigest = await readInstructionSetupDigest(db, agent).catch(() => null);
+  return new ConfigurationIncompleteFailure(`Configured instruction entry is missing: ${entryFile}`, {
+    configurationIncomplete: {
+      reason: INSTRUCTION_ENTRY_MISSING_REASON,
+      companyId: agent.companyId,
+      agentId: agent.id,
+      entryFile,
+      actionUrl: `/agents/${agent.id}/instructions`,
+      fingerprint: `${INSTRUCTION_ENTRY_MISSING_REASON}:${agent.id}:${entryFile}`,
+      ...(setupDigest ? { setupDigest } : {}),
+    },
+  });
+}
+
 async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFiles = false) {
   if (agentFiles) {
     const current = await agentInstructionRevisionService(db).readCommittedForRuntime({ companyId: agent.companyId, agentId: agent.id });
-    if (!current) throw new Error("Configured instruction entry is missing");
+    if (!current) throw await instructionEntryMissingFailure(db, agent, deriveBundleState(agent).entryFile);
     const entryPath = safeRelativePath(current.revision.entryFile, "instruction entry path");
     const files = [{ path: entryPath, content: Buffer.from(current.content, "utf8"), mode: 0o444 }];
     const bundle = await materializeAsset(files);
@@ -450,7 +467,7 @@ async function materializeInstructionBundle(db: Db, agent: RuntimeAgent, agentFi
     exported.files[current.revision.entryFile] = current.content;
   }
   const entryPath = safeRelativePath(exported.entryFile, "instruction entry path");
-  if (!(entryPath in exported.files)) throw new Error(`configured instruction entry is missing: ${entryPath}`);
+  if (!(entryPath in exported.files)) throw await instructionEntryMissingFailure(db, agent, entryPath);
   const files = Object.entries(exported.files).map(([relativePath, content]) => ({ path: safeRelativePath(relativePath, "instruction path"), content: Buffer.from(content, "utf8"), mode: 0o444 }));
   const bundle = await materializeAsset(files);
   await persistDurableInstructionBundle(db, { companyId: agent.companyId, agentId: agent.id }, bundle, files, {

@@ -361,6 +361,15 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
       tone: "danger",
     };
   }
+  if (readNonEmptyStringField(configurationIncomplete, "reason") === "instruction_entry_missing") {
+    const entryFile = readNonEmptyStringField(configurationIncomplete, "entryFile") ?? "AGENTS.md";
+    return {
+      title: "Agent instruction entry missing",
+      body: `The agent did not start because its configured instruction entry "${entryFile}" is missing from its instruction bundle.`,
+      nextAction: `Restore "${entryFile}" in the agent's instructions or choose an existing instruction entry, then press Retry.`,
+      tone: "danger",
+    };
+  }
   if (readNonEmptyStringField(configurationIncomplete, "reason") === "project_git_authorization_required") {
     return { title: "Choose GitHub access", tone: "danger",
       body: "Paperclip needs permission to prepare this project's private repositories. Choose a connection in the GitHub authorization card on this task.",

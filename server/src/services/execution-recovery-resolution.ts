@@ -40,6 +40,7 @@ import {
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isSupersededConversationRun } from "./agent-conversations.js";
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { instructionSetupUnchangedSinceRun } from "./instruction-setup-digest.js";
 import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
@@ -647,6 +648,17 @@ export async function deliverReconciledExecutions(
           task.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'
             = ${String(task.conversationSessionGeneration)}` : undefined,
         ));
+        // A permanent instruction setup error must not be re-armed by recovery
+        // until the agent's setup changes. Keep the continuation pending so a
+        // later pass can deliver it after the repair.
+        if (retried && await instructionSetupUnchangedSinceRun(db, {
+          companyId: action.companyId,
+          agentId: action.returnOwnerAgentId,
+          run: retried,
+        })) {
+          seenAgents.add(action.returnOwnerAgentId);
+          continue;
+        }
         // Revalidate a previously recorded automatic continuation as well.
         // A separate operator reconciliation has its own authority.
         if (retried && await refuseCapRetry(db, retried, action.id)) {
