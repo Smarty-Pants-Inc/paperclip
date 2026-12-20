@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents,
+import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -14,6 +14,7 @@ import { admitPersonStop, answerPersonStop, deliverOwnedPersonStops } from "../s
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { AGENT_LIFECYCLE_STOP_REASON } from "../services/governance-pause-stop.js";
 import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
+import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
 describe("a manual Pause during a person's Stop", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
@@ -119,6 +120,11 @@ describe("a manual Pause during a person's Stop", () => {
           resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(terminal)}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
         await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.original.id));
         await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+        const [environment] = await db.insert(environments).values({ name: `env-${f.runId}`, driver: "sandbox" }).returning();
+        const lease = { id: randomUUID(), heartbeatRunId: f.runId, companyId: f.companyId, provider: "sandbox-test", providerLeaseId: randomUUID() };
+        await db.insert(environmentLeases).values({ ...lease, environmentId: environment!.id, issueId: f.issueId,
+          leasePolicy: "reuse_by_environment", status: "released", releasedAt: new Date(), cleanupStatus: "success",
+          metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
         if (scenario === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.opening));
         if (scenario === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId));
         if (scenario === "closed") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, f.issueId));
@@ -127,6 +133,8 @@ describe("a manual Pause during a person's Stop", () => {
         await release();
         await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
         await work.process(f.agentId);
+        const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
+        expect(await state()).toBe("paused");
         const owed = scenario === "opening" || scenario === "steer";
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
@@ -134,6 +142,7 @@ describe("a manual Pause during a person's Stop", () => {
           payload: { executionWait: { trigger: "pause_lifted" } } }] : []);
         await lifecycle.resumeAgent(f.agentId);
         await work.process(f.agentId);
+        expect(await state()).toBe("ready");
         const heartbeat = heartbeatService(db);
         for (let pass = 0; pass < 2; pass++) {
           await release();
