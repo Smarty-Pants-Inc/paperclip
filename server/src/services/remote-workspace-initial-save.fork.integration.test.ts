@@ -15,13 +15,17 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import { agents, agentTaskSessions, agentWakeupRequests, closeCheckpointDb, companies, createDb, environmentLeases,
   environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
   projects, projectWorkspaces, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
-import type { Environment, EnvironmentLease } from "@paperclipai/shared";
+import { buildProjectMentionHref, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
+import { toExecutionWorkspace } from "./execution-workspaces.js";
+import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
+import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { requestTaskRetry } from "./task-retry.js";
 import { resolveRemoteWorkspaceSource } from "./heartbeat/remote-workspace-source.js";
 import { loadNativeRunnerCheckpoint, registerNativeRunnerCheckpoint } from "./native-runtime/native-runner-checkpoint.js";
 import { nativeWorkspaceExportPendingForLease, nativeWorkspaceExportPendingForResource } from "./native-runtime/native-workspace-finalization-state.js";
@@ -43,7 +47,7 @@ const git = async (cwd: string, ...args: string[]) => (await exec("git", args, {
 } })).stdout.trim();
 
 async function origins(directory: string) {
-  const paths = ["main", "one", "two"].map(name => path.join(directory, name));
+  const paths = ["main", "one", "two", "later"].map(name => path.join(directory, name));
   for (const repo of paths) {
     await fs.mkdir(repo);
     await git(repo, "init", "--initial-branch=main");
@@ -178,7 +182,7 @@ describe("first save of a new repository workspace", () => {
       provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
     const lease = row! as EnvironmentLease;
     const target = sandbox(await fs.mkdtemp(path.join(directory, "worker-")), lease);
-    const urls = network ? source.urls : source.paths;
+    const urls = (network ? source.urls : source.paths).slice(0, 3);
     const repositories = urls.slice(1).map(repoUrl => {
       const id = randomUUID();
       const relativePath = `.paperclip-repositories/${managedProjectCheckoutName({ id, repoUrl, repoRef: "main" })}`;
@@ -521,7 +525,8 @@ describe("first save of a new repository workspace", () => {
     try { expect(await git(saved.root, "rev-parse", "HEAD")).toBe(moved); } finally { await saved.cleanup(); }
   }, 120_000);
 
-  it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch"] as const)(
+  it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
+    "authorized addition", "retry missing"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
@@ -565,7 +570,7 @@ describe("first save of a new repository workspace", () => {
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     }
     for (const repo of source.paths) {
-      if (scenario === "missing") {
+      if (scenario === "missing" || scenario === "retry missing") {
         // Fresh unrelated history at the same URL. The listener remains live and can still clone main.
         await fs.rename(repo, `${repo}-old`);
         await fs.mkdir(repo);
@@ -581,13 +586,36 @@ describe("first save of a new repository workspace", () => {
       provider: "boat", providerLeaseId: `test-${runId}`, status: "active" }).returning();
     const lease = row! as EnvironmentLease;
     const target = sandbox(await fs.mkdtemp(path.join(directory, "replacement-")), lease);
-    const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, companyId, issueId, agentId, environmentId, runId,
-      projectId: input.workspace.projectId, projectWorkspaceId: input.workspace.projectWorkspaceId, existingWorkspaceId: input.workspace.id,
-      source: readRemoteWorkspaceAuthority(input.workspace.metadata)!.source });
+    const binding = { companyId, issueId, agentId, projectId: input.workspace.projectId,
+      projectWorkspaceId: input.workspace.projectWorkspaceId };
+    let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
+    if (scenario === "authorized addition") {
+      const [project] = await db.insert(projects).values({ companyId, name: "Later" }).returning();
+      await db.insert(projectWorkspaces).values({ companyId, projectId: project!.id, name: "Later",
+        sourceType: "git_repo", repoUrl: source.urls[3]!, defaultRef: "main" });
+      await db.insert(issueComments).values({ companyId, issueId, authorUserId: "board",
+        body: `Also use [@Later](${buildProjectMentionHref(project!.id)}).` });
+      const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId, responsibleUserId: null,
+        existingWorkspace: toExecutionWorkspace(await read()) });
+      if (resolved.authority !== "remote") throw new Error("Expected retained remote task copies");
+      requested = resolved.source;
+      expect(requested.repositories?.map(r => r.repoUrl)).toEqual([...repositories.map(r => r.repoUrl), source.urls[3]]);
+      const recipe = initialRecipe(await read())!;
+      // An addition cannot stand in for a missing or repointed original, even at the old count.
+      const [original, ...rest] = requested.repositories!;
+      for (const invalid of [rest, [{ ...original!, repoUrl: source.urls[3]! }, ...rest],
+        [{ ...original!, id: randomUUID() }, ...rest], [{ ...original!, relativePath: rest[1]!.relativePath }, ...rest]]) {
+        expect(() => pinnedInitialSource(recipe, { ...requested, repositories: invalid }, [provisionCommand],
+          input.workspace.projectWorkspaceId)).toThrow("remote_workspace_initial_source_unavailable");
+      }
+    }
+    const workspace = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId,
+      existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand });
     const restore = recover();
-    if (scenario === "detached" || scenario === "configured branches") {
+    const succeeds = scenario === "detached" || scenario === "configured branches" || scenario === "authorized addition";
+    if (succeeds) {
       const { remoteRoot, reference, workspace: restored } = await restore;
       // The replacement's blocking copy must already be committed before dispatch.
       expect(reference.snapshotId).toEqual(expect.any(String));
@@ -599,6 +627,11 @@ describe("first save of a new repository workspace", () => {
       try {
         expect(await heads(saved.root)).toEqual(before);
         expect(await branches(saved.root)).toEqual(originalBranches);
+        if (scenario === "authorized addition") {
+          const added = requested.repositories!.at(-1)!;
+          const head = await git(source.paths[3]!, "rev-parse", "HEAD");
+          for (const root of [remoteRoot, saved.root]) expect(await git(path.join(root, added.relativePath), "rev-parse", "HEAD")).toBe(head);
+        }
       } finally { await saved.cleanup(); }
       expect(await initialSaveDispatch(db, restored, runId, "native", async () => {
         throw new Error("replacement already has its initial save");
@@ -610,7 +643,7 @@ describe("first save of a new repository workspace", () => {
       const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
       expect.soft(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
-      if (scenario === "missing") {
+      if (scenario === "missing" || scenario === "retry missing") {
         await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
       } else {
         await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: await read(), runId, lease, target,
@@ -624,7 +657,7 @@ describe("first save of a new repository workspace", () => {
     const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(notes.filter(note => note.authorType === "system" && note.body.includes("edits were not saved"))).toHaveLength(1);
     const stopped = notes.filter(note => note.authorType === "system" && note.body.includes("Recovery stopped"));
-    if (scenario === "detached" || scenario === "configured branches") {
+    if (succeeds) {
       expect(stopped).toHaveLength(0);
     } else {
       expect(stopped).toHaveLength(1);
@@ -633,14 +666,65 @@ describe("first save of a new repository workspace", () => {
       expect(body).toContain(before[index]!.slice(0, 12));
       expect(body).not.toContain(before[index]!);
       expect(body).toContain(index ? "additional checkout 1" : "primary checkout");
-      expect(body).toMatch(scenario === "missing" ? /unavailable/ : /provisioning moved/);
+      expect(body).toMatch(scenario.endsWith("missing") ? /unavailable/ : /provisioning moved/);
       expect(body).toContain("current source");
       // A moved checkout is moved again by the same recorded provisioning, so the notice offers no retry.
-      if (scenario !== "missing") {
+      if (!scenario.endsWith("missing")) {
         expect(body).not.toMatch(/Rerun without|and retry/);
         expect(body).toContain("a retry stops the same way");
       }
       expect(body).not.toMatch(/:\/\/|@/);
+    }
+    if (scenario === "retry missing") {
+      // Preparation failed before the replacement could record a remoteWorkspace profile.
+      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionStage: "preparing" })
+        .where(eq(heartbeatRuns.id, runId));
+      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+        executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+          { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
+      const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
+        idempotencyKey: randomUUID() });
+      expect(receipt.accepted).toBe(true);
+      const [retry] = await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId,
+        nativeIssueId: issueId, runtimeMode: "native", status: "running",
+        contextSnapshot: { issueId, previousRunId: runId, taskRetryRequestId: receipt.requestId } }).returning();
+      await db.update(agentWakeupRequests).set({ status: "coalesced", runId: retry!.id })
+        .where(eq(agentWakeupRequests.id, receipt.requestId!));
+      const readiness = await readFreshWorkspaceReadiness(db, retry!);
+      expect(readiness).not.toBeNull();
+      const selected = await verifyRetryWorkspace(db, undefined, retry!, issueId, null, readiness!);
+      const fresh = selected.mode === "fresh_isolated_workspace";
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId: retry!.id, responsibleUserId: null,
+        existingWorkspace: fresh ? null : toExecutionWorkspace(await read()), branchMode: "create", branchName: "task-branch" });
+      if (resolved.authority !== "remote") throw new Error("Expected remote retry");
+      const [retryLease] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: retry!.id,
+        issueId, provider: "boat", providerLeaseId: `test-${retry!.id}`, status: "active" }).returning();
+      const nextLease = retryLease! as EnvironmentLease;
+      const nextTarget = sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease);
+      const retryPrepare = async () => {
+        const reserved = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId: retry!.id,
+          existingWorkspaceId: fresh ? null : workspace.id, source: resolved.source,
+          ...(fresh ? { fresh: { attemptId: selected.retryIntentId, previousWorkspaceId: task!.executionWorkspaceId,
+            expectedBindingRevision: task!.workspaceBindingRevision }, recoverySourceRunIds: [runId] } : {}) });
+        return prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry!.id,
+          lease: nextLease, target: nextTarget, provisionCommand });
+      };
+      const outcome = await retryPrepare().then(async value => ({ heads: await heads(value.remoteRoot), original: before,
+        published: value.reference.snapshotId, strategy: selected.mode }), (error: Error) => error.message);
+      expect(outcome).toEqual("remote_workspace_initial_source_unavailable");
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionWorkspaceId).toBe(workspace.id);
+      // Once the same origins contain the original objects again, Retry must actually recover them.
+      for (const repo of source.paths) {
+        await fs.rename(repo, `${repo}-unrelated`);
+        await fs.rename(`${repo}-old`, repo);
+        await fs.writeFile(path.join(repo, "note"), randomUUID());
+        await git(repo, "commit", "-am", "advance without discarding the recorded object");
+      }
+      const recovered = await retryPrepare();
+      expect(recovered.reference.snapshotId).toEqual(expect.any(String));
+      expect(await heads(recovered.remoteRoot)).toEqual(before);
+      expect(await branches(recovered.remoteRoot)).toEqual(originalBranches);
     }
   }, 120_000);
 
