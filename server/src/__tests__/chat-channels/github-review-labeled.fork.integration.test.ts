@@ -9,6 +9,7 @@ import { registerChatDeliveryWork } from "../../services/chat-delivery-work.js";
 import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { registerGitHubReviewProjectionWork } from "../../services/chat-channels/github/review-projection-work.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
+import { chatHistoryActionBlocks } from "../helpers/chat-history-proof.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 import { createGitHubReviewHarness } from "./github-review-harness.js";
@@ -299,7 +300,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     expect(await status(check.id)).toMatchObject({ status: "cancelled", result: { code: "pull_closed" } });
   });
 
-  it.each(["succeeded", "interrupted"])("replaces a %s run on fast reopen before the worker cancels its check", async terminal => {
+  it.each(["succeeded", "interrupted"])("replaces the %s run on fast reopen before the worker cancels its check", async terminal => {
     // Hold the in-progress response through closure, then the old worker's terminal
     // check lookup through reopen. It will read the *open* pull on its way out.
     const running = Promise.withResolvers<void>(), lookup = Promise.withResolvers<void>();
@@ -365,11 +366,35 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       await submit(headA, replacement);
       await expect.poll(async () => (await checks()).find(row => row.providerActionId === `github-check:${reopened}`)?.result,
         { timeout: 15_000 }).toMatchObject({ code: "assessment_owns_check", reviewId: fresh.id });
-      expect((await checks()).find(row => row.providerActionId === `github-check:${labeled}`)).toMatchObject({ status: "cancelled" });
+      const old = (await checks()).find(row => row.providerActionId === `github-check:${labeled}`)!;
+      expect(old.status).toBe("cancelled");
+      expect(await chatHistoryActionBlocks(db, old.id)).toBe(false);
       expect(new Set(writes.map(write => write.external_id)).size).toBe(1);
       expect(writes.some(write => write.conclusion === "action_required")).toBe(false);
-      expect(writes.at(-1)).toMatchObject({ id: writes[0].id, status: "in_progress" });
+      expect(writes.at(-1)).toMatchObject({ id: writes[0].id, status: "completed", conclusion: "success" });
     });
+  });
+
+  it("replaces a retryable check on a later label only when the local wake's run has ended", async () => {
+    const { f, pull, webhook, outcome, checks, reviews } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    const label = (id: string) => webhook("labeled", id, "native-sample");
+    const first = randomUUID(), second = randomUUID(), third = randomUUID();
+    expect(await outcome((await label(first)).status, first))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+    const [check] = await checks();
+    const [review] = await reviews();
+    await db.update(chatActions).set({ status: "failed", result: { code: "check_publication_failed", attempts: 1,
+      retryable: true, retryAt: new Date(Date.now() + 60_000).toISOString() } }).where(eq(chatActions.id, check.id));
+    expect(await outcome((await label(second)).status, second))
+      .toEqual({ status: 200, admitted: 0, reviews: 1, wakes: 1, checks: 1, filtered: ["review_already_pending"] });
+    // The run ended before begin_review, so only the delivery's comment identifies it.
+    await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "failed",
+      contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: review.issueId,
+        provider: "github", providerMessageId: `pr-event:${first}` }) });
+    expect(await outcome((await label(third)).status, third))
+      .toEqual({ status: 202, admitted: 1, reviews: 2, wakes: 2, checks: 2, filtered: ["review_already_pending"] });
+    expect((await checks()).find(row => row.id === check.id)).toMatchObject({ status: "cancelled" });
   });
 
   it.each(["succeeded", "running"])("ignores another company's %s run when deciding whether to resume a cancelled check", async status => {
