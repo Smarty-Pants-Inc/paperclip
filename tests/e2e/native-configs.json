@@ -13,8 +13,7 @@
     },
     {
       "config": "playwright-fold-under-reader.config.ts",
-      "mode": "strict",
-      "native": true
+      "mode": "strict"
     },
     {
       "config": "playwright-admin-sets-primary.config.ts",
