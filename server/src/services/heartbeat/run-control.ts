@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
@@ -2656,7 +2656,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });
             return null;
           }
-          if (firstPass && await keepQueuedRunForCompanyPause(db, runId, reason, stop)) return null;
+          if (firstPass && await keepQueuedRunForPause(db, runId, reason, stop)) return null;
           const [before] = firstPass ? await db.select({ runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
             controllerBootId: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
           // A run's status alone is no proof of its Stop: only an error after
