@@ -226,7 +226,8 @@ describe("a person's message saved behind a blocked task's refused waiter", () =
       ne(heartbeatRuns.id, seeded.runId), ne(heartbeatRuns.id, seeded.ownerRunId)));
     const carried = (row: typeof heartbeatRuns.$inferSelect) => {
       const snapshot = row.contextSnapshot as Record<string, unknown> | null;
-      return [...new Set([...((snapshot?.wakeCommentIds as string[] | undefined) ?? []), snapshot?.wakeCommentId])].filter(Boolean);
+      return [...new Set([...((snapshot?.wakeCommentIds as string[] | undefined) ?? []), snapshot?.wakeCommentId])]
+        .filter((id): id is string => typeof id === "string");
     };
     const carrying = others.filter(row => ids.some(id => carried(row).includes(id)));
     const pending = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, seeded.companyId),
