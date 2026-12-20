@@ -45,7 +45,8 @@ export interface NativeRunnerExecutionDriverInput {
   runnerCaBundlePath?: string | null;
   acquireSshRunnerIngress?: Parameters<typeof resolvePaperclipRunnerTransport>[0]["acquireSshRunnerIngress"];
   sshRunnerRemotePort?: number | null;
-  prepareRemote?: (mode: RemoteRunnerTransportMode) => Promise<void>;
+  /** Only opt in when BOTH the staged files and the ingress are isolated to this run. */
+  prepareRemote?: ((mode: RemoteRunnerTransportMode) => Promise<void>) & { scope?: "shared" | "scoped" };
   mapCaBundle?: (sourcePath: string) => string | Promise<string>;
   processStarted?: Promise<void>;
   processIdentityReady?: Promise<void>;
@@ -217,14 +218,38 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
       const effectiveCheckpoint = attachmentContext?.checkpoint ?? input.checkpoint;
       // A held Runner's registration timing (fork) wins; otherwise the attached run's own trace.
       const timing = registrationTiming(input, attachmentIdentity, effectiveTrace);
-      await timing.measure("runner.checkpoint.register", async () => {
-        await input.beforeConnect?.(attachmentIdentity, authority);
+      // Claim this run's prefetch before any await. Until registration succeeds,
+      // the attempt owns cleanup even if beforeConnect or staging refuses it.
+      let ingress = prefetched?.runId === effectiveRunId ? prefetched.transport : undefined;
+      if (ingress) prefetched = undefined;
+      const failRegistration = async (error: unknown): Promise<never> => {
+        const acquired = await ingress?.catch(() => undefined);
+        if (acquired?.mode === "provider_ingress" || acquired?.mode === "ssh_tunnel") {
+          try { await acquired.ingress.close(); }
+          catch { logger.warn({ runId: effectiveRunId, mode: acquired.mode }, "failed to close runner ingress after registration failure"); }
+        }
+        throw error;
+      };
+      const registerCheckpoint = async () => timing.measure("runner.checkpoint.register", async () => {
         if (input.controllerPersistence && input.binding.issueId) {
           await nativeRunnerCheckpointRegistration({ ...input.controllerPersistence,
             binding: { companyId: input.binding.companyId, issueId: input.binding.issueId, runId: input.binding.runId },
           })(authority, attachmentIdentity);
         }
       }, { parentName: "runner.session.startup" });
+      let requiredMode: RemoteRunnerTransportMode | null;
+      let overlapListenWs: boolean;
+      try {
+        await input.beforeConnect?.(attachmentIdentity, authority);
+        requiredMode = input.target.kind === "remote" && input.prepareRemote
+          ? resolveRemoteRunnerTransportMode({ target: input.target,
+              runnerIngressAuthorized: input.runnerIngressAuthorized === true, runnerPublicUrl: input.runnerPublicUrl })
+          : null;
+        overlapListenWs = requiredMode === "listen_ws" && input.prepareRemote?.scope === "scoped";
+        if (!overlapListenWs) await registerCheckpoint();
+      } catch (error) {
+        return failRegistration(error);
+      }
       const persistence = input.controllerPersistence;
       const ownerRunId = attachmentIdentity?.runId ?? input.binding.runId;
       // Close stops the Runner only after the journal writer's exact owner has
@@ -274,12 +299,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             };
           }
 
-          if (!input.prepareRemote) throw new Error("runner_remote_preparation_unavailable");
-          const requiredMode = resolveRemoteRunnerTransportMode({
-            target: input.target,
-            runnerIngressAuthorized: input.runnerIngressAuthorized === true,
-            runnerPublicUrl: input.runnerPublicUrl,
-          });
+          if (!input.prepareRemote || !requiredMode) throw new Error("runner_remote_preparation_unavailable");
           let transport: PaperclipRunnerTransport;
           if (requiredMode === "dial_wss") {
             // Validate eligibility before staging any artifact.
@@ -292,23 +312,27 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
               () => input.prepareRemote!(requiredMode),
             );
           } else {
-            await timing.measure(
-              "runner.artifact.prepare",
-              () => input.prepareRemote!(requiredMode),
-            );
-            // The endpoint is acquired after staging and before run.attach; a warm attach requested it at its start.
-            if (requiredMode === "listen_ws_loopback" && activeSshRemotePort === null && input.process?.adoptExistingRunner) {
-              const state = await input.process.readRunnerState?.();
-              const savedPort = parseLoopbackListenerPort(state?.listenerAddress);
-              if (savedPort === null) {
-                throw new Error("runner_ingress_unavailable: adopted SSH runner listener port is unavailable");
+            const prepareAndAcquireIngress = async () => {
+              await timing.measure("runner.artifact.prepare", () => input.prepareRemote!(requiredMode));
+              if (requiredMode === "listen_ws_loopback" && activeSshRemotePort === null && input.process?.adoptExistingRunner) {
+                const state = await input.process.readRunnerState?.();
+                const savedPort = parseLoopbackListenerPort(state?.listenerAddress);
+                if (savedPort === null) {
+                  throw new Error("runner_ingress_unavailable: adopted SSH runner listener port is unavailable");
+                }
+                activeSshRemotePort = savedPort;
               }
-              activeSshRemotePort = savedPort;
+              return ingress ??= acquireIngress(timing, effectiveRunId,
+                requiredMode === "listen_ws_loopback" ? activeSshRemotePort : undefined);
+            };
+            if (overlapListenWs) {
+              const [checkpoint, prepared] = await Promise.allSettled([registerCheckpoint(), prepareAndAcquireIngress()]);
+              if (checkpoint.status === "rejected") throw checkpoint.reason;
+              if (prepared.status === "rejected") throw prepared.reason;
+              transport = prepared.value;
+            } else {
+              transport = await prepareAndAcquireIngress();
             }
-            const runId = effectiveRunId;
-            const early = prefetched?.runId === runId ? prefetched.transport : undefined; prefetched = undefined;
-            transport = await (early ?? acquireIngress(timing, runId,
-              requiredMode === "listen_ws_loopback" ? activeSshRemotePort : undefined));
           }
 
           const selectedAtMs = Date.now();
@@ -367,7 +391,6 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             throw new Error("runner_transport_mode_changed_after_dispatch");
           }
           if (!input.processStarted) {
-            await transport.ingress.close();
             throw new Error("runner_process_start_barrier_unavailable");
           }
           const ingressTransport = transport;
@@ -449,7 +472,7 @@ export function createNativeRunnerExecutionDriver(input: NativeRunnerExecutionDr
             },
           };
         },
-      );
+      ).catch(failRegistration);
       return retireRunner ? Object.assign(registration, { retireRunner }) : registration;
     },
   };

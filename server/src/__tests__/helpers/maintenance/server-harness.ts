@@ -70,6 +70,8 @@ export interface MaintenanceRuntimeSecrets {
   PAPERCLIP_SECRETS_MASTER_KEY: string;
 }
 export interface MaintenanceServerOptions {
+  /** Opt into separate request and run-owner processes on the same test database. */
+  serverRole?: "api" | "controller";
   runtimeSecrets?: Readonly<MaintenanceRuntimeSecrets>;
   childEntry?: URL;
   childPreload?: URL;
@@ -183,6 +185,11 @@ export async function startMaintenanceServer(databaseUrl: string, options: Maint
         ...(configuration?.automaticBackups ? { PAPERCLIP_DB_BACKUP_IDLE_CHECKPOINT_ENABLED: configuration.automaticBackups.idleCheckpoint ? "1" : "0" } : {}),
         ...(configuration?.telemetryOrigin ? { PAPERCLIP_TELEMETRY_ENDPOINT: configuration.telemetryOrigin } : {}),
         ...(configuration?.otelOrigin ? { OTEL_EXPORTER_OTLP_ENDPOINT: configuration.otelOrigin, OTEL_EXPORTER_OTLP_PROTOCOL: "http/json" } : {}),
+        ...(options.serverRole ? {
+          PAPERCLIP_CROSS_PROCESS_WORK: "true", PAPERCLIP_SERVER_ROLE: options.serverRole,
+          // The protocol observer opens one direct backend connection per client.
+          PAPERCLIP_CROSS_PROCESS_DIRECT_DATABASE_ENDPOINTS: new URL(proxy.url).host,
+        } : {}),
         HEARTBEAT_SCHEDULER_ENABLED: String(options.enabled ?? true),
         PAPERCLIP_MAINTENANCE_FAKE_CLOCK: String(options.clock ?? false),
         ...(options.nativeHarnessBackupExpiration ? { PAPERCLIP_NATIVE_HARNESS_BACKUP_EXPIRATION_ENABLED: "true" } : {}),

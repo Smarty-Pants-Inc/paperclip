@@ -1,10 +1,15 @@
 import { posix } from "node:path";
 import { and, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
+import { environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunnerCheckpoints, nativeRunResults, type Db } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { captureLegacyDurablePrpCheckpoint, parseNativeExecutionInput, type DurablePrpCheckpoint, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { notifyNativeFinalizationWork } from "../native-finalization-notifications.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
+import { settleNativeTerminalWake } from "./native-run-projection.js";
+import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
+import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
+import { handBackRefusedWaiterMessages } from "./refused-waiter-handback.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -223,6 +228,70 @@ export async function deferNativeControllerRecovery(db: Db, input: {
   if (timedOut) throw timedOut;
 }
 
+
+/** Result keys of a recorded Stop or cancellation, pending or settled (the same keys a retired Runner's attach launch
+ * reads before it goes on). */
+const RECORDED_STOP_RESULT_KEYS = ["personStop", "personStopHeld", "cancellation", "startupCancellation",
+  "nativeCancellation", "executionCancellation", "stoppedWhileWaitingForOwner"] as const;
+
+/**
+ * A run that waits on a named warm owner, past the hand-over bound, whose task refuses its resume claim (the task is
+ * not open, or held by another run). Only a claimed run reaches the bound in the executor, so a refused waiter ended
+ * nowhere: it stayed running and kept the task's execution lock for as long as the task refused it. It ends here as a
+ * claimed one ends at the bound: before any provider turn, the task keeping its session, the lock released.
+ * Written under the claim's row locks (task, coordinator, run); returns the ended run, or null when it does not apply.
+ */
+export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], input: {
+  run: typeof heartbeatRuns.$inferSelect; coordinator: typeof nativeRunFinalizations.$inferSelect; now: Date;
+}): Promise<typeof heartbeatRuns.$inferSelect | null> {
+  const { run, coordinator, now } = input;
+  const wait = record(record(coordinator.failureDetail).waitingForOwner);
+  const since = typeof wait.since === "string" ? Date.parse(wait.since) : Number.NaN;
+  if (run.status !== "running" || coordinator.phase !== "retryable_failure" || coordinator.resultId
+    || coordinator.failureCode !== NATIVE_RETAINED_OWNER_WAIT || typeof wait.runId !== "string"
+    || typeof wait.controllerBootId !== "string" || !Number.isFinite(since)) return null;
+  // A Stop or cancellation recorded on the locked run, pending or settled, is left to settle its own way: run control
+  // commits a person's Stop fence before it dispatches the cancellation, and an end here in that gap would take the
+  // run from the Stop and release the task's saved wakes.
+  if (hasPendingNativeRunStop(run) || RECORDED_STOP_RESULT_KEYS.some(key => record(run.resultJson)[key] != null)) return null;
+  const waitedMs = now.getTime() - since;
+  if (waitedMs < WARM_OWNER_HANDOVER_TIMEOUT_MS) return null;
+  // Only a waiter that holds no session of its own ends here: no provider work, no turn the provider accepted or
+  // completed, no result and no checkpoint authority of its own.
+  const [authority] = await tx.select({ runId: nativeRunnerCheckpoints.runId }).from(nativeRunnerCheckpoints)
+    .where(and(eq(nativeRunnerCheckpoints.companyId, run.companyId), eq(nativeRunnerCheckpoints.runId, run.id))).limit(1);
+  const [result] = await tx.select({ id: nativeRunResults.id }).from(nativeRunResults)
+    .where(and(eq(nativeRunResults.companyId, run.companyId), eq(nativeRunResults.runId, run.id))).limit(1);
+  const [turn] = await tx.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, run.companyId), eq(heartbeatRunEvents.runId, run.id),
+    inArray(heartbeatRunEvents.eventType, ["turn.accepted", "turn.completed"]))).limit(1);
+  if (authority || result || turn || (await nativeSessionProviderEvidence(tx as unknown as Db, [run.id])).size) return null;
+  const timeout = await endOwnerWaitAtBound(tx, { companyId: run.companyId, agentId: run.agentId, issueId: coordinator.issueId,
+    runId: run.id, waitingForOwner: { runId: wait.runId, controllerBootId: wait.controllerBootId }, run,
+    waitingSince: wait.since as string, waitedMs, now });
+  const [ended] = await tx.update(heartbeatRuns).set({ status: "failed", finishedAt: now, errorCode: timeout.code,
+    error: timeout.message, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now })
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.status, "running")))
+    .returning();
+  if (!ended) throw new Error("native_refused_owner_wait_run_changed");
+  // It decided nothing for the task: the saved-receipt worker reads this mark and hands on what waited behind it.
+  await tx.update(nativeRunFinalizations).set({
+    failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb`,
+  }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
+  // A person's messages that started it (its own claimed wake, and wakes merged into it) were never sent: hand them
+  // back once, in order, before that claim settles.
+  await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
+  // Its own claimed wake ends with it, as a run's end settles it.
+  await settleNativeTerminalWake(tx as unknown as Db, ended);
+  await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
+    .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.executionRunId, run.id)));
+  await tx.update(issues).set({ checkoutRunId: null, updatedAt: now })
+    .where(and(eq(issues.id, coordinator.issueId), eq(issues.companyId, run.companyId), eq(issues.checkoutRunId, run.id)));
+  // What waited behind it (a person's saved message) is the task's next turn: hint each saved wake, as an obsolete
+  // stall notification's end does, so none waits for a status change that may never wake the assignee.
+  await notifyDeferredWakesForIssue(tx, { companyId: run.companyId, issueId: coordinator.issueId });
+  return ended;
+}
 
 /**
  * Ends a run's wait on a warm owner that did not hand its session over within the bound: the run ends before any

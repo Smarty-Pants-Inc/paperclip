@@ -120,6 +120,20 @@ async function recordedDependencyBlock(tx: Db, issue: BlockedTask, block: NonNul
     Array.isArray(decision.blockedByIssueIds) && decision.blockedByIssueIds.length > 0 ? block.id : null;
 }
 
+/** The caller holds the issue lock. Open prerequisites alone do not prove
+ * that dependencies still own the block on a saved answer. */
+export async function hasCurrentDependencyBlock(tx: Db, companyId: string, issueId: string) {
+  const block = await latestBlock(tx, companyId, issueId);
+  if (!block) return false;
+  const [issue] = await tx.select({ id: issues.id, companyId: issues.companyId, status: issues.status,
+    assigneeAgentId: issues.assigneeAgentId, conversationAgentId: issues.conversationAgentId,
+    blockedTransitionAt: issues.blockedTransitionAt, lastStatusDecisionId: issues.lastStatusDecisionId,
+    unblockDescriptor: issues.unblockDescriptor }).from(issues).where(and(
+    eq(issues.companyId, companyId), eq(issues.id, issueId), eq(issues.status, "blocked"),
+  ));
+  return Boolean(issue && await recordedDependencyBlock(tx, issue, block));
+}
+
 /** A board decision can reassert a block without writing issue.updated, and a
  * route can publish it after commit. Retire just the old authority under the
  * task lock; the age of the block and later dependency decisions are untouched. */

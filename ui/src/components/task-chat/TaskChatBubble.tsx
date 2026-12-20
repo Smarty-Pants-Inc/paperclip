@@ -16,7 +16,7 @@ import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
 import { paperclipHumanAvatarUrl } from "@/lib/issue-chat-human-author";
-import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { useEmailComment } from "@/components/EmailMessageCard";
 import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -79,6 +79,7 @@ interface TaskChatBubbleProps {
   attachedTurn?: ReactNode;
   /** New-runner Worked header, rendered above the durable final response. */
   beforeTurn?: ReactNode;
+  afterBody?: ReactNode;
   /** The durable runner turn already owns the shared agent identity row. */
   hideAgentIdentity?: boolean;
   /**
@@ -184,8 +185,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
-  const questions = item.questionReceipt && questionSetForInteraction(item.questionReceipt);
-  const response = item.questionReceipt && questions && questionResponseForInteraction(item.questionReceipt, questions);
+  const receipt = item.questionReceipt;
+  const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
+  const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
@@ -236,6 +238,7 @@ function TaskChatBubbleContent({
   queuedLabel = "Queued",
   attachedTurn,
   beforeTurn,
+  afterBody,
   hideAgentIdentity = false,
   actions,
   footer,
@@ -512,8 +515,9 @@ function TaskChatBubbleContent({
           </ul>
         </div>
       ) : null}
-      {footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
-      {footer !== undefined ? null : item.optimistic ? (
+      {afterBody && <div className="self-stretch">{afterBody}</div>}
+      {!item.hasContinuation && footer === undefined && coordinator && recordedTimestamp && attachedTurn ? <span className="px-1 text-(length:--text-micro) text-muted-foreground"><CoordinatorRelativeTime value={recordedTimestamp} /></span> : null}
+      {footer !== undefined || (item.hasContinuation && !attachedTurn) ? null : item.optimistic ? (
         <span className="flex items-center gap-1 px-1 text-(length:--text-micro) text-muted-foreground">
           <span>{queuedLabelFor?.(item) ?? (item.optimistic === "queued" ? queuedLabel : "Sending…")}</span>
           {item.optimistic === "queued" ? queuedAction : null}
