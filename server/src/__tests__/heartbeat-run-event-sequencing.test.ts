@@ -67,10 +67,8 @@ describe("P6-11..13 / P6-17 canonical event allocator", () => {
       installDatabaseResponseCapture(db, { heartbeatRunEvents }, capture);
       try { expect((await append(5002)).highestContiguousSourceSeq).toBe(5000); }
       finally { capture.flush(); }
-      // The append's own SQL statements read the run's events too; count their responses with the selects.
       const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
-        && (event.table === "heartbeat_run_events" || event.table === "other")
-        && (event.operation === "select" || event.operation === "execute"));
+        && event.table === "heartbeat_run_events" && (event.operation === "select" || event.operation === "execute"));
       expect(reads.reduce((sum, event) => sum + Number(event.calls), 0)).toBeGreaterThan(0);
       expect(reads.reduce((sum, event) => sum + Number(event.rows), 0)).toBeLessThan(16);
       expect(reads.reduce((sum, event) => sum + Number(event.responseValueBytes), 0)).toBeLessThan(2048);

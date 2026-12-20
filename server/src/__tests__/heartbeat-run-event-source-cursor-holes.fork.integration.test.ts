@@ -5,6 +5,7 @@ import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues 
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createFullDatabaseResponseCapture, installDatabaseResponseCapture } from "./helpers/full-database-response-capture.js";
 
 // The source cursor of a native event stream with holes: the acknowledgement of each append is exactly what is
 // stored from source sequence 1, whatever order the holes fill in, whoever wrote the events below the cursor.
@@ -174,5 +175,36 @@ describeEmbeddedPostgres("native source cursors through holes", () => {
     expect(replayed.map(receipt => [receipt.disposition, receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]))
       .toEqual([["duplicate", 3, 3], ["duplicate", 2, 3]]);
     expect((await appendHeartbeatRunEvent(db, nativeEvent(runId, 4))).highestContiguousSourceSeq).toBe(4);
+  });
+
+  it("reads the run's events once, in the append's own statement, for a new event after a gap on a long run", async () => {
+    // Beside the canonical allocator's response budget: the same long history with a hole, measured per statement.
+    const runId = await makeRun();
+    for (let batch = 0; batch < 10; batch += 1) {
+      await db.insert(heartbeatRunEvents).values(Array.from({ length: 500 }, (_, index) => {
+        const seq = batch * 500 + index + 1;
+        return { companyId, agentId, runId, seq, eventType: "item.delta", sourceInstanceId: "native-writer",
+          sourceSeq: seq, sourceEventId: `seed:${seq}` };
+      }));
+    }
+    await db.update(heartbeatRuns).set({ nextEventSeq: 5001, nativeSourceCursors: { "native-writer": 5000 } }).where(ownRun(runId));
+    const measured = createDb(temporary!.connectionString, { maxConnections: 1 });
+    const entries: Array<Record<string, unknown>> = [], now = Date.now();
+    const capture = createFullDatabaseResponseCapture({ start: now - 100, end: now + 59_000 }, entry => entries.push(entry));
+    installDatabaseResponseCapture(measured, { heartbeatRunEvents, heartbeatRuns }, capture);
+    try {
+      expect((await appendHeartbeatRunEvent(measured, nativeEvent(runId, 5002))).highestContiguousSourceSeq).toBe(5000);
+    } finally {
+      capture.flush();
+      await measured.$client.end({ timeout: 1 });
+    }
+    const responses = entries.filter(entry => entry.event === "paperclip.test_db_response_capture.entry.v1");
+    const total = (table: string, field: string) => responses.filter(entry => entry.table === table)
+      .reduce((sum, entry) => sum + Number(entry[field]), 0);
+    // Three statements, each once: the in-order statement, which finds the gap and writes nothing; the lock read of the
+    // run row; then the append, the one statement that reads the run's events, which returns the one event it wrote.
+    expect(responses.map(entry => [entry.table, entry.operation, Number(entry.calls), Number(entry.rows)]).sort())
+      .toEqual([["heartbeat_run_events", "execute", 1, 1], ["heartbeat_runs", "execute", 1, 1], ["other", "execute", 1, 0]]);
+    expect(total("heartbeat_run_events", "responseValueBytes")).toBeLessThan(2048);
   });
 });
