@@ -67,17 +67,29 @@ const support = await getEmbeddedPostgresTestSupport();
 
   async function measure(run: () => Promise<unknown>) {
     const before = meter.read();
+    // The request fence wraps unsafe, but the driver can send BEGIN on its original client.
+    const begin = /^\s*begin\b/i;
+    const options = db.$client.options;
+    const previousDebug = options.debug;
+    let driverBegins = 0;
+    options.debug = (...args) => {
+      if (begin.test(args[1])) driverBegins++;
+      if (typeof previousDebug === "function") previousDebug(...args);
+    };
     meter.startLog();
     let log: MeteredStatement[] = [];
     try {
       await run();
     } finally {
+      options.debug = previousDebug;
       log = meter.stopLog();
     }
     const after = meter.read();
+    // The measured transaction waits for BEGIN before issuing its first parallel wave.
+    const missingBegins = Math.max(0, driverBegins - log.filter(entry => begin.test(entry.sql)).length);
     return {
-      statements: after.statements - before.statements,
-      waits: after.waits - before.waits,
+      statements: after.statements - before.statements + missingBegins,
+      waits: after.waits - before.waits + missingBegins,
       transactions: after.transactions - before.transactions,
       log,
     };

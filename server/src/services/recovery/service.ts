@@ -300,21 +300,28 @@ const latestIssueRunStatement = preparedStatement((db: Db) =>
     .prepare("recovery_latest_issue_run"),
 );
 
+// A reviewer may be waiting on a different agent's workspace. Both query paths
+// need the same retry, runtime and finish evidence to select and verify the wait.
+const latestIssueRunForAgentColumns = {
+  id: heartbeatRuns.id,
+  agentId: heartbeatRuns.agentId,
+  status: heartbeatRuns.status,
+  error: heartbeatRuns.error,
+  errorCode: heartbeatRuns.errorCode,
+  contextSnapshot: recoveryRunContextColumn,
+  rowVersion: recoveryRunVersionColumn,
+  runtimeMode: heartbeatRuns.runtimeMode,
+  scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+  livenessState: heartbeatRuns.livenessState,
+  resultJson: recoveryRunResultColumn,
+  startedAt: heartbeatRuns.startedAt,
+  finishedAt: heartbeatRuns.finishedAt,
+  createdAt: heartbeatRuns.createdAt,
+};
+
 const latestIssueRunForAgentStatement = preparedStatement((db: Db) =>
   db
-    .select({
-      id: heartbeatRuns.id,
-      agentId: heartbeatRuns.agentId,
-      status: heartbeatRuns.status,
-      error: heartbeatRuns.error,
-      errorCode: heartbeatRuns.errorCode,
-      contextSnapshot: recoveryRunContextColumn,
-      rowVersion: recoveryRunVersionColumn,
-      livenessState: heartbeatRuns.livenessState,
-      resultJson: recoveryRunResultColumn,
-      startedAt: heartbeatRuns.startedAt,
-      createdAt: heartbeatRuns.createdAt,
-    })
+    .select(latestIssueRunForAgentColumns)
     .from(heartbeatRuns)
     .where(
       and(
@@ -1475,22 +1482,7 @@ export function recoveryService(
         .then((rows) => rows[0] ?? null);
     }
     return db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        status: heartbeatRuns.status,
-        error: heartbeatRuns.error,
-        errorCode: heartbeatRuns.errorCode,
-        contextSnapshot: recoveryRunContextColumn,
-        rowVersion: recoveryRunVersionColumn,
-        runtimeMode: heartbeatRuns.runtimeMode,
-        scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-        livenessState: heartbeatRuns.livenessState,
-        resultJson: recoveryRunResultColumn,
-        startedAt: heartbeatRuns.startedAt,
-        finishedAt: heartbeatRuns.finishedAt,
-        createdAt: heartbeatRuns.createdAt,
-      })
+      .select(latestIssueRunForAgentColumns)
       .from(heartbeatRuns)
       .where(
         and(
@@ -1601,8 +1593,9 @@ export function recoveryService(
     parkedInput?: ReturnType<typeof pendingParkedInputCondition>,
     reader = db,
   ) {
-    if (supportsPreparedStatements(db)) {
-      const [row] = await hasActiveExecutionPathStatements(db, agentId ? "agent" : "any").execute(
+    // The ordinary statement cannot distinguish a parked receipt from a live wake.
+    if (!parkedInput && supportsPreparedStatements(reader)) {
+      const [row] = await hasActiveExecutionPathStatements(reader, agentId ? "agent" : "any").execute(
         agentId ? { companyId, issueId, agentId } : { companyId, issueId },
       );
       return Boolean(row?.active);

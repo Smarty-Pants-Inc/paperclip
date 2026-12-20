@@ -115,7 +115,9 @@ function makeOverlapMockDb(primaryDeferred: ReturnType<typeof deferred<unknown[]
             where: () => builder,
             orderBy: () => {
               primaryStarted = true;
-              return primaryDeferred.promise;
+              return Object.assign(primaryDeferred.promise, {
+                limit: (count: number) => primaryDeferred.promise.then((rows) => rows.slice(0, count)),
+              });
             },
           };
           return builder;
@@ -286,6 +288,7 @@ describe("runsForIssue selectedRunIds eager overlap and rejection safety", () =>
 
       primaryRow.resolve([{
         runId: RUN_ID_1,
+        ownRun: true,
         status: "succeeded",
         runtimeMode: "legacy",
         agentId: "00000000-0000-4000-8000-000000000099",

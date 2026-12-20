@@ -31,8 +31,20 @@ import {
 type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
 
+type ValidationInputs = {
+  wakeCommentIds: readonly string[];
+  storedSkillVersions: Record<string, string | null> | null;
+  savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
+};
+
+function validationKey(input: ValidationInputs) {
+  return JSON.stringify([input.wakeCommentIds, input.storedSkillVersions, input.savedShadowedSkills]);
+}
+
 export interface WarmPrepareSpeculation {
   readonly inputDigest: string;
+  readonly tryClaim: () => boolean;
+  readonly matchesScope: (db: Db, cache: WarmTurnPrepareCache, key: WarmTurnPrepareCacheKey, adapterType: string, inputs: ValidationInputs) => boolean;
   readonly lookupStartedAtMs: number;
   readonly consume: () => Promise<{
     lookup: WarmTurnPrepareCacheLookupResult;
@@ -68,6 +80,7 @@ export function startWarmPrepareSpeculation(params: {
   resolveObservability?: () => Promise<ResolvedAgentObservability | null>;
   requirePeekHit?: boolean;
 }): WarmPrepareSpeculation | null {
+  const validationInputs = validationKey(params);
   const peeked = params.warmCache.peekCandidate(params.key, params.inputDigest, {
     storedSkillVersions: params.storedSkillVersions,
     savedShadowedSkills: params.savedShadowedSkills,
@@ -92,7 +105,8 @@ export function startWarmPrepareSpeculation(params: {
   const prepareAi = params.prepareAiRuntime ?? prepareManagedAiRuntime;
   let aiRuntimeSettledPromise: Promise<PromiseSettledResult<ManagedAiRuntime>> | null = null;
   let aiRuntimePromise: Promise<ManagedAiRuntime> | null = null;
-  if (peeked && params.aiBinding) {
+  // A secret-bearing snapshot may be used only after checking its live versions and bindings.
+  if (peeked?.hasEmptySecretManifest && params.aiBinding) {
     const aiBinding = params.aiBinding;
     const rawAiPromise = params.time("configuration_ai_runtime", () =>
       prepareAi(params.db, {
@@ -133,6 +147,7 @@ export function startWarmPrepareSpeculation(params: {
     observabilityPromise.catch(() => {});
   }
 
+  let claimed = false;
   let disposed = false;
   let ownershipTransferred = false;
   const transferAiRuntimeOwnership = () => {
@@ -157,6 +172,15 @@ export function startWarmPrepareSpeculation(params: {
 
   return {
     inputDigest: params.inputDigest,
+    tryClaim: () => {
+      if (claimed || disposed || ownershipTransferred) return false;
+      claimed = true;
+      return true;
+    },
+    matchesScope: (db, cache, key, adapterType, inputs) => !disposed && !ownershipTransferred &&
+      db === params.db && cache === params.warmCache && adapterType === params.adapterType &&
+      key.companyId === params.key.companyId && key.agentId === params.key.agentId && key.issueId === params.key.issueId &&
+      validationInputs === validationKey(inputs),
     lookupStartedAtMs,
     transferAiRuntimeOwnership,
     dispose,

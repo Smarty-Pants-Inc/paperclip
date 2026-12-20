@@ -430,6 +430,93 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(owners(await f.deliveries(f.alphaId))).toBe(0);
   }, 60_000);
 
+  it("a question before the steer: a reply only to a later message leaves the opening owed with a wake", async () => {
+    const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
+    const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
+    await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    // The card asks about the second message, which the model read before asking. The opening stays unbound to the card.
+    const card = randomUUID();
+    await db.insert(issueThreadInteractions).values({ id: card, companyId, issueId, sourceRunId: runId, createdByAgentId: agentId,
+      sourceCommentId: kiwiId, idempotencyKey: "season", kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
+      payload: { version: 1, questions: [{ id: "season", prompt: "Which season?", selectionMode: "single", options: [{ id: "spring", label: "Spring" }] }] } });
+    await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ semanticToolReceipts: {
+      season: { operationId: "request_human_input", callId: "ask", result: { interaction: { id: card } } },
+    } })}::jsonb` }).where(and(chatRuns(companyId, agentId, issueId), eq(heartbeatRuns.id, runId)));
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId, agentId, seq: 92, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${kiwiId}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId, agentId, seq: 93, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: "ask", payload: { kind: "dynamicToolCall" } } } },
+    ]);
+    await f.settle();
+    await f.end();
+    // The person answers the card long after the original turn ended. The answer's run carries the opening.
+    await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
+    const app = express();
+    app.use(express.json(), (req, _res, next) => {
+      (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [companyId], source: "session", isInstanceAdmin: true };
+      next();
+    });
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
+    app.use("/api", issueRoutes(db, {} as never, {}), errorHandler);
+    await request(app).post(`/api/issues/${issueId}/approve`).send({ interactionId: card, answer: "Spring" }).expect(200);
+    await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
+    const inChat = chatRuns(companyId, agentId, issueId);
+    const answerRun = (await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued"))))[0];
+    expect(answerRun?.contextSnapshot).toMatchObject({ interactionId: card, sourceCommentId: kiwiId, carriedQuestionCommentIds: [alphaId] });
+    const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
+      .where(and(inChat, eq(heartbeatRuns.id, answerRun!.id))).returning();
+    await prepareConversationTurn(db, started!);
+    // During the answer's run the person sends a third and then a fourth message; the model reads both, then answers only the fourth.
+    const t = Date.now(), when = (ms: number) => new Date(t + ms);
+    const thirdId = randomUUID(), fourthId = randomUUID(), turnId = "answer-turn";
+    await db.insert(issueComments).values([
+      { id: thirdId, companyId, issueId, authorType: "user", authorUserId: userId, body: "THIRD: also the pond?", createdAt: when(1_000) },
+      { id: fourthId, companyId, issueId, authorType: "user", authorUserId: userId, body: "FOURTH: and the shed?", createdAt: when(2_000) },
+    ]);
+    const [thirdWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: when(1_000), finishedAt: when(3_000),
+      idempotencyKey: `conversation-comment:${thirdId}`,
+      payload: { issueId, commentId: thirdId, _paperclipWakeContext: { issueId, taskId: issueId, source: "issue.comment",
+        wakeReason: "issue_commented", commentId: thirdId, wakeCommentId: thirdId, wakeCommentIds: [thirdId] } } }).returning();
+    const [fourthWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      status: "cancelled", requestedByActorType: "user", requestedByActorId: userId, requestedAt: when(2_000), finishedAt: when(4_000),
+      idempotencyKey: `conversation-comment:${fourthId}`,
+      payload: { issueId, commentId: fourthId, _paperclipWakeContext: { issueId, taskId: issueId, source: "issue.comment",
+        wakeReason: "issue_commented", commentId: fourthId, wakeCommentId: fourthId, wakeCommentIds: [fourthId] } } }).returning();
+    const [reply] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId, createdByRunId: answerRun!.id,
+      body: "FOURTH: the shed can wait until May.", createdAt: when(5_000) }).returning();
+    const sourceEventId = `${answerRun!.id}:final`;
+    await db.insert(heartbeatRunEvents).values([
+      { companyId, runId: answerRun!.id, agentId, seq: 1, eventType: "turn.started", payload: { prpEvent: { turnId } } },
+      { companyId, runId: answerRun!.id, agentId, seq: 2, eventType: "item.started", payload: { prpEvent: { turnId, itemId: `${turnId}:input:${thirdId}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId: answerRun!.id, agentId, seq: 3, eventType: "item.started", payload: { prpEvent: { turnId, itemId: `${turnId}:input:${fourthId}`, payload: { kind: "userMessage" } } } },
+      { companyId, runId: answerRun!.id, agentId, seq: 4, eventType: "item.completed", sourceEventId,
+        payload: { prpEvent: { turnId, itemId: `${turnId}:final`, payload: { kind: "agentMessage", channel: "final", text: reply!.body, answers: [fourthId] } } } },
+    ]);
+    await db.update(heartbeatRuns).set({ resultJson: {
+      queuedSteeringAcknowledgements: {
+        [thirdId]: { status: "acknowledged", queueId: thirdWake!.id, turnId, acknowledgedAt: when(3_000).toISOString(), afterEventSeq: 2 },
+        [fourthId]: { status: "acknowledged", queueId: fourthWake!.id, turnId, acknowledgedAt: when(4_000).toISOString(), afterEventSeq: 3 },
+      },
+      presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id, sourceEventId },
+    } }).where(eq(heartbeatRuns.id, answerRun!.id));
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: when(6_000) }).where(eq(heartbeatRuns.id, answerRun!.id));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: answerRun!.id, phase: "committed" }).onConflictDoNothing();
+    await f.release({ companyId, runId: answerRun!.id, now: when(7_000), suppressImmediateRecovery: true });
+    const openingOwed = (await unansweredHandedInputs(db, companyId, issueId, [alphaId])).includes(alphaId);
+    expect(openingOwed, "the opening message M1 is still owed after the answer run ends").toBe(true);
+    const openingDeliveries = await f.deliveries(alphaId);
+    expect({ wakes: openingDeliveries.all, owners: owners(openingDeliveries) },
+      "the opening message M1 gets exactly one successor wake carrying it").toEqual({ wakes: 1, owners: 1 });
+    await f.release({ companyId, runId: answerRun!.id, now: when(8_000), suppressImmediateRecovery: true });
+    const afterSecondEnd = await f.deliveries(alphaId);
+    expect({ wakes: afterSecondEnd.all, owners: owners(afterSecondEnd) },
+      "ending the answer run again adds no duplicate wake for the opening message").toEqual({ wakes: 1, owners: 1 });
+  }, 60_000);
+
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
     const f = await ended({ status: "succeeded", reply: "before_ack" });
     expect(await f.settle()).toMatchObject({ status: "in_progress", conversationState: "active" });

@@ -205,21 +205,29 @@ export async function conversationOwedInputs(db: Pick<Db, "select">, companyId: 
  * evidence as Retry, and never revive a different session, a Stop, or an ordinary task. */
 export async function unansweredSteeredOpening(db: Pick<Db, "select">, companyId: string, runId: string) {
   const [row] = await db.select({ issueId: issues.id, userId: issues.conversationUserId,
-    commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'` })
+    commentId: sql<string>`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`,
+    carried: sql<unknown>`${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds'` })
     .from(heartbeatRuns).innerJoin(issues, and(eq(issues.companyId, heartbeatRuns.companyId),
       eq(issues.conversationAgentId, heartbeatRuns.agentId),
       sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`))
     .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId),
-      sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId' is not null`,
+      sql`(${heartbeatRuns.contextSnapshot}->>'wakeCommentId' is not null
+        or (jsonb_typeof(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') = 'array'
+          and jsonb_array_length(${heartbeatRuns.contextSnapshot}->'carriedQuestionCommentIds') > 0))`,
       sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration' = ${issues.conversationSessionGeneration}::text`,
       sql`${heartbeatRuns.resultJson}->'personStop'->>'requestedAt' is null`,
       sql`exists (select 1 from heartbeat_run_events en
         where en.company_id = ${heartbeatRuns.companyId} and en.run_id = ${heartbeatRuns.id} and en.event_type = 'item.started'
           and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
           and ${heartbeatRuns.resultJson}->'queuedSteeringAcknowledgements'->(split_part(en.payload#>>'{prpEvent,itemId}', ':input:', 2))->>'status' = 'acknowledged')`));
-  if (!row?.userId || !isUuidLike(row.commentId)) return null;
-  const owed = await conversationOwedInputs(db, companyId, [row.issueId], undefined, row.commentId);
-  return owed.has(row.issueId) ? { issueId: row.issueId, userId: row.userId, commentId: row.commentId } : null;
+  if (!row?.userId) return null;
+  const carried = Array.isArray(row.carried) ? row.carried.filter((id): id is string => typeof id === "string") : [];
+  const candidates = [row.commentId, ...carried].filter((id): id is string => typeof id === "string" && isUuidLike(id));
+  for (const commentId of [...new Set(candidates)]) {
+    const owed = await conversationOwedInputs(db, companyId, [row.issueId], undefined, commentId);
+    if (owed.has(row.issueId)) return { issueId: row.issueId, userId: row.userId, commentId };
+  }
+  return null;
 }
 
 export async function unansweredHandedInputs(db: Pick<Db, "select">, companyId: string, issueId: string, commentIds: string[]) {

@@ -1,4 +1,4 @@
-import { copyFile, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { copyFile, mkdtemp, realpath, rm, stat, utimes } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -194,14 +194,14 @@ export async function extractLocalWorkspaceGitPatch(input: {
   const tmpDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-index-"));
   const tmpIndex = path.join(tmpDir, "index");
   try {
-    try {
-      const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
-      const resolvedIndex = path.isAbsolute(indexPath) ? indexPath : path.resolve(repoDir, indexPath);
-      const indexStat = await stat(resolvedIndex).catch(() => null);
-      if (indexStat?.isFile()) {
-        await copyFile(resolvedIndex, tmpIndex);
-      }
-    } catch {
+    const indexPath = (await runReadOnlyGit(repoDir, ["rev-parse", "--git-path", "index"])).trim();
+    const resolvedIndex = path.resolve(repoDir, indexPath);
+    const indexStat = await stat(resolvedIndex).catch(() => null);
+    if (indexStat?.isFile()) {
+      await copyFile(resolvedIndex, tmpIndex);
+      // A newer index timestamp can make Git trust stale stat data for a same-size edit.
+      // Round down so even a subsecond timestamp loss forces a content check.
+      await utimes(tmpIndex, indexStat.atime, Math.floor(indexStat.mtimeMs / 1000));
     }
     const indexEnv = { GIT_INDEX_FILE: tmpIndex };
     await runReadOnlyGit(repoDir, ["add", "-A"], indexEnv);
@@ -265,7 +265,7 @@ const REMOTE_EXTRACT_SHELL = [
   'TMPD=$(mktemp -d "${TMPDIR:-/tmp}/paperclip-pr-index-XXXXXX")',
   'trap \'rm -rf "$TMPD"\' EXIT',
   'IDX=$(run_git rev-parse --git-path index 2>/dev/null || true)',
-  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp "$IDX" "$TMPD/index"; fi',
+  'if [ -n "$IDX" ] && [ -f "$IDX" ]; then cp -p "$IDX" "$TMPD/index"; fi',
   'export GIT_INDEX_FILE="$TMPD/index"',
   "run_git add -A",
   'run_git diff --cached --no-ext-diff --no-textconv --numstat -z "$BASE_SHA" | head -c "$LIMIT" > "$TMPD/numstat"',

@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, isNotNull, sql } from "drizzle-orm";
+import { and, desc, eq, exists, isNotNull, sql } from "drizzle-orm";
 import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   chatGitHubConfigurations, chatGitHubReviews, chatMessageLinks, companies,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import { isUuidLike, type GitHubReviewEventContext } from "@paperclipai/shared";
-import { closedBeforeRun } from "./response-run-state.js";
+import { closedBeforeRun, closedInboundWakeQuery } from "./response-run-state.js";
 import { preparedStatement, preparedStatements } from "../../prepared-statements.js";
 
 type PublishedAssessmentShape = "base" | "issue" | "exclude" | "issue_exclude";
@@ -101,9 +101,16 @@ const latestReviewStatement = preparedStatement((db) =>
 
 const runByIdStatement = preparedStatement((db) =>
   db
-    .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+    .select({
+      id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
+      hasClosedWake: exists(closedInboundWakeQuery(db, {
+        companyId: sql.placeholder("companyId"), endpointId: sql.placeholder("endpointId"),
+        issueId: sql.placeholder("issueId"), agentId: sql.placeholder("agentId"),
+      })),
+    })
     .from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, sql.placeholder("runId")))
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("runId")), eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
     .prepare("github_review_check_run_by_id"),
 );
 
@@ -247,9 +254,13 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     });
     if (published) return { disposition: "assessment_owns_check" as const, reviewId: published.id };
   }
-  let run = review?.runId
-    ? (await runByIdStatement(db).execute({ runId: review.runId }))[0]
+  const boundRun = review?.runId
+    ? (await runByIdStatement(db).execute({
+        runId: review.runId, companyId: action.companyId, endpointId: action.endpointId,
+        issueId: review.issueId, agentId: source.endpoint.assignedAgentId,
+      }))[0]
     : undefined;
+  let run = boundRun ? { id: boundRun.id, status: boundRun.status } : undefined;
   if (review && !run) {
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
@@ -267,11 +278,16 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
       });
     }
   }
-  const [delivery] = await deliveryStateStatement(db).execute({
-    companyId: action.companyId,
-    endpointId: action.endpointId,
-    deliveryId: event.deliveryId,
-  });
+  // A bound run already supplies the state unless an older closed request might
+  // supersede this check. An unadmitted action without a review is always manual.
+  const needsDelivery = review ? !boundRun || boundRun.hasClosedWake : action.payload.admitted;
+  const delivery = needsDelivery
+    ? (await deliveryStateStatement(db).execute({
+        companyId: action.companyId,
+        endpointId: action.endpointId,
+        deliveryId: event.deliveryId,
+      }))[0]
+    : undefined;
   // The newest review owns the head's single check. An older skipped delivery
   // finishes its own action without publishing over that check, even when the
   // newest review already has a run. Match the projection worker's tie-break.
