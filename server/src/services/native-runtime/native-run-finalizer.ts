@@ -2258,10 +2258,7 @@ export async function finalizeNativeRun(input: {
       isConversation: isConversation(authoritativeIssue),
       hasActivePauseHold: pauseHold !== null,
       contextCompactionRun: isContextCompactionRun(run.contextSnapshot),
-      reviewOwnerUserId:
-        authoritativeIssue.responsibleUserId ??
-        authoritativeIssue.createdByUserId ??
-        null,
+      reviewOwnerUserId: authoritativeIssue.responsibleUserId,
       agentId: run.agentId,
       priorIssueStatus: authoritativeStatus(authoritativeIssue.status),
     };
@@ -2525,6 +2522,7 @@ export async function finalizeNativeRun(input: {
           effects: decision.effects.map(effect => effect.kind === "enqueue_continuation" ? { kind: "release_checkout" } : effect) };
         return commitDecision();
       });
+      decision = committed.appliedDecision;
       crashPoint("native.finalize.after_decision_before_projection");
       const now = new Date();
       const finalizationFailed = decision.effects.some(

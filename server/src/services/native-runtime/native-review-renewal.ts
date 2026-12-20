@@ -68,8 +68,8 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
 //    since the pin, or a report of the worker's own); or the card is no longer
 //    bound (the task left review and came back, or an earlier decision moved
 //    past it) and this run asks for the review again. The new round asks every
-//    reviewer still in the old round (a person's card included) and everyone
-//    the new report asks for, with the new report only, one card per reviewer. Every pending card of the old
+//    reviewer still in the old round and everyone the new report asks for,
+//    subject to the person checks in native-review-person. Every pending card of the old
 //    round is retired, and old verdicts close nothing. A reviewer whose card a
 //    person dismissed or anyone withdrew has left and is never asked again; a
 //    person's stop of a review run ends that run only.
@@ -77,6 +77,7 @@ export async function pinNativeReviewSubmission(tx: Db, input: { companyId: stri
 export async function prepareNativeReviewRenewal(tx: Db, input: {
   companyId: string; issueId: string; runId: string; agentId: string | null; assessmentId: string;
   issueStatus: string; issueStatusVersion: number; issueLastStatusDecisionId: string | null; assigneeAgentId: string | null;
+  responsibleUserId: string | null;
   decision: NativeStatusDecision;
 }) {
   const effect = input.decision.effects.find(effect => effect.kind === "create_interaction" && effect.gate?.kind === "interaction");
@@ -111,7 +112,8 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
     .orderBy(asc(issueThreadInteractions.id)).for("update", { of: issueThreadInteractions });
   if (!rows.some(row => row.interaction.id === gate.id)) return null;
   const [assessed] = await tx.select({ assessment: workAssessments.assessmentJson }).from(workAssessments).where(and(
-    eq(workAssessments.id, input.assessmentId), eq(workAssessments.companyId, input.companyId), eq(workAssessments.issueId, input.issueId)));
+    eq(workAssessments.id, input.assessmentId), eq(workAssessments.companyId, input.companyId), eq(workAssessments.issueId, input.issueId),
+    eq(workAssessments.runId, input.runId)));
   const assessment = record(assessed?.assessment);
   const report = typeof assessment.summary === "string" && assessment.summary.trim() ? assessment.summary.trim() : null;
   // Still bound: the task never left review and the card's decision is its last one, at the version that decision projected.
@@ -153,7 +155,8 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   // "renew" re-asks the same submission and inherits its spent repair; "resubmit" is a new submission.
   const kind = recorded || newReport ? "resubmit" : "renew";
   // One card per reviewer: every question the new report asks a reviewer goes on that reviewer's one card, and every
-  // request for a person goes on the round's one person card (which keeps its addressee).
+  // fresh human question is addressed to the current responsible person, never an inherited binding.
+  const asksPerson = requests.some(request => request.ownerClass === "human");
   const questions = new Map<string, { index: number; texts: string[] }>();
   requests.forEach((request, index) => {
     if (request.ownerClass === "agent" && target(request.targetAgentId) === "person") return;
@@ -176,15 +179,17 @@ export async function prepareNativeReviewRenewal(tx: Db, input: {
   const carried = new Set<string>();
   const reviewers: NativeStatusEffect[] = asked.flatMap(interaction => {
     const key = target(interaction.addresseeAgentId);
-    if (carried.has(key)) return [];
+    if (carried.has(key) || (key === "person" && asksPerson)) return [];
     carried.add(key);
     return [bind(key, `${kind}:${interaction.id}`, interaction.addresseeAgentId ?? null,
       interaction.addresseeAgentId ? null : interaction.addresseeUserId ?? null)];
   });
   for (const [key, { index }] of questions) {
-    if (!carried.has(key)) reviewers.push(bind(key, `${kind}:ask-${index}`, key.startsWith("agent:") ? key.slice(6) : null, null));
+    if (!carried.has(key)) reviewers.push(bind(key, `${kind}:ask-${index}`, key.startsWith("agent:") ? key.slice(6) : null,
+      key === "person" && asksPerson ? input.responsibleUserId : null));
   }
-  return { interactions: rows.map(row => row.interaction), decision: { ...input.decision,
+  return { interactions: rows.map(row => row.interaction), carryingPerson: kind === "resubmit" && !asksPerson,
+    decision: { ...input.decision,
     effects: effects.flatMap(candidate => candidate === effect ? reviewers : [candidate]) } };
 }
 
