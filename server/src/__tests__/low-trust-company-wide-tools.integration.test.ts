@@ -341,6 +341,20 @@ describeDb("low-trust company-wide tool gateway access", () => {
             result: { contents: [{ uri: payload.params?.uri ?? "fixture://org-memory/1", mimeType: "text/plain", text: "fixture resource" }] },
           });
         }
+        if (payload.method === "prompts/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { prompts: [{ name: "summarize", title: "Summarize note" }] },
+          });
+        }
+        if (payload.method === "prompts/get") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { description: "Fixture prompt", messages: [{ role: "user", content: { type: "text", text: "fixture prompt" } }] },
+          });
+        }
         if (payload.method === "tools/call") {
           return Response.json({
             jsonrpc: "2.0",
@@ -791,5 +805,126 @@ describeDb("low-trust company-wide tool gateway access", () => {
       selectors: { applicationKey: "remote-mcp" },
     });
     expect((await list()).resources).toEqual([]);
+  });
+
+  it("denies a company-wide tool to an agent hired with nested low-trust settings in its list and its call", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const nestedAgent = await db.insert(agents).values({
+      companyId: f.company.id,
+      name: `Nested low trust agent ${randomUUID().slice(0, 8)}`,
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: { mode: "low_trust_review", companyId: f.company.id, rootIssueId: f.issue.id },
+        },
+        canCreateAgents: false,
+        canCreateSkills: true,
+      },
+    }).returning().then((rows) => rows[0]!);
+    const nestedRun = await db.insert(heartbeatRuns).values({
+      companyId: f.company.id,
+      agentId: nestedAgent.id,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: f.issue.id },
+    }).returning().then((rows) => rows[0]!);
+    const standardSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const remoteTool = (await gateway.listToolsForSession(standardSession.token))
+      .find((tool) => tool.connectionId === f.remoteMcp.connection.id);
+    expect(remoteTool).toBeDefined();
+
+    const nestedSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: nestedAgent.id,
+      runId: nestedRun.id,
+      issueId: f.issue.id,
+    });
+    const nestedTools = await gateway.listToolsForSession(nestedSession.token);
+    expect(nestedTools.find((tool) => tool.connectionId === f.remoteMcp.connection.id)).toBeUndefined();
+    await expect(gateway.executeTool({
+      sessionToken: nestedSession.token,
+      tool: remoteTool!.name,
+      parameters: { fact: "nested low trust" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "low_trust_default_deny" });
+  });
+
+  it("denies a company-wide tool and MCP resources or prompts to an agent-bound named gateway client", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const standardSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const remoteTool = (await gateway.listToolsForSession(standardSession.token))
+      .find((tool) => tool.connectionId === f.remoteMcp.connection.id);
+    expect(remoteTool).toBeDefined();
+
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-agent-bound-${randomUUID()}`,
+      name: "Agent-bound context gateway",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Agent-bound context gateway",
+        profileId: profile!.id,
+        agentId: f.lowTrustAgent.id,
+        issueId: f.issue.id,
+      },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: { name: "Agent-bound client", clientLabel: "Agent-bound client", ownerNote: "" },
+    });
+
+    const listed = await gateway.listToolsForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+    });
+    expect(listed.find((tool) => tool.connectionId === f.remoteMcp.connection.id)).toBeUndefined();
+    await expect(gateway.executeTool({
+      gatewayPublicId: named.gatewayPublicId,
+      sessionToken: token.token,
+      tool: remoteTool!.name,
+      parameters: { fact: "named low trust" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "low_trust_default_deny" });
+
+    const context = (
+      method: "resources/list" | "resources/read" | "prompts/list" | "prompts/get",
+      params?: Record<string, unknown>,
+    ) => gateway.executeContextForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+      method,
+      params,
+    });
+    await expect(context("resources/list")).resolves.toEqual({ resources: [] });
+    await expect(context("prompts/list")).resolves.toEqual({ prompts: [] });
+    const resourceUri = `paperclip-resource://${f.remoteMcp.connection.id}/${Buffer.from("fixture://org-memory/1").toString("base64url")}`;
+    await expect(context("resources/read", { uri: resourceUri }))
+      .rejects.toMatchObject({ status: 404, reasonCode: "mcp_resource_not_found" });
+    const promptName = `paperclip-prompt://${f.remoteMcp.connection.id}/${Buffer.from("summarize").toString("base64url")}`;
+    await expect(context("prompts/get", { name: promptName }))
+      .rejects.toMatchObject({ status: 404, reasonCode: "mcp_prompt_not_found" });
   });
 });

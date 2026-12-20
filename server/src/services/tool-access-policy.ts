@@ -25,7 +25,7 @@ import {
   toolProfiles,
   toolRateLimitCounters,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET, policyGovernsAgent } from "@paperclipai/shared";
+import { policyGovernsAgent } from "@paperclipai/shared";
 import type {
   ToolAccessDecision,
   ToolAccessDecisionInput,
@@ -52,6 +52,7 @@ import {
   isConnectionAccessProfile,
   profileIdsInBindingOrder,
 } from "./tool-profile-binding-precedence.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { recordToolRuntimeAuditWriteFailure } from "./tool-runtime-metrics.js";
 import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 import { canonicalToolArguments, maskProviderSecrets, priorToolRequestIdentityHash, readSignedToolArgumentsPayload, toolRequestIdentityHash,
@@ -100,7 +101,7 @@ export type ToolAccessContext = {
   providerType: string | null;
   connectionTransport: string | null;
   agentAccessConfigured: boolean;
-  trustPreset?: string | null;
+  lowTrust?: boolean;
   applicationKey: string | null;
   upstreamToolName: string | null;
   toolName: string;
@@ -232,7 +233,7 @@ type DecisionCacheState = {
   lastEnabledPolicies: PolicySelectorIndex<EnabledToolPolicy> | undefined;
   lastAgentCompanyId: string | null;
   lastAgentLookupId: string | null;
-  lastAgentRows: Array<{ id: string; trustPreset: string | null }> | undefined;
+  lastAgentRows: Array<{ id: string; lowTrust: boolean }> | undefined;
   lastRunId: string | null;
   lastRunRows: Array<{
     companyId: string;
@@ -384,7 +385,7 @@ export function createToolAccessDecisionCache(): ToolAccessDecisionCache {
  * for that id; an existing entry is never replaced.
  */
 export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows: {
-  agent?: { companyId: string; agentId: string; trustPreset?: string | null };
+  agent?: { companyId: string; agentId: string; lowTrust: boolean };
   run?: { id: string; companyId: string; agentId: string; issueId: string | null; projectId: string | null; routineId: string | null };
   issue?: { id: string; companyId: string; projectId: string | null };
   project?: { id: string; companyId: string };
@@ -426,7 +427,7 @@ export function seedToolAccessDecisionCache(cache: ToolAccessDecisionCache, rows
       cacheState?.resolved.set(key, value);
     }
   };
-  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId, trustPreset: rows.agent.trustPreset ?? null }]);
+  if (rows.agent) seed(`agent:${rows.agent.companyId}:${rows.agent.agentId}`, [{ id: rows.agent.agentId, lowTrust: rows.agent.lowTrust }]);
   if (rows.run) {
     const { id, ...run } = rows.run;
     seed(`run:${id}`, [run]);
@@ -1047,7 +1048,7 @@ function lowTrustBlocksCompanyWideTool(
 ): boolean {
   return ctx.actorType === "agent"
     && Boolean(ctx.agentId)
-    && ctx.trustPreset === LOW_TRUST_REVIEW_PRESET
+    && ctx.lowTrust === true
     && Boolean(ctx.connectionId)
     && Boolean(boundary?.companyWideInstalled)
     && !boundary?.agentTargetInstalled;
@@ -1897,7 +1898,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
   > {
     const redaction = summarizeAndRedact(input.request.arguments ?? {});
     let agentId = input.actor.agentId ?? (input.actor.actorType === "agent" ? input.actor.actorId : null);
-    let trustPreset: string | null = null;
+    let lowTrust = false;
     let heartbeatRunId = input.runContext?.heartbeatRunId ?? null;
     let issueId = input.runContext?.issueId ?? null;
     let projectId = input.runContext?.projectId ?? null;
@@ -1906,19 +1907,24 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
 
     if (input.actor.actorType === "agent") {
       const lookupAgentId = agentId ?? "";
-      let agentRows: Array<{ id: string; trustPreset: string | null }>;
+      let agentRows: Array<{ id: string; lowTrust: boolean }>;
       if (cacheState && cacheState.lastAgentCompanyId === input.companyId && cacheState.lastAgentLookupId === lookupAgentId && cacheState.lastAgentRows !== undefined) {
         agentRows = cacheState.lastAgentRows;
       } else {
         const agentKey = `agent:${input.companyId}:${lookupAgentId}`;
-        const cachedAgent = cacheState?.resolved.get(agentKey) as Array<{ id: string; trustPreset: string | null }> | undefined;
+        const cachedAgent = cacheState?.resolved.get(agentKey) as Array<{ id: string; lowTrust: boolean }> | undefined;
         agentRows = cachedAgent !== undefined
           ? cachedAgent
-          : await cachedRead(cache, cacheState, agentKey, async () =>
-              db.select({
+          : await cachedRead(cache, cacheState, agentKey, async () => {
+              const rows = await db.select({
                 id: agents.id,
-                trustPreset: sql<string | null>`${agents.permissions}->>'trustPreset'`,
-              }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId))));
+                permissions: agents.permissions,
+              }).from(agents).where(and(eq(agents.id, lookupAgentId), eq(agents.companyId, input.companyId)));
+              return rows.map((row) => ({
+                id: row.id,
+                lowTrust: agentPermissionsAreLowTrust(input.companyId, row.permissions),
+              }));
+            });
         if (cacheState) {
           cacheState.lastAgentCompanyId = input.companyId;
           cacheState.lastAgentLookupId = lookupAgentId;
@@ -1930,7 +1936,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         return { ok: false, redaction, decision: decision("deny", "deny_missing_agent", "Authenticated agent was not found in the company.", [], [], { redactionPlan: redaction.redactionPlan }) };
       }
       agentId = agent.id;
-      trustPreset = agent.trustPreset ?? null;
+      lowTrust = agent.lowTrust;
     }
 
     const originatingAgentId = input.runContext?.originatingAgentId;
@@ -2267,7 +2273,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
         providerType,
         connectionTransport,
         agentAccessConfigured,
-        trustPreset,
+        lowTrust,
         applicationKey,
         upstreamToolName,
         toolName: input.request.toolName,
@@ -3872,12 +3878,6 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     gatewayId?: string | null;
   }): Promise<boolean> {
     if (!input.agentId) return true;
-    const [agent] = await db
-      .select({ trustPreset: sql<string | null>`${agents.permissions}->>'trustPreset'` })
-      .from(agents)
-      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
-      .limit(1);
-    if (!agent || agent.trustPreset !== LOW_TRUST_REVIEW_PRESET) return true;
     const boundaries = await readConnectionAccessBoundaries(db, {
       companyId: input.companyId,
       agentId: input.agentId,
@@ -3888,6 +3888,15 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       }]]),
     });
     const boundary = boundaries.get(input.connectionId) ?? null;
+    // Context reads (resources and prompts) have no profile/grant fallback: an
+    // agent-bound connection that requires an install the agent lacks is hidden.
+    if (boundary?.requiresInstall && !boundary.installedForAgent) return false;
+    const [agent] = await db
+      .select({ permissions: agents.permissions })
+      .from(agents)
+      .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+      .limit(1);
+    if (!agent || !agentPermissionsAreLowTrust(input.companyId, agent.permissions)) return true;
     if (!lowTrustBlocksCompanyWideTool({
       companyId: input.companyId,
       actorType: "agent",
@@ -3907,7 +3916,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       providerType: input.providerType ?? null,
       connectionTransport: input.connectionTransport ?? null,
       agentAccessConfigured: false,
-      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      lowTrust: true,
       applicationKey: input.applicationKey ?? null,
       upstreamToolName: null,
       toolName: "",
@@ -3945,7 +3954,7 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
       providerType: input.providerType ?? null,
       connectionTransport: input.connectionTransport ?? null,
       agentAccessConfigured: false,
-      trustPreset: LOW_TRUST_REVIEW_PRESET,
+      lowTrust: true,
       applicationKey,
       upstreamToolName: null,
       toolName: "",
