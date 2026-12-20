@@ -626,7 +626,7 @@ async function appendNativeSourceEvent(
   const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
   const [result] = await tx.execute<Record<string, unknown>>(sql`
     with existing as (
-      select * from heartbeat_run_events where ${replayed} limit 1
+      select * from ${heartbeatRunEvents} where ${replayed} limit 1
     ), stored as materialized (
       select ${storedEnd} as stored_end
     ), contiguous as (
