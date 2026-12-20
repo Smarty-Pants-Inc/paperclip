@@ -14,7 +14,7 @@ import { restConnectorFor } from "./connectors/rest-registry.js";
 import { createConnectionCredentialValidation } from "./tool-access/connections/credential-validation.js";
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
-import { companySecretHeldBeyondConnection, createConnectionRemoval } from "./tool-access/connections/removal.js";
+import { createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, createOrganizationGrantStore, syncActiveDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { createOrganizationGrantStore } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -4066,16 +4066,10 @@ export function toolAccessService(
         const existing = credentialSecretRefs.find(
           (ref) => ref.configPath === field.configPath,
         );
-        // Rotating a company secret in place changes what every holder of it
-        // sends. Only a secret this connection owns outright is rotated; for
-        // one made by hand or named elsewhere, this connection gets a new
-        // secret and that one is left alone.
-        const leaveAlone = Boolean(existing && !personalIdentity
-          && await companySecretHeldBeyondConnection(tx, connection, existing.secretId));
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,
-          existingRef: leaveAlone ? undefined : existing, actor: actorForSecret(actor),
+          existingRef: existing, actor: actorForSecret(actor),
         });
         const nextRef = { secretId: secret.id, versionSelector: "latest" as const,
           configPath: field.configPath, required: field.required ?? true, label: field.label };
@@ -4148,11 +4142,6 @@ export function toolAccessService(
         })
         .where(eq(toolConnections.id, connection.id))
         .returning();
-      // A shared reconnect rotates the connection's credential, and agent
-      // calls read it from the default organization grant. Bring that grant
-      // into line here, before the bindings are rebuilt from active grants.
-      if (!grantIdentity && nextConnection.credentialPolicy === "shared")
-        await ensureDefaultOrganizationGrant(nextConnection, tx);
       await syncConnectionCredentialBindings(tx, nextConnection,
         grantIdentity ? credentialSecretRefs : []);
       return nextConnection;
@@ -5061,15 +5050,6 @@ export function toolAccessService(
           .returning();
         applicationId = app.id;
       }
-      const credentialPolicy = input.credentialPolicy ??
-        (input.authKind === "oauth" ? "per_user" : "shared");
-      const requestedCredentials = {
-        credentialRefs: input.credentialRefs ?? [],
-        credentialSecretRefs: input.credentialSecretRefs ?? [],
-      };
-      const { credentialRefs, credentialSecretRefs } = credentialPolicy === "shared"
-        ? await alignSharedCredentialRefs(db, companyId, requestedCredentials, "credentialSecretRefs")
-        : requestedCredentials;
       await actor?.managementContext?.reauthorize();
       const connectionId = randomUUID();
       const binding = actorBinding(actor);
@@ -5086,7 +5066,9 @@ export function toolAccessService(
             ownership: input.ownership ?? "customer",
             transport,
             authKind: input.authKind ?? "none",
-            credentialPolicy,
+            credentialPolicy:
+              input.credentialPolicy ??
+              (input.authKind === "oauth" ? "per_user" : "shared"),
             status: input.status ?? "draft",
             enabled: input.enabled ?? false,
             agentInstructions: input.agentInstructions !== undefined ? input.agentInstructions : defaultConnectionAgentInstructions(
@@ -5096,8 +5078,8 @@ export function toolAccessService(
             transportConfig: isGoogleSheetsConnectionConfig(config)
               ? config
               : (input.transportConfig ?? config),
-            credentialRefs,
-            credentialSecretRefs,
+            credentialRefs: input.credentialRefs ?? [],
+            credentialSecretRefs: input.credentialSecretRefs ?? [],
             createdByAgentId:
               binding.actorType === "agent" ? binding.actorId : null,
             createdByUserId: connectionActorUserId(actor),
@@ -5176,19 +5158,6 @@ export function toolAccessService(
         ...(input.credentialRefs ?? existing.credentialRefs),
         ...(input.credentialSecretRefs ?? existing.credentialSecretRefs),
       ]);
-      // Agent calls to a shared connection read its credentials from the
-      // default organization grant, so a credential edit must reach it.
-      const grantFollowsCredentials = (input.credentialRefs !== undefined || input.credentialSecretRefs !== undefined)
-        && (input.credentialPolicy ?? existing.credentialPolicy) === "shared";
-      const requestedCredentials = {
-        credentialRefs: input.credentialRefs ?? existing.credentialRefs,
-        credentialSecretRefs: input.credentialSecretRefs ?? existing.credentialSecretRefs,
-      };
-      // The list this edit names decides which secret is current at a path.
-      const credentials = grantFollowsCredentials && existing.transport !== "chat_sdk"
-        ? await alignSharedCredentialRefs(db, existing.companyId, requestedCredentials,
-          input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs")
-        : requestedCredentials;
       await managementContext?.reauthorize();
       const write = (database: Db) => database
         .update(toolConnections)
@@ -5201,8 +5170,9 @@ export function toolAccessService(
           transportConfig: isGoogleSheetsConnectionConfig(config)
             ? config
             : (input.transportConfig ?? config),
-          credentialRefs: credentials.credentialRefs,
-          credentialSecretRefs: credentials.credentialSecretRefs,
+          credentialRefs: input.credentialRefs ?? existing.credentialRefs,
+          credentialSecretRefs:
+            input.credentialSecretRefs ?? existing.credentialSecretRefs,
           credentialPolicy: input.credentialPolicy ?? existing.credentialPolicy,
           updatedAt: new Date(),
         })
@@ -5218,12 +5188,6 @@ export function toolAccessService(
             return rows;
           })
         : await writeToolConnectionHealthChange(db, existing, async tx => {
-            // Lock the grants before the connection row, in the order reconnect takes them.
-            if (grantFollowsCredentials) {
-              await tx.select({ id: connectionGrants.id }).from(connectionGrants)
-                .where(and(eq(connectionGrants.companyId, existing.companyId), eq(connectionGrants.connectionId, existing.id)))
-                .orderBy(connectionGrants.id).for("update");
-            }
             if (existing.connectionPurpose === "ai") await notifyDeliveryWork(tx, DELIVERY_QUEUES.connection, existing.companyId);
             if (input.enabled !== undefined || input.status !== undefined || input.config !== undefined || input.transportConfig !== undefined || input.credentialSecretRefs !== undefined || input.credentialRefs !== undefined) {
               await notifyGitHubCredentialChange(tx, existing);
@@ -5231,7 +5195,6 @@ export function toolAccessService(
             }
             if (existing.transport === "voice") await notifyVoiceChange(tx, { kind: "connection", id: existing.id });
             const rows = await write(tx);
-            if (grantFollowsCredentials) await syncActiveDefaultOrganizationGrant(rows[0]!, tx);
             await syncCredentialBindings(rows[0]!, [], tx);
             await createToolRuntimeSlots(tx, runtimeSupervisor).ensureRuntimeSlot(rows[0]!);
             return rows;

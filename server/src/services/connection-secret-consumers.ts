@@ -18,9 +18,7 @@ export type SecretConsumerScope = {
   liveOnly: boolean;
 };
 
-type ConsumerDb = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
-
-export async function findSecretConsumers(db: ConsumerDb, scope: SecretConsumerScope): Promise<Set<string>> {
+export async function findSecretConsumers(db: Db, scope: SecretConsumerScope): Promise<Set<string>> {
   const wanted = [...new Set(scope.secretIds.filter((id) => typeof id === "string" && id.length > 0))];
   if (wanted.length === 0) return new Set();
   const wantedSet = new Set(wanted);
