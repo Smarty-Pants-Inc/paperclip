@@ -82,6 +82,19 @@ function windowObservationFromNotice(
   }
 }
 
+function sameProviderRateLimitWindow(
+  left: ProviderRateLimitWindow,
+  right: ProviderRateLimitWindow,
+): boolean {
+  return left.id === right.id
+    && left.label === right.label
+    && left.shortLabel === right.shortLabel
+    && left.windowMinutes === right.windowMinutes
+    && left.usedPercent === right.usedPercent
+    && left.resetsAt === right.resetsAt
+    && left.status === right.status;
+}
+
 /**
  * Merge snapshots in per-window observation order. A late report for one
  * window updates only that window when it is newer than the stored report for
@@ -107,10 +120,27 @@ function mergeProviderRateLimitsByWindow(
   for (const window of stored.windows) {
     observations.set(window.id, storedOrder.get(window.id) ?? stored.observedAt);
   }
+  // An older unmarked multi-window snapshot may carry cached windows stamped
+  // with the snapshot time. Without per-window times we cannot tell which
+  // windows actually changed, so keep the previous snapshot-level guard for
+  // this ambiguous legacy shape instead of advancing a stored newer value.
+  if (reportedOrder === null && next.windows.length > 1 && nextAt < storedAt) {
+    return { snapshot: stored, observations };
+  }
+  const ambiguousUnmarked = reportedOrder === null && next.windows.length > 1;
   const acceptedWindows: ProviderRateLimitWindow[] = [];
   for (const window of next.windows) {
-    const observedAt = reportedAt(window.id);
     const priorObservedAt = observations.get(window.id);
+    const priorWindow = stored.windows.find((candidate) => candidate.id === window.id);
+    // An unmarked multi-window snapshot can carry a cached copy of a stored
+    // window. When that window is unchanged, keep its stored observation time
+    // rather than advancing it to the snapshot time.
+    const observedAt = ambiguousUnmarked
+      && priorObservedAt !== undefined
+      && priorWindow !== undefined
+      && sameProviderRateLimitWindow(priorWindow, window)
+      ? priorObservedAt
+      : reportedAt(window.id);
     if (priorObservedAt !== undefined && Date.parse(observedAt) < Date.parse(priorObservedAt)) continue;
     acceptedWindows.push(window);
     observations.set(window.id, observedAt);
