@@ -381,7 +381,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
     const tx = rawTx as unknown as Db;
     const [peek] = await tx.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, rowId));
     if (!peek || peek.direction !== "outbound" || peek.state !== "not_confirmed") return { row: peek ?? null };
-    const evaluation = await evaluatePrimaryAgentLink(tx, peek.linkId, { lock: true });
+    const evaluation = await evaluatePrimaryAgentLink(tx, peek.companyId, peek.linkId, { lock: true });
     const [row] = await tx.select().from(primaryAgentLinkMessages).where(eq(primaryAgentLinkMessages.id, rowId)).for("update");
     if (!row || row.state !== "not_confirmed" || !evaluation) return { row: row ?? null };
     const link = evaluation.link;
@@ -414,7 +414,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
   if (!prepared.row || prepared.row.state !== "not_confirmed" || !("link" in prepared) || !prepared.link) return prepared.row;
   if ("hello" in prepared && prepared.hello) {
     if (options.helloFirst === false) return prepared.row;
-    await announcePrimaryAgentLinkState(db, prepared.link.id);
+    await announcePrimaryAgentLinkState(db, prepared.link.companyId, prepared.link.id);
     const [after] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, prepared.link.id));
     const confirmed = after && after.peerGeneration !== null && after.confirmedGeneration === after.stopGeneration;
     if (confirmed) return attemptDelivery(db, rowId, { helloFirst: false });
@@ -523,7 +523,7 @@ export async function sendPrimaryAgentLinkMessage(
       if (!owners.some((owner) => owner.userId === linkRow.userId)) throw refuse(403, CODES.notLinkPerson, "This link belongs to a person this agent is not the primary agent of.");
       throw refuse(403, CODES.responsiblePersonMismatch, "This run works for another person than the link's.");
     }
-    const evaluation = await evaluatePrimaryAgentLink(tx, linkId, { lock: true });
+    const evaluation = await evaluatePrimaryAgentLink(tx, actor.companyId, linkId, { lock: true });
     if (!evaluation) throw refuse(404, "not_found", "Link not found.");
     const link = evaluation.link;
     // After the lock: the run, the person, the credential and the sender, again.
@@ -583,7 +583,7 @@ export async function sendPrimaryAgentLinkMessage(
   let accepted = await accept();
   if ("needsHello" in accepted) {
     // The two generations are not confirmed: say hello once, then accept against the confirmed ones or refuse.
-    await announcePrimaryAgentLinkState(db, linkId);
+    await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
     accepted = await accept();
     if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
   }
@@ -602,7 +602,7 @@ export async function listPrimaryAgentLinksForAgent(db: Db, actor: PrimaryAgentL
   )).orderBy(asc(primaryAgentLinks.madeAt), asc(primaryAgentLinks.id));
   const links: PrimaryAgentLinkForAgent[] = [];
   for (const { id } of rows) {
-    const evaluation = await evaluatePrimaryAgentLink(db, id, { record: false });
+    const evaluation = await evaluatePrimaryAgentLink(db, actor.companyId, id, { record: false });
     if (!evaluation || evaluation.link.primaryAgentId !== actor.agentId) continue;
     const { link, blocks } = evaluation;
     const stopped = blocks.some((block) => PRIMARY_AGENT_LINK_STORED_BLOCKS.includes(block));
@@ -698,7 +698,7 @@ registerPrimaryAgentLinkExchangeKind("message", async ({ db, link: verified, env
   const bodySha256 = sha256Hex(body);
   const outcome = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
-    const evaluation = await evaluatePrimaryAgentLink(tx, verified.id, { lock: true });
+    const evaluation = await evaluatePrimaryAgentLink(tx, verified.companyId, verified.id, { lock: true });
     if (!evaluation) return { answer: { status: 404, json: { error: "No link matches.", code: "no_link" } } };
     const link = evaluation.link;
     const [prior] = await tx.select().from(primaryAgentLinkMessages).where(and(
