@@ -507,8 +507,14 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: answerRun!.id, phase: "committed" }).onConflictDoNothing();
     await f.release({ companyId, runId: answerRun!.id, now: when(7_000), suppressImmediateRecovery: true });
     const openingOwed = (await unansweredHandedInputs(db, companyId, issueId, [alphaId])).includes(alphaId);
-    const openingWakes = owners(await f.deliveries(alphaId));
-    expect(openingOwed ? openingWakes : 1, "the opening message M1 is still owed after the answer run ends, so it must have a queued or deferred wake").toBeGreaterThan(0);
+    expect(openingOwed, "the opening message M1 is still owed after the answer run ends").toBe(true);
+    const openingDeliveries = await f.deliveries(alphaId);
+    expect({ wakes: openingDeliveries.all, owners: owners(openingDeliveries) },
+      "the opening message M1 gets exactly one successor wake carrying it").toEqual({ wakes: 1, owners: 1 });
+    await f.release({ companyId, runId: answerRun!.id, now: when(8_000), suppressImmediateRecovery: true });
+    const afterSecondEnd = await f.deliveries(alphaId);
+    expect({ wakes: afterSecondEnd.all, owners: owners(afterSecondEnd) },
+      "ending the answer run again adds no duplicate wake for the opening message").toEqual({ wakes: 1, owners: 1 });
   }, 60_000);
 
   it("a reply saved before the acknowledgement leaves the steered message pending: the chat keeps working", async () => {
