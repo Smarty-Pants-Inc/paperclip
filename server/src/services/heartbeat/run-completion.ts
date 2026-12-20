@@ -72,6 +72,7 @@ import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, 
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
 import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { isWorkspaceValidationFailedRun, isWorkspaceValidationFailure, resolveWorkspaceValidationErrorCode, attachPaperclipSessionMetadataToSessionParams, sessionConfigMetadataOwingNotice } from "./workspaces.js";
@@ -540,6 +541,21 @@ export function isWorkspaceSyncConflictFailure(
 
 function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+/**
+ * The native session this run opened and checkpointed, if any. A checkpoint
+ * owned by another run does not count: it is not proof this run opened a
+ * session. A run that failed before its session was opened leaves no pointer.
+ */
+function openedNativeSession(run: Run, agent: Agent): { sessionId: string; displayId: string } | null {
+  if (agent.adapterType !== "paperclip_runner" || run.runtimeMode !== "native") return null;
+  const sessionId = readNonEmptyString(run.nativeSessionId);
+  if (!sessionId) return null;
+  const checkpoint = parseObject(parseObject(run.runnerProfileJson).sessionCheckpoint);
+  const identity = parseObject(checkpoint.identity);
+  if (identity.runId !== run.id || identity.sessionId !== sessionId) return null;
+  return { sessionId, displayId: readNonEmptyString(checkpoint.providerSessionId) ?? sessionId };
 }
 
 // Keep the watchdog's closed cause and timings so the run and its failure
@@ -1463,6 +1479,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         resolvedPresentationDecision,
       );
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
+      // The next run may be admitted as soon as the issue is released: save the
+      // task session pointer first so it resumes this run's session, never the old one.
+      if (finalizedRun) await persistSessionState(finalizedRun);
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: conversationSettled ||
           readNonEmptyString(
@@ -1550,7 +1569,6 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
 
     if (finalizedRun) {
-      await persistSessionState(finalizedRun);
       await forgetSessionsOfDeletedRun(db, finalizedRun);
       await forgetHandoffAfterDeletedRuns(db, finalizedRun);
     }
@@ -2167,12 +2185,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
           && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
           && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+        // A native run that opened a session keeps that session for the task even when it fails, as completeRun
+        // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
+        // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
+        // refused) saves no pointer: the next run must not try it again.
+        const nativeOpened = (SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
+          || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined)
+          ? null : openedNativeSession(livenessRun, agent);
+        const sessionParams = goalCheckpointSession.current?.params ??
+          previousSessionParams ??
+          (nativeOpened ? { sessionId: nativeOpened.sessionId } : null);
         if (
           taskKey && !sessionUntouched &&
           (goalCheckpointSession.current ||
             previousSessionParams ||
             previousSessionDisplayId ||
-            taskSession)
+            taskSession ||
+            nativeOpened)
         ) {
           await upsertTaskSession({
             companyId: agent.companyId,
@@ -2183,18 +2212,20 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
             // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
             sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
-              goalCheckpointSession.current?.params ?? previousSessionParams,
+              sessionParams,
               configuredModel,
               // A run that fails may not have told the conversation what it carried: that stays owed.
               sessionConfigMetadataOwingNotice(sessionConfigMetadata),
               // Only for this run's own conversation: a session the run did not continue gets no record from it.
-              sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || sessionConfigMetadata.sharedAudience.continued)
+              sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || nativeOpened || sessionConfigMetadata.sharedAudience.continued)
                 ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
                   carry: sessionConfigMetadata.sharedAudience }) : null,
             ),
             sessionDisplayId:
               goalCheckpointSession.current?.displayId ??
-              previousSessionDisplayId,
+              previousSessionDisplayId ??
+              nativeOpened?.displayId ??
+              null,
             lastRunId: failedRun.id,
             lastError: message,
           });
