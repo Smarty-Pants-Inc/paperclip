@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { test, expect, type Browser, type BrowserContext, type Page } from "@playwright/test";
@@ -35,9 +36,11 @@ async function call<T = unknown>(page: Page, method: string, url: string, data?:
   return { status: result.status, body: body as T };
 }
 
+/** A call that must succeed. Its failure names the route and the status only: an expect() message would become a
+ * Playwright step title, and these bodies and invite URLs carry throwaway tokens. */
 async function ok<T = unknown>(page: Page, method: string, url: string, data?: unknown) {
   const result = await call<T>(page, method, url, data);
-  expect(result.status, `${method} ${url}: ${JSON.stringify(result.body)}`).toBeLessThan(300);
+  if (result.status >= 300) throw new Error(`${method} ${url.replace(/\/invites\/[^/]+/, "/invites/<token>")} answered ${result.status}`);
   return result.body;
 }
 
@@ -53,9 +56,11 @@ async function signUp(page: Page, person: typeof ann) {
 }
 
 const smarties = (page: Page) => page.getByRole("navigation", { name: "Workspace navigation" });
-/** Another person's Smarty in the SMARTIES list: a read-only row named for the agent and its person. */
+/** Another person's Smarty in the SMARTIES list, read only, in either of the row's forms: a button with its card,
+ * or, once its person has a conversation with it, a link to that conversation named for the agent. */
 const listedRow = (page: Page, agentName: string, owner: string) =>
-  smarties(page).getByRole("button", { name: new RegExp(`^${agentName}, ${owner}'s Smarty, read only`) });
+  smarties(page).getByRole("button", { name: new RegExp(`^${agentName}, ${owner}'s Smarty, read only`) })
+    .or(smarties(page).getByRole("link", { name: agentName, exact: true }));
 
 test("a person hides and shows their own Smarty in SMARTIES, and nobody else can", async ({ browser, request }) => {
   const a = await filmedPage(browser, "1-ann");
@@ -66,11 +71,12 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
     await ok(a.page, "POST", "/api/bootstrap/claim", {});
     const company = await ok<{ id: string; issuePrefix: string }>(a.page, "POST", "/api/companies", { name: `TEST Smarties listing ${runId}` });
     await ok(a.page, "PATCH", "/api/instance/settings/experimental", { enableAgentChat: true, enableClassicTaskInterface: false });
-    const agent = (name: string) => ok<{ id: string; name: string }>(a.page, "POST", `/api/companies/${company.id}/agents`, {
+    // Ann's Smarty wakes on a message, so the run a message starts can be seen; its process exits at once.
+    const agent = (name: string, wakeOnDemand = false) => ok<{ id: string; name: string }>(a.page, "POST", `/api/companies/${company.id}/agents`, {
       name, adapterType: "process", adapterConfig: { command: process.execPath, args: ["-e", "process.exit(0)"], graceSec: 1 },
-      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand } },
     });
-    const annSmarty = await agent("Ann's Smarty");
+    const annSmarty = await agent("Ann's Smarty", true);
     expect(await ok(a.page, "GET", `/api/companies/${company.id}/primary-agent/me`)).toMatchObject({ primaryAgentId: annSmarty.id });
 
     // Bea signs up, joins by Ann's invite, and Ann (instance admin) makes Bea's Smarty hers.
@@ -104,6 +110,17 @@ test("a person hides and shows their own Smarty in SMARTIES, and nobody else can
     await a.page.goto(`/${company.issuePrefix}/dashboard`);
     await expect(smarties(a.page).getByRole("link", { name: "Ann's Smarty" })).toBeVisible({ timeout: 45_000 });
     await expect(listedRow(a.page, "Bea's Smarty", bea.name)).toBeVisible();
+
+    // When off, it still gets messages: Ann writes to her hidden Smarty in its conversation; the message is there,
+    // and a run of her Smarty starts for it.
+    const chat = await ok<{ id: string }>(a.page, "POST", `/api/companies/${company.id}/chats/${annSmarty.id}`);
+    const sent = await ok<{ id: string }>(a.page, "POST", `/api/issues/${chat.id}/comments`, { body: "Please book the room for Thursday's launch review.", clientRequestId: randomUUID() });
+    expect((await ok<Array<{ id: string }>>(a.page, "GET", `/api/issues/${chat.id}/comments`)).map(comment => comment.id)).toContain(sent.id);
+    type Run = { startedAt: string | null; contextSnapshot?: { issueId?: string } | null };
+    await expect.poll(async () => (await ok<Run[]>(a.page, "GET", `/api/companies/${company.id}/heartbeat-runs?agentId=${annSmarty.id}&limit=50`))
+      .some(run => run.contextSnapshot?.issueId === chat.id && Boolean(run.startedAt)), { timeout: 60_000 }).toBe(true);
+    // Bea still cannot open a chat with another person's Smarty, as before the switch: hiding it adds no way in.
+    expect((await call(b.page, "POST", `/api/companies/${company.id}/chats/${annSmarty.id}`)).status).toBe(403);
 
     // Nobody else can: Bea has no switch on Ann's Smarty, and no route takes another person's choice.
     await b.page.goto(`/${company.issuePrefix}/agents/${annSmarty.id}/instructions`);
