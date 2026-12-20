@@ -4665,8 +4665,12 @@ export function createToolGatewayService(
         responsibleUserId: grant.subjectUserId, issueId: session.issueId, heartbeatRunId: session.runId,
       })).value;
     } catch (error) {
-      if (error instanceof HttpError) throw new ToolGatewayHttpError(error.status, error.message,
-        String(asRecord(error.details)?.code ?? "mcp_remote_missing_secret"), asRecord(error.details) ?? {});
+      if (error instanceof HttpError) {
+        // A config path carries the name the operator gave the credential, so it is not passed on.
+        const { credential: _credential, configPath: _configPath, ...details } = asRecord(error.details) ?? {};
+        throw new ToolGatewayHttpError(error.status, error.message,
+          String(details.code ?? "mcp_remote_missing_secret"), details);
+      }
       throw error;
     }
   }
@@ -5297,7 +5301,7 @@ export function createToolGatewayService(
           422,
           "A configured credential secret could not be resolved.",
           "mcp_remote_missing_secret",
-          { connectionId: connection.id, credential: input.configPath },
+          { connectionId: connection.id },
         );
       }
       return {
@@ -6216,7 +6220,7 @@ export function createToolGatewayService(
           422,
           "A configured local stdio credential could not be resolved.",
           "local_stdio_missing_secret",
-          { connectionId: connection.id, credential: grantRef.configPath },
+          { connectionId: connection.id },
         );
       }
     }
