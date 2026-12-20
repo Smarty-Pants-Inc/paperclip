@@ -80,7 +80,7 @@ const summarizedUsageJson = sql<Record<string, unknown> | null>`
 function summarizedResultBundle(viewerUserId: string | null) {
   return sql<ActivityRunResultBundle | null>`
     case
-      when ${heartbeatRuns.resultJson} is null then null
+      when ${workspaceRestoreResultSql()} is null then null
       else (
         select jsonb_build_object(
           'nativeAnswerCompletions', ${runNativeAnswerCompletions(sql`r."presentationDecision"`, sql`r."continuousReplies"`)},

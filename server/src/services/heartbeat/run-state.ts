@@ -548,7 +548,7 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
 // projection omits resultJson (SQL_ASCII or oversized provider output). Select
 // only the evidence used by eligibility; never retrieve provider diagnostics.
 const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
-  case when ${heartbeatRuns.resultJson} is null then null else jsonb_build_object(
+  case when ${workspaceRestoreResultSql()} is null then null else jsonb_build_object(
     'startupCancellation', ${heartbeatRuns.resultJson} -> 'startupCancellation',
     'startupPreparationSettledAt', ${heartbeatRuns.resultJson} -> 'startupPreparationSettledAt',
     'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',

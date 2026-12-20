@@ -8,8 +8,9 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
-  executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { activityLog, agents, companies, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
+  executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
+  workspaceOperations } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { WORKSPACE_BUSY_HOLDER_STALE_AFTER_MS } from "../../modules/run-dispatch/index.js";
@@ -26,6 +27,12 @@ import { endUnstartedNativeCoordinator, preserveNativeFailedWorkspace, preserveO
 import { NativeWorkspaceFinalizationBusyError } from "./native-workspace-finalization-ownership.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { NATIVE_FINALIZATION_SUPERSEDED } from "./native-run-finalizer.js";
+import { NATIVE_COMPLETION_CONTRACT_SCHEMA } from "./completion-contracts.js";
+import { hasConfirmedSandboxStopAndRetain, prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../sandbox-stop-and-retain.js";
+import { nativeRunProjectionWork } from "./native-run-projection-work.js";
+import { activityRunProjectionRestColumns } from "../activity-run-projection.js";
+import { heartbeatService } from "../heartbeat.js";
 
 const RETIREMENT_FAILURE = "The previous run's session on this sandbox could not be retired (runner_port_holder_owner_not_settled).";
 const AUTHORITY_SCHEMA = remoteWorkspaceAuthoritySchema.shape.schema.value;
@@ -266,6 +273,39 @@ describe("an ended native writer whose save was not recorded still gets a system
     await expectRecordKept(f, recordBefore, resultBefore);
   });
 
+  it("a save the sweep could not write in time (a real PostgreSQL statement timeout) leaves nothing behind and is recorded on its retry", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const failed = await failBeforeProviderWork(f);
+    expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+    const recordBefore = await readRun(f);
+    const resultBefore = await storedResultText(f);
+    // The save's own write, the facts beside the result, is slower once than the save's statement timeout.
+    await db.execute(sql`create sequence fork_late_save_slow_once`);
+    await db.execute(sql.raw(`create function fork_late_save_slow_once() returns trigger language plpgsql as $$
+      begin if new.id = '${f.runId}'::uuid
+        and new.runner_profile_json->'${WORKSPACE_RESTORE_RETENTION_KEY}'->>'workspaceRestoreFailure' = 'restore_failed' then
+        if nextval('fork_late_save_slow_once') = 1 then perform pg_sleep(16); end if; end if; return new; end $$`));
+    await db.execute(sql`create trigger fork_late_save_slow_once before update on heartbeat_runs for each row execute function fork_late_save_slow_once()`);
+    try {
+      let retryAt: number | null = null;
+      expect(await preserveOrphanedNativeWorkspace(db, f.lease, { onDeferredDeadline: at => { retryAt = at; } })).toBe(false);
+      // The sweep comes back for it, and nothing of the timed-out save was kept.
+      expect(retryAt).toBeGreaterThan(Date.now());
+      expect(await holdsOf(f)).toEqual([]);
+      expect(await readRun(f)).toEqual(recordBefore);
+      await expectFilesKept(f);
+
+      expect(await preserveOrphanedNativeWorkspace(db, f.lease)).toBe(true);
+    } finally {
+      await db.execute(sql`drop trigger if exists fork_late_save_slow_once on heartbeat_runs`);
+      await db.execute(sql`drop function if exists fork_late_save_slow_once()`);
+      await db.execute(sql`drop sequence if exists fork_late_save_slow_once`);
+    }
+    await expectSystemSave(f, "late");
+    await expectFilesKept(f);
+    await expectRecordKept(f, recordBefore, resultBefore);
+  }, 60_000);
+
   it("Retry and a person's message record the save of a writer whose coordinator ended, and leave its stored result as it is", async () => {
     const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
     const failed = await failBeforeProviderWork(f);
@@ -284,6 +324,83 @@ describe("an ended native writer whose save was not recorded still gets a system
     // The durable work and the failure path's own save, arriving after it, record nothing more and still change nothing.
     await preservationPass();
     expect(await preserveNativeFailedWorkspace(db, await readRun(f), { allowPreterminal: true })).toBeTruthy();
+    expect(await holdsOf(f)).toHaveLength(1);
+    await expectRecordKept(f, recordBefore, resultBefore);
+  });
+
+  it("Retry records the save of a writer whose failure stored no result; run detail, execution evidence and the activity projection show it", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const failed = await failBeforeProviderWork(f);
+    expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+    // A failure that stored no result at all.
+    await db.update(heartbeatRuns).set({ resultJson: null }).where(eq(heartbeatRuns.id, f.runId));
+    const recordBefore = await readRun(f);
+
+    await preserveTaskRemoteWorkspaceWriter(db, f.companyId, f.issueId);
+
+    await expectSystemSave(f, "late");
+    await expectFilesKept(f);
+    await expectRecordKept(f, recordBefore, null);
+    const facts = { workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA } };
+    const heartbeat = heartbeatService(db);
+    expect((await heartbeat.getRun(f.runId))?.resultJson).toMatchObject(facts);
+    expect((await heartbeat.getRun(f.runId, { includeExecutionEvidence: true }))?.resultJson).toMatchObject(facts);
+    const [projected] = await db.select({ runId: heartbeatRuns.id, ...activityRunProjectionRestColumns(null) }).from(heartbeatRuns)
+      .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
+      .where(eq(heartbeatRuns.id, f.runId));
+    expect(projected!._resultBundle?.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed" });
+    expect(projected!._resultBundle?.execResult).toBeTruthy();
+    expect(await storedResultText(f)).toBeNull();
+  });
+
+  it("the projection work records the save of an ended superseded export, and leaves its stored result as it is", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    // A newer run's result superseded this run's finalizer while it exported the workspace: the run ended
+    // failed, its result was stored, and its files were never saved.
+    const contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId: f.companyId, issueId: f.issueId, revision: 1,
+      schemaVersion: NATIVE_COMPLETION_CONTRACT_SCHEMA, policyVersion: "fixture", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal", contractJson: {},
+      canonicalSha256: "a".repeat(64), createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ status: "failed", finishedAt: f.finishedAt, completionContractId: contractId,
+      nativePhase: "terminal_failure", errorCode: NATIVE_FINALIZATION_SUPERSEDED, error: "A newer run decided this task.",
+      resultJson: { finalizationPhase: "terminal_failure", finalizationReasonCode: NATIVE_FINALIZATION_SUPERSEDED } })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId: f.companyId, issueId: f.issueId, runId: f.runId,
+      completionContractId: contractId, serverFingerprint: resultId, schemaStatus: "accepted",
+      resultJson: { terminal: { runTerminalState: "succeeded" } }, canonicalSha256: "b".repeat(64) });
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", resultId, leaseOwner: null, leaseExpiresAt: null,
+      failureCode: NATIVE_FINALIZATION_SUPERSEDED, failureDetail: { workspaceFinalizeAttempt: 1 } })
+      .where(eq(nativeRunFinalizations.runId, f.runId));
+    // The run's release stopped and kept its sandbox (a plugin provider's stop), and the provider confirmed the stop.
+    const [pluginLease] = await db.update(environmentLeases).set({ metadata: { ...f.lease.metadata, pluginId: randomUUID() } })
+      .where(eq(environmentLeases.id, f.leaseId)).returning();
+    const stopping = await prepareSandboxStopAndRetain(db, pluginLease!);
+    expect(await settleStopOnlyCleanup(db, stopping!, { attemptId: String(stopping!.metadata?.pendingCleanupAttemptId),
+      receipt: { providerLeaseId: f.providerLeaseId, state: "stopped" } })).toBeTruthy();
+    expect(hasConfirmedSandboxStopAndRetain((await db.select().from(environmentLeases)
+      .where(eq(environmentLeases.id, f.leaseId)))[0]!)).toBe(true);
+    const recordBefore = await readRun(f);
+    const resultBefore = await storedResultText(f);
+
+    expect(await nativeRunProjectionWork(db).check({ id: f.runId, companyId: f.companyId, issueId: f.issueId, dueAt: 0 }))
+      .toBeNull();
+
+    const facts = { workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [f.leaseId] } };
+    const saved = await readRun(f);
+    expect(workspaceRestoreResult(saved)).toMatchObject(facts);
+    expect(saved.runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY]).toEqual(facts);
+    const holds = await holdsOf(f);
+    expect(holds).toHaveLength(1);
+    // An accepted result's files that were not put back: the hold is the board's, as on the failure path.
+    expect(holds[0]).toMatchObject({ ownerType: "board", fingerprint: `native-workspace:${f.runId}`, evidence: facts });
+    await expectFilesKept(f);
+    await expectRecordKept(f, recordBefore, resultBefore);
+    // It is no longer the work's candidate; another check records nothing twice.
+    expect(await nativeRunProjectionWork(db).check({ id: f.runId, companyId: f.companyId, issueId: f.issueId, dueAt: 0 }))
+      .toBeNull();
     expect(await holdsOf(f)).toHaveLength(1);
     await expectRecordKept(f, recordBefore, resultBefore);
   });
