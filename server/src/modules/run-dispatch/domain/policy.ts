@@ -163,6 +163,8 @@ export type QueuedRunFacts = {
   isUnstartedTaskQuestionAnswer?: boolean;
   /** The stored human response was verified again for bounded dependency interaction. */
   isDependencyBlockedInteractionResponse?: boolean;
+  /** A comment admitted for reply only, never a substitute for a verified card response. */
+  isDependencyBlockedComment?: boolean;
   isAgentBlockingQuestionAnswer?: boolean;
   /** A connection resolution or tool refresh can resume an agent waiting in review. */
   isConnectionContinuation?: boolean;
@@ -704,7 +706,8 @@ export function decideQueuedRunStaleness(
   if (facts.isWorkspaceBusyRetry &&
       !workspaceBusyRetryStatusAllowsRun(
         facts.issueStatus,
-        facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true,
+        facts.isDependencyBlockedComment === true ||
+          facts.isDependencyBlockedInteractionResponse === true || facts.isAgentBlockingQuestionAnswer === true,
       )) {
     return {
       stale: true,

@@ -883,6 +883,7 @@ export function createPostgresRunDispatchAdapter(
       isAuthorizedSourceScopedRecovery,
       isNonAssigneeWorkspaceBusyRetry: isNonAssigneeWorkspaceBusyRetry(retryReason, context),
       isWorkspaceBusyRetry: retryReason === WORKSPACE_BUSY_RETRY_REASON,
+      isDependencyBlockedComment: context.dependencyBlockedInteraction === true && isInteractionWake && !isResolvedInteractionContinuation,
       pendingAddressedCardId,
       resumeIntent,
       wakeCommentIdPresent: Boolean(wakeCommentId),
