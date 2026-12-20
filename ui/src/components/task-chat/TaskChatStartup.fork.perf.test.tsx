@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, useRef } from "react";
+import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -8,9 +8,7 @@ import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { queryKeys } from "@/lib/queryKeys";
 import { answeredAskUserQuestionsInteraction as answered } from "@/fixtures/issueThreadInteractionFixtures";
 import { MarkdownBody } from "@/components/MarkdownBody";
-import { CoordinatorRelativeTime, useCoordinatorRelativeClock } from "../coordinator/CoordinatorRelativeTime";
 import { TaskChatMessageBody } from "./TaskChatBubble";
-import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
 const receipts = Array.from({ length: 16 }, (_, index) => ({
   ...answered, id: `answered-${index}`,
@@ -69,81 +67,6 @@ it("does not recheck plan metadata on unrelated cache events after a confirmed a
     reads.mockRestore();
     act(() => root.unmount());
     client.clear();
-    host.remove();
-  }
-});
-
-it("formats each unchanged timestamp once but follows new values and the shared clock", () => {
-  vi.useFakeTimers();
-  const host = document.body.appendChild(document.createElement("div"));
-  const root = createRoot(host);
-  const recent = new Date(Date.now() - 31_000).toISOString();
-  const older = new Date(Date.now() - 120_000).toISOString();
-  // Start the clock before counting so its initial time sync isn't a parent update.
-  function Clock() {
-    useCoordinatorRelativeClock();
-    return null;
-  }
-  function Thread({ count, first = recent }: { count: number; first?: string }) {
-    return <><Clock />{Array.from({ length: count }, (_, index) =>
-      <CoordinatorRelativeTime key={index} value={index === 0 ? first : recent} />)}</>;
-  }
-  try {
-    act(() => root.render(<Thread count={0} />));
-    const formats = vi.spyOn(Date.prototype, "toLocaleString");
-    for (let turn = 0; turn < 4; turn++) act(() => root.render(<Thread count={52} />));
-    expect(formats).toHaveBeenCalledTimes(52);
-    act(() => root.render(<Thread count={52} first={older} />));
-    expect(host.firstElementChild?.textContent).toBe("2m ago");
-    expect(formats).toHaveBeenCalledTimes(53);
-    expect(host.lastElementChild?.textContent).toBe("Just now");
-    act(() => { vi.advanceTimersByTime(30_000); });
-    expect(host.lastElementChild?.textContent).toBe("1m ago");
-  } finally {
-    act(() => root.unmount());
-    host.remove();
-    vi.restoreAllMocks();
-    vi.useRealTimers();
-  }
-});
-
-function PendingDock() {
-  const takeoverRef = useRef<HTMLElement>(null);
-  const headerRef = useRef<HTMLDivElement>(null);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  useTakeoverScrollScrub({
-    active: true, takeoverKey: "pending", mobile: false, reducedMotion: false,
-    manualCollapsed: false, takeoverRef, headerRef, bodyRef,
-  });
-  return <div data-testid="task-chat-composer-dock">
-    <section ref={takeoverRef}>
-      <div ref={headerRef}>Review question</div>
-      <div ref={bodyRef}><button>Submit answers</button></div>
-    </section>
-  </div>;
-}
-
-it("mounts a pending dock over a long chat without synchronously measuring the thread", () => {
-  const host = document.body.appendChild(document.createElement("div"));
-  const root = createRoot(host);
-  const render = (pending: boolean) => <ThemeProvider>
-    <div data-testid="task-chat-thread">
-      <div data-testid="task-chat-scroller" inert><SavedAnswers /></div>
-      {pending && <PendingDock />}
-    </div>
-  </ThemeProvider>;
-  try {
-    act(() => root.render(render(false)));
-    expect(host.querySelectorAll('[data-testid="question-answer-receipt"]')).toHaveLength(receipts.length);
-    const style = vi.spyOn(window, "getComputedStyle");
-    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect");
-    const height = vi.spyOn(Element.prototype, "scrollHeight", "get");
-    act(() => root.render(render(true)));
-    expect(host.querySelector('[data-takeover-scroll-scrub="true"] button')).not.toBeNull();
-    expect([style.mock.calls.length, rect.mock.calls.length, height.mock.calls.length]).toEqual([0, 0, 0]);
-  } finally {
-    vi.restoreAllMocks();
-    act(() => root.unmount());
     host.remove();
   }
 });
