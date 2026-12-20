@@ -194,13 +194,32 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
     return result;
   }
 
-  it("evicts the whole local cache after settlement and cold open rehydrates the same Pi session", async () => {
+  it("evicts only the failover-backup slots after settlement and cold open rehydrates the same Pi session", async () => {
     const f = await fixture();
     const before = await f.db.select().from(nativeHarnessBackups)
       .where(and(eq(nativeHarnessBackups.companyId, f.companyId), eq(nativeHarnessBackups.scopeDigest, f.scopeDigest)));
-    const proof = vi.fn(async (input: { manifestSha256: string; root: string }) => {
+    const previousRoot = join(f.backupRoot, "previous");
+    await mkdir(previousRoot, { recursive: true });
+    await writeFile(join(previousRoot, "old-previous.txt"), "previous slot bytes\n", { mode: 0o600 });
+    const warmRoot = join(f.backupRoot, "warm");
+    await mkdir(join(warmRoot, "current"), { recursive: true });
+    await writeFile(join(warmRoot, "current", "manifest.json"), JSON.stringify(f.manifest), { mode: 0o600 });
+    const controlPlaneState = join(f.scopeRoot, "control-plane", "control-plane-state.json");
+    const localPiPath = join(f.currentRoot, "runner", "pi-sessions",
+      createHash("sha256").update(f.normalizedSessionId).digest("hex"), "session.jsonl");
+    const proof = vi.fn(async (input: {
+      manifestSha256: string;
+      root: string;
+      localPiFile: { path: string; bytes: number; sha256: string; headerId: string };
+    }) => {
       expect(input.manifestSha256).toBe(`sha256:${createHash("sha256").update(JSON.stringify(f.manifest)).digest("hex")}`);
       expect(existsSync(input.root)).toBe(true);
+      expect(input.localPiFile).toEqual({
+        path: localPiPath,
+        bytes: Buffer.byteLength(f.history),
+        sha256: createHash("sha256").update(f.history).digest("hex"),
+        headerId: f.providerSessionId,
+      });
       return true;
     });
     const result = await evictNativeHarnessLocalCache({
@@ -215,7 +234,11 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
     expect(result).toMatchObject({ evicted: true, reason: "evicted", bytesFreed: expect.any(Number) });
     expect(result.bytesFreed).toBeGreaterThan(0);
     expect(proof).toHaveBeenCalledTimes(1);
-    expect(existsSync(f.scopeRoot)).toBe(false);
+    expect(existsSync(f.scopeRoot)).toBe(true);
+    expect(existsSync(controlPlaneState)).toBe(true);
+    for (const slot of ["current", "previous", "warm"]) {
+      expect(existsSync(join(f.backupRoot, slot))).toBe(false);
+    }
 
     expect(await f.db.select().from(nativeHarnessBackups).where(and(
       eq(nativeHarnessBackups.companyId, f.companyId), eq(nativeHarnessBackups.scopeDigest, f.scopeDigest),
@@ -322,8 +345,77 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
       custodyProof: async () => true,
     });
     expect(result).toMatchObject({ evicted: true, reason: "evicted" });
-    expect(existsSync(f.scopeRoot)).toBe(false);
+    expect(existsSync(f.scopeRoot)).toBe(true);
+    expect(existsSync(join(f.scopeRoot, "control-plane", "control-plane-state.json"))).toBe(true);
+    expect(existsSync(join(f.scopeRoot, "failover-backups", "current"))).toBe(false);
+    expect(existsSync(join(f.scopeRoot, "failover-backups", "warm"))).toBe(false);
   });
+
+  it.each([
+    ["continuity-breaks", "continuity_breaks_present"],
+    ["quarantine", "quarantine_present"],
+  ] as const)("refuses and keeps a scope holding %s", async (entry, reason) => {
+    const f = await fixture();
+    const oldConversation = join(f.scopeRoot, entry, "server-only-old-conversation", "session.jsonl");
+    await mkdir(join(f.scopeRoot, entry, "server-only-old-conversation"), { recursive: true });
+    await writeFile(oldConversation, JSON.stringify({ type: "session", id: f.providerSessionId }) + "\n", { mode: 0o600 });
+    const result = await evictNativeHarnessLocalCache({
+      db: f.db,
+      storage: f.storage,
+      companyId: f.companyId,
+      scopeDigest: f.scopeDigest,
+      stateBase: f.stateBase,
+      custodyProof: async () => true,
+    });
+    expect({
+      evicted: result.evicted,
+      reason: result.reason,
+      bytesFreed: result.bytesFreed,
+      scopeRootExists: existsSync(f.scopeRoot),
+      oldConversationExists: existsSync(oldConversation),
+      currentSlotExists: existsSync(f.currentRoot),
+    }).toEqual({
+      evicted: false,
+      reason,
+      bytesFreed: 0,
+      scopeRootExists: true,
+      oldConversationExists: true,
+      currentSlotExists: true,
+    });
+  });
+
+  it.each(["codex-home", "opencode", "acpx", "cursor-cloud"] as const)(
+    "refuses and keeps a scope holding the %s non-Pi provider home",
+    async home => {
+      const f = await fixture();
+      const providerState = join(f.scopeRoot, home, "provider-state.json");
+      await mkdir(join(f.scopeRoot, home), { recursive: true });
+      await writeFile(providerState, JSON.stringify({ kind: home }) + "\n", { mode: 0o600 });
+      const result = await evictNativeHarnessLocalCache({
+        db: f.db,
+        storage: f.storage,
+        companyId: f.companyId,
+        scopeDigest: f.scopeDigest,
+        stateBase: f.stateBase,
+        custodyProof: async () => true,
+      });
+      expect({
+        evicted: result.evicted,
+        reason: result.reason,
+        bytesFreed: result.bytesFreed,
+        scopeRootExists: existsSync(f.scopeRoot),
+        providerStateExists: existsSync(providerState),
+        currentSlotExists: existsSync(f.currentRoot),
+      }).toEqual({
+        evicted: false,
+        reason: "non_pi_provider_home_present",
+        bytesFreed: 0,
+        scopeRootExists: true,
+        providerStateExists: true,
+        currentSlotExists: true,
+      });
+    },
+  );
 
   it("keeps the copy when the local owner is unknown", async () => {
     const f = await fixture();
@@ -358,6 +450,8 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
     release.resolve();
     await holding;
     expect(await eviction).toMatchObject({ evicted: true, reason: "evicted" });
-    expect(existsSync(f.scopeRoot)).toBe(false);
+    expect(existsSync(f.scopeRoot)).toBe(true);
+    expect(existsSync(join(f.scopeRoot, "control-plane", "control-plane-state.json"))).toBe(true);
+    expect(existsSync(f.currentRoot)).toBe(false);
   });
 });
