@@ -2024,8 +2024,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             sourceKind: "blocker_attention",
             subject: issueSubject(prefix, candidate.terminalSummary),
             whyNow: candidate.state === "needs_attention"
-              ? "Blocks 0 tasks and needs human attention."
-              : "Blocks 0 tasks; choose the next owner or action.",
+              ? "Needs human attention."
+              : "Choose the next owner or action.",
             decisionVerbs: decisionVerbs(
               { id: "unblock", label: "Unblock", description: "Repair or replace the stalled blocker path." },
               { id: "reassign", label: "Reassign", description: "Assign the stalled blocker to a live owner." },
@@ -2600,9 +2600,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!state || item.sourceKind !== "blocker_attention") continue;
           const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
           const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-          item.whyNow = state === "needs_attention"
-            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
-            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          if (blockedTaskCount > 0) {
+            item.whyNow = state === "needs_attention"
+              ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
+              : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          }
           if (item.detail?.kind === "blocker") {
             item.detail = { ...item.detail, blockedTaskCount };
           }
