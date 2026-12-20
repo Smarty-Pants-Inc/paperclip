@@ -21517,7 +21517,15 @@ export async function readRemoteRunnerProviderState(input: {
         ? error.message : "bounded_read_failed";
       throw new Error(`runner_remote_provider_state_unavailable: ${reason}`, { cause: error });
     }
-    return record(JSON.parse(bytes.toString("utf8")));
+    let state: unknown;
+    try {
+      state = JSON.parse(bytes.toString("utf8"));
+    } catch {
+      // V8's parse error quotes a fragment of the bytes, and this file can hold a provider's
+      // credentials. Refuse with one fixed reason, as the same class, and keep no cause.
+      throw new SyntaxError("runner_remote_provider_state_unavailable: invalid_json");
+    }
+    return record(state);
   } finally {
     clearTimeout(readTimeout);
     if (timedOut && syncOut) {
