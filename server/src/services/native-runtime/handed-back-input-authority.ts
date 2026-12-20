@@ -24,10 +24,11 @@ const record = (value: unknown): Record<string, unknown> =>
  * (`task` is the locked row). False keeps the receipt saved: the caller neither promotes nor cancels it, and the
  * saved-receipt worker asks again on its next pass.
  *
- * A local stand-in with the shared check's signature and semantics (the shared check is not landed yet): the swap is
- * this module's import. Only the promotion form (four arguments) and the handed-back comment kind are used here; the
- * claim (`runId`) and checkout/dispatch (`requireExecution`) forms are the shared check's. Not current while either
- * holds:
+ * Kept apart from the shared check (saved-receipt-authority.ts) on purpose, with its signature: the shared check takes
+ * any board move since the receipt was saved as not current, which would strand a handed-back comment saved before the
+ * board moves the task on (blocked to in_review, for one). Only the promotion form (four arguments) and the handed-back
+ * comment kind are used here; the claim (`runId`) and checkout/dispatch (`requireExecution`) forms are the shared
+ * check's. Not current while either holds:
  *  (a) a person's Stop on a run of this task by this agent came at or after the receipt's request, in either order of
  *      the Stop's run and the receipt;
  *  (b) the board's current decision does not admit the agent's next turn: the task is done or cancelled, belongs to

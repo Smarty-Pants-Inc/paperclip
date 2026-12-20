@@ -3221,7 +3221,7 @@ export {
   type GitHubVerificationCheckCode,
 } from "./types/github-app-setup.js";
 export * from "./decision-models.js";
-export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference } from "./primary-agent.js";
+export { updatePrimaryAgentSchema, type UpdatePrimaryAgent, type PrimaryAgentPreference, primaryAgentMessageSchema, type PrimaryAgentMessage } from "./primary-agent.js";
 
 export * from "./agent-avatar-upload.js";
 

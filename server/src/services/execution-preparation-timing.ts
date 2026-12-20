@@ -130,7 +130,7 @@ export type ExecutionPhase =
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
-  | "workspace.remote.initial_save"
+  | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
   | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
   | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"
@@ -147,7 +147,9 @@ export type ExecutionPhase =
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
-  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
+  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish"
+  | "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint"
+  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock";
 
 // recordRunId: the run whose preparation log receives nested measureRunPhase
 // steps. A traced step opens its own scope, so it carries its preparation
