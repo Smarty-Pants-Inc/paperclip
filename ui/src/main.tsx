@@ -12,6 +12,7 @@ import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import { SentryGate } from "./components/SentryGate";
 import { ReplayWorkContentVisibility } from "./lib/analytics/replay-work-content";
 import { CompanyProvider, useCompany } from "./context/CompanyContext";
+import { PinnedNavigationProvider } from "./context/PinnedNavigationProvider";
 import { LinkPreviewProvider } from "./context/LinkPreviewContext";
 import { LiveUpdatesProvider } from "./context/LiveUpdatesProvider";
 import { BreadcrumbProvider } from "./context/BreadcrumbContext";
@@ -170,7 +171,9 @@ getOrCreatePaperclipReactRoot(window, rootElement).render(
                               <DialogProvider>
                                 <TaskCancellationProvider>
                                 <DesignSandboxProvider><CompanyVoiceCalls><CompanyLinkPreviews>
-                                  <FinishedReasoningDefault.Provider value="inline"><App /></FinishedReasoningDefault.Provider>
+                                  <PinnedNavigationProvider>
+                                    <FinishedReasoningDefault.Provider value="inline"><App /></FinishedReasoningDefault.Provider>
+                                  </PinnedNavigationProvider>
                                 </CompanyLinkPreviews></CompanyVoiceCalls></DesignSandboxProvider>
                                 </TaskCancellationProvider>
                               </DialogProvider>

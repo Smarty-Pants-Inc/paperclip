@@ -1967,6 +1967,7 @@ export {
 
 export {
   sidebarOrderPreferenceSchema,
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
 } from "./validators/sidebar-preferences.js";
