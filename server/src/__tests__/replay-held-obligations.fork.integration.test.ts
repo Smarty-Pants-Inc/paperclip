@@ -486,15 +486,19 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     }
   });
 
-  it.each([false, true])("a queued carrier's later peer message respects the board, blocked: %s", async blocked => {
+  it.each(["open", "blocked", "blocked with another user message"])("a queued carrier's later peer message respects the board: %s", async order => {
+    const blocked = order !== "open";
+    const mixed = order === "blocked with another user message";
     const f = await repaired();
     const api = board(f), path = `/api/issues/${f.issueId}`;
     const unblockDescriptor = { owner: "board", action: "Wait for the second review" };
     const commentId = randomUUID();
     let followupId: string;
+    const personIds: string[] = [];
     closeProcessRunAdmission();
     try {
-      await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
+      if (mixed) personIds.push((await api.post(`${path}/comments`).send({ body: "Prepare the revised plan." }).expect(201)).body.id);
+      else await api.post(`${path}/retry`).send({ observedRunId: f.runId, idempotencyKey: randomUUID() }).expect(202);
       await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["queued"]));
       await h.db.insert(issueComments).values({ companyId: f.companyId, issueId: f.issueId, id: commentId, authorType: "agent",
         authorAgentId: f.sender, body: "The follow-up review is ready." });
@@ -505,6 +509,12 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       const later = (await f.wakes()).find(row => row.payload?.commentId === commentId)!;
       expect(later).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorId: f.sender });
       followupId = later.id;
+      if (mixed) {
+        const note = await api.post(`${path}/comments`).send({ body: "Include the updated estimates too." }).expect(201);
+        personIds.push(note.body.id);
+        await waitForReal(async () => expect((await f.wakes()).find(w => w.payload?.commentId === note.body.id))
+          .toMatchObject({ requestedByActorId: f.userId, status: "deferred_issue_execution", runId: null }));
+      }
       if (blocked) await api.patch(path).send({ status: "blocked", unblockDescriptor }).expect(200);
       resetProcessRunAdmissionForTests();
       await f.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
@@ -522,8 +532,14 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     const readers = (await f.runs()).filter(r => r.status === "succeeded" && (r.contextSnapshot?.wakeCommentIds as string[])?.includes(commentId));
     expect(readers).toHaveLength(1);
     expect((await f.wakes()).find(w => w.id === followupId)).toMatchObject({ runId: readers[0]!.id, requestedByActorId: f.sender });
+    const ids = [commentId, f.commentId, ...personIds];
+    if (mixed) {
+      expect((readers[0]!.contextSnapshot?.wakeCommentIds as string[]).slice().sort()).toEqual([...ids].sort());
+      for (const id of personIds) expect((await f.wakes()).filter(w => w.payload?.commentId === id && w.status === "coalesced"))
+        .toMatchObject([{ runId: readers[0]!.id, requestedByActorType: "user", requestedByActorId: f.userId }]);
+    }
     expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
-      commentIds: [commentId, f.commentId] })).toEqual(new Set([commentId, f.commentId]));
+      commentIds: ids })).toEqual(new Set(ids));
   });
 
   it.each([false, true])("a board block after the continuation decision survives release, drain first: %s", async drainFirst => {
