@@ -3,7 +3,9 @@
 // and the production checkpoint selector/builder. A prior native run exists with its provider
 // checkpoint bound to the old Runner root; the new allocation restores the same files under a new
 // root. On the base the builder refuses the checkpoint and rotates to a fresh session id (RED).
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { buildNativeHarnessBackupManifest, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
@@ -14,7 +16,7 @@ import { eq, sql } from "drizzle-orm";
 import { readNativeWorkspaceRebind } from "./native-workspace-root-remap.js";
 import {
   agents, applyPendingMigrations, closeRegisteredClients, companies, createDb,
-  environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, workspaceOperations,
+  environmentLeases, environments, executionWorkspaces, heartbeatRuns, issues, workspaceOperations, nativeRunFinalizations,
 } from "@paperclipai/db";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
@@ -215,6 +217,42 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(built.checkpoint, "the restored workspace on a new box silently started a fresh native session").not.toBeNull();
     expect(built.normalizedSessionId).toBe(sessionId);
     expect(built.checkpoint).toMatchObject({ workingDirectory: expectedRoot, providerSessionId: sessionId, providerRecoveryPolicy: "same_session_only" });
+    const move = workspaceRebind!, runnerInstanceId = randomUUID(), bootId = randomUUID();
+    const scopeDigest = createHash("sha256").update(sessionId).digest("hex");
+    const backupRoot = path.join(root, "failover-backups"), current = path.join(backupRoot, "current");
+    const hashes = async (base: string) => Promise.all(["runner/pi-sessions/control/session.jsonl", "runner/run-log/1", "runner/run-log/2"]
+      .map(async file => createHash("sha256").update(await fs.readFile(path.join(base, file))).digest("hex")));
+    await fs.mkdir(path.join(current, "runner/pi-sessions/control"), { recursive: true });
+    await fs.mkdir(path.join(current, "runner/run-log"));
+    await fs.mkdir(path.join(current, "codex-home"));
+    await fs.writeFile(path.join(current, "runner/pi-sessions/control/session.jsonl"), JSON.stringify({ type: "session", cwd: first.remoteRoot }) + "\n");
+    for (const part of [1, 2]) await fs.writeFile(path.join(current, `runner/run-log/${part}`), `${first.remoteRoot}/step-${part}`);
+    const runner = { schema: "paperclip.runner.durable.state.v1", runId: ids.run, lifecycle: "suspended", runnerInstanceId, normalizedSessionId: sessionId };
+    const state = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId: sessionId,
+      activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server", cwd: first.remoteRoot },
+      goal: { objective: `${first.remoteRoot}/not-a-path-field` } };
+    const write = (name: string, value: unknown) => fs.writeFile(path.join(current, name), JSON.stringify(value));
+    await write("runner/runner-state.json", runner);
+    await write("runner/codex-provider-state.json", state);
+    const manifest = buildNativeHarnessBackupManifest({ backupRoot: current, execution: previousExecution, runnerInstanceId,
+      providerSessionIdentity: { providerSessionId: sessionId, providerBackendSessionId: null, providerSessionIdentity: null },
+      sourceProviderLeaseId: move.saved.providerLeaseId });
+    await write("manifest.json", manifest);
+    const original = await fs.readFile(path.join(current, "manifest.json")), trace = await hashes(current);
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, issueId: ids.issue, runId: ids.run,
+      phase: "observed", controllerBootId: bootId, controllerGeneration: 1, leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) });
+    const owner = await nativeHarnessBackupOwner(db, { companyId: ids.company, issueId: ids.issue, runId: ids.run, bootId });
+    await persistNativeHarnessBackup({ db, storage, owner, scopeDigest, root: current });
+    await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId,
+      runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: move, sessionCheckpoint: built.checkpoint })}::jsonb` })
+      .where(eq(heartbeatRuns.id, currentRunId));
+    const restoredRoot = path.join(root, "cache-loss", "failover-backups");
+    const restore = (dir: string) => restoreDurableNativeHarnessBackup({ db, storage, companyId: ids.company, scopeDigest, backupRoot: dir });
+    expect(await restore(restoredRoot)).toBe(true);
+    const selectedBackup = await verifyNativeHarnessBackupStreamed({ root: path.dirname(restoredRoot), execution: built.execution, runnerInstanceId });
+    expect(await hashes(path.join(restoredRoot, "current"))).toEqual(trace);
+    expect(selectedBackup, "the stored backup still binds the old execution cwd").not.toBeNull();
+    expect(await fs.readFile(path.join(restoredRoot, "previous/manifest.json"))).toEqual(original);
     const op = workspaceRebind!.saveOperationId;
     for (const value of [sql`jsonb_set(metadata, '{manifestDigest}', to_jsonb(repeat('0',64)))`, sql`metadata - 'manifestDigest'`]) {
       await db.update(workspaceOperations).set({ metadata: value }).where(eq(workspaceOperations.id, op));
