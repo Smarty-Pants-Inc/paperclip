@@ -229,9 +229,16 @@ async function teardown(db: Db) {
     await releaseCompanyDeletionClaim(db, ids, claimId);
   } catch (error) {
     if (!failure) throw error;
-    // Only the error's kind and database code: its message or stack could carry a connection string.
-    const code = (error as { code?: unknown }).code;
-    console.error(`[seed] releasing the reseed's claim failed too (${error instanceof Error ? error.name : typeof error}${typeof code === "string" ? `, ${code}` : ""})`);
+    // A fixed notice and, only when it is one, a five-character SQLSTATE: nothing of the error's own text, whose
+    // message, name or stack could carry a connection string.
+    // The database's error is the query error's cause.
+    let sqlState: string | null = null;
+    for (let current: unknown = error, depth = 0; !sqlState && depth < 4 && current && typeof current === "object"; depth += 1) {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) sqlState = code;
+      current = (current as { cause?: unknown }).cause;
+    }
+    console.error(`[seed] releasing the reseed's claim failed too${sqlState ? ` (SQLSTATE ${sqlState})` : ""}`);
   }
   if (failure) throw failure;
 

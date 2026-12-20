@@ -145,6 +145,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
   const report = async () => {
     const read = await server.api("GET", "/instance/kept-storage");
     expect(read.status, JSON.stringify(read.body)).toBe(200);
+    // What the limit is checked against is the instance's usage row, kept by database triggers from each company's own
+    // writes. At every read it must equal the sums of the queue's kept rows and of the companies' reservations, read in
+    // the same snapshot: through claims, refused claims rolled back, stopped teardowns released and teardowns finished.
+    expect(read.body.limitUsedBytes, "the usage row against the sums it stands for")
+      .toBe(Number(read.body.keptBytes) + Number(read.body.reservedByCompanyDeletions?.bytes));
     return read.body;
   };
   /** The count before a case acts. Read without checking it, so that the case's own checks on files come first. */
@@ -646,14 +651,19 @@ describe("what is kept while connection content deletion is off, and its limit, 
     let ended: { code: number | null; signal: NodeJS.Signals | null } | undefined;
     const closed = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
       child.once("close", (code, signal) => { ended = { code, signal }; resolve(ended); }));
+    // Any credential in a connection string, a bearer header or a password setting is masked over the whole output
+    // first; only then is its end cut, so that no part of one is left without its marker. The raw output is never
+    // handed to an assertion: `has` answers true or false, and failure messages quote only the masked tail.
+    const masked = () => output
+      .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/@]*@/gi, "$1***@")
+      .replace(/(bearer\s+)\S+/gi, "$1***")
+      .replace(/(password\s*[=:]\s*)\S+/gi, "$1***");
     return {
       closed,
       ended: () => ended,
-      output: () => output,
-      /** The end of the output for a failure message, with any credential in a connection string or bearer header masked. */
-      tail: () => output.slice(-3000)
-        .replace(/(postgres(?:ql)?:\/\/)[^\s/@]*@/gi, "$1***@")
-        .replace(/(bearer\s+)\S+/gi, "$1***"),
+      has: (text: string) => output.includes(text),
+      /** The end of the masked output, for a failure message. */
+      tail: () => masked().slice(-3000),
       async stop() { if (ended === undefined) { child.kill("SIGKILL"); await closed; } },
     };
   }
@@ -730,7 +740,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const outcome = await untilDoneOrExited(reseed, bArchived, "the demo reseed answering or archiving B");
       expect(outcome, `the reseed archived B: its batch claim was admitted\n${reseed.tail()}`).toBe("exited");
       expect(reseed.ended(), reseed.tail()).toEqual({ code: 1, signal: null });
-      expect(reseed.output()).toContain("Deleting this company was refused, and nothing was deleted");
+      expect(reseed.has("Deleting this company was refused, and nothing was deleted"), reseed.tail()).toBe(true);
       expect((await db.select().from(companies).where(eq(companies.id, b.companyId)))[0]?.status).toBe("active");
       expect(await exists(savedB.objectKey)).toBe(true);
       expect(await queued(b.companyId)).toEqual([]);
@@ -779,7 +789,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
 
       reseed = startDemoReseed();
       expect(await reseed.closed, reseed.tail()).toEqual({ code: 1, signal: null });
-      expect(reseed.output()).toContain("fixture: teardown stopped");
+      expect(reseed.has("fixture: teardown stopped"), reseed.tail()).toBe(true);
       const xRow = (await db.select().from(companies).where(eq(companies.id, x.companyId)))[0];
       const xRemoved = xRow === undefined;
       if (!xRemoved) expect(xRow.status).toBe("archived");
@@ -803,6 +813,54 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await db.execute(sql.raw(`drop trigger if exists ${fail} on stored_object_deletions; drop function if exists ${fail}();`));
       await db.update(companies).set({ name: "Kept storage" }).where(eq(companies.name, DEMO_NAME));
       await removeFill?.();
+    }
+  }, 180_000);
+
+  it("reports a failed release of the demo reseed's claim with a fixed notice only, when its removal stopped too", async () => {
+    // Company Y (30 bytes) carries the demo's name. Y's teardown stops (a fault injected on Y's queue insert), and the
+    // release of the reseed's claim on Y fails too, with an error whose text carries a fixture connection string. The
+    // reseed must end with the teardown's error and log the release's failure as a fixed notice with its SQLSTATE,
+    // never the release error's own text.
+    const suffix = randomUUID().replaceAll("-", "");
+    const fail = `kept_storage_fail_${suffix}`;
+    const refuse = `kept_storage_release_${suffix}`;
+    const marker = `fixture-credential-${suffix}`;
+    let reseed: ReturnType<typeof startDemoReseed> | null = null;
+    let yId: string | null = null;
+    try {
+      const y = await demoCompany();
+      yId = y.companyId;
+      const savedY = await savedResponse(y.companyId, 30);
+      const reservedBefore = Number((await server.api("GET", "/instance/kept-storage")).body?.reservedByCompanyDeletions?.bytes ?? Number.NaN);
+      await db.execute(sql.raw(`create function ${fail}() returns trigger language plpgsql as $$ begin
+          raise exception 'fixture: teardown stopped'; end $$;
+        create trigger ${fail} before insert on stored_object_deletions for each row
+          when (new.company_id = '${y.companyId}') execute function ${fail}();
+        create function ${refuse}() returns trigger language plpgsql as $$ begin
+          raise exception 'fixture: release stopped at postgres://paperclip:${marker}@db.invalid/paperclip password=${marker}'; end $$;
+        create trigger ${refuse} before update of deletion_reservations on companies for each row
+          when (new.id = '${y.companyId}' and old.deletion_reservations is not null
+            and (new.deletion_reservations is null or not (new.deletion_reservations @> old.deletion_reservations)))
+          execute function ${refuse}();`));
+
+      reseed = startDemoReseed();
+      expect(await reseed.closed, reseed.tail()).toEqual({ code: 1, signal: null });
+      expect(reseed.has("fixture: teardown stopped"), reseed.tail()).toBe(true);
+      expect(reseed.has("[seed] releasing the reseed's claim failed too (SQLSTATE P0001)"), reseed.tail()).toBe(true);
+      expect(reseed.has(marker), "the release error's own text was logged").toBe(false);
+      expect(reseed.has("fixture: release stopped"), "the release error's own text was logged").toBe(false);
+      // Y stays archived, its saved response stored and unqueued; its claim's entry stays counted (more than is kept,
+      // never less), as the release failed.
+      expect((await db.select().from(companies).where(eq(companies.id, y.companyId)))[0]?.status).toBe("archived");
+      expect(await keptQueued(y.companyId)).toEqual([]);
+      expect(await exists(savedY.objectKey)).toBe(true);
+      expect((await report()).reservedByCompanyDeletions.bytes - reservedBefore).toBe(30);
+    } finally {
+      await reseed?.stop();
+      await db.execute(sql.raw(`drop trigger if exists ${fail} on stored_object_deletions; drop function if exists ${fail}();
+        drop trigger if exists ${refuse} on companies; drop function if exists ${refuse}();`));
+      if (yId) await db.update(companies).set({ deletionReservations: null }).where(eq(companies.id, yId));
+      await db.update(companies).set({ name: "Kept storage" }).where(eq(companies.name, DEMO_NAME));
     }
   }, 180_000);
 
@@ -833,7 +891,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const dGone = async () => (await db.select().from(companies).where(eq(companies.id, d.companyId))).length === 0;
       const outcome = await untilDoneOrExited(reseed, dGone, "the demo reseed removing D");
       expect(outcome, `the reseed ended before removing D\n${reseed.tail()}`).toBe("done");
-      expect(reseed.output()).not.toContain("Deleting this company was refused");
+      expect(reseed.has("Deleting this company was refused"), reseed.tail()).toBe(false);
       expect(await keptQueued(d.companyId)).toEqual([{ kind: "saved_response", objectKey: savedD.objectKey, byteSize: 10 }]);
       expect(await exists(savedD.objectKey)).toBe(true);
       // Over the limit by the bytes that arrived after the check; the report shows the real total.

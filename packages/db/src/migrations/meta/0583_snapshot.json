@@ -52904,6 +52904,45 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
+    "public.kept_storage_usage": {
+      "name": "kept_storage_usage",
+      "schema": "",
+      "columns": {
+        "id": {
+          "name": "id",
+          "type": "boolean",
+          "primaryKey": true,
+          "notNull": true,
+          "default": true
+        },
+        "kept_bytes": {
+          "name": "kept_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
+        "reserved_bytes": {
+          "name": "reserved_bytes",
+          "type": "bigint",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        }
+      },
+      "indexes": {},
+      "foreignKeys": {},
+      "compositePrimaryKeys": {},
+      "uniqueConstraints": {},
+      "policies": {},
+      "checkConstraints": {
+        "kept_storage_usage_one_row": {
+          "name": "kept_storage_usage_one_row",
+          "value": "\"kept_storage_usage\".\"id\""
+        }
+      },
+      "isRLSEnabled": false
+    },
     "public.labels": {
       "name": "labels",
       "schema": "",

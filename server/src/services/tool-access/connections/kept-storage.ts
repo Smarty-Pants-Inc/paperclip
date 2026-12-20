@@ -18,7 +18,7 @@
 // PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES, and says so. It never deletes anything: no run log, run record, session trace
 // or saved response is touched to make room. While deletion is on, nothing is kept and the limit does not apply.
 import { and, count, eq, inArray, max, min, sql, type SQL } from "drizzle-orm";
-import { assets, companies, issueAttachments, storedObjectDeletions, type Db } from "@paperclipai/db";
+import { assets, companies, issueAttachments, keptStorageUsage, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { conflict } from "../../../errors.js";
 import { CONNECTION_CONTENT_DELETION_VARIABLE, connectionContentDeletionDisabled } from "./content-deletion-policy.js";
 import { assetKindSql, notTraceSql } from "./stored-object-deletion.js";
@@ -50,27 +50,20 @@ const companyReservedSql = (deletionReservations: SQL) =>
   sql`(select coalesce(max(entry.value::bigint), 0) from jsonb_each_text(${deletionReservations}) entry)`;
 
 /**
- * Bytes reserved by company deletions claimed but not yet torn down, other than those of `exceptCompanyIds`, whatever
- * the company's status: a claim's teardown queues them even if the company was stopped or archived again meanwhile.
+ * What counts against the limit, from the instance-owned row kept_storage_usage: the kept queue rows' recorded bytes and
+ * the bytes reserved by claimed company deletions. Database triggers (migration 0583) keep that row in step with every
+ * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission reads
+ * this one row and no company's records. A teardown queues a company's rows and deletes its reservation in one commit,
+ * which moves its bytes from reserved to kept in one change of the row: they are never missed, nor counted twice.
+ * Each admission runs before its own transaction queues or reserves anything, so the row's committed figures are all
+ * that is already kept.
  */
-const reservedSql = (exceptCompanyIds: string[] = []) => sql`(select coalesce(sum(${companyReservedSql(sql`reserving.deletion_reservations`)}), 0)
-  from ${companies} reserving where reserving.deletion_reservations is not null
-  ${exceptCompanyIds.length ? sql`and reserving.id not in (${sql.join(exceptCompanyIds.map((id) => sql`${id}::uuid`), sql`, `)})` : sql``})`;
-
-/**
- * What counts against the limit: the kept queue rows and the bytes reserved by claimed company deletions, read in ONE
- * statement. A teardown queues a company's rows and deletes its reservation in one commit; one statement sees that
- * commit wholly or not at all, so the same bytes are never missed (nor counted twice) between two reads.
- */
-async function keptTotals(tx: Tx, exceptCompanyIds: string[] = []) {
-  const [row] = await tx.select({
-    rows: count(),
-    bytes: bytesOf,
-    reservedBytes: sql<number>`${reservedSql(exceptCompanyIds)}`.mapWith(Number),
-  }).from(storedObjectDeletions).where(kept);
-  const keptBytes = Number(row?.bytes ?? 0);
+async function keptUsage(tx: Tx) {
+  const [row] = await tx.select({ keptBytes: keptStorageUsage.keptBytes, reservedBytes: keptStorageUsage.reservedBytes })
+    .from(keptStorageUsage).where(eq(keptStorageUsage.id, true));
+  const keptBytes = Number(row?.keptBytes ?? 0);
   const reservedBytes = Number(row?.reservedBytes ?? 0);
-  return { rows: Number(row?.rows ?? 0), keptBytes, reservedBytes, bytes: keptBytes + reservedBytes };
+  return { keptBytes, reservedBytes, bytes: keptBytes + reservedBytes };
 }
 
 /**
@@ -98,6 +91,8 @@ export async function keptStorageReport(db: Pick<Db, "transaction">) {
       companies: count(),
       bytes: sql<number>`coalesce(sum(${companyReservedSql(sql`${companies.deletionReservations}`)}), 0)`.mapWith(Number),
     }).from(companies).where(sql`${companies.deletionReservations} is not null`);
+    // The figures the limit is checked against, from the same snapshot: they equal keptBytes plus the reserved bytes.
+    const usage = await keptUsage(tx);
     const limit = keptStorageLimit();
     const keptRows = byKind.reduce((sum, row) => sum + Number(row.rows), 0);
     const keptBytes = byKind.reduce((sum, row) => sum + Number(row.bytes), 0);
@@ -122,8 +117,8 @@ export async function keptStorageReport(db: Pick<Db, "transaction">) {
       queuedFiles: { rows: Number(files?.rows ?? 0), bytes: Number(files?.bytes ?? 0) },
       // Company deletions claimed but not yet torn down: their saved responses' bytes, held against the limit.
       reservedByCompanyDeletions: { companies: Number(reserved?.companies ?? 0), bytes: reservedBytes },
-      // What the limit is checked against: keptBytes plus the reserved bytes.
-      limitUsedBytes: keptBytes + reservedBytes,
+      // What the limit is checked against, from the instance's usage row: keptBytes plus the reserved bytes.
+      limitUsedBytes: usage.bytes,
     };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
@@ -184,7 +179,7 @@ export async function refuseOverKeptStorageLimit(tx: Tx, addition: () => Promise
   await tx.execute(KEPT_STORAGE_LOCK);
   const adding = await addition();
   if (adding.rows === 0) return;
-  const now = await keptTotals(tx);
+  const now = await keptUsage(tx);
   const limit = keptStorageLimit();
   if (now.bytes + adding.bytes > limit.bytes) throw refusal(action, adding);
 }
@@ -211,14 +206,16 @@ export async function reserveCompanyDeletionKeptStorage(tx: WriteTx, companyIds:
   await tx.execute(KEPT_STORAGE_LOCK);
   const { each, total } = await read();
   if (total.rows === 0) return;
-  const now = await keptTotals(tx, companyIds);
-  // The claimed companies' rows are locked by the claim, so no teardown or release changes their entries meanwhile.
+  const now = await keptUsage(tx);
+  // The claimed companies' rows are locked by the claim, so no teardown or release changes their entries meanwhile:
+  // their committed entries, read here, are the ones the usage row already counts. Only the claimed companies are read.
   const held = await tx.select({
     id: companies.id,
     bytes: sql<number>`${companyReservedSql(sql`${companies.deletionReservations}`)}`.mapWith(Number),
   }).from(companies).where(inArray(companies.id, companyIds));
   const heldBytes = new Map(held.map((row) => [row.id, Number(row.bytes)]));
-  const charged = each.reduce((sum, row) => sum + Math.max(heldBytes.get(row.id) ?? 0, row.bytes), 0);
+  // The usage row already counts each claimed company at its largest held entry; the claim adds only what goes beyond it.
+  const charged = each.reduce((sum, row) => sum + Math.max(0, row.bytes - (heldBytes.get(row.id) ?? 0)), 0);
   const limit = keptStorageLimit();
   if (now.bytes + charged > limit.bytes) throw refusal("company_deletion", total);
   for (const row of each) {
