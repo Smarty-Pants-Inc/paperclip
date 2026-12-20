@@ -1107,6 +1107,7 @@ export type StrandedWorkspaceRetry = {
  * escalates the task once instead of trying again on every pass. */
 export type StrandedRecoveryOutcome = {
   retryExhausted?: boolean;
+  retryChainExhausted?: boolean;
   /** Stop won the scheduler's locked recheck after the sweep read the run. */
   personStopped?: boolean;
   workspaceWaitChanged?: boolean;
@@ -6129,7 +6130,7 @@ export function recoveryService(
             issue,
             previousStatus: "in_review",
             latestRun: participantLatestRun,
-            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(Boolean(withheld)),
+            notice: buildExecutionReviewParticipantRecoveryNoticeSeed(Boolean(withheld && reviewOutcome.retryChainExhausted)),
             recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
             workspaceWait: withheld, refusals,
           });
