@@ -1641,7 +1641,7 @@ function NewSkillWizard({
                 />
               ))}
               <Input
-                aria-label={uiRefresh ? "Hex color" : undefined}
+                aria-label="Hex color"
                 value={draft.color}
                 onChange={(event) => patchDraft({ color: event.target.value })}
                 className="h-7 w-28 font-mono text-xs"

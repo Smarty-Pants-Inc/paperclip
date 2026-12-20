@@ -47,7 +47,7 @@ export function AgentIconPicker({ value, onChange, children }: AgentIconPickerPr
       <PopoverTrigger asChild>{children}</PopoverTrigger>
       <PopoverContent className="w-72 p-3" align="start">
         <Input
-          aria-label={uiRefresh ? "Search icons" : undefined}
+          aria-label="Search icons"
           placeholder="Search icons..."
           value={search}
           onChange={(e) => setSearch(e.target.value)}

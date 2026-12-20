@@ -2057,7 +2057,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
-              aria-label={uiRefresh ? "Can create new agents" : undefined}
+              aria-label="Can create new agents"
               checked={canCreateAgents}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -2077,7 +2077,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
-              aria-label={uiRefresh ? "Can create/import skills" : undefined}
+              aria-label="Can create/import skills"
               checked={canCreateSkills}
               onCheckedChange={() =>
                 updatePermissions.mutate({
@@ -2097,7 +2097,7 @@ export function ConfigurationTab({
               </p>
             </div>
             <ToggleSwitch
-              aria-label={uiRefresh ? "Can assign tasks" : undefined}
+              aria-label="Can assign tasks"
               checked={canAssignTasks}
               onCheckedChange={() =>
                 updatePermissions.mutate({

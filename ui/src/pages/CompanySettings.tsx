@@ -339,7 +339,7 @@ export function CompanySettings() {
         <div className="space-y-3">
           <Field label="Organization name" hint="The display name for your organization.">
             <input
-              aria-label={uiRefresh ? "Organization name" : undefined}
+              aria-label="Organization name"
               className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={companyName}
@@ -357,7 +357,7 @@ export function CompanySettings() {
             hint="Optional description shown in the organization profile."
           >
             <input
-              aria-label={uiRefresh ? "Description" : undefined}
+              aria-label="Description"
               className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm`}
               type="text"
               value={description}
@@ -392,7 +392,7 @@ export function CompanySettings() {
                     type="file"
                     accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml"
                     onChange={handleLogoFileChange}
-                    aria-label={uiRefresh ? "Logo" : undefined}
+                    aria-label="Logo"
                     className={`w-full rounded-md border ${uiStyle("border-border outline-none", "field-outline")} bg-transparent px-2.5 py-1.5 text-sm file:mr-4 file:rounded-md file:border-0 file:bg-muted file:px-2.5 file:py-1 file:text-xs`}
                   />
                   {logoUrl && (

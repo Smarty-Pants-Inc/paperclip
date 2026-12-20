@@ -137,7 +137,7 @@ export function NewGoalDialog() {
               variant="ghost"
               size="icon-xs"
               className="text-muted-foreground"
-              aria-label={uiRefresh ? (expanded ? "Restore dialog" : "Expand dialog") : undefined}
+              aria-label={expanded ? "Restore dialog" : "Expand dialog"}
               onClick={() => setExpanded(!expanded)}
             >
               {expanded ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
@@ -146,7 +146,7 @@ export function NewGoalDialog() {
               variant="ghost"
               size="icon-xs"
               className="text-muted-foreground"
-              aria-label={uiRefresh ? "Close" : undefined}
+              aria-label="Close"
               onClick={() => { reset(); closeNewGoal(); }}
             >
               {uiRefresh ? <X className="h-3.5 w-3.5" /> : <span className="text-lg leading-none">&times;</span>}
