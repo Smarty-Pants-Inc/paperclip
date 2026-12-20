@@ -237,6 +237,8 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      // Absent => links run; only carry through the kill switch while it is on.
+      ...(parsed.data.primaryAgentLinksStopped ? { primaryAgentLinksStopped: true } : {}),
     };
   }
   return {
@@ -309,6 +311,8 @@ export function normalizeExperimentalSettings(raw: unknown): InstanceExperimenta
       enableWorkspaceDirtyQuarantineRepair: parsed.data.enableWorkspaceDirtyQuarantineRepair ?? true,
       enableOwnerInstanceAdmin: parsed.data.enableOwnerInstanceAdmin ?? false,
       enableSandboxDuplexBridge: parsed.data.enableSandboxDuplexBridge ?? false,
+      // Off unless chosen: present in the view only while on.
+      ...(parsed.data.enablePrimaryAgentLinks ? { enablePrimaryAgentLinks: true } : {}),
       enableMcpTasks: parsed.data.enableMcpTasks ?? false,
       enableAntigravitySwarm: parsed.data.enableAntigravitySwarm ?? false,
       enableRunnerPreviewIngress: parsed.data.enableRunnerPreviewIngress ?? false,
@@ -523,6 +527,17 @@ export function stripCloudCatalogDefaultEchoes(
   return result as Partial<InstanceExperimentalSettings>;
 }
 
+/**
+ * Called inside the settings transaction when a switch for links between a person's primary agents changes
+ * (the kill switch `primaryAgentLinksStopped`, the guard `enablePrimaryAgentLinks`), so the links' stop history,
+ * their waiting work and their audit change with the setting, or not at all.
+ */
+export type PrimaryAgentLinkSettingsSwitchHook = (tx: Db, change: { kind: "kill_switch" | "links_enabled"; on: boolean }) => Promise<void>;
+let primaryAgentLinkSettingsSwitchHook: PrimaryAgentLinkSettingsSwitchHook | null = null;
+export function setPrimaryAgentLinkSettingsSwitchHook(hook: PrimaryAgentLinkSettingsSwitchHook | null) {
+  primaryAgentLinkSettingsSwitchHook = hook;
+}
+
 export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "update" | "transaction">, options: InstanceSettingsServiceOptions = {}) {
   // Fail closed: a malformed PAPERCLIP_MANAGED_CONFIG throws here (and at
   // boot in index.ts) rather than silently running without the overlay.
@@ -717,10 +732,16 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       if (Object.hasOwn(patch, "executionMode")) {
         await requestHeldNativeConfigurationEndForSettings(runner as Db, settings, consumers);
       }
+      const linksWereStopped = storedGeneral.primaryAgentLinksStopped === true;
+      const linksStopped = nextGeneral.primaryAgentLinksStopped === true;
+      if (linksWereStopped !== linksStopped && primaryAgentLinkSettingsSwitchHook) {
+        await primaryAgentLinkSettingsSwitchHook(runner as Db, { kind: "kill_switch", on: linksStopped });
+      }
       return settings;
       };
-      // Only execution-policy writes need to commit with held-turn retirement.
-      return Object.hasOwn(patch, "executionMode") ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
+      // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
+      return Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
+        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
@@ -802,6 +823,12 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
           .returning();
         const row = rows[0] ?? current;
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
+        if ((currentView.enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)
+          && primaryAgentLinkSettingsSwitchHook) {
+          await primaryAgentLinkSettingsSwitchHook(tx as unknown as Db, {
+            kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true,
+          });
+        }
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
           await requestHeldNativeConfigurationEndForSettings(tx as unknown as Db, settings, consumers);
