@@ -17,6 +17,7 @@ import { nativeLeaseHolder, notifyNativeTokenLeaseClaimed } from "./native-token
 import { captureRemoteNativeProviderArtifacts, shareNativeProviderArtifactCapture } from "./native-provider-artifact-capture.js";
 import { NativeSessionDiagnostics, nativeSessionDiagnostics, type NativeDiagnosticLease, type WarmNativeCloseOrigin } from "./native-session-diagnostics.js";
 import { NATIVE_SANDBOX_DISK_FULL, NATIVE_SANDBOX_DISK_FULL_ACTION, NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE, nativeSandboxDiskFullSourceCode } from "./native-sandbox-disk-full.js";
+import { nativeRunnerLostEvidence, nativeRunnerLostTurnMessage, normalizeNativeRunnerLostToolName } from "./native-runner-lost.js";
 import { isNativeRunPayloadTooLarge, NATIVE_RUN_PAYLOAD_TOO_LARGE, NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION } from "./native-run-payload-too-large.js";
 import { runFailureMessage } from "@paperclipai/shared";
 import { recordAgentProviderRateLimits } from "../agent-provider-rate-limits.js";
@@ -16063,6 +16064,50 @@ async function executePaperclipNativeSessionAttempt(
   const providerFailureObservation = createNativeProviderFailureObservation(input.execution.provider,
     input.execution.provider.kind === "acpx" && input.execution.provider.agent === "antigravity"
       ? { antigravityRoute: input.runnerEnvironment?.GEMINI_API_KEY?.trim() ? "api_key" : "subscription" } : {});
+  // Fork: remember which tool executions are open so a lost Runner can name the
+  // tool call it interrupted in the failed turn's message and continuation.
+  const openToolCalls = new Map<string, string>();
+  let runnerReplacementToolCalls: string[] | null = null;
+  let runnerReplacementCaptured = false;
+  const observeToolCallForRunnerLoss = (event: PrpEvent) => {
+    const payload = record(event.payload);
+    if (event.eventType === "turn.started") { openToolCalls.clear(); return; }
+    if (event.eventType === "tool.execution.started") {
+      const id = typeof payload.executionId === "string" && payload.executionId
+        ? payload.executionId : `seq-${event.sourceSeq}`;
+      const name = normalizeNativeRunnerLostToolName(payload.name ?? payload.tool) ?? "an unnamed tool call";
+      openToolCalls.set(id, name);
+      return;
+    }
+    if (event.eventType === "tool.execution.completed" || event.eventType === "tool.execution.failed") {
+      if (typeof payload.executionId === "string" && payload.executionId) openToolCalls.delete(payload.executionId);
+      return;
+    }
+    if (event.eventType === "item.started" && ["toolCall", "dynamicToolCall", "mcpToolCall"].includes(String(payload.kind))) {
+      const id = typeof payload.itemId === "string" && payload.itemId ? payload.itemId : `seq-${event.sourceSeq}`;
+      const name = normalizeNativeRunnerLostToolName(payload.name ?? payload.tool) ?? "an unnamed tool call";
+      openToolCalls.set(id, name);
+      return;
+    }
+    if (event.eventType === "item.completed" && ["toolCall", "dynamicToolCall", "mcpToolCall"].includes(String(payload.kind))) {
+      if (typeof payload.itemId === "string" && payload.itemId) openToolCalls.delete(payload.itemId);
+    }
+  };
+  const observeRunnerReplacement = () => {
+    if (runnerReplacementCaptured) return;
+    runnerReplacementCaptured = true;
+    const open = [...openToolCalls.values()];
+    if (open.length > 0) runnerReplacementToolCalls = open;
+  };
+  const runnerReplacedObservation = () => attemptDiagnosticLeases
+    .map(lease => lease.runnerReplacedObserved())
+    .find((observed): observed is { exitCode: number | null; signal: string | null } => observed !== null) ?? null;
+  const runnerLostEvidenceFor = (observed: { exitCode: number | null; signal: string | null }) => nativeRunnerLostEvidence({
+    toolCalls: runnerReplacementToolCalls ?? [],
+    observedAt: new Date().toISOString(),
+    exitCode: observed.exitCode,
+    signal: observed.signal,
+  });
   let turnCompletedAtMs: number | null = null;
   let runnerSessionStartupScope: NativeRunSpanScope | null = null;
   let agentTurnScope: NativeRunSpanScope | null = null;
@@ -16308,6 +16353,7 @@ async function executePaperclipNativeSessionAttempt(
           });
         }
         await observeAccountingEvent(event);
+        observeToolCallForRunnerLoss(event);
         await toolTrace.observe(event);
         if (event.eventType === "item.completed" &&
             record(event.payload).kind === "agentMessage" &&
@@ -16948,6 +16994,7 @@ async function executePaperclipNativeSessionAttempt(
       takeWarmAppTools: warmApps.take,
       unsentAttachAfterRetiredRunnerExit: unsentAttachProof,
       onDiagnosticLease: ownDiagnosticLease,
+      onRunnerReplaced: observeRunnerReplacement,
       providerPackAdmissionSource,
       recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
       executionContext,
@@ -17560,6 +17607,7 @@ async function executePaperclipNativeSessionAttempt(
           toolCatalogStartup,
           pluginTaskDescription: undefined,
           onDiagnosticLease: ownDiagnosticLease,
+          onRunnerReplaced: observeRunnerReplacement,
           providerPackAdmissionSource,
           recoveryPurpose: claimedStopCleanup ? "stop_cleanup" : "execution",
           onAccountingEvent: producerUsage?.capture,
@@ -18706,6 +18754,13 @@ async function executePaperclipNativeSessionAttempt(
       }
       const now = new Date();
       const sandboxDiskFullObserved = attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+      const runnerReplaced = runnerReplacedObservation();
+      const runnerLost = !sandboxDiskFullObserved && runnerReplaced ? runnerLostEvidenceFor(runnerReplaced) : null;
+      if (runnerLost) await input.db.update(heartbeatRuns).set({
+        resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ nativeRunnerLost: runnerLost })}::jsonb`,
+      }).where(and(eq(heartbeatRuns.id, input.execution.binding.runId), eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.status, "running"), sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'nativeRunnerLost')`))
+        .catch(() => undefined);
       // Ours: the Runner can die on a full disk after the run's result was accepted (its process exit names ENOSPC and
       // its restored turn fails with no provider cause). Such a failure is finalized from the accepted result, not from
       // this error, so mark the run for that finalizer to name the full disk (native-run-finalizer.ts).
@@ -19839,11 +19894,15 @@ async function executePaperclipNativeSessionAttempt(
   // Disk diagnostics only explain an otherwise unclassified failure; do not replace a provider limit.
   const sandboxDiskFull = terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
     && attemptDiagnosticLeases.some(lease => lease.sandboxDiskFullObserved());
+  const runnerReplaced = !sandboxDiskFull && terminalFailureOutcome.errorMessage !== null && !terminalFailureOutcome.errorCode
+    ? runnerReplacedObservation() : null;
+  const runnerLost = runnerReplaced ? runnerLostEvidenceFor(runnerReplaced) : null;
   const adapterResult: AdapterExecutionResult = {
     exitCode: terminal.runTerminalState === "succeeded" ? 0 : 1,
     signal: null,
     timedOut: false,
-    errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE : terminalFailureOutcome.errorMessage,
+    errorMessage: sandboxDiskFull ? NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE
+      : runnerLost ? nativeRunnerLostTurnMessage(runnerLost.toolCalls) : terminalFailureOutcome.errorMessage,
     ...(terminalFailureOutcome.errorCode ? { errorCode: terminalFailureOutcome.errorCode } : {}),
     // result_json and the run summary are read by people and models: their copy of the result is masked as the run's
     // events are. The accepted result, events and checkpoint stay as received for their digests and replay.
@@ -19853,6 +19912,7 @@ async function executePaperclipNativeSessionAttempt(
       ...((input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8") ? { providerAccounting: { usage: null, cost: null, externallyBilled: true }, externalStopConfirmed: false } : {}),
       ...(input.execution.provider.kind === "cursor_cloud" ? { providerAccounting: { usage: null, cost: null, externallyBilled: true } } : {}),
       ...(providerFailure ? { nativeProviderFailure: providerFailure.diagnostic } : {}),
+      ...(runnerLost ? { nativeRunnerLost: runnerLost } : {}),
       ...(unclassifiedTurnFailure ? { nativeTurnFailure: unclassifiedTurnFailure } : {}),
       ...(providerExplanation ? { providerFailure: providerExplanation } : {}),
       ...(acceptedOutcome ? { providerFailureAfterAcceptedResult: {
@@ -22980,6 +23040,8 @@ export async function createRunnerdBackend(input: {
   toolTrace?: NativeToolTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onDiagnosticLease?: (lease: NativeDiagnosticLease) => void;
+  /** Fork: the attempt snapshots its open tool calls when the transport replaces the Runner. */
+  onRunnerReplaced?: (exit: { code: number | null; signal: string | null }) => void;
   stopTaskForReassignment?: (target: { companyId: string; issueId: string; agentId: string; runId: string | null }) => Promise<void>;
   syncIssueExternalObjects?: (issueId: string) => Promise<void>;
   enqueueWakeup?: (
@@ -26961,7 +27023,10 @@ async function createRunnerdBackendWithinSessionClaim(
         onDiagnostic: message => diagnostics.record(
           `[paperclip-runner] runnerd diagnostic: ${redactSensitiveText(message).slice(-4_096)}\n`,
         ),
-        onRunnerReplaced: exit => diagnostics.runnerReplaced(exit),
+        onRunnerReplaced: exit => {
+          try { input.onRunnerReplaced?.(exit); } catch { /* Diagnostics never change transport control flow. */ }
+          diagnostics.runnerReplaced(exit);
+        },
         onCloseTimings: timings => diagnostics.closeTimings(timings),
         lifecyclePolicy: input.execution.session.lifecyclePolicy,
         runtimeContext:

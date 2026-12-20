@@ -690,6 +690,13 @@ type PaperclipWakeLivenessContinuation = {
   instruction: string | null;
 };
 
+type PaperclipWakeNativeStatusRetry = {
+  cause: string | null;
+  summary: string | null;
+  sourceRunId: string | null;
+  sourceTurnId: string | null;
+};
+
 type PaperclipWakeChildIssueSummary = {
   id: string | null;
   identifier: string | null;
@@ -855,6 +862,7 @@ type PaperclipWakePayload = {
   documentReviewContext: PaperclipWakeDocumentReviewContext | null;
   dispositionRepair: PaperclipWakeLivenessContinuation | null;
   livenessContinuation: PaperclipWakeLivenessContinuation | null;
+  nativeStatusRetry: PaperclipWakeNativeStatusRetry | null;
   taskWatchdog: PaperclipWakeTaskWatchdogContext | null;
   interactionId: string | null;
   sourceRunId: string | null;
@@ -1339,6 +1347,22 @@ function normalizePaperclipWakeContinuationSummary(
     body,
     bodyTruncated: asBoolean(summary.bodyTruncated, false),
     updatedAt: asString(summary.updatedAt, "").trim() || null,
+  };
+}
+
+function normalizePaperclipWakeNativeStatusRetry(
+  value: unknown,
+): PaperclipWakeNativeStatusRetry | null {
+  const retry = parseObject(value);
+  const cause = asString(retry.cause, "").trim() || null;
+  const rawSummary = asString(retry.summary, "");
+  const summary = rawSummary.replace(/\s+/g, " ").trim().slice(0, 1_500) || null;
+  if (!cause && !summary) return null;
+  return {
+    cause,
+    summary,
+    sourceRunId: asString(retry.sourceRunId, "").trim() || null,
+    sourceTurnId: asString(retry.sourceTurnId, "").trim() || null,
   };
 }
 
@@ -1834,6 +1858,7 @@ export function normalizePaperclipWakePayload(
   const livenessContinuation = normalizePaperclipWakeLivenessContinuation(
     payload.livenessContinuation,
   );
+  const nativeStatusRetry = normalizePaperclipWakeNativeStatusRetry(payload.nativeStatusRetry);
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
@@ -1964,6 +1989,7 @@ export function normalizePaperclipWakePayload(
     annotationDeltas,
     dispositionRepair,
     livenessContinuation,
+    nativeStatusRetry,
     taskWatchdog,
     interactionId: asString(payload.interactionId, "").trim() || null,
     sourceRunId: asString(payload.sourceRunId, "").trim() || null,
@@ -2093,6 +2119,7 @@ function hasNormalizedPaperclipExternalChatContext(
     normalized.documentReviewContext ||
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
+    normalized.nativeStatusRetry ||
     normalized.taskWatchdog ||
     normalized.skillTest ||
     normalized.interactionKind ||
@@ -2177,6 +2204,7 @@ function isNormalizedPaperclipExternalChatQuestionResponseTurn(
     normalized.documentReviewContext ||
     normalized.dispositionRepair ||
     normalized.livenessContinuation ||
+    normalized.nativeStatusRetry ||
     normalized.taskWatchdog ||
     normalized.skillTest ||
     normalized.checkboxSelection ||
@@ -2641,6 +2669,9 @@ function renderPaperclipWakePromptBody(
   ];
   const wakeSummaryLines = [
     `- reason: ${normalized.reason ?? "unknown"}`,
+    ...(normalized.nativeStatusRetry?.summary
+      ? [`- previous turn failure: ${normalized.nativeStatusRetry.summary}`]
+      : []),
     ...(normalized.executionContinuation?.trigger?.retriedReason
       ? [`- retried wake: ${normalized.executionContinuation.trigger.retriedReason} (this Retry re-delivers the wake the failed run did not finish; handle it as that wake)`]
       : []),

@@ -82,7 +82,7 @@ export function buildNativeContinuationPrompt(input: {
       !(externalChat && wake.reason === "External chat message received")) ||
     wake.recovery || continuation?.interruptedRunId ||
     (wake.externalChatExecutionBound && !externalChat) || wake.externalChatQuestionResponse ||
-    wake.taskWatchdog || wake.livenessContinuation || wake.activeTreeHold ||
+    wake.taskWatchdog || wake.livenessContinuation || wake.nativeStatusRetry || wake.activeTreeHold ||
     wake.skillTest || wake.executionStage || wake.agentMessage ||
     wake.documentReviewContext || wake.annotationDeltas.length > 0
   ) return null;

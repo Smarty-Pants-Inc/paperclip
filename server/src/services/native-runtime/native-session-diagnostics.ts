@@ -12,12 +12,13 @@ export interface NativeDiagnosticOwner {
 export interface NativeDiagnosticLease {
   retire(): void;
   sandboxDiskFullObserved(): boolean;
+  runnerReplacedObserved(): { exitCode: number | null; signal: string | null } | null;
 }
 
 export type NativeIdleDiagnosticKind = "transport_close_requested" | "session_diagnostic" | "runner_replaced";
 
 /** How a runnerd replaced in-run ended: bounded fields only, never Runner text. */
-type RunnerReplacedDiagnostic = { exitCode: number | null; signal: string | null };
+export type RunnerReplacedDiagnostic = { exitCode: number | null; signal: string | null };
 
 export type WarmNativeCloseOrigin = "failed_turn" | "turn_release" | "plugin_finish_release"
   | "idle_timer" | "warm_expiry" | "warm_sweep" | "predecessor_retirement" | "instruction_preparation";
@@ -53,7 +54,7 @@ const warmCloseReasons = new Set([
 ]);
 
 type Sink = (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
-type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean };
+type Epoch = { owner: NativeDiagnosticOwner; sink?: Sink; sandboxDiskFull?: boolean; runnerReplaced?: RunnerReplacedDiagnostic };
 const sessions = new WeakMap<object, NativeSessionDiagnostics>();
 
 export class NativeSessionDiagnostics {
@@ -101,6 +102,7 @@ export class NativeSessionDiagnostics {
     return {
       retire: () => { if (this.active === epoch) this.active = undefined; },
       sandboxDiskFullObserved: () => epoch.sandboxDiskFull === true,
+      runnerReplacedObserved: () => epoch.runnerReplaced ? { ...epoch.runnerReplaced } : null,
     };
   }
 
@@ -175,6 +177,7 @@ export class NativeSessionDiagnostics {
   runnerReplaced(exit: { code: number | null; signal: string | null }): void {
     const exitCode = Number.isSafeInteger(exit.code) ? exit.code : null;
     const signal = typeof exit.signal === "string" && /^SIG[A-Z0-9]{1,16}$/.test(exit.signal) ? exit.signal : null;
+    if (this.active) this.active.runnerReplaced = { exitCode, signal };
     const ended = `${exitCode === null ? "" : ` with code ${exitCode}`}${signal ? ` (signal ${signal})` : ""}`;
     this.report(() => this.reportDiagnostic(this.active?.owner ?? this.lastOwner, "runner_replaced", { exitCode, signal }));
     this.write(`[paperclip-runner] runnerd diagnostic: the runnerd this recovery replaced ended${ended || " with no exit code or signal"}\n`);
