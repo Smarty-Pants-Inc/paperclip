@@ -3,6 +3,7 @@ import { Button } from "@/components/ui/button";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout";
 import { AvatarInitialProvider } from "@/components/ui/avatar-initials";
 import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
+import { bindDesignProposalTheme } from "@/lib/design-proposal-theme";
 
 const storageKey = DEVICE_STORAGE_KEYS.designSandbox;
 const DesignSandboxContext = createContext(false);
@@ -23,7 +24,11 @@ export function DesignSandboxProvider({ children }: { children: ReactNode }) {
     // token propagation to portals. Broad propagation is intentional here.
     const hadMarker = document.body.classList.contains("design-proposal-theme");
     document.body.classList.add("design-proposal-theme");
-    return () => { if (!hadMarker) document.body.classList.remove("design-proposal-theme"); };
+    const unbind = bindDesignProposalTheme(document.body);
+    return () => {
+      unbind?.();
+      if (!hadMarker) document.body.classList.remove("design-proposal-theme");
+    };
   }, [enabled]);
 
   return <DesignSandboxContext.Provider value={enabled}>
