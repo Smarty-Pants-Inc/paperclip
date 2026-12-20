@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,8 +10,8 @@ import { fileURLToPath } from "node:url";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, assets, chatEndpoints, companies, companyMemberships, createDb, issueAttachments, issues, runnerApiResponseReservations, storedObjectDeletions,
-  toolApplications, toolConnections,
+  agents, assets, chatEndpoints, companies, companyMemberships, createDb, issueAttachments, issues, runDatabaseBackup, runDatabaseRestore,
+  runnerApiResponseReservations, storedObjectDeletions, toolApplications, toolConnections,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -904,4 +904,106 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await removeFill?.();
     }
   }, 180_000);
+
+  it("after restoring a backup taken while a removal committed, checks the limit against what the restored database keeps", async () => {
+    const { companyId } = await company();
+    const issueId = await task(companyId);
+    const response = await attachment(companyId, issueId, "saved_response", 30);
+    const backupDir = await mkdtemp(join(home, "backup-"));
+    const restoredName = `kept_storage_restored_${randomUUID().replaceAll("-", "")}`;
+    const restoredUrl = Object.assign(new URL(database.connectionString), { pathname: `/${restoredName}` }).toString();
+    const restoredHome = await mkdtemp(join(tmpdir(), "kept-storage-restored-"));
+    let restoredServer: Awaited<ReturnType<typeof startServerProcess>> | undefined;
+    let restoredDb: ReturnType<typeof createDb> | undefined;
+    // The JavaScript backup reads each table on its own, rows in name order: kept_storage_usage, then
+    // person_stop_receipts, then stored_object_deletions. A lock held on person_stop_receipts stops the backup after it
+    // has read the usage row and before it reads the queue. The removal commits there, as an ordinary removal does while
+    // a backup runs.
+    const holder = await db.$client.reserve();
+    let held = true;
+    let backup: Promise<{ backupFile: string }> | undefined;
+    try {
+      await holder`begin`;
+      await holder`lock table person_stop_receipts in access exclusive mode`;
+      backup = runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, backupEngine: "javascript",
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+      });
+      const deadline = Date.now() + DEADLINE_MS;
+      let waiting = "";
+      while (!waiting) {
+        if (Date.now() > deadline) throw new Error("The backup did not reach person_stop_receipts by the deadline");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        // Read outside the holder's transaction: within one, pg_stat_activity keeps its first snapshot.
+        waiting = (await db.execute(sql`select a.query from pg_locks l join pg_stat_activity a on a.pid = l.pid
+          where l.relation = 'person_stop_receipts'::regclass and not l.granted`) as unknown as Array<{ query: unknown }>)
+          .map((row) => String(row.query)).join("\n");
+      }
+      expect(waiting, "the backup waits while it reads rows, past the usage row").toContain("SELECT count(*)::int AS n FROM \"public\".\"person_stop_receipts\"");
+      const removed = await server.api("DELETE", `/attachments/${response.attachmentId}`);
+      expect(removed.status, JSON.stringify(removed.body)).toBe(200);
+      await holder`commit`;
+      holder.release();
+      held = false;
+
+      const { backupFile } = await backup;
+      await db.execute(sql.raw(`create database "${restoredName}" template template0`));
+      await runDatabaseRestore({ connectionString: restoredUrl, backupFile });
+      restoredDb = createDb(restoredUrl);
+      // The removal's queue row is in the backup; the usage row was copied before it.
+      expect(await restoredDb.select({ objectKey: storedObjectDeletions.objectKey }).from(storedObjectDeletions)
+        .where(eq(storedObjectDeletions.objectKey, response.objectKey))).toEqual([{ objectKey: response.objectKey }]);
+
+      await copyFile(join(home, "master.key"), join(restoredHome, "master.key"));
+      restoredServer = await startServerProcess(restoredUrl, restoredHome, { PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT) });
+      const restoredReport = async () => {
+        const read = await restoredServer!.api("GET", "/instance/kept-storage");
+        expect(read.status, JSON.stringify(read.body)).toBe(200);
+        return read.body;
+      };
+      const first = await restoredReport();
+      expect(first.limitUsedBytes, "the restored server's usage against what the restored database keeps")
+        .toBe(Number(first.keptBytes) + Number(first.reservedByCompanyDeletions?.bytes));
+
+      // Filled to the limit by what the restored database keeps, the next one-byte removal is refused.
+      await restoredDb.insert(storedObjectDeletions).values({
+        companyId: randomUUID(), kind: "saved_response", objectKey: `fixture/runner-api/${randomUUID()}.json`,
+        byteSize: LIMIT - Number(first.keptBytes) - Number(first.reservedByCompanyDeletions?.bytes),
+      });
+      const full = await restoredReport();
+      expect(Number(full.keptBytes) + Number(full.reservedByCompanyDeletions?.bytes)).toBe(LIMIT);
+      expect(full.limitUsedBytes).toBe(LIMIT);
+      const restoredCompanyId = randomUUID();
+      await restoredDb.insert(companies).values({ id: restoredCompanyId, name: "Kept storage", issuePrefix: `KR${restoredCompanyId.slice(0, 6).toUpperCase()}` });
+      await restoredDb.insert(companyMemberships).values({
+        companyId: restoredCompanyId, principalType: "user", principalId: "local-board", status: "active", membershipRole: "owner",
+      });
+      const created = await restoredServer.api("POST", `/companies/${restoredCompanyId}/issues`, { title: "Kept storage after restore" });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const objectKey = `${restoredCompanyId}/runner-api/${randomUUID()}.json`;
+      await mkdir(dirname(join(restoredHome, "storage", objectKey)), { recursive: true });
+      await writeFile(join(restoredHome, "storage", objectKey), "x");
+      const [asset] = await restoredDb.insert(assets).values({
+        companyId: restoredCompanyId, provider: "local_disk", objectKey, contentType: "application/json", byteSize: 1, sha256: randomUUID(),
+      }).returning();
+      const [link] = await restoredDb.insert(issueAttachments).values({ companyId: restoredCompanyId, issueId: created.body.id, assetId: asset!.id }).returning();
+      const refused = await restoredServer.api("DELETE", `/attachments/${link!.id}`);
+      expect(refused.status, JSON.stringify(refused.body)).toBe(409);
+      expect(refused.body).toMatchObject({ details: { code: "kept_storage_limit_reached", action: "attachment_removal", addingBytes: 1 } });
+      const after = await restoredReport();
+      expect(after.keptBytes).toBe(full.keptBytes);
+      expect(after.limitUsedBytes).toBe(LIMIT);
+    } finally {
+      if (held) {
+        await holder`rollback`.catch(() => undefined);
+        holder.release();
+      }
+      await backup?.catch(() => undefined);
+      await restoredServer?.stop();
+      await restoredDb?.$client.end();
+      await db.execute(sql.raw(`drop database if exists "${restoredName}" with (force)`));
+      await rm(restoredHome, { recursive: true, force: true });
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 600_000);
 });

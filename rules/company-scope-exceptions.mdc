@@ -56,7 +56,12 @@ company scope here.
   refusal names only what the caller's own action would add (its bytes, objects
   and action), never the instance's totals, its limit or any other company's
   figures. What a caller can learn is only that the instance is too full for
-  that addition. It writes nothing of another company.
+  that addition. It writes nothing of another company. At startup, before it
+  listens, the server sets the row from the sums it stands for, over every
+  company's kept queue rows and reservations (`reconcileKeptStorageUsage`), so
+  that a restored database's row agrees with the rows it counts. That step runs
+  in no company's action, returns nothing to any caller, logs only the instance
+  figures, and writes only the usage row.
 
 ## Requirements
 

@@ -67,6 +67,34 @@ async function keptUsage(tx: Tx) {
 }
 
 /**
+ * Sets the usage row to the sums it stands for: the kept queue rows' recorded bytes and each company's largest reserved
+ * entry, through the same SQL functions as the triggers (migration 0590). The server runs it at startup, before it
+ * listens. A database restored from a backup can hold a usage row copied at another moment than the queue and the
+ * reservations (the JavaScript backup reads each table on its own, while removals commit), and a restore's data load
+ * fires no trigger; without this, the limit would be checked against that stale row.
+ * Safe while other servers write: it takes the usage row's lock first, which every writing transaction's trigger needs
+ * at its commit. The sums, read after the lock, include every commit before it; a transaction still open then adds its
+ * own change to the corrected row when it commits. It deletes nothing, and returns the row before and after.
+ */
+export async function reconcileKeptStorageUsage(db: Pick<Db, "transaction">) {
+  return db.transaction(async (tx) => {
+    const figures = (result: unknown) => {
+      const rows = (Array.isArray(result) ? result : (result as { rows?: unknown[] }).rows ?? []) as Array<{ kept_bytes: unknown; reserved_bytes: unknown }>;
+      return { keptBytes: Number(rows[0]?.kept_bytes ?? 0), reservedBytes: Number(rows[0]?.reserved_bytes ?? 0) };
+    };
+    // A restore without the row (an excluded table) gets it back here.
+    await tx.execute(sql`insert into kept_storage_usage (id, kept_bytes, reserved_bytes) values (true, 0, 0) on conflict (id) do nothing`);
+    const before = figures(await tx.execute(sql`select kept_bytes, reserved_bytes from kept_storage_usage where id for update`));
+    // A separate statement, so that its snapshot is taken after the lock above is held.
+    const after = figures(await tx.execute(sql`update kept_storage_usage set
+        kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
+        reserved_bytes = (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
+      where id returning kept_bytes, reserved_bytes`));
+    return { before, after, changed: before.keptBytes !== after.keptBytes || before.reservedBytes !== after.reservedBytes };
+  });
+}
+
+/**
  * The instance's count of what is kept, by kind, and of queued files that ordinary cleanup still deletes. While
  * deletion is on, the same rows are not kept: they wait for the stored-object worker, which deletes them.
  */
