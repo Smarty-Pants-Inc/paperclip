@@ -10,7 +10,7 @@ import {
   Gauge,
   ShieldX,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
@@ -355,7 +355,7 @@ function RollingActivity({
   item: Activity;
   active: boolean;
 }) {
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
     previous: null as Activity | null,

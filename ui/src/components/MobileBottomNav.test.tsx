@@ -8,6 +8,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
 
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+
 const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true }));
 
 vi.mock("../context/CompanyContext", () => ({
@@ -140,7 +142,7 @@ describe("MobileBottomNav", () => {
     const badge = container.querySelector('[data-slot="mobile-nav-badge"]');
     expect(badge).not.toBeNull();
     expect(badge?.textContent).toBe("96");
-    expect(badge?.className).toContain("left-3");
+    expect(badge?.className).toContain("left-full");
     expect(badge?.className).not.toContain("-right-2");
   });
 });

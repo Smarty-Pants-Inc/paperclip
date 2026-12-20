@@ -12,6 +12,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..");
 const E2E_DIR = path.join(REPO_ROOT, "tests", "e2e");
 const DURATIONS_MANIFEST = path.join(HERE, "e2e-shard-durations.json");
+const DURATIONS_MANIFEST_LABEL = path.relative(REPO_ROOT, DURATIONS_MANIFEST).split(path.sep).join("/");
 
 // Specs the default local_trusted Playwright project deliberately skips. Keep
 // this in sync with `testIgnore` in tests/e2e/playwright.config.ts — the unit
@@ -35,10 +36,9 @@ export const SERIAL_SPECS = [
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
+  "for-you-blocked-zero-count.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
-  "smoke-lab-p1-p4.spec.ts",
-  "smoke-lab-p5-p7.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;
@@ -77,6 +77,19 @@ export function listE2eSpecs(e2eDir = E2E_DIR, repoRoot = REPO_ROOT) {
 // shard runs purely parallel-safe specs with `workers > 1` and `fullyParallel`.
 // Choose the serial/parallel shard split that minimizes projected max wall-clock
 // across all shards (serial shards run at 1x, parallel shards at 1/parallelWorkers).
+function assertSerialSpecsHaveDurationWeights(serialFiles, durations) {
+  const missing = serialFiles.filter((file) => {
+    const weight = Object.hasOwn(durations, file) ? durations[file] : undefined;
+    return typeof weight !== "number" || !Number.isFinite(weight) || weight < 0;
+  });
+  if (missing.length === 0) return;
+  const paths = [...new Set(missing)].sort((a, b) => a.localeCompare(b));
+  throw new Error(
+    `serial e2e spec(s) missing a duration weight in ${DURATIONS_MANIFEST_LABEL}; ` +
+      `add each spec to that file's "durations" map: ${paths.join(", ")}`,
+  );
+}
+
 export function partitionE2eShards(
   files,
   shardCount,
@@ -84,6 +97,7 @@ export function partitionE2eShards(
   { parallelWorkers = EFFECTIVE_PARALLEL_SPEEDUP, serialSlowdown = 1 } = {},
 ) {
   const serialFiles = files.filter(isSerialE2eSpec);
+  assertSerialSpecsHaveDurationWeights(serialFiles, durations);
   const parallelFiles = files.filter((file) => !isSerialE2eSpec(file));
 
   if (shardCount <= 1 || serialFiles.length === 0 || parallelFiles.length === 0) {

@@ -14,6 +14,8 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
 import type { LiveEvent } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createLiveEventDelivery, sharedDeliveryRead } from "../realtime/live-event-delivery.js";
+import { CROSS_PROCESS_LIVE_EVENT_TOPIC, registerCrossProcessLiveEvents } from "../realtime/cross-process-live-events.js";
+import { publishCrossProcessWorkBatch, startCrossProcessWork } from "../services/cross-process-work.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { publishLiveEvent } from "../services/live-events.js";
 import { idleWorkSnapshot, subscribeIdleWorkSettled } from "../services/task-admission.js";
@@ -29,6 +31,62 @@ const support = await getEmbeddedPostgresTestSupport();
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
     await database?.cleanup();
+  });
+
+  it("cross-process gaps refresh only companies that lost state, including across repeated overflows", async () => {
+    const stop = await startCrossProcessWork(db, database.connectionString);
+    const bus = registerCrossProcessLiveEvents(db);
+    const a = randomUUID(), b = randomUUID(), quiet = randomUUID();
+    const gaps: string[] = [];
+    const companies = [a, b, quiet];
+    const unsubscribe = companies.map(id => bus.subscribe(id, () => {}, () => gaps.push(id)));
+    onTestFinished(async () => {
+      for (const off of unsubscribe) off();
+      await bus.stop();
+      await stop();
+    });
+    await bus.ready;
+
+    // Cross the byte limit before the first flush, without a timer or a blocked database.
+    const overflow = () => {
+      const chunk = "x".repeat(8192);
+      for (let seq = 0; seq < 130; seq++) publishLiveEvent({ companyId: a, type: "heartbeat.run.log", payload: { seq, chunk } });
+    };
+    // A receipt on every company lane proves the earlier events reached the receiver.
+    const drain = () => Promise.all(companies.map(companyId => {
+      const received = Promise.withResolvers<void>();
+      const marker = publishLiveEvent({ companyId, type: "heartbeat.run.activity", payload: {} });
+      const off = bus.subscribe(companyId, event => {
+        if (event.id === marker.id) { off(); received.resolve(); }
+      }, () => {});
+      return received.promise;
+    }));
+
+    overflow();
+    await drain();
+    expect.soft(gaps.splice(0)).toEqual([]);
+
+    // The lost runner activity activates a task panel, even if no other state changes follow it.
+    const eventType = "runtime.activity.recorded";
+    publishLiveEvent({ companyId: b, type: "heartbeat.run.event", payload: {
+      issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID(), seq: 1, eventType,
+      payload: { prpEvent: { eventType, sourceKind: "runner", payload: { namespace: "test", activityKey: "open" } } },
+    } });
+    overflow();
+    await drain();
+    expect.soft(gaps.splice(0)).toEqual([b]);
+
+    publishLiveEvent({ companyId: b, type: "activity.logged", payload: { action: "issue.comment_added" } });
+    overflow();
+    overflow();
+    await drain();
+    expect.soft(gaps.splice(0)).toEqual([b]);
+
+    // An older publisher cannot say which companies lost events.
+    const packet = JSON.stringify([1, randomUUID(), 1, 0, 1, [["g"]]]);
+    await db.transaction(tx => publishCrossProcessWorkBatch(tx, CROSS_PROCESS_LIVE_EVENT_TOPIC, [packet]));
+    await drain();
+    expect(gaps.sort()).toEqual(companies.sort());
   });
 
   async function settled() {

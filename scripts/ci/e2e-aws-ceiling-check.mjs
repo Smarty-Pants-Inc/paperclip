@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Fork-only CI check, run by the policy job's "Test e2e shard partition" step in .github/workflows/fix-line-ci.yml.
-// The fork runs e2e on 4 hosted shards, not upstream's 16 AWS shards, so that step skips upstream's
+// The fork runs e2e on 5 hosted shards, not upstream's 16 AWS shards, so that step skips upstream's
 // "16-shard AWS partitioning ..." test by name and runs this check instead. It keeps that test's checks over every
 // spec, and measures the 85 s ceiling over upstream's specs only, as #2207 does on future-line.
 // Exit 1 when a check fails.

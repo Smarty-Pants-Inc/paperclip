@@ -5,6 +5,7 @@ import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
+import { saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -118,6 +119,8 @@ export async function returnQueuedStopInput(tx: Tx, stopped: { id: string; compa
   if (!mine.length) return;
   for (const wake of wakes) { if (!queuedCommentIdsFromWakePayload(wake.payload).some(id => mine.includes(id))) continue;
     const left = queuedCommentIdsFromWakePayload(wake.payload).filter(id => !mine.includes(id)), now = new Date();
+    // The wake that gave the person's held messages back carries their card's close, which is not one of the messages: it gets its own wake.
+    if (!left.length) await saveReturnedCardClose(tx as unknown as Db, wake, "issue.person_stop");
     await tx.update(agentWakeupRequests).set(left.length ? { payload: withQueuedCommentIdsInWakePayload(wake.payload, left), updatedAt: now }
       : { status: "cancelled", finishedAt: now, updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id)); }
   await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(jsonb_set(${heartbeatRuns.resultJson}, '{personStop}',
@@ -367,6 +370,8 @@ export async function returnWakeComments(target: Db, run: Run, { pressedAt, user
     const original = wakeIds(wake.payload);
     if (!original.some(id => mine.includes(id))) continue;
     const left = original.filter(id => !mine.includes(id)), now = new Date();
+    // A waiting wake that gave the person's held messages back: its card's close gets its own wake, as in returnQueuedStopInput.
+    if (!left.length && !wake.runId) await saveReturnedCardClose(target, wake, "issue.person_stop");
     await target.update(agentWakeupRequests).set({ payload: withQueuedCommentIdsInWakePayload(wake.payload, left),
       ...(left.length ? {} : { status: "cancelled", finishedAt: now }), updatedAt: now }).where(eq(agentWakeupRequests.id, wake.id));
   }

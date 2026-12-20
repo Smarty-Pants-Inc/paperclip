@@ -218,6 +218,76 @@ describe("an uncertain runner API call across a retry", () => {
     expect(receipts).toMatch(/"targetDigest":"[0-9a-f]{64}"/);
   });
 
+  it("retries a rolled-back arrival transaction without repeating the comment", async () => {
+    const fixture = await server.fixture();
+    const name = `arrival_${fixture.runId.replaceAll("-", "")}`;
+    // A sequence advances even on rollback. Each failed insert aborts the whole
+    // transaction, so retrying the statement on that connection cannot pass.
+    await server.db.execute(sql.raw(`
+      create sequence ${name};
+      create function ${name}() returns trigger language plpgsql as $$
+      begin
+        case nextval('${name}')
+          when 1 then raise exception 'lock unavailable' using errcode = '55P03';
+          when 2 then raise exception 'deadlock victim' using errcode = '40P01';
+          when 3 then raise exception 'serialization failure' using errcode = '40001';
+          else return new;
+        end case;
+      end $$;
+      create trigger ${name} before insert on activity_log for each row
+        when (new.action = 'runner.api_received' and new.run_id = '${fixture.runId}') execute function ${name}()`));
+    try {
+      const posted = await comment(fixture.authority, "contended", fixture.blockerId, "One copy.");
+      const [attempts] = await server.db.execute<{ count: number }>(sql.raw(`select last_value::int as count from ${name}`));
+      expect({ attempts: attempts?.count, status: posted.status }).toEqual({ attempts: 4, status: 201 });
+      expect(await activity(fixture.runId, "runner.api_received", "contended")).toHaveLength(1);
+      expect(await commentsOn(fixture.authority, fixture.blockerId)).toEqual(["One copy."]);
+    } finally {
+      await server.db.execute(sql.raw(`drop trigger ${name} on activity_log; drop function ${name}(); drop sequence ${name}`));
+    }
+  });
+
+  it("admits a call whose run finishes as the arrival marker commits, and fences its retry", async () => {
+    const fixture = await server.fixture();
+    const releaseIssue = await hold(tx => tx.select({ id: issues.id }).from(issues).where(eq(issues.id, fixture.blockerId)).for("update"));
+    const secret = `private-${randomUUID()}`;
+    const callId = "finish-on-arrival";
+    const suffix = fixture.runId.replaceAll("-", "");
+    const trigger = `finish_run_on_arrival_${suffix}`;
+    // A finish that commits with the arrival marker, after the marker row is inserted. A finish
+    // racing the middleware's decision can land in this window; the middleware must not turn a
+    // committed arrival marker into a 409 refusal.
+    await server.db.execute(sql.raw(`create function ${trigger}() returns trigger language plpgsql as $$
+      begin update heartbeat_runs set status = 'failed', finished_at = now() where id = new.run_id; return new; end $$`));
+    await server.db.execute(sql.raw(`create trigger ${trigger} after insert on activity_log for each row
+      when (new.action = 'runner.api_received' and new.run_id = '${fixture.runId}' and new.details->>'callKey' = '${callKey(callId)}')
+      execute function ${trigger}()`));
+    try {
+      const posted = comment(fixture.authority, callId, fixture.blockerId, secret);
+      await arrived(fixture.runId, callId);
+      const retry = await laterRun(fixture, fixture.runId);
+      // Wait until the request either completed with the base's 409 refusal or reached its route and
+      // waits on the held issue row. On the base the first happens; with the middleware's row lock,
+      // the second does.
+      await vi.waitFor(async () => {
+        const completed = await activity(fixture.runId, "runner.api_completed", callId);
+        const [waiting] = await server.db.execute<{ waiting: boolean }>(sql`select exists(select 1 from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock' and cardinality(pg_blocking_pids(pid)) > 0
+            and query like '%from "issues"%' and query like '%for update%') as waiting`);
+        expect(completed.length > 0 || Boolean(waiting?.waiting)).toBe(true);
+      }, { timeout: 10_000, interval: 25 });
+      const refusedBeforeRoute = (await activity(fixture.runId, "runner.api_completed", callId)).length > 0;
+      if (refusedBeforeRoute) await releaseIssue(); // let the base's retry answer so this fails on the assertion, not by lock wait
+      const refusal = await comment(retry.authority, `${callId}-again`, fixture.blockerId, secret);
+      if (!refusedBeforeRoute) await releaseIssue();
+      expect(refusal).toMatchObject({ ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown", priorRunId: fixture.runId });
+      expect(await posted).toMatchObject({ outcome: "unknown" });
+    } finally {
+      await server.db.execute(sql.raw(`drop trigger if exists ${trigger} on activity_log`));
+      await server.db.execute(sql.raw(`drop function if exists ${trigger}()`));
+    }
+  });
+
   it("does not let an uncertain comment on one task fence a comment on another", async () => {
     const fixture = await server.fixture();
     const own = (await identifiers(fixture))[fixture.issueId]!;
