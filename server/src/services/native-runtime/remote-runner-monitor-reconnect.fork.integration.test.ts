@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect } from "vitest";
@@ -21,13 +22,24 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
   child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut: false, pid: child.pid ?? null, startedAt: null }));
 });
 
-realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as const)(
+realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reassigned", "unreadable binding", "persistence failure", "expiry"] as const)(
   "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
   const runnerBinary = defaultCapabilityRunnerdBinary(), runnerInstanceId = `monitor-${scenario.replace(" ", "-")}`;
-  const failure = "Boat command result_unconfirmed, evidence=unknown (possibly ran)." + (scenario === "archived" ? " Boat box archived." : "");
+  // A command refused with an unclassified conflict has the same message as a timeout,
+  // even if the box is archived. The host's allocation observation distinguishes them.
+  const failure = "Boat command result_unconfirmed, evidence=unknown (possibly ran).";
+  const runId = randomUUID();
   let core!: DurablePrpControlPlane;
+  let inspections = 0, bindingReads = 0;
+  let before: unknown, outcome: unknown;
+  const trace = process.env.PAPERCLIP_TEST_MONITOR_TRACE === "1";
+  // Export only this synthetic turn's events and result. The journal header contains lease credentials.
+  const readBack = async () => {
+    const state = JSON.parse(await readFile(core.store.path, "utf8")) as typeof core.store.state;
+    return { events: state.committedEvents, results: state.commands.filter(command => command.type === "semantic_tool.result") };
+  };
   let markVerified!: () => void;
   const verified = new Promise<void>(resolve => { markVerified = resolve; });
   let offline = false, sawTail = false, reconnects = 0, launches = 0, tools = 0, lost = 0, nextWindow = false;
@@ -43,8 +55,23 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
   const address = server.address();
   if (!address || typeof address === "string") throw new Error("missing test listener");
   const stateDirectory = join(root, "runner");
+  const target = {
+    kind: "remote", transport: "sandbox", environmentId: "test", leaseId: "lease", remoteCwd: root,
+    sandboxLeaseAcquisition: { outcome: "created", providerLeaseId: "box" },
+    async inspectRunnerAllocation() {
+      inspections++;
+      if (scenario === "unknown") throw new Error("Observation unavailable");
+      return { providerLeaseId: scenario === "different lease" ? "replacement" : "box",
+        state: scenario === "archived" ? "stopped" as const : "active" as const };
+    },
+    async readRunnerProviderLeaseId() {
+      bindingReads++;
+      if (scenario === "unreadable binding") throw new Error("Host unavailable");
+      return scenario === "reassigned" && nextWindow ? "replacement" : "box";
+    },
+  } as const;
   const launch = createRemoteRunnerProcessLauncher({
-    target: { kind: "remote", transport: "sandbox", environmentId: "test", leaseId: "lease", remoteCwd: root },
+    target,
     remoteBinary: runnerBinary, processIdentityPath: join(root, "identity"), stateDirectory,
     diagnosticsDirectory: join(root, "diagnostics"), runnerInstanceId,
     runner: { async execute(request) {
@@ -57,7 +84,7 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
         // window have the remaining budget, not the full per-command allowance.
         if (sawTail && request.timeoutMs === 10_000) {
           nextWindow = true;
-          if (scenario === "reconnect") { offline = false; return result; }
+          if (scenario !== "expiry" && scenario !== "persistence failure") { offline = false; return result; }
           // An add-on may still be inspecting its command history after the requested
           // timeout. A late successful read must neither extend grace nor restart work.
           if (scenario === "expiry") { await lateRead; return result; }
@@ -73,7 +100,7 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
   const bundle = createRunnerdCodexTransport({ runnerBinary, runnerStateDirectory: stateDirectory, stateDirectory: root,
     codexCommand: fakeCodexAppServer, codexArgs: ["--state-file", join(root, "provider.json"), "--emit-tool-call", "--call-log", join(root, "calls.log")],
     runnerProcessLauncher: spec => handle = launch(spec), runnerReconnectGraceMs: 120_000, runnerProcessReconnectGraceMs: null,
-    prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId: "monitor-run", normalizedSessionId: "monitor-session",
+    prpIdentity: { runnerInstanceId, environmentLeaseId: "lease", runId, normalizedSessionId: "monitor-session",
       turnId: "monitor-turn", itemId: "monitor-item" },
     controlPlaneRegistration: async authority => {
       core = authority;
@@ -83,6 +110,7 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
   bundle.transport.setServerRequestHandler(async () => {
     tools++;
     expect(core.activeRunnerConnectionCount()).toBe(1);
+    if (trace) before = await readBack();
     offline = true;
     disconnectedAt = Date.now();
     // An unserializable result reaches the real persistence refusal, which drops the connection itself.
@@ -104,16 +132,28 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
       }
       throw new Error("Runner ended without a terminal");
     };
-    if (scenario !== "reconnect") {
+    const observed = terminal().then(notice => { outcome = notice; return notice; }, error => {
+      outcome = { failure: error.message };
+      throw error;
+    });
+    if (scenario !== "reconnect" && scenario !== "unknown") {
       let guard: ReturnType<typeof setTimeout> | undefined;
       try {
-        await expect(Promise.race([terminal(), new Promise<never>((_, reject) => {
+        await expect(Promise.race([observed, new Promise<never>((_, reject) => {
           guard = setTimeout(() => reject(new Error("Monitor still waiting past its deadline")), 125_000);
         })])).rejects.toThrow(`runner_process_termination_unconfirmed: runnerd process supervision failed: ${failure}`);
       } finally {
         clearTimeout(guard);
       }
-      expect(nextWindow).toBe(scenario === "expiry");
+      const refusedReconnect = scenario === "reassigned" || scenario === "unreadable binding";
+      expect(nextWindow).toBe(scenario === "expiry" || refusedReconnect);
+      expect(inspections).toBe(scenario === "persistence failure" ? 0 : 1);
+      if (refusedReconnect) {
+        expect(reconnects).toBeGreaterThan(0);
+        expect(bindingReads).toBeGreaterThan(0);
+        expect(core.activeRunnerConnectionCount()).toBe(0);
+        expect(await readFile(join(root, "calls.log"), "utf8")).not.toContain("tool-response:");
+      }
       if (scenario === "expiry") {
         const elapsed = Date.now() - disconnectedAt;
         expect(elapsed).toBeGreaterThanOrEqual(115_000);
@@ -125,7 +165,9 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
       expect([launches, tools, handle!.isExitConfirmed?.()]).toEqual([1, 1, false]);
       return;
     }
-    expect(await terminal()).toMatchObject({ params: { turn: { status: "completed" } } });
+    expect(await observed).toMatchObject({ params: { turn: { status: "completed" } } });
+    expect(inspections).toBe(1);
+    expect(bindingReads).toBeGreaterThan(0);
     expect(lost).toBeGreaterThan(0);
     expect(reconnects).toBeGreaterThan(0);
     expect(core.activeRunnerConnectionCount()).toBe(1);
@@ -133,12 +175,20 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
     expect([launches, tools, handle!.child.pid, bundle.evidence().codexPid]).toEqual([1, 1, pid, providerPid]);
     expect((await readFile(join(root, "calls.log"), "utf8")).split("\n").filter(line => line.startsWith("tool-response:"))).toHaveLength(1);
   } finally {
-    releaseLateRead();
-    offline = false;
-    await bundle.transport.close().catch(() => undefined);
-    if (handle && !handle.isExitConfirmed?.()) handle.child.kill("SIGKILL");
-    server.closeAllConnections();
-    await new Promise<void>(resolve => server.close(() => resolve()));
-    await rm(root, { recursive: true, force: true });
+    try {
+      if (trace && before) await writeFile(join(tmpdir(), `${runnerInstanceId}.json`), JSON.stringify({
+        runId, runnerInstanceId, scenario, pid: handle?.child.pid, providerPid: bundle.evidence().codexPid,
+        launches, tools, lost, reconnects, inspections, bindingReads, elapsedMs: Date.now() - disconnectedAt,
+        calls: await readFile(join(root, "calls.log"), "utf8"), before, after: await readBack(), outcome,
+      }), { mode: 0o600, flag: "wx" });
+    } finally {
+      releaseLateRead();
+      offline = false;
+      await bundle.transport.close().catch(() => undefined);
+      if (handle && !handle.isExitConfirmed?.()) handle.child.kill("SIGKILL");
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await rm(root, { recursive: true, force: true });
+    }
   }
 }, 170_000);
