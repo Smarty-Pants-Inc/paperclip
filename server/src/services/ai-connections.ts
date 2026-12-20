@@ -33,7 +33,6 @@ import {
   aiConnectionMetadataSchema,
   aiSubscriptionNeedsIsolatedLogin,
   isAiConnectionCompatible,
-  supportsAiConnectionUsage,
   type AiConnectionBinding,
   type AiConnectionAttribution,
   type AiConnectionMetadata,
@@ -45,7 +44,8 @@ import {
 } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { aiConnectionConfigurationFailure, aiConnectionCredentialNotSharedFailure } from "./ai-connection-configuration-failure.js";
-import { assertAgySignInAllowed } from "./agy-sign-in.js";
+import { requireAgySignIn, resolveAgySignIn, type AgySignIn } from "./agy-sign-in.js";
+import { agyGrantLookup } from "./agy-login-accounts.js";
 import { assertCompanyAiBillingPolicyAllowsConnection, getCompanyAiBillingPolicy } from "./ai-billing-policy.js";
 import { quotaCredentialRecovery, quotaCredentialHash } from "./quota-credential-recovery.js";
 import { prepareAntigravityCredentialRecovery } from "./native-runtime/antigravity-runner-credentials.js";
@@ -113,41 +113,33 @@ export function aiConnectionService(db: Db) {
     userId: string,
     _agentId?: string,
   ): Promise<AiManagedConnectionSummary[]> {
-    const [accounts, defaults, members, owners] =
-      await Promise.all([
-        rows(companyId),
-        db
-          .select()
-          .from(aiProviderDefaults)
-          .where(
-            and(
-              eq(aiProviderDefaults.companyId, companyId),
-              eq(aiProviderDefaults.userId, userId),
-            ),
-          ),
-        db
-          .select()
-          .from(connectionGrantMembers)
-          .where(eq(connectionGrantMembers.companyId, companyId)),
-        db
-          .select({ id: authUsers.id, name: authUsers.name })
-          .from(authUsers)
-          .innerJoin(
-            companyMemberships,
-            and(
-              eq(companyMemberships.principalId, authUsers.id),
-              eq(companyMemberships.companyId, companyId),
-              eq(companyMemberships.principalType, "user"),
-            ),
-          ),
-      ]);
+    const [accounts, defaults, members, owners] = await Promise.all([
+      rows(companyId),
+      db.select({ grantId: aiProviderDefaults.grantId }).from(aiProviderDefaults)
+        .where(and(eq(aiProviderDefaults.companyId, companyId), eq(aiProviderDefaults.userId, userId))),
+      db.select({ grantId: connectionGrantMembers.grantId, subjectType: connectionGrantMembers.subjectType, subjectId: connectionGrantMembers.subjectId })
+        .from(connectionGrantMembers)
+        .innerJoin(connectionGrants, and(eq(connectionGrants.companyId, connectionGrantMembers.companyId), eq(connectionGrants.id, connectionGrantMembers.grantId), eq(connectionGrants.kind, "organization")))
+        .innerJoin(toolConnections, and(eq(toolConnections.companyId, connectionGrants.companyId), eq(toolConnections.id, connectionGrants.connectionId), eq(toolConnections.connectionPurpose, "ai")))
+        .where(eq(connectionGrantMembers.companyId, companyId)),
+      db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers)
+        .innerJoin(companyMemberships, and(eq(companyMemberships.principalId, authUsers.id), eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"))),
+    ]);
+    const membersByGrantId = new Map<string, Array<{ subjectType: string; subjectId: string }>>();
+    for (const member of members) {
+      const bucket = membersByGrantId.get(member.grantId);
+      if (bucket) bucket.push(member);
+      else membersByGrantId.set(member.grantId, [member]);
+    }
+    const defaultGrantIds = new Set(defaults.map((d) => d.grantId));
+    const ownerNames = new Map(owners.map((owner) => [owner.id, owner.name]));
     return accounts.flatMap(({ connection, grant }) => {
       const metadata = aiConnectionMetadataSchema.safeParse(
         connection.config.ai,
       );
       if (!metadata.success) return [];
       const needsReconnect = aiSubscriptionNeedsIsolatedLogin(connection.config);
-      if (!canUseCredential(grant, userId, members.filter((m) => m.grantId === grant.id)))
+      if (!canUseCredential(grant, userId, membersByGrantId.get(grant.id) ?? []))
         return [];
       return [
         {
@@ -168,9 +160,9 @@ export function aiConnectionService(db: Db) {
             grant.kind === "user" ? ("personal" as const) : ("shared" as const),
           ownerUserId: grant.subjectUserId ?? undefined,
           ownerName:
-            owners.find((owner) => owner.id === grant.subjectUserId)?.name ??
+            (grant.subjectUserId ? ownerNames.get(grant.subjectUserId) : undefined) ??
             (grant.subjectUserId === userId ? "You" : "Account owner"),
-          isDefault: defaults.some((d) => d.grantId === grant.id),
+          isDefault: defaultGrantIds.has(grant.id),
           status:
             grant.status === "revoked"
               ? ("revoked" as const)
@@ -257,7 +249,7 @@ export function aiConnectionService(db: Db) {
       row.connection.healthStatus !== "ok" || aiSubscriptionNeedsIsolatedLogin(row.connection.config)) {
       return { ...empty, status: "unavailable", errorCode: "connection_unavailable", message: "Reconnect or enable this AI connection before checking usage." };
     }
-    if (metadata.provider === "google" || !supportsAiConnectionUsage(metadata.provider, metadata.method)) {
+    if (!accountUsageSupported(metadata, companyId) || (metadata.provider === "google" && !metadata.routing)) {
       return { ...identity, ...await probeAiConnectionUsage(metadata, "", { db, companyId }) };
     }
     const value = await credential(row);
@@ -411,6 +403,16 @@ export function aiConnectionService(db: Db) {
       if (userId) throw aiConnectionCredentialNotSharedFailure({ connectionName: connection.name, grantId: grant.id });
       throw forbidden("This credential is not shared with the responsible user");
     }
+    const agySignIn = metadata.data.agyOsUser ? resolveAgySignIn(companyId, metadata.data, agentId) : undefined;
+    if (agySignIn) {
+      // A hire's permission to install shared connections is not an agy assignment.
+      const installs = await db.select({ type: toolConnectionInstalls.targetType, id: toolConnectionInstalls.targetId })
+        .from(toolConnectionInstalls).where(and(eq(toolConnectionInstalls.companyId, companyId),
+          eq(toolConnectionInstalls.connectionId, connection.id))).limit(2);
+      if (installs.length !== 1 || installs[0]!.type !== "agent" || installs[0]!.id !== agentId) {
+        throw forbidden("Install this agy connection only on the assigned agent before using it.");
+      }
+    }
     if (
       !selection.installed &&
       !(
@@ -423,6 +425,7 @@ export function aiConnectionService(db: Db) {
     return {
       connection,
       grant,
+      agySignIn,
       attribution: {
         connectionId: connection.id,
         grantId: grant.id,
@@ -689,10 +692,15 @@ export function aiConnectionService(db: Db) {
     const isGoogleSubscription =
       input.provider === "google" && input.method === "subscription" && !routing;
     const agy = "agyOsUser" in input && input.agyOsUser ? input : undefined;
+    let assignment: (AgySignIn & { agentId: string }) | undefined;
     if (agy) {
       if (!isGoogleSubscription || agy.ownership !== "shared" || !agy.agyAccountEmail || agy.agyEnvironmentId === undefined
         || verifiedCredential || loginSession || input.connectionId) throw unprocessable("Invalid agy sign-in connection.");
-      assertAgySignInAllowed(companyId, { agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath });
+      if (agy.allAgents || agy.agentIds.length !== 1) throw unprocessable("Assign this agy sign-in to exactly one existing agent.");
+      const agentId = agy.agentIds[0]!;
+      assignment = { agentId, ...requireAgySignIn(companyId, agentId, {
+        agyOsUser: agy.agyOsUser!, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath,
+      }) };
     }
     if (reconnect && (reconnect.connection.config.ai as AiConnectionMetadata).agyOsUser) {
       throw unprocessable("Renew this sign-in directly with agy on its execution host.");
@@ -864,7 +872,7 @@ export function aiConnectionService(db: Db) {
           )
         ).id;
       if (input.agentIds.length) {
-        const targets = await tx
+        const targetQuery = tx
           .select({ id: agents.id })
           .from(agents)
           .where(
@@ -873,8 +881,17 @@ export function aiConnectionService(db: Db) {
               inArray(agents.id, input.agentIds),
             ),
           );
+        // The assigned agent exists even before the first grant. Lock it before
+        // looking up a replay so two creators cannot both observe an empty slot.
+        const targets = await (assignment ? targetQuery.for("update") : targetQuery);
         if (targets.length !== new Set(input.agentIds).size)
           throw forbidden("Agent does not belong to this company");
+        if (assignment) {
+          const lookup = await agyGrantLookup(tx, companyId, userId, assignment.agyOsUser);
+          const existing = lookup(assignment);
+          if (!existing) throw forbidden("This Gemini account is already assigned and cannot be added again.");
+          if (existing.kind === "owned") return { connectionId: existing.connection.id, grantId: existing.grant.id };
+        }
       }
       const source = aiConnectionCatalogSlug(input.provider, routing);
       let pluginProviderName: string | undefined;
@@ -964,7 +981,7 @@ export function aiConnectionService(db: Db) {
                 provider: input.provider,
                 method: input.method,
                 ...(routing ? { routing } : {}),
-                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath } : {}),
+                ...(agy ? { agyOsUser: agy.agyOsUser, agyEnvironmentId: agy.agyEnvironmentId, agyPath: agy.agyPath, agyAgentId: agy.agentIds[0] } : {}),
                 ...(isGoogleSubscription && effectiveUsePaidCredits !== undefined
                   ? { usePaidCredits: effectiveUsePaidCredits }
                   : {}),

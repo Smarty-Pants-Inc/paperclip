@@ -63,6 +63,7 @@ export type ScheduledRetryGateErrorCode =
   | "issue_paused"
   | "issue_dependencies_blocked"
   | "issue_disposition_repair_superseded"
+  | "pi_tool_call_limit_start_refused"
   | "issue_waiting_for_response";
 
 export type GateDecision =
@@ -109,6 +110,7 @@ export type ScheduledRetryFacts = {
 };
 
 export type QueuedRunStalenessErrorCode =
+  | "pi_tool_call_limit_start_refused"
   | "issue_waiting_for_response"
   | "execution_reconciliation_required"
   | "issue_dependencies_blocked"
@@ -133,7 +135,10 @@ export type StalenessDecision =
     };
 
 export type QueuedRunFacts = {
+  /** A running removal may proceed only through its own todo checkout. */
+  requiresRemovalCheckout?: boolean;
   pendingResponse?: "interaction" | "approval" | null;
+  continuationDecisionChanged?: boolean;
   continuesNoWorkRunOnBlockedTask?: boolean;
   /** Rechecked for automatic native replacements immediately before dispatch. */
   dependenciesBlocked?: DependencyBlockFacts | null;
@@ -524,6 +529,12 @@ export function decideQueuedRunStaleness(
     };
   }
 
+  if (facts.continuationDecisionChanged) {
+    return { stale: true, errorCode: "issue_not_in_progress",
+      reason: "Cancelled because a newer task decision superseded the automatic continuation",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
+  }
+
   if (facts.isResolvedInteractionContinuation || facts.isConnectionContinuation) {
     // A todo task that has never started has no parked execution to protect.
     const startsUnstartedTask = facts.issueStatus === "todo" && facts.isUnstartedTaskQuestionAnswer === true;
@@ -627,6 +638,13 @@ export function decideQueuedRunStaleness(
         currentAssigneeAgentId: facts.issueAssigneeAgentId,
       },
     };
+  }
+
+  if (facts.requiresRemovalCheckout && (facts.issueStatus !== "in_progress" ||
+      facts.issueExecutionRunId !== facts.runId || facts.issueCheckoutRunId !== facts.runId)) {
+    return { stale: true, errorCode: "issue_execution_lock_changed",
+      reason: "Cancelled because the dependency wake no longer owns the released task",
+      details: { issueId: facts.issueId, currentStatus: facts.issueStatus } };
   }
 
   if (facts.wakeReason === "issue_assigned" && facts.issueStatus === "backlog") {

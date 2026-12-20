@@ -22,6 +22,8 @@ import {
 } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { decideNativeReplacement, type NativeReplacementDecision } from "./native-replacement-evidence.js";
+import { refuseCapRetry } from "./cap-start.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-tool-call-limit.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
 import { UNVERIFIED_PROVIDER_FAILURE } from "./native-terminal-hold.js";
 import { issueService } from "../issues.js";
@@ -578,6 +580,30 @@ export async function reconcileSafeNativeReplacements(
         }),
       ])] : [];
       const unprovenAction = unconfirmedActions[0];
+      const isContextWindowExhausted =
+        coordinator.failureDetail?.originalFailureCode === "context_window_exhausted";
+      const contextWindowExhaustedToolEvent = isContextWindowExhausted && Boolean(run.sessionIdBefore) && invocations.length === 0 && uncertainProviderActions.length === 0
+        ? await db
+            .select({ id: heartbeatRunEvents.id })
+            .from(heartbeatRunEvents)
+            .where(and(
+              eq(heartbeatRunEvents.companyId, run.companyId),
+              eq(heartbeatRunEvents.runId, run.id),
+              sql`(${heartbeatRunEvents.eventType} like 'tool.%'
+                or ${heartbeatRunEvents.eventType} like 'semantic_tool.%'
+                or (${heartbeatRunEvents.eventType} in ('item.started', 'item.completed')
+                  and coalesce(${heartbeatRunEvents.payload} #>> '{prpEvent,payload,kind}', ${heartbeatRunEvents.payload} ->> 'kind', '') not in ('', 'agentMessage', 'userMessage', 'reasoning', 'usage', 'steering_acknowledgement', 'plan')))`,
+            ))
+            .limit(1)
+            .then(rows => rows.length > 0)
+        : false;
+      const contextWindowExhausted = isContextWindowExhausted
+        ? {
+            resumedPriorSession: Boolean(run.sessionIdBefore),
+            providerToolWorkStarted:
+              invocations.length > 0 || uncertainProviderActions.length > 0 || contextWindowExhaustedToolEvent,
+          }
+        : undefined;
       const decision: NativeReplacementDecision = stopProofUnavailable ? unprovenAction ? { allowed: false,
         cause: "uncertain_external_action",
         nextAction: `Reconcile ${unprovenAction} and preserve its result before continuing. Do not repeat it automatically.` }
@@ -609,12 +635,15 @@ export async function reconcileSafeNativeReplacements(
           ))),
         historyComplete,
         effectInventoryComplete:
-          preClaim || Boolean(stoppedSession) || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
+          preClaim || Boolean(stoppedSession)
+          || Boolean(contextWindowExhausted && contextWindowExhausted.resumedPriorSession && !contextWindowExhausted.providerToolWorkStarted)
+          || (record(run.runnerProfileJson).recoveryEventInventoryVersion === 1 &&
           record(execution.provider).kind === "codex"),
         attempts: coordinator.attempt,
         invocations,
         apiReceipts: record(record(run.resultJson).apiToolReceipts),
         uncertainProviderActions,
+        ...(contextWindowExhausted ? { contextWindowExhausted } : {}),
       });
       if (!decision.allowed) {
         // Lack of containment can be temporary; do not prevent the next proof.
@@ -727,6 +756,12 @@ export async function reconcileSafeNativeReplacements(
           current.attempt >= 3
         )
           return false;
+        if (await refuseCapRetry(tx as unknown as Db, run)) {
+          await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
+          await tx.update(nativeRunFinalizations).set({ updatedAt: now, failureDetail: { ...current.failureDetail,
+            replacementDenied: CAP_START_REFUSED, nextAction: CAP_START_MESSAGE } }).where(eq(nativeRunFinalizations.runId, run.id));
+          return false;
+        }
         let historicalRun: typeof heartbeatRuns.$inferSelect | undefined;
         if (historicalListener || preClaim) {
           const [currentRun] = await tx.select().from(heartbeatRuns).where(and(

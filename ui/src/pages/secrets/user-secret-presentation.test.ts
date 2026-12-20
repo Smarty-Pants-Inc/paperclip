@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+// @vitest-environment jsdom
+import { describe, expect, it, vi } from "vitest";
 import type { CompanySecret, UserSecretDefinition } from "@paperclipai/shared";
 import {
   coverageSummaryLabel,
@@ -6,6 +7,8 @@ import {
   secretStatusTone,
 } from "./user-secret-presentation";
 import { myValueState } from "./my-value-state";
+
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
 
 function makeSecret(status: CompanySecret["status"]): CompanySecret {
   return {
@@ -80,8 +83,8 @@ describe("myValueState", () => {
 });
 
 describe("secretStatusTone", () => {
-  it("uses emerald for active and muted for disabled", () => {
-    expect(secretStatusTone("active")).toContain("emerald");
+  it("uses success for active and muted for disabled", () => {
+    expect(secretStatusTone("active")).toContain("success");
     expect(secretStatusTone("disabled")).toContain("muted");
   });
 });

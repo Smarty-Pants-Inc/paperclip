@@ -198,12 +198,14 @@ import {
   importProviderCostsSchema,
   adjustCostSchema,
   // Sidebar
+  upsertCompanySidebarPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
   announcementIdSchema,
   announcementSchema,
+  currentAnnouncementQuerySchema,
   dismissAnnouncementSchema,
   // Execution workspaces
   reconcileExecutionWorkspaceBranchSchema,
@@ -1511,6 +1513,21 @@ const mcpSkillsBoardOperations = [
   ["post", "/api/companies/{companyId}/mcp-skills/{skillId}/decline", "Decline or turn off a connected app skill", undefined],
 ] as const;
 
+// These operations require a board connection manager, not delegated agent access.
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyBoardOperations = [
+  ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
+    z.array(z.object({
+      agentId: z.string().uuid(), agentName: z.string(), osUser: z.string(), environmentName: z.string(),
+      connectionId: z.string().uuid().nullable(), environmentId: z.string().uuid().optional(),
+      account: z.string().optional(), terminalCommand: z.string().nullable().optional(), needsDirectAccess: z.boolean().optional(),
+    }))],
+  ["get", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/status",
+    "Check your assigned Gemini account's sign-in and saved credit preferences", agyAccountStatus],
+  ["post", "/api/companies/{companyId}/ai-connections/{connectionId}/agy/credits-off",
+    "Turn off both credit preferences for your assigned Gemini account and check status", agyAccountStatus],
+] as const;
+
 const BOARD_ONLY_OPERATIONS = new Set([
   // Workload identity status and key rotation are board-only (assertBoard in routes/workload-identity.ts).
   "GET /api/companies/{companyId}/workload-identity",
@@ -1542,6 +1559,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/companies/{companyId}/attention/run-history",
   "GET /api/companies/{companyId}/attention/summary",
   "GET /api/companies/{companyId}/attention/tasks",
+  "POST /api/companies/{companyId}/attention/prioritization/reset",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/close",
   "POST /api/companies/{companyId}/attention/{sourceKind}/{sourceId}/transfer",
@@ -1573,6 +1591,7 @@ const BOARD_ONLY_OPERATIONS = new Set([
   ...browserUseOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpAppsOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
   ...mcpSkillsBoardOperations.map(([method, path]) => `${method.toUpperCase()} ${path}`),
+  ...agyBoardOperations.map(([method, path]) => operationKey(method, path)),
   "POST /api/companies/{companyId}/ai-connections/local/attempts/{sessionId}/code",
 
   "GET /api/companies/{companyId}/project-repositories",
@@ -1582,7 +1601,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "PUT /api/projects/{id}/git-authorization",
   "DELETE /api/issues/{id}/documents/{key}",
   "GET /api/companies/{companyId}/decisions",
-  "GET /api/cloud/stacks",
   "GET /api/companies/{companyId}/cloud-inference/status",
   "POST /api/companies/{companyId}/cloud-inference/migrate",
   "POST /api/companies/{companyId}/cloud-inference/telemetry",
@@ -2123,22 +2141,28 @@ registry.registerPath({
           )
           .optional(),
         serverInfo: healthServerInfoSchema.optional(),
+        processRole: z.enum(["all", "web", "worker"]).optional(),
+        bootId: z.string().optional(),
+        pid: z.number().int().optional(),
       }),
     ),
     // The database-unreachable body still carries version and commit so
     // deployment tooling can verify the running build during an outage;
-    // serverInfo rides only on full-details (board/agent) responses.
+    // serverInfo and process identity ride only on full-details (board/agent) responses.
     503: {
       description: "Service unavailable",
       content: {
         "application/json": {
           schema: z.object({
             status: z.literal("unhealthy"),
-            version: z.string(),
-            serverVersion: z.string(),
+            version: z.string().optional(),
+            serverVersion: z.string().optional(),
             commit: z.string().nullable(),
             error: z.literal("database_unreachable"),
             serverInfo: healthServerInfoSchema.optional(),
+            processRole: z.enum(["all", "web", "worker"]).optional(),
+            bootId: z.string().optional(),
+            pid: z.number().int().optional(),
           }),
         },
       },
@@ -2177,22 +2201,6 @@ registry.registerPath({
 });
 
 // ─── Companies ───────────────────────────────────────────────────────────────
-
-registry.registerPath({
-  method: "get",
-  path: "/api/cloud/stacks",
-  tags: ["cloud"],
-  summary: "List the current Cloud tenant user's stacks",
-  responses: {
-    200: r.ok(),
-    403: r.forbidden,
-    404: r.notFound,
-    429: { description: "Paperclip Cloud is rate limiting portfolio reads (code cloud_portfolio_rate_limited). Retry-After, when present, gives whole seconds from 1 to 300. Not cached." },
-    502: r.serverError,
-    503: r.serverError,
-    500: r.serverError,
-  },
-});
 
 const cloudTrialInferenceStatusSchema = z.object({
   enabled: z.boolean(),
@@ -4577,7 +4585,7 @@ registry.registerPath({
     params: z.object({ companyId: z.string(), type: z.string() }),
     query: z.object({
       provider: z
-        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter"])
+        .enum(["codex", "acpx", "opencode", "pi_rpc", "claude_managed", "aws_agentcore", "openrouter", "boundless"])
         .optional(),
       environmentId: z.string().optional(),
       refresh: z.string().optional(),
@@ -4820,6 +4828,16 @@ registry.registerPath({
   description: "Requires Agent Chat to be enabled. Returns accessible conversations in the company, ordered by most recent activity. Each agent has one conversation per user.",
   request: { params: z.object({ companyId: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/by-prefix/{companyPrefix}/chats/{agentRef}/bootstrap",
+  tags: ["issues"],
+  summary: "Get an agent chat's initial bootstrap by company issue prefix",
+  description: "User-only read-only bootstrap for a hard load of /:companyPrefix/chats/:agentRef. Resolves the company by URL issuePrefix, the agent (restricted view), the user's conversation issue (if any), and its chat-bootstrap payload in one round trip. Returns 404 when the prefix does not match an accessible company or the agent/conversation is unreadable. Private, no-store.",
+  request: { params: z.object({ companyPrefix: z.string(), agentRef: z.string() }) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7034,7 +7052,7 @@ registry.registerPath({
       activitySince: z.string().datetime().optional(),
       activityUntil: z.string().datetime().optional(),
       queue: z.string().min(1).optional(),
-      sort: z.enum(["activity", "decide"]).optional(),
+      sort: z.enum(["activity", "decide", "priority"]).optional(),
       cursor: z.string().min(1).optional(),
       limit: z.coerce.number().int().min(1).max(100).optional(),
     }),
@@ -7073,6 +7091,21 @@ for (const [projection, responseSchema] of [
     responses: { 200: r.ok(responseSchema), 401: r.unauthorized, 403: r.forbidden },
   });
 }
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/attention/prioritization/reset",
+  tags: ["inbox"],
+  summary: "Reset learned /decisions prioritization profile and cached scores",
+  description:
+    "Requires a board user with company access. Clears the requesting user's learned /decisions priority profile and deletes their cached personalized attention scores for this company.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: {
+    200: r.ok(z.object({ ok: z.literal(true) })),
+    401: r.unauthorized,
+    403: r.forbidden,
+  },
+});
+
 registry.registerPath({
   method: "post",
   path: "/api/companies/{companyId}/attention/{sourceKind}/{sourceId}/claim",
@@ -7776,9 +7809,9 @@ registry.registerPath({
   summary: "Update sidebar preferences for company",
   request: {
     params: z.object({ companyId: z.string() }),
-    body: jsonBody(upsertSidebarOrderPreferenceSchema),
+    body: jsonBody(upsertCompanySidebarPreferenceSchema),
   },
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 409: r.conflict },
 });
 
 registry.registerPath({
@@ -7903,9 +7936,11 @@ registry.registerPath({
   path: "/api/announcements/current",
   tags: ["announcements"],
   summary: "Get the current user's eligible announcement",
-  description: "Returns null for dismissed, disabled, unavailable, expired or incompatible content. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  description: "Returns null for dismissed, disabled, unavailable, expired, incompatible or ineligible content. Apps promotions require a company where the caller has created a real task. Dismissals follow the user across companies within this instance; no-login installations use local-board.",
+  request: { query: currentAnnouncementQuerySchema },
   responses: {
     200: { ...r.ok(announcementSchema.nullable()), headers: announcementResponseHeaders },
+    400: r.badRequest,
     401: r.unauthorized,
     403: r.forbidden,
     500: r.serverError,
@@ -12791,6 +12826,14 @@ registerCurrentRoute({
   summary: "Inspect authorized pool members and fresh cached usage without probing",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
+
+for (const [method, path, summary, response] of agyBoardOperations) {
+  registerCurrentRoute({
+    method, path, summary, tags: ["ai-connections"],
+    body: method === "post" ? z.object({}).strict() : undefined,
+    responses: { 200: r.ok(response), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 422: r.unprocessable },
+  });
+}
 
 registerCurrentRoute({
   "x-paperclip-transport": "rest",

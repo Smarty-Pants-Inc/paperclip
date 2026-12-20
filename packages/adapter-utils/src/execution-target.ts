@@ -244,6 +244,9 @@ export interface AdapterSandboxExecutionTarget extends AdapterExecutionTargetWor
   readonly reusableLeaseConfigured?: boolean;
   /** Host-observed provenance for this exact sandbox acquisition. */
   readonly sandboxLeaseAcquisition?: SandboxLeaseAcquisition | null;
+  /** Host-only reads for a disconnected Runner. Provider availability is not lease authority. */
+  inspectRunnerAllocation?: () => Promise<{ providerLeaseId: string; state: string } | undefined>;
+  readRunnerProviderLeaseId?: () => Promise<string | null>;
   shellCommand?: "bash" | "sh" | null;
   environmentId?: string | null;
   leaseId?: string | null;

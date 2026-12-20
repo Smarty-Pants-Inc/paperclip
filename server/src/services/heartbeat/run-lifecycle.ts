@@ -246,6 +246,9 @@ export function takeDeferredRunStart(runId: string): boolean {
   return deferredRunStarts?.delete(runId) ?? false;
 }
 
+/** Write on the disposition's connection; publish only after its transaction commits. */
+export type StagedRunEvent = (tx: Db) => Promise<() => void>;
+
 type RunEvent = AdapterRuntimeEvent & {
   retryExhaustion?: AppendHeartbeatRunEventInput["retryExhaustion"];
 };
@@ -303,6 +306,13 @@ const LIVENESS_BOOKKEEPING_EVENT_TYPES = [
 export const NON_RETRYABLE_PREFLIGHT_FAILURE_CODES = new Set<string>([
   "pi_model_provider_required",
   "project_access_denied",
+  "permission_denied",
+  "github_repo_not_accessible",
+  "github_auth_required",
+  "codex_auth_required",
+  "ephemeral_execution_configuration_required",
+  "task_workspace_binding_unavailable",
+  "plugin_workspace_owner_mismatch",
   "low_trust_isolation_unavailable",
   "low_trust_requires_isolated_workspace",
   "low_trust_boundary_mismatch",
@@ -2490,12 +2500,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     }
   }
 
-  async function appendRunEvent(run: HeartbeatRun, event: RunEvent) {
+  async function appendRunEvent(run: HeartbeatRun, event: RunEvent, stage?: (write: StagedRunEvent) => void) {
     const eventAt = new Date();
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const prepared = prepareRunEvent(run, event, eventAt, currentUserRedactionOptions);
-    const receipt = await appendHeartbeatRunEvent(db, prepared.input);
-    publishRunEvent(run, prepared, receipt);
+    const write: StagedRunEvent = async tx => {
+      const receipt = await appendHeartbeatRunEvent(tx, prepared.input);
+      return () => publishRunEvent(run, prepared, receipt);
+    };
+    if (stage) return stage(write);
+    const publish = await write(db);
+    publish();
   }
 
   /** Publishes an event whose row a caller's own transaction committed (it wrote the row with its change). */

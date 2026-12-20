@@ -175,6 +175,8 @@ export interface DatabaseClientOptions {
   prepare?: boolean;
   /** postgres.js `max` — connection pool size (driver default: 10). */
   maxConnections?: number;
+  /** On the API's main pool, queue work for the next free connection instead of behind a busy one. */
+  requestPool?: boolean;
   /** postgres.js `idle_timeout` in seconds (driver default: disabled). */
   idleTimeoutSeconds?: number;
   /** postgres.js `connect_timeout` in seconds (driver default: 30). */
@@ -546,7 +548,7 @@ export async function withDedicatedDbConnection<T>(db: Db, action: (dedicated: D
     hold.active = false;
     try {
       if (dedicated && completed && !set.closed && !set.ended.has(dedicated)
-        && (set.idle.length < DEDICATED_CONNECTION_IDLE_MAX || set.idle.length + set.inUse <= set.limit)) {
+        && set.idle.length + set.inUse <= set.limit) {
         set.idle.push(dedicated);
       } else if (dedicated && !set.ended.has(dedicated)) {
         await dedicated.$client.end({ timeout: 1 });
@@ -679,7 +681,10 @@ export function createDb(url: string, options?: DatabaseClientOptions) {
 }
 
 function createDbClient(url: string, resolved: DatabaseClientOptions, owner?: object, dedicatedSet?: DedicatedConnectionSet) {
-  const sql = postgres(url, postgresJsOptions(resolved));
+  const sql = postgres(url, {
+    ...postgresJsOptions(resolved),
+    ...(!owner && resolved.requestPool && { max_pipeline: 0 }),
+  });
   const preparedState = resolved.prepare === true
     ? (owner && preparedQueryStates.get(owner)) || createPreparedQueryState()
     : undefined;
@@ -1009,8 +1014,6 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0469_zippy_photon.sql",
   "0495_tiny_rage.sql",
   "0499_numerous_whizzer.sql",
-
-
   "0384_funny_adam_warlock.sql",
   "0383_tool_review_company_expiry.sql",
   "0505_nice_rawhide_kid.sql",
@@ -1046,10 +1049,21 @@ const MIGRATIONS_WITH_TOP_LEVEL_STATEMENTS = new Set([
   "0554_conscious_zaran.sql",
   "0555_jazzy_carnage.sql",
   "0557_tearful_star_brand.sql",
-  "0560_useful_justice.sql",
-  "0561_repair_fork_run_indexes.sql",
-  "0570_github_review_return_indexes.sql",
-  "0573_run_compaction_index.sql",
+  "0558_flat_night_thrasher.sql",
+  "0559_panoramic_gambit.sql",
+  "0560_wild_whistler.sql",
+  "0561_funny_guardsmen.sql",
+  "0563_happy_wolfsbane.sql",
+  "0564_jazzy_spacker_dave.sql",
+  "0566_low_mentallo.sql",
+  "0567_minor_nebula.sql",
+  "0568_heavy_morlun.sql",
+  "0569_thankful_roxanne_simpson.sql",
+  "0572_useful_justice.sql",
+  "0573_repair_fork_run_indexes.sql",
+  "0582_github_review_return_indexes.sql",
+  "0585_run_compaction_index.sql",
+  "0594_task_redaction_indexes.sql",
 ]);
 
 async function applyPendingMigrationsManually(

@@ -12,7 +12,7 @@ import type { Db } from "@paperclipai/db";
 
 /** Activity persistence needs query/transaction capability, not a pool client. */
 type ActivityDb = Pick<Db, "select" | "insert" | "update" | "transaction">;
-import { activityLog, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, afterTransactionCommit, agentApiKeys, companies, heartbeatRuns, issues } from "@paperclipai/db";
 import { isUuidLike, PLUGIN_EVENT_TYPES, type PluginEventType } from "@paperclipai/shared";
 import type { PluginEvent } from "@paperclipai/plugin-sdk";
 import { publishLiveEvent } from "./live-events.js";
@@ -37,6 +37,8 @@ const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>>
   issue_document_updated: "issue.document.updated",
   issue_document_deleted: "issue.document.deleted",
   issue_blockers_updated: "issue.relations.updated",
+  issue_recovery_action_created: "issue.recovery.assigned",
+  issue_execution_recovery_handed_off: "issue.recovery.assigned",
   approval_approved: "approval.decided",
   approval_rejected: "approval.decided",
   approval_revision_requested: "approval.decided",
@@ -191,23 +193,52 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
-async function prepareActivityRow(
-  db: ActivityDb,
-  input: LogActivityInput,
-  redactor?: ActivityDetailsRedactor,
-) {
-  const rawDetails = input.authorization
+function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
+  return input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
-  const redactedDetails = redactor
-    ? redactor(rawDetails)
-    : await redactActivityDetails(db, rawDetails);
-  const responsibleUserId = await resolveResponsibleUserIdForActivity(db, input);
-  return { input, redactedDetails, responsibleUserId };
+}
+
+async function prepareActivityRows(
+  db: ActivityDb,
+  inputs: readonly LogActivityInput[],
+  options?: PersistActivityOptions,
+) {
+  if (inputs.length === 0) return [];
+  const rawDetailsList = inputs.map(buildRawActivityDetails);
+  const needsRedactor = rawDetailsList.some((raw) => raw !== null);
+  const [redactor, responsibleUserIds] = await Promise.all([
+    needsRedactor
+      ? (options?.redactor
+          ? Promise.resolve(options.redactor)
+          : createActivityDetailsRedactor(db))
+      : Promise.resolve<ActivityDetailsRedactor | null>(null),
+    Promise.all(inputs.map((input) => resolveResponsibleUserIdForActivity(db, input))),
+  ]);
+  return inputs.map((input, index) => {
+    const rawDetails = rawDetailsList[index]!;
+    if (rawDetails !== null && !redactor) {
+      throw new Error("Activity details redactor is required for non-null activity details");
+    }
+    return {
+      input,
+      redactedDetails: rawDetails === null ? null : redactor!(rawDetails),
+      responsibleUserId: responsibleUserIds[index]!,
+    };
+  });
+}
+
+async function prepareActivityRow(
+  db: ActivityDb,
+  input: LogActivityInput,
+  options?: PersistActivityOptions,
+) {
+  const [prepared] = await prepareActivityRows(db, [input], options);
+  return prepared!;
 }
 
 async function notifyIssueActivitySideEffects(runner: Db, input: LogActivityInput) {
@@ -312,11 +343,7 @@ export async function persistActivity(
   receipt?: { id: string },
   options?: PersistActivityOptions,
 ) {
-  const prepared = await prepareActivityRow(
-    db,
-    input,
-    options?.redactor,
-  );
+  const prepared = await prepareActivityRow(db, input, options);
   const insert = (runner: Pick<Db, "insert">) =>
     runner
       .insert(activityLog)
@@ -357,6 +384,12 @@ export async function logActivity(
   return activity;
 }
 
+/** Save in the caller's transaction, but tell viewers and plugins only after its outermost commit. */
+export async function logActivityAfterCommit(tx: ActivityDb, input: LogActivityInput) {
+  const { publication } = await persistActivity(tx, input);
+  afterTransactionCommit(() => publishActivity(publication));
+}
+
 export async function logActivitiesBatch(
   db: Db,
   inputs: LogActivityInput[],
@@ -369,10 +402,7 @@ export async function logActivitiesBatch(
     return single ? [single] : [];
   }
 
-  const redactor = options?.redactor ?? (await createActivityDetailsRedactor(db));
-  const preparedRows = await Promise.all(
-    inputs.map((input) => prepareActivityRow(db, input, redactor)),
-  );
+  const preparedRows = await prepareActivityRows(db, inputs, options);
 
   const activityIds = crossProcessWorkEnabled() ? preparedRows.map(() => randomUUID()) : undefined;
   const insertBatch = async (runner: Db) => {

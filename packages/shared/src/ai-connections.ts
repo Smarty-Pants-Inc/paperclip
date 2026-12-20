@@ -75,7 +75,9 @@ const agyTarget = {
 };
 export const aiConnectionMetadataSchema = z.object({
   ...requirement, routing: aiProviderRoutingSchema.optional(), usePaidCredits: z.boolean().optional(), ...agyTarget,
-}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined && v.agyPath === undefined
+  // Server-stamped, not a client-selectable credential field. Old grants are readable but cannot run.
+  agyAgentId: z.string().uuid().optional(),
+}).strict().refine(v => v.agyOsUser === undefined ? v.agyEnvironmentId === undefined && v.agyPath === undefined && v.agyAgentId === undefined
   : v.agyEnvironmentId !== undefined && v.provider === "google" && v.method === "subscription" && !v.routing && v.usePaidCredits === false,
 "An agy-managed sign-in requires a Google subscription, a target and paid credits off.");
 export type AiConnectionMetadata = z.infer<typeof aiConnectionMetadataSchema>;
@@ -275,11 +277,20 @@ export const createAiConnectionSchema = z
   .superRefine((v, ctx) => {
     if (!AI_CONNECTION_CAPABILITIES[v.provider].methods[v.method])
       ctx.addIssue({ code: "custom", message: "Unsupported sign-in method" });
-    if (v.routing && (v.method !== "api_key" || (v.routing.kind === "openrouter" && v.provider !== "openrouter") || (v.routing.kind === "bedrock" && v.provider !== "anthropic")))
+    if (
+      v.routing &&
+      (v.method !== "api_key" ||
+        (v.routing.kind === "openrouter" && v.provider !== "openrouter") ||
+        (v.routing.kind === "bedrock" && v.provider !== "anthropic") ||
+        (v.routing.kind === "boundless" && v.provider !== "openai"))
+    )
       ctx.addIssue({ code: "custom", message: "Routing requires the matching provider and API authentication." });
     if (v.routing && ["gateway", "local", "plugin"].includes(v.routing.kind) && v.provider !== (v.routing.protocol === "messages" ? "anthropic" : "openai"))
       ctx.addIssue({ code: "custom", message: "The provider must match the endpoint’s API format." });
     if (v.agyOsUser !== undefined || v.agyAccountEmail !== undefined || v.agyEnvironmentId !== undefined || v.agyPath !== undefined) {
+      if (v.allAgents || v.agentIds.length !== 1) {
+        ctx.addIssue({ code: "custom", path: ["agentIds"], message: "Assign this agy sign-in to exactly one existing agent." });
+      }
       if (!v.agyOsUser || !v.agyAccountEmail || v.agyEnvironmentId === undefined || v.provider !== "google"
         || v.method !== "subscription" || v.ownership !== "shared" || v.routing || v.apiKey || v.loginSessionId
         || v.environmentId !== undefined || v.connectionId) {

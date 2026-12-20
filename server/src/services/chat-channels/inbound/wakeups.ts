@@ -2,6 +2,7 @@ import { EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION, EXTERNAL_CHAT_MESSAGE_WAKE_REASON 
 import { notifyChatInboundWakeNotices } from "../../chat-inbound-wake-notice-notifications.js";
 import { DELIVERY_PROCESSING_STALE_MS } from "./delivery-ledger.js";
 import type { EndpointRow, DbOrTransaction } from "../runtime-types.js";
+import type { ChatConversationWithoutGuidance } from "../conversation-columns.js";
 import { notifyChatRunMilestones } from "../../chat-run-milestone-notifications.js";
 import { notifyChatDeliveryWork } from "../../chat-work-notifications.js";
 import { enqueueFastResponse } from "../../fast-responses.js";
@@ -36,7 +37,7 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
     input: {
       endpoint: EndpointRow;
       deliveryId: string;
-      conversation: typeof chatConversations.$inferSelect;
+      conversation: ChatConversationWithoutGuidance;
       commentId: string;
       principalId: string;
       actorUserId: string | null;
@@ -372,10 +373,15 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         });
         return true;
       }
-      const context = await db.transaction(authorizeClaimedWake).catch(async error => {
+      // The work-start check takes the endpoint row with NOWAIT. A concurrent
+      // writer of that row holds it only briefly, so retry the rolled-back
+      // check the way acceptance does instead of deferring the accepted wake
+      // by a full delivery backoff.
+      const authorizeWorkStart = () => retryChatControlAdmission(() => db.transaction(authorizeClaimedWake));
+      const context = await authorizeWorkStart().catch(async error => {
         if (!(error instanceof GitHubWakeLabelRefreshRequired)) throw error;
         githubLabels = await readCurrentGitHubWakeLabels(db, fetchImpl, error.target);
-        return db.transaction(authorizeClaimedWake);
+        return authorizeWorkStart();
       });
       if (context.delivery.state !== "processed")
         throw new Error("chat_inbound_wakeup_acceptance_not_committed");

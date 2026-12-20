@@ -1,3 +1,4 @@
+import { assertAgyInstalls } from "../../agy-sign-in.js";
 import { assertAgentToolAssignmentInteractions } from "../../connection-management.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../delivery-work-notifications.js";
 import { connectionActorUserId } from "../actor.js";
@@ -284,6 +285,7 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           install,
         ]),
       );
+      assertAgyInstalls(connection, input.installs);
       for (const install of requested.values()) {
         if (install.targetType === "company") {
           if (install.targetId !== connection.companyId)
@@ -532,7 +534,6 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
             (install) =>
               install.targetType === "company" && install.targetId === connection.companyId,
           );
-          if (hasCompanyInstall) return;
           const existingAgentIds = new Set(
             existing
               .filter((install) => install.targetType === "agent")
@@ -541,7 +542,8 @@ export function createConnectionInstalls(db: Db, { now, getConnectionRow, assert
           const additions = uniqueAgentIds
             .filter((agentId) => !existingAgentIds.has(agentId))
             .map((agentId) => ({ targetType: "agent" as const, targetId: agentId }));
-          if (additions.length === 0) return;
+          if (connection.connectionPurpose === "ai") assertAgyInstalls(connection, [...existing, ...additions]);
+          if (hasCompanyInstall || additions.length === 0) return;
           const sourceAgentId =
             actor?.managementContext?.actor.type === "agent"
               ? actor.managementContext.actor.agentId

@@ -122,6 +122,7 @@ import type {
 } from "../execution-workspace-policy.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
 import { preparedContextSnapshot } from "../withheld-answers.js";
+import type { ProviderExcerpts } from "../provider-input-redaction.js";
 
 type WorkspaceResolver = ReturnType<typeof createHeartbeatWorkspaceResolver>;
 type WorkspaceMetadataInput = Parameters<typeof buildEffectiveRunWorkspaceConfigMetadata>[0];
@@ -146,6 +147,7 @@ export interface HeartbeatWorkspacePreparationInput {
     issueId: string | null;
     wasIssueAssignee: boolean;
     context: Record<string, unknown>;
+    providerExcerpts?: ProviderExcerpts;
     responsibleUserId: string | null;
     previousSessionParams: Record<string, unknown> | null;
     freshWorkspace?: import("../fresh-workspace-continuation.js").ContinuationReadiness | null;
@@ -947,7 +949,7 @@ async function prepareHeartbeatWorkspaceLocked(
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
@@ -1944,7 +1946,7 @@ async function prepareHeartbeatWorkspaceLocked(
       .update(heartbeatRuns)
       .set({
         contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
-          { companyId: agent.companyId, issueId, runId: run.id })),
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.task.providerExcerpts })),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

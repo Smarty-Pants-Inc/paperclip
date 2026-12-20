@@ -3,7 +3,9 @@ import { randomUUID as id } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { captureClientQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { loadLatestInterruptionRuns } from "../services/task-interruption-loaders.js";
 import {
   activityLog, agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns as runs, issueComments, issueRecoveryActions, issues,
   issueThreadInteractions, type Db,
@@ -27,6 +29,50 @@ beforeAll(async () => {
 afterAll(async () => {
   await db?.$client.end({ timeout: 5 });
   await database?.cleanup();
+});
+
+it("reads turn evidence only for unresolved Stop requests and only once per selected run", async () => {
+  const companyId = id(), agentId = id();
+  await db.insert(companies).values({ id: companyId, name: "Stop evidence", issuePrefix: `S${companyId.slice(0, 6)}` });
+  await db.insert(agents).values({ id: agentId, companyId, name: "Reviewer" });
+  const stop = { requestedAt: "2026-01-01T00:00:00Z" };
+  const cases = [
+    { result: null, confirmed: false },
+    { result: {}, confirmed: false },
+    { result: { personStop: { requestedAt: " " } }, confirmed: false },
+    { result: { personStop: { ...stop, pending: [] } }, confirmed: false },
+    { result: { personStop: { ...stop, interrupt: { state: "acknowledged" } } }, confirmed: true },
+    { result: { personStop: stop, personStopAttempts: [{ state: "acknowledged" }] }, confirmed: true },
+    { result: { personStop: stop }, confirmed: true, event: "turn.interrupted" },
+    { result: { personStop: stop }, confirmed: true, event: "item.completed" },
+    { result: { personStop: stop }, confirmed: false, event: "item.completed" },
+  ].map(item => ({ ...item, issueId: id(), runId: id() }));
+  await db.insert(issues).values(cases.map(({ issueId }) => ({ id: issueId, companyId, title: "Review", status: "in_progress" })));
+  await db.insert(runs).values(cases.map(({ issueId, runId, result }) => ({ id: runId, companyId, agentId,
+    nativeIssueId: issueId, runtimeMode: "native", status: "succeeded", resultJson: result })));
+  await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type)
+    select company_id, id, agent_id, n, 'text.delta' from heartbeat_runs cross join generate_series(1, 200) n
+    where company_id = ${companyId}`);
+  for (const { runId, event, confirmed } of cases) {
+    const payload = { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceKind: "runner", runId,
+      eventType: event, turnId: "turn", itemId: confirmed ? "turn:stopped" : "wrong:stopped",
+      payload: { kind: "agentMessage", channel: "final", text: "Stopped." } } };
+    await db.execute(sql`insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, protocol_schema_version, payload)
+      values (${companyId}, ${runId}, ${agentId}, 201, ${event ?? "turn.interrupted"}, 1, ${JSON.stringify(payload)}::jsonb)`);
+  }
+  const reader = createDb(database.connectionString, { maxConnections: 1 });
+  try {
+    const { queries, result } = await captureClientQueries(reader, () => loadLatestInterruptionRuns(reader, companyId,
+      cases.map(item => item.issueId)));
+    expect(result).toHaveLength(cases.length);
+    for (const item of cases) expect(result.find(row => row.id === item.runId)?.confirmedPersonStop).toBe(item.confirmed);
+    expect(queries).toHaveLength(1);
+    const plan = await explainGenericPlanTree(reader, queries[0]!);
+    const probes = flattenRawPlan(plan).filter(node => node["Relation Name"] === "heartbeat_run_events" && String(node.Alias).startsWith("stop_ev"));
+    expect(probes.reduce((sum, node) => sum + Number(node["Actual Loops"]), 0)).toBeLessThanOrEqual(3);
+  } finally {
+    await reader.$client.end();
+  }
 });
 
 /** A person answered the agent's question well over the recovery grace ago. A later run R1 of the task took the answer
