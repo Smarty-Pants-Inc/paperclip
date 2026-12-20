@@ -1270,6 +1270,10 @@ export function createPluginWorkerHandle(
     return typeof value === "object" && value !== null && !Array.isArray(value);
   }
 
+  function readNonNegativeInteger(value: unknown): number | undefined {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+  }
+
   function deriveInvocationScope(
     method: HostToWorkerMethodName | string,
     params: unknown,
@@ -3610,6 +3614,22 @@ export function createPluginWorkerHandle(
   // RPC call implementation
   // -----------------------------------------------------------------------
 
+  function dispatchPhaseDetails<M extends HostToWorkerMethodName>(
+    method: M,
+    params: HostToWorkerMethods[M][0],
+  ): { method: string; operationCount?: number; bytes?: number } {
+    const details: { method: string; operationCount?: number; bytes?: number } = { method };
+    if (method !== "environmentSyncIn" && method !== "environmentSyncOut") return details;
+    if (!isRecord(params)) return details;
+    const operations = Array.isArray(params.operations) ? params.operations : undefined;
+    const operationCount = readNonNegativeInteger(params.operationCount) ?? operations?.length;
+    const bytes = [params.totalBytes, params.byteSize, params.bytes, params.bytesTransferred, params.totalByteSize]
+      .map(readNonNegativeInteger).find(value => value !== undefined);
+    if (operationCount !== undefined) details.operationCount = operationCount;
+    if (bytes !== undefined) details.bytes = bytes;
+    return details;
+  }
+
   function callInternal<M extends HostToWorkerMethodName>(
     method: M,
     params: HostToWorkerMethods[M][0],
@@ -3619,7 +3639,11 @@ export function createPluginWorkerHandle(
     startupContextId?: string,
     observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]> {
-    const dispatched = measureRunPhase("execution.plugin_dispatch", () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult));
+    const dispatched = measureRunPhase(
+      "execution.plugin_dispatch",
+      () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult),
+      dispatchPhaseDetails(method, params),
+    );
     // Tracing wraps the RPC in a new promise. Guard the promise handed to the
     // caller as well, without swallowing its eventual rejection for that caller.
     void dispatched.catch(() => undefined);
