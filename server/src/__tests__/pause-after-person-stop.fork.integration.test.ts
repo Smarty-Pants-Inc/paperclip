@@ -99,7 +99,9 @@ describe("a manual Pause during a person's Stop", () => {
       expect(decision).toMatchObject({ chosenSource: "existing_issue_comment", commentId: posted.id });
       if (scenario === "explicit earlier") expect(decision.reasonCodes).toContain("run_comment_holds_final_answer");
       const semanticToolReceipts = scenario === "explicit progress" ? { note: { operationId: "report_progress", result: { commentId: posted.id } } } : {};
-      await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: decision, semanticToolReceipts } }).where(eq(heartbeatRuns.id, runId));
+      const continuousReplies = scenario === "explicit steer only" ? { steer: { questionCommentIds: [other], commentId: posted.id } } : {};
+      await db.update(heartbeatRuns).set({ resultJson: { ...(await readRun()).resultJson, presentationDecision: decision,
+        semanticToolReceipts, continuousReplies } }).where(eq(heartbeatRuns.id, runId));
     }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
@@ -118,6 +120,10 @@ describe("a manual Pause during a person's Stop", () => {
     try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
     finally { setNativeExecutionActive(runId, false); }
     expect(await answerPersonStop(db, companyId, runId, admitted)).toEqual({ turnId: "turn-1" });
+    if (scenario === "missed") {
+      const missed = await admitPersonStop(db, await readRun(), { userId: member, pressedAt: new Date().toISOString(), requestId: null });
+      expect(missed.kind).toBe("no_op");
+    }
     if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
     return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun, later };
   }
@@ -139,9 +145,9 @@ describe("a manual Pause during a person's Stop", () => {
   }, 60_000);
 
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
-    "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "joined", "joined later"] as const)(
+    "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
-      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario === "steer only" ? "both" : "none", scenario);
+      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario.endsWith("steer only") ? "both" : "none", scenario);
       const lifecycle = createAgentLifecycle(db);
       await lifecycle.pauseAgent(f.agentId);
       const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
@@ -174,7 +180,8 @@ describe("a manual Pause during a person's Stop", () => {
         await work.process(f.agentId);
         const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
         expect(await state()).toBe("paused");
-        const owed = ["opening", "steer", "stopped marker", "steer only", "explicit marker", "explicit progress", "joined later"].includes(scenario);
+        const owed = ["opening", "steer", "stopped marker", "steer only", "explicit steer only", "explicit marker", "explicit progress",
+          "joined later", "missed"].includes(scenario);
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
         expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
