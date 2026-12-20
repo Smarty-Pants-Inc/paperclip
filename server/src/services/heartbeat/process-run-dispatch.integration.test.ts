@@ -124,6 +124,10 @@ describe("warm follow-up placement", () => {
     try {
       if (mode === "draining" || mode === "gone") {
         await owner.setCanDispatch(false);
+        // Draining stops the owner's renewal, so the lease can now be written without a race: 'gone' keeps
+        // an expired lease, as an owner that stopped renewing has, and 'draining' keeps the cleared one.
+        if (mode === "gone") await db.update(controllerInstances).set({ dispatchLeaseExpiresAt: new Date(0) })
+          .where(eq(controllerInstances.bootId, owner.bootId));
       } else if (mode === "closing" || mode === "stopped") {
         const state = mode === "closing" ? { fencedByEpoch: 1 } : { stoppedAt: new Date() };
         await db.update(controllerInstances).set(state).where(eq(controllerInstances.bootId, owner.bootId));
