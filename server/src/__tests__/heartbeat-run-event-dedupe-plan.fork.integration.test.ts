@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq, inArray, sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
@@ -10,9 +10,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // What one batch append of a long run reads from heartbeat_run_events, statement by statement. Every
 // statement the append sends runs under auto_explain (ANALYZE, BUFFERS), on one connection, with
 // prepared statements on as in production. A lookup that reads 50 or more buffers of the run's events
-// grows with the run: an index probe of one source sequence reads a few. The cases plan each statement
+// grows with the run: an index probe of one source sequence reads a few. Most cases plan each statement
 // for its own values. Which plan a reused generic plan picks depends on the database's statistics; the
-// last case records it without a bound.
+// last cases bound only the recount under generic plans and record the rest.
 const support = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = support.supported ? describe : describe.skip;
 
@@ -24,28 +24,37 @@ const SHORT_RUNS = 2_000;
 const SHORT_RUN_EVENTS = 10;
 
 type PlanNode = Record<string, unknown> & { Plans?: PlanNode[] };
-type Explained = { text: string; plan: PlanNode; buffers: number; eventReads: number; recount: boolean; runRowUpdates: number };
+type Explained = {
+  text: string; plan: PlanNode; generic: boolean; buffers: number; eventReads: number; recount: boolean; runRowUpdates: number;
+};
 
 const scans = new Set(["Seq Scan", "Index Scan", "Index Only Scan", "Bitmap Index Scan", "Bitmap Heap Scan", "Tid Scan"]);
 const blocks = (node: PlanNode) => Number(node["Shared Hit Blocks"] ?? 0) + Number(node["Shared Read Blocks"] ?? 0);
+/** The statement that appends one source event under the run lock (heartbeat-run-events.ts appendNativeSourceEvent). */
+const lockedAppend = (plan: Explained) => plan.text.startsWith("with existing as");
 
 describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run with 50,000 events", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
   let measured: ReturnType<typeof createDb>;
   let otherWriter: ReturnType<typeof createDb>;
+  let measuredPid = 0;
   let eventIndexes = new Set<string>();
   const companyId = "40000000-0000-4000-8000-000000000001";
   const agentId = "40000000-0000-4000-8000-000000000002";
   const run = (ordinal: number) => `40000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
+  // Each case has its own run, so any case runs alone.
   const runs = {
-    control: run(10), gap: run(11), interior: run(12), concurrentFirst: run(13), ownerLost: run(14), twoWriters: run(15),
-    genericControl: run(16), genericGap: run(17),
+    control: run(10), gap: run(11), replay: run(12), resend: run(13), twoWriters: run(14), lateFirst: run(15),
+    concurrentAutocommit: run(16), concurrentInTransaction: run(17), ownerLost: run(18), interior: run(19),
+    genericControl: run(20), genericGap: run(21), reusedGap: run(22), reusedProgressGap: run(23),
   };
+  const withoutFirst = [runs.gap, runs.replay, runs.resend, runs.twoWriters, runs.lateFirst, runs.concurrentAutocommit,
+    runs.concurrentInTransaction, runs.ownerLost, runs.genericGap, runs.reusedGap, runs.reusedProgressGap];
   const report: Record<string, unknown> = {};
 
-  const nativeEvent = (runId: string, sourceSeq: number, payloadSeq = sourceSeq) => ({
-    companyId, agentId, runId, eventType: "item.delta", stream: "system", level: "info", payload: { prpEvent: { sourceSeq: payloadSeq } },
+  const nativeEvent = (runId: string, sourceSeq: number, payloadSeq = sourceSeq, eventType = "item.delta") => ({
+    companyId, agentId, runId, eventType, stream: "system", level: "info", payload: { prpEvent: { sourceSeq: payloadSeq } },
     nativeSource: { sourceInstanceId: SOURCE, sourceEventId: `${SOURCE}:${sourceSeq}`, sourceSeq, protocolSchemaVersion: 1,
       canonicalPayload: { sourceSeq: payloadSeq } },
   });
@@ -58,7 +67,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
   const receipts = (result: Awaited<ReturnType<typeof appendHeartbeatRunEventBatch>>) =>
     result.map(receipt => [receipt.disposition, receipt.row.seq, receipt.row.sourceSeq, receipt.highestContiguousSourceSeq]);
 
-  /** Seeds one run's source events, sequence 1 upwards, as an older stream left them. */
+  /** Seeds one run's source events as an older stream left them: event seq n holds the n-th source sequence. */
   const seed = async (runId: string, sourceSeqs: string, cursor: number | null) => {
     await db.execute(sql`
       insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, stream, level, payload,
@@ -92,7 +101,9 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     };
     walk(parsed.Plan, false);
     const text = parsed["Query Text"].trim().replace(/\s+/g, " ");
-    return { text, plan: parsed.Plan, buffers: blocks(parsed.Plan), eventReads, recount, runRowUpdates };
+    // A generic plan shows the statement's parameters where a custom plan shows their values.
+    const generic = /\$1\b/.test(JSON.stringify(parsed.Plan));
+    return { text, plan: parsed.Plan, generic, buffers: blocks(parsed.Plan), eventReads, recount, runRowUpdates };
   };
 
   /** Runs one append on the measured connection and returns every statement it sent and the plan of each. */
@@ -114,21 +125,60 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     const summary = {
       statements: sent.length,
       explained: plans.length,
+      generic: plans.filter(plan => plan.generic).length,
       recounts: plans.filter(plan => plan.recount).length,
       runRowUpdates: plans.reduce((sum, plan) => sum + plan.runRowUpdates, 0),
       buffers: plans.reduce((sum, plan) => sum + plan.buffers, 0),
       eventReads: plans.reduce((sum, plan) => sum + plan.eventReads, 0),
       maxEventReads: Math.max(0, ...plans.map(plan => plan.eventReads)),
+      maxLockedAppendEventReads: Math.max(0, ...plans.filter(lockedAppend).map(plan => plan.eventReads)),
     };
-    report[name] = { ...summary, sent, plans: plans.map(({ text, plan, buffers, eventReads }) => ({ text, buffers, eventReads, plan })) };
+    report[name] = { ...summary, sent, plans: plans.map(({ text, plan, generic, buffers, eventReads }) => ({ text, generic, buffers, eventReads, plan })) };
     log(`[dedupe-plan] ${name}: ${JSON.stringify(summary)}`);
     return { ...outcome, plans, sent, summary };
   };
-  /** Every statement the append ran read fewer than 50 buffers of the run's events. */
+  /** Each statement read fewer than 50 buffers of the run's events. */
   const expectBoundedReads = (plans: Explained[]) => {
     expect(plans.length).toBeGreaterThan(0);
     expect(plans.map(plan => [plan.text.slice(0, 80), plan.eventReads])
       .filter(([, eventReads]) => Number(eventReads) >= EVENT_READ_BUDGET)).toEqual([]);
+  };
+
+  /** Another connection holds rows in a transaction until released; `pid` is its backend. */
+  const hold = async (work: (tx: typeof db) => Promise<void>) => {
+    let release!: () => void, ready!: (pid: number) => void;
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const holding = new Promise<number>(resolve => { ready = resolve; });
+    const holder = otherWriter.transaction(async tx => {
+      const [backend] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+      await work(tx as unknown as typeof db);
+      ready(Number(backend!.pid));
+      await released;
+    });
+    const pid = await Promise.race([holding, holder.then(() => { throw new Error("holder ended before holding"); })]);
+    return { pid, release: () => { release(); return holder; } };
+  };
+  /** Waits until the measured connection is blocked behind `holderPid`, as the database reports it. */
+  const blockedBehind = async (holderPid: number) => {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const [row] = await db.execute<{ blocked: boolean }>(sql`
+        select ${holderPid}::integer = any(pg_blocking_pids(${measuredPid}::integer)) as blocked`);
+      if (row?.blocked) return;
+      if (Date.now() > deadline) throw new Error(`measured connection ${measuredPid} never waited for ${holderPid}`);
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  };
+  /** Starts `append` while `held` holds its rows, proves it waited, then releases the holder. */
+  const appendBehind = async <T>(held: Awaited<ReturnType<typeof hold>>, append: () => Promise<T>) => {
+    let pending: Promise<T> | undefined;
+    try {
+      pending = append();
+      await blockedBehind(held.pid);
+    } finally {
+      await held.release();
+    }
+    return pending;
   };
 
   beforeAll(async () => {
@@ -143,24 +193,23 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       "client_min_messages = notice", "plan_cache_mode = force_custom_plan"]) {
       await measured.execute(sql.raw(`set ${setting}`));
     }
+    measuredPid = Number((await measured.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`))[0]!.pid);
     await db.insert(companies).values({ id: companyId, name: "Dedupe plan", issuePrefix: "DDP" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Dedupe agent" });
     await db.insert(heartbeatRuns).values(Object.values(runs).map(id => ({ id, companyId, agentId, status: "running" })));
+    // Progress events wake the run's task only on a native run bound to one.
+    const [task] = await db.insert(issues).values({ companyId, title: "Progress task" }).returning();
+    await db.update(heartbeatRuns).set({ runtimeMode: "native", nativeIssueId: task!.id }).where(eq(heartbeatRuns.id, runs.reusedProgressGap));
     // Seeded rows carry the hash the product stores for the same payload.
     expect(nativeSha256({ sourceSeq: 12_345 })).toBe((await db.execute<{ hash: string }>(sql`
       select encode(sha256(convert_to('{"sourceSeq":12345}', 'UTF8')), 'hex') as hash`))[0]!.hash);
-    // The control streamed 1..50000 in order and keeps its cursor. Every other run misses source
-    // sequence 1 (an attached successor starts above it) or one interior sequence, so it has none.
-    await seed(runs.control, `select generate_series(1, ${RUN_EVENTS})`, RUN_EVENTS);
-    await seed(runs.genericControl, `select generate_series(1, ${RUN_EVENTS})`, RUN_EVENTS);
-    for (const id of [runs.gap, runs.concurrentFirst, runs.ownerLost, runs.twoWriters, runs.genericGap]) {
-      await seed(id, `select generate_series(2, ${RUN_EVENTS + 1})`, null);
-    }
+    // A control streamed 1..50000 in order and keeps its cursor. The other runs miss source sequence 1
+    // (an attached successor starts above it) or one interior sequence, and have no cursor.
+    for (const id of [runs.control, runs.genericControl]) await seed(id, `select generate_series(1, ${RUN_EVENTS})`, RUN_EVENTS);
+    for (const id of withoutFirst) await seed(id, `select generate_series(2, ${RUN_EVENTS + 1})`, null);
     await seed(runs.interior, `select s from generate_series(1, ${RUN_EVENTS}) s where s <> ${RUN_EVENTS / 2}`, null);
-    // Production holds many short runs beside the long ones, and plans a prepared statement for any
-    // run once it reuses a generic plan. With seven runs alone, every run_id would look like a seventh of
-    // the table and a generic plan would scan it. Short runs of the same source name give run_id the
-    // spread it has in production.
+    // Production holds many short runs beside the long ones. With these runs alone, every run_id would
+    // look like a tenth of the table to the planner. Short runs of the same source name spread run_id.
     await db.execute(sql`
       insert into heartbeat_runs (id, company_id, agent_id, status)
       select gen_random_uuid(), ${companyId}::uuid, ${agentId}::uuid, 'succeeded' from generate_series(1, ${SHORT_RUNS})`);
@@ -175,7 +224,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     await db.execute(sql`vacuum (analyze) heartbeat_runs`);
     eventIndexes = new Set((await db.execute<{ indexname: string }>(sql`
       select indexname from pg_indexes where tablename = 'heartbeat_run_events'`)).map(row => row.indexname));
-  }, 180_000);
+  }, 240_000);
 
   afterAll(async () => {
     const out = process.env.PAPERCLIP_EVENT_DEDUPE_PLAN_OUT;
@@ -186,7 +235,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     try {
       await db?.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
       await db?.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
-      await db?.delete(heartbeatRuns).where(inArray(heartbeatRuns.companyId, [companyId]));
+      await db?.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
       await db?.delete(issues).where(eq(issues.companyId, companyId));
     } finally {
       await measured?.$client.end({ timeout: 1 });
@@ -223,35 +272,40 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     expectBoundedReads(appended.plans);
   });
 
-  it("an exact replay on the gap run returns the stored rows, and a conflicting replay writes nothing", async () => {
-    const before = await readRun(runs.gap);
+  it("an exact replay on a gap run returns the stored rows, and a conflicting replay writes nothing", async () => {
+    const before = await readRun(runs.replay);
+    // Stored source sequence s is event seq s - 1.
     const replayed = await measure("gap-exact-replay", connection =>
-      appendHeartbeatRunEventBatch(connection, batchOf(runs.gap, range(RUN_EVENTS + 2, 3))));
-    expect(replayed.error).toBeUndefined();
-    expect(receipts(replayed.result!)).toEqual(range(RUN_EVENTS + 2, 3)
-      .map((sourceSeq, index) => ["duplicate", RUN_EVENTS + 1 + index, sourceSeq, 0]));
-    expectBoundedReads(replayed.plans);
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.replay, range(RUN_EVENTS - 1, 3))));
     const conflicting = await measure("gap-conflicting-replay", connection => appendHeartbeatRunEventBatch(connection,
-      [nativeEvent(runs.gap, RUN_EVENTS + 2 + BATCH), nativeEvent(runs.gap, RUN_EVENTS + 3, 999)]));
+      [nativeEvent(runs.replay, RUN_EVENTS + 2), nativeEvent(runs.replay, RUN_EVENTS, 999)]));
+    expect(replayed.error).toBeUndefined();
+    expect(receipts(replayed.result!)).toEqual(range(RUN_EVENTS - 1, 3).map(sourceSeq => ["duplicate", sourceSeq - 1, sourceSeq, 0]));
     expect(String(conflicting.error)).toContain("native_event_replay_conflict");
+    expect(await readRun(runs.replay)).toEqual(before);
+    expect(await readTail(runs.replay, RUN_EVENTS + 1)).toEqual([]);
+    expect(replayed.summary.recounts + conflicting.summary.recounts).toBe(0);
+    expectBoundedReads(replayed.plans);
     expectBoundedReads(conflicting.plans);
-    expect(await readRun(runs.gap)).toEqual(before);
-    expect(await readTail(runs.gap, RUN_EVENTS + 1 + BATCH)).toEqual([]);
   });
 
   it("a gap batch that fails before its commit stores nothing, and its resend commits the same receipts", async () => {
-    const before = await readRun(runs.gap);
-    const batch = range(RUN_EVENTS + 2 + BATCH, 3);
+    const before = await readRun(runs.resend);
+    const batch = range(RUN_EVENTS + 2, 3);
     await db.execute(sql.raw(`alter table heartbeat_run_events add constraint dedupe_plan_failure
       check (source_seq is distinct from ${batch[2]}) not valid`));
     try {
-      await expect(appendHeartbeatRunEventBatch(measured, batchOf(runs.gap, batch))).rejects.toThrow();
+      await expect(appendHeartbeatRunEventBatch(measured, batchOf(runs.resend, batch))).rejects.toThrow();
     } finally {
       await db.execute(sql`alter table heartbeat_run_events drop constraint dedupe_plan_failure`);
     }
-    expect(await readRun(runs.gap)).toEqual(before);
-    const resent = await measure("gap-resend", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.gap, batch)));
+    expect(await readRun(runs.resend)).toEqual(before);
+    expect(await readTail(runs.resend, before.nextEventSeq)).toEqual([]);
+    const resent = await measure("gap-resend", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.resend, batch)));
     expect(receipts(resent.result!)).toEqual(batch.map((sourceSeq, index) => ["committed", before.nextEventSeq + index, sourceSeq, 0]));
+    const replayed = await appendHeartbeatRunEventBatch(measured, batchOf(runs.resend, batch));
+    expect(receipts(replayed)).toEqual(batch.map((sourceSeq, index) => ["duplicate", before.nextEventSeq + index, sourceSeq, 0]));
+    expect(resent.summary.recounts).toBe(0);
     expectBoundedReads(resent.plans);
   });
 
@@ -274,75 +328,58 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     }
     expect(await readTail(runs.twoWriters, RUN_EVENTS + 1)).toEqual(range(first, 5 * BATCH)
       .map((sourceSeq, index) => [RUN_EVENTS + 1 + index, sourceSeq]));
+    expect(both.summary.recounts).toBe(0);
     expectBoundedReads(both.plans);
   });
 
-  it("sees source sequence 1 that another writer committed while the batch waited for the run lock", async () => {
-    // The other writer holds the run row, stores sequence 1 and commits only after the batch asked for the lock.
-    let release!: () => void, locked!: () => void;
-    const released = new Promise<void>(resolve => { release = resolve; });
-    const holding = new Promise<void>(resolve => { locked = resolve; });
-    const holder = otherWriter.transaction(async tx => {
-      await tx.execute(sql`select id from heartbeat_runs where id = ${runs.concurrentFirst} for update`);
-      await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId: runs.concurrentFirst, seq: RUN_EVENTS + 1,
-        eventType: "item.delta", stream: "system", level: "info", payload: { prpEvent: { sourceSeq: 1 } }, sourceInstanceId: SOURCE,
-        sourceEventId: `${SOURCE}:1`, sourceSeq: 1, sourcePayloadSha256: nativeSha256({ sourceSeq: 1 }), protocolSchemaVersion: 1 });
-      await tx.update(heartbeatRuns).set({ nextEventSeq: RUN_EVENTS + 2 }).where(eq(heartbeatRuns.id, runs.concurrentFirst));
-      locked();
-      await released;
-    });
-    await holding;
-    const batch = measure("concurrent-first", connection =>
-      appendHeartbeatRunEventBatch(connection, batchOf(runs.concurrentFirst, range(RUN_EVENTS + 2, BATCH))));
-    await new Promise(resolve => setTimeout(resolve, 200));
-    release();
-    await holder;
-    const appended = await batch;
-    expect(appended.error).toBeUndefined();
-    // 1..50001 are stored, so each new event is contiguous from 1 through itself.
-    expect(receipts(appended.result!)).toEqual(range(RUN_EVENTS + 2, BATCH)
-      .map((sourceSeq, index) => ["committed", RUN_EVENTS + 2 + index, sourceSeq, sourceSeq]));
-    expect((await readRun(runs.concurrentFirst)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 + BATCH });
-  });
-
   it("late sequence 1 recounts once, stores the cursor, and the stream continues in one statement", async () => {
-    const before = await readRun(runs.gap);
-    const highest = RUN_EVENTS + 1 + BATCH + 3;
-    const late = await measure("late-first", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.gap, [1])));
-    expect(receipts(late.result!)).toEqual([["committed", before.nextEventSeq, 1, highest]]);
-    expect(late.summary.recounts).toBe(1);
-    expect((await readRun(runs.gap)).nativeSourceCursors).toEqual({ [SOURCE]: highest });
+    const late = await measure("late-first", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, [1])));
+    expect(receipts(late.result!)).toEqual([["committed", RUN_EVENTS + 1, 1, RUN_EVENTS + 1]]);
+    expect((await readRun(runs.lateFirst)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 });
     const continued = await measure("after-late-first", connection =>
-      appendHeartbeatRunEventBatch(connection, batchOf(runs.gap, range(highest + 1, BATCH))));
-    expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(highest + 1, BATCH));
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, range(RUN_EVENTS + 2, BATCH))));
+    expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 2, BATCH));
+    expect(late.summary.recounts).toBe(1);
     expect(continued.sent).toHaveLength(1);
     expectBoundedReads(continued.plans);
   });
 
-  it("a writer whose owner was taken over before its gap batch appends nothing", async () => {
+  it.each([
+    ["autocommit", "concurrentAutocommit"],
+    ["inside a caller's transaction", "concurrentInTransaction"],
+  ] as const)("sees source sequence 1 that another writer committed while the batch waited for the run lock (%s)", async (mode, key) => {
+    const runId = runs[key];
+    // The other writer holds the run row and stores sequence 1 without a cursor; the batch must find it after the lock.
+    const held = await hold(async tx => {
+      await tx.execute(sql`select id from heartbeat_runs where id = ${runId} for update`);
+      await tx.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: RUN_EVENTS + 1,
+        eventType: "item.delta", stream: "system", level: "info", payload: { prpEvent: { sourceSeq: 1 } }, sourceInstanceId: SOURCE,
+        sourceEventId: `${SOURCE}:1`, sourceSeq: 1, sourcePayloadSha256: nativeSha256({ sourceSeq: 1 }), protocolSchemaVersion: 1 });
+      await tx.update(heartbeatRuns).set({ nextEventSeq: RUN_EVENTS + 2 }).where(eq(heartbeatRuns.id, runId));
+    });
+    const batch = batchOf(runId, range(RUN_EVENTS + 2, BATCH));
+    const appended = await appendBehind(held, () => measure(`concurrent-first-${key}`, connection => mode === "autocommit"
+      ? appendHeartbeatRunEventBatch(connection, batch)
+      : connection.transaction(tx => appendHeartbeatRunEventBatch(tx as unknown as typeof db, batch))));
+    expect(appended.error).toBeUndefined();
+    // 1..50001 are stored, so each new event is contiguous from 1 through itself.
+    expect(receipts(appended.result!)).toEqual(range(RUN_EVENTS + 2, BATCH)
+      .map((sourceSeq, index) => ["committed", RUN_EVENTS + 2 + index, sourceSeq, sourceSeq]));
+    expect((await readRun(runId)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 + BATCH });
+  });
+
+  it("a writer whose owner is taken over while its gap batch waits appends nothing", async () => {
     const [issue] = await db.insert(issues).values({ companyId, title: "Owned run" }).returning();
-    const issueId = issue!.id;
-    await db.update(heartbeatRuns).set({ nativeIssueId: issueId }).where(eq(heartbeatRuns.id, runs.ownerLost));
-    await db.insert(nativeRunFinalizations).values({ runId: runs.ownerLost, companyId, issueId, phase: "executing",
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id }).where(eq(heartbeatRuns.id, runs.ownerLost));
+    await db.insert(nativeRunFinalizations).values({ runId: runs.ownerLost, companyId, issueId: issue!.id, phase: "executing",
       controllerBootId: "boot-a", controllerGeneration: 1 });
     const owner = { authorityRunId: runs.ownerLost, bootId: "boot-a", generation: 1 };
     const before = await readRun(runs.ownerLost);
-    // The takeover holds the owner row while the batch starts, then commits a new generation.
-    let release!: () => void, locked!: () => void;
-    const released = new Promise<void>(resolve => { release = resolve; });
-    const holding = new Promise<void>(resolve => { locked = resolve; });
-    const takeover = otherWriter.transaction(async tx => {
+    const held = await hold(async tx => {
       await tx.update(nativeRunFinalizations).set({ controllerGeneration: 2 }).where(eq(nativeRunFinalizations.runId, runs.ownerLost));
-      locked();
-      await released;
     });
-    await holding;
-    const batch = measure("owner-lost", connection => appendHeartbeatRunEventBatch(connection,
-      batchOf(runs.ownerLost, range(RUN_EVENTS + 2, BATCH)).map(input => ({ ...input, owner }))));
-    await new Promise(resolve => setTimeout(resolve, 200));
-    release();
-    await takeover;
-    const refused = await batch;
+    const refused = await appendBehind(held, () => measure("owner-lost", connection => appendHeartbeatRunEventBatch(connection,
+      batchOf(runs.ownerLost, range(RUN_EVENTS + 2, BATCH)).map(input => ({ ...input, owner })))));
     expect(String(refused.error)).toContain("native_session_lease_lost");
     expect(await readRun(runs.ownerLost)).toEqual(before);
     expect(await readTail(runs.ownerLost, RUN_EVENTS + 1)).toEqual([]);
@@ -351,6 +388,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
 
   it("an interior gap keeps its exact receipts", async () => {
     // 1..24999 and 25001..50000 are stored. The highest contiguous sequence is 24999 until 25000 arrives.
+    // Its source holds sequence 1, so it still recounts: recorded, not bounded.
     const appended = await measure("interior-gap", connection =>
       appendHeartbeatRunEventBatch(connection, batchOf(runs.interior, range(RUN_EVENTS + 1, BATCH))));
     expect(receipts(appended.result!)).toEqual(range(RUN_EVENTS + 1, BATCH)
@@ -360,7 +398,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
   });
 
   it("keeps the exact receipts of out-of-order batches on short runs", async () => {
-    const ids = [run(20), run(21)];
+    const ids = [run(30), run(31)];
     await db.insert(heartbeatRuns).values(ids.map(id => ({ id, companyId, agentId, status: "running" })));
     expect((await appendHeartbeatRunEventBatch(measured, batchOf(ids[0]!, [3, 1, 2])))
       .map(receipt => receipt.highestContiguousSourceSeq)).toEqual([0, 1, 3]);
@@ -371,7 +409,7 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     expect((await readRun(ids[1]!)).nativeSourceCursors).toEqual({ [SOURCE]: 4 });
   });
 
-  it("records the plans of reused generic plans, as production's prepared statements can get them", async () => {
+  it("does not recount a gap run under generic plans, and records what each statement reads", async () => {
     await measured.execute(sql`set plan_cache_mode = force_generic_plan`);
     try {
       const control = await measure("generic-control", connection =>
@@ -380,6 +418,32 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       const gap = await measure("generic-gap", connection =>
         appendHeartbeatRunEventBatch(connection, batchOf(runs.genericGap, range(RUN_EVENTS + 2, BATCH))));
       expect(receipts(gap.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 2, BATCH).map(() => 0));
+      expect(gap.summary.generic).toBeGreaterThan(0);
+      expect(gap.summary.recounts).toBe(0);
+      expectBoundedReads(gap.plans.filter(lockedAppend));
+    } finally {
+      await measured.execute(sql`set plan_cache_mode = force_custom_plan`);
+    }
+  });
+
+  it.each([
+    ["deltas", "reusedGap", "item.delta"],
+    ["progress events that wake the task", "reusedProgressGap", "tool.execution.progressed"],
+  ] as const)("does not recount a gap run once prepared statements reuse their plans (%s)", async (_label, key, eventType) => {
+    const runId = runs[key];
+    // Production's default: the database picks a generic plan once it costs no more than the custom ones.
+    await measured.execute(sql`set plan_cache_mode = auto`);
+    try {
+      for (let batch = 0; batch < 5; batch += 1) {
+        const first = RUN_EVENTS + 2 + batch * BATCH;
+        const appended = await measure(`reused-${key}-${batch}`, connection => appendHeartbeatRunEventBatch(connection,
+          range(first, BATCH).map(sourceSeq => nativeEvent(runId, sourceSeq, sourceSeq, eventType))));
+        expect(appended.error).toBeUndefined();
+        expect(receipts(appended.result!)).toEqual(range(first, BATCH)
+          .map((sourceSeq, index) => ["committed", first - 1 + index, sourceSeq, 0]));
+        expect(appended.summary.recounts).toBe(0);
+        expectBoundedReads(appended.plans.filter(lockedAppend));
+      }
     } finally {
       await measured.execute(sql`set plan_cache_mode = force_custom_plan`);
     }
