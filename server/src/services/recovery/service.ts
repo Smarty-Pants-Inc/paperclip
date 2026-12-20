@@ -1593,8 +1593,9 @@ export function recoveryService(
     parkedInput?: ReturnType<typeof pendingParkedInputCondition>,
     reader = db,
   ) {
-    if (supportsPreparedStatements(db)) {
-      const [row] = await hasActiveExecutionPathStatements(db, agentId ? "agent" : "any").execute(
+    // The ordinary statement cannot distinguish a parked receipt from a live wake.
+    if (!parkedInput && supportsPreparedStatements(reader)) {
+      const [row] = await hasActiveExecutionPathStatements(reader, agentId ? "agent" : "any").execute(
         agentId ? { companyId, issueId, agentId } : { companyId, issueId },
       );
       return Boolean(row?.active);
