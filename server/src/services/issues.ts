@@ -80,7 +80,8 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { resolveResponsibleUserIdForAssignmentUpdate } from "./issue-responsible-user.js";
-import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
+import { savedRunCurrent } from "./saved-receipt-authority.js";
+import { dependencyCheckoutVersion, hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
@@ -13304,7 +13305,7 @@ export function issueService(db: Db) {
          * caller did not check (for example a checkout that landed after the
          * check) is rejected instead of released; a lock released meanwhile is fine.
          */
-        expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null };
+        expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null; keepUntilSettlement?: boolean };
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -13624,7 +13625,10 @@ export function issueService(db: Db) {
       if (issueData.status && issueData.status !== "cancelled") {
         patch.cancelledAt = null;
       }
-      if (issueData.status && issueData.status !== "in_progress") {
+      // Withdrawing an automatic turn is not proof that its writer has
+      // stopped. Only the ordinary release path may clear that checked lock.
+      if (issueData.status && issueData.status !== "in_progress" &&
+          !(issueData.status === "blocked" && expectedExecutionLock?.keepUntilSettlement)) {
         patch.checkoutRunId = null;
         patch.executionRunId = null;
         patch.executionAgentNameKey = null;
@@ -14693,7 +14697,8 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
-        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number };
+        continuationState?: { lastStatusDecisionId: string | null; statusVersion: number; status?: string };
+        savedRun?: typeof heartbeatRuns.$inferSelect;
         removal?: typeof agentWakeupRequests.$inferSelect;
         actorUserId?: string | null;
         companyId?: string;
@@ -14752,6 +14757,7 @@ export function issueService(db: Db) {
         readiness?.unresolvedBlockerIssueIds ?? [];
       // Verified removals recheck the full graph under the checkout lock
       // below. A conflict there settles the wait instead of failing setup.
+      if (options.savedRun && unresolvedBlockerIssueIds.length > 0) throw conflict("Issue checkout conflict", { issueId: id });
       if (!options.removal && unresolvedBlockerIssueIds.length > 0) {
         const unresolvedBlockers = await listUnresolvedBlockerDetails(
           db,
@@ -14788,6 +14794,9 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
+          throw conflict("Issue checkout conflict", { issueId: id });
+        }
         if (options.removal) {
           // Never adopt another checkout or undo a park between claim and start.
           const [task] = await tx.select({ owner: issues.executionRunId }).from(issues).where(and(
@@ -14858,13 +14867,21 @@ export function issueService(db: Db) {
             and(
               eq(issues.id, id),
               eq(issues.companyId, companyId),
-              inArray(issues.status, expectedStatuses),
               options.continuationState ? and(
                 eq(issues.assigneeAgentId, agentId),
-                eq(issues.statusVersion, options.continuationState.statusVersion),
+                or(
+                  and(inArray(issues.status, expectedStatuses), eq(issues.statusVersion, options.continuationState.statusVersion)),
+                  // A worker may yield after checkout. Only this run can repeat
+                  // the exact transition it made, never reclaim a released lock.
+                  options.continuationState.status && checkoutRunId ? and(
+                    eq(issues.status, "in_progress"), eq(issues.checkoutRunId, checkoutRunId),
+                    eq(issues.statusVersion, dependencyCheckoutVersion({ status: options.continuationState.status,
+                      statusVersion: options.continuationState.statusVersion })),
+                  ) : undefined,
+                ),
                 sql`${issues.lastStatusDecisionId} is not distinct from ${options.continuationState.lastStatusDecisionId}`,
                 sql`${issues.executionRunId} = ${checkoutRunId}`,
-              ) : undefined,
+              ) : inArray(issues.status, expectedStatuses),
               options.blockedState ? or(
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),

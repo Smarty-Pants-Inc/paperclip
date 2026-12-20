@@ -986,6 +986,9 @@ fn normalize_provider_notification(
                 {
                     event.payload["category"] = json!(code);
                     event.payload["summary"] = json!("Pi did not confirm context compaction.");
+                } else if params["code"].as_str() == Some("pi_tool_call_limit_reached") {
+                    // Core continues this bound turn's task on the same session.
+                    event.payload["category"] = json!("pi_tool_call_limit_reached");
                 }
             }
             if provider == "pi_rpc" && event.event_type == "usage.reported" {
