@@ -163,6 +163,45 @@ describe("authority for a saved recovery request", () => {
       .toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
   });
 
+  it.each(["Stop", "board block", "new prerequisite", "board release"])("does not regenerate the dependency after %s", async change => {
+    const f = await fixture("dependency");
+    const { heartbeat, db } = ctx;
+    if (change === "board release") await f.resolveBlocked(f.hold.id);
+    else await f.restore();
+    await f.pass();
+    if (change === "board release") {
+      expect(await f.runs()).toEqual([]);
+      await f.api.patch(f.path).send({ status: "todo" }).expect(200);
+      await waitForReal(async () => expect(await f.runs()).toHaveLength(1), { timeout: 5000 });
+    } else {
+      const [first] = await f.runs();
+      expect(first.status).toBe("queued");
+      if (change === "Stop") await f.stop(first.id);
+      if (change === "board block") await f.api.patch(f.path).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+    }
+    let added = false;
+    const worker = heartbeatService(db, { beforeResolvedInteractionContinuationDispatchCheck: async () => {
+      if (change !== "new prerequisite" || added) return;
+      const [next] = await db.insert(issues).values({ companyId: f.companyId, title: "April figures", status: "todo" }).returning();
+      await f.api.patch(f.path).send({ blockedByIssueIds: [f.blocker.id, next.id] }).expect(200);
+      added = true;
+    } });
+    resetProcessRunAdmissionForTests();
+    try {
+      for (let i = 0; i < 2; i++) {
+        await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+        await worker.drainActiveRunExecutions();
+        await heartbeat.reconcileResolvedDependencyWakes({ companyId: f.companyId, issueId: f.issueId });
+        await f.pass();
+      }
+      await heartbeat.drainActiveRunExecutions();
+    } finally { closeProcessRunAdmission(); }
+    if (change === "new prerequisite") expect(added).toBe(true);
+    const runs = await f.runs();
+    expect(runs.map(r => [r.contextSnapshot?.wakeReason, r.status])).toEqual(change === "board release"
+      ? [["issue_status_changed", "succeeded"]] : [["issue_blockers_resolved", "cancelled"]]);
+  });
+
   it("an explicit Retry after Stop releases the exact saved answer once", async () => {
     const f = await fixture("comment first");
     await f.restore(true);
