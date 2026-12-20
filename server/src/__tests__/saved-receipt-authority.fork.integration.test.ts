@@ -234,7 +234,7 @@ describe("authority for a saved recovery request", () => {
     }
   });
 
-  it("an explicit Retry after Stop releases the exact saved answer once", async () => {
+  async function retryAfterStop() {
     const f = await fixture("comment first");
     await f.restore(true);
     await f.pass();
@@ -248,6 +248,61 @@ describe("authority for a saved recovery request", () => {
     const click = await retry();
     expect(click.body.accepted).toBe(true);
     expect((await retry()).body.requestId).toBe(click.body.requestId);
+    return f;
+  }
+
+  it.each(["continue", "later Stop", "board block"])("returns the saved answer with its Retry after a review change: %s", async change => {
+    const f = await retryAfterStop();
+    // Only the requested Retry gets a slot. Its completion queues the answer.
+    const worker = heartbeatService(ctx.db, { beforeRunAttempt: async () => closeProcessRunAdmission() });
+    resetProcessRunAdmissionForTests();
+    try {
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await worker.drainActiveRunExecutions();
+    } finally { closeProcessRunAdmission(); }
+    const answer = f.saved[1];
+    const attempts = async () => (await f.runs()).filter(r => r.wakeupRequestId === answer.id);
+    expect(await attempts()).toMatchObject([{ status: "queued", contextSnapshot: { savedPersonDecision: {
+      status: "in_review", explicitRetryAt: expect.any(String) } } }]);
+    await f.api.patch(f.path).send({ status: "in_progress" }).expect(200);
+    resetProcessRunAdmissionForTests();
+    try {
+      await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await ctx.heartbeat.drainActiveRunExecutions();
+    } finally { closeProcessRunAdmission(); }
+    expect(await attempts()).toMatchObject([{ status: "cancelled", resultJson: { savedReceiptReturned: true } }]);
+    const receipt = async () => (await f.receipts()).find(w => w.id === answer.id);
+    expect.soft(await receipt()).toMatchObject({ reason: answer.reason, status: "deferred_issue_execution", runId: null });
+    if (change === "later Stop") {
+      const [other] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+        status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+      await f.stop(other.id);
+    } else if (change === "board block") {
+      await f.api.patch(f.path).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+    }
+    await Promise.all([f.pass(), f.pass()]);
+    await f.pass();
+    if (change !== "continue") {
+      expect(await attempts()).toHaveLength(1);
+      expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      return;
+    }
+    expect((await attempts()).map(r => r.status)).toEqual(["cancelled", "queued"]);
+    resetProcessRunAdmissionForTests();
+    try {
+      await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await ctx.heartbeat.drainActiveRunExecutions();
+      await f.pass();
+    } finally { closeProcessRunAdmission(); }
+    const delivered = await attempts();
+    expect(delivered.map(r => r.status)).toEqual(["cancelled", "succeeded"]);
+    expect(await materializeNativeInteractionResponses({ db: ctx.db, companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: delivered[1].id, interactionIds: [f.card!.id] })).toMatchObject([{ response: {
+        status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+  });
+
+  it("an explicit Retry after Stop releases the exact saved answer once", async () => {
+    const f = await retryAfterStop();
     resetProcessRunAdmissionForTests();
     try {
       for (let i = 0; i < 3; i++) {
