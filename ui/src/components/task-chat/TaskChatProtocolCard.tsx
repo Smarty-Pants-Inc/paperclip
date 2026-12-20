@@ -1,5 +1,5 @@
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
-import type { IssueThreadInteraction } from "@paperclipai/shared";
+import { useContext, useEffect, useMemo, useState } from "react";
+import { TaskChatQuestionInteractionsContext } from "./TaskChatQuestionInteractionsContext";
 import { TaskChatImageGrid } from "./TaskChatImageGrid";
 import { imageResourceSource } from "./image-resources";
 import { TaskChatStatusNotice } from "./TaskChatStatusNotice";
@@ -62,8 +62,7 @@ import { useArtifactsV1Enabled } from "@/hooks/useArtifactsV1Enabled";
 import { ArtifactFileRow, ArtifactRow, fileRowSourceFromAttachment, fileRowSourceFromWorkProduct, subjectFromAttachment, subjectFromDocumentSummary, subjectFromWorkProduct, workProductStateBadge } from "@/components/artifacts/v1";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS, chatReplayContent } from "@/lib/analytics/privacy";
 
-/** Saved questions, not a provider turn's end, own whether a person can answer. */
-export const TaskChatQuestionInteractionsContext = createContext<readonly IssueThreadInteraction[]>([]);
+export { TaskChatQuestionInteractionsContext };
 
 export interface TaskChatProtocolCardProps {
   item: TaskChatProtocolItem;

@@ -5,6 +5,7 @@ import type { Agent, Issue, IssueSummary, Project } from "@paperclipai/shared";
 import { instanceSettingsApi } from "@/api/instanceSettings";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCoordinatorAttentionCount } from "@/hooks/useCoordinatorAttentionCount";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { useInboxMinePrefetchHandlers } from "@/hooks/useInboxMineIssues";
 import { useAgentChatNavigation } from "@/hooks/useAgentChatNavigation";
 import { useResponsibilitiesEnabled } from "@/hooks/useResponsibilitiesEnabled";
@@ -21,6 +22,7 @@ import {
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, cn, projectRouteRef } from "@/lib/utils";
+import { warmNewIssueDialog } from "./BoardDialogs";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -36,7 +38,7 @@ import { uiRefresh } from "@/lib/ui-refresh";
 import { AgentAvatar } from "./AgentAvatar";
 import { agentChatPinKey } from "./AgentChatPin";
 import { taskPinKey } from "@/lib/navigation-pin-keys";
-import { PinnedNavigationList, type PinnedNavigationItem } from "./PinnedNavigationList";
+import { PinnedNavigationList, type PinnedNavigationItem } from "./SortablePinnedDnd";
 import { companyProjectsQuery } from "@/lib/company-projects-query";
 import { NavigationPinButton, type PinControls } from "./NavigationPinButton";
 import { SidebarProjectTasks } from "./SidebarProjectTasks";
@@ -50,6 +52,9 @@ const NO_RECENT_TASKS: never[] = [];
 const TASK_PIN_ID_PATTERN = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 const moreDestinations = [
+  { label: "New task", to: "new-task", icon: SquarePen },
+  { label: "Tasks", to: "/issues", icon: CircleCheck },
+  { label: "Inbox", to: "/decisions", icon: Inbox },
   { label: "Search", to: "/search", icon: Search },
   { label: "Dashboard", to: "/dashboard", icon: LayoutDashboard },
   { label: "Projects", to: "/projects", icon: Folder },
@@ -226,8 +231,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   });
   const { openNewIssue } = useDialogActions();
   const tasksPrefetchHandlers = useInboxMinePrefetchHandlers(companyId, { userId, target: "issues" });
+  const chatChromeReady = useChatInitialLoadSettled();
   const attentionCount = useCoordinatorAttentionCount(companyId);
-  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId });
+  const { data: projects } = useQuery({ ...companyProjectsQuery(companyId!), enabled: !!companyId && chatChromeReady });
   const agentList = agents.data ?? NO_AGENTS;
   const chatList = chats.data ?? NO_CHATS;
   const projectList = projects ?? NO_PROJECTS;
@@ -282,10 +288,26 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       return !marked.has(id) && !(appsOpen && companyId && pinnedKeys.has(agentChatPinKey(companyId, id)));
     }).length;
   }, [ownRowId, recentsVisible, recents, chatList, appsOpen, companyId, pinnedKeys]);
-  const newTaskButton = <Button type="button" variant="ghost" className="design-sidebar-new-task rounded-lg" aria-label="New task" onClick={() => openNewIssue()}>
-    <SquarePen aria-hidden />
-    <span className="truncate">New task</span>
-  </Button>;
+  function closeMore() {
+    setMoreOpen(false);
+    if (isMobile) setSidebarOpen(false);
+  }
+  const moreItemClass = "flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring";
+  function renderPinnedPage(key: string, className: string) {
+    if (key === "new-task") return <Button type="button" variant="ghost" className={cn(className, "design-sidebar-new-task rounded-lg")}
+      onMouseEnter={warmNewIssueDialog} onFocus={warmNewIssueDialog} onClick={() => openNewIssue()}>
+      <SquarePen aria-hidden />
+      <span className="truncate">New task</span>
+    </Button>;
+    if (key === "/decisions") return <SidebarNavItem className={className} to={key} label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />;
+    if (key === "/issues") return <div className="group/coordinator-new relative">
+      <SidebarNavItem to={key} label="Tasks" icon={CircleCheck} className={cn(className, "pr-24")} linkHandlers={tasksPrefetchHandlers} />
+      <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
+        onMouseEnter={warmNewIssueDialog} onFocus={warmNewIssueDialog}
+        className="absolute right-17 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
+    </div>;
+    return null;
+  }
   return <FlyoutAppearanceProvider><TruncatedTextMarqueeProvider><aside className="coordinator-sidebar design-sidebar w-full min-w-0">
     <div className="design-sidebar-brand">
       <SidebarCompanyMenu showChevron={false} />
@@ -299,16 +321,9 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
       </div>}
       <SidebarSection label="Smarts" collapsible={{ open: appsOpen, onOpenChange: setAppsOpen }}>
       <div className="design-sidebar-primary">
-        {newTaskButton}
         <div className="design-sidebar-primary">
           {responsibilitiesHome && <SidebarNavItem className="design-sidebar-item" to="/responsibilities" label="Dashboard" icon={Compass} />}
-          <div className="group/coordinator-new relative">
-            <SidebarNavItem to="/issues" label="Tasks" icon={CircleCheck} className="design-sidebar-item pr-9" linkHandlers={tasksPrefetchHandlers} />
-            <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
-              className="absolute right-3 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
-          </div>
-          <SidebarNavItem className="design-sidebar-item" to="/decisions" label="Inbox" icon={Inbox} badge={attentionCount} badgeLabel="decisions" />
-          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.toggle} />}
+          {orderedPins.length > 0 && <PinnedNavigationList key={`${companyId}:${userId}`} items={orderedPins} userId={userId} renderPage={renderPinnedPage} onReorder={pinnedNavigation.reorder} onUnpin={pinnedNavigation.canPin ? pinnedNavigation.toggle : undefined} />}
         </div>
         <Flyout open={moreOpen} onOpenChange={setMoreOpen}>
           <FlyoutTrigger asChild><button type="button" aria-label="More workspace pages" className="design-sidebar-item flex w-auto items-center gap-2.5 rounded-lg py-1.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring"><MoreHorizontal className="size-4 shrink-0" /><span>More</span></button></FlyoutTrigger>
@@ -316,9 +331,11 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
             {destinations.map(({ label, to, icon: Icon }) => <div key={to}>
                 {to === "/agents/all" || to === "/activity" ? <div role="separator" className="my-1 border-t border-border" /> : null}
                 <div className="group/navigation-pin relative flex items-center rounded-sm transition-colors hover:bg-accent">
-                  <Link to={to} onClick={() => { setMoreOpen(false); if (isMobile) setSidebarOpen(false); }} className="flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                  {to === "new-task" ? <button type="button" onClick={() => { closeMore(); openNewIssue(); }} className={moreItemClass}>
                     <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
-                  </Link>
+                  </button> : <Link to={to} onClick={closeMore} className={moreItemClass}>
+                    <Icon className="size-4 shrink-0 text-muted-foreground" />{label}
+                  </Link>}
                   <NavigationPinButton pinKey={to} label={label} pins={pinnedNavigation} className="absolute right-0.5 top-1/2 size-8 -translate-y-1/2 rounded-sm opacity-0 transition-opacity group-hover/navigation-pin:opacity-100 group-focus-within/navigation-pin:opacity-100 pointer-coarse:opacity-100" />
                 </div>
               </div>)}

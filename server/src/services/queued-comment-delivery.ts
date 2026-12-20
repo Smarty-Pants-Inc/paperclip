@@ -69,6 +69,7 @@ async function undeliveredCommentIds(
       and ${heartbeatRuns.agentId} = ${agentId}::uuid
       and ${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}
       and not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null)
+      and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb, false)
       and not coalesce(${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.errorCode} = 'workspace_busy'
         and ${heartbeatRuns.resultJson}#>>'{executionRecovery,kind}' = 'workspace_wait'
         and ${heartbeatRuns.resultJson}#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb, false)
@@ -477,7 +478,7 @@ export function taskHistoryHandlingGuidance(commentIds: readonly string[]) {
  * of its own instead of cancelling it. The wake is consumed by that run, so
  * the message is released once. Every other run keeps the receipt's meaning.
  */
-function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; finishedAt: SQL;
+export function firstTurnJoinAnsweredSql(run: { id: SQL; companyId: SQL; agentId: SQL; contextSnapshot: SQL; finishedAt: SQL;
   resultJson: SQL; status: SQL; nativeIssueId: SQL }, commentId: SQL) {
   return sql`(${run.contextSnapshot}->>'wakeReason' is distinct from 'chat_task_completed'
     or ${run.finishedAt} is null
