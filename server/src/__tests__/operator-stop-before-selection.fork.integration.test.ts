@@ -122,9 +122,18 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
     expect(await wakes()).toEqual([]);
   }, 60_000);
 
-  it.each(["settles", "hangs"] as const)("keeps a live preparer's Stop off the board until it %s", async outcome => {
+  it.each(["settles", "hangs", "hangs without an instigator"] as const)("keeps a live preparer's Stop off the board until it %s", async outcome => {
     const { companyId, workerId, issueId, userId, holds, app } = await child(false);
-    await h.db.update(issues).set({ parentId: null }).where(eq(issues.id, issueId));
+    const hangs = outcome !== "settles";
+    const escalation = outcome === "hangs without an instigator";
+    const recipient = escalation ? randomUUID() : userId;
+    if (escalation) {
+      await h.db.insert(authUsers).values({ id: recipient, name: "Decision owner", email: `${recipient}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: recipient, status: "active", membershipRole: "owner" });
+      await h.db.update(companies).set({ defaultDecisionOwnerUserId: recipient }).where(eq(companies.id, companyId));
+    }
+    await h.db.update(issues).set({ parentId: null, ...(escalation ? { createdByUserId: null, createdByAgentId: workerId } : {}) })
+      .where(eq(issues.id, issueId));
     const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
     const heartbeat = heartbeatService(h.db, { beforeNativeRuntimeSelection: async () => {
       ready.resolve();
@@ -134,9 +143,10 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
     const scope = eq(heartbeatRuns.id, run!.id);
     const read = () => h.db.select().from(heartbeatRuns).where(scope).then(rows => rows[0]!);
-    const status = () => h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!.status);
-    const cards = async () => (await attentionService(h.db).list(companyId, { userId })).items
-      .filter(item => item.dedupKey === `blocker:${issueId}`);
+    const task = () => h.db.select({ status: issues.status, blockedTransitionAt: issues.blockedTransitionAt,
+      blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt }).from(issues).where(eq(issues.id, issueId)).then(rows => rows[0]!);
+    const cards = async (viewer = recipient) => (await attentionService(h.db).list(companyId, { userId: viewer, view: "mine" })).items
+      .filter(item => item.subject.id === issueId || item.relatedIssue?.id === issueId);
     try {
       await Promise.race([ready.promise, heartbeat.drainActiveRunExecutions()]);
       await request(app).post(`/api/heartbeat-runs/${run!.id}/cancel`).send({}).expect(200);
@@ -146,25 +156,27 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       // Exercise the real watcher's next renewal. In the hung case, move the
       // Stop and its lease into the last minute of the live owner's grace.
       const limit = new Date(Date.now() + 40_000);
-      const first = outcome === "hangs" ? new Date(limit.getTime() - 10_000) : stopped.controllerLeaseExpiresAt!;
-      if (outcome === "hangs") await h.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: first,
+      const first = hangs ? new Date(limit.getTime() - 10_000) : stopped.controllerLeaseExpiresAt!;
+      if (hangs) await h.db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: first,
         finishedAt: new Date(limit.getTime() - LEGACY_LIVE_OWNER_SETTLE_GRACE_MS) }).where(scope);
       await vi.waitFor(async () => expect((await read()).controllerLeaseExpiresAt!.getTime()).toBeGreaterThan(first.getTime()),
         { timeout: 25_000, interval: 250 });
       expect(await renewLegacyControllerLease(h.db, stopped, "dispatching")).toBe(false);
-      await settleUnrecoverableExecutions(h.db, new Date(outcome === "hangs" ? limit.getTime() - 1 : first.getTime() + 1));
+      await settleUnrecoverableExecutions(h.db, new Date(hangs ? limit.getTime() - 1 : first.getTime() + 1));
       expect(await holds()).toMatchObject([{ status: "active", owner: "system" }]);
-      expect(await status()).toBe("in_progress");
+      expect(await task()).toMatchObject({ status: "in_progress", blockedTransitionAt: null });
       expect(await cards()).toEqual([]);
-      if (outcome === "hangs") {
+      if (hangs) {
         expect((await read()).controllerLeaseExpiresAt).toEqual(limit);
         await settleUnrecoverableExecutions(h.db, limit);
         await settleUnrecoverableExecutions(h.db, new Date(limit.getTime() + 1));
         expect(await holds()).toMatchObject([{ status: "resolved", owner: "board", outcome: "blocked" }]);
         expect(await h.db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
           eq(activityLog.entityId, issueId), eq(activityLog.action, "issue.execution_recovery_handed_off")))).toHaveLength(1);
-        expect(await status()).toBe("blocked");
-        expect(await cards()).toMatchObject([{ sourceKind: "blocker_attention" }]);
+        expect.soft(await task()).toMatchObject({ status: "blocked", blockedTransitionAt: limit, blockedOwnerNotifiedAt: null });
+        expect(await cards()).toMatchObject([{ sourceKind: "blocker_attention",
+          audience: { kind: "user", userId: recipient, reason: escalation ? "escalation_owner" : "instigator" } }]);
+        if (escalation) expect(await cards(userId)).toEqual([]);
         expect((await read()).resultJson?.executionCancellation).toMatchObject({ state: "requested" });
       }
     } finally {
@@ -172,12 +184,13 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
       await heartbeat.drainActiveRunExecutions();
     }
     expect(await holds()).toMatchObject([{ status: "resolved", outcome: "false_positive" }]);
+    expect(await task()).toMatchObject({ status: "in_progress", blockedTransitionAt: null });
     expect(await cards()).toEqual([]);
     expect(await read()).toMatchObject({ controllerLeaseExpiresAt: null, executionStage: "settled",
       resultJson: { executionCancellation: { state: "acknowledged" } } });
   }, 60_000);
 
-  it.each(["process exit", "lease expiry"] as const)("hands an abandoned Stop to the board once on %s", async boundary => {
+  it.each(["process exit", "lease expiry", "lease expiry after another block"] as const)("hands an abandoned Stop to the board once on %s", async boundary => {
     const { companyId, workerId, reviewerId, issueId, holds, wakes, app } = await child(false);
     const heartbeat = heartbeatService(h.db);
     const bootId = randomUUID();
@@ -203,7 +216,12 @@ describeAttentionEmbeddedPostgres("a board Stop while a parent waits for its chi
         expect(await provenGoneLegacyControllerBootId(h.db, companyId, run!.id)).toBe(bootId);
       }
       const now = owner ? new Date() : due;
+      const priorBlock = boundary === "lease expiry after another block" ? { blockedTransitionAt: new Date(), blockedOwnerNotifiedAt: new Date() } : null;
+      if (priorBlock) await h.db.update(issues).set({ status: "blocked", ...priorBlock }).where(eq(issues.id, issueId));
       await settleUnrecoverableExecutions(h.db, now);
+      const [task] = await h.db.select({ blockedTransitionAt: issues.blockedTransitionAt, blockedOwnerNotifiedAt: issues.blockedOwnerNotifiedAt })
+        .from(issues).where(eq(issues.id, issueId));
+      expect.soft(task).toEqual(priorBlock ?? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null });
       expect.soft(await holds()).toEqual([{ cause: LEGACY_RECOVERY_CAUSE, status: "resolved", owner: "board", outcome: "blocked" }]);
       expect.soft((await sweep()).woken).toBe(1);
       await settleUnrecoverableExecutions(h.db, now);

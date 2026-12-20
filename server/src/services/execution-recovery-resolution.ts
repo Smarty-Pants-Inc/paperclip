@@ -1173,6 +1173,7 @@ export async function settleUnrecoverableExecutions(
             .update(issues)
             .set({
               status: "blocked",
+              ...(task.status !== "blocked" ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null } : {}),
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
