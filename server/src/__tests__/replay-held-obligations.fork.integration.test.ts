@@ -18,7 +18,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
-import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
+import { createQueuedCommentSteeringAdapter, findAutomaticSteeringHead, lockBoardQueuedComments } from "../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { attentionService } from "../services/attention.js";
 import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
@@ -29,7 +29,7 @@ import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
-import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
+import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
@@ -716,30 +716,94 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   });
 
   type Fixture = Awaited<ReturnType<typeof fixture>>;
-  // Count consumers and still-pending owners independently, including the
-  // cancelled and failed recipients a successful-run-only check cannot see.
-  async function conserved(f: Fixture, ids: string[], childId?: string) {
+  // Record the *particular* primary admitted by each grant while dispatch is
+  // closed. A later block revokes outstanding grants, not past deliveries.
+  function authority(f: Fixture) {
+    const allowed = new Set<string>(), completed = new Set<string>();
+    return {
+      async queued(source: "recovery" | "person" = "person") {
+        const turns = (await f.runs()).filter(r => r.agentId === f.agentId && r.status === "queued");
+        expect(turns).toHaveLength(1);
+        const turn = turns[0]!;
+        const primary = (await f.wakes()).find(w => w.id === turn.wakeupRequestId);
+        expect(primary).toMatchObject({ runId: turn.id, agentId: f.agentId, payload: { issueId: f.issueId } });
+        if (source === "recovery") {
+          expect((await f.readAction()).evidence.continuationRunId).toBe(turn.id);
+        } else {
+          expect(primary).toMatchObject({ requestedByActorType: "user", requestedByActorId: f.userId });
+          expect(["issue_status_changed", "task_retry", "issue_commented", "issue_reopened_via_comment"]).toContain(primary!.reason);
+        }
+        allowed.add(primary!.id);
+      },
+      async report(childId: string) {
+        // Stock work on a running task, not a grant to deliver anything held
+        // across a block. A subsequent block also revokes this exact receipt.
+        if (!allowed.size) return;
+        const [task] = await h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.issueId));
+        const report = (await f.wakes()).find(w => w.payload?.completedChildIssueId === childId);
+        if (task?.status === "in_progress" && report && !report.payload?.preDispatchInputOnly) allowed.add(report.id);
+      },
+      async message(commentId: string) {
+        const rows = (await f.wakes()).filter(w => w.requestedByActorType === "user" && w.requestedByActorId === f.userId &&
+          w.payload?.commentId === commentId);
+        expect(rows).toHaveLength(1);
+        allowed.add(rows[0]!.id);
+      },
+      async continued() {
+        const rows = (await f.wakes()).filter(w => w.requestedByActorType === "user" && w.requestedByActorId === f.userId &&
+          (w.reason === "issue_status_changed" || (w.payload?._paperclipWakeContext as { wakeReason?: string })?.wakeReason === "issue_status_changed"));
+        expect(rows).toHaveLength(1);
+        allowed.add(rows[0]!.id);
+      },
+      block() { allowed.clear(); },
+      check(runId: string, wakeId: string | null, reason: unknown) {
+        const granted = completed.has(runId) || (wakeId !== null && allowed.delete(wakeId));
+        expect.soft(granted, `run ${runId} has no grant after the last block (primary ${wakeId}, ${reason})`).toBe(true);
+        if (granted) completed.add(runId);
+      },
+    };
+  }
+
+  // Count consumers and still-pending owners independently. A reservation
+  // alone is not acceptance; even a failed run can own accepted first input.
+  async function conserved(f: Fixture, grants: ReturnType<typeof authority>, ids: string[], childId?: string, discarded: string[] = []) {
     const runs = (await f.runs()).filter(r => r.agentId === f.agentId && r.contextSnapshot?.issueId === f.issueId);
     const receipts = await f.wakes();
-    const pending = receipts.filter(w => w.status === "deferred_issue_execution" && !w.runId);
+    const pending = receipts.filter(w => w.status === "deferred_issue_execution" && !w.runId && w.agentId === f.agentId && w.payload?.issueId === f.issueId);
     const ledger = await deliveredQueuedCommentIds(h.db, { ...f, commentIds: ids });
-    const returned = new Set(runs.flatMap(r => (r.resultJson?.personStop as { returned?: string[] })?.returned ?? []));
-    const consumers = runs.filter(r => r.status === "succeeded" || r.resultJson?.firstTurnDispatchCommitted ||
+    const returned = new Set([...discarded, ...runs.flatMap(r => (r.resultJson?.personStop as { returned?: string[] })?.returned ?? [])]);
+    const accepted = new Map((await h.db.select({ id: heartbeatRuns.id, ids: acceptedFirstTurnCommentIdsSql(heartbeatRuns) })
+      .from(heartbeatRuns).innerJoin(issues, and(eq(issues.id, f.issueId), eq(issues.companyId, heartbeatRuns.companyId),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issues.id}::text`))
+      .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId))))
+      .map(r => [r.id, r.ids ?? []]));
+    const consumers = runs.filter(r => r.status === "succeeded" || accepted.get(r.id)?.length ||
       (r.usageJson?.budgetDispatch as { handedOffAt?: string })?.handedOffAt);
+    for (const run of consumers) grants.check(run.id, run.wakeupRequestId, run.contextSnapshot?.wakeReason);
+    const thread = (await board(f).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[];
     for (const id of ids) {
       const parked = pending.filter(w => (w.payload?._paperclipWakeContext as { wakeCommentIds?: string[] })?.wakeCommentIds?.includes(id));
-      const delivered = consumers.filter(({ contextSnapshot: ctx, retryOfRunId }) => {
-        const includes = (value: unknown) => (value as { messages?: { id: string }[] })?.messages?.some(m => m.id === id);
-        return (ctx?.wakeCommentIds as string[])?.includes(id) || includes(ctx?.paperclipWake) ||
-          (retryOfRunId && includes(ctx?.executionContinuation));
+      const delivered = consumers.filter(run => {
+        if (accepted.get(run.id)?.includes(id)) return true;
+        const ctx = run.contextSnapshot;
+        return (ctx?.wakeCommentIds as string[])?.includes(id) ||
+          (ctx?.paperclipWake as { comments?: { id: string }[] })?.comments?.some(c => c.id === id) ||
+          (run.retryOfRunId && (ctx?.executionContinuation as { messages?: { id: string }[] })?.messages?.some(m => m.id === id));
       });
       expect.soft(ledger.has(id), `delivery ledger for ${id}`).toBe(delivered.length === 1);
       expect.soft({ delivered: delivered.length, parked: parked.length }, `ownership of ${id}`).toEqual(returned.has(id)
         ? { delivered: 0, parked: 0 } : ledger.has(id) ? { delivered: 1, parked: 0 } : { delivered: 0, parked: 1 });
       if (parked.length) {
         const queue = (await board(f).get(`/api/issues/${f.issueId}/queued-comments`).expect(200)).body;
-        expect(queue.state).toBe("deferred");
-        expect(queue.entries.length).toBeGreaterThan(0);
+        // GET projects the first receipt. Read the board's locked snapshot
+        // for this particular receipt too, not just an unrelated queue head.
+        expect.soft(queue.state).toBe("deferred");
+        const exact = await h.db.transaction(tx => lockBoardQueuedComments({ tx, issue: { companyId: f.companyId, id: f.issueId },
+          actor: { actorType: "user", actorId: f.userId, agentId: null, runId: null, agentApiKeyId: null }, queueId: parked[0]!.id }));
+        expect.soft(exact.queue.entries.map(e => e.comment.id)).toContain(id);
+        const comment = thread.find(c => c.id === id);
+        expect.soft(comment?.body).toBeTruthy();
+        expect.soft(comment?.authorAgentId ?? comment?.authorUserId).toBe(parked[0]!.requestedByActorId);
       }
     }
     if (childId) {
@@ -747,7 +811,6 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       const delivered = consumers.filter(r => r.contextSnapshot?.completedChildIssueId === childId);
       expect.soft(parked.length + delivered.length, "child report owners").toBe(1);
       if (parked.length) {
-        const thread = (await board(f).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[];
         expect.soft(thread.some(c => c.authorType === "system" && /child report/i.test(c.body) && /waiting/i.test(c.body)),
           "the board can see the waiting report").toBe(true);
       }
@@ -802,6 +865,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   it.each(matrix)("replay order $order (seed 2954)", async ({ steps }) => {
     const retryFirst = steps[0] === "retry";
     const f = retryFirst ? await repaired() : await fixture();
+    const grants = authority(f);
     const { issueId, companyId, agentId } = f, path = `/api/issues/${issueId}`, api = board(f);
     const task = async () => (await h.db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
     const messages = new Map<string, string>();
@@ -818,6 +882,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         await continueHeldExecutions(h.db);
         await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
         expect(await f.runs()).toMatchObject([{ status: "queued" }]);
+        await grants.queued("recovery");
       }
       for (const [i, step] of steps.entries()) {
         if (step === "stop") {
@@ -825,6 +890,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           await stopTurn(f, turn!.id);
         } else if (step === "handoff") {
           const [turn] = await f.runs();
+          grants.check(turn!.id, turn!.wakeupRequestId, turn!.contextSnapshot?.wakeReason);
           await h.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(),
             usageJson: { budgetDispatch: { handedOffAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, turn!.id));
         } else if (step === "block after promotion") {
@@ -833,18 +899,22 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           const observedRunId = retryFirst ? f.runId : (await f.runs()).find(r => r.agentId === agentId)!.id;
           await api.post(`${path}/retry`).send({ observedRunId, idempotencyKey: randomUUID() }).expect(202);
           await waitForReal(async () => expect((await f.runs()).filter(r => r.agentId === agentId)).toMatchObject([{ status: "queued" }]));
+          if (retryFirst) await grants.queued();
         } else if (step === "block") {
+          grants.block();
           block = { owner: "board", action: `Wait for approval ${i}` };
           await api.patch(path).send({ status: "blocked", unblockDescriptor: block }).expect(200);
         } else if (step === "continue") {
           await api.patch(path).send({ status: "todo" }).expect(200);
           await observe(w => (w.payload?._paperclipWakeContext as { wakeReason?: string })?.wakeReason === "issue_status_changed");
+          await grants.continued();
           block = null;
         } else if (step === "child") {
           childId = await h.insertIssue({ companyId, parentId: issueId, identifier: "RPL-7", title: "Independent report",
             status: "todo", responsibleUserId: f.userId });
           await api.patch(`/api/issues/${childId}`).send({ status: "done", comment: "The findings are ready." }).expect(200);
           await observe(w => w.payload?.completedChildIssueId === childId);
+          await grants.report(childId);
         } else {
           // A real prerequisite keeps a person's POST from implicitly reopening.
           const dependency = block && step === "person" ? await h.insertIssue({ companyId, identifier: "RPL-8",
@@ -858,6 +928,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           if (peerRunId) await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, peerRunId));
           messages.set(note.body.id, peer ? f.sender : f.userId);
           await observe(w => w.payload?.commentId === note.body.id);
+          if (!peer && !block) await grants.message(note.body.id);
           if (dependency) await h.db.update(issues).set({ status: "done" }).where(eq(issues.id, dependency));
           if (peer) block = null;
         }
@@ -868,6 +939,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         runId: carrier!.id, expectedStatus: "running", now: new Date() })).toMatchObject({ outcome: "cancelled" });
       const worker = heartbeatService(h.db, { beforeResolvedInteractionContinuationDispatchCheck: async ({ runId }) => {
         if (steps.includes("block after promotion") && carrier!.id !== runId) {
+          grants.block();
           block = { owner: "board", action: "A new decision during promotion" };
           await api.patch(path).send({ status: "blocked", unblockDescriptor: block }).expect(200);
         }
@@ -881,7 +953,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     const successes = async () => (await f.runs()).filter(r => r.agentId === agentId && r.status === "succeeded");
     const ids = [...messages.keys()];
     const ledger = () => deliveredQueuedCommentIds(h.db, { companyId, issueId, agentId, commentIds: ids });
-    await conserved(f, ids, childId);
+    await conserved(f, grants, ids, childId);
     if (block || steps.includes("stop") || steps.indexOf("peer") > steps.indexOf("continue")) {
       expect((await f.runs()).filter(r => r.agentId === agentId && r.status !== "cancelled")).toHaveLength(0);
       if (block) expect(await task()).toMatchObject({ status: "blocked", unblockDescriptor: block });
@@ -909,10 +981,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         await api.patch(path).send({ status: "todo" }).expect(200);
         await waitForReal(async () => expect((await f.runs()).filter(r => r.status === "queued")).toHaveLength(1));
       } finally { resetProcessRunAdmissionForTests(); }
+      await grants.queued();
       await f.heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
       await f.heartbeat.drainActiveRunExecutions();
       expect(await successes()).toHaveLength(1);
-      await conserved(f, ids, childId);
+      await conserved(f, grants, ids, childId);
     }
     const turns = await successes();
     if (childId) expect(turns.filter(r => r.contextSnapshot?.completedChildIssueId === childId)).toMatchObject([
@@ -943,15 +1016,129 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   const ownTurns = async (f: Fixture) => (await f.runs()).filter(r => r.agentId === f.agentId && r.status !== "cancelled");
   const hold = { owner: "board", action: "Wait for my new approval" };
 
+  // Generate only transitions the board can actually perform: Reorder needs
+  // two queued messages; final Discard needs one; Stop targets the new run.
+  type Event = "operator" | "pending" | "repair" | "deliver" | "opening" | "board opening" | "child" | "late peer" |
+    "discard" | "reorder" | "block" | "peer reopen" | "person" | "continue" | "stop" | "aged sweep";
+  function* crossings(prefix: Event[] = []): Generator<{ order: string; steps: Event[] }> {
+    const last = prefix.at(-1);
+    const next: Event[] = [];
+    if (!last) next.push("operator", "pending", "repair");
+    if (last === "operator") next.push("deliver", "block");
+    if (last === "deliver") next.push("late peer", "child");
+    if (last === "late peer" && !prefix.includes("child")) next.push("child");
+    if (last === "child" && !prefix.includes("late peer")) next.push("discard", "late peer");
+    if (last === "pending") next.push("opening", "board opening");
+    if (last === "opening" || last === "board opening") next.push("reorder", "block");
+    if (last === "reorder" || last === "repair") next.push("block");
+    if (last === "block" && prefix.includes("operator")) next.push("peer reopen");
+    if (last === "block" && prefix.includes("repair")) next.push("person");
+    if (last === "person") next.push("continue");
+    if (last === "continue") next.push("stop");
+    if (last === "peer reopen" || last === "discard") next.push("aged sweep");
+    if (!next.length || last && ["child", "late peer", "discard", "reorder", "peer reopen", "continue"].includes(last)) {
+      yield { order: prefix.join("/"), steps: prefix };
+    }
+    for (const step of next) yield* crossings([...prefix, step]);
+  }
+
+  it.each([...crossings()])("replay crossing $order", async ({ steps }) => {
+    const f = steps[0] === "operator" ? await operatorTurn() : steps[0] === "repair" ? await repaired() : await fixture();
+    const { companyId, issueId } = f, path = `/api/issues/${issueId}`, api = board(f), grants = authority(f);
+    const ids = [f.commentId], discarded: string[] = [];
+    let blocked = false, childId: string | undefined;
+    const queued = async (source: "recovery" | "person" = "recovery") => {
+      await waitForReal(async () => expect(await ownTurns(f)).toMatchObject([{ status: "queued" }]));
+      await grants.queued(source);
+    };
+    closeProcessRunAdmission();
+    try {
+      for (const step of steps) {
+        if (step === "pending") {
+          await f.peer();
+          await f.approve();
+          await continueHeldExecutions(h.db);
+          expect((await f.readAction()).evidence.continuationDelivery).toBe("pending");
+        } else if (step === "deliver") {
+          await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
+          await queued();
+        } else if (step === "opening" || step === "board opening" || step === "late peer") {
+          if (step === "board opening") {
+            const note = await board(f, "run", await reviewRun(f)).post(`${path}/comments`).send({ body: "Assessment B" }).expect(201);
+            ids.push(note.body.id);
+          } else {
+            ids.push(randomUUID());
+            await f.peer(ids[1]);
+          }
+          if (step !== "late peer") await queued();
+        } else if (step === "child") {
+          childId = await h.insertIssue({ companyId, parentId: issueId, identifier: "RPL-7", title: "Last report",
+            status: "todo", responsibleUserId: f.userId });
+          await api.patch(`/api/issues/${childId}`).send({ status: "done", comment: "Ready." }).expect(200);
+          await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.completedChildIssueId === childId)).toBe(true));
+        } else if (step === "discard" || step === "reorder") {
+          const { body } = await api.get(`${path}/queued-comments`).expect(200);
+          const { queueId, revision } = body;
+          expect(body.state).toBe("queued");
+          expect(body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(ids);
+          if (step === "discard") {
+            await api.delete(`${path}/queued-comments/${f.commentId}`).send({ queueId, revision }).expect(200);
+            discarded.push(f.commentId);
+          } else {
+            const orderedCommentIds = [...ids].reverse();
+            const response = await api.put(`${path}/queued-comments/order`).send({ queueId, revision, orderedCommentIds }).expect(200);
+            expect(response.body.entries.map((entry: { comment: { id: string } }) => entry.comment.id)).toEqual(orderedCommentIds);
+          }
+        } else if (step === "block") {
+          await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
+          blocked = true;
+          grants.block();
+        } else if (step === "peer reopen") {
+          const note = await board(f, "peer", await reviewRun(f)).post(`${path}/comments`).send({ body: "Update.", resume: true }).expect(201);
+          ids.push(note.body.id);
+          await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.commentId === note.body.id)).toBe(true));
+          await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
+          expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
+          blocked = false;
+        } else if (step === "aged sweep") {
+          await h.db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - 600_000) })
+            .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+          await f.heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+        } else if (step === "person") {
+          const dep = await h.insertIssue({ companyId, identifier: "RPL-8", title: "Check", status: "todo" });
+          await h.db.insert(issueRelations).values({ companyId, issueId: dep, relatedIssueId: issueId, type: "blocks" });
+          const note = await api.post(`${path}/comments`).send({ body: "Send only if approved." }).expect(201);
+          ids.push(note.body.id);
+          await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.commentId === note.body.id)).toBe(true));
+          await h.db.update(issues).set({ status: "done" }).where(eq(issues.id, dep));
+        } else if (step === "continue") {
+          await api.patch(path).send({ status: "todo" }).expect(200);
+          blocked = false;
+          await queued("person");
+        } else if (step === "stop") {
+          const [turn] = await ownTurns(f);
+          await stopTurn(f, turn!.id);
+          expect((await f.runs()).find(r => r.id === turn!.id)?.resultJson?.personStop).toMatchObject({ returned: [ids[1]] });
+          grants.block();
+        }
+      }
+      await drain(f);
+      await conserved(f, grants, ids, childId, discarded);
+      if (blocked) expect((await api.get(path).expect(200)).body).toMatchObject({ status: "blocked", unblockDescriptor: hold });
+      if (blocked || steps.includes("peer reopen") || steps.includes("stop")) expect(await ownTurns(f)).toHaveLength(0);
+    } finally { resetProcessRunAdmissionForTests(); }
+  });
+
   it.each(["peer", "child", "both"])('replay conservation: current To do recovery, then %s, then Send', async input => {
     const f = await operatorTurn();
     const { companyId, issueId } = f, api = board(f), path = `/api/issues/${issueId}`;
-    const ids = [f.commentId];
+    const ids = [f.commentId], grants = authority(f);
     let childId: string | undefined;
     closeProcessRunAdmission();
     try {
       await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
       expect(await ownTurns(f)).toMatchObject([{ status: "queued", retryOfRunId: f.runId }]);
+      await grants.queued("recovery");
       if (input !== "child") {
         const later = randomUUID();
         await f.peer(later);
@@ -965,13 +1152,14 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       }
       await drain(f);
       expect(await ownTurns(f)).toMatchObject([{ status: "succeeded" }]);
-      await conserved(f, ids, childId);
+      await conserved(f, grants, ids, childId);
       if (childId) expect.soft((await ownTurns(f))[0]?.contextSnapshot?.completedChildIssueId).toBe(childId);
       closeProcessRunAdmission();
       const followup = await api.post(`${path}/comments`).send({ body: "Now send the revision." }).expect(201);
       await waitForReal(async () => expect((await ownTurns(f)).some(r => r.status === "queued")).toBe(true));
+      await grants.queued();
       await drain(f);
-      await conserved(f, [...ids, followup.body.id], childId);
+      await conserved(f, grants, [...ids, followup.body.id], childId);
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
@@ -1000,13 +1188,15 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
       await drain(f);
       expect(await ownTurns(f)).toHaveLength(0);
-      await conserved(f, [id]);
+      const grants = authority(f);
+      await conserved(f, grants, [id]);
       expect.soft((await f.wakes()).find(w => w.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
       closeProcessRunAdmission();
       await api.patch(path).send({ status: "todo" }).expect(200);
       await waitForReal(async () => expect(await ownTurns(f)).toMatchObject([{ status: "queued" }]));
+      await grants.queued();
       await drain(f);
-      await conserved(f, [id]);
+      await conserved(f, grants, [id]);
       expect((await f.wakes()).find(w => w.id === wakeId)).toMatchObject({ requestedByActorId: agent ? f.sender : f.userId,
         runId: (await ownTurns(f))[0]!.id });
     } finally { resetProcessRunAdmissionForTests(); }
@@ -1025,7 +1215,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       await drain(f);
       expect.soft((await ownTurns(f)).map(r => r.status)).toEqual([]);
       expect.soft((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
-      await conserved(f, [f.commentId, note.body.id]);
+      await conserved(f, authority(f), [f.commentId, note.body.id]);
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
@@ -1047,14 +1237,16 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       await stopTurn(f, turn!.id);
       await drain(f);
       expect((await f.runs()).find(r => r.id === turn!.id)?.resultJson?.personStop).toMatchObject({ returned: [note.body.id] });
-      await conserved(f, [f.commentId, note.body.id]);
+      const grants = authority(f);
+      await conserved(f, grants, [f.commentId, note.body.id]);
       closeProcessRunAdmission();
       await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
       await api.patch(path).send({ status: "todo" }).expect(200);
       await waitForReal(async () => expect(await ownTurns(f)).toMatchObject([{ status: "queued" }]));
+      await grants.queued();
       await drain(f);
       expect((await ownTurns(f))[0]?.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
-      await conserved(f, [f.commentId, note.body.id]);
+      await conserved(f, grants, [f.commentId, note.body.id]);
     } finally { resetProcessRunAdmissionForTests(); }
   });
 
