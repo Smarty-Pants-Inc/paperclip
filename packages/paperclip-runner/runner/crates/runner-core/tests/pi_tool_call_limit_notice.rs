@@ -68,11 +68,12 @@ fn pi_config(directory: &Path) -> CodexProviderConfig {
     // and the sandbox's own permissions; the fake app server stands in for the Pi proxy.
     serde_json::from_value(json!({
         "provider": "pi_rpc", "driver": "pi_rpc", "providerVersion": format!("pi-rpc-v{PI_RPC_PROTOCOL}"),
-        "command": env!("CARGO_BIN_EXE_fake-codex-app-server"),
+        "command": "node",
         "args": [
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/pi-tool-call-limit.fork.mjs"),
+            env!("CARGO_BIN_EXE_fake-codex-app-server"),
             "--state-file", directory.join("fake-state.json"),
             "--call-log", directory.join("calls.log"),
-            "--pi-tool-call-limit-warning",
         ],
         "cwd": directory, "model": "openai/fixture",
     }))
