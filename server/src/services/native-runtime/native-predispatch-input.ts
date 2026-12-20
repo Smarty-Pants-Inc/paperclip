@@ -12,6 +12,8 @@ import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-caus
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
+import { directHumanCommentCondition } from "../issue-participation.js";
+import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -173,8 +175,24 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
   return !boundary || boundary.createdAt > at;
 }
 
-/** Issue-release hook: settle proved Pi input, park input from a failed start, or save the
- * input of a start that a manual Pause stopped, for the Resume to send. */
+/** A cancellation can follow publication. The opening's own published answer, or a final
+ * attributed to a steer, still counts. A Stop marker and a progress note do not. */
+function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const id = sql`${issueComments.id}::text`;
+  const covered = steeredReplyCoversSql({ companyId: sql`${run.companyId}::uuid`, issueId: sql`${issueId}::uuid`,
+    runId: sql`${run.id}::uuid`, agentId: sql`${run.agentId}::uuid`, commentId: id,
+    ackAt: sql`(stopped.result_json->'queuedSteeringAcknowledgements'->(${id})->>'acknowledgedAt')::timestamptz` });
+  return sql`not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
+    and (${covered} or (stopped.context_snapshot->>'wakeCommentId' = ${id}
+      and stopped.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
+      and exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
+        and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
+        and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}'
+        and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'))))`;
+}
+
+/** Issue-release hook: settle proved Pi input, park input from a failed start, or save
+ * a manual Pause's unanswered input for Resume. */
 export async function requeueNativePreDispatchInput(db: Db, scope: { id: string; companyId: string }) {
   const [source] = await db.select({ issueId: sql<string | null>`coalesce(${heartbeatRuns.nativeIssueId}::text,
     ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')` }).from(heartbeatRuns)
@@ -196,9 +214,16 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       .for("update", { of: heartbeatRuns });
     if (!issue || !row || row.config.provider !== "pi_rpc") return;
     if (row.run.finishedAt) await settlePassiveInput(tx, issue, row.run);
-    const pauseStopped = row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run);
-    if (row.run.status !== "failed" && !pauseStopped) return;
     const result = parseObject(row.run.resultJson);
+    const stop = parseObject(result.personStop);
+    // A manual Pause may already have cancelled a turn while its owner's Stop was settling.
+    // The Stop belongs to its author, not to the other people whose input this run carried.
+    const stopper = isManualOnlyPauseStop(row.run) && row.run.runtimeMode === "native" && row.run.finishedAt &&
+      typeof stop.requestedAt === "string" && typeof stop.userId === "string" && stop.userId.trim() &&
+      !result.treeHoldTurnStop && !result.cancelledByActorType && !issue.hiddenAt && issue.originKind !== "chat_channel"
+      ? stop.userId : null;
+    const pauseStopped = !!stopper || (row.run.status === "cancelled" && await manualPauseStoppedBeforeProviderWork(tx, row.run));
+    if (row.run.status !== "failed" && !pauseStopped) return;
     const contextSnapshot = parseObject(row.run.contextSnapshot);
     // Bootstrap failure is unconsumed input, not a failed delivery. Keep the
     // stock execution-evidence fence: a setup error label alone proves nothing.
@@ -227,8 +252,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!preDispatch || issue.assigneeAgentId !== row.run.agentId || ["done", "cancelled"].includes(issue.status) ||
         issue.conversationAgentId && (issue.conversationAgentId !== row.run.agentId ||
         generation !== issue.conversationSessionGeneration)) return;
-    // Nothing self-starts after a person's Stop (0260): whatever was not taken went back to their input box.
-    if (parseObject(result.personStop).requestedAt !== undefined) return;
+    // A person's own stopped input never restarts. Only the manual Pause collision can owe other authors.
+    if (stop.requestedAt !== undefined && !stopper) return;
     // One handback per stopped run: its receipt's key is the record (this run's row lock serializes the check).
     if ((await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId),
@@ -274,8 +299,8 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     ]));
     const pending = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
-      eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
+      stopper ? inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution"]) : eq(agentWakeupRequests.status, "deferred_issue_execution"),
+      isNull(agentWakeupRequests.runId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`));
     for (const wake of pending) for (const id of queuedCommentIdsFromWakePayload(wake.payload)) owned.add(id);
     const delivered = await deliveredQueuedCommentIds(tx, { companyId: scope.companyId, issueId: issue.id,
       agentId: row.run.agentId, commentIds: ids });
@@ -283,36 +308,38 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Re-read authors/generation/boundary and chronology, never arbitrary IDs
     // copied into a run context. Stop-returned inputs were removed above.
     const person = issue.conversationUserId ?? row.run.responsibleUserId;
-    const comments = ids.length && person ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    if (!ids.length || (!person && !stopper)) return;
+    const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments).where(and(
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      eq(issueComments.authorUserId, person), eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
+      stopper ? and(ne(issueComments.authorUserId, stopper), directHumanCommentCondition(), isNull(issueComments.sourceTrust),
+        issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
+        unansweredAtStop(row.run, issue.id)) : eq(issueComments.authorUserId, person!),
+      eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
-    )).orderBy(asc(issueComments.createdAt), asc(issueComments.id)) : [];
-    ids = comments.map(comment => comment.id).filter(id => !owned.has(id) && !delivered.has(id));
-    if (!ids.length) return;
-    const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
-      wakeReason: "issue_commented", forceFreshSession: false,
-      ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
-    }, ids);
-    await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
-      source: "issue", triggerDetail: "comment", reason: "issue_commented",
-      status: "deferred_issue_execution",
-      // A failed start leaves a pending input receipt, not another automatic
-      // start: only the existing bounded retry scheduler (or the person's next
-      // message/Retry) starts a successor, whose first turn claims it. A manual
-      // Pause's input waits as the receipt of a message the paused agent
-      // refused: the Resume sends it once (resumeDeferredExecutionReceipts).
-      payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
-        // savedAtPauseStop keeps the Resume's claim on it when a later admission rewrites the wait's reason.
-        ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
-          "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
-          : { preDispatchInputOnly: true }),
-        preDispatchSourceRunId: scope.id }, ids),
-      requestedByActorType: row.run.responsibleUserId ? "user" : "system", requestedByActorId: row.run.responsibleUserId,
-      // A Pause's handback stands for the stopped run's own request, so it keeps that request's
-      // place in dispatch order: a message sent while the run was starting still comes after it.
-      ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
-      idempotencyKey: `continuous-unanswered:${scope.id}` });
+    )).orderBy(asc(issueComments.createdAt), asc(issueComments.id));
+    const remaining = comments.filter(comment => !owned.has(comment.id) && !delivered.has(comment.id));
+    if (!remaining.length) return;
+    // One receipt per author, in a single transaction. The first keeps the run's replay key.
+    const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [row.run.responsibleUserId];
+    for (const [index, author] of authors.entries()) {
+      const input = remaining.filter(comment => !stopper || comment.author === author).map(comment => comment.id);
+      const context = withQueuedCommentIdsInRunContext({ issueId: issue.id, source: "issue.comment",
+        wakeReason: "issue_commented", forceFreshSession: false,
+        ...(issue.conversationAgentId ? { conversationSessionGeneration: issue.conversationSessionGeneration } : {}),
+      }, input);
+      await tx.insert(agentWakeupRequests).values({ companyId: scope.companyId, agentId: row.run.agentId,
+        source: "issue", triggerDetail: "comment", reason: "issue_commented", status: "deferred_issue_execution",
+        // A failed start waits for a retry or new input. A manual Pause keeps its place in
+        // dispatch order and its claim through later refusals; Resume sends it once.
+        payload: withQueuedCommentIdsInWakePayload({ issueId: issue.id, _paperclipWakeContext: context,
+          ...(pauseStopped ? { executionWait: deferredWorkIntentWait("agent.not_invokable",
+            "Agent is not invokable in its current state. Your message is saved.", { status: "paused", reason: "paused", savedAtPauseStop: true }) }
+            : { preDispatchInputOnly: true }),
+          preDispatchSourceRunId: scope.id }, input),
+        requestedByActorType: author ? "user" : "system", requestedByActorId: author,
+        ...(pauseStopped ? { requestedAt: wake?.requestedAt ?? row.run.createdAt } : {}),
+        idempotencyKey: `continuous-unanswered:${scope.id}${index ? `:${input[0]}` : ""}` });
+    }
   });
 }

@@ -110,6 +110,14 @@ async function stopPauseTurn(db: Db, run: typeof heartbeatRuns.$inferSelect): Pr
   }).where(and(scope, eq(heartbeatRuns.status, "running"), sql`${mark} = ${JSON.stringify(saved)}::jsonb`, onlyAfterGrace
     ? sql`now() - (${mark}->>'requestedAt')::timestamptz >= ${`${PAUSE_TURN_INTERRUPT_MS} milliseconds`}::interval` : undefined))
     .returning({ id: heartbeatRuns.id });
+  // The owning controller has already interrupted this turn. A different controller has no local
+  // session to interrupt; falling through to cancel here would cut off the owner's settlement.
+  const stop = parseObject(run.resultJson?.personStop);
+  const interrupt = parseObject(stop.interrupt);
+  if (interrupt.state === "acknowledged" && typeof interrupt.turnId === "string") {
+    const active = await readActiveNativeTurn(db, run.companyId, runId);
+    if (!active || active === interrupt.turnId) return true;
+  }
   if (await finishing()) return true;
   const saved = run.resultJson?.pauseTurnStop;
   if (saved) return (await clearMark(saved, true)).length === 0;
