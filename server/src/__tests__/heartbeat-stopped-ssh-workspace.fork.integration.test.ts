@@ -44,7 +44,8 @@ async function startHost(root: string) {
 // test-budget:allow-standalone-db: the API and controller are separate processes sharing real leases.
 describe("a person stops a native writer on SSH", () => {
   beforeAll(prepareMaintenanceRuntime, 150_000);
-  for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history", "busy finalizer"] as const)
+  for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history", "busy finalizer",
+    "board repair", "interrupted finalizer"] as const)
   maintenanceTest(`Stop then a new comment: ${scenario}`, async ({ databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
     const { home: root, cleanup } = createIsolatedTestHome();
@@ -136,7 +137,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               create trigger change_owner after update of status on execution_workspace_snapshots
                 for each row when (new.status='uploaded') execute function change_owner()`);
           }
-          if (scenario === "unverified history" || scenario === "repair refused") {
+          if (scenario === "unverified history" || scenario === "repair refused" || scenario === "board repair") {
             // No receipt exists for this identity: never infer a history seal from a suspended Runner.
             await db.$client`update heartbeat_runs set driver_kind='pi_rpc' where id=${first!.id}`;
           }
@@ -161,7 +162,36 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             });
             return;
           }
-          await stop(first!.id);
+          if (scenario === "interrupted finalizer") {
+            // Stall the first final save after its durable owner committed. Kill only the
+            // test controller, while the advisory lock and the receipt are both live.
+            await db.$client.unsafe(`create function hold_final() returns trigger language plpgsql as $$ begin
+              perform pg_advisory_xact_lock(4109, 1); return new; end $$;
+              create trigger hold_final before insert on workspace_operations for each row
+                when (new.phase='remote_workspace_snapshot' and new.metadata->>'boundary'='final') execute function hold_final()`);
+            const previous = controller!;
+            await db.$client.begin(async tx => {
+              await tx`select pg_advisory_xact_lock(4109, 1)`;
+              await stop(first!.id);
+              await expect.poll(async () => [...await tx`select (runner_profile_json#>>'{nativeWorkspaceFinalizationOwner,pid}')::int as owner
+                from heartbeat_runs where id=${first!.id} and status='cancelled' and exists
+                (select 1 from pg_locks where locktype='advisory' and classid=4109 and objid=1 and not granted)`],
+              { timeout: 30_000 }).toEqual([{ owner: previous.pid }]);
+              process.kill(previous.pid!, "SIGKILL");
+              // PostgreSQL can keep waiting on the test barrier after the client
+              // is gone. Release it only after the controller itself has exited.
+              await expect.poll(() => {
+                try { process.kill(previous.pid!, 0); return false; }
+                catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return true; throw error; }
+              }).toBe(true);
+            });
+            await previous.stop();
+            controller = await startMaintenanceServer(databaseUrl, { ...common, serverRole: "controller" });
+            expect(controller.pid).not.toBe(previous.pid);
+            await expect.poll(async () => [...await db.$client`select evidence#>>'{sshWorkspaceRepair,reason}' as reason
+              from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`],
+            { timeout: 30_000 }).toEqual([{ reason: "interrupted" }]);
+          } else await stop(first!.id);
           if (scenario === "repair refused") {
             await expect.poll(deferred, { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
             expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
@@ -171,7 +201,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           await stop(first!.id);
           const followUp = await comment("Read the note.");
           if (scenario !== "quiet") {
-            const repair = await db.$client`select owner_type, status, outcome, next_action, evidence#>>'{automaticRecovery,replay}' as replay
+            const repair = await db.$client`select id, owner_type, status, outcome, next_action, evidence#>>'{automaticRecovery,replay}' as replay
               from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`;
             expect([...repair]).toMatchObject([{ owner_type: "board", status: "resolved", outcome: "blocked", replay: "blocked",
               next_action: expect.stringContaining("Your next message will wait") }]);
@@ -185,6 +215,25 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             const [authority] = await db.$client`select metadata#>>'{remoteWorkspace,writerRunId}' as writer,
               metadata#>>'{remoteWorkspace,dirty}' as dirty from execution_workspaces where source_issue_id=${issueId}`;
             expect(authority).toEqual({ writer: first!.id, dirty: "true" });
+            if (scenario === "board repair") {
+              const resolveRepair = (workspaceRepairEvidence?: string) => api!.api("POST", `/issues/${issueId}/recovery-actions/resolve`, {
+                actionId: repair[0]!.id, outcome: "restored", sourceIssueStatus: "todo", executionReconciliation: {
+                  runId: first!.id, providerStopped: true, actionOutcome: "mixed",
+                  outcomeEvidence: "Verified the prior actions without replaying the stopped run.", workspaceRepairEvidence,
+                },
+              });
+              // Ordinary action reconciliation, even with a free-form note, is not
+              // an instruction to set aside this workspace and its conversation.
+              await expect(resolveRepair()).rejects.toThrow(/409.*SSH/);
+              await expect(resolveRepair("I have reviewed the previous task and all its receipts.")).rejects.toThrow(/409.*SSH/);
+              expect([...await db.$client`select evidence ? 'executionReconciliation' as reconciled,
+                evidence ? 'continuationDelivery' as replayed, evidence#>>'{automaticRecovery,replay}' as replay
+                from issue_recovery_actions where id=${repair[0]!.id}`]).toEqual([{ reconciled: false, replayed: false, replay: "blocked" }]);
+              expect([...await db.$client`select status, run_id from agent_wakeup_requests where agent_id=${agentId}
+                and payload->>'commentId'=${followUp.id}`]).toEqual([{ status: "deferred_issue_execution", run_id: null }]);
+              expect(await runs()).toHaveLength(1);
+              expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
+            }
             if (scenario === "lost lease" || scenario === "lost owner") {
               const uploads = await db.$client`select status from execution_workspace_snapshots where source_run_id=${first!.id}
                 and parent_snapshot_id is not null`;
