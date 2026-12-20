@@ -952,7 +952,8 @@ describeEmbeddedPostgres("atomic ordinary run events", () => {
       await holder;
       const { result, statements } = await appended;
       expect(result).toMatchObject({ disposition: "duplicate", row: { seq: 1, sourceSeq: 1 } });
-      expect(statements.some(text => /^select \* from heartbeat_run_events/.test(text))).toBe(true);
+      // The lock read's snapshot missed the replay, so the locked path looked it up again after the lock.
+      expect(statements.some(text => /^select existing\.\*, .* from \(select \* from heartbeat_run_events where /.test(text))).toBe(true);
       expect(wakes).toEqual([]);
     } finally { unsubscribe(); }
     expect((await readEvents(runId)).map(row => row.seq)).toEqual([1]);

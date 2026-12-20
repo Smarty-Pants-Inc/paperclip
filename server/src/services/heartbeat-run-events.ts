@@ -581,11 +581,10 @@ async function appendNativeSourceEvent(
   if (run.xid) primeDatabaseWorkTransactionId(tx, run.xid);
   const knownNew = run.probe_current === true && run.replay_found === false;
   // The stored cursor says the run holds every event of this source up to it.
-  // An event at or below it is a replay and reads no other event. Any other
-  // event finds where the source's stored run of consecutive events ends,
-  // starting from the cursor (from 0 without one), and moves the cursor there.
+  // A writer that keeps no cursor can store events past it, so every event
+  // finds where the source's stored run of consecutive events ends, starting
+  // from the cursor (from 0 without one), and a new event moves the cursor there.
   const storedCursor = run.source_cursor === null || run.source_cursor === undefined ? null : Number(run.source_cursor);
-  const inOrderCursor = storedCursor !== null && source.sourceSeq <= storedCursor ? storedCursor : null;
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
   const sourceHash = nativeSha256(source.canonicalPayload);
@@ -595,13 +594,15 @@ async function appendNativeSourceEvent(
   if (reassessment || progress || response || wakes.retention) {
     // A wake is registered before the write it announces, and a replayed
     // event registers none. So these events look for their replay first.
+    // A replay also reads where the stored events end, in the same statement.
     const [existing] = knownNew ? []
-      : await tx.execute<Record<string, unknown>>(sql`select * from heartbeat_run_events where ${replayed} limit 1`);
+      : await tx.execute<Record<string, unknown>>(sql`select existing.*,
+          ${storedThrough(input.runId, source.sourceInstanceId, (storedCursor ?? 0) + 1)} as contiguous_end
+        from (select * from heartbeat_run_events where ${replayed} limit 1) existing`);
     if (existing) {
       const row = decodeRunEventRow(existing);
       if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
-      return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor
-        ?? await storedContiguousEnd(tx, input.runId, source.sourceInstanceId, storedCursor ?? 0) };
+      return { row, disposition: "duplicate", highestContiguousSourceSeq: Number(existing.contiguous_end) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
     if (progress) await notifyChatNativeProgress(tx, { companyId: run.company_id, issueId: progress });
@@ -624,21 +625,21 @@ async function appendNativeSourceEvent(
   const [result] = await tx.execute<Record<string, unknown>>(sql`
     with existing as (
       select * from heartbeat_run_events where ${replayed} limit 1
-    )${inOrderCursor !== null ? sql.empty() : sql`, stored as materialized (
+    ), stored as materialized (
       select ${storedEnd} as stored_end
     ), contiguous as (
       select case when stored.stored_end + 1 = ${source.sourceSeq}::bigint and not exists (select 1 from existing)
         then ${storedThrough(input.runId, source.sourceInstanceId, source.sourceSeq + 1)}
         else stored.stored_end end as contiguous_end
       from stored
-    )`}, allocated as (
+    ), allocated as (
       update heartbeat_runs
       set next_event_seq = next_event_seq + 1,
-          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}${inOrderCursor !== null ? sql.empty() : sql`,
+          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)},
           native_source_cursors = case when contiguous.contiguous_end >= 1
             then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(contiguous.contiguous_end))
-            else native_source_cursors end`}
-      ${inOrderCursor !== null ? sql.empty() : sql`from contiguous`}
+            else native_source_cursors end
+      from contiguous
       where id = ${input.runId} and not exists (select 1 from existing)
       returning next_event_seq - 1 as seq
     ), appended as (
@@ -653,20 +654,16 @@ async function appendNativeSourceEvent(
         ${sourceHash}::text, ${source.protocolSchemaVersion}::integer
       from allocated
       returning *
-    )${inOrderCursor !== null ? sql`
-    select true as appended, event.* from appended event
-    union all
-    select false as appended, event.* from existing event` : sql`
+    )
     select true as appended, event.*, contiguous.contiguous_end from appended event cross join contiguous
     union all
-    select false as appended, event.*, contiguous.contiguous_end from existing event cross join contiguous`}
+    select false as appended, event.*, contiguous.contiguous_end from existing event cross join contiguous
   `);
   if (!result) throw new Error("heartbeat_run_event_not_persisted");
   const row = decodeRunEventRow(result);
   const appended = result.appended === true;
   if (!appended && row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
-  return { row, disposition: appended ? "committed" : "duplicate",
-    highestContiguousSourceSeq: inOrderCursor ?? Number(result.contiguous_end) };
+  return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: Number(result.contiguous_end) };
 }
 
 /** Every other event that needs the run lock: receipts, run changes and wakes. */
@@ -763,11 +760,4 @@ function storedThrough(runId: string, sourceInstanceId: string, first: number): 
         from heartbeat_run_events where ${scope} and source_seq >= ${first}::bigint) block
       where block.next_seq is distinct from block.source_seq + 1 order by block.source_seq limit 1)
     else ${first}::bigint - 1 end)`;
-}
-
-/** The highest source sequence stored without a gap before it, given that every event up to `lowerBound` is stored. */
-async function storedContiguousEnd(db: Db, runId: string, sourceInstanceId: string, lowerBound: number): Promise<number> {
-  const [end] = await db.execute<{ contiguous_end: string | number }>(sql`
-    select ${storedThrough(runId, sourceInstanceId, lowerBound + 1)} as contiguous_end`);
-  return Number(end!.contiguous_end);
 }
