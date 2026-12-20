@@ -35,7 +35,9 @@ async function api(method, route, { body, token, runId } = {}) {
   let json; try { json = JSON.parse(text); } catch { json = text.slice(0, 300); }
   return { status: res.status, body: json };
 }
-const must = (r, what) => { if (r.status >= 300) throw new Error(`${what}: ${r.status} ${JSON.stringify(r.body).slice(0, 400)}`); return r.body; };
+// A setup step that fails names the step and the HTTP status only: no response body, id or key reaches the output.
+const must = (r, what) => { if (r.status >= 300) throw new Error(`${what}: HTTP ${r.status}`); return r.body; };
+const check = (ok, what) => { if (!ok) failures.push(what); };
 // Error bodies are shortened to their message: no remediation text, ids or keys.
 const short = (r) => (r.body && typeof r.body === "object" && !Array.isArray(r.body) && "error" in r.body ? { error: r.body.error } : r.body);
 
@@ -60,9 +62,11 @@ try {
     name, adapterType: "process", adapterConfig: { command: "sleep", args: [seconds] }, runtimeConfig } }), `create ${name}`);
   // The signed-in board's own first agent becomes its primary agent; the made-up people get the next ones.
   await hire(companyId, "Board-main", quiet, "1");
-  const ann = await hire(companyId, "Ann-main", { heartbeat: { enabled: false, wakeOnDemand: true } }, "300");
-  const bea = await hire(companyId, "Bea-main", quiet, "1");
-  const beaNew = await hire(companyId, "Bea-new", quiet, "1");
+  // Bea's primary agents run too (a short process), so a message's wake is shown to start a run.
+  const awake = { heartbeat: { enabled: false, wakeOnDemand: true } };
+  const ann = await hire(companyId, "Ann-main", awake, "300");
+  const bea = await hire(companyId, "Bea-main", awake, "1");
+  const beaNew = await hire(companyId, "Bea-new", awake, "1");
   const worker = await hire(companyId, "Ann-worker", quiet, "1");
   const names = new Map([[ann.id, "Ann-main"], [bea.id, "Bea-main"], [beaNew.id, "Bea-new"], [worker.id, "Ann-worker"]]);
   const named = (id) => names.get(id) ?? id;
@@ -76,7 +80,7 @@ try {
   let run = null;
   const deadline = Date.now() + 120_000;
   while (!run && Date.now() < deadline) {
-    [run] = await sql`select id from heartbeat_runs where agent_id = ${ann.id} and status = 'running' limit 1`;
+    [run] = await sql`select id from heartbeat_runs where company_id = ${companyId} and agent_id = ${ann.id} and status = 'running' limit 1`;
     if (!run) await new Promise((resolve) => setTimeout(resolve, 1000));
   }
   if (!run) throw new Error("Ann-main's run did not start");
@@ -91,8 +95,10 @@ try {
 
   const a = await list(annKey, run.id);
   log("A primary agent reads the list", { status: a.status,
-    body: Array.isArray(a.body) ? a.body.map((e) => ({ userId: e.userId, userName: e.userName, agent: named(e.agentId) })) : short(a) });
+    body: Array.isArray(a.body) ? a.body.map((e) => ({ userId: e.userId, userName: e.userName, agent: named(e.agentId), chatId: e.conversationIssueId === null ? null : "given" })) : short(a) });
   expectStatus("list as a primary agent", a.status, 200);
+  if (a.status === 200) check(JSON.stringify(a.body) === JSON.stringify([{ userId: "test-bea", userName: "Bea Test", agentId: bea.id, conversationIssueId: null }]),
+    "the list is exactly Bea and her primary agent, with no chat id");
   const b = await list(workerKey);
   log("A worker reads the list", { status: b.status, body: short(b) });
   expectStatus("list as a worker", b.status, 403);
@@ -100,6 +106,7 @@ try {
   const c = await send(annKey, run.id, "test-bea", "review-moved", message);
   log("A primary agent messages Bea by person", { status: c.status, body: short(c), namesAgentOrChat: JSON.stringify(c.body).includes(bea.id) });
   expectStatus("message", c.status, 201);
+  if (c.status === 201) check(!JSON.stringify(c.body).includes(bea.id), "the answer names no agent");
   const d = await send(workerKey, undefined, "test-bea", "worker-try", message);
   log("A worker messages Bea by person", { status: d.status, body: short(d) });
   expectStatus("message as a worker", d.status, 403);
@@ -107,22 +114,27 @@ try {
   log("A message to a person with no primary agent", { status: e.status, body: short(e) });
   expectStatus("message to a person with none", e.status, 404);
   const f = await send(annKey, run.id, "test-bea", "review-moved", message);
-  log("The same message sent again", { status: f.status, body: short(f), sameComment: f.body?.commentId === c.body?.commentId });
+  const same = (r) => Boolean(c.body?.commentId) && r.body?.commentId === c.body.commentId;
+  log("The same message sent again", { status: f.status, body: short(f), sameComment: same(f) });
   expectStatus("retry", f.status, 200);
+  if (f.status === 200) check(same(f) && f.body.replayed === true, "a retry returns the first receipt");
 
   // Bea gets a new primary agent; a retry of the first message is still the first message.
   const moved = await api("PUT", `/companies/${companyId}/primary-agents/test-bea`, { body: { primaryAgentId: beaNew.id } });
   log("Bea's primary agent is changed", { status: moved.status });
   const g = await send(annKey, run.id, "test-bea", "review-moved", message);
-  log("The first message sent again after the change", { status: g.status, body: short(g), sameComment: g.body?.commentId === c.body?.commentId });
+  log("The first message sent again after the change", { status: g.status, body: short(g), sameComment: same(g) });
   expectStatus("retry after the change", g.status, 200);
+  if (g.status === 200) check(same(g) && g.body.replayed === true, "a retry after the change returns the first receipt");
   // Two keys with the same text are two messages; a retry of the second wakes nothing.
   const h1 = await send(annKey, run.id, "test-bea", "room-one", "The room is booked.");
   const h2 = await send(annKey, run.id, "test-bea", "room-two", "The room is booked.");
   const h3 = await send(annKey, run.id, "test-bea", "room-two", "The room is booked.");
-  log("Two keys with the same text, then the second again", { statuses: [h1.status, h2.status, h3.status],
-    distinct: h1.body?.commentId !== h2.body?.commentId, retrySame: h3.body?.commentId === h2.body?.commentId });
+  const distinct = Boolean(h1.body?.commentId && h2.body?.commentId) && h1.body.commentId !== h2.body.commentId;
+  const retrySame = Boolean(h2.body?.commentId) && h3.body?.commentId === h2.body.commentId && h3.body?.replayed === true;
+  log("Two keys with the same text, then the second again", { statuses: [h1.status, h2.status, h3.status], distinct, retrySame });
   expectStatus("first key", h1.status, 201); expectStatus("second key", h2.status, 201); expectStatus("second key again", h3.status, 200);
+  if (h3.status === 200) { check(distinct, "two keys are two messages"); check(retrySame, "the second key's retry returns its own receipt"); }
 
   // Another company's primary agent is refused this company's list and messages.
   const other = must(await api("POST", "/companies", { body: { name: `TEST Other Co ${label}` } }), "create other company");
@@ -139,20 +151,34 @@ try {
   // What the receiving agents have, read back from the database.
   const received = async (agentId) => {
     const chats = await sql`select id from issues where company_id = ${companyId} and conversation_agent_id = ${agentId} and conversation_user_id = 'test-bea'`;
-    const comments = chats.length ? await sql`select author_agent_id, body from issue_comments where issue_id = ${chats[0].id} order by created_at` : [];
+    const comments = chats.length ? await sql`select author_agent_id, body from issue_comments where company_id = ${companyId} and issue_id = ${chats[0].id} order by created_at` : [];
     const wakes = await sql`select reason, requested_by_actor_id from agent_wakeup_requests where company_id = ${companyId} and agent_id = ${agentId}`;
-    return { chats: chats.length, repliesNamedChat: chats.some((chat) => [c, f, g, h1, h2, h3].some((r) => JSON.stringify(r.body).includes(chat.id))),
+    // The receiving agent's runs for its person's chat: the wake started work, not only a recorded request (one deadline).
+    let runs = [];
+    const runsDeadline = Date.now() + 60_000;
+    while (chats.length && wakes.length && runs.length === 0 && Date.now() < runsDeadline) {
+      runs = await sql`select status from heartbeat_runs where company_id = ${companyId} and agent_id = ${agentId}
+        and context_snapshot->>'issueId' = ${chats[0].id}`;
+      if (runs.length === 0) await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    return { chats: chats.length, repliesNamedChat: chats.some((chat) => [a, c, f, g, h1, h2, h3].some((r) => JSON.stringify(r.body).includes(chat.id))),
       messages: comments.map((row) => ({ from: named(row.author_agent_id), body: row.body })),
-      wakes: wakes.map((row) => ({ reason: row.reason, by: named(row.requested_by_actor_id) })) };
+      wakes: wakes.map((row) => ({ reason: row.reason, by: named(row.requested_by_actor_id) })),
+      runs: runs.map((row) => row.status) };
   };
   const beaMain = await received(bea.id), beaNewGot = await received(beaNew.id);
   log("Bea-main received", beaMain);
   log("Bea-new received", beaNewGot);
-  if (c.status === 201 && (beaMain.messages.length !== 1 || beaMain.wakes.length !== 1)) failures.push("Bea-main: expected 1 message and 1 wake");
-  if (c.status === 201 && (beaNewGot.messages.length !== 2 || beaNewGot.wakes.length !== 2)) failures.push("Bea-new: expected 2 messages and 2 wakes");
-  if (beaMain.repliesNamedChat || beaNewGot.repliesNamedChat) failures.push("a reply named a chat");
+  if (c.status === 201) {
+    check(beaMain.chats === 1 && beaMain.messages.length === 1 && beaMain.messages.every((m) => m.from === "Ann-main"), "Bea-main: 1 chat with 1 message from Ann-main");
+    check(beaMain.wakes.length === 1 && beaMain.runs.length >= 1, "Bea-main: 1 wake that started a run");
+    check(beaNewGot.chats === 1 && beaNewGot.messages.length === 2 && beaNewGot.messages.every((m) => m.from === "Ann-main"), "Bea-new: 1 chat with 2 messages from Ann-main");
+    check(beaNewGot.wakes.length === 2 && beaNewGot.runs.length >= 1, "Bea-new: 2 wakes that started work");
+  }
+  check(!beaMain.repliesNamedChat && !beaNewGot.repliesNamedChat, "no answer names a chat");
 } catch (error) {
-  failures.push(error instanceof Error ? error.message : String(error));
+  // Only this script's own step messages are printed; any other error by its kind alone.
+  failures.push(error instanceof Error && /^[A-Za-z ',-]+(: HTTP \d{3})?$/.test(error.message) ? error.message : `error: ${error?.name ?? "unknown"}`);
 } finally {
   await sql.end();
 }

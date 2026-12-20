@@ -101,7 +101,8 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         resource: { type: "agent", companyId, agentId: row.agentId } });
       if (!decision.allowed) continue;
       visible.push({ userId: row.userId, userName: displayNameOrNull(row.userName, row.userEmail), agentId: row.agentId,
-        conversationIssueId: await readableConversationId(req, companyId, row.agentId, row.userId) });
+        // An agent addresses a person's primary agent by the person (POST .../messages): it is never given a chat's id.
+        conversationIssueId: callerAgentId ? null : await readableConversationId(req, companyId, row.agentId, row.userId) });
     }
     res.json(visible);
   });

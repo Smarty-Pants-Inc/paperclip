@@ -76,9 +76,12 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
 
   it("a primary agent reads who is whose primary agent; a worker is refused, whoever it acts for", async () => {
     const f = await seed();
+    // Bea's open chat with her primary agent: a person who may read it is given its id; an agent never is.
+    await issueService(db).create(f.companyId, { title: "Chat with Bea-main", assigneeAgentId: f.bea.id, conversationAgentId: f.bea.id,
+      conversationUserId: "user-b", conversationState: "waiting", status: "in_review", createdByUserId: "user-b" });
     const listed = await request(app(agentActor(f, f.ann.id, f.annRun.id))).get(`/api/companies/${f.companyId}/primary-agents`);
     expect(listed.status, JSON.stringify(listed.body)).toBe(200);
-    // The caller's own agent and a person with no primary agent are not listed.
+    // The caller's own agent and a person with no primary agent are not listed, and no chat id is given.
     expect(listed.body).toEqual([{ userId: "user-b", userName: "Bea Burns", agentId: f.bea.id, conversationIssueId: null }]);
     for (const onBehalfOfUserId of ["user-a", "user-b", null]) {
       const refused = await request(app(agentActor(f, f.worker.id, f.workerRun.id, onBehalfOfUserId))).get(`/api/companies/${f.companyId}/primary-agents`);
