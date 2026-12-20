@@ -157,7 +157,8 @@ test("an unread chat with another person's main agent that the viewer pinned is 
     await expect(nav.getByText(theirs.name).first()).toBeVisible({ timeout: 30_000 });
     await digestFrom(request, f, theirs.id);
     await expect(nav.getByRole("link", { name: "1 unread chats" })).toHaveCount(1, { timeout: 45_000 });
-    await expect(page.locator(".design-sidebar-pinned-row")).toHaveCount(0);
+    // New task, Tasks and Inbox are pins too; the pinned agent itself has no pinned row.
+    await expect(page.locator(".design-sidebar-pinned-row").getByRole("button", { name: `Unpin ${theirs.name}` })).toHaveCount(0);
     await expect(unreadMarks(page)).toHaveCount(0);
   } finally { await f.restore(); }
 });
