@@ -132,7 +132,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
   }
 
   it.each(["pi_rpc", "codex"] as const)("(d) restores under the new box and preserves the %s conversation", async provider => {
-    const sessionId = randomUUID();
+    const sessionId = randomUUID(), threadId = randomUUID(), providerSessionId = randomUUID();
     const reserved = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId: ids.run,
       agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
       source: { kind: "empty" } });
@@ -155,13 +155,13 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
         nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("remote", provider),
         nativeExecutionInput: previousExecution,
         sessionCheckpoint: {
-          backendKind: "runner", driverKind: previousExecution.session.driverKind, sessionId, providerSessionId: sessionId,
+          backendKind: "runner", driverKind: previousExecution.session.driverKind, sessionId: threadId, providerSessionId,
           workingDirectory: first.remoteRoot, cursor: "42",
           identity: { runId: ids.run, sessionId, companyId: ids.company, issueId: ids.issue, agentId: ids.agent },
           semanticResult: { schema: "paperclip.run-result.v1", reportedWorkDisposition: "done", summary: "old work" },
           terminal: { schema: "paperclip.prp.terminal.v1", turnTerminalState: "completed", runTerminalState: "succeeded", reportedWorkDisposition: "done" },
           activeTurnId: null, terminalTurns: [{ turnId: "old-turn", state: "completed" }], pendingRuntimeRequests: [],
-          lineage: [{ threadId: sessionId }], goal: null,
+          lineage: [{ threadId }], goal: null,
         },
       },
     }).where(eq(heartbeatRuns.id, ids.run));
@@ -237,7 +237,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     // rotates normalizedSessionId to a fresh UUID. A guard that keeps the prior session passes.
     expect(built.checkpoint, "the restored workspace on a new box silently started a fresh native session").not.toBeNull();
     expect(built.normalizedSessionId).toBe(sessionId);
-    expect(built.checkpoint).toMatchObject({ workingDirectory: expectedRoot, providerSessionId: sessionId, providerRecoveryPolicy: "same_session_only" });
+    expect(built.checkpoint).toMatchObject({ workingDirectory: expectedRoot, sessionId: threadId, providerSessionId, providerRecoveryPolicy: "same_session_only" });
     const move = workspaceRebind!, runnerInstanceId = randomUUID(), bootId = randomUUID();
     const scopeDigest = path.basename(scopedRunnerdStateRoot(previousExecution));
     const backupRoot = path.join(root, "failover-backups"), current = path.join(backupRoot, "current");
@@ -249,14 +249,14 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     await fs.writeFile(path.join(current, "runner/pi-sessions/control/session.jsonl"), JSON.stringify({ type: "session", cwd: first.remoteRoot }) + "\n");
     for (const part of [1, 2]) await fs.writeFile(path.join(current, `runner/run-log/${part}`), `${first.remoteRoot}/step-${part}`);
     const runner = { schema: "paperclip.runner.durable.state.v1", runId: ids.run, lifecycle: "suspended", runnerInstanceId, normalizedSessionId: sessionId };
-    const state = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId: sessionId,
+    const state = { schema: "paperclip.runner.codex-provider-state.v1", lifecycle: "session_open", threadId, providerSessionId,
       activeProviderTurnId: null, config: { provider: "codex", driver: "codex_app_server", cwd: first.remoteRoot },
       goal: { objective: `${first.remoteRoot}/not-a-path-field` } };
     const write = (name: string, value: unknown) => fs.writeFile(path.join(current, name), JSON.stringify(value));
     await write("runner/runner-state.json", runner);
     await write("runner/codex-provider-state.json", state);
     const manifest = buildNativeHarnessBackupManifest({ backupRoot: current, execution: previousExecution, runnerInstanceId,
-      providerSessionIdentity: { providerSessionId: sessionId, providerBackendSessionId: null, providerSessionIdentity: null },
+      providerSessionIdentity: { providerSessionId: threadId, providerBackendSessionId: providerSessionId, providerSessionIdentity: null },
       sourceProviderLeaseId: move.saved.providerLeaseId });
     await write("manifest.json", manifest);
     const original = await fs.readFile(path.join(current, "manifest.json")), trace = await hashes(current);
@@ -272,6 +272,13 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(await restore(restoredRoot)).toBe(true);
     const rebind = (dir: string, proof = move) => prepareNativeWorkspaceRebind({ db, root: path.dirname(dir), execution: built.execution, runnerInstanceId, move: proof });
     await expect(rebind(restoredRoot, { ...move, manifestDigest: "0".repeat(64) })).rejects.toMatchObject({ code: "native_checkpoint_resume_refused" });
+    for (const key of ["sessionId", "providerSessionId"]) {
+      const setCheckpoint = (id: string) => db.update(heartbeatRuns).set({ runnerProfileJson:
+        sql`jsonb_set(runner_profile_json, array['sessionCheckpoint', ${key}::text], to_jsonb(${id}::text))` }).where(eq(heartbeatRuns.id, currentRunId));
+      await setCheckpoint(randomUUID());
+      await expect(rebind(restoredRoot)).rejects.toMatchObject({ reason: "workspace_rebind_unproven" });
+      await setCheckpoint(key === "sessionId" ? threadId : providerSessionId);
+    }
     await changeWriter(true);
     await expect(rebind(restoredRoot)).rejects.toMatchObject({ reason: "workspace_rebind_unproven" });
     await changeWriter(false);
@@ -343,7 +350,9 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     const nextExecution = execution(provider, { runId, sessionId, workspaceId: reserved.id, cwd: third.remoteCwd,
       companyId: ids.company, agentId: ids.agent, issueId: ids.issue });
     await db.update(heartbeatRuns).set({ runnerInstanceId, nativeSessionId: sessionId, nativeIssueId: ids.issue, runtimeMode: "native",
-      runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: nextMove })}::jsonb` })
+      runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: nextMove, sessionCheckpoint: {
+        ...built.checkpoint, identity: { ...built.checkpoint!.identity, runId }, workingDirectory: third.remoteCwd,
+      } })}::jsonb` })
       .where(eq(heartbeatRuns.id, runId));
     await prepareNativeWorkspaceRebind({ db, root: path.dirname(again), execution: nextExecution, runnerInstanceId, move: nextMove! });
     expect(await fs.readFile(path.join(again, receipt))).toEqual(firstReceipt);
