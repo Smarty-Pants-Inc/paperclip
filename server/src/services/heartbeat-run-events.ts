@@ -603,8 +603,9 @@ async function appendNativeSourceEvent(
     if (existing) {
       const row = decodeRunEventRow(existing);
       if (row.sourcePayloadSha256 !== sourceHash) throw new HeartbeatRunEventConflictError();
-      return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor ?? await contiguousCursor(tx, input.runId,
-        source.sourceInstanceId, await retainedSourceRange(tx, input.runId, source.sourceInstanceId)) };
+      return { row, disposition: "duplicate", highestContiguousSourceSeq: inOrderCursor
+        ?? (!await firstSourceEventStored(tx, input.runId, source.sourceInstanceId) ? 0 : await contiguousCursor(tx, input.runId,
+          source.sourceInstanceId, await retainedSourceRange(tx, input.runId, source.sourceInstanceId), true)) };
     }
     if (reassessment) await notifyNativeStatusReassessment(tx, { companyId: run.company_id, runId: input.runId });
     if (progress) await notifyChatNativeProgress(tx, { companyId: run.company_id, issueId: progress });
@@ -615,6 +616,12 @@ async function appendNativeSourceEvent(
   // `existing` and `retained` read the snapshot from before this statement's
   // own insert. A replayed event reserves no sequence and inserts nothing.
   const counted = source.sourceSeq >= 1 ? 1 : 0;
+  // Nothing is contiguous from 1 while the source's first event is not stored (a run attached to a warm
+  // session, for one, continues the session's numbering above 1). Then the recount reads no event: one
+  // index probe decides it. This statement starts after the lock read returned, so its snapshot holds a
+  // first event that another writer committed before it released the run.
+  const firstEventProbe = inOrderCursor === null && source.sourceSeq > 1;
+  const sourceScope = sql`run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId}`;
   const cursorKey = sql`array[${source.sourceInstanceId}::text]`;
   // An in-order event keeps the cursor without reading other events. Any
   // other event recounts the source: it stores the cursor when the source has
@@ -631,10 +638,16 @@ async function appendNativeSourceEvent(
   const [result] = await tx.execute<Record<string, unknown>>(sql`
     with existing as (
       select * from heartbeat_run_events where ${replayed} limit 1
-    )${inOrderCursor !== null ? sql.empty() : sql`, retained as (
+    )${inOrderCursor !== null ? sql.empty() : firstEventProbe ? sql`, first_event as (
+      select exists (select 1 from heartbeat_run_events where ${sourceScope} and source_seq = 1) as first_stored
+    ), retained as (
+      select count(*) as retained_count, max(source_seq) as retained_max, (select first_stored from first_event) as first_stored
+      from heartbeat_run_events
+      where ${sourceScope} and source_seq >= 1 and (select first_stored from first_event)
+    )` : sql`, retained as (
       select count(*) as retained_count, max(source_seq) as retained_max
       from heartbeat_run_events
-      where run_id = ${input.runId} and source_instance_id = ${source.sourceInstanceId} and source_seq >= 1
+      where ${sourceScope} and source_seq >= 1
     )`}, allocated as (
       update heartbeat_runs
       set next_event_seq = next_event_seq + 1,
@@ -669,6 +682,8 @@ async function appendNativeSourceEvent(
   if (inOrderCursor !== null) {
     return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: inOrderCursor };
   }
+  // Without its first event the source counted nothing, and the cursor update removed its cursor.
+  if (result.first_stored === false) return { row, disposition: appended ? "committed" : "duplicate", highestContiguousSourceSeq: 0 };
   const countedHere = appended && counted === 1;
   return {
     row,
@@ -676,7 +691,7 @@ async function appendNativeSourceEvent(
     highestContiguousSourceSeq: await contiguousCursor(tx, input.runId, source.sourceInstanceId, {
       count: Number(result.retained_count) + (countedHere ? 1 : 0),
       max: Math.max(Number(result.retained_max ?? 0), countedHere ? source.sourceSeq : 0),
-    }),
+    }, result.first_stored === true),
   };
 }
 
@@ -767,6 +782,16 @@ const sourceEvents = (runId: string, sourceInstanceId: string) => and(
   sql`${heartbeatRunEvents.sourceSeq} >= 1`,
 );
 
+/** Whether a run stores the first event of one source: one probe of the run's source sequence index. */
+async function firstSourceEventStored(db: Db, runId: string, sourceInstanceId: string): Promise<boolean> {
+  const [first] = await db
+    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
+    .from(heartbeatRunEvents)
+    .where(and(sourceEvents(runId, sourceInstanceId), eq(heartbeatRunEvents.sourceSeq, 1)))
+    .limit(1);
+  return Boolean(first);
+}
+
 /** How many events of one source a run retains, and the highest source sequence among them. */
 async function retainedSourceRange(db: Db, runId: string, sourceInstanceId: string) {
   const [range] = await db
@@ -788,16 +813,12 @@ async function contiguousCursor(
   runId: string,
   sourceInstanceId: string,
   range: { count: number; max: number },
+  firstStored = false,
 ): Promise<number> {
   if (!range.count) return 0;
   if (range.max === range.count) return range.count;
   const scope = sourceEvents(runId, sourceInstanceId);
-  const [first] = await db
-    .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
-    .from(heartbeatRunEvents)
-    .where(and(scope, eq(heartbeatRunEvents.sourceSeq, 1)))
-    .limit(1);
-  if (!first) return 0;
+  if (!firstStored && !await firstSourceEventStored(db, runId, sourceInstanceId)) return 0;
   const [last] = await db
     .select({ sourceSeq: heartbeatRunEvents.sourceSeq })
     .from(heartbeatRunEvents)
