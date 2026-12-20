@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agents,
   companies,
+  companySecrets,
   connectionGrants,
   createDb,
   heartbeatRuns,
@@ -440,6 +441,63 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     } finally {
       await firstRemote.close();
       await secondRemote.close();
+    }
+  });
+
+  it("reconnect: once another connection names the secret a reconnect made, the next reconnect leaves that secret alone", async () => {
+    const company = await createCompany(db);
+    const secret = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+    const firstRemote = await startRecordingMcpServer();
+    const secondRemote = await startRecordingMcpServer();
+    try {
+      const first = await createConnectionThroughRoute(db, company.id, {
+        config: { url: firstRemote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, first.id);
+      const value = `synthetic-${randomUUID()}`;
+      await reconnect(db, first.id, value);
+      const [reconnected] = await db.select().from(toolConnections).where(eq(toolConnections.id, first.id));
+      const second = await createConnectionThroughRoute(db, company.id, {
+        config: { url: secondRemote.url },
+        credentialRefs: [headerRef(reconnected!.credentialRefs[0]!.secretId)],
+      });
+      await expectRefreshSendsWith(db, second.id, secondRemote, value);
+      await expectCallSucceedsWith(db, company.id, second.id, secondRemote, value);
+
+      const replacement = `synthetic-${randomUUID()}`;
+      await reconnect(db, first.id, replacement);
+
+      await expectCallSucceedsWith(db, company.id, first.id, firstRemote, replacement);
+      await expectCallSucceedsWith(db, company.id, second.id, secondRemote, value);
+      await expectRefreshSendsWith(db, second.id, secondRemote, value);
+    } finally {
+      await firstRemote.close();
+      await secondRemote.close();
+    }
+  });
+
+  it("reconnect: a company secret made by hand and named only by this connection keeps its value, and the connection gets a new secret", async () => {
+    const company = await createCompany(db);
+    const secret = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, connection.id);
+
+      const replacement = `synthetic-${randomUUID()}`;
+      await reconnect(db, connection.id, replacement);
+
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, replacement);
+      const [kept] = await db.select().from(companySecrets).where(eq(companySecrets.id, secret.id));
+      expect(kept?.latestVersion).toBe(secret.latestVersion);
+      const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
+      expect([...row!.credentialRefs, ...row!.credentialSecretRefs].some((ref) => ref.secretId === secret.id)).toBe(false);
+    } finally {
+      await remote.close();
     }
   });
 
