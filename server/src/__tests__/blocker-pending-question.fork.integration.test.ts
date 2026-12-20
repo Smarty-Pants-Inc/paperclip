@@ -6,6 +6,7 @@ import express from "express";
 import request from "supertest";
 import { expect, it } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, completionContracts, decisionRetention, decisionTriage, executionWorkspaces,
+  chatConversations, chatEndpoints, chatPublications, toolApplications, toolConnections,
   heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, nativeRunFinalizations,
   nativeRunResults, principalPermissionGrants, statusDecisions } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -61,7 +62,7 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
 
   async function setup(question: boolean, phase: "adopted" | "unbound" | "bound" | "held",
     policy: "wake_assignee" | "wake_assignee_on_accept" = "wake_assignee", separateRecipient = false,
-    origin?: "opening" | "reference") {
+    origin?: "opening" | "reference" | "Slack publication" | "chat source") {
     const { db } = h;
     const { companyId, workerId, reviewerId, errorAgentId } = await h.seedCompany();
     const userId = randomUUID();
@@ -84,10 +85,20 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     await db.update(companies).set({ defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
     const issueId = await h.insertIssue({ companyId, identifier: "ATN-1", title: "Choose a report",
       status: "in_progress", assigneeAgentId: workerId, responsibleUserId: userId });
+    if (origin === "Slack publication") {
+      const [app] = await db.insert(toolApplications).values({ companyId, name: "Slack", type: "chat" }).returning();
+      const connectionId = randomUUID(), endpointId = randomUUID();
+      await db.insert(toolConnections).values({ id: connectionId, companyId, applicationId: app!.id, uid: connectionId,
+        name: "Slack", transport: "chat_sdk", connectionPurpose: "channel" });
+      await db.insert(chatEndpoints).values({ id: endpointId, companyId, connectionId, provider: "slack", publicId: endpointId,
+        assignedAgentId: workerId, status: "active", publicationMode: "automatic" });
+      await db.insert(chatConversations).values({ companyId, endpointId, issueId, externalConversationId: "channel",
+        externalThreadId: issueId, externalLabel: "#reports", state: "active" });
+    }
     const comment = origin ? await issueService(db).addComment(issueId, "Prepare a report.", { userId }) : null;
     const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId, scopeKind: "issue",
       runtimeMode: "native", nativeIssueId: issueId, status: "running", startedAt: new Date(), contextSnapshot: { issueId,
-        ...(comment && origin === "opening" && { taskId: issueId, source: "issue.comment", wakeReason: "issue_commented",
+        ...(comment && origin !== "reference" && { taskId: issueId, source: origin === "chat source" ? "chat:slack" : "issue.comment", wakeReason: "issue_commented",
           commentId: comment.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id] }) } }).returning();
     const runId = run!.id;
     const ask = question ? await issueThreadInteractionService(db).create({ companyId, id: issueId }, {
@@ -156,14 +167,21 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
   }
 
   it.each(["adopted", "unbound", "held", "held on accept", "wrong source", "held after comment", "held after comment on accept",
-    "edited opening", "unread reference"] as const)("only a block waiting for this answer can resume: %s", async phase => {
+    "edited opening", "unread reference", "Slack publication", "chat source"] as const)("only a block waiting for this answer can resume: %s", async phase => {
     const fromComment = phase === "held after comment" || phase === "held after comment on accept";
     const held = phase === "held" || phase === "held on accept" || fromComment;
-    const separateRecipient = held || phase === "edited opening" || phase === "unread reference";
-    const origin = phase === "unread reference" ? "reference" : fromComment || phase === "edited opening" ? "opening" : undefined;
+    const external = phase === "Slack publication" || phase === "chat source";
+    const separateRecipient = held || external || phase === "edited opening" || phase === "unread reference";
+    const origin = external ? phase : phase === "unread reference" ? "reference" : fromComment || phase === "edited opening" ? "opening" : undefined;
     const { app, api, companyId, issueId, ask, runId, workerId, recipient, board, comment } = await setup(true,
       phase === "adopted" || phase === "unbound" ? phase : "held",
       phase.endsWith("on accept") ? "wake_assignee_on_accept" : "wake_assignee", separateRecipient, origin);
+    if (external) {
+      const published = await h.db.select({ id: chatPublications.id }).from(chatPublications).where(and(
+        eq(chatPublications.companyId, companyId), eq(chatPublications.issueId, issueId),
+        sql`${chatPublications.payload}->>'interactionId' = ${ask!.id}`));
+      expect(published).toHaveLength(phase === "Slack publication" ? 1 : 0);
+    }
     if (phase === "edited opening") {
       await h.db.update(issueComments).set({ body: "Prepare the revised report.", updatedAt: new Date() })
         .where(eq(issueComments.id, comment!.id));
@@ -191,6 +209,7 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
       return;
     }
     expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    if (external) expect(await receipt()).toMatchObject({ payload: { externalChatContinuation: true } });
     if (comment) {
       expect(ask!.sourceCommentId).toBe(phase === "unread reference" ? comment.id : null);
       expect(comment.authorUserId).not.toBe(recipient);
