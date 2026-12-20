@@ -12489,11 +12489,6 @@ async function readSavedNativeAcceptedOutcome(db: Db, binding: { runId: string; 
   return readNativeAcceptedOutcome(row?.resultJson);
 }
 
-function verifiedAdoptedRunnerExit(error: unknown) {
-  return error instanceof NativeProviderTerminalFailure && error.providerCode === "notification_transport_failed"
-    && error.message === "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active";
-}
-
 export function nativeSessionFailureSourceCode(error: unknown, runnerSandboxDiskFull = false) {
   return nativeSandboxDiskFullSourceCode(classifyNativeSessionFailure(error), error, runnerSandboxDiskFull);
 }
@@ -12618,8 +12613,8 @@ function classifyNativeSessionFailure(
     // The event stream closed because the runner process itself exited. The
     // runner transport names that cause first in the closed-stream message; it
     // is runner loss, not a provider verdict on its session.
-    if (verifiedAdoptedRunnerExit(error) || (error.providerCode === "notification_transport_failed"
-      && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message)))
+    if (error.providerCode === "notification_transport_failed"
+      && /^Notification transport failed closed: native_runner_process_exited: /.test(error.message))
       return "native_runner_process_exited";
     if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
     return "native_provider_terminal_failed";
@@ -18750,7 +18745,7 @@ async function executePaperclipNativeSessionAttempt(
         && input.runnerExecutionTarget?.kind === "remote" && input.runnerExecutionTarget.transport === "sandbox"
         && !input.runnerExecutionTarget.runnerTask && input.runnerExecutionTarget.reusableLeaseConfigured === false
         && error instanceof Error && error.message.includes("runner_harness_state_mismatch: ");
-      const sourceFailureCode =
+      const classifiedSource =
         refusedInterruptedStart
           ? NATIVE_HARNESS_STATE_MISMATCH
           : classifiedFailureCode === "native_event_replay_conflict" || classifiedFailureCode === "command_journal_full"
@@ -18768,16 +18763,25 @@ async function executePaperclipNativeSessionAttempt(
                 environmentLeaseId: durableRunnerBinding?.environmentLeaseId ?? input.execution.binding.executionWorkspaceId,
                 runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
                 turnId: `turn-${input.execution.binding.runId}`, itemId: `item-${input.execution.binding.runId}` },
-              transientIngressFailure: sourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
+              transientIngressFailure: classifiedSource === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
                 && (error.failure.httpStatus === 429 || error.failure.httpStatus >= 500),
             } : undefined;
       const recoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
-        sourceFailureCode,
+        sourceFailureCode: classifiedSource,
         bootstrap,
       });
+      // Only the local Codex monitor's verified exit under our live adoption claim. An exit before
+      // authentication, a provider verdict, or a run without its own checkpoint stays terminal.
+      const adopted = input.restartRecovery?.kind === "reattach_existing_runner" && input.runnerExecutionTarget?.kind !== "remote"
+        && input.execution.provider.kind === "codex" && recoveryEvidence.recoveryMode === "exact_checkpoint_resume"
+        && classifiedSource === "native_provider_terminal_failed" && error instanceof NativeProviderTerminalFailure
+        && error.providerCode === "notification_transport_failed"
+        && error.message === "Notification transport failed closed: native_adopted_runner_exited: the verified runner exited while its durable authority was active"
+        ? input.restartRecovery.process : null;
+      const sourceFailureCode = adopted ? "native_runner_process_exited" : classifiedSource;
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
         && input.restartRecovery?.kind === "reattach_remote_runner"
         && input.restartRecovery.remote.kind !== "plugin_task" && nativeRecoveryCommandUnanswered(error);
@@ -19073,13 +19077,11 @@ async function executePaperclipNativeSessionAttempt(
         // The adoption requested a start (the attempt watermark), but did not spawn. Retain the exact
         // local identity under this claim so the reaper can check the PID and group before clearing them.
         // This is not stop evidence. In particular it cannot release a live or remote writer.
-        const adopted = input.restartRecovery?.kind === "reattach_existing_runner" ? input.restartRecovery.process : null;
-        const lostAdoption = phase === "retryable_failure" && sourceFailureCode === "native_runner_process_exited"
-          && recoveryEvidence.recoveryMode === "exact_checkpoint_resume" && verifiedAdoptedRunnerExit(error);
-        if (lostAdoption && adopted && input.runnerExecutionTarget?.kind !== "remote"
+        const lostAdoption = phase === "retryable_failure" && adopted !== null
           && updatedRun.processPid === adopted.pid && updatedRun.processGroupId === adopted.processGroupId
           && updatedRun.processStartedAt?.toISOString() === adopted.startedAt
-          && (!updatedRun.processHostHash || updatedRun.processHostHash === currentProcessSpaceHash())) {
+          && (!updatedRun.processHostHash || updatedRun.processHostHash === currentProcessSpaceHash());
+        if (lostAdoption) {
           await appendHeartbeatRunEvent(tx as unknown as Db, { companyId, agentId, runId,
             eventType: PROCESS_IDENTITY_RECORDED, stream: "system", level: "info",
             message: "The adopted Runner exited. Verify its original process group before resuming.",
