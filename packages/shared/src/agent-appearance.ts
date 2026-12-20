@@ -42,14 +42,13 @@ export function legacyAgentAppearance(id: string): AgentAppearance {
 }
 export function resolveAgentAppearance(appearance: unknown, id = "agent"): AgentAppearance {
   const parsed = agentAppearanceSchema.safeParse(appearance);
-  const resolved = parsed.success ? parsed.data : legacyAgentAppearance(id);
-  // A server whose pack names a default set shows it for every cap-v1 record; an uploaded picture still wins where it can be shown.
-  const fallback = PACK_CHARACTER_SETS.defaultVersion;
-  return fallback && resolved.characterVersion === "cap-v1" ? { ...resolved, characterVersion: fallback } : resolved;
+  return parsed.success ? parsed.data : legacyAgentAppearance(id);
 }
+// A pack's default set is shown for cap-v1 on screen only: what is stored, compared or sent back keeps cap-v1.
+export const shownCharacterVersion = (version: string): string => version === "cap-v1" && PACK_CHARACTER_SETS.defaultVersion || version;
 export function agentAvatarUrl(appearance: AgentAppearance, size: AgentAvatarSize = 512, scale: 1 | 2 = 1, pose: CharacterState = "rest", muted = false, background: AgentAvatarBackground = "transparent", view: AgentAvatarView = "front"): string {
   if (appearance.customAvatarAssetId) return `/api/assets/${appearance.customAvatarAssetId}/content`;
-  return `/api/agent-avatars/${appearance.characterVersion}/${muted ? "muted-dream" : appearance.paletteId}/${pose}.png?size=${size}&scale=${scale}${background === "paperclip-dark" ? "&background=paperclip-dark" : ""}${view === "portrait" ? "&view=portrait" : ""}`;
+  return `/api/agent-avatars/${shownCharacterVersion(appearance.characterVersion)}/${muted ? "muted-dream" : appearance.paletteId}/${pose}.png?size=${size}&scale=${scale}${background === "paperclip-dark" ? "&background=paperclip-dark" : ""}${view === "portrait" ? "&view=portrait" : ""}`;
 }
 export function characterStateForAgent(status: string): CharacterState {
   if (status === "running") return "working";
