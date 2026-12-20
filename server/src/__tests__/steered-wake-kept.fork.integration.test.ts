@@ -13,10 +13,11 @@ import { materializeNativeInteractionResponses } from "../services/native-runtim
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  activityLog, agents, agentWakeupRequests, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
   issueComments, issues, issueThreadInteractions, nativeRunFinalizations,
 } from "@paperclipai/db";
-import { createWakeQueue } from "../modules/wake-queue/index.js";
+import { createWakeQueue, type WakeQueueDeps } from "../modules/wake-queue/index.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
 import { unansweredHandedInputs } from "../services/conversation-owed-input.js";
 import { prepareConversationTurn, settleConversationTurn } from "../services/agent-conversations.js";
 import { buildPaperclipWakePayload, mergeCoalescedContextSnapshot } from "../services/heartbeat/run-preparation.js";
@@ -36,6 +37,15 @@ const support = await getEmbeddedPostgresTestSupport();
     db = createDb(temporary.connectionString);
   }, 120_000);
   afterAll(async () => { await db?.$client.end({ timeout: 0 }); await temporary?.cleanup(); });
+
+  const chatRuns = (companyId: string, agentId: string, issueId: string) => and(
+    eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+  );
+  const resolveSessionBeforeForWakeup: WakeQueueDeps["resolveSessionBeforeForWakeup"] = async ({ companyId, agentId, taskKey }) => {
+    const [agent] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    return agent && taskKey ? createHeartbeatRunState(db).resolveSessionBeforeForWakeup(agent, taskKey) : null;
+  };
 
   /**
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
@@ -60,7 +70,9 @@ const support = await getEmbeddedPostgresTestSupport();
       invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: input.status === "running" ? null : at(120),
       contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: input.batch ? [alphaId, randomUUID()] : [alphaId], conversationSessionGeneration: issue!.conversationSessionGeneration },
       resultJson: {} });
-    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
+    const chat = and(eq(issues.companyId, companyId), eq(issues.conversationAgentId, agentId), eq(issues.id, issue!.id));
+    const sourceRun = and(chatRuns(companyId, agentId, issue!.id), eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId }).where(chat);
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: input.status === "running" ? "executing" : "committed" });
     if (input.duringTool) {
       const event = { companyId, runId, agentId };
@@ -85,7 +97,7 @@ const support = await getEmbeddedPostgresTestSupport();
         wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [kiwiId] } } }).returning();
     await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: { [kiwiId]: { status: "acknowledged", queueId: wake!.id, turnId: "turn-1",
       acknowledgedAt: ackAt.toISOString(), afterEventSeq: 91,
-      ...(input.duringTool && !input.noNote ? { combinedOpeningId: alphaId } : {}) } } } }).where(eq(heartbeatRuns.id, runId));
+      ...(input.duringTool && !input.noNote ? { combinedOpeningId: alphaId } : {}) } } } }).where(sourceRun);
     if (input.reply && input.reply !== "none") {
       const [reply] = await db.insert(issueComments).values({ companyId, issueId: issue!.id, authorType: "agent", authorAgentId: agentId, createdByRunId: runId,
         body: input.attribution === "progress" ? "Still working" : input.duringTool ? "ALPHA and KIWI" : "an answer", createdAt: input.reply === "after_ack" ? at(90) : at(45) }).returning();
@@ -108,14 +120,14 @@ const support = await getEmbeddedPostgresTestSupport();
         sourceEventId: shape === "wrong_source" ? `${runId}:other` : sourceEventId },
         ...(shape === "progress" ? { semanticToolReceipts: { r: { operationId: "report_progress", result: { commentId: reply!.id } } } } : {}) };
       await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(evidence)}::jsonb` })
-        .where(eq(heartbeatRuns.id, runId));
+        .where(sourceRun);
     }
     // The run ended 'waiting' on a card it made: the chat is parked, as the product leaves it.
-    if (input.waiting) await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, issue!.id));
+    if (input.waiting) await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(chat);
     const release = createWakeQueue(db, {
       resolveResponsibleUserId: async () => userId,
       getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-      resolveSessionBeforeForWakeup: async () => (await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issue!.id)))[0]?.sessionDisplayId ?? null,
+      resolveSessionBeforeForWakeup,
       wakeAdmissionHelpers: { filterZombieCoalesceTarget: async (_tx: unknown, run: unknown) => run as never,
         mergeCoalescedContextSnapshot, shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
       recovery: { escalateStrandedAssignedIssue: async () => undefined, escalateStrandedRecoveryIssueInPlace: async () => undefined },
@@ -124,19 +136,20 @@ const support = await getEmbeddedPostgresTestSupport();
     /** What owns this question now: its live wake or a run started for it. */
     const deliveries = async (id = kiwiId) => {
       const wakes = await db.select({ id: agentWakeupRequests.id, status: agentWakeupRequests.status }).from(agentWakeupRequests)
-        .where(and(eq(agentWakeupRequests.companyId, companyId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue!.id}`,
+        .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+          sql`${agentWakeupRequests.payload}->>'issueId' = ${issue!.id}`,
           sql`(${agentWakeupRequests.payload}->>'commentId' = ${id} or ${agentWakeupRequests.payload}->'_paperclipWakeContext'->'wakeCommentIds' ? ${id})`));
       const live = wakes.filter(row => ["queued", "deferred_issue_execution", "claimed"].includes(row.status));
-      const startedRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      const startedRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(chatRuns(companyId, agentId, issue!.id),
         sql`${heartbeatRuns.id} <> ${runId}`, sql`(${heartbeatRuns.contextSnapshot}->'wakeCommentIds' ? ${id} or ${heartbeatRuns.contextSnapshot}->>'wakeCommentId' = ${id})`));
       return { live: live.length, runs: startedRuns.length, all: wakes.length, wakeId: wake!.id };
     };
     /** The chat's own settlement of the turn (what the run's end does for the conversation state). */
     const settle = async () => {
       const [row] = await db.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, status: heartbeatRuns.status, contextSnapshot: heartbeatRuns.contextSnapshot })
-        .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        .from(heartbeatRuns).where(sourceRun);
       await settleConversationTurn(db, row!);
-      const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(eq(issues.id, issue!.id));
+      const [state] = await db.select({ status: issues.status, conversationState: issues.conversationState }).from(issues).where(chat);
       return state!;
     };
     return { end, release, deliveries, settle, alphaId, kiwiId, runId, companyId, issueId: issue!.id, agentId, userId, wakeId: wake!.id };
@@ -146,7 +159,10 @@ const support = await getEmbeddedPostgresTestSupport();
   // revision and edit record the route saves together. Use the route once ALPHA is at the front.
   async function reviseOpening(f: { companyId: string; issueId: string; alphaId: string; userId: string }, at = new Date()) {
     await db.transaction(async tx => {
-      await tx.update(issueComments).set({ body: "ALPHA revised", updatedAt: at }).where(eq(issueComments.id, f.alphaId));
+      await tx.update(issueComments).set({ body: "ALPHA revised", updatedAt: at }).where(and(
+        eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId),
+        eq(issueComments.authorUserId, f.userId), eq(issueComments.id, f.alphaId),
+      ));
       await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.userId, createdAt: at,
         action: "issue.queued_comment_edited", entityType: "issue", entityId: f.issueId, details: { commentId: f.alphaId } });
     });
@@ -164,16 +180,17 @@ const support = await getEmbeddedPostgresTestSupport();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
     await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
-    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    await db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc" }, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
     await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", invocationSource: "on_demand", startedAt: new Date() });
     // ALPHA opened the run. Its card was asked before KIWI entered the same turn.
+    const inChat = chatRuns(companyId, agentId, issueId);
     const card = randomUUID();
     await db.insert(issueThreadInteractions).values({ id: card, companyId, issueId, sourceRunId: runId, createdByAgentId: agentId,
       sourceCommentId: alphaId, idempotencyKey: "season", kind: "ask_user_questions", status: "pending", continuationPolicy: "wake_assignee",
       payload: { version: 1, questions: [{ id: "season", prompt: "Which season?", selectionMode: "single", options: [{ id: "spring", label: "Spring" }] }] } });
     await db.update(heartbeatRuns).set({ resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify({ semanticToolReceipts: {
       season: { operationId: "request_human_input", callId: "ask", result: { interaction: { id: card } } },
-    } })}::jsonb` }).where(eq(heartbeatRuns.id, runId));
+    } })}::jsonb` }).where(and(inChat, eq(heartbeatRuns.id, runId)));
     await db.insert(heartbeatRunEvents).values([
       { companyId, runId, agentId, seq: 4, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: "ask", payload: { kind: "dynamicToolCall" } } } },
       { companyId, runId, agentId, seq: 92, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${kiwiId}`, payload: { kind: "userMessage" } } } },
@@ -206,12 +223,13 @@ const support = await getEmbeddedPostgresTestSupport();
     }
     await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
     if (beforeAnswer) {
-      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(inChat, eq(heartbeatRuns.id, runId)));
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(and(eq(nativeRunFinalizations.companyId, companyId),
+        eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, runId)));
       await f.settle();
     }
     await f.end();
-    const queued = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+    const queued = () => db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued")));
     const presented: string[] = [];
     const openingBodies: unknown[] = [];
     const edit = async () => {
@@ -235,7 +253,7 @@ const support = await getEmbeddedPostgresTestSupport();
         await edit();
       }
       const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
-        .where(eq(heartbeatRuns.id, run.id)).returning();
+        .where(and(inChat, eq(heartbeatRuns.id, run.id))).returning();
       await prepareConversationTurn(db, started!);
       const wake = await buildPaperclipWakePayload({ db, companyId, agentId, runId: run.id, contextSnapshot: { ...run.contextSnapshot, conversationMode: true } });
       if (!wake) throw new Error("missing promoted wake");
@@ -247,13 +265,14 @@ const support = await getEmbeddedPostgresTestSupport();
         if (reply === "edit during answer") await reviseOpening(f);
         if (reply === "metadata only") await db.update(issueComments).set({
           chatDeliveryIntent: { mode: "interrupt", state: "pending", runId: run.id, revision: randomUUID() }, updatedAt: new Date(),
-        }).where(eq(issueComments.id, alphaId));
+        }).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+          eq(issueComments.authorUserId, userId), eq(issueComments.id, alphaId)));
         expect(wake.commentIds).toEqual(fresh ? [alphaId] : []);
         if (reply === "refused" || reply === "stopped") {
           const [notice] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
             createdByRunId: run.id, body: reply === "refused" ? "The model refused the request." : "Stopped." }).returning();
           await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "semantic_result_summary", commentId: notice!.id } } })
-            .where(eq(heartbeatRuns.id, run.id));
+            .where(and(inChat, eq(heartbeatRuns.id, run.id)));
         } else if (reply !== "no reply" && reply !== "failed") {
           const sourceEventId = `${run.id}:final`;
           const [saved] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
@@ -262,11 +281,11 @@ const support = await getEmbeddedPostgresTestSupport();
             payload: { prpEvent: { turnId: "turn-2", itemId: "turn-2:final", payload: { kind: "agentMessage", channel: "final", text: saved!.body,
               answers: reply === "opening" || reply === "edit before named answer" ? [alphaId] : reply === "steer only" ? [kiwiId] : [] } } } });
           await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
-            .where(eq(heartbeatRuns.id, run.id));
+            .where(and(inChat, eq(heartbeatRuns.id, run.id)));
         }
       }
       const status = !question ? "succeeded" : reply === "stopped" ? "cancelled" : ["failed", "refused"].includes(reply) ? "failed" : "succeeded";
-      await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(and(inChat, eq(heartbeatRuns.id, run.id)));
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: run.id, phase: "committed" }).onConflictDoNothing();
       await f.release({ companyId, runId: run.id, now: new Date(), suppressImmediateRecovery: true });
     }
@@ -280,7 +299,10 @@ const support = await getEmbeddedPostgresTestSupport();
   it.each(["both", "opening only", "before reset", "anonymous", "both before edit"])("a typed close survives when earlier question replies addressed %s", async paid => {
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId, end, wakeId } = await ended({ status: "succeeded" });
     const generation = paid === "before reset" ? 2 : 1;
-    await db.update(issues).set({ conversationSessionGeneration: generation }).where(eq(issues.id, issueId));
+    const inChat = chatRuns(companyId, agentId, issueId);
+    await db.update(issues).set({ conversationSessionGeneration: generation }).where(and(
+      eq(issues.companyId, companyId), eq(issues.conversationAgentId, agentId), eq(issues.id, issueId),
+    ));
     const question = { companyId, issueId, sourceRunId: runId, createdByAgentId: agentId, kind: "ask_user_questions" as const,
       payload: { version: 1 as const, questions: [{ id: "q", prompt: "Season?", selectionMode: "single" as const, options: [{ id: "s", label: "Spring" }] }] } };
     // A closed card can restore several messages that each had their own earlier answered question.
@@ -294,7 +316,7 @@ const support = await getEmbeddedPostgresTestSupport();
       await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: answerId, seq: 300, eventType: "item.completed", sourceEventId,
         payload: { prpEvent: { turnId: "reply", itemId: "reply:final", payload: { kind: "agentMessage", channel: "final", text: saved!.body, answers: paid === "anonymous" ? [] : [id] } } } });
       await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
-        .where(eq(heartbeatRuns.id, answerId));
+        .where(and(inChat, eq(heartbeatRuns.id, answerId)));
     }
     if (paid === "both before edit") await reviseOpening({ companyId, issueId, alphaId, userId });
     const close = randomUUID();
@@ -304,11 +326,14 @@ const support = await getEmbeddedPostgresTestSupport();
       sourceCommentId: kiwiId, conversationSessionGeneration: generation, wakeReason: "issue_commented", commentId: kiwiId, wakeCommentId: kiwiId, wakeCommentIds: [alphaId, kiwiId] };
     await db.update(agentWakeupRequests).set({ status: "deferred_issue_execution", finishedAt: null,
       payload: { issueId, commentId: kiwiId, mutation: "interaction", interactionId: close, interactionKind: "ask_user_questions", interactionStatus: "cancelled",
-        restoredFromCard: close, steeredWakeReleasedFromRun: runId, _paperclipWakeContext: context } }).where(eq(agentWakeupRequests.id, wakeId));
+        restoredFromCard: close, steeredWakeReleasedFromRun: runId, _paperclipWakeContext: context } }).where(and(
+        eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`, eq(agentWakeupRequests.id, wakeId),
+      ));
     await db.update(heartbeatRuns).set({ resultJson: { steeredWakeReleases: { [alphaId]: { wakeId }, [kiwiId]: { wakeId } } },
-      contextSnapshot: { issueId, conversationSessionGeneration: generation } }).where(eq(heartbeatRuns.id, runId));
+      contextSnapshot: { issueId, conversationSessionGeneration: generation } }).where(and(inChat, eq(heartbeatRuns.id, runId)));
     await end();
-    const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
+    const queued = await db.select().from(heartbeatRuns).where(and(inChat, eq(heartbeatRuns.status, "queued")));
     expect(queued).toHaveLength(1);
     const next = queued[0]!;
     expect(next.wakeupRequestId).toBe(wakeId);
