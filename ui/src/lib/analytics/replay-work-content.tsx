@@ -12,10 +12,8 @@
 
 import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { catalogSummary } from "../catalog-summary";
 import {
-  APP_DEFINITIONS,
-  APP_STORE_HIDDEN_SLUGS,
-  CONNECTABLE_APP_SLUGS,
   aiConnectionRouterPluginKey,
   aiConnectionRouterSlug,
   aiProviderPluginSlug,
@@ -59,6 +57,10 @@ export {
   PLUGIN_REPLAY_WORK_CONTENT_ENABLED_VALUE,
   type ReplayConnectionInput,
 };
+
+const APP_DEFINITIONS = catalogSummary.definitions;
+const APP_STORE_HIDDEN_SLUGS = new Set(catalogSummary.hidden);
+const CONNECTABLE_APP_SLUGS = new Set(catalogSummary.connectable);
 
 /** Google (Gmail, Drive, Calendar, Docs, ...) and Slack, by slug, name or server URL. */
 const CONNECTED_ACCOUNT_PATTERN = /google|gmail|slack/i;

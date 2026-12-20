@@ -17,7 +17,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
-import { AiProviderSetup } from "./AiProviderSetup";
+import { AiProviderSetup } from "@/features/connections/DeferredConnectionSetup";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiConnectionLegacyNotice } from "./AiConnectionManagement";
 import { aiConnectionDisplayLabel, isAiConnectionCompatibleForSelection } from "./model";
