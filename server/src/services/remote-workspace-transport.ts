@@ -6,6 +6,9 @@ import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/executio
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/ssh";
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
+import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
+import { findTransientEnvironmentRpcUnavailableError } from "./environment-provider-unavailable-error.js";
+import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
 import { removeTaskDirectoryTree } from "./isolated-task-directory-snapshot.js";
@@ -178,7 +181,17 @@ export class RemoteWorkspaceOperationError extends Error {
 }
 
 /** Keep the setup decision, not a checkout path, original error chain or Git output. */
-export function pendingRepositoryCause(error: unknown): RemoteWorkspaceOperationError | undefined {
+export function pendingRepositoryCause(error: unknown): Error | undefined {
+  // Preserve the distinction run completion makes between a pre-send refusal
+  // and a transient RPC response. Never carry the worker's message or payload.
+  if (findPluginWorkerUnavailableError(error)) {
+    return new PluginWorkerUnavailableError({ pluginId: "environment", workerStatus: null, message: "Plugin worker unavailable" });
+  }
+  const status = findTransientEnvironmentRpcUnavailableError(error)?.httpStatus;
+  if (status != null) {
+    return new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+      message: "Environment provider temporarily unavailable", data: { httpStatus: status } });
+  }
   const reason = isRemoteWorkspaceGitAuthFailedError(error) ? "git=auth_failed"
     : isRemoteWorkspaceSandboxDiskFullError(error) ? "disk=full"
     : isRemoteWorkspaceGitNetworkFailedError(error) ? "git=network" : null;
