@@ -132,7 +132,7 @@ function normalizeRelativeFilePath(candidatePath: string): string {
  * Returns the normalized entry file. A hire runs it before the agent row exists.
  */
 export function assertManagedBundleInput(files: Record<string, string>, entryFile?: string): string {
-  const entry = entryFile ? normalizeRelativeFilePath(entryFile) : ENTRY_FILE_DEFAULT;
+  const entry = entryFile ? agentFilePath(entryFile) : ENTRY_FILE_DEFAULT;
   for (const [relativePath, content] of Object.entries(files)) {
     instructionBytes(content);
     agentFilePath(relativePath);
