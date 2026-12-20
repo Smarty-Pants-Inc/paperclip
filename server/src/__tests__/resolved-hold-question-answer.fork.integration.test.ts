@@ -55,7 +55,7 @@ describe("a person's answer behind a recovery hold", () => {
   }
 
   const cases = ["resolved", "decision", "no hold", "comment", "Stop", "turn Stop", "wrong actor", "unassigned", "closed", "already delivered",
-    "intervening Stop", "review Stop", "dependency only", "board reblock", "board descriptor"];
+    "intervening Stop", "review Stop", "other task Stop", "dependency only", "board reblock", "board descriptor"];
   it.each(cases)("preserves the saved input: %s", async scenario => {
     const { companyId, issue, source, agent, actorId } = await ctx.fixture();
     const { db, heartbeat } = ctx;
@@ -103,7 +103,7 @@ describe("a person's answer behind a recovery hold", () => {
     const wakes = () => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       card ? eq(agentWakeupRequests.idempotencyKey, `question-response:${card.id}`) : undefined));
     const runs = () => db.select({ id: heartbeatRuns.id, wake: heartbeatRuns.wakeupRequestId, context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId), ne(heartbeatRuns.id, runId)));
     const [saved] = await wakes();
     const pass = () => heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: saved.id, onError: e => { throw e; } });
     if (hold) {
@@ -145,6 +145,14 @@ describe("a person's answer behind a recovery hold", () => {
       }
       if (!dependency && scenario !== "closed" && scenario !== "decision") await db.update(issues)
         .set({ status: scenario === "review Stop" ? "in_review" : "in_progress" }).where(eq(issues.id, issueId));
+      if (scenario === "other task Stop") {
+        const [other] = await db.insert(issues).values({ companyId, title: "Other report", status: "in_progress", assigneeAgentId: agentId }).returning();
+        const otherRun = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_assigned",
+          requestedByActorType: "user", requestedByActorId: actorId, payload: { issueId: other.id }, contextSnapshot: { issueId: other.id } });
+        expect(await heartbeat.cancelRun(otherRun!.id, "Cancelled by a user", {
+          resultJson: { cancelledByActorType: "user", cancelledByUserId: actorId },
+        })).toMatchObject({ status: "cancelled" });
+      }
       if (stopFirst) {
         await pass();
         const first = await runs();
@@ -163,7 +171,7 @@ describe("a person's answer behind a recovery hold", () => {
     const before = await runs();
     await Promise.all([pass(), pass()]);
     await pass();
-    if (!["resolved", "decision", "no hold", "comment", "dependency only"].includes(scenario)) {
+    if (!["resolved", "decision", "no hold", "comment", "dependency only", "other task Stop"].includes(scenario)) {
       if (scenario === "board descriptor") expect(await issueService(db).getById(issueId)).toMatchObject({
         status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for sign-off." },
       });

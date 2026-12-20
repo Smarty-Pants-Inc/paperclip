@@ -65,6 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
+import { boundRunIssueIdSql } from "../run-task-binding.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canonicalExecutionUuid } from "../execution-identity.js";
 import { agentBlockingQuestionState } from "../blocked-question-answer.js";
@@ -216,7 +217,7 @@ import {
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
 } from "../issue-dependency-wakeups.js";
-import { isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
+import { hasCurrentDependencyBlock, isLastBlockerRemoval, removalForRun, removalOwnsDependencyWake, removalStillCurrent, settleRemovalReadiness } from "../last-blocker-removal.fork.js";
 import { resumeIfPauseAlreadyReleased } from "../issue-tree-resume.js";
 import {
   ISSUE_PAUSED_ERROR_CODE,
@@ -2863,17 +2864,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     const wait = parseObject(wake.payload?.executionWait);
     const holdId = readNonEmptyString(wait.recoveryActionId);
     if (wait.reason !== "execution_recovery" || !holdId || !isUuidLike(holdId)) return false;
-    const [source] = await tx.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
+    const stopFields = { status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt,
       resultJson: sql<Record<string, unknown>>`jsonb_build_object('cancellation', ${heartbeatRuns.resultJson}->'cancellation',
-        'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+        'personStop', ${heartbeatRuns.resultJson}->'personStop')` };
+    const [source] = await tx.select(stopFields).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, wake.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)),
     )).where(and(eq(issueRecoveryActions.companyId, wake.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.id, holdId), eq(issueRecoveryActions.status, "resolved"))).for("share");
-    if (!source?.finishedAt || (recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!)) return false;
-    const stop = personStopOutcome(source.resultJson);
-    const pressed = readNonEmptyString(parseObject(source.resultJson.personStop).requestedAt);
-    if (stop && (!pressed || !(wake.requestedAt.getTime() > Date.parse(pressed)))) return false;
+    if (!source?.finishedAt) return false;
+    // An earlier saved comment may have resumed and been stopped while this
+    // answer was still waiting. A later run cannot erase that Stop.
+    const intervening = await tx.select(stopFields).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId),
+      eq(boundRunIssueIdSql(), issueId), gte(heartbeatRuns.finishedAt, wake.requestedAt),
+      sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
+    ));
+    for (const run of [source, ...intervening]) {
+      if (recordedUserStop(run) && wake.requestedAt <= userStopBoundaryAt(run)!) return false;
+      if (!personStopOutcome(run.resultJson)) continue;
+      const pressed = readNonEmptyString(parseObject(run.resultJson.personStop).requestedAt);
+      if (!pressed || !(wake.requestedAt.getTime() > Date.parse(pressed))) return false;
+    }
     const answer = await readQueuedInteractionResponse(tx, wake.companyId, issueId, wake.payload);
     return answer?.source.interactionKind === "ask_user_questions" && answer.comment.authorUserId === wake.requestedByActorId;
   }
@@ -5675,8 +5687,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // would cancel a run queued against a different or newer block.
           if (heldAnswerId && issue.status !== "in_progress" && issue.status !== "in_review") {
             const eligible = issue.status === "blocked"
-              ? blockedInteractionWake || await agentBlockingQuestionState(tx, { companyId: issue.companyId,
-                issueId: issue.id, agentId, context: enrichedContextSnapshot })
+              ? await agentBlockingQuestionState(tx, { companyId: issue.companyId,
+                issueId: issue.id, agentId, context: enrichedContextSnapshot }) ||
+                (blockedInteractionWake && await hasCurrentDependencyBlock(tx as unknown as Db, issue.companyId, issue.id))
               : issue.status === "todo" && await isUnstartedTaskQuestionAnswer(tx as unknown as Db, {
                 companyId: issue.companyId, issueId: issue.id, interactionId: enrichedContextSnapshot.interactionId });
             if (!eligible) return { kind: "deferred" as const };

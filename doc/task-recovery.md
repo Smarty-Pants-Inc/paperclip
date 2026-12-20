@@ -104,9 +104,11 @@ an audit event and retains the failed run and original skipped receipts.
 
 A person's answer to a question can wait behind a recovery hold without a
 separate comment. After that hold resolves, the queue checks the saved answer,
-its author, the current assignee and any Stop before it promotes the original
-`question-response` receipt. It does not create a second request. The normal
-task and dispatch rules still apply.
+its author and the current assignee before promoting the original
+`question-response` receipt. A Stop on an earlier message's run also holds
+an answer saved before that Stop. Open prerequisites allow a bounded answer
+only while the dependency block or the block awaiting that answer is current.
+A newer board block keeps the answer saved. Dispatch rules do not change.
 
 Several retained recovery holds can describe the same failed execution. A
 historical hold without a system recovery record uses the current exact Retry's
