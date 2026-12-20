@@ -8,7 +8,9 @@ import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
   agentTaskSessions, issueComments, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, statusDecisions } from "@paperclipai/db";
-import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
+import { createFreshIssueRunAdmission } from "../modules/wake-queue/application/fresh-issue-run.js";
+import { createFreshIssueRunStore } from "../modules/wake-queue/adapters/postgres.js";
+import { deliverReconciledExecutions, markExecutionReconciliation, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { firstPiCrashSession } from "../services/native-runtime/native-terminal-hold.js";
 import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
@@ -899,6 +901,60 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
           .toMatchObject({ kind: "person_owned" });
       }
       expect.soft((await runs()).filter(r => r.id !== runId && r.id !== cap?.id).map(r => r.status)).toEqual([]);
+      expect.soft((await wakes()).filter(w => w.runId !== cap?.id && w.runId !== runId).map(w => w.reason)).toEqual([]);
+      expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
+        status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+    });
+
+  it.each(["workspace delivery", "workspace admission", "fresh insert", "operator", "reserved"])(
+    "cap predecessor decides a successor without a fresh marker: %s", async route => {
+      const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(route);
+      await release(runId);
+      const allowed = route === "operator" || route === "reserved";
+      if (cap) {
+        expect(await due()).toMatchObject({ outcome: "promoted" });
+        await db.update(heartbeatRuns).set({ status: "failed", runtimeMode: "native", nativeIssueId: issueId,
+          nativePhase: "terminal_failure", startedAt: new Date(), finishedAt: new Date(), responsibleUserId: userId,
+          errorCode: "native_restart_recovery_blocked", resultJson: route === "reserved" ? { firstTurnDispatchCommitted: true } : {} })
+          .where(eq(heartbeatRuns.id, cap.id));
+        await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
+        await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+        const decision = { runId: cap.id, providerStopped: true, actionOutcome: "completed", outcomeEvidence: "The source was stopped." } as const;
+        const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+          cause: "native_continuation_requires_reconciliation", fingerprint: cap.id, status: "resolved", outcome: "restored",
+          ownerType: "system", returnOwnerAgentId: worker, nextAction: "Continue", evidence: route === "operator" ? { runId: cap.id } : {
+            runId: cap.id, continuationDelivery: "pending", executionReconciliation: { ...decision,
+              actorId: "workspace-recovery", recordedAt: new Date().toISOString() } } }).returning();
+        if (route === "operator") await markExecutionReconciliation(db, hold!, decision, userId);
+        const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+        const payload = { issueId, recoveryActionId: hold!.id };
+        const reason = "issue_recovery_action_restored", idempotencyKey = `execution-reconciliation:${hold!.id}`;
+        const contextSnapshot = { ...payload, taskId: issueId, wakeReason: reason, source: "execution.reconciled",
+          previousRunId: cap.id, retryOfRunId: cap.id, forceFreshSession: true };
+        if (route === "fresh insert") await db.transaction(async tx => {
+          await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+          const admit = createFreshIssueRunAdmission(createFreshIssueRunStore(tx, companyId));
+          expect.soft(await admit({ receipt: { agentId: worker, source: "automation", triggerDetail: "system", reason, payload,
+            requestedByActorType: "system", requestedByActorId: "execution-recovery", idempotencyKey }, contextSnapshot,
+            issue: { id: issueId, assigneeAgentId: worker, isConversation: false }, ownsReconstructionContinuation: false,
+            retryOfRunId: null, reconciledSourceRunId: cap.id, reconciledRestoreRetryCount: null, explicitContinuationRunId: null,
+            continuationAttempt: 0, resolveResponsibleUserId: async () => userId, resolveSessionIdBefore: async () => null,
+            recordContinuationDelivery: async () => {} })).toBeUndefined();
+        });
+        else if (route === "workspace admission") await heartbeat.wakeup(worker, { source: "automation", triggerDetail: "system",
+          reason, payload, contextSnapshot, idempotencyKey, requestedByActorType: "system", requestedByActorId: "execution-recovery" });
+        else {
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+          expect.soft((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id)))[0]!
+            .evidence.continuationDelivery).toBe(allowed ? "delivered" : "invalidated");
+        }
+      }
+      const successors = (await runs()).filter(r => r.id !== runId && r.id !== cap?.id);
+      if (allowed) {
+        expect(successors).toMatchObject([{ retryOfRunId: cap.id, contextSnapshot: { wakeReason: "issue_recovery_action_restored" } }]);
+        return;
+      }
+      expect.soft(successors.map(r => r.status)).toEqual([]);
       expect.soft((await wakes()).filter(w => w.runId !== cap?.id && w.runId !== runId).map(w => w.reason)).toEqual([]);
       expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
