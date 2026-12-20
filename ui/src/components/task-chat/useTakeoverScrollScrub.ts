@@ -552,16 +552,19 @@ export function useTakeoverScrollScrub({
       touchTarget = null;
     };
 
-    // The first resize notification runs after layout and before paint. Capture
-    // the reader's position before updating the spacer or folding the card.
+    // The first resize notification runs after layout and before paint.
     let firstMeasure = true;
     const measureDock = () => {
       // A hidden conversation is parked at the top, not at a reader's place.
       const restore = firstMeasure && !scroller.closest("[inert]");
       firstMeasure = false;
-      const distance = restore ? distanceToBottom() : 0;
+      // A replacement briefly has only the collapsed dock's padding. Restore
+      // the resting spacer before deciding whether the new card stays folded.
+      const legacyDistance = restore && !uiRefresh ? distanceToBottom() : 0;
       if (restore) lastScrollTop = scroller.scrollTop;
       measureResting();
+      if (!restore) return;
+      const distance = uiRefresh ? distanceToBottom() : legacyDistance;
       if (distance > 48) syncFromScroll(0, true, distance);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
