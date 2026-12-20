@@ -514,4 +514,86 @@ type Answer = { status: number; body: any };
     const linkKeyBody = linkKeys.status === 200 ? await linkKeys.json() : { keys: [] };
     expect(linkKeyBody.keys.map((key: any) => key.kty)).toEqual(["EC"]);
   }, 60_000);
+  /** A made-up person with a primary agent in Acorn on server one and in Bluebird on server two, linked both ways. */
+  async function linkedPerson(name: string, companyOne = ids.acorn, labelOne = "Acorn") {
+    const p1 = randomUUID(), p2 = randomUUID(), a1 = randomUUID(), a2 = randomUUID();
+    await person(one.db, p1);
+    await member(one.db, companyOne, p1);
+    await agent(one.db, companyOne, a1, `${name}'s agent`);
+    await primary(one.db, companyOne, p1, a1);
+    await person(two.db, p2);
+    await member(two.db, ids.bluebird, p2);
+    await agent(two.db, ids.bluebird, a2, `${name}'s agent in Bluebird`);
+    await primary(two.db, ids.bluebird, p2, a2);
+    const first = await make(one, ids.admin1, companyOne, { userId: p1, peer: { server: two.base, companyId: ids.bluebird, userId: p2, companyName: "Bluebird" }, checkedAt: checked });
+    const second = await make(two, ids.admin2, ids.bluebird, { userId: p2, peer: { server: one.base, companyId: companyOne, userId: p1, companyName: labelOne }, checkedAt: checked });
+    expect([first.status, second.status, second.body?.link?.state]).toEqual([201, 201, "open"]);
+    return { one: p1, two: p2 };
+  }
+
+  it("saving a switch at the value it already has changes nothing: no generation moves, no hello and no audit row", async () => {
+    const gus = await linkedPerson("Gus");
+    const snapshot = async () => {
+      const h1 = await halfOf(one, ids.admin1, ids.acorn, gus.one);
+      const h2 = await halfOf(two, ids.admin2, ids.bluebird, gus.two);
+      const a1 = await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${h1.id}&limit=500`, asSession(ids.admin1));
+      const a2 = await call(two, "GET", `${links(ids.bluebird)}/audit?linkId=${h2.id}&limit=500`, asSession(ids.admin2));
+      return {
+        one: [h1.state, h1.stopGeneration, h1.peerGeneration], two: [h2.state, h2.stopGeneration, h2.peerGeneration],
+        audit: [a1.body.events.length, a2.body.events.length],
+      };
+    };
+    const before = await snapshot();
+    expect([before.one[0], before.two[0]]).toEqual(["open", "open"]);
+    // Each switch saved again at the value it has now, on both servers.
+    for (const [server, admin, companyId] of [[one, ids.admin1, ids.acorn], [two, ids.admin2, ids.bluebird]] as const) {
+      // Both companies' setting is on here: the earlier cases turned Acorn's back on and never changed Bluebird's.
+      const setting = await call(server, "PUT", `/api/companies/${companyId}/primary-agents-cross-company`, asSession(admin), { enabled: true });
+      const general = await call(server, "GET", "/api/instance/settings/general", asSession(admin));
+      const killSwitch = await setGeneral(server, admin, { primaryAgentLinksStopped: general.body.primaryAgentLinksStopped === true });
+      const experimental = await call(server, "GET", "/api/instance/settings/experimental", asSession(admin));
+      const guard = await setGuard(server, admin, experimental.body.enablePrimaryAgentLinks === true);
+      expect([setting.status, setting.body?.primaryAgentsCrossCompanyEnabled, killSwitch.status, guard.status]).toEqual([200, true, 200, 200]);
+    }
+    expect(await snapshot()).toEqual(before);
+  }, 120_000);
+
+  it("restoring a person's company access advances the generation of their halves and keeps their end", async () => {
+    const hal = await linkedPerson("Hal");
+    const access = (companyIds: string[]) => call(one, "PUT", `/api/admin/users/${hal.one}/company-access`, asSession(ids.admin1), { companyIds });
+    expect((await access([])).status).toBe(200);
+    const ended = await halfOf(one, ids.admin1, ids.acorn, hal.one);
+    expect(brief(ended)).toMatchObject({ state: "stopped", stoppedBy: "membership_ended" });
+    expect((await access([ids.acorn])).status).toBe(200);
+    const restored = await halfOf(one, ids.admin1, ids.acorn, hal.one);
+    expect([restored.stopGeneration, restored.state, restored.stoppedBy]).toEqual([ended.stopGeneration + 1, "stopped", "membership_ended"]);
+  }, 120_000);
+
+  it("a half is reached only within its own company: another company's routes answer 404 for its id", async () => {
+    const ada = await halfOf(one, ids.admin1, ids.acorn, ids.ada);
+    const adminStop = await call(one, "POST", `${links(ids.aspen)}/${ada.id}/admin-stop`, asSession(ids.admin1), {});
+    const personStop = await call(one, "POST", `${links(ids.aspen)}/me/${ada.id}/stop`, asSession(ids.ada), {});
+    const audit = await call(one, "GET", `${links(ids.aspen)}/audit?linkId=${ada.id}`, asSession(ids.admin1));
+    expect([adminStop.status, personStop.status, audit.status, audit.body.events.length]).toEqual([404, 404, 200, 0]);
+    expect((await halfOf(one, ids.admin1, ids.acorn, ids.ada)).stopGeneration).toBe(ada.stopGeneration);
+  }, 60_000);
+
+  it("turning a switch back on says hello to at most one batch at once, and later passes confirm every half", async () => {
+    const cedar = randomUUID();
+    await one.db.insert(companies).values({ id: cedar, name: "Cedar", issuePrefix: `CD${cedar.slice(0, 4).toUpperCase()}` });
+    // More halves than one batch of ten.
+    const count = 12;
+    for (let index = 0; index < count; index += 1) await linkedPerson(`Person ${index}`, cedar, "Cedar");
+    const confirmed = async () => (await call(one, "GET", links(cedar), asSession(ids.admin1))).body.links
+      .filter((link: any) => link.pairConfirmed).length;
+    const setting = (enabled: boolean) => call(one, "PUT", `/api/companies/${cedar}/primary-agents-cross-company`, asSession(ids.admin1), { enabled });
+    expect(await confirmed()).toBe(count);
+    expect((await setting(false)).status).toBe(200);
+    expect(await confirmed()).toBe(0);
+    expect((await setting(true)).status).toBe(200);
+    // Inside the request: one batch, no more.
+    expect(await confirmed()).toBe(10);
+    // Later passes carry on with the rest.
+    await vi.waitFor(async () => expect(await confirmed()).toBe(count), { timeout: 30_000, interval: 250 });
+  }, 240_000);
 });
