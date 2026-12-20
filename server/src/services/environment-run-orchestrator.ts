@@ -33,6 +33,7 @@ import { findReusableSandboxResumeError } from "./reusable-sandbox-resume-error.
 import { findPluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "./plugin-runner-task-cleanup-pending-error.js";
 import { ConfigurationIncompleteFailure } from "./configuration-incomplete.js";
+import { EnvironmentSecretUnavailableError } from "./environment-config.js";
 import { SSH_WORKSPACE_PATH_UNAVAILABLE, SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import { newTaskHostRunHarness } from "./native-runtime/native-warm-capability.js";
 import type {
@@ -409,6 +410,20 @@ export function environmentRunOrchestrator(
       return await environmentRuntime.acquireRunLease({ ...input, assertCompanyBinding: true });
     } catch (err) {
       if (err instanceof SshWorkspacePathUnavailableError) throw sshWorkspacePathConfigurationFailure(input, err);
+      if (err instanceof EnvironmentSecretUnavailableError && err.environmentId === input.environment.id) {
+        const { environmentId, secretName, configPath, secretErrorCode } = err;
+        const { name: environmentName, driver: environmentDriver } = input.environment;
+        throw new ConfigurationIncompleteFailure(
+          `Environment "${environmentName}" cannot read secret "${secretName}" (${configPath}). ` +
+          "Restore the secret or select another one in the environment settings.",
+          { configurationIncomplete: {
+            reason: "environment_secret_unavailable", companyId: input.companyId, agentId: input.agentId, issueId: input.issueId,
+            environmentId, environmentName, environmentDriver, secretName, configPath, secretErrorCode,
+            fingerprint: `environment_secret:${environmentId}:${configPath}:${secretErrorCode}`,
+            actionUrl: `/company/settings/instance/environments/${environmentId}/edit`,
+          } },
+        );
+      }
       // Lease acquisition precedes any provider work, so a failure without a
       // definite non-transient status (HTTP 5xx/429, errno, acquisition
       // deadline, unfinished creation, database error) is retried by the setup

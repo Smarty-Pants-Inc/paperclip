@@ -1,7 +1,8 @@
 import { z } from "zod";
 import { tailscaleConnectionService } from "./connectors/tailscale/connections.js";
 import { randomUUID } from "node:crypto";
-import type { Db } from "@paperclipai/db";
+import { and, eq, isNull } from "drizzle-orm";
+import { companySecretBindings, companySecrets, type Db } from "@paperclipai/db";
 import type {
   Environment,
   EnvironmentDriver,
@@ -14,7 +15,7 @@ import type {
   SecretVersionSelector,
   SshEnvironmentConfig,
 } from "@paperclipai/shared";
-import { unprocessable } from "../errors.js";
+import { HttpError, unprocessable } from "../errors.js";
 import { parseObject } from "../adapters/utils.js";
 import { secretService } from "./secrets.js";
 import {
@@ -320,6 +321,35 @@ async function persistConfigSecretRefs(input: {
   return nextConfig;
 }
 
+/** Only the verified display name and field cross the lease boundary. */
+export class EnvironmentSecretUnavailableError extends HttpError {
+  constructor(status: number, readonly environmentId: string, readonly configPath: string,
+    readonly secretName: string, readonly secretErrorCode: string) {
+    super(status, "The saved environment secret is unavailable.", { code: secretErrorCode });
+  }
+}
+
+async function reportUnavailableSecret(db: Db, error: unknown, companyId: string, secretId: string,
+  environmentId: string, configPath: string, runId: string | null | undefined): Promise<never> {
+  if (!runId || !(error instanceof HttpError)) throw error;
+  const code = parseObject(error.details).code;
+  if (code !== "secret_deleted" && code !== "secret_inactive" && code !== "version_missing" && code !== "version_inactive") {
+    throw error;
+  }
+  // An inactive secret can fail before the secret service checks the binding.
+  // A reference in the config alone is not permission to disclose its name.
+  const [bound] = await db.select({ name: companySecrets.name }).from(companySecretBindings)
+    .innerJoin(companySecrets, and(eq(companySecrets.id, companySecretBindings.secretId),
+      eq(companySecrets.companyId, companySecretBindings.companyId)))
+    .where(and(eq(companySecretBindings.companyId, companyId), eq(companySecretBindings.secretId, secretId),
+      eq(companySecretBindings.targetType, "environment"), eq(companySecretBindings.targetId, environmentId),
+      eq(companySecretBindings.configPath, configPath), eq(companySecrets.scope, "company"), isNull(companySecrets.systemPurpose)))
+    // A failed diagnostic lookup must not replace the safe error with SQL and its parameters.
+    .catch(() => { throw error; });
+  if (!bound) throw error;
+  throw new EnvironmentSecretUnavailableError(error.status, environmentId, configPath, bound.name, code);
+}
+
 async function resolveConfigSecretRefsForRuntime(input: {
   db: Db;
   companyId: string;
@@ -356,7 +386,8 @@ async function resolveConfigSecretRefsForRuntime(input: {
         issueId: input.context.issueId ?? null,
         heartbeatRunId: input.context.heartbeatRunId ?? null,
         configPath: path,
-      }),
+      }).catch(error => reportUnavailableSecret(input.db, error, input.companyId, trimmed,
+        input.context.consumerId, path, input.context.heartbeatRunId)),
     );
   }
   return nextConfig;
@@ -766,8 +797,10 @@ export async function resolveEnvironmentDriverConfigForRuntime(
     };
     if (config.privateKeySecretRef) {
       const binding = config.privateKeySecretRef;
-      config.privateKey = await secrets.resolveSecretValue(companyId!, binding.secretId,
-        binding.version ?? "latest", bindingContext("privateKeySecretRef"));
+      const keyContext = bindingContext("privateKeySecretRef");
+      config.privateKey = await secrets.resolveSecretValue(companyId!, binding.secretId, binding.version ?? "latest", keyContext)
+        .catch(error => reportUnavailableSecret(db, error, companyId!, binding.secretId, keyContext.consumerId,
+          keyContext.configPath, context?.readOnlyInspection ? null : keyContext.heartbeatRunId));
     }
     if (config.network === "tailscale" && !context?.readOnlyInspection) {
       const binding = config.tailscaleAuthKeySecretRef;
