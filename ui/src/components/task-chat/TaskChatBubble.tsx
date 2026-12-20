@@ -16,7 +16,7 @@ import { isVideoLikeOutput } from "@/lib/issue-output";
 import { AgentAvatar, type AvatarAgent } from "../AgentAvatar";
 import { Identity } from "../Identity";
 import { paperclipHumanAvatarUrl } from "@/lib/issue-chat-human-author";
-import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useMemo, useState, type ReactNode } from "react";
 import { useEmailComment } from "@/components/EmailMessageCard";
 import type { Agent, IssueAttachment } from "@paperclipai/shared";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -185,8 +185,9 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
-  const questions = item.questionReceipt && questionSetForInteraction(item.questionReceipt);
-  const response = item.questionReceipt && questions && questionResponseForInteraction(item.questionReceipt, questions);
+  const receipt = item.questionReceipt;
+  const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
+  const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
   const human = item.author === "human";
   const ownMessage = human && item.isCurrentUser === true;
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
