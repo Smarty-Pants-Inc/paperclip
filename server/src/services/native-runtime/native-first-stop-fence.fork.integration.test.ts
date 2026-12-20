@@ -4,12 +4,13 @@ import { join } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { agentWakeupRequests, approvals, authUsers, companyMemberships, completionContracts, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
+import { agentWakeupRequests, approvals, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 import { issueApprovalService } from "../issue-approvals.js";
+import { RemoteRunnerRecoveryError } from "./remote-runner-recovery-diagnostics.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
@@ -27,9 +28,11 @@ const CAP = "pi_tool_call_limit_reached";
 describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["ordinary", "Stop", "permitted", "trigger revoked", "co-blocker revoked",
-    "cap quiet", "cap question", "cap block", "cap done", "cap approval", "cap child"])("checks authority after opening: %s", async scenario => {
+    "cap quiet", "cap question", "cap block", "cap done", "cap approval", "cap child",
+    "resume refused", "cap refused approval", "cap refused account", "cap refused block", "cap exited approval"])("checks authority after opening: %s", async scenario => {
     const cap = scenario.startsWith("cap ");
-    const stopped = scenario === "Stop" || (cap && scenario !== "cap quiet"), denied = scenario.endsWith("revoked");
+    const refusal = scenario.includes("refused"), exited = scenario === "cap exited approval";
+    const stopped = scenario === "Stop" || (cap && scenario !== "cap quiet") || refusal, denied = scenario.endsWith("revoked");
     const notice = scenario === "permitted" || denied;
     const fixture = await environment.seedRun(`FIRST-${randomUUID()}`);
     const { db, issueId, runId, native } = fixture;
@@ -116,7 +119,7 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
             expect(revoked).toHaveLength(1);
             expect(await savedStallNoticeDenied(db, admitted!)).toBe(true);
           }
-          if (scenario === "cap approval") {
+          if (scenario.endsWith(" approval")) {
             const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
               requestedByAgentId: agentId, payload: { title: "Continue?" } }).returning();
             await issueApprovalService(db).link(issueId, approval!.id, { agentId });
@@ -129,14 +132,25 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
             createdByAgentId: agentId, kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only",
             title: "Choose format", payload: { version: 1, questions: [{ id: "format", prompt: "Which format?",
               selectionMode: "single", required: true, options: [{ id: "text", label: "Text" }] }] } });
-          if (scenario === "cap block") await issueService(db).updateForCompany(issueId, companyId,
+          if (scenario.endsWith(" block")) await issueService(db).updateForCompany(issueId, companyId,
             { status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for approval." } });
           if (scenario === "cap done") await issueService(db).updateForCompany(issueId, companyId, { status: "done" });
+          // Inject the recorded plug-in rejection or proven exit at the last
+          // pre-turn boundary. The executor owns actual failure settlement.
+          if (refusal) {
+            const reason = scenario.endsWith(" account") ? "account_binding_mismatch" : "session_state_unavailable";
+            await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, providerLeaseId: "attempt-task",
+              metadata: { driver: "plugin", runnerTaskDispatched: false, runnerTaskExecutionStopped: true,
+                runnerTaskAdmissionRejection: { taskId: "attempt-task", reason, resumeFrom: "prior-task" } } });
+            throw new Error(`runner_task_admission_rejected: ${reason}`);
+          }
+          if (exited) throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "process_not_running", providerTurnIssued: false });
           if (scenario === "Stop") await db.update(heartbeatRuns).set({ resultJson: { cancelledByActorType: "user",
             executionCancellation: { state: "requested", requestedAt: new Date().toISOString() } } }).where(eq(heartbeatRuns.id, runId));
           return null;
         } });
-      if (cap && stopped) await expect.soft(outcome).rejects.toThrow("native_cancellation_pending_recovery");
+      if (refusal || exited) await expect(outcome).rejects.toThrow();
+      else if (cap && stopped) await expect.soft(outcome).rejects.toThrow("native_cancellation_pending_recovery");
       else if (stopped) await expect(outcome).rejects.toThrow("native_cancellation_pending_recovery");
       else if (denied) await expect.soft(outcome).rejects.toThrow("The saved notification is no longer permitted");
       else await expect(outcome).resolves.toMatchObject({ exitCode: 0 });
@@ -147,6 +161,22 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
       expect.soft(methods.filter(method => method === "turn/start")).toHaveLength(stopped || denied ? 0 : 1);
       const requests = await readFile(join(root, "requests.log"), "utf8");
       for (const { title } of summaries) expect.soft(requests.includes(title)).toBe(notice && !denied);
+      if (refusal || exited) {
+        const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, runId));
+        if (refusal) expect(run!.errorCode).toBe("runner_task_admission_rejected");
+        if (exited) {
+          const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+          expect.soft(owner).toMatchObject({ phase: "terminal_failure", nextAttemptAt: null });
+          expect.soft(run!.error).toBe("runner_remote_process_identity_unavailable");
+        }
+        if (!cap) expect(successors).toMatchObject([{ scheduledRetryReason: "native_resume_refused_continuation" }]);
+        else {
+          expect.soft(successors).toHaveLength(0);
+          const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+          expect(task).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null,
+            unblockDescriptor: { owner: "board", action: scenario.endsWith(" block") ? "Wait for approval." : "Continue the work." } });
+        }
+      }
       if (cap && stopped) {
         const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
         if (scenario === "cap done") expect(current!.status).toBe("done");

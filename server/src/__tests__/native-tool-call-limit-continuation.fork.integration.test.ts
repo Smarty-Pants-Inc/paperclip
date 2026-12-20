@@ -20,6 +20,8 @@ import { withNativeWorkspaceFinalizationOwnership } from "../services/native-run
 import { issueService } from "../services/issues.js";
 import { issueApprovalService } from "../services/issue-approvals.js";
 import { parkConfigurationSupersession, requeueConfigurationSupersession } from "../services/heartbeat/configuration-supersession.js";
+import { requestInterruptedNativeTurnRetry } from "../services/heartbeat/restart-interrupted-turn.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
@@ -730,6 +732,50 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect(restored).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null,
       unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
     if (cap) expect(await taskInterruptionPresentation(db, restored!)).toMatchObject({ canRetry: true });
+  });
+
+  it.each(["approval", "board block", "person Retry", "reserved"])('an exited Runner cannot restart an unreserved cap: %s', async order => {
+    const { issueId, worker, runId, cap, due, wakes, runs, routes, processWorker } = await pendingCap(`exit ${order}`);
+    await release(runId);
+    const reserved = order === "reserved";
+    const action = order === "board block" ? "Wait for the release owner." : externalBlocker.unblockAction;
+    if (cap) {
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      // The persisted exit proof seen by restart recovery, not a missing-event inference.
+      await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId));
+      const [failed] = await db.update(heartbeatRuns).set({ status: "failed", startedAt: new Date(), finishedAt: new Date(),
+        runtimeMode: "native", nativeIssueId: issueId, nativePhase: "terminal_failure", responsibleUserId: userId,
+        error: "runner_remote_process_identity_unavailable", resultJson: reserved ? { firstTurnDispatchCommitted: true } : {} })
+        .where(eq(heartbeatRuns.id, cap.id)).returning();
+      await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, failed!.wakeupRequestId!));
+      await appendHeartbeatRunEvent(db, { companyId, runId: cap.id, agentId: worker, eventType: "native.remote_runner_recovery_failed",
+        stream: "system", level: "warn", payload: { remoteRunnerRecovery: { stage: "process_verification",
+          reason: "process_not_running", providerTurnIssued: reserved } } });
+    }
+    if (order === "approval") {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+        requestedByAgentId: worker, payload: { title: "Proceed?" } }).returning();
+      await issueApprovalService(db).link(issueId, approval!.id, { userId });
+    }
+    if (order === "board block") await issueService(db).updateForCompany(issueId, companyId,
+      { status: "blocked", unblockDescriptor: { owner: "board", action } });
+    if (cap) {
+      const outcome = await requestInterruptedNativeTurnRetry(db, cap.id);
+      if (reserved) {
+        expect(outcome.requested).toBe(true);
+        return;
+      }
+      expect.soft(outcome.requested).toBe(false);
+    }
+    expect.soft((await wakes()).filter(w => w.reason === "task_retry")).toHaveLength(0);
+    expect.soft(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
+      status: "blocked", unblockDescriptor: { owner: "board", action }, executionRunId: null, checkoutRunId: null }]);
+    if (order !== "person Retry") return;
+    await processWorker();
+    const request = await routes.boardRetry(issueId, cap?.id ?? runId, randomUUID());
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
   });
 
   it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
