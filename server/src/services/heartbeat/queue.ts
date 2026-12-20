@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { beforeReplayHandoff, personReplayGrant, replayAdmission, replayInput, replayTurn, replayWait } from "../replay-held-obligation.js";
+import { beforeReplayHandoff, personReplayGrant, recordReplayGrant, replayAdmission, replayInput, replayTurn, replayWait } from "../replay-held-obligation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -5896,7 +5896,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
             // Losing authority to start never loses the input. In particular, a
             // peer can move the task to To do but cannot grant a board turn.
-            if (!replay && (waiting.repair || continuationToDeliver?.recoveryActionId === waiting.id ||
+            if (!replay && (waiting.needsGrant || continuationToDeliver?.recoveryActionId === waiting.id ||
                 !["todo", "in_progress"].includes(issue.status) || wakeCommentId)) {
               return keepReplayInput(waiting.id);
             }
@@ -7252,7 +7252,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             durableReceipt: receiptRequest,
             durableChatReceiptId: durableRequest?.id,
             savedPersonId: savedPerson?.wakeId,
-            replayDecision: replay,
+            replayDecision: replay && wakeCommentId && (reason === "issue_commented" || reason === "issue_reopened_via_comment")
+              ? { ...replay, wait: { ...replay.wait, openingCommentId: wakeCommentId } } : replay,
             replayActionId: replay ? reconciledRecoveryActionId ?? waiting?.id : null,
             allowRunCoalescing: opts.allowRunCoalescing,
             retryOnlySource: Boolean(modelCorrection),
@@ -7283,10 +7284,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               : undefined,
             resolveResponsibleUserId: () => resolveQueuedResponsibleUserId(issue, tx),
             async recordContinuationDelivery(runId) {
-              if (waiting?.repair && replay) {
-                await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
-                  || ${JSON.stringify({ replayReleasedByRunId: runId })}::jsonb` }).where(and(
-                    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, waiting.id)));
+              if (waiting?.needsGrant && replay) {
+                await recordReplayGrant(tx as unknown as Db, issue.companyId, issue.id, agentId, waiting.id, runId);
               }
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
               if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {

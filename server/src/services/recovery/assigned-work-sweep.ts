@@ -41,7 +41,7 @@ import { workspaceRecoverySourceEligible } from "../workspace-recovery-source.js
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing, type AutomaticFollowUpPacing } from "./automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./person-input-awaiting-continuation.js";
 import { PENDING_CONTINUATION_BOUND_MS } from "../recovery-continuation-pacing.js";
-import { waitingAfterRepair } from "../replay-held-obligation.js";
+import { needsReplayGrant } from "../replay-held-obligation.js";
 import { HELD_RECOVERY_WAKE_KEYS, queuedRecoveryRunsOf } from "../recovery-queue-admission.js";
 import { listPersonOriginSourceRunIds } from "../heartbeat/queued-run-line.js";
 import { aliasedRun, queuedRunStalledSql } from "./stalled-queued-run-sql.js";
@@ -339,7 +339,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     const hasAwaitingFirstInputCandidate = issueRows.some(
       issue => issue.originKind === ONBOARDING_FIRST_TASK_ORIGIN_KIND || issue.originKind === "chat_channel",
     );
-    const pendingContinuationCondition = or(waitingAfterRepair(), and(
+    const pendingContinuationCondition = or(needsReplayGrant(), and(
       sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
       // Recent, or waiting its turn behind the agent's queued recovery runs.
       sql`(coalesce(${issueRecoveryActions.evidence}#>>'{freshContinuation,recordedAt}', ${issueRecoveryActions.resolvedAt}::text,

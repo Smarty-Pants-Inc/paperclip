@@ -52,6 +52,28 @@ export function waitingAfterRepair() {
     and not (${evidence} ? 'replayReleasedByRunId'))`;
 }
 
+/** An invalidated decision or a cancelled opening loses its authority even
+ * if the last input ages out or is discarded. A newer grant supersedes it. */
+export function waitingAfterWithdrawal() {
+  const e = issueRecoveryActions.evidence;
+  return sql`(${e} ?| array['replayDisposition','replayTurn'] and (
+    (${e}->>'continuationDelivery' = 'invalidated' and ${e}->>'continuationInvalidatedReason' = 'task_changed'
+      and not (${e} ? 'replayReleasedByRunId'))
+    or ${e}->>'replayWithdrawnRunId' = coalesce(${e}->>'replayReleasedByRunId', ${e}->>'continuationRunId')))`;
+}
+
+export function needsReplayGrant() {
+  return or(waitingAfterRepair(), waitingAfterWithdrawal())!;
+}
+
+/** Fresh and promoted board directions both name their actual new run. */
+export async function recordReplayGrant(tx: Db, companyId: string, issueId: string, agentId: string, actionId: string, runId: string) {
+  const a = issueRecoveryActions;
+  await tx.update(a).set({ evidence: sql`${a.evidence} || ${JSON.stringify({ replayReleasedByRunId: runId })}::jsonb` })
+    .where(and(eq(a.companyId, companyId), eq(a.id, actionId), eq(a.sourceIssueId, issueId), eq(a.returnOwnerAgentId, agentId),
+      eq(a.status, "resolved"), sql`${a.evidence} ?| array['replayDisposition','replayTurn']`));
+}
+
 /** Called after locking the task. Find the hold even if its original system
  * delivery went stale: the saved input still needs its own authority. */
 export async function replayWait(tx: Db, task: Task, agentId: string, reportHoldId?: string | null) {
@@ -66,13 +88,13 @@ export async function replayWait(tx: Db, task: Task, agentId: string, reportHold
       and r.context_snapshot#>>'{savedPersonDecision,wait,reason}' = 'replay_continuation'
       and coalesce(r.context_snapshot#>>'{savedPersonDecision,wait,recoveryActionId}',
         r.context_snapshot->>'recoveryActionId') = ${a.id}::text)` : sql`false::boolean`;
-  const [action] = await tx.select({ id: a.id, evidence: a.evidence, repair: sql<boolean>`${waitingAfterRepair()}` })
+  const [action] = await tx.select({ id: a.id, evidence: a.evidence, needsGrant: sql<boolean>`${needsReplayGrant()}` })
     .from(a).where(and(eq(a.companyId, task.companyId), eq(a.sourceIssueId, task.id), eq(a.returnOwnerAgentId, agentId),
       // Before repair the exact open veto owns a report too. A report is
       // always input, so this branch cannot grant a turn on an open action.
       reportHoldId ? and(eq(a.id, reportHoldId), sql`${a.evidence} ? 'replayDisposition'`) : and(
         eq(a.status, "resolved"), sql`${a.evidence} ?| array['replayDisposition', 'replayTurn']`,
-        or(inFlight, waitingAfterRepair(), sql`${a.evidence}->>'continuationDelivery' = 'pending'`,
+        or(inFlight, needsReplayGrant(), sql`${a.evidence}->>'continuationDelivery' = 'pending'`,
           sql`exists (select 1 from ${w} where ${w.companyId} = ${task.companyId} and ${w.agentId} = ${agentId}
             and ${w.status} = 'deferred_issue_execution' and ${w.runId} is null and ${w.payload}->>'issueId' = ${task.id}
             and ${w.payload} ? 'replayInputOnlyAt' and ${w.payload}#>>'{executionWait,recoveryActionId}' = ${a.id}::text)`))))
@@ -132,7 +154,7 @@ export function beforeReplayHandoff(run: Pick<typeof heartbeatRuns.$inferSelect,
  * expires, keep only the author's own message, not the inputs it adopted. */
 export async function parkGrantMessage(tx: Db, input: {
   companyId: string; issueId: string; agentId: string; actionId: string; wakeId: string;
-  binding: { runId: string } | { carrierId: string };
+  binding: { runId: string; commentId: string } | { carrierId: string };
 }, now: Date) {
   const w = agentWakeupRequests;
   const primary = and(eq(w.companyId, input.companyId), eq(w.agentId, input.agentId), eq(w.id, input.wakeId),
@@ -150,7 +172,8 @@ export async function parkGrantMessage(tx: Db, input: {
     eq(issueComments.authorType, w.requestedByActorType),
     or(and(eq(w.requestedByActorType, "user"), eq(issueComments.authorUserId, w.requestedByActorId)),
       and(eq(w.requestedByActorType, "agent"), sql`${issueComments.authorAgentId}::text = ${w.requestedByActorId}`)),
-    sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
+    "runId" in input.binding ? sql`${issueComments.id}::text = ${input.binding.commentId}`
+      : sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
   if (!message) return false;
   const { replayStatus: _move, replayCarrierRunId: _carrier, ...payload } = message.payload ?? {};
   const [saved] = await tx.update(w).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, updatedAt: now,
@@ -163,7 +186,10 @@ export async function parkGrantMessage(tx: Db, input: {
  * Return only the passive inputs of the cancelled turn, never its authority. */
 export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.$inferSelect,
   "id" | "companyId" | "agentId" | "contextSnapshot" | "wakeupRequestId" | "resultJson" | "usageJson">, issueId: string, now: Date) {
-  const actionId = parseObject(parseObject(run.contextSnapshot?.savedPersonDecision).wait).recoveryActionId ?? run.contextSnapshot?.recoveryActionId;
+  const wait = parseObject(parseObject(run.contextSnapshot?.savedPersonDecision).wait);
+  const actionId = wait.recoveryActionId ?? run.contextSnapshot?.recoveryActionId;
+  // Queue order changes payload.commentId, not the opening author's receipt.
+  const opening = typeof wait.openingCommentId === "string" ? wait.openingCommentId : null;
   if (typeof actionId !== "string" || !beforeReplayHandoff(run)) return null;
   const w = agentWakeupRequests;
   const scope = and(eq(w.companyId, run.companyId), eq(w.agentId, run.agentId), sql`${w.payload}->>'issueId' = ${issueId}`);
@@ -176,12 +202,12 @@ export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.
   if (Array.isArray(withdrawn) && withdrawn.length) {
     await tx.update(w).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(and(scope,
       eq(w.runId, run.id), inArray(w.status, ["coalesced", "queued", "claimed"]), eq(w.requestedByActorType, "user"),
-      inArray(sql`${w.payload}->>'commentId'`, withdrawn),
-      or(run.wakeupRequestId ? eq(w.id, run.wakeupRequestId) : undefined,
-        sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId} and ${w.payload} ? 'replayInputOnlyAt'`)));
+      or(run.wakeupRequestId && opening && withdrawn.includes(opening) ? eq(w.id, run.wakeupRequestId) : undefined,
+        and(inArray(sql`${w.payload}->>'commentId'`, withdrawn),
+          sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId} and ${w.payload} ? 'replayInputOnlyAt'`))));
   }
-  if (run.wakeupRequestId) await parkGrantMessage(tx, { companyId: run.companyId, agentId: run.agentId,
-    issueId, actionId, wakeId: run.wakeupRequestId, binding: { runId: run.id } }, now);
+  if (run.wakeupRequestId && opening) await parkGrantMessage(tx, { companyId: run.companyId, agentId: run.agentId,
+    issueId, actionId, wakeId: run.wakeupRequestId, binding: { runId: run.id, commentId: opening } }, now);
   // Already parked inputs retain their original wait details. Later messages
   // belonged to the ordinary busy queue until this exact run stood down.
   const parked = await tx.update(w).set({ ...returned, payload: sql`case when ${w.runId} is null
@@ -193,6 +219,13 @@ export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.
       and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
         sql`${w.payload}->>'replayCarrierRunId' = ${run.id} and not (${w.payload} ? 'replayStatus')`))))
     .returning({ reason: sql<string>`${w.payload}#>>'{_paperclipWakeContext,wakeReason}'` });
+  // Do not let an old cancellation revoke a newer Continue, including one
+  // promoted from behind the cancelled run in this same release transaction.
+  const a = issueRecoveryActions;
+  await tx.update(a).set({ evidence: sql`${a.evidence} || ${JSON.stringify({ replayWithdrawnRunId: run.id })}::jsonb` })
+    .where(and(eq(a.id, actionId), eq(a.companyId, run.companyId), eq(a.sourceIssueId, issueId),
+      eq(a.returnOwnerAgentId, run.agentId), eq(a.status, "resolved"),
+      sql`coalesce(${a.evidence}->>'replayReleasedByRunId', ${a.evidence}->>'continuationRunId') = ${run.id}`));
   if (parked.some(row => row.reason === "issue_children_completed")) {
     const { upsertParkedAgentMessageNotice } = await import("./deferred-execution-wait.js");
     await upsertParkedAgentMessageNotice(tx, { companyId: run.companyId, issueId });

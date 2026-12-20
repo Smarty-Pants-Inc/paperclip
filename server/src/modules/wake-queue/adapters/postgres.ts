@@ -15,7 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { beforeReplayHandoff, parkGrantMessage, returnReplayInputs } from "../../../services/replay-held-obligation.js";
+import { beforeReplayHandoff, parkGrantMessage, recordReplayGrant, returnReplayInputs } from "../../../services/replay-held-obligation.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -421,7 +421,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               continue;
             }
             decision = { kind: "comment", wakeId: row.id, sourceRunId: null, status: task.status, statusVersion: task.statusVersion,
-              lastStatusDecisionId: task.lastStatusDecisionId, wait: { reason: "replay_continuation", recoveryActionId: actionId } };
+              lastStatusDecisionId: task.lastStatusDecisionId, wait: { reason: "replay_continuation", recoveryActionId: actionId,
+                ...(reopening ? { openingCommentId: row.payload?.commentId } : {}) } };
           } else if (dependency && onlyWakeIds) {
             decision = { kind: "dependency", sourceRunId: run.id, wakeId: row.id, status: task.status,
               statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
@@ -938,6 +939,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // `deferred_issue_execution` inside this same transaction, so no
       // concurrent claimer can still match that guard; this extra `runId is
       // null` guard only protects against writing the link twice.
+      if (typeof grant === "string") {
+        await recordReplayGrant(tx, input.companyId, input.issue.id, input.deferredAgent.id, grant, newRun.id);
+      }
       if (adopted && store) await store.bindReceipts({ wakeId: input.wakeId, runId: newRun.id, adopted });
       else await tx
         .update(agentWakeupRequests)
