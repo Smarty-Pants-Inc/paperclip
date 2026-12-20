@@ -28,7 +28,7 @@ const REUSE_BUDGET_BYTES = 50 * 1024 * 1024;
 const sshSupport = await getSshEnvLabSupport();
 const sha = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
 
-async function writeSyntheticPack(root: string) {
+async function writeSyntheticPack(root: string, revision = "b") {
   const large = Buffer.alloc(LARGE_ARTIFACT_BYTES, 0x5a);
   const files: Record<string, string | Buffer> = {
     "node_modules/node/bin/node": `#!/bin/sh\nexec '${process.execPath}' "$@"\n`,
@@ -64,7 +64,7 @@ async function writeSyntheticPack(root: string) {
       grok: QUALIFIED_ACPX_PROFILES.grok.agentRuntimeVersion,
     },
     target: { platform: process.platform, architecture: process.arch },
-    runnerSourceRevision: "b".repeat(40),
+    runnerSourceRevision: revision.repeat(40),
     distDigest,
     bridgeDigest: `sha256:${createHash("sha256").update(proxy.sha256).update("\n").update(sidecar.sha256).update("\n").update(distDigest).digest("hex")}`,
     acpxProfileDigests: {
@@ -263,6 +263,54 @@ describe.skipIf(!sshSupport.supported)("SSH cached provider pack reuse", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 120_000);
+
+  it("replacing a stale hard-linked workspace pack leaves the cache read-only and lets a preinstalled pack link", async () => {
+    const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-pack-stale-"));
+    const oldSource = join(root, "old-pack");
+    const newSource = join(root, "new-pack");
+    await writeSyntheticPack(oldSource, "b");
+    await writeSyntheticPack(newSource, "d");
+    const oldSelected = resolveRemoteProviderPackSource(oldSource);
+    const newSelected = resolveRemoteProviderPackSource(newSource);
+    expect(newSelected.manifest.digest).not.toBe(oldSelected.manifest.digest);
+    let host: Awaited<ReturnType<typeof startHost>> | null = null;
+    try {
+      host = await startHost(root);
+      const config = await buildSshEnvLabFixtureConfig(host.state);
+      const prepare = (taskName: string, selected: typeof oldSelected) => prepareTask({
+        workspaceDir: host!.state.workspaceDir, taskName, spec: config,
+        sourceRoot: selected.configuredRoot, manifest: selected.manifest,
+      });
+      // task-one uploads the old pack; the cache entry shares its files.
+      expect(await prepare("task-one", oldSelected)).toMatchObject({ source: "uploaded" });
+      const oldCache = join(host.home, ".local/share/paperclip-runner/cache/provider-pack", oldSelected.manifest.digest.replace(/^sha256:/, ""));
+      // task-two is linked from that cache entry.
+      expect(await prepare("task-two", oldSelected)).toMatchObject({ source: "preinstalled" });
+
+      // The release moves on: task-one uploads the new pack over its stale one.
+      expect(await prepare("task-one", newSelected)).toMatchObject({ source: "uploaded" });
+      // Clearing task-one's stale pack must not make the shared files writable.
+      const oldCacheTree = await walkTree(oldCache);
+      expect.soft([...oldCacheTree.entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
+      const taskTwoPack = join(host.state.workspaceDir, "task-two", ".paperclip-runtime/paperclip-runner/provider-pack");
+      expect.soft([...(await walkTree(taskTwoPack)).entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
+
+      // A manifest-matched preinstalled pack replaces task-two's stale read-only pack with a link, not an upload.
+      const preinstalled = join(host.home, ".local/share/paperclip-runner/provider-pack");
+      await writeSyntheticPack(preinstalled, "e");
+      const preSelected = resolveRemoteProviderPackSource(preinstalled);
+      const linked = await prepare("task-two", preSelected);
+      expect(linked).toMatchObject({ source: "preinstalled", root: taskTwoPack });
+      expect((await lstat(taskTwoPack)).isSymbolicLink()).toBe(true);
+    } finally {
+      if (host) {
+        await makeTreeWritable(root);
+        await stopSshEnvLabFixture(host.state).catch(() => undefined);
+      }
+      await makeTreeWritable(root);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 180_000);
 
   it("control: a preinstalled pack is linked without using the SSH cache", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-pack-preinstalled-"));

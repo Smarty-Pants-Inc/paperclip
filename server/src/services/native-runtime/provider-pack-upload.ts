@@ -90,7 +90,7 @@ export async function uploadVerifiedProviderPack(input: {
     throw new Error("runner_remote_provider_artifact_incompatible: stale provider pack could not be replaced");
   }
   const cleared = await measure("provider_pack.clear_stale", () => input.runner.execute({
-    command: "sh", args: ["-c", `chmod -R u+w -- ${quote(input.targetPath)} 2>/dev/null || true; rm -rf -- ${quote(input.targetPath)}`],
+    command: "sh", args: ["-c", `find ${quote(input.targetPath)} -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- ${quote(input.targetPath)}`],
     // Smarty seam: a multi-gigabyte old pack on a busy sandbox can outlast 10 s (the reason for e1e16dd3, reverted).
     cwd: input.cwd, bypassSession: true, timeoutMs: 120_000,
   }));

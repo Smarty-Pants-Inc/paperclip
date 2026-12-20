@@ -80,13 +80,16 @@ export const SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT = [
   'for candidate in /opt/paperclip-runner/provider-pack "$HOME/.local/share/paperclip-runner/provider-pack"; do if [ -f "$candidate/provider-pack.json" ]; then printf \'%s\\n\' "$candidate"; fi; done',
 ].join("; ");
 
+// Cached packs are read-only and share their files' inodes with workspace
+// packs. Deleting a tree needs write permission on its directories only, and
+// directories are never shared, so removal never makes a shared file writable.
 const SSH_PROVIDER_PACK_CACHE_FINALIZE_NODE_SCRIPT = [
   'const fs=require("node:fs"),path=require("node:path");',
   'const [cacheRoot,tmpDir,digest,maxKeepRaw,minAgeRaw,replaceRaw]=process.argv.slice(1);',
   'if(!/^[0-9a-f]{64}$/.test(digest))process.exit(1);',
   'const dest=path.posix.join(cacheRoot,digest);',
   'const replace=replaceRaw==="1";',
-  'const writable=(p)=>{try{const st=fs.lstatSync(p);if(st.isSymbolicLink())return;if(st.isDirectory()){fs.chmodSync(p,(st.mode&0o777)|0o700);for(const n of fs.readdirSync(p))writable(path.posix.join(p,n));}else{fs.chmodSync(p,(st.mode&0o777)|0o200);}}catch{}};',
+  'const writable=(p)=>{try{const st=fs.lstatSync(p);if(!st.isDirectory())return;fs.chmodSync(p,(st.mode&0o777)|0o700);for(const n of fs.readdirSync(p))writable(path.posix.join(p,n));}catch{}};',
   'const removeTree=(p)=>{try{writable(p);}catch{}try{fs.rmSync(p,{recursive:true,force:true});}catch{}};',
   'let stale=null;',
   'if(replace){try{const st=fs.lstatSync(dest);if(st.isSymbolicLink())process.exit(1);stale=path.posix.join(cacheRoot,".stale."+digest+"."+process.pid);fs.renameSync(dest,stale);}catch(e){if(e.code!=="ENOENT")process.exit(1);}}',
@@ -107,7 +110,7 @@ export const SSH_PROVIDER_PACK_CACHE_INSTALL_SCRIPT = [
   "umask 077",
   'mkdir -p "$(dirname "$dst")"',
   'tmp="${dst}.tmp.$$"',
-  'remove_tree() { if test -e "$1" || test -L "$1"; then chmod -R u+w -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi; }',
+  'remove_tree() { if test -e "$1" || test -L "$1"; then find "$1" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "$1"; fi; }',
   'trap \'remove_tree "$tmp"\' EXIT HUP INT TERM',
   'cp -al "$src" "$tmp" 2>/dev/null || { remove_tree "$tmp"; cp -cRp "$src" "$tmp" 2>/dev/null || { remove_tree "$tmp"; cp -Rp "$src" "$tmp"; }; }',
   'chmod -R a-w -- "$src" "$tmp" 2>/dev/null || true',
@@ -132,7 +135,7 @@ export const SSH_PROVIDER_PACK_CACHE_POPULATE_SCRIPT = [
   'test ! -L "$dest" || exit 1',
   'if test "$replace" != "1" && test -d "$dest" && test -f "$dest/provider-pack.json"; then chmod -R a-w -- "$dest" 2>/dev/null || true; touch "$dest" 2>/dev/null || true; exit 0; fi',
   'tmp="$p3/.tmp.$digest.$$"',
-  'remove_tree() { if test -e "$1" || test -L "$1"; then chmod -R u+w -- "$1" 2>/dev/null || true; rm -rf -- "$1"; fi; }',
+  'remove_tree() { if test -e "$1" || test -L "$1"; then find "$1" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- "$1"; fi; }',
   'trap \'remove_tree "$tmp"\' EXIT HUP INT TERM',
   'cp -al "$src" "$tmp" 2>/dev/null || { remove_tree "$tmp"; cp -cRp "$src" "$tmp" 2>/dev/null || { remove_tree "$tmp"; cp -Rp "$src" "$tmp"; }; }',
   'chmod -R a-w -- "$src" "$tmp" 2>/dev/null || true',
