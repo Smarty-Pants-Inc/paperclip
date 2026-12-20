@@ -24,10 +24,6 @@ import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { currentControllerBootId, readControllerProcess } from "../controller-process-identity.js";
 import { isRemoteWorkspaceSaveInvocationLive } from "../remote-workspaces.js";
 import { idleAccountingSpoolPath, idleOrphanSpoolPath } from "../idle-local-work.js";
-import {
-  NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT,
-  NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
-} from "../native-runtime/native-runner-ownership.js";
 import type { LocalOwnerStamp, OwnerProof, RemoteFenceState, RemoteOwnerStamp } from "../owner-proof.js";
 import { OPERATOR_ATTESTED_PROCESS_SPACE } from "../owner-proof.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
@@ -824,9 +820,10 @@ export const OWNABLE_KINDS: readonly OwnableKind[] = [
 
   }, nrfVersionLock),
   runKind("native_ownership_unverified_hold", "Ownership-unverified hold", "ownership",
-    and(eq(heartbeatRuns.runtimeMode, "native"), eq(heartbeatRuns.status, "running"), or(
-      and(eq(heartbeatRuns.errorCode, NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE), eq(heartbeatRuns.nativePhase, "terminal_failure")),
-      eq(heartbeatRuns.errorCode, NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT))),
+    // Literal predicate so prepared generic plans can use
+    // heartbeat_runs_native_ownership_hold_idx. Keep in sync with
+    // NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE and NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT.
+    sql`${heartbeatRuns.runtimeMode} = 'native' and ${heartbeatRuns.status} = 'running' and ((${heartbeatRuns.errorCode} = 'native_execution_ownership_unverified' and ${heartbeatRuns.nativePhase} = 'terminal_failure') or ${heartbeatRuns.errorCode} = 'native_adopted_runner_authentication_timeout')`,
     () => ({ kind: "none" }), [1, 2, 7]),
   {
     id: "native_startup_context", title: "Native startup context", obligation: "ownership", storage: "database",

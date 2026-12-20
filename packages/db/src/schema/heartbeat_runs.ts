@@ -372,6 +372,10 @@ export const heartbeatRuns = pgTable(
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
       .concurrently(),
+    nativeOwnershipHoldIdx: index("heartbeat_runs_native_ownership_hold_idx")
+      .on(table.id)
+      .where(sql`${table.runtimeMode} = 'native' AND ${table.status} = 'running' AND ((${table.errorCode} = 'native_execution_ownership_unverified' AND ${table.nativePhase} = 'terminal_failure') OR ${table.errorCode} = 'native_adopted_runner_authentication_timeout')`)
+      .concurrently(),
     wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)
       .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'wakeCommentIds') = 'array'`)
