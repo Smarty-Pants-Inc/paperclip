@@ -118,19 +118,8 @@ export function isInteractionResolutionWakePayload(payload: Record<string, unkno
   return readNonEmptyString(payload?.mutation) === "interaction";
 }
 
-/**
- * The card's close that a returned wake carries: the wake that gave a person's held messages back after their card was cancelled or withdrawn
- * (`restoredFromCard`, the same card, 'cancelled'), marked as a close's own wake. Its close is not one of its messages: a path that moves or
- * drops the messages keeps it. Returns the close's context fields (a question card's marked as run preparation marks it), or null.
- */
-export function returnedWakeCardClose(payload: Record<string, unknown> | null | undefined): Record<string, unknown> | null {
-  const card = readNonEmptyString(payload?.restoredFromCard);
-  if (!payload || !isInteractionResolutionWakePayload(payload) || !card || payload.interactionId !== card ||
-    payload.interactionStatus !== "cancelled") return null;
-  return { interactionId: card, interactionKind: payload.interactionKind ?? null, interactionStatus: "cancelled",
-    sourceCommentId: payload.sourceCommentId ?? null, sourceRunId: payload.sourceRunId ?? null,
-    ...(payload.interactionKind === "ask_user_questions" ? { mutation: "interaction" } : {}) };
-}
+// The returned wake's close is read by the wake queue and by the services that move a returned wake's messages (shared, as wake payloads are).
+export { returnedWakeCardClose } from "../../../lib/queued-comment-context.js";
 
 function normalizeInteractionContinuationWakeContext(
   contextSnapshot: Record<string, unknown>,
