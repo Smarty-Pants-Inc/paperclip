@@ -9,6 +9,9 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { settleExhaustedRetainedHold } from "../services/workspace-recovery-fallback.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
 import { executionProjectionsForRuns } from "../services/execution-projection.js";
 import { hasVerifiedWorkspaceRepair } from "../services/workspace-recovery-receipt.js";
 import { readRemoteWorkspaceAuthority } from "../services/remote-workspaces.js";
@@ -104,7 +107,7 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
         systemRecovery: system,
         workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId, status: "blocked", stage: "verifying_source",
           attempt: 6, attemptLimit: 6, retryable: false, requestIds: [] } } });
-    return { companyId, issueId, runId, actionId, agentId, workspaceId, snapshotId };
+    return { companyId, issueId, runId, actionId, agentId, workspaceId, snapshotId, earlierRunId };
   }
 
   const settle = async (f: Awaited<ReturnType<typeof seed>>) => {
@@ -140,6 +143,75 @@ describe.skipIf(!support.supported)("the retained-hold fallback with a dead work
     const [workspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, f.workspaceId));
     return { hold: hold!, task: task!, run: run!, authority: readRemoteWorkspaceAuthority(workspace!.metadata)! };
   };
+
+  async function capAttempt(order: string) {
+    const f = await seed("fenced");
+    const reserved = order === "reserved";
+    const action = order === "newer block" ? "Wait for the board's review." : "Confirm the release environment.";
+    const cap = "pi_tool_call_limit_reached";
+    await db.update(heartbeatRuns).set({ retryOfRunId: f.earlierRunId, scheduledRetryReason: cap, driverKind: "pi_rpc",
+      contextSnapshot: { issueId: f.issueId, wakeReason: cap, livenessContinuationSourceRunId: f.earlierRunId },
+      resultJson: reserved ? { firstTurnDispatchCommitted: true } : {} }).where(eq(heartbeatRuns.id, f.runId));
+    // A first task without a prior decision: the legacy timing test would give
+    // this receipt-less file hold authority over either block in the same window.
+    if (!reserved) await db.update(issues).set({ unblockDescriptor: { owner: "board", action: "Confirm the release environment." } })
+      .where(eq(issues.id, f.issueId));
+    if (order === "newer block") await issueService(db).updateForCompany(f.issueId, f.companyId, {
+      actorUserId: "responsible-user", status: "blocked", unblockDescriptor: { owner: "board", action },
+    });
+    return { f, reserved, action };
+  }
+
+  it.each(["unreserved", "newer block", "reserved"])("settles a cap attempt's files without granting a turn: %s", async order => {
+    const { f, reserved, action } = await capAttempt(order);
+    const before = await readFacts(f);
+    expect(before.task.lastStatusDecisionId).toBeNull();
+    if (!reserved) expect(before.task.unblockDescriptor).toMatchObject({ owner: "board", action });
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.authority).toMatchObject({ epoch: 4, writerRunId: null, snapshotId: f.snapshotId, location: null });
+    expect(after.hold).toMatchObject({ status: "resolved", outcome: "restored", evidence: { executionReconciliation: {
+      actorId: "workspace-recovery", retainedSourceFallback: { abandonedEpoch: 3, snapshotId: f.snapshotId } } } });
+    expect(await hasVerifiedWorkspaceRepair(db, after.run)).toBe(true);
+    expect.soft(after.hold.evidence.continuationDelivery).toBe(reserved ? "pending" : "not_requested");
+    expect.soft(after.task).toMatchObject(reserved ? { status: "todo" } : { status: "blocked", unblockDescriptor: { owner: "board", action },
+      blockedTransitionAt: before.task.blockedTransitionAt, statusVersion: before.task.statusVersion });
+    expect.soft((await ledger(f)).phase === "queued").toBe(reserved);
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    const successors = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, f.agentId));
+    expect.soft(successors.map(row => row.status)).toEqual(reserved ? ["queued"] : []);
+    expect(wakes.map(row => row.runId)).toEqual(successors.map(row => row.id));
+  });
+
+  it.each(["unreserved", "reserved"])("a sibling save settles the same cap attempt: %s", async order => {
+    const { f, reserved, action } = await capAttempt(order);
+    const { run, authority } = await readFacts(f);
+    const sibling = randomUUID(), snapshotId = randomUUID();
+    const { companyId, issueId, runId, workspaceId } = f;
+    await db.insert(issueRecoveryActions).values({ id: sibling, companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      cause: "native_restart_recovery_blocked", fingerprint: sibling, status: "resolved", outcome: "restored", ownerType: "system",
+      nextAction: "Files saved.", evidence: { runId, workspaceRecovery: { schema: "paperclip.workspace-recovery.v1", runId,
+        status: "recovered", stage: "saving_receipts", attempt: 1, attemptLimit: 6, requestIds: [], retryable: false } } });
+    const [op] = await db.insert(workspaceOperations).values({ companyId, executionWorkspaceId: workspaceId,
+      heartbeatRunId: runId, issueId, phase: "workspace_recovery", status: "succeeded", metadata: {
+        recoveryActionId: sibling, storage: "remote_workspace", leaseId: authority.location!.leaseId,
+        providerLeaseId: authority.location!.providerLeaseId, epoch: 3, generation: 3, snapshotId, sha256: "b".repeat(64) } }).returning();
+    await db.insert(executionWorkspaceSnapshots).values({ id: snapshotId, companyId, executionWorkspaceId: workspaceId,
+      sourceOperationId: op!.id, sourceRunId: runId, generation: 3, epoch: 3, status: "committed",
+      objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${snapshotId}/archive`, sha256: "b".repeat(64), byteSize: 4096,
+      key: { kind: "fixture" }, manifestDigest: "d".repeat(64) });
+    await db.update(executionWorkspaces).set({ metadata: { remoteWorkspace: { ...authority, dirty: false,
+      snapshotId, writerRunId: null } } }).where(eq(executionWorkspaces.id, workspaceId));
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...run.runnerProfileJson, remoteWorkspace: {
+      ...(run.runnerProfileJson!.remoteWorkspace as object), state: "saved", snapshotId } } }).where(eq(heartbeatRuns.id, runId));
+    expect(await settle(f)).toBe(true);
+    const after = await readFacts(f);
+    expect(after.hold.evidence.siblingWorkspaceRecovery).toMatchObject({ receiptId: op!.id, recoveryActionId: sibling });
+    expect(after.task).toMatchObject(reserved ? { status: "todo" } : { status: "blocked", unblockDescriptor: { owner: "board", action } });
+  });
 
   it("control: a failed run's dead-owner hold still asks for an automatic continuation, and the ledger says so", async () => {
     const f = await seed("fenced");

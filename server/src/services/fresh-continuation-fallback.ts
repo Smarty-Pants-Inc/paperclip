@@ -39,6 +39,9 @@ import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js
 import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
+import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
@@ -625,6 +628,18 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // the wake from the very same sweep). Only the board may clear this veto.
   if (holds.some(hold => hold.evidence.replayDisposition && blocksExecution(hold)))
     return { kind: "person_owned", reason: "board_decision_pending" };
+  // Both the interruption worker and the held-work sweep authorize their
+  // next turn here. Retire only this attempt's automatic replay permission;
+  // a save still in progress or an independent human gate keeps its owner.
+  if (await refuseCapRetry(tx, run)) {
+    for (const hold of holds) {
+      if (hold.kind !== "active_run_watchdog" || hold.ownerType !== "system" || hold.evidence.runId !== run.id ||
+          !isOwnedReconciliationHold(hold, run) || (hold.evidence.systemRecovery && readSystemRecovery(hold.evidence)?.state !== "complete")) continue;
+      await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId, sourceIssueId: issueId, actionId: hold.id,
+        status: "cancelled", outcome: "cancelled", resolutionNote: CAP_START_MESSAGE });
+    }
+    return { kind: "person_owned", reason: CAP_START_REFUSED };
+  }
   // A sibling can settle the files, not override the board's decision about the session.
   const crash = holds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
     && hold.evidence.runId === run.id && blocksExecution(hold));
@@ -1238,7 +1253,9 @@ export async function recordFreshContinuationCheck(db: Db, input: { companyId: s
       savedWorkSignature: result.kind === "exact_recovery_pending" ? result.savedWorkSignature ?? null : null } : {}) };
   await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
     || jsonb_build_object(${FRESH_CONTINUATION_CHECK_KEY}::text, ${JSON.stringify(marker)}::jsonb)` }).where(and(
-    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId)));
+    eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.id, input.actionId),
+    result.kind === "person_owned" && result.reason === CAP_START_REFUSED
+      ? inArray(issueRecoveryActions.status, ["active", "escalated"]) : undefined));
 }
 
 export async function expediteFreshContinuationChecks(tx: Db, input: { companyId: string; issueId: string; runId: string },
