@@ -10,6 +10,9 @@ test("Plugins is pinned on first visit and remembers unpinning and re-pinning", 
     await page.goto(`/${company.issuePrefix}/issues`);
     await expect(plugins).toBeVisible();
     await expect(plugins).toHaveAttribute("href", `/${company.issuePrefix}/apps`);
+    // A new company has no Smarties: their loading row above the pins goes away once the reads settle,
+    // which moves the pinned rows up. Hover only after that, or the row loses :hover under the pointer.
+    await expect(page.getByRole("status", { name: "Loading Smarties" })).toHaveCount(0);
     await plugins.hover();
     await navigation.getByRole("button", { name: "Unpin Plugins" }).click();
     await expect(plugins).toHaveCount(0);
@@ -23,7 +26,7 @@ test("Plugins is pinned on first visit and remembers unpinning and re-pinning", 
     await page.reload();
     await expect(plugins).toBeVisible();
   } finally {
-    await request.delete(`/api/companies/${company.id}`);
+    await request.delete(`/api/companies/${company.id}`).catch(() => undefined);
   }
 });
 
