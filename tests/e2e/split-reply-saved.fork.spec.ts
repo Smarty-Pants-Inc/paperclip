@@ -22,7 +22,16 @@ function database() {
 async function seedSplitTurn(
   request: Parameters<typeof setup>[0],
   f: Awaited<ReturnType<typeof setup>>,
-  input: { first: string; second: string; savedBody: string; heldReuse?: boolean },
+  input: {
+    first: string;
+    second: string;
+    savedBody: string;
+    heldReuse?: boolean;
+    heldFinalRecorded?: boolean;
+    deletedSaved?: boolean;
+    savedReceipt?: boolean;
+    note?: string;
+  },
 ) {
   const chat = await json(await request.post(f.chatPath));
   const sql = database();
@@ -59,7 +68,13 @@ async function seedSplitTurn(
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
         commentId: savedCommentId,
       },
-      presentationHeldFinal: { commentId: savedCommentId, sourceEventId: `${runId}:4` },
+      ...(input.heldFinalRecorded === false
+        ? {} : { presentationHeldFinal: { commentId: savedCommentId, sourceEventId: `${runId}:4` } }),
+    } : input.deletedSaved ? {
+      // An older stored split-reply run whose answer receipt survives in the
+      // reply map, with no presentation decision recorded for the deleted reply.
+      ...(input.savedReceipt === false
+        ? {} : { continuousReplies: { [`${turnId}:answer-2`]: { commentId: savedCommentId } } }),
     } : {
       presentationDecision: {
         schema: "paperclip.run_presentation_decision.v1",
@@ -108,9 +123,17 @@ async function seedSplitTurn(
 
     await sql`insert into issue_comments
       (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
-       conversation_session_generation, created_at, updated_at)
-      values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId}, ${input.savedBody},
-        ${generation}, ${savedAt}, ${savedAt})`;
+       conversation_session_generation, created_at, updated_at, deleted_at)
+      values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
+        ${input.deletedSaved ? "" : input.savedBody},
+        ${generation}, ${savedAt}, ${savedAt}, ${input.deletedSaved ? new Date(now - 9_000) : null})`;
+    if (input.note) {
+      await sql`insert into issue_comments
+        (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+         conversation_session_generation, created_at, updated_at)
+        values (${randomUUID()}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId}, ${input.note},
+          ${generation}, ${new Date(now - 11_000)}, ${new Date(now - 11_000)})`;
+    }
     await sql`update issues set updated_at = ${finishedAt} where id = ${chat.id}`;
   } finally {
     await sql.end();
@@ -174,6 +197,45 @@ test("a reused saved comment is paired with the final it holds by its recorded h
     const firstPart = scroller.getByText(first, { exact: false });
     await expect(firstPart).toBeVisible({ timeout: 10_000 });
     await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a deleted saved answer stays hidden when an earlier answer loads the run", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const note = "Note: I checked the greenhouse while answering.";
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: second, deletedSaved: true, note });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the earlier answer stays visible").toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(note, { exact: false })).toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted saved answer is not drawn again from the transcript").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("a reused longer saved comment with no recorded source still carries its final once", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const savedBody = `Here is the answer:\n\n${second}`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody, heldReuse: true, heldFinalRecorded: false });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(savedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the reused answer is drawn once, not also as a separate native final").toHaveCount(1, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
