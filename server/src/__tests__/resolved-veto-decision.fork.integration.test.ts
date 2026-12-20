@@ -376,6 +376,19 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     }
   });
 
+  it("the backlog cannot preempt the final refusal or poll it while there is no new receipt", async () => {
+    const f = await fixture("retained files");
+    await f.approve();
+    expect(await continueHeldExecutions(h.db)).toEqual({ checked: 0, continued: 0 });
+    expect((await f.readAction()).status).toBe("resolved");
+    expect(await f.cards()).toHaveLength(0);
+    await f.peer();
+    await f.sweep(true);
+    expect(await f.cards()).toHaveLength(1);
+    expect(await f.runs()).toHaveLength(3);
+    await conserved(f, [f.commentId]);
+  });
+
   it.each(["intent", "skip"])("%s first: an exhausted save cannot start work before the wait is written", async kind => {
     const f = await fixture("retained files");
     await f.approve();
