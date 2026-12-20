@@ -1,7 +1,11 @@
 import { readProviderFailure } from "@paperclipai/shared";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "./environment-provider-unavailable-error.js";
 
 /** An exhausted account with no reported reset needs an account/billing repair. */
-export function isProviderQuotaActionRequired(run: { resultJson?: unknown } | null | undefined, observedAt = new Date()): boolean {
+export function isProviderQuotaActionRequired(run: { resultJson?: unknown; errorCode?: string | null } | null | undefined, observedAt = new Date()): boolean {
+  // A sandbox provider refusal is not an AI-provider quota, whatever category
+  // its transient HTTP status was classified under.
+  if (run?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
   const result = run?.resultJson;
   const failure = readProviderFailure(result && typeof result === "object" && !Array.isArray(result)
     ? (result as Record<string, unknown>).providerFailure : undefined);

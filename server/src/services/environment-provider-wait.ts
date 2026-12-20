@@ -1,4 +1,7 @@
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS } from "./environment-provider-unavailable-error.js";
+import {
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS,
+} from "./environment-provider-unavailable-error.js";
 
 export const ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON = "environment_provider_wait";
 
@@ -13,6 +16,16 @@ export const ENVIRONMENT_PROVIDER_WAIT = {
 } as const;
 
 export const ENVIRONMENT_PROVIDER_WAIT_KEY = "environmentProviderWait";
+
+/** Marks the retries of one sandbox 429 provider wait for shared automatic-work accounting. */
+export const ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY = "environmentProviderRateLimitRetry";
+
+/** Short retry backoff for a sandbox provider's HTTP 429 without a Retry-After time. */
+export const ENVIRONMENT_PROVIDER_RATE_LIMIT_BACKOFF = {
+  minMs: 30_000,
+  maxMs: 120_000,
+  jitter: 0.2,
+} as const;
 
 /**
  * `unavailableUntil` is the latest time the provider itself named for starting
@@ -33,6 +46,13 @@ type WaitRun = {
 
 const record = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+/** A sandbox provider 429 recorded as an environment refusal, not an AI-provider refusal. */
+export function environmentProviderRateLimitFailure(run: WaitRun): boolean {
+  if (run.errorCode !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
+  const failure = record(record(run.resultJson).providerFailure);
+  return failure.category === "rate_limit" || failure.httpStatus === 429;
+}
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -115,7 +135,7 @@ export function environmentProviderWaitFor(run: WaitRun, now: Date): Environment
     waitingSince, ...(unavailableUntil ? { unavailableUntil } : {}) };
 }
 
-export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
+export function environmentProviderWaitRetry(run: WaitRun, now: Date, random: () => number = Math.random) {
   const wait = environmentProviderWaitFor(run, now);
   if (!wait) return null;
   const consumed = run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0;
@@ -137,7 +157,17 @@ export function environmentProviderWaitRetry(run: WaitRun, now: Date) {
     };
   }
   const remainingMs = environmentProviderWaitCeilingMs(wait) - now.getTime();
-  const delayMs = Math.min(stepMs, Math.max(0, remainingMs));
+  let delayMs = Math.min(stepMs, Math.max(0, remainingMs));
+  if (environmentProviderRateLimitFailure(run) && remainingMs > 0) {
+    // A sandbox 429 with no provider-named time backs off briefly instead of
+    // using the outage steps. Keep the jitter inside the lane's bounded
+    // window and within what remains of its ceiling.
+    const { minMs, maxMs, jitter } = ENVIRONMENT_PROVIDER_RATE_LIMIT_BACKOFF;
+    const baseMs = Math.min(maxMs, minMs * 2 ** Math.min(consumed, 2));
+    const sample = Math.min(1, Math.max(0, random()));
+    const jittered = baseMs * (1 - jitter + 2 * jitter * sample);
+    delayMs = Math.min(Math.max(0, remainingMs), Math.max(minMs, Math.min(maxMs, Math.round(jittered))));
+  }
   return {
     retryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
     wakeReason: ENVIRONMENT_PROVIDER_WAIT.wakeReason,

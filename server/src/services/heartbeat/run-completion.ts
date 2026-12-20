@@ -53,7 +53,7 @@ import { findReusableSandboxResumeError } from "../reusable-sandbox-resume-error
 import { findPluginWorkerUnavailableError, PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { findPluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
 import { EnvironmentRunError } from "../environment-run-orchestrator.js";
-import { environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
+import { environmentProviderRateLimitFailure, environmentProviderWaitHonoursUnavailableUntil } from "../environment-provider-wait.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
@@ -1103,6 +1103,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       keepIdleOnFailure:
         outcome === "failed" &&
         (autoRetryScheduled ||
+          environmentProviderRateLimitFailure(finalizedRun ?? { errorCode: runErrorCode, resultJson: persistedResultJson }) ||
           (finalizedRun
             ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
             : runErrorCode === "provider_quota") ||
@@ -2018,6 +2019,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
+        Boolean(failedRun && environmentProviderRateLimitFailure(failedRun)) ||
         Boolean(nonRetryablePreflightFailureCode(err)) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
@@ -2722,7 +2724,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        // A sandbox provider 429 wait never makes the agent itself unhealthy;
+        // other environment outages keep the agent's existing error state.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled
+          || environmentProviderRateLimitFailure({
+            errorCode: setupFailureErrorCode,
+            resultJson: { providerFailure: effectiveProviderFailure },
+          }),
       }).catch(() => undefined);
     }
     } finally {

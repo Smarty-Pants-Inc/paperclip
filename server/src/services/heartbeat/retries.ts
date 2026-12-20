@@ -49,7 +49,7 @@ import { RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY, RUNNER_R
 import { STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_RETRY, STORAGE_UNAVAILABLE_WAIT_RETRY_REASON } from "../../storage/storage-unavailable.js";
 import { WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY } from "../workspace-provider-failure.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
-import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderUnavailableUntil, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
+import { ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY, ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderRateLimitFailure, environmentProviderUnavailableUntil, environmentProviderWaitFor, environmentProviderWaitRetry } from "../environment-provider-wait.js";
 import { randomUUID } from "node:crypto";
 import {
   and,
@@ -579,13 +579,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     if (!opts?.retryReason && run.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE
         && (run.scheduledRetryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           || executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS
+          // A sandbox HTTP 429 uses the wait lane from its first refusal, with
+          // the provider's named time or a short jittered backoff when none.
+          || environmentProviderRateLimitFailure(run)
           // The provider named when it starts sandboxes again, so the quick
           // retries cannot pass: wait for that time from the first failure.
           || environmentProviderUnavailableUntil(run, opts?.now ?? new Date()) !== null)) {
       // One clock reading for the wait and its due time, so a wait for a
       // provider-named time is due exactly then.
       const waitNow = opts?.now ?? new Date();
-      const providerWait = environmentProviderWaitRetry(run, waitNow);
+      const providerWait = environmentProviderWaitRetry(run, waitNow, opts?.random);
       if (providerWait) opts = { ...providerWait, now: waitNow, ...opts };
     }
     if (await failedRunWorkspaceHoldRefusesStart(db, run, (opts?.now ?? new Date()).getTime())) {
@@ -659,7 +662,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     // a chain whose real failures already spent the failure budget either.
     const failureBudgetSpent = interruptedPreparationLane && opts?.maxAttempts == null
       && executionFailureRetryCount(run) >= BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS;
-    const transientIssueId = retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON && opts?.maxAttempts == null
+    const sandboxRateLimitWait = retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
+      && environmentProviderRateLimitFailure(run);
+    const transientIssueId = (retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON && opts?.maxAttempts == null)
+      || sandboxRateLimitWait
       ? readNonEmptyString(run.contextSnapshot?.issueId) : null;
     const taskCapSpent = transientIssueId !== null
       && !(await transientRetryWithinTaskCap(db, run.companyId, transientIssueId, now));
@@ -882,6 +888,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON
           ? { [ENVIRONMENT_PROVIDER_WAIT_KEY]: environmentProviderWaitFor(run, now) }
           : {}),
+        ...(retryReason === ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON && environmentProviderRateLimitFailure(run)
+          ? { [ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY]: true }
+          : {}),
         ...(retryReason === WORKSPACE_BUSY_RETRY_REASON
           ? {
               failureRetriesBeforeWorkspaceWait:
@@ -933,6 +942,9 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     delete retryContextSnapshot.shadowedSkills;
     delete retryContextSnapshot.retryWorkspaceRefusal;
     if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) delete retryContextSnapshot[ENVIRONMENT_PROVIDER_WAIT_KEY];
+    if (retryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON || !environmentProviderRateLimitFailure(run)) {
+      delete retryContextSnapshot[ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY];
+    }
     const responsibleUserId = await resolveResponsibleUserIdForRunContext(
       run,
       retryContextSnapshot,

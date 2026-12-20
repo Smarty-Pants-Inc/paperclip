@@ -1,12 +1,24 @@
 import { and, eq, gte, inArray, isNotNull, isNull, ne, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE } from "./stranded-succeeded-in-progress.js";
+import { ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "../environment-provider-wait.js";
 
 export const ASSIGNED_WORK_CONTINUED_ACTION = "issue.continued_automatically";
 export const SCHEDULER_TRANSIENT_RETRY_REASON = "transient_failure";
 export const AUTOMATIC_RETRY_REASONS = [SCHEDULER_TRANSIENT_RETRY_REASON, "server_restart", "interrupted_preparation"];
 export const SHARED_CONTINUATION_WINDOW_MS = 60 * 60_000;
 export const FRESH_CONTINUATION_SCHEMA = "paperclip.fresh-continuation.v1" as const;
+
+/** Rows of Paperclip's own automatic retries: the shared lanes plus sandbox 429 wait retries. */
+export function automaticRetryReasonCondition() {
+  return or(
+    inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS),
+    and(
+      eq(heartbeatRuns.scheduledRetryReason, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON),
+      sql`${heartbeatRuns.contextSnapshot}->>${ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY} = 'true'`,
+    ),
+  );
+}
 
 export function startedOrPendingAutomaticRetry() {
   return sql`not (${heartbeatRuns.status} = 'cancelled' and ${heartbeatRuns.startedAt} is null
@@ -40,7 +52,7 @@ export async function sharedContinuationAttempts(db: Db, companyId: string, issu
     db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
       or(
-        inArray(heartbeatRuns.scheduledRetryReason, AUTOMATIC_RETRY_REASONS),
+        automaticRetryReasonCondition(),
         sql`${heartbeatRuns.contextSnapshot}->>'source' = ${STRANDED_SUCCEEDED_IN_PROGRESS_SOURCE}`,
       ),
       gte(heartbeatRuns.createdAt, since),
