@@ -79,10 +79,14 @@ function ReviewRun({ issueId, actionId, runId, repairStatus, onRecorded }: {
   const [outcome, setOutcome] = useState<ExecutionReconciliation["actionOutcome"] | "">("");
   const [evidence, setEvidence] = useState("");
   const [repair, setRepair] = useState("");
-  const ready = stopped && outcome !== "" && evidence.trim().length >= 20 && (!repairStatus || repair.trim().length >= 20);
+  const missing = !stopped ? "Confirm that the agent and its tools stopped."
+    : !outcome ? "Choose which actions the agent completed."
+    : evidence.trim().length < 20 ? "Describe what you verified in at least 20 characters."
+    : repairStatus && repair.trim().length < 20 ? "Describe the repair in at least 20 characters."
+    : null;
   const submit = useMutation({
     mutationFn: () => {
-      if (!ready || !outcome) throw new Error("Check the run and record its outcome first.");
+      if (missing || !outcome) throw new Error("Check the run and record its outcome first.");
       return issuesApi.resolveRecoveryAction(issueId, {
         actionId, outcome: "restored", sourceIssueStatus: repairStatus ?? "todo",
         executionReconciliation: { runId, providerStopped: true, actionOutcome: outcome, outcomeEvidence: evidence.trim(),
@@ -125,10 +129,12 @@ function ReviewRun({ issueId, actionId, runId, repairStatus, onRecorded }: {
             <p>Recording the repair won’t restart the task.</p>
           </>}
         </fieldset>
+        {missing && <p id={`${id}-missing`} role="status" className="text-sm text-muted-foreground">{missing}</p>}
         {submit.error && <p role="alert" className="text-sm text-destructive">{describeError(submit.error).body}</p>}
         <DialogFooter className="sm:justify-between">
           <DialogClose asChild><Button variant="outline" disabled={submit.isPending}>Keep on hold</Button></DialogClose>
-          <Button disabled={!ready || submit.isPending} onClick={() => submit.mutate()}>
+          <Button className="transition-colors" disabled={!!missing || submit.isPending}
+            aria-describedby={missing ? `${id}-missing` : undefined} onClick={() => submit.mutate()}>
             {submit.isPending ? "Recording…" : repairStatus ? "Record repair" : "Record and continue"}
           </Button>
         </DialogFooter>

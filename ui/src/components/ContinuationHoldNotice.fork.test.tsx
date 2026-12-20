@@ -40,23 +40,33 @@ it.each([false, true])("a returned decision opens the board review for an in-pro
     const form = document.querySelector('[role="dialog"]')!;
     const record = [...form.querySelectorAll("button")].find(b => b.textContent === (repair ? "Record repair" : "Record and continue"));
     expect(record?.disabled).toBe(true);
+    const hint = () => document.getElementById(record!.getAttribute("aria-describedby") ?? "")?.textContent;
+    expect(hint()).toContain("Confirm");
     expect(form.textContent).toContain("Keep on hold");
     const fields = form.querySelectorAll("textarea");
     expect(fields).toHaveLength(repair ? 2 : 1);
     await act(async () => {
       form.querySelector<HTMLElement>('[role="checkbox"]')!.click();
+    });
+    expect(hint()).toContain("Choose");
+    await act(async () => {
       const select = form.querySelector("select")!;
       select.value = "not_performed";
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     for (const field of fields) {
-      expect(record?.disabled).toBe(true);
-      await act(async () => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "I checked the run and verified its output.");
+      const fill = (value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
         field.dispatchEvent(new Event("input", { bubbles: true }));
       });
+      await fill("Checked.");
+      expect(record?.disabled).toBe(true);
+      expect(hint()).toContain(field === fields[0] ? "what you verified" : "the repair");
+      expect(hint()).toContain("20 characters");
+      await fill("I checked the run and verified its output.");
     }
     expect(record?.disabled).toBe(false);
+    expect(hint()).toBeUndefined();
   } finally {
     await act(async () => root.unmount());
     host.remove();
