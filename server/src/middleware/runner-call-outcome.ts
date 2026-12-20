@@ -34,15 +34,22 @@ export function runnerCallOutcomeMiddleware(db: Db): RequestHandler {
       next();
       return;
     }
-    let finished: boolean;
+    let finished = false;
     try {
-      await persistActivity(db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
-        action: RUNNER_API_RECEIVED_ACTION, entityType: "heartbeat_run", entityId: runId, details: { callKey } });
-      const [run] = await db.select({ finishedAt: heartbeatRuns.finishedAt, released: sql<boolean>`exists (select 1 from ${activityLog}
-        where ${activityLog.companyId} = ${companyId} and ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
-        and ${activityLog.details}->>'callKey' = ${callKey})` }).from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).limit(1);
-      finished = Boolean(run?.finishedAt || run?.released);
+      // The arrival marker and the finished/released decision commit together while the run row is
+      // share-locked. A run that ends after this decision cannot make a committed marker belong to a
+      // request the middleware then refused: once a marker is visible, the request was admitted to
+      // its route (or was already refused at this same commit). Without the row lock a finish that
+      // commits between the marker write and the read turns an in-flight call into a 409 refusal.
+      await db.transaction(async (tx) => {
+        const [run] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, released: sql<boolean>`exists (select 1 from ${activityLog}
+          where ${activityLog.companyId} = ${companyId} and ${activityLog.runId} = ${runId} and ${activityLog.action} = ${RUNNER_API_RELEASED_ACTION}
+          and ${activityLog.details}->>'callKey' = ${callKey})` }).from(heartbeatRuns)
+          .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId))).for("share").limit(1);
+        finished = Boolean(run?.finishedAt || run?.released);
+        await persistActivity(tx as unknown as Db, { companyId, actorType: "agent", actorId: agentId, agentId, runId,
+          action: RUNNER_API_RECEIVED_ACTION, entityType: "heartbeat_run", entityId: runId, details: { callKey } });
+      });
     } catch (err) {
       next(err);
       return;
