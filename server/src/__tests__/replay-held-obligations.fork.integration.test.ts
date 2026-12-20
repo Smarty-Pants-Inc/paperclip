@@ -69,11 +69,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     return queuedId;
   }
 
-  async function fixture(errorCode = "controller_lease_lost") {
+  async function fixture(errorCode = "controller_lease_lost", ageHours = 0) {
     resetBacklogContinuationPacingForTests(h.db);
     const { companyId, workerId: agentId, reviewerId: sender } = await h.seedCompany("RPL");
     const db = h.db, userId = randomUUID(), runId = randomUUID(), commentId = randomUUID();
-    const ago = (hours: number) => new Date(Date.now() - hours * 3_600_000);
+    const ago = (hours: number) => new Date(Date.now() - (ageHours + hours) * 3_600_000);
     await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, createdAt: ago(5), updatedAt: ago(5) });
     await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
     await db.update(companies).set({ defaultResponsibleUserId: userId, defaultDecisionOwnerUserId: userId }).where(eq(companies.id, companyId));
@@ -164,10 +164,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect(started[0]).toMatchObject({ retryOfRunId: f.runId, contextSnapshot: { wakeCommentIds: [f.commentId] } });
   });
 
-  it.each(["workspace_busy", "busy with usage", "busy diagnostic", "busy at admission", "busy without proof", "busy missing legacy proof", "cancelled", "unverified", "later Stop", "exhausted"])("late work after %s", async shape => {
-    const f = await fixture("native_restart_recovery_blocked");
+  it.each(["workspace_busy", "busy with usage", "old busy", "busy diagnostic", "busy at admission", "busy without proof", "busy missing legacy proof", "cancelled", "unverified", "later Stop", "exhausted"])("late work after %s", async shape => {
+    const age = shape === "old busy" ? 25 : 0;
+    const f = await fixture("native_restart_recovery_blocked", age);
     const { companyId, agentId, issueId, runId } = f;
-    const at = (minutes: number) => new Date(Date.now() - minutes * 60_000);
+    const at = (minutes: number) => new Date(Date.now() - (age * 60 + minutes) * 60_000);
     if (shape === "exhausted") {
       const action = await f.readAction();
       const recovery = createSystemRecovery(runId);
@@ -194,7 +195,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         errorCode: "execution_reconciliation_required", createdAt: at(140 - i), finishedAt: at(140 - i), contextSnapshot: { issueId, wakeReason } });
     }
     if (shape === "busy at admission") await f.approve();
-    if (shape === "workspace_busy" || shape === "busy with usage" || shape === "busy at admission") await f.intent();
+    if (shape === "workspace_busy" || shape === "busy with usage" || shape === "old busy" || shape === "busy at admission") await f.intent();
     if (["cancelled", "unverified", "later Stop", "busy diagnostic", "busy without proof", "busy missing legacy proof"].includes(shape)) await f.heartbeat.wakeup(agentId, { source: "automation",
       triggerDetail: "system", reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId } });
     else await f.peer();
@@ -207,7 +208,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       expect(started[0]).toMatchObject({ retryOfRunId: runId, contextSnapshot: { wakeCommentIds: [f.commentId] } });
     } else {
       expect(started).toHaveLength(0);
-      if (shape === "unverified" || shape === "later Stop") expect(await f.cards()).toHaveLength(0);
+      if (shape === "later Stop") expect(await f.cards()).toHaveLength(0);
       else expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active", metadata: { ownerType: "board" } },
         decisionVerbs: [{ id: "open_recovery" }] }]);
       expect((await f.readAction()).evidence.automaticRecovery).toMatchObject({ runId, replay: "blocked" });
