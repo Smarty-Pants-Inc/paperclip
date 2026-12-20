@@ -95,6 +95,7 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
     expect(res.status).toBe(403);
     expect(res.body.error).toContain("env.ANTHROPIC_API_KEY");
     expect(res.body.error).toContain("/api/agents/me/secret-proposals");
+    expect(res.body.error).toContain("A long-lived agent key cannot make proposals");
     expect(await targetState(companyId, target.id)).toEqual({ env: {}, boundSecretIds: [] });
   });
 

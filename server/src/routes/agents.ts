@@ -3109,14 +3109,17 @@ export function agentRoutes(
           eq(companySecretBindings.targetType, "agent"),
           eq(companySecretBindings.targetId, caller.id),
         ));
-        for (const row of rows) held.add(key(row.secretId));
+        for (const row of rows) if (typeof row.secretId === "string") held.add(key(row.secretId));
       }
     }
     const refused = [...new Set(added.filter((ref) => !held.has(key(ref.secretId))).map((ref) => ref.configPath))];
     if (refused.length === 0) return;
     throw forbidden(
       `An agent key can bind only a secret its own agent already holds (${refused.sort().join(", ")}). `
-        + "Ask for the binding with POST /api/agents/me/secret-proposals (kind \"binding\"); a person confirms it.",
+        + "Inside a heartbeat run, the run's own agent token can ask for the binding with "
+        + "POST /api/agents/me/secret-proposals (kind \"binding\"), for its own agent or one of its reports; "
+        + "a person confirms it. A long-lived agent key cannot make proposals: "
+        + "a board user sets this binding on the agent's configuration.",
     );
   }
 
