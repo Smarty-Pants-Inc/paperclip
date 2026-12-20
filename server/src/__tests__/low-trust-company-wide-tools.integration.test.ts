@@ -1,0 +1,795 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agents,
+  companies,
+  companyMemberships,
+  connectionGrants,
+  createDb,
+  heartbeatRuns,
+  issues,
+  toolApplications,
+  toolCatalogEntries,
+  toolConnectionInstalls,
+  toolConnections,
+  toolInvocations,
+  toolPolicies,
+  toolProfileBindings,
+  toolProfileEntries,
+  toolProfiles,
+} from "@paperclipai/db";
+import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
+import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+
+vi.mock("../services/subscription-refresh.js", () => ({
+  refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined),
+}));
+
+const GOOGLE_GMAIL_READ_SCOPE = "https://www.googleapis.com/auth/gmail.readonly";
+
+type Db = ReturnType<typeof createDb>;
+
+const support = await getEmbeddedPostgresTestSupport();
+const describeDb = support.supported ? describe : describe.skip;
+
+describeDb("low-trust company-wide tool gateway access", () => {
+  let temp: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: Db;
+  let home: string;
+
+  beforeAll(async () => {
+    home = await realpath(await mkdtemp(path.join(os.tmpdir(), "paperclip-low-trust-tools-")));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_INSTANCE_ID", "low-trust-tools-test");
+    temp = await startEmbeddedPostgresTestDatabase("paperclip-low-trust-tools-");
+    db = createDb(temp.connectionString);
+    await instanceSettingsService(db).updateExperimental({ enableGoogleWorkspaceConnector: true });
+  }, 90_000);
+
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await db?.$client.end({ timeout: 1 });
+    await temp?.cleanup();
+    if (home) await rm(home, { recursive: true, force: true });
+  });
+
+  async function createCategoryFixture(input: {
+    grant?: "company" | "none";
+    lowTrust?: boolean;
+    userId?: string;
+    withAi?: boolean;
+  } = {}) {
+    const company = await db.insert(companies).values({
+      name: `Low trust tools ${randomUUID()}`,
+      issuePrefix: `LT${randomUUID().slice(0, 6).toUpperCase()}`,
+    }).returning().then((rows) => rows[0]!);
+    const userId = input.userId ?? `owner-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({
+      companyId: company.id,
+      principalType: "user",
+      principalId: userId,
+      membershipRole: "owner",
+      status: "active",
+    });
+    const standardAgent = await db.insert(agents).values({
+      companyId: company.id,
+      name: `Standard agent ${randomUUID().slice(0, 8)}`,
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    }).returning().then((rows) => rows[0]!);
+    const lowTrustAgent = await db.insert(agents).values({
+      companyId: company.id,
+      name: `Low trust agent ${randomUUID().slice(0, 8)}`,
+      role: "engineer",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: input.lowTrust === false ? {} : { trustPreset: "low_trust_review" },
+    }).returning().then((rows) => rows[0]!);
+    const issue = await db.insert(issues).values({
+      companyId: company.id,
+      title: "Company-wide tools",
+      status: "in_progress",
+      assigneeAgentId: lowTrustAgent.id,
+    }).returning().then((rows) => rows[0]!);
+    const run = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: lowTrustAgent.id,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: issue.id },
+    }).returning().then((rows) => rows[0]!);
+    const standardRun = await db.insert(heartbeatRuns).values({
+      companyId: company.id,
+      agentId: standardAgent.id,
+      invocationSource: "assignment",
+      status: "running",
+      contextSnapshot: { issueId: null },
+    }).returning().then((rows) => rows[0]!);
+
+    const createConnection = async (inputConnection: {
+      category: string;
+      applicationKey: string;
+      applicationName: string;
+      name: string;
+      toolName: string;
+      config: Record<string, unknown>;
+      authKind?: string;
+      grantProviderTenant?: Record<string, unknown>;
+      catalogGrant?: boolean;
+    }) => {
+      const application = await db.insert(toolApplications).values({
+        companyId: company.id,
+        applicationKey: inputConnection.applicationKey,
+        name: inputConnection.applicationName,
+        type: "mcp_http",
+        status: "active",
+      }).returning().then((rows) => rows[0]!);
+      const connection = await db.insert(toolConnections).values({
+        companyId: company.id,
+        applicationId: application.id,
+        name: inputConnection.name,
+        uid: `test/${randomUUID()}`,
+        transport: "mcp_remote",
+        authKind: inputConnection.authKind ?? "none",
+        credentialPolicy: "shared",
+        status: "active",
+        enabled: true,
+        healthStatus: "ok",
+        config: inputConnection.config,
+      }).returning().then((rows) => rows[0]!);
+      await db.insert(connectionGrants).values({
+        companyId: company.id,
+        connectionId: connection.id,
+        kind: "organization",
+        credentialSecretRefs: [],
+        status: "active",
+        isDefault: true,
+        ...(inputConnection.grantProviderTenant ? { providerTenant: inputConnection.grantProviderTenant } : {}),
+      });
+      const catalogEntry = await db.insert(toolCatalogEntries).values({
+        companyId: company.id,
+        applicationId: application.id,
+        connectionId: connection.id,
+        entryKind: "tool",
+        name: inputConnection.toolName,
+        toolName: inputConnection.toolName,
+        title: inputConnection.toolName,
+        riskLevel: "read",
+        isReadOnly: true,
+        status: "active",
+        versionHash: randomUUID(),
+        schemaHash: randomUUID(),
+      }).returning().then((rows) => rows[0]!);
+      if (input.grant !== "none") {
+        await db.insert(toolConnectionInstalls).values({
+          companyId: company.id,
+          connectionId: connection.id,
+          targetType: "company",
+          targetId: company.id,
+        });
+        const profile = await db.insert(toolProfiles).values({
+          companyId: company.id,
+          profileKey: `app:${connection.id}`,
+          name: `${inputConnection.name} access`,
+          description: "Company-wide installed connection",
+          status: "active",
+          defaultAction: "deny",
+          metadata: {
+            source: "app_gallery_finish",
+            connectionId: connection.id,
+          },
+        }).returning().then((rows) => rows[0]!);
+        await db.insert(toolProfileEntries).values({
+          companyId: company.id,
+          profileId: profile.id,
+          selectorType: "catalog_entry",
+          effect: "include",
+          catalogEntryId: catalogEntry.id,
+          connectionId: connection.id,
+          applicationId: application.id,
+        });
+        await db.insert(toolProfileBindings).values({
+          companyId: company.id,
+          profileId: profile.id,
+          targetType: "company",
+          targetId: company.id,
+          priority: 100,
+          metadata: {
+            source: "app_gallery_finish",
+            connectionId: connection.id,
+          },
+        });
+      }
+      return { category: inputConnection.category, application, connection, catalogEntry };
+    };
+
+    const remoteMcp = await createConnection({
+      category: "remote_mcp",
+      applicationKey: "remote-mcp",
+      applicationName: "Org Memory MCP",
+      name: "Org Memory MCP",
+      toolName: "remember_org_fact",
+      config: { url: "https://8.8.8.8/mcp" },
+    });
+    const github = await createConnection({
+      category: "github_app",
+      applicationKey: "github",
+      applicationName: "GitHub",
+      name: "GitHub App",
+      toolName: "search_issues",
+      authKind: "oauth",
+      config: {
+        url: "https://8.8.8.8/mcp",
+        sourceTemplateKey: "github",
+        connectionMethodKey: "app-installation",
+        methodConfig: { appId: "1234", installationId: "5678" },
+      },
+    });
+    const googleWorkspace = await createConnection({
+      category: "google_workspace",
+      applicationKey: "google-workspace",
+      applicationName: "Google Workspace",
+      name: "Google Workspace",
+      toolName: "gmail__get_message",
+      authKind: "oauth",
+      config: {
+        url: "https://workspacemcp.googleapis.com/mcp/v1",
+        sourceTemplateKey: "google-workspace",
+      },
+      grantProviderTenant: {
+        oauth: { scopes: [GOOGLE_GMAIL_READ_SCOPE], scopeSource: "provider" },
+      },
+    });
+
+    const companyWideAiConnections: Array<{ id: string; name: string; grantId: string }> = [];
+    let agentAiConnection: { id: string; grantId: string; name: string } | null = null;
+    if (input.withAi !== false) {
+      const ai = aiConnectionService(db);
+      for (let index = 0; index < 5; index += 1) {
+        const saved = await ai.save(company.id, userId, {
+          provider: "openai",
+          method: "api_key",
+          ownership: "shared",
+          name: `Company model gateway ${index + 1}`,
+          apiKey: `sk-company-fixture-${index + 1}`,
+          agentIds: [],
+          allAgents: true,
+        }, `sk-company-fixture-${index + 1}`);
+        companyWideAiConnections.push({
+          id: saved.connectionId,
+          grantId: saved.grantId,
+          name: `Company model gateway ${index + 1}`,
+        });
+      }
+      const own = await ai.save(company.id, userId, {
+        provider: "openai",
+        method: "api_key",
+        ownership: "personal",
+        name: "Low trust agent own model connection",
+        apiKey: "sk-low-trust-own-fixture",
+        agentIds: [lowTrustAgent.id],
+        allAgents: false,
+      }, "sk-low-trust-own-fixture");
+      agentAiConnection = { id: own.connectionId, grantId: own.grantId, name: "Low trust agent own model connection" };
+    }
+
+    return {
+      company,
+      userId,
+      standardAgent,
+      lowTrustAgent,
+      issue,
+      run,
+      standardRun,
+      remoteMcp,
+      github,
+      googleWorkspace,
+      companyWideAiConnections,
+      agentAiConnection,
+      categories: [remoteMcp, github, googleWorkspace],
+    };
+  }
+
+  function createGateway() {
+    const calls: Array<{ url: string; method: string; name?: string }> = [];
+    const gateway = createToolGatewayService(db, {
+      toolActionSigningSecret: "low-trust-test-signing-secret",
+      remoteHttpRequest: async (url, init) => {
+        const payload = JSON.parse(String(init.body)) as {
+          id?: string | number;
+          method?: string;
+          params?: { name?: string; uri?: string };
+        };
+        calls.push({ url, method: payload.method ?? "", name: payload.params?.name });
+        if (payload.method === "notifications/initialized") return new Response(null, { status: 202 });
+        if (payload.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: {
+              protocolVersion: "2025-03-26",
+              capabilities: { tools: {}, resources: {} },
+              serverInfo: { name: "fixture-mcp", version: "1" },
+            },
+          });
+        }
+        if (payload.method === "resources/list") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { resources: [{ uri: "fixture://org-memory/1", name: "Org memory" }] },
+          });
+        }
+        if (payload.method === "resources/read") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { contents: [{ uri: payload.params?.uri ?? "fixture://org-memory/1", mimeType: "text/plain", text: "fixture resource" }] },
+          });
+        }
+        if (payload.method === "tools/call") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: payload.id,
+            result: { content: [{ type: "text", text: `called ${payload.params?.name ?? "tool"}` }] },
+          });
+        }
+        return Response.json({ jsonrpc: "2.0", id: payload.id, result: { tools: [] } });
+      },
+    });
+    return { gateway, calls };
+  }
+
+  it("denies every company-wide install category to a low-trust agent named by no policy and records low_trust_default_deny", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+
+    const categoryCounts = {
+      remote_mcp: f.categories.filter((row) => row.category === "remote_mcp").length,
+      github_app: f.categories.filter((row) => row.category === "github_app").length,
+      google_workspace: f.categories.filter((row) => row.category === "google_workspace").length,
+      company_wide_ai: f.companyWideAiConnections.length,
+    };
+    expect(categoryCounts).toEqual({
+      remote_mcp: 1,
+      github_app: 1,
+      google_workspace: 1,
+      company_wide_ai: 5,
+    });
+
+    const standardSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const standardTools = await gateway.listToolsForSession(standardSession.token);
+    const standardToolFor = (connectionId: string) =>
+      standardTools.find((tool) => tool.connectionId === connectionId);
+    const remoteTool = standardToolFor(f.remoteMcp.connection.id);
+    const githubTool = standardToolFor(f.github.connection.id);
+    const googleTool = standardToolFor(f.googleWorkspace.connection.id);
+    expect(remoteTool).toBeDefined();
+    expect(githubTool).toBeDefined();
+    expect(googleTool).toBeDefined();
+
+    const lowTrustSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    });
+    const lowTrustTools = await gateway.listToolsForSession(lowTrustSession.token);
+    const deniedConnectionIds = new Set([
+      f.remoteMcp.connection.id,
+      f.github.connection.id,
+      f.googleWorkspace.connection.id,
+    ]);
+    expect(lowTrustTools.filter((tool) => tool.connectionId && deniedConnectionIds.has(tool.connectionId))).toEqual([]);
+
+    await expect(gateway.executeTool({
+      sessionToken: lowTrustSession.token,
+      tool: remoteTool!.name,
+      parameters: { fact: "fixture" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "low_trust_default_deny" });
+
+    const [remoteInvocation] = await db
+      .select()
+      .from(toolInvocations)
+      .where(and(
+        eq(toolInvocations.companyId, f.company.id),
+        eq(toolInvocations.connectionId, f.remoteMcp.connection.id),
+        eq(toolInvocations.agentId, f.lowTrustAgent.id),
+      ));
+    expect(remoteInvocation).toMatchObject({
+      policyDecision: "deny",
+      status: "denied",
+      errorCode: "low_trust_default_deny",
+    });
+
+    const policy = toolAccessPolicyService(db);
+    for (const category of f.categories) {
+      const decision = await policy.decide({
+        companyId: f.company.id,
+        actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+        runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+        request: {
+          connectionId: category.connection.id,
+          catalogEntryId: category.catalogEntry.id,
+          toolName: category.catalogEntry.toolName,
+        },
+      });
+      expect(decision, category.category).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        reasonCode: "low_trust_default_deny",
+      });
+    }
+    for (const aiConnection of f.companyWideAiConnections) {
+      const decision = await policy.decide({
+        companyId: f.company.id,
+        actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+        runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+        request: {
+          connectionId: aiConnection.id,
+          toolName: "model_gateway",
+          arguments: {},
+        },
+      });
+      expect(decision, aiConnection.name).toMatchObject({
+        allowed: false,
+        decision: "deny",
+        reasonCode: "low_trust_default_deny",
+      });
+    }
+  });
+
+  it("leaves standard agents and their company-wide tools unchanged", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const session = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const tools = await gateway.listToolsForSession(session.token);
+    for (const category of f.categories) {
+      expect(tools.find((tool) => tool.connectionId === category.connection.id), category.category).toBeDefined();
+    }
+    const remoteTool = tools.find((tool) => tool.connectionId === f.remoteMcp.connection.id)!;
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: remoteTool.name,
+      parameters: { fact: "standard" },
+    })).resolves.toBeDefined();
+    const decision = await toolAccessPolicyService(db).decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.standardAgent.id, agentId: f.standardAgent.id },
+      runContext: { heartbeatRunId: f.standardRun.id },
+      request: {
+        connectionId: f.remoteMcp.connection.id,
+        catalogEntryId: f.remoteMcp.catalogEntry.id,
+        toolName: f.remoteMcp.catalogEntry.toolName,
+      },
+    });
+    expect(decision).toMatchObject({ allowed: true, decision: "allow", reasonCode: "allow_profile" });
+  });
+
+  it("allows only the connection named by an enabled allow policy that names the low-trust agent by id", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow org memory for this low-trust agent",
+      description: "Explicit operator allow for one connection.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: {
+        agentId: f.lowTrustAgent.id,
+        connectionId: f.remoteMcp.connection.id,
+      },
+    });
+    const session = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    });
+    const tools = await gateway.listToolsForSession(session.token);
+    const allowedTools = tools.filter((tool) =>
+      tool.connectionId === f.remoteMcp.connection.id
+      || tool.connectionId === f.github.connection.id
+      || tool.connectionId === f.googleWorkspace.connection.id);
+    expect(allowedTools.map((tool) => tool.connectionId)).toEqual([f.remoteMcp.connection.id]);
+
+    const remoteTool = allowedTools[0]!;
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: remoteTool.name,
+      parameters: { fact: "explicitly allowed" },
+    })).resolves.toBeDefined();
+
+    const otherDecision = await toolAccessPolicyService(db).decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+      runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+      request: {
+        connectionId: f.github.connection.id,
+        catalogEntryId: f.github.catalogEntry.id,
+        toolName: f.github.catalogEntry.toolName,
+      },
+    });
+    expect(otherDecision).toMatchObject({
+      allowed: false,
+      decision: "deny",
+      reasonCode: "low_trust_default_deny",
+    });
+  });
+
+  it("keeps the low-trust agent's own agent-target model connection serving adapter model calls while company-wide AI gateways are denied in the tool path", async () => {
+    const f = await createCategoryFixture();
+    expect(f.companyWideAiConnections).toHaveLength(5);
+    expect(f.agentAiConnection).not.toBeNull();
+    const policy = toolAccessPolicyService(db);
+    for (const aiConnection of f.companyWideAiConnections) {
+      await expect(policy.decide({
+        companyId: f.company.id,
+        actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+        runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+        request: { connectionId: aiConnection.id, toolName: "model_gateway", arguments: {} },
+      })).resolves.toMatchObject({
+        allowed: false,
+        decision: "deny",
+        reasonCode: "low_trust_default_deny",
+      });
+    }
+    const cwd = path.join(home, `project-${randomUUID().slice(0, 8)}`);
+    await mkdir(cwd, { recursive: true });
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      responsibleUserId: f.userId,
+      adapterType: "codex_local",
+      binding: { provider: "openai", method: "api_key", mode: "responsible_user" },
+      config: { cwd, model: "gpt-5.4" },
+    });
+    try {
+      expect(runtime.attribution).toMatchObject({
+        connectionId: f.agentAiConnection!.id,
+        grantId: f.agentAiConnection!.grantId,
+        provider: "openai",
+      });
+      expect(runtime.config.env.OPENAI_API_KEY).toBe("sk-low-trust-own-fixture");
+    } finally {
+      await runtime.cleanup();
+    }
+  });
+
+  it("still lets an existing block policy win over an allow policy naming the low-trust agent", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    await db.insert(toolPolicies).values([
+      {
+        companyId: f.company.id,
+        name: "Block org memory",
+        description: "Operator block.",
+        policyType: "block",
+        priority: 1,
+        enabled: true,
+        selectors: { connectionId: f.remoteMcp.connection.id },
+      },
+      {
+        companyId: f.company.id,
+        name: "Allow org memory to low-trust agent",
+        description: "Lower-priority allow.",
+        policyType: "allow",
+        priority: 10,
+        enabled: true,
+        selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+      },
+    ]);
+    const session = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    });
+    const tools = await gateway.listToolsForSession(session.token);
+    expect(tools.find((tool) => tool.connectionId === f.remoteMcp.connection.id)).toBeUndefined();
+    const standardSession = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.standardAgent.id,
+      runId: f.standardRun.id,
+    });
+    const remoteTool = (await gateway.listToolsForSession(standardSession.token))
+      .find((tool) => tool.connectionId === f.remoteMcp.connection.id);
+    if (remoteTool) {
+      await expect(gateway.executeTool({
+        sessionToken: session.token,
+        tool: remoteTool.name,
+        parameters: {},
+      })).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+    }
+    const [blockedInvocation] = await db
+      .select()
+      .from(toolInvocations)
+      .where(and(
+        eq(toolInvocations.companyId, f.company.id),
+        eq(toolInvocations.connectionId, f.remoteMcp.connection.id),
+        eq(toolInvocations.agentId, f.lowTrustAgent.id),
+      ));
+    if (remoteTool) {
+      expect(blockedInvocation).toMatchObject({
+        policyDecision: "deny",
+        status: "denied",
+        errorCode: "deny_policy_block",
+      });
+    } else {
+      const decision = await toolAccessPolicyService(db).decide({
+        companyId: f.company.id,
+        actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+        runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+        request: {
+          connectionId: f.remoteMcp.connection.id,
+          catalogEntryId: f.remoteMcp.catalogEntry.id,
+          toolName: f.remoteMcp.catalogEntry.toolName,
+        },
+      });
+      expect(decision).toMatchObject({ allowed: false, decision: "deny", reasonCode: "deny_policy_block" });
+    }
+  });
+
+  it("keeps a company approval policy in force when an allow names the low-trust agent, and still denies without the named allow", async () => {
+    const f = await createCategoryFixture();
+    const decide = () => toolAccessPolicyService(db).decide({
+      companyId: f.company.id,
+      actor: { actorType: "agent", actorId: f.lowTrustAgent.id, agentId: f.lowTrustAgent.id },
+      runContext: { heartbeatRunId: f.run.id, issueId: f.issue.id },
+      request: {
+        connectionId: f.remoteMcp.connection.id,
+        catalogEntryId: f.remoteMcp.catalogEntry.id,
+        toolName: f.remoteMcp.catalogEntry.toolName,
+      },
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Approve org memory calls",
+      description: "Company approval.",
+      policyType: "require_approval",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id },
+    });
+    // The approval alone names nobody, so it does not lift the low-trust default deny.
+    expect(await decide()).toMatchObject({ allowed: false, reasonCode: "low_trust_default_deny" });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow org memory to low-trust agent",
+      description: "Lower-priority named allow.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+    });
+    // A named allow below the approval leads to approval, never to execution.
+    expect(await decide()).toMatchObject({ allowed: false, reasonCode: "requires_approval_policy" });
+  });
+
+  it("does not expose company-wide MCP resources or prompts through a named gateway to a low-trust agent", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-context-${randomUUID()}`,
+      name: "Named context gateway",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Low trust context gateway",
+        profileId: profile!.id,
+        agentId: f.lowTrustAgent.id,
+        issueId: f.issue.id,
+      },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: { name: "Context client", clientLabel: "Context client", ownerNote: "" },
+    });
+    const listed = await gateway.executeContextForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+      method: "resources/list",
+    });
+    expect(listed.resources).toEqual([]);
+  });
+
+  it("lets an application block hide a named-allowed connection's MCP resources from a low-trust agent", async () => {
+    const f = await createCategoryFixture();
+    const { gateway } = createGateway();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-context-block-${randomUUID()}`,
+      name: "Named context gateway",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow remote MCP to low-trust agent",
+      description: "Named allow.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+    });
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: { name: "Low trust context gateway", profileId: profile!.id, agentId: f.lowTrustAgent.id, issueId: f.issue.id },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: { name: "Context client", clientLabel: "Context client", ownerNote: "" },
+    });
+    const list = () => gateway.executeContextForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+      method: "resources/list",
+    });
+    // The named allow alone lets the agent see the connection's resources.
+    expect((await list()).resources.length).toBeGreaterThan(0);
+    // A company approval ahead of the named allow hides them too: resources have no approval step.
+    const [approval] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Approve remote MCP use",
+      description: "Company approval.",
+      policyType: "require_approval",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id },
+    }).returning();
+    expect((await list()).resources).toEqual([]);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, approval!.id));
+    expect((await list()).resources.length).toBeGreaterThan(0);
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Block the remote MCP application",
+      description: "Application block.",
+      policyType: "block",
+      priority: 1,
+      enabled: true,
+      selectors: { applicationKey: "remote-mcp" },
+    });
+    expect((await list()).resources).toEqual([]);
+  });
+});
