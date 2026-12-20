@@ -21,18 +21,19 @@ type SharedCredentialRefs = {
 };
 
 /**
- * Decides, once, which secret is current at each header or URL credential of
- * a shared connection. Every reader must take that one secret: an agent's call
- * takes it from the default organization grant, which copies the connection's
- * `credentialSecretRefs`; the catalog refresh and health check take it from
- * `credentialRefs`; and a company binding holds one secret per config path.
- * So both lists must name the same secret at that path.
+ * Decides, once, which secret and which version of it are current at each
+ * header or URL credential of a shared connection. Every reader must take that
+ * one version: an agent's call takes it from the default organization grant,
+ * which copies the connection's `credentialSecretRefs`; the catalog refresh and
+ * health check take it from `credentialRefs`; and a company binding holds one
+ * secret per config path. So both lists must name the same secret and version
+ * at that path.
  *
  * `chosen` is the list this write names. Where the two lists name different
- * secrets at one path, the chosen list's secret is current and the other list
- * follows it. A header or URL credential whose path has no secret ref gets
- * one. Only a company secret is made current here: an organization grant never
- * carries a personal one.
+ * secrets, or different versions of one secret, at one path, the chosen list's
+ * secret and version are current and the other list follows them. A header or
+ * URL credential whose path has no secret ref gets one. Only a company secret
+ * is made current here: an organization grant never carries a personal one.
  */
 export async function alignSharedCredentialRefs(
   dbClient: Pick<Db, "select">,
@@ -61,7 +62,8 @@ export async function alignSharedCredentialRefs(
         credentialSecretRefs.push({ secretId: ref.secretId, versionSelector: ref.version ?? "latest", configPath, required: true });
       return ref;
     }
-    if (secretRef.secretId === ref.secretId) return ref;
+    if (secretRef.secretId === ref.secretId
+      && (secretRef.versionSelector ?? "latest") === (ref.version ?? "latest")) return ref;
     if (chosen === "credentialSecretRefs")
       return companyScoped.has(secretRef.secretId)
         ? { ...ref, secretId: secretRef.secretId, version: secretRef.versionSelector ?? "latest" }

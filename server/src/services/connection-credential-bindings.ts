@@ -31,6 +31,7 @@ export async function syncConnectionCredentialBindings(
       ...connection.credentialRefs.map((ref) => ({
         secretId: ref.secretId,
         configPath: credentialRefConfigPath(ref),
+        versionSelector: String(ref.version ?? "latest"),
         projectionClass: "unclassified",
         projectionAllowlistKey: null,
         required: true,
@@ -39,6 +40,7 @@ export async function syncConnectionCredentialBindings(
       ...[...connection.credentialSecretRefs, ...grantSecretRefs, ...activeGrants.flatMap((grant) => grant.refs)].map((ref) => ({
         secretId: ref.secretId,
         configPath: ref.configPath,
+        versionSelector: String(ref.versionSelector ?? "latest"),
         projectionClass: ref.projectionClass ?? "unclassified",
         projectionAllowlistKey: ref.projectionAllowlistKey ?? null,
         required: ref.required ?? true,
@@ -101,7 +103,8 @@ export async function syncConnectionCredentialBindings(
     // credentialSecretRef) failed the insert below. The last entry at a path
     // wins, so a grant's ref is kept over the connection's credentialSecretRefs,
     // and both over its credentialRefs. The gateway resolves a credential from
-    // the grant's secret ref at that path, so that is the secret to bind.
+    // the grant's secret ref at that path, so that is the secret to bind, at
+    // the version that ref selects.
     const companyBindings = [...new Map(rawBindings
       .filter((ref) => secretById.get(ref.secretId)?.scope !== "user")
       .map((ref) => [ref.configPath, ref])).values()];
@@ -112,6 +115,7 @@ export async function syncConnectionCredentialBindings(
       targetType: "tool_connection" as const,
       targetId: connection.id,
       configPath: ref.configPath,
+      versionSelector: ref.versionSelector,
       required: ref.required,
       label: ref.label,
       projectionClass: ref.projectionClass,
