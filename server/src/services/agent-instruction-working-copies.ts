@@ -125,12 +125,12 @@ export function agentInstructionWorkingCopyService(db: Db, options: { environmen
       requireDue ? or(isNull(copies.nextAttemptAt), lte(copies.nextAttemptAt, new Date())) : undefined, condition,
       owner ? runAttemptOwnerHeldSql(owner, row.companyId) : undefined,
     );
-    const updated = await tryPatchWhere(row, values, where, signalsCollection, signalsCleanup, signalsCommit);
-    if (!updated && owner) await assertRunAttemptOwnerHeld(db, owner, row.companyId);
+    const updated = await tryPatchWhere(row, values, where, signalsCollection, signalsCleanup, signalsCommit, tx);
+    if (!updated && owner) await assertRunAttemptOwnerHeld(tx ?? db, owner, row.companyId);
     return updated;
   }
   async function tryPatchWhere(row: Copy, values: Partial<typeof copies.$inferInsert>, where: SQL | undefined,
-    signalsCollection: boolean, signalsCleanup: boolean, signalsCommit: boolean) {
+    signalsCollection: boolean, signalsCleanup: boolean, signalsCommit: boolean, tx?: Db) {
     const next = { ...row, ...values } as Copy;
     if (onlyDefers(row, next)) {
       const deferWrite = async (conn: Db) => (await conn.update(copies).set({ ...values, updatedAt: new Date() }).where(where).returning())[0];

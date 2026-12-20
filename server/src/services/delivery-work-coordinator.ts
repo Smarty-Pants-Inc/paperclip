@@ -59,7 +59,7 @@ export function createDeliveryWorkCoordinator(input: {
       if (stopped) throw new Error("Delivery coordinator is stopped");
       if (workers.has(queue)) throw new Error(`Delivery worker already registered: ${queue}`);
       if (input.enabled === false) {
-        const worker = { wake() {}, async stop() { task.onStop?.(); } };
+        const worker = { wake() {}, reschedule() {}, async stop() { task.onStop?.(); } };
         workers.set(queue, worker);
         return { ready: Promise.resolve(), ...worker };
       }
