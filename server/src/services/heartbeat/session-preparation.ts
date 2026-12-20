@@ -241,12 +241,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
   const priorSources = taskSession?.sessionParamsJson?.__paperclipConnectionSources as Record<string, string> | undefined;
-  // Equal fingerprints need no replay. Carry their inventory forward, so an edit while hidden cannot be mistaken for availability.
-  const inventory = piSession && issueRef && (!taskSession || storedFingerprintDiffers || earlyResetTaskSession)
-    ? await connectionInventory(db, binding) : null;
-  if (piSession) sessionConfigMetadata.connectionSources = inventory ? inventoryDigests(inventory) : priorSources;
+  const legacySourceRunId = taskSession?.sessionParamsJson?.__paperclipConnectionSourceRunId ?? taskSession?.lastRunId;
+  const inventory = piSession && issueRef && storedFingerprintDiffers ? await connectionInventory(db, binding) : null;
   const availability = inventory && storedFingerprintDiffers && taskSession?.lastRunId && isNativeSessionId(taskSessionId) && issueRef
-    ? await connectionAvailabilityReplay(db, { ...binding, inventory, savedDigests: priorSources, issueId: issueRef.id,
+    ? await connectionAvailabilityReplay(db, { ...binding, inventory, savedDigests: priorSources, legacySourceRunId, issueId: issueRef.id,
       sessionId: taskSessionId, savedRunId: taskSession.lastRunId, candidate: sessionConfigMetadataInput }) : null;
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
   if (importedManagedInstructions) {
@@ -460,6 +458,18 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     !taskSessionCredentialCompatible ? run.id : null;
   const taskResumeSessionId = taskSessionCredentialCompatible && taskSessionForRun?.lastRunId &&
     taskSessionForRun.lastRunId !== run.id && isNativeSessionId(taskSessionId) ? taskSessionId : null;
+  if (piSession && issueRef) {
+    // Replay verifies only the sources entering or leaving this turn. Publishing the entire current
+    // inventory would silently accept a different grant or edited guidance for a still-hidden source.
+    // This includes a re-entry by the pointer's own run, which has no next-run resume nomination.
+    if (taskSessionForRun && taskSessionCredentialCompatible && isNativeSessionId(taskSessionId)) {
+      if (priorSources) sessionConfigMetadata.connectionSources = priorSources;
+      else if (isNativeSessionId(legacySourceRunId)) sessionConfigMetadata.connectionSourceRunId = legacySourceRunId;
+      else sessionConfigMetadata.connectionSources = {}; // No verifiable source; do not enroll hidden apps.
+    } else {
+      sessionConfigMetadata.connectionSources = inventoryDigests(inventory ?? await connectionInventory(db, binding));
+    }
+  }
   const getFreshSessionHandoff = issueRef ? createNativeSessionHandoffLoader({
     db, companyId: agent.companyId, issueId: issueRef.id, agentId: agent.id, before: run.createdAt,
     throughCommentId: readNonEmptyString(context.conversationReplayThroughCommentId) ?? (context.interactionKind ? null : wakeCommentId),

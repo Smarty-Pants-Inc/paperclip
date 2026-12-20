@@ -211,11 +211,21 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       await visible(true);
       const finalId = randomUUID();
       await db.insert(heartbeatRuns).values({ ...scope, id: finalId, status: "running", runtimeMode: "native", nativeIssueId: issueId, contextSnapshot: { issueId } });
-      const restored = await turn(finalId, "v1", await pointer(), finalId);
+      const previous = await pointer();
+      const restored = await turn(finalId, "v1", previous, finalId);
       expect(restored.standing?.text).toContain(connection.id);
       expect(restored.standing?.text).not.toContain(second.connection.id);
       expect(restored.prepared.resetTaskSession).toBe(change !== "unchanged");
       expect(restored.prepared.taskResumeSessionId).toBe(change === "unchanged" ? sessionId : null);
+      const params = attachPaperclipSessionMetadataToSessionParams(previous!.sessionParamsJson,
+        restored.prepared.configuredModel, restored.prepared.sessionConfigMetadata)!;
+      if (change === "unchanged") {
+        expect(params.__paperclipConnectionSources).toEqual(previous!.sessionParamsJson!.__paperclipConnectionSources);
+        expect(params.__paperclipConnectionSourceRunId).toBe(previous!.sessionParamsJson!.__paperclipConnectionSourceRunId);
+      } else {
+        expect(params.__paperclipConnectionSources).not.toEqual(previous!.sessionParamsJson!.__paperclipConnectionSources);
+        expect(params).not.toHaveProperty("__paperclipConnectionSourceRunId");
+      }
     });
   });
 

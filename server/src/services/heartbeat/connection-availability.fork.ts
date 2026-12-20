@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { and, eq, gt, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { activityLog, connectionGrantDelegations, connectionGrants, heartbeatRuns, toolConnectionInstalls, toolConnections, toolMcpSkills, type Db } from "@paperclipai/db";
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference, type PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
-import type { ConnectionInstructionsSnapshot } from "@paperclipai/shared";
+import { isUuidLike, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { connectionInstructionBlock, matchingConnectionSources, type InstructionSource } from "../connection-instructions.js";
 import { isMcpSkillKey, MCP_SKILL_KEY_PREFIX } from "../mcp-skill-runtime.js";
@@ -92,7 +92,7 @@ export function previousConnectionSelection<T extends Candidate>(candidate: T, s
 /** Match the checkpoint's exact task and conversation. A saved block cannot supply authorization for another run. */
 export async function connectionAvailabilityReplay(db: Db, input: Binding & {
   issueId: string; sessionId: string; savedRunId: string; inventory: Inventory; savedDigests: Record<string, string> | undefined;
-  candidate: Candidate;
+  candidate: Candidate; legacySourceRunId?: unknown;
 }) {
   const { companyId, agentId, issueId, sessionId, savedRunId, inventory, savedDigests, candidate } = input;
   if (!inventory.size || !Array.isArray(candidate.runtimeSkills)) return null;
@@ -113,15 +113,24 @@ export async function connectionAvailabilityReplay(db: Db, input: Binding & {
   const lost = [...before.ids].filter(id => !after.ids.has(id));
   const gained = [...after.ids].filter(id => !before.ids.has(id));
   const changed = [...lost, ...gained];
-  if (!changed.length || changed.some(id => {
-    const item = inventory.get(id)!;
-    return savedDigests ? savedDigests[hash(id)] !== item.digest
-      : !(item.since <= row.createdAt) || (item.personal && row.responsible !== input.responsibleUserId);
-  })) return null;
-  // Pre-update rows have no inventory. A connection added or edited since that run cannot explain a policy change.
-  if (!savedDigests) {
+  if (!changed.length) return null;
+  if (savedDigests) {
+    if (changed.some(id => savedDigests[hash(id)] !== inventory.get(id)!.digest)) return null;
+  } else {
+    // Read the last selection above, but check assignment and edit history back to the pre-update
+    // checkpoint. An intervening save of this conversation does not verify a hidden source.
+    const sourceId = input.legacySourceRunId ?? savedRunId;
+    if (typeof sourceId !== "string" || !isUuidLike(sourceId)) return null;
+    const [source] = sourceId === savedRunId ? [row] : await db.select({ createdAt: heartbeatRuns.createdAt,
+      responsible: heartbeatRuns.responsibleUserId }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.id, sourceId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, sessionId)));
+    if (!source || source.createdAt > row.createdAt || changed.some(id => {
+      const item = inventory.get(id)!;
+      return item.since > source.createdAt || (item.personal && source.responsible !== input.responsibleUserId);
+    })) return null;
     const [edit] = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
-      inArray(activityLog.entityId, changed), gt(activityLog.createdAt, row.createdAt),
+      inArray(activityLog.entityId, changed), gt(activityLog.createdAt, source.createdAt),
       inArray(activityLog.action, ["tool_connection.updated", "tool_app.connected", "tool_app.reconnected", "tool_app.finished"]))).limit(1);
     if (edit) return null;
   }
