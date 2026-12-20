@@ -110,10 +110,11 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
       },
       guardedFetch,
       async (lease) => {
-        const [fresh] = await db
-          .select()
+        const [snapshot] = await db
+          .select({ action: chatActions, revision: sql<string>`${chatActions}.xmin::text` })
           .from(chatActions)
           .where(eq(chatActions.id, id));
+        const fresh = snapshot?.action;
         if (!fresh || ["processed", "cancelled"].includes(fresh.status)) return;
         let attempts = Number(fresh.result?.attempts ?? 0);
         try {
@@ -201,12 +202,14 @@ export function githubReviewCheckService(db: Db, fetchImpl = fetch) {
           }
           if (current.state === "closed" || current.merged) {
             // Only cancel this check. An unchanged head can still receive an assessment.
+            // A reopen during the provider read advances the action revision:
+            // leave it pending so the worker reads the open pull next time.
             await lease.commit(async (tx) => {
               await tx.update(chatActions).set({
                 status: "cancelled",
                 result: { code: "pull_closed" },
                 updatedAt: new Date(),
-              }).where(eq(chatActions.id, id));
+              }).where(and(eq(chatActions.id, id), sql`${chatActions}.xmin::text = ${snapshot.revision}`));
             });
             return;
           }

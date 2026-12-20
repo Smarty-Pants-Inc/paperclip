@@ -18,6 +18,7 @@ import {
   type GitHubIssueEventContext,
   type GitHubAutomaticEventContext,
 } from "@paperclipai/shared";
+import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
 import {
   effectiveGitHubReviewPolicy,
   githubReviewSchedulingDecision,
@@ -364,44 +365,76 @@ export async function githubAutomaticAdmission(
 }
 
 /**
- * An admitted review of this exact head that has no outcome yet. Its
- * `github_review_check` action is enqueued in the webhook, before the task
- * exists, and stays pending (received, or failed and retryable: the predicate of
- * chat_actions_github_check_work_idx) until the check reaches a terminal state.
- * An assessment, a failed or incomplete run, a stale head or a changed
- * connection all settle it, so a head that ended without an assessment can be
- * reviewed again. The delivery's own action is not another request.
+ * The admitted check covers the gap before a review row exists. A closed
+ * pull pauses only the check, not the review: resume that same action if
+ * its review is still pending. Other terminal outcomes stay terminal.
  */
 export async function githubPendingReview(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId">,
-  event: Pick<GitHubReviewEventContext, "repositoryId" | "pullNumber" | "headSha" | "deliveryId">,
+  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId" | "setup">,
+  event: Pick<GitHubReviewEventContext, "event" | "repositoryId" | "pullNumber" | "headSha" | "deliveryId">,
 ) {
   // Different deliveries have different action IDs. Serialize the pending read
   // and enqueue for this head, not other heads or the later message processing.
   const key = `github-review-admission:${endpoint.id}:${event.repositoryId}:${event.pullNumber}:${event.headSha}`;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
-  const [pending] = await tx
-    .select({ id: chatActions.id })
-    .from(chatActions)
-    .where(
-      and(
-        eq(chatActions.companyId, endpoint.companyId),
-        eq(chatActions.endpointId, endpoint.id),
-        eq(chatActions.kind, "github_review_check"),
-        or(
-          eq(chatActions.status, "received"),
-          and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`),
-        ),
-        sql`${chatActions.payload}->>'admitted' = 'true'`,
-        sql`${chatActions.payload}->'event'->>'repositoryId' = ${event.repositoryId}`,
-        sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(event.pullNumber)}`,
-        sql`${chatActions.payload}->'event'->>'headSha' = ${event.headSha}`,
-        ne(chatActions.providerActionId, `github-check:${event.deliveryId}`),
-      ),
-    )
+  const admittedHead = and(
+    eq(chatActions.companyId, endpoint.companyId),
+    eq(chatActions.endpointId, endpoint.id),
+    eq(chatActions.kind, "github_review_check"),
+    sql`${chatActions.payload}->>'admitted' = 'true'`,
+    sql`${chatActions.payload}->'event'->>'repositoryId' = ${event.repositoryId}`,
+    sql`${chatActions.payload}->'event'->>'pullNumber' = ${String(event.pullNumber)}`,
+    sql`${chatActions.payload}->'event'->>'headSha' = ${event.headSha}`,
+    ne(chatActions.providerActionId, `github-check:${event.deliveryId}`),
+  );
+  const pendingCheck = and(admittedHead, or(
+    eq(chatActions.status, "received"),
+    and(eq(chatActions.status, "failed"), sql`${chatActions.result}->>'retryable' = 'true'`),
+  ));
+  // A reopen advances the row version to fence a worker that saw the pull
+  // closed but hasn't committed cancellation yet. Preserve its retry state.
+  const [pending] = event.event === "reopened"
+    ? await tx.update(chatActions).set({ updatedAt: new Date() }).where(pendingCheck).returning({ id: chatActions.id })
+    : await tx.select({ id: chatActions.id }).from(chatActions).where(pendingCheck).limit(1);
+  if (pending) return pending;
+
+  // Follow the newest review as the check worker does. Its original webhook
+  // ID addresses one action without scanning the endpoint's cancelled history.
+  const [review] = await tx
+    .select({
+      deliveryId: sql<string>`${chatGitHubReviews.event}->>'deliveryId'`,
+      state: chatGitHubReviews.state,
+      assessed: isNotNull(chatGitHubReviews.assessment),
+    })
+    .from(chatGitHubReviews)
+    .where(and(
+      eq(chatGitHubReviews.companyId, endpoint.companyId),
+      eq(chatGitHubReviews.endpointId, endpoint.id),
+      eq(chatGitHubReviews.repositoryId, event.repositoryId),
+      eq(chatGitHubReviews.pullNumber, event.pullNumber),
+      eq(chatGitHubReviews.headSha, event.headSha),
+    ))
+    .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
-  return pending ?? null;
+  if (!review || review.assessed || !["queued", "running"].includes(review.state)) return null;
+
+  await notifyGitHubReviewChecks(tx, {
+    companyId: endpoint.companyId, endpointId: endpoint.id,
+    repositoryId: event.repositoryId, number: event.pullNumber,
+  });
+  const generation = (endpoint.setup as { runtimeGeneration?: number }).runtimeGeneration ?? 0;
+  const [resumed] = await tx.update(chatActions)
+    .set({ status: "received", result: null, updatedAt: new Date() })
+    .where(and(
+      admittedHead,
+      eq(chatActions.providerActionId, `github-check:${review.deliveryId}`),
+      eq(chatActions.status, "cancelled"),
+      sql`${chatActions.result}->>'code' = 'pull_closed'`,
+      sql`${chatActions.payload}->>'runtimeGeneration' = ${String(generation)}`,
+    ))
+    .returning({ id: chatActions.id });
+  return resumed ?? null;
 }
 
 export async function githubPreviousAssessment(
