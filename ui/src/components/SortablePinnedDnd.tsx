@@ -97,7 +97,9 @@ export function SortablePinnedDndList({
   );
 }
 
-function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; userId?: string | null; onUnpin: (key: string) => void }) {
+type RenderPage = (key: string, className: string) => ReactNode;
+
+function PinnedItem({ item, userId, onUnpin, renderPage }: { item: PinnedNavigationItem; userId?: string | null; onUnpin: (key: string) => void; renderPage?: RenderPage }) {
   const rowClassName = "design-sidebar-item design-sidebar-pinned-item";
   const row = (primary: ReactNode, handle: ReactNode) => <div className="design-sidebar-pinned-row relative">
     {primary}
@@ -113,6 +115,8 @@ function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; use
         return <SidebarProjectTasks project={item.project} userId={userId} className={rowClassName}
           renderRow={toggle => row(toggle, handle)} />;
       }
+      const page = renderPage?.(item.key, rowClassName);
+      if (page) return row(page, handle);
       const link = { to: item.to, label: item.label, iconNode: item.icon, className: rowClassName };
       return row(item.task ? <RecentTaskNavItem {...link} task={item.task} /> : item.unreadChat
         ? <SidebarNavItem {...link} className={cn(rowClassName, "font-semibold !text-foreground")} badge={1} badgeLabel="unread chats" />
@@ -122,10 +126,10 @@ function PinnedItem({ item, userId, onUnpin }: { item: PinnedNavigationItem; use
 }
 
 /** Mounted inside the already-lazy CoordinatorSidebar so rows never remount on hover/focus. */
-export function PinnedNavigationList({ items, userId, onReorder, onUnpin }: {
-  items: PinnedNavigationItem[]; userId?: string | null; onReorder: (keys: string[]) => void; onUnpin: (key: string) => void;
+export function PinnedNavigationList({ items, userId, onReorder, onUnpin, renderPage }: {
+  items: PinnedNavigationItem[]; userId?: string | null; onReorder: (keys: string[]) => void; onUnpin: (key: string) => void; renderPage?: RenderPage;
 }) {
   return <SortablePinnedDndList keys={items.map(item => item.key)} onReorder={onReorder}>
-    {items.map(item => <PinnedItem key={item.key} item={item} userId={userId} onUnpin={onUnpin} />)}
+    {items.map(item => <PinnedItem key={item.key} item={item} userId={userId} onUnpin={onUnpin} renderPage={renderPage} />)}
   </SortablePinnedDndList>;
 }

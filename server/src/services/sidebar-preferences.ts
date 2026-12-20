@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, isNull } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   companyUserSidebarPreferences,
@@ -65,7 +65,23 @@ export function sidebarPreferenceService(db: Db) {
           eq(companyUserSidebarPreferences.userId, userId),
         ),
       });
-      return toPreference(row?.projectOrder ?? [], row?.updatedAt ?? null);
+      return { ...toPreference(row?.projectOrder, row?.updatedAt ?? null), pinnedNavigation: row?.pinnedNavigation ?? null };
+    },
+
+    async savePins(companyId: string, userId: string, keys: string[], importOnly = false) {
+      const pinnedNavigation = normalizeOrderedIds(keys);
+      const [saved] = await db.insert(companyUserSidebarPreferences)
+        .values({ companyId, userId, pinnedNavigation })
+        .onConflictDoUpdate({
+          target: [companyUserSidebarPreferences.companyId, companyUserSidebarPreferences.userId],
+          set: { pinnedNavigation, updatedAt: new Date() },
+          // A late import must never overwrite another tab's save, including an intentionally empty list.
+          setWhere: importOnly ? isNull(companyUserSidebarPreferences.pinnedNavigation) : undefined,
+        })
+        .returning();
+      return saved
+        ? { ...toPreference(saved.projectOrder, saved.updatedAt), pinnedNavigation: saved.pinnedNavigation }
+        : this.getProjectOrder(companyId, userId);
     },
 
     async upsertProjectOrder(
