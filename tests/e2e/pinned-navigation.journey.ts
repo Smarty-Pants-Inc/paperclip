@@ -77,6 +77,9 @@ test("a failed first read on a warm reload shows the cached pins read-only", asy
   await expect(sidebar.getByRole("button", { name: "Reorder pinned Projects" })).toBeVisible();
   const cacheKey = `paperclip.coordinator.pins:${id}:local-board`;
   await expect.poll(() => page.evaluate(key => localStorage.getItem(key), cacheKey)).toBe(JSON.stringify(cached));
+  // Caches of another account and of another company sit in the same browser. Neither may show.
+  const foreign = [`paperclip.coordinator.pins:${id}:other`, "paperclip.coordinator.pins:00000000-0000-4000-8000-000000000000:local-board"];
+  await page.evaluate(keys => keys.forEach(key => localStorage.setItem(key, '["/apps"]')), foreign);
   const writes: string[] = [];
   await page.route(`**${prefs}`, route => {
     if (route.request().method() === "GET") return route.abort("blockedbyclient");
@@ -91,6 +94,7 @@ test("a failed first read on a warm reload shows the cached pins read-only", asy
   await expect(page.getByRole("button", { name: "Pin Tasks", exact: true })).toBeDisabled();
   await page.keyboard.press("Escape");
   expect(writes).toEqual([]);
+  expect(await page.evaluate(keys => keys.map(key => localStorage.getItem(key)), [cacheKey, ...foreign])).toEqual([JSON.stringify(cached), '["/apps"]', '["/apps"]']);
 });
 
 test("a failed cross-tab refetch keeps the last saved order visible and read-only", async ({ page, request }) => {
@@ -245,23 +249,44 @@ test("Classic navigation never imports legacy browser pins on first load", async
   }
 });
 
-test("Classic navigation keeps the Agents list Pin working across a reload", async ({ page, request }) => {
+test("Classic navigation keeps the Agents list Pin working across a reload, after the old browser list", async ({ page, request }) => {
   const original = await json(await request.get("/api/workspace-preferences/me"));
-  const { root, url, prefs } = await workspace(request, "Classic agent pin", false);
+  const { id, root, url, prefs } = await workspace(request, "Classic agent pin", false);
   try {
-    await json(await request.post(`${root}/agents`, { data: {
+    const agent = await json(await request.post(`${root}/agents`, { data: {
       name: "Classic pin fixture", adapterType: "process", adapterConfig: { command: process.execPath, args: [] },
       runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
     } }));
+    await page.goto("/api/health");
+    await page.evaluate(() => localStorage.setItem("paperclip.coordinator.pinned-nav.v1:local-board", JSON.stringify(["/search", "/projects"])));
+    const writes: string[] = [];
+    await page.route(`**${prefs}`, route => {
+      const method = route.request().method();
+      if (method !== "GET") writes.push(method);
+      return route.continue();
+    });
     await page.goto(url.replace(/issues$/, "agents/all"));
     const pin = page.getByRole("button", { name: "Pin Classic pin fixture", exact: true });
+    await expect(pin).toBeEnabled();
+    await page.waitForLoadState("networkidle");
+    expect(writes).toEqual([]);
     await expect(pin).toBeEnabled();
     const saved = page.waitForResponse(r => r.url().endsWith(prefs) && r.request().method() === "PUT" && r.ok());
     await pin.click();
     await saved;
     await page.reload();
     await expect(page.getByRole("button", { name: "Unpin Classic pin fixture", exact: true })).toBeVisible();
-    expect((await json(await request.get(prefs))).pinnedNavigation).toHaveLength(5);
+    // The first explicit edit keeps the old browser list and its order, for this company only.
+    expect((await json(await request.get(prefs))).pinnedNavigation).toEqual(
+      ["new-task", "/issues", "/decisions", "/search", "/projects", `agent-chat:${id}:${agent.id}`]);
+    // Then the person switches to the coordinator sidebar: the old pins are still there.
+    await page.goto(url.replace(/issues$/, "company/settings/instance/experimental"));
+    await page.getByRole("switch", { name: "Enable classic workspace" }).click();
+    await page.getByText("Back to app", { exact: true }).click();
+    await expect(page.locator("aside.coordinator-sidebar .design-sidebar-pinned-row a")).toHaveText(["Tasks", "Inbox", "Search", "Projects"]);
+    await page.waitForLoadState("networkidle");
+    // One save for the whole journey: the first load and the switch import nothing.
+    expect(writes).toEqual(["PUT"]);
   } finally {
     await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: original.coordinatorWorkspaceEnabled } });
   }

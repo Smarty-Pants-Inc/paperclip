@@ -91,7 +91,8 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
         assertCurrentAccount();
         const expected = confirmed.current.get(cacheKey) ?? null;
         try {
-          return await sidebarPreferencesApi.savePins(companyId!, userId!, update(expected ?? defaults), {
+          // With no saved list, the first edit starts from the old browser list, as the import would have.
+          return await sidebarPreferencesApi.savePins(companyId!, userId!, update(expected ?? browserPins(userId!, companyId!) ?? defaults), {
             expectedPinnedNavigation: expected,
           });
         } catch (error) {
