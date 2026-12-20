@@ -4,7 +4,7 @@ import { upsertCompanySidebarPreferenceSchema, upsertSidebarOrderPreferenceSchem
 import { forbidden } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { logActivity, sidebarPreferenceService } from "../services/index.js";
-import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertPersonalCompanyAccess, getActorInfo } from "./authz.js";
 
 function requireBoardUserId(req: Request, res: Response): string | null {
   assertBoard(req);
@@ -44,11 +44,12 @@ export function sidebarPreferenceRoutes(db: Db) {
     validate(upsertCompanySidebarPreferenceSchema),
     async (req, res) => {
       const companyId = req.params.companyId as string;
-      assertCompanyAccess(req, companyId);
+      const savingPins = req.body.pinnedNavigation !== undefined;
+      if (savingPins) assertPersonalCompanyAccess(req, companyId);
+      else assertCompanyAccess(req, companyId);
       const userId = requireBoardUserId(req, res);
       if (!userId) return;
 
-      const savingPins = req.body.pinnedNavigation !== undefined;
       if (savingPins && req.body.expectedUserId !== userId) throw forbidden("The signed-in account changed");
       const result = savingPins
         ? await svc.savePins(companyId, userId, req.body.pinnedNavigation, req.body.importOnly ? null : req.body.expectedPinnedNavigation)
