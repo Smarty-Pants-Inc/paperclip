@@ -1,6 +1,7 @@
 import { HttpError } from "../errors.js";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
-import { agentWakeupRequests, issueComments, issues, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, issueComments, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
+import { waitingAfterRepair } from "./replay-held-obligation.js";
 import { queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 import { insertIssueComment } from "./issue-comment-writes.js";
@@ -84,48 +85,66 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
  * The existing task lock serializes count/upsert with admission and restart
  * reconciliation. This is visibility only: no wake, replay, or status change. */
 export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId: string; issueId: string }) {
-  const title = "Agent messages waiting";
+  const title = "Agent messages waiting", waiting = "Task waiting after file repair", released = "File repair recorded";
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
-    const [task] = await tx.select({ status: issues.status, agentId: issues.assigneeAgentId }).from(issues)
+    const [task] = await tx.select({ status: issues.status, agentId: issues.assigneeAgentId,
+      repair: sql<string | null>`(select ${issueRecoveryActions.id} from ${issueRecoveryActions}
+        where ${issueRecoveryActions.companyId} = ${scope.companyId} and ${issueRecoveryActions.sourceIssueId} = ${scope.issueId}
+        and ${issueRecoveryActions.returnOwnerAgentId} = ${issues.assigneeAgentId} and ${issueRecoveryActions.status} = 'resolved'
+        and ${waitingAfterRepair()} order by ${issueRecoveryActions.updatedAt} desc limit 1)`,
+    }).from(issues)
       .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
     if (!task) return;
-    const [notice] = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt })
+    const [notice] = await tx.select({ id: issueComments.id, body: issueComments.body, deletedAt: issueComments.deletedAt,
+      presentation: issueComments.presentation })
       .from(issueComments).where(and(eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId),
-        eq(issueComments.authorType, "system"), sql`${issueComments.presentation}->>'title' = ${title}`))
+        eq(issueComments.authorType, "system"), inArray(sql`${issueComments.presentation}->>'title'`, [title, waiting, released])))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1);
-    if (task.status !== "blocked" && !notice) return;
+    const repair = ["todo", "in_progress", "blocked"].includes(task.status) && task.repair;
+    if (task.status !== "blocked" && !notice && !repair) return;
 
     let count = 0;
-    if (task.status === "blocked" && task.agentId) {
+    let senders: string[] = [];
+    if ((task.status === "blocked" || repair) && task.agentId) {
       const receipts = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
         eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, task.agentId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         eq(agentWakeupRequests.requestedByActorType, "agent"),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+        repair ? sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${repair}` : undefined,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`));
       const ids = [...new Set(receipts.flatMap(receipt => queuedCommentIdsFromWakePayload(receipt.payload)))];
-      const comments = ids.length ? await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      const comments = ids.length ? await tx.select({ id: issueComments.id, sender: agents.name }).from(issueComments)
+        .leftJoin(agents, and(eq(agents.companyId, scope.companyId), eq(agents.id, issueComments.authorAgentId))).where(and(
         eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId),
         inArray(sql`${issueComments.id}::text`, ids), eq(issueComments.authorType, "agent"),
         ne(issueComments.authorAgentId, task.agentId), isNull(issueComments.deletedAt),
         sql`nullif(trim(${issueComments.body}), '') is not null`)) : [];
       const delivered = await deliveredQueuedCommentIds(tx, { ...scope, agentId: task.agentId, commentIds: comments.map(comment => comment.id) });
-      count = comments.filter(comment => !delivered.has(comment.id)).length;
+      const pending = comments.filter(comment => !delivered.has(comment.id));
+      count = pending.length;
+      if (repair) senders = [...new Set(pending.map(comment => comment.sender ?? "another agent"))].sort();
     }
-    if (!notice && !count) return;
-    const body = task.status !== "blocked"
+    if (!notice && !count && !repair) return;
+    const afterRepair = notice?.presentation?.title === waiting || notice?.presentation?.title === released;
+    const presentation = { ...systemNoticePresentation({ tone: "warning", title: repair ? waiting
+      : afterRepair && task.status !== "blocked" ? released : title }), detailsDefaultOpen: Boolean(repair) };
+    const body = repair
+      ? "The files were repaired. Work has not restarted. " + (task.status === "blocked" ? "Unblock the task to continue."
+        : "Send a new message or choose Retry to continue.") + (count ? ` ${count} ${count === 1 ? "message is" : "messages are"} waiting from ${senders.join(", ")}.` : "")
+      : afterRepair && task.status !== "blocked" ? "The file repair was recorded."
+      : task.status !== "blocked"
       ? "This task is no longer blocked. Saved agent messages follow normal execution admission."
       : count ? `${count} ${count === 1 ? "message from an agent is" : "messages from agents are"} waiting until this task is unblocked.`
         : "No agent messages are waiting for this task to be unblocked.";
     if (notice) {
-      if (notice.body === body && !notice.deletedAt) return;
+      if (notice.body === body && notice.presentation?.title === presentation.title && !notice.deletedAt) return;
       await notifyStatusCardIssueChange(tx, scope.companyId);
-      await tx.update(issueComments).set({ body, deletedAt: null, updatedAt: new Date() }).where(and(
+      await tx.update(issueComments).set({ body, presentation, deletedAt: null, updatedAt: new Date() }).where(and(
         eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, scope.issueId), eq(issueComments.id, notice.id)));
     } else {
-      await insertIssueComment(tx, { ...scope, authorType: "system", body,
-        presentation: systemNoticePresentation({ tone: "warning", title }) });
+      await insertIssueComment(tx, { ...scope, authorType: "system", body, presentation });
     }
   });
 }

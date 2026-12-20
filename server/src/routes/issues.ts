@@ -31,6 +31,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-n
 import { notifyNativeRecoveryNotices } from "../services/native-recovery-notice-notifications.js";
 import { notifyNativeStatusReassessment } from "../services/native-status-reassessment-notifications.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../services/unsafe-workspace-export-notifications.js";
+import { upsertParkedAgentMessageNotice } from "../services/deferred-execution-wait.js";
 import { notifyChatInboundWakeNotices } from "../services/chat-inbound-wake-notice-notifications.js";
 import { completeIssueCommentReceipt } from "../services/issue-comment-receipt.js";
 import { readInboxMine } from "../services/inbox-mine-read.js";
@@ -12007,6 +12008,8 @@ export function issueRoutes(
           const [recoveryAction] = await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored",
             resolutionNote: resolutionNote ?? null, resolvedAt: new Date(), updatedAt: new Date(),
           }).where(eq(issueRecoveryActions.id, workspaceRepairAction.id)).returning();
+          if (workspaceRepairAction.evidence.replayDisposition) await upsertParkedAgentMessageNotice(tx as unknown as Db,
+            { companyId: lockedIssue.companyId, issueId: lockedIssue.id });
           return { issue: lockedIssue, recoveryAction, chatRetry: null, workspaceRepairOnly: true };
         }
 
