@@ -79,13 +79,14 @@ export async function ownCardTookUpSteer(db: Pick<Db, "execute">, input: { compa
   return rows.length > 0;
 }
 
-/** Whether input a chat turn held on this card was given back when the card closed. */
+/** Whether input a chat turn held on this card was given back for the card's close as it stands: not by a dismissal while it still waited. */
 export async function heldInputRestoredForCard(db: Pick<Db, "execute">, scope: { companyId: string; cardId: string }) {
   const rows = await db.execute(sql`select 1 as restored from issue_thread_interactions card
     join heartbeat_runs own on own.company_id = card.company_id and own.id = card.source_run_id
     cross join lateral jsonb_each(case when jsonb_typeof(own.result_json->'cardHolds') = 'object' then own.result_json->'cardHolds' else '{}'::jsonb end) hold
     where card.company_id = ${scope.companyId}::uuid and card.id = ${scope.cardId}::uuid
-      and hold.value->>'cardId' = card.id::text and own.result_json#>>array['cardHoldSettlements', hold.key, 'restored'] is not null limit 1`);
+      and hold.value->>'cardId' = card.id::text and own.result_json#>>array['cardHoldSettlements', hold.key, 'restored'] is not null
+      and coalesce(own.result_json#>>array['cardHoldSettlements', hold.key, 'cardStatus'], card.status) = card.status limit 1`);
   return rows.length > 0;
 }
 
@@ -233,7 +234,8 @@ export async function restoreHeldOnClosedCards(tx: Tx, scope: { companyId: strin
       }
       if (!wakeId) { settle({ skipped: "input_gone" }); continue; }
       if (!cardWake.has(String(hold.cardId))) cardWake.set(String(hold.cardId), wakeId);
-      settle({ restored: wakeId });
+      // The card's state the input came back for: a dismissal's (the card still pending) is not a later close's.
+      settle({ restored: wakeId, cardStatus: closed.find(row => row.card_id === hold.cardId)?.status ?? null });
       if (!released[commentId]) released[commentId] = { wakeId, at: now.toISOString(), card: hold.cardId };
       restored.push(commentId);
     }
