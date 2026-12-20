@@ -846,7 +846,8 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
   });
 
-  it.each(["safe replacement", "materialize", "release", "provider reset", "quota monitor", "automatic admission", "recorded delivery", "held work"])(
+  it.each(["safe replacement", "materialize", "release", "provider reset", "quota monitor", "automatic admission",
+    "previousRunId", "replacesStalledRunId", "recorded delivery", "held work"])(
     "no automatic successor of an unreserved cap through %s", async sink => {
       const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(sink);
       await release(runId);
@@ -883,9 +884,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         }
         if (sink === "provider reset") expect.soft((await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
           observedRunId: cap.id, idempotencyKey: randomUUID(), initiatedBy: "provider_limit_reset" })).accepted).toBe(false);
-        if (sink === "automatic admission") await heartbeat.wakeup(worker, { source: "automation", triggerDetail: "system",
-          reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId },
-          contextSnapshot: { issueId, taskId: issueId, retryOfRunId: cap.id } });
+        if (sink === "automatic admission" || sink === "previousRunId" || sink === "replacesStalledRunId") {
+          const key = sink === "automatic admission" ? "retryOfRunId" : sink;
+          await heartbeat.wakeup(worker, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+            requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId, taskId: issueId, [key]: cap.id } });
+        }
         if (sink === "recorded delivery") {
           // Pending decision left by an older worker; delivery must revalidate its own source.
           await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause,
@@ -968,6 +971,39 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
     });
+
+  it.each(["unreserved", "reserved", "ordinary"])("stalled queued sweep respects the cap reservation: %s", async order => {
+    const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(`stalled ${order}`);
+    await release(runId);
+    if (cap) {
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      // Oldest agent-origin task, passed over by five non-person runs after aging.
+      const ago = (ms: number) => new Date(Date.now() - ms);
+      await db.update(issues).set({ createdByUserId: null, createdByAgentId: worker }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ createdAt: ago(7_300_000), finishedAt: ago(7_200_000) }).where(eq(heartbeatRuns.id, runId));
+      await db.update(heartbeatRuns).set({ createdAt: ago(6_000_000),
+        ...(order === "ordinary" ? { retryOfRunId: null, scheduledRetryReason: null, contextSnapshot: { issueId, wakeReason: "issue_assigned" } }
+          : order === "reserved" ? { resultJson: { firstTurnDispatchCommitted: true } } : {}) }).where(eq(heartbeatRuns.id, cap.id));
+      await db.insert(heartbeatRuns).values(Array.from({ length: 5 }, () => ({ companyId, agentId: worker, status: "succeeded",
+        createdAt: ago(40_000), startedAt: ago(30_000), finishedAt: ago(20_000), contextSnapshot: {} })));
+      const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+      const check = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+      expect(check?.verdict).toMatchObject({ kind: "violation", reason: "queued_run_stalled", runId: cap.id });
+      const all = await runs();
+      expect(all.find(r => r.id === cap.id)?.status).toBe("cancelled");
+      const replacements = all.filter(r => r.id !== runId && r.id !== cap.id);
+      if (order !== "unreserved") {
+        expect(check?.outcome).toBe("replaced_stalled_run");
+        expect(replacements).toMatchObject([{ status: "queued", contextSnapshot: { previousRunId: cap.id, replacesStalledRunId: cap.id } }]);
+        return;
+      }
+      expect.soft(replacements.map(r => r.status)).toEqual([]);
+      expect.soft(check?.outcome).toBe("enqueue_refused");
+    }
+    expect.soft((await wakes()).filter(w => w.runId !== runId && w.runId !== cap?.id).map(w => w.reason)).toEqual([]);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction }, executionRunId: null, checkoutRunId: null }]);
+  });
 
   it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
     const { worker, runId, issueId, routes, cap, due, runs } = await pendingCap(order);
