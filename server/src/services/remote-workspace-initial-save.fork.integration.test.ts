@@ -540,7 +540,7 @@ describe("first save of a new repository workspace", () => {
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
       : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
       : "printf provisioned > prepared.txt";
-    const runtimeProvisionCommand = scenario === "addition moves pin" ? "git merge --ff-only origin/main"
+    const runtimeProvisionCommand = scenario === "addition moves pin" ? "printf setup >> setup.txt && git merge --ff-only origin/main"
       : scenario === "authorized addition" || scenario === "deleted addition"
         ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
     const ready = await prepareRemoteWorkspace({ ...input, provisionCommand, runtimeProvisionCommand });
@@ -636,8 +636,16 @@ describe("first save of a new repository workspace", () => {
     if (scenario === "addition moves pin") {
       await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
       const originalOnly = await read();
-      const checkpoint = readRemoteWorkspaceAuthority(originalOnly.metadata)!.snapshotId;
+      const authority = readRemoteWorkspaceAuthority(originalOnly.metadata)!;
+      const checkpoint = authority.snapshotId;
       expect(checkpoint).toEqual(expect.any(String));
+      // A resumed preparation sees the completed journal entries. It must still
+      // refuse the moved checkout without repeating either setup command.
+      await expect(prepareRemoteWorkspace({ db, storage: input.storage, workspace: originalOnly, runId, lease, target,
+        provisionCommand, runtimeProvisionCommand })).rejects.toThrow("remote_workspace_initial_source_unavailable");
+      const root = authority.location!.remoteCwd;
+      expect(await fs.readFile(path.join(root, "prepared.txt"), "utf8")).toBe("provisioned");
+      expect(await fs.readFile(path.join(root, "setup.txt"), "utf8")).toBe("setup");
       await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: originalOnly, runId, target, lease,
         assertOwned: async () => {} })).rejects.toThrow("remote_workspace_initial_source_unavailable");
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(checkpoint);
@@ -694,6 +702,7 @@ describe("first save of a new repository workspace", () => {
       const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
         target: sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease), provisionCommand, runtimeProvisionCommand });
       expect(await heads(next.remoteRoot)).toEqual(before);
+      expect(await fs.readFile(path.join(next.remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
       for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
         expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
       }
