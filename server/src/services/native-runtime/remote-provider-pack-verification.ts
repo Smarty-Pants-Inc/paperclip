@@ -32,28 +32,43 @@ export const PROVIDER_PACK_IDENTITY_FUNCTION = [
   "const packIdentity=(root)=>{const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');const h=crypto.createHash('sha256');let boot='none';try{boot=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()}catch{}",
   "const real=fs.realpathSync(root);h.update('boot\\0'+boot+'\\nroot\\0'+real+'\\n');const id=(s)=>[s.mode,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.nlink,s.uid].join('\\0');h.update('.\\0'+id(fs.lstatSync(real,{bigint:true}))+'\\n');",
   "const visit=(d,prefix)=>{for(const name of fs.readdirSync(d).sort()){const a=path.join(d,name),r=prefix?prefix+'/'+name:name,s=fs.lstatSync(a,{bigint:true});h.update(r+'\\0'+id(s)+'\\n');if(s.isSymbolicLink()){let t='missing';try{t=id(fs.statSync(a,{bigint:true}))}catch{}h.update('link\\0'+fs.readlinkSync(a)+'\\0'+t+'\\n')}else if(s.isDirectory())visit(a,r)}};visit(real,'');return h.digest('hex')}",
+  ";const packRealRoot=(root)=>{try{return require('node:fs').realpathSync(root)}catch{return ''}}",
 ].join("");
 
-type SealedPackRecord = { identity: string; manifest: ProviderPackIdentity };
-/** Fully verified packs this server process has sealed, by target and expected identity. */
+type SealedPackRecord = { identity: string; manifest: ProviderPackIdentity; candidateKey: string; realRoot: string };
+/** Fully verified packs this server process has sealed, by target, resolved root and expected manifest. */
 const sealedPacks = new Map<string, SealedPackRecord>();
 const MAX_SEALED_PACKS = 512;
 
 /** Test seam: forget every sealed pack record. */
 export function clearSealedProviderPacksForTest(): void { sealedPacks.clear(); }
 
-function sealKeyFor(
+/** Candidate lookup before the remote real root is known; the seal itself is keyed by the resolved root. */
+function candidateKeyFor(
   seal: { targetKey: string } | undefined,
-  packRoot: string,
   manifest: ProviderPackIdentity,
-  acceptProvenance: boolean,
   requiredAssets: readonly string[] | null,
 ): string | null {
   if (!seal?.targetKey) return null;
-  return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, packRoot, manifest, acceptProvenance, requiredAssets])).digest("hex");
+  return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, manifest, requiredAssets])).digest("hex");
+}
+
+function sealKeyFor(
+  seal: { targetKey: string } | undefined,
+  realRoot: string,
+  manifest: ProviderPackIdentity,
+  requiredAssets: readonly string[] | null,
+): string | null {
+  if (!seal?.targetKey) return null;
+  return createHash("sha256").update(canonicalProviderPackJson([seal.targetKey, realRoot, manifest, requiredAssets])).digest("hex");
 }
 
 const reportedIdentity = (stdout: string) => /paperclip-pack-identity=([a-f0-9]{64})/.exec(stdout)?.[1] ?? null;
+const reportedRealRoot = (stdout: string) => {
+  const match = /paperclip-pack-root=([A-Za-z0-9+/=]+)/.exec(stdout);
+  if (!match) return null;
+  try { return Buffer.from(match[1], "base64").toString("utf8") || null; } catch { return null; }
+};
 
 export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({ runner, cwd, packRoot, manifest, installation, provider, requireExactIdentity = false, requireCurrentOpenCodeProxy = false, acceptProvenance = false, admittedReceipt, seal }: {
   runner: CommandManagedRuntimeRunner;
@@ -82,26 +97,43 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     manifest.payload.artifacts.nodeCommand.path,
   );
   const requiredAssets = requiredProviderAssetNames(provider, manifest);
-  const sealKey = sealKeyFor(seal, packRoot, manifest, acceptProvenance, requiredAssets);
-  const sealed = sealKey ? sealedPacks.get(sealKey) : undefined;
-  if (sealKey && sealed) {
-    // Any failure or difference falls through to the full verification.
+  const sealTarget = seal?.targetKey ? seal : undefined;
+  const sealEnabled = Boolean(sealTarget);
+  const manifestJson = canonicalProviderPackJson(manifest);
+  const candidateKey = candidateKeyFor(sealTarget, manifest, requiredAssets);
+  const candidateEntries = candidateKey
+    ? [...sealedPacks.entries()].filter(([, record]) => record.candidateKey === candidateKey)
+    : [];
+  const eligibleEntries = candidateEntries.filter(([, record]) =>
+    acceptProvenance || canonicalProviderPackJson(record.manifest) === manifestJson);
+  if (eligibleEntries.length) {
+    // One metadata-only command: resolves the staged symlink to the sealed real root and re-checks identity.
     const current = await runner.execute({
       command: providerNodeCommand,
-      args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\n')`, packRoot],
+      args: ["-e", `${PROVIDER_PACK_IDENTITY_FUNCTION};process.stdout.write('\\npaperclip-pack-identity='+packIdentity(process.argv[1])+'\\npaperclip-pack-root='+Buffer.from(packRealRoot(process.argv[1])).toString('base64')+'\\n')`, packRoot],
       cwd, bypassSession: true, timeoutMs: 30_000,
     }).catch(() => null);
-    if (current && current.exitCode === 0 && !current.timedOut && reportedIdentity(current.stdout) === sealed.identity) {
-      return structuredClone(sealed.manifest) as T;
+    const currentIdentity = current && current.exitCode === 0 && !current.timedOut ? reportedIdentity(current.stdout) : null;
+    if (currentIdentity) {
+      const realRoot = reportedRealRoot(current!.stdout) ?? packRoot;
+      const sealKey = sealKeyFor(sealTarget, realRoot, manifest, requiredAssets);
+      const sealed = sealKey ? sealedPacks.get(sealKey) : undefined;
+      if (sealed && sealed.identity === currentIdentity
+        && (acceptProvenance || canonicalProviderPackJson(sealed.manifest) === manifestJson)) {
+        return structuredClone(sealed.manifest) as T;
+      }
+      if (sealKey && sealed) sealedPacks.delete(sealKey);
+    } else {
+      // An unreachable or moved pack cannot prove its seal; fall back to the complete verification.
+      for (const [key] of candidateEntries) sealedPacks.delete(key);
     }
-    sealedPacks.delete(sealKey);
   }
   const expected = Buffer.from(
     canonicalProviderPackJson(manifest),
     "utf8",
   ).toString("base64");
   const verifyScript = [
-    ...(sealKey ? [PROVIDER_PACK_IDENTITY_FUNCTION, "let identityBefore=null;try{identityBefore=packIdentity(process.argv[1])}catch{}"] : []),
+    ...(sealEnabled ? [PROVIDER_PACK_IDENTITY_FUNCTION, "let identityBefore=null;try{identityBefore=packIdentity(process.argv[1])}catch{}"] : []),
     "const fs=require('node:fs')",
     "const crypto=require('node:crypto')",
     "const path=require('node:path')",
@@ -134,7 +166,7 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
     "for(const [pkg,version] of Object.entries(expectedPackages))if(!(piOnly&&version===undefined)&&packageVersion(pkg)!==version)fail('package_version:'+pkg,pkg+' version mismatch')",
     "if(provenance)process.stdout.write('\\npaperclip-pack-manifest='+Buffer.from(canonical(manifest)).toString('base64')+'\\n')",
     // Seal only when no entry changed while it was being hashed.
-    ...(sealKey ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter)process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\n')"] : []),
+    ...(sealEnabled ? ["let identityAfter=null;try{identityAfter=packIdentity(root)}catch{}if(identityBefore&&identityBefore===identityAfter){let realRoot='';try{realRoot=packRealRoot(root)}catch{};process.stdout.write('\\npaperclip-pack-identity='+identityAfter+'\\n');if(realRoot)process.stdout.write('\\npaperclip-pack-root='+Buffer.from(realRoot).toString('base64')+'\\n')}"] : []),
   ].join(";");
   const verifyArgs = requiredAssets !== null
     ? ["-e", verifyScript, packRoot, expected, acceptProvenance ? "provenance" : "", JSON.stringify(requiredAssets)]
@@ -165,10 +197,14 @@ export async function verifyRemoteProviderPack<T extends ProviderPackIdentity>({
   ) {
     throw providerPackIncompatible("opencode_version", "OpenCode version mismatch");
   }
-  const identity = sealKey ? reportedIdentity(verified.stdout) : null;
-  if (sealKey && identity) {
-    if (sealedPacks.size >= MAX_SEALED_PACKS) sealedPacks.delete(sealedPacks.keys().next().value!);
-    sealedPacks.set(sealKey, { identity, manifest: structuredClone(selected) });
+  const identity = sealEnabled ? reportedIdentity(verified.stdout) : null;
+  if (sealEnabled && identity && candidateKey) {
+    const realRoot = reportedRealRoot(verified.stdout) ?? packRoot;
+    const sealKey = sealKeyFor(sealTarget, realRoot, manifest, requiredAssets);
+    if (sealKey) {
+      if (sealedPacks.size >= MAX_SEALED_PACKS) sealedPacks.delete(sealedPacks.keys().next().value!);
+      sealedPacks.set(sealKey, { identity, manifest: structuredClone(selected), candidateKey, realRoot });
+    }
   }
   return structuredClone(selected);
 }
