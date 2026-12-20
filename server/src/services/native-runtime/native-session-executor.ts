@@ -44,6 +44,7 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { withNativeHarnessScopeFence } from "./native-harness-scope-fence.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -3817,10 +3818,15 @@ export function sessionToolAuthorityCount(): number {
   return sessionToolAuthorityEpochs.size;
 }
 
+export function nativeSessionRunIsStarting(runId: string): boolean {
+  return nativeSessionStartups.has(runId);
+}
+
 export function nativeSessionScopeDigestIsBusy(digest: string): boolean {
   const scopes = [
     ...executingRunnerdSessionScopes.keys(),
     ...initializingSessionToolAuthorities,
+    ...settlingNativeSessionScopes.keys(),
     ...warmNativeSessions.keys(),
     ...closingWarmNativeSessions.keys(),
   ];
@@ -25521,64 +25527,69 @@ async function createRunnerdBackendWithinSessionClaim(
   };
 
   const restoreVerifiedHarnessBackup = async (interruptedStart: VerifiedHarnessBackup | null = null) => {
-    if (!remoteTarget || !remoteCommandRunner) {
-      throw new Error("runner_harness_backup_unavailable");
-    }
-    const backup = retiredSourceBackup ?? interruptedStart ?? await verifyNativeHarnessBackupStreamed({
-      db: input.db,
-      root,
-      execution: input.execution,
-      runnerInstanceId: input.runnerInstanceId,
-    });
-    if (!backup) throw new Error("runner_harness_backup_unavailable");
-    const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
-      controllerState: runnerControlPlane?.store.state });
-    // Ours (T11c): typed, so no same-run replacement or automatic successor follows a proven stale backup.
-    if (cursorConflict) throw new NativeCheckpointResumeRefusedError("stale_backup", cursorConflict);
-    // Record provenance BEFORE copying. A failure during copy/inspection must
-    // not leave restored files looking like an untouched own-box continuation
-    // to this invocation or to a later invocation of the same retry run.
-    await recordHarnessBackupStampForCurrentLease(backup);
-    harnessStateRestored = true;
-    await measureNativeRunnerSpan(
-      input.trace,
-      "harness_state.failover_restore",
-      async () => {
-        const runnerStateLast = [...persistenceProfile.directories]
-          .sort((left, right) => Number(left.location === "runner") - Number(right.location === "runner"));
-        for (const directory of runnerStateLast) {
-          const targetPath = remotePersistencePath(directory);
-          if (!targetPath) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
-          await stageRemoteRunnerDirectory({
-            target: remoteTarget,
-            runner: remoteCommandRunner,
-            sourcePath: resolve(backup.root, directory.name),
-            targetPath,
-            mode: 0o700,
-          });
-        }
-      },
-      {
-        attributes: {
-          provider: input.execution.provider.kind,
-          harness: input.execution.session.driverKind,
-          lifecycleMode: input.execution.session.lifecyclePolicy.mode,
-          stateSource: "verified_failover_backup",
-          bytesTransferred: backup.bytes,
+    const scopeDigest = createHash("sha256").update(sessionScopeId).digest("hex");
+    return withNativeHarnessScopeFence(input.db, {
+      companyId: input.execution.binding.companyId, scopeDigest,
+    }, async () => {
+      if (!remoteTarget || !remoteCommandRunner) {
+        throw new Error("runner_harness_backup_unavailable");
+      }
+      const backup = retiredSourceBackup ?? interruptedStart ?? await verifyNativeHarnessBackupStreamed({
+        db: input.db,
+        root,
+        execution: input.execution,
+        runnerInstanceId: input.runnerInstanceId,
+      });
+      if (!backup) throw new Error("runner_harness_backup_unavailable");
+      const cursorConflict = nativeHarnessBackupCursorConflict({ backupRoot: backup.root, stateRoot: root,
+        controllerState: runnerControlPlane?.store.state });
+      // Ours (T11c): typed, so no same-run replacement or automatic successor follows a proven stale backup.
+      if (cursorConflict) throw new NativeCheckpointResumeRefusedError("stale_backup", cursorConflict);
+      // Record provenance BEFORE copying. A failure during copy/inspection must
+      // not leave restored files looking like an untouched own-box continuation
+      // to this invocation or to a later invocation of the same retry run.
+      await recordHarnessBackupStampForCurrentLease(backup);
+      harnessStateRestored = true;
+      await measureNativeRunnerSpan(
+        input.trace,
+        "harness_state.failover_restore",
+        async () => {
+          const runnerStateLast = [...persistenceProfile.directories]
+            .sort((left, right) => Number(left.location === "runner") - Number(right.location === "runner"));
+          for (const directory of runnerStateLast) {
+            const targetPath = remotePersistencePath(directory);
+            if (!targetPath) throw new Error("runner_harness_state_mismatch: restore_target_unavailable");
+            await stageRemoteRunnerDirectory({
+              target: remoteTarget,
+              runner: remoteCommandRunner,
+              sourcePath: resolve(backup.root, directory.name),
+              targetPath,
+              mode: 0o700,
+            });
+          }
         },
-      },
-    );
-    const restored = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
-    if (
-      !restored.complete ||
-      !restored.runnerState ||
-      !restored.providerSessionIdentity ||
-      canonicalJson(restored.providerSessionIdentity) !==
-        canonicalJson(backup.manifest.providerSessionIdentity)
-    ) {
-      throw new Error("runner_harness_state_mismatch: restored_provider_identity_changed");
-    }
-    return backup;
+        {
+          attributes: {
+            provider: input.execution.provider.kind,
+            harness: input.execution.session.driverKind,
+            lifecycleMode: input.execution.session.lifecyclePolicy.mode,
+            stateSource: "verified_failover_backup",
+            bytesTransferred: backup.bytes,
+          },
+        },
+      );
+      const restored = await measureNativeRunnerSpan(input.trace, "harness_state.inspect", () => inspectRemoteHarnessState());
+      if (
+        !restored.complete ||
+        !restored.runnerState ||
+        !restored.providerSessionIdentity ||
+        canonicalJson(restored.providerSessionIdentity) !==
+          canonicalJson(backup.manifest.providerSessionIdentity)
+      ) {
+        throw new Error("runner_harness_state_mismatch: restored_provider_identity_changed");
+      }
+      return backup;
+    });
   };
 
   // A follow-up whose first attempt rotated authority from its settled predecessor on this box, and was cut off before

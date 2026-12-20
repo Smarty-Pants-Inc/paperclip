@@ -1,0 +1,472 @@
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { chmod, lstat, readFile, readdir, rename, rm } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { and, eq, inArray, or, sql } from "drizzle-orm";
+import {
+  environmentLeases,
+  heartbeatRuns,
+  nativeHarnessBackups,
+  nativeRunFinalizations,
+  type Db,
+} from "@paperclipai/db";
+import type { StorageService } from "../../storage/types.js";
+import { nativeHarnessStateBase } from "./native-harness-backup-stamp.js";
+import { verifyDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { nativeSessionRunIsStarting, nativeSessionScopeDigestIsBusy } from "./native-session-executor.js";
+import { readWarmCloseOwed } from "../warm-close-owed.js";
+import { withNativeHarnessScopeFence } from "./native-harness-scope-fence.js";
+
+const SCOPE_PATTERN = /^[0-9a-f]{64}$/;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const MAX_CONTROL_PLANE_STATE_BYTES = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 1024 * 1024;
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted", "timed_out"]);
+const SETTLED_FINALIZATION_PHASES = new Set(["committed", "terminal_failure"]);
+const LIVE_LEASE_STATUSES = new Set(["active", "retained", "pending_cleanup"]);
+
+export type NativeHarnessLocalCacheIdentity = {
+  runId: string;
+  normalizedSessionId: string;
+  environmentLeaseId: string | null;
+};
+
+export type NativeHarnessCustodyProofInput = {
+  companyId: string;
+  scopeDigest: string;
+  root: string;
+  remoteBackupId: string;
+  manifestSha256: string;
+  identity: NativeHarnessLocalCacheIdentity;
+  manifest: Record<string, unknown>;
+};
+
+/**
+ * The storage owner defines the real custody check: every trace byte in this local copy
+ * must already be sealed in the history store. Until that check exists this
+ * fail-closed stub refuses every eviction.
+ */
+export type NativeHarnessCustodyProof = (input: NativeHarnessCustodyProofInput) => Promise<boolean>;
+export const refuseNativeHarnessCustodyProof: NativeHarnessCustodyProof = async () => false;
+
+export type NativeHarnessLocalCacheEvictionResult = {
+  evicted: boolean;
+  reason: string;
+  scopeDigest: string;
+  root: string | null;
+  bytesFreed: number;
+};
+
+export type EvictNativeHarnessLocalCacheInput = {
+  db: Db;
+  storage: StorageService;
+  companyId: string;
+  scopeDigest: string;
+  stateBase?: string;
+  custodyProof?: NativeHarnessCustodyProof;
+  isSessionBusy?: (scopeDigest: string) => boolean;
+  signal?: AbortSignal;
+};
+
+type CurrentRow = typeof nativeHarnessBackups.$inferSelect;
+type LocalIdentityRead = { identity: NativeHarnessLocalCacheIdentity; runnerInstanceId: string | null };
+
+function missingPath(error: unknown): null {
+  if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+  throw error;
+}
+
+async function isRealDirectory(path: string): Promise<boolean> {
+  const stat = await lstat(path).catch(missingPath);
+  return Boolean(stat?.isDirectory() && !stat.isSymbolicLink());
+}
+
+function isRealDirectorySync(path: string): boolean {
+  try {
+    const stat = lstatSync(path);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function readLocalIdentity(root: string): Promise<LocalIdentityRead | null> {
+  try {
+    const controlRoot = join(root, "control-plane");
+    if (!await isRealDirectory(controlRoot)) return null;
+    const statePath = join(controlRoot, "control-plane-state.json");
+    const stat = await lstat(statePath);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_CONTROL_PLANE_STATE_BYTES) return null;
+    const parsed = JSON.parse(await readFile(statePath, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const identity = parsed.identity;
+    if (!identity || typeof identity !== "object" || Array.isArray(identity)) return null;
+    const fields = identity as Record<string, unknown>;
+    if (typeof fields.runId !== "string" || !UUID_PATTERN.test(fields.runId)) return null;
+    if (typeof fields.normalizedSessionId !== "string" || !UUID_PATTERN.test(fields.normalizedSessionId)) return null;
+    const environmentLeaseId = typeof fields.environmentLeaseId === "string" && UUID_PATTERN.test(fields.environmentLeaseId)
+      ? fields.environmentLeaseId : null;
+    return {
+      identity: { runId: fields.runId, normalizedSessionId: fields.normalizedSessionId, environmentLeaseId },
+      runnerInstanceId: typeof fields.runnerInstanceId === "string" && fields.runnerInstanceId
+        ? fields.runnerInstanceId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function readManifest(path: string): Promise<{ bytes: Buffer; sha256: string; manifest: Record<string, unknown> } | null> {
+  try {
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_MANIFEST_BYTES) return null;
+    const bytes = await readFile(path);
+    const parsed = JSON.parse(bytes.toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return {
+      bytes,
+      sha256: `sha256:${createHash("sha256").update(bytes).digest("hex")}`,
+      manifest: parsed as Record<string, unknown>,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function validManifestForIdentity(manifest: Record<string, unknown>, identity: NativeHarnessLocalCacheIdentity,
+  runnerInstanceId: string | null): boolean {
+  if (manifest.schema !== "paperclip.native-harness-backup.v1") return false;
+  if (manifest.normalizedSessionId !== identity.normalizedSessionId) return false;
+  if (typeof manifest.runnerInstanceId !== "string" || !manifest.runnerInstanceId) return false;
+  if (runnerInstanceId && manifest.runnerInstanceId !== runnerInstanceId) return false;
+  if (typeof manifest.completedAt !== "string" || !Number.isFinite(Date.parse(manifest.completedAt))) return false;
+  return Array.isArray(manifest.directories) && manifest.directories.length > 0;
+}
+
+async function cleanupActivationPresent(root: string): Promise<boolean> {
+  try {
+    await lstat(join(root, "cleanup-activation.json"));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
+    return true;
+  }
+}
+
+async function allocatedBytes(target: string): Promise<number> {
+  const stat = await lstat(target).catch(() => null);
+  if (!stat) return 0;
+  let bytes = stat.blocks * 512;
+  if (stat.isDirectory() && !stat.isSymbolicLink()) {
+    for (const name of await readdir(target).catch(() => [] as string[])) {
+      bytes += await allocatedBytes(join(target, name));
+    }
+  }
+  return bytes;
+}
+
+async function removeLocalCacheTree(target: string): Promise<void> {
+  const prepare = async (current: string): Promise<void> => {
+    const stat = await lstat(current).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) return;
+    await chmod(current, (stat.mode & 0o777) | 0o700);
+    for (const name of await readdir(current)) await prepare(join(current, name));
+  };
+  await prepare(target);
+  await rm(target, { recursive: true, force: true });
+}
+
+async function readCurrentBackupRow(db: Db, companyId: string, scopeDigest: string): Promise<
+  { row: CurrentRow } | { reason: "remote_current_missing" | "remote_current_conflict" }
+> {
+  const rows = await db.select().from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.companyId, companyId),
+    eq(nativeHarnessBackups.scopeDigest, scopeDigest),
+    eq(nativeHarnessBackups.status, "current"),
+  )).limit(2);
+  if (rows.length === 0) return { reason: "remote_current_missing" };
+  if (rows.length > 1) return { reason: "remote_current_conflict" };
+  return { row: rows[0] };
+}
+
+type SettledState = { ok: true; runIds: string[]; issueIds: string[] }
+  | { ok: false; reason: string };
+
+async function checkSettledState(db: Db, companyId: string, scopeDigest: string,
+  identity: NativeHarnessLocalCacheIdentity): Promise<SettledState> {
+  const [owner] = await db.select({
+    id: heartbeatRuns.id,
+    companyId: heartbeatRuns.companyId,
+    agentId: heartbeatRuns.agentId,
+    nativeSessionId: heartbeatRuns.nativeSessionId,
+    status: heartbeatRuns.status,
+    finishedAt: heartbeatRuns.finishedAt,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.id, identity.runId),
+    eq(heartbeatRuns.companyId, companyId),
+  )).limit(1);
+  if (!owner || owner.nativeSessionId !== identity.normalizedSessionId) return { ok: false, reason: "owner_unknown" };
+
+  const runs = await db.select({
+    id: heartbeatRuns.id,
+    status: heartbeatRuns.status,
+    finishedAt: heartbeatRuns.finishedAt,
+    nativeIssueId: heartbeatRuns.nativeIssueId,
+    issueId: heartbeatRuns.issueId,
+    incompleteRecovery: sql<boolean>`(${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery'->>'schema' = 'paperclip.native-controller-recovery.v1'
+      and ${heartbeatRuns.runnerProfileJson}->'nativeControllerRecovery'->'checkpoint' = 'null'::jsonb) is true`,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.agentId, owner.agentId),
+    eq(heartbeatRuns.nativeSessionId, identity.normalizedSessionId),
+  ));
+  if (!runs.some(run => run.id === owner.id)) return { ok: false, reason: "owner_unknown" };
+  if (runs.some(run => !TERMINAL_RUN_STATUSES.has(run.status) || !run.finishedAt)) return { ok: false, reason: "live_run" };
+  if (runs.some(run => run.incompleteRecovery)) return { ok: false, reason: "recovery_incomplete" };
+  const runIds = runs.map(run => run.id);
+  if (runIds.some(runId => nativeSessionRunIsStarting(runId))) return { ok: false, reason: "live_run" };
+
+  const issueIds = [...new Set(runs.map(run => run.nativeIssueId ?? run.issueId).filter((id): id is string => Boolean(id)))];
+  const finalizations = await db.select({
+    runId: nativeRunFinalizations.runId,
+    phase: nativeRunFinalizations.phase,
+    recoveryState: nativeRunFinalizations.recoveryState,
+    recoveryRequestId: nativeRunFinalizations.recoveryRequestId,
+    leaseOwner: nativeRunFinalizations.leaseOwner,
+    nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
+  }).from(nativeRunFinalizations).where(and(
+    eq(nativeRunFinalizations.companyId, companyId),
+    inArray(nativeRunFinalizations.runId, runIds),
+  ));
+  if (finalizations.length !== runIds.length
+    || finalizations.some(row => !SETTLED_FINALIZATION_PHASES.has(row.phase) || row.leaseOwner
+      || row.recoveryState || row.recoveryRequestId || row.nextAttemptAt)) {
+    return { ok: false, reason: "recovery_hold" };
+  }
+
+  const leaseReferences = [
+    inArray(environmentLeases.heartbeatRunId, runIds),
+    sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'sessionScopeSha256' = ${scopeDigest}`,
+    sql`${environmentLeases.metadata}->'nativeHarnessBackup'->>'normalizedSessionId' = ${identity.normalizedSessionId}`,
+  ];
+  if (issueIds.length > 0) leaseReferences.push(inArray(environmentLeases.issueId, issueIds));
+  if (identity.environmentLeaseId) leaseReferences.push(eq(environmentLeases.id, identity.environmentLeaseId));
+  const leases = await db.select({
+    id: environmentLeases.id,
+    status: environmentLeases.status,
+    metadata: environmentLeases.metadata,
+  }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, companyId),
+    or(...leaseReferences)!,
+  ));
+  for (const lease of leases) {
+    if (LIVE_LEASE_STATUSES.has(lease.status)) return { ok: false, reason: "live_lease" };
+    if (lease.metadata?.pendingCleanupInFlight === true) return { ok: false, reason: "pending_cleanup_lease" };
+    if (readWarmCloseOwed(lease)) return { ok: false, reason: "warm_lease_hold" };
+  }
+  return { ok: true, runIds, issueIds };
+}
+
+async function warmCopyRedundancy(root: string, identity: NativeHarnessLocalCacheIdentity, runnerInstanceId: string | null,
+  remoteCompletedAtMs: number): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const warmRoot = join(root, "failover-backups", "warm");
+  const stat = await lstat(warmRoot).catch(missingPath);
+  if (!stat) return { ok: true };
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return { ok: false, reason: "warm_unverified" };
+  const entries = await readdir(warmRoot);
+  if (entries.length === 0) return { ok: true };
+  for (const name of entries) {
+    if (!["current", "previous"].includes(name)) return { ok: false, reason: "warm_unverified" };
+    const candidate = join(warmRoot, name);
+    if (!await isRealDirectory(candidate)) return { ok: false, reason: "warm_unverified" };
+    const read = await readManifest(join(candidate, "manifest.json"));
+    if (!read || !validManifestForIdentity(read.manifest, identity, runnerInstanceId)) {
+      return { ok: false, reason: "warm_unverified" };
+    }
+    if (Date.parse(String(read.manifest.completedAt)) > remoteCompletedAtMs) {
+      return { ok: false, reason: "warm_newer_than_current" };
+    }
+  }
+  return { ok: true };
+}
+
+function result(scopeDigest: string, root: string | null, reason: string, bytesFreed = 0): NativeHarnessLocalCacheEvictionResult {
+  return { evicted: false, reason, scopeDigest, root, bytesFreed };
+}
+
+/**
+ * Local-cache-only disposition. Removes the whole local server copy for one
+ * session scope only when the run and leases have settled, a verified CURRENT
+ * remote harness matches the local manifest, no newer private warm copy exists,
+ * and the custody proof says every trace byte is sealed in the history store.
+ * Database pointers, checkpoints, remote objects and custody records are kept.
+ */
+export async function evictNativeHarnessLocalCache(
+  input: EvictNativeHarnessLocalCacheInput,
+): Promise<NativeHarnessLocalCacheEvictionResult> {
+  const { db, storage, companyId, scopeDigest } = input;
+  if (!SCOPE_PATTERN.test(scopeDigest)) return result(scopeDigest, null, "scope_invalid");
+  input.signal?.throwIfAborted();
+  const base = resolve(input.stateBase ?? nativeHarnessStateBase());
+  const root = resolve(base, scopeDigest);
+  if (dirname(root) !== base) return result(scopeDigest, null, "scope_invalid");
+  const isBusy = input.isSessionBusy ?? nativeSessionScopeDigestIsBusy;
+  if (isBusy(scopeDigest)) return result(scopeDigest, root, "session_active");
+  if (!await isRealDirectory(root)) return result(scopeDigest, root, "no_local_copy");
+
+  return withNativeHarnessScopeFence(db, { companyId, scopeDigest }, async () => {
+    input.signal?.throwIfAborted();
+    if (!isRealDirectorySync(root)) return result(scopeDigest, root, "no_local_copy");
+    if (await cleanupActivationPresent(root)) return result(scopeDigest, root, "cleanup_active");
+    if (isBusy(scopeDigest)) return result(scopeDigest, root, "session_active");
+
+    const local = await readLocalIdentity(root);
+    if (!local) return result(scopeDigest, root, "identity_unknown");
+    const settled = await checkSettledState(db, companyId, scopeDigest, local.identity);
+    if (!settled.ok) return result(scopeDigest, root, settled.reason);
+
+    const current = await readCurrentBackupRow(db, companyId, scopeDigest);
+    if ("reason" in current) return result(scopeDigest, root, current.reason);
+    const row = current.row;
+    if (!settled.runIds.includes(row.runId)) return result(scopeDigest, root, "owner_unknown");
+
+    const currentRoot = join(root, "failover-backups", "current");
+    const currentStat = await lstat(currentRoot).catch(missingPath);
+    if (!currentStat) return result(scopeDigest, root, "local_manifest_missing");
+    if (!currentStat.isDirectory() || currentStat.isSymbolicLink()) {
+      return result(scopeDigest, root, "local_manifest_invalid");
+    }
+    const localCurrent = await readManifest(join(currentRoot, "manifest.json"));
+    if (!localCurrent) return result(scopeDigest, root, "local_manifest_invalid");
+    if (localCurrent.sha256 !== row.manifestSha256
+      || !validManifestForIdentity(localCurrent.manifest, local.identity, local.runnerInstanceId)) {
+      return result(scopeDigest, root, "local_manifest_mismatch");
+    }
+    const warm = await lstat(join(root, "failover-backups", "warm")).catch(missingPath);
+    if (warm) {
+      const redundant = await warmCopyRedundancy(root, local.identity, local.runnerInstanceId,
+        Date.parse(String(localCurrent.manifest.completedAt)));
+      if (!redundant.ok) return result(scopeDigest, root, redundant.reason);
+    }
+
+    let verified = false;
+    try {
+      verified = await verifyDurableNativeHarnessBackup({
+        db,
+        storage,
+        companyId,
+        scopeDigest,
+        manifestSha256: row.manifestSha256,
+        backupId: row.id,
+        signal: input.signal,
+      });
+    } catch {
+      verified = false;
+    }
+    if (!verified) return result(scopeDigest, root, "remote_verify_failed");
+
+    const proof = input.custodyProof ?? refuseNativeHarnessCustodyProof;
+    let sealed = false;
+    try {
+      sealed = await proof({
+        companyId,
+        scopeDigest,
+        root,
+        remoteBackupId: row.id,
+        manifestSha256: row.manifestSha256,
+        identity: local.identity,
+        manifest: localCurrent.manifest,
+      }) === true;
+    } catch {
+      sealed = false;
+    }
+    if (!sealed) return result(scopeDigest, root, "custody_not_sealed");
+
+    input.signal?.throwIfAborted();
+    // Recheck owner, manifest, leases and the row under the same exclusive fence
+    // after the remote verification and custody proof ran.
+    if (!isRealDirectorySync(root)) return result(scopeDigest, root, "no_local_copy");
+    if (await cleanupActivationPresent(root)) return result(scopeDigest, root, "cleanup_active");
+    if (isBusy(scopeDigest)) return result(scopeDigest, root, "session_active");
+    const recheckedIdentity = await readLocalIdentity(root);
+    if (!recheckedIdentity
+      || recheckedIdentity.identity.runId !== local.identity.runId
+      || recheckedIdentity.identity.normalizedSessionId !== local.identity.normalizedSessionId
+      || recheckedIdentity.identity.environmentLeaseId !== local.identity.environmentLeaseId
+      || recheckedIdentity.runnerInstanceId !== local.runnerInstanceId) {
+      return result(scopeDigest, root, "identity_changed");
+    }
+    const recheckedManifest = await readManifest(join(currentRoot, "manifest.json"));
+    if (!recheckedManifest || recheckedManifest.sha256 !== row.manifestSha256) {
+      return result(scopeDigest, root, "local_manifest_changed");
+    }
+    const recheckedSettled = await checkSettledState(db, companyId, scopeDigest, local.identity);
+    if (!recheckedSettled.ok) return result(scopeDigest, root, recheckedSettled.reason);
+    const recheckedRow = await readCurrentBackupRow(db, companyId, scopeDigest);
+    if ("reason" in recheckedRow || recheckedRow.row.id !== row.id
+      || recheckedRow.row.manifestSha256 !== row.manifestSha256 || recheckedRow.row.runId !== row.runId) {
+      return result(scopeDigest, root, "remote_current_changed");
+    }
+
+    const bytesFreed = await allocatedBytes(root);
+    const trash = resolve(base, `.evicting-${scopeDigest}-${randomUUID()}`);
+    if (dirname(trash) !== base) throw new Error("native_harness_local_cache_eviction_target_invalid");
+    await rename(root, trash);
+    await removeLocalCacheTree(trash);
+    return { evicted: true, reason: "evicted", scopeDigest, root, bytesFreed };
+  });
+}
+
+export type NativeHarnessLocalCacheEvictionSweepInput = Omit<EvictNativeHarnessLocalCacheInput, "scopeDigest"> & {
+  maxEntries?: number;
+  after?: { companyId: string; scopeDigest: string };
+};
+
+export type NativeHarnessLocalCacheEvictionSweepResult = {
+  checked: number;
+  evicted: number;
+  kept: number;
+  bytesFreed: number;
+  next: { companyId: string; scopeDigest: string } | null;
+  results: NativeHarnessLocalCacheEvictionResult[];
+};
+
+/** Periodic local-cache-only sweep over current remote backup scopes. */
+export async function sweepNativeHarnessLocalCaches(
+  input: NativeHarnessLocalCacheEvictionSweepInput,
+): Promise<NativeHarnessLocalCacheEvictionSweepResult> {
+  const limit = Math.max(1, Math.min(input.maxEntries ?? 50, 500));
+  const rows = await input.db.select({
+    companyId: nativeHarnessBackups.companyId,
+    scopeDigest: nativeHarnessBackups.scopeDigest,
+  }).from(nativeHarnessBackups).where(and(
+    eq(nativeHarnessBackups.status, "current"),
+    input.after ? sql`(${nativeHarnessBackups.companyId}, ${nativeHarnessBackups.scopeDigest}) > (${input.after.companyId}::uuid, ${input.after.scopeDigest})` : undefined,
+  )).groupBy(nativeHarnessBackups.companyId, nativeHarnessBackups.scopeDigest)
+    .orderBy(nativeHarnessBackups.companyId, nativeHarnessBackups.scopeDigest).limit(limit + 1);
+  const page = rows.slice(0, limit);
+  const results: NativeHarnessLocalCacheEvictionResult[] = [];
+  let evicted = 0;
+  let bytesFreed = 0;
+  for (const row of page) {
+    input.signal?.throwIfAborted();
+    const result = await evictNativeHarnessLocalCache({
+      ...input,
+      companyId: row.companyId,
+      scopeDigest: row.scopeDigest,
+    });
+    results.push(result);
+    if (result.evicted) {
+      evicted++;
+      bytesFreed += result.bytesFreed;
+    }
+  }
+  return {
+    checked: results.length,
+    evicted,
+    kept: results.length - evicted,
+    bytesFreed,
+    next: rows.length > limit && page.length > 0 ? page[page.length - 1] : null,
+    results,
+  };
+}

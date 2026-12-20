@@ -30,6 +30,7 @@ import type { SettledControllerArchiveOwner } from "./native-controller-archive-
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { measureNativeCloseWait } from "./native-close-timing.js";
+import { lockNativeHarnessScope, withNativeHarnessScopeFence } from "./native-harness-scope-fence.js";
 
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
 type Binding = NativeHarnessObjectBinding;
@@ -241,7 +242,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups_advisory", operation: "backup_publication",
-      }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
+      }, () => lockNativeHarnessScope(tx, { companyId: ref.companyId, scopeDigest: ref.scopeDigest }));
       const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups", operation: "backup_publication",
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
@@ -399,7 +400,8 @@ export async function restoreDurableNativeHarnessBackup(input: {
   backupRoot: string; signal?: AbortSignal; downloadIdleTimeoutMs?: number; restoreMaxMs?: number; replaceLocal?: boolean;
   onRestored?: (timings: NativeHarnessRestoreTimings) => void;
 }): Promise<boolean> {
-  return withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal }));
+  return withNativeHarnessScopeFence(input.db, { companyId: input.companyId, scopeDigest: input.scopeDigest },
+    () => withDownloadProgressDeadline(input, (storage, signal) => restoreCurrentNativeHarnessBackup({ ...input, storage, signal })));
 }
 
 async function restoreCurrentNativeHarnessBackup(input: {
