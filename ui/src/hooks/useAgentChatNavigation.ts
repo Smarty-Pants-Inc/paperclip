@@ -6,7 +6,7 @@ import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
-import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
+import type { ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
 import { useSidebar } from "@/context/SidebarContext";
 import { queryKeys } from "@/lib/queryKeys";
@@ -15,10 +15,12 @@ import { startIssueChatBootstrap } from "@/lib/issue-chat-bootstrap";
 import { useNavigate } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
 import { useAgentChatEnabled } from "./useAgentChatEnabled";
+import { useChatInitialLoadSettled } from "./useChatInitialLoadSettled";
 
 export function useAgentChatNavigation() {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
+  const chatChromeReady = useChatInitialLoadSettled();
   const session = useQuery(accountSessionQueryOptions);
   const { current: sessionCurrent } = useAccountIdentity();
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
@@ -34,8 +36,8 @@ export function useAgentChatNavigation() {
   const seenAsRead = useCallback((list: Issue[]) => withOpenChatRead(list, readDue), [readDue]);
   const chats = useQuery({
     queryKey: queryKeys.agentChats.list(companyId, userId),
-    queryFn: () => agentChatsApi.list(companyId!),
-    enabled: enabled && !!companyId && sessionCurrent,
+    queryFn: ({ signal }) => agentChatsApi.list(companyId!, { signal }),
+    enabled: enabled && !!companyId && sessionCurrent && chatChromeReady,
     select: seenAsRead,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
@@ -93,7 +95,10 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     rememberChat(client, companyId, userId, agent.id, chat);
     if (runSettings) {
       // Read the complete overrides first so unrelated options survive.
-      const fresh = await issuesApi.getCore(chat.id, { cache: "no-store", fresh: true });
+      const [{ mergeComposerRunSettings }, fresh] = await Promise.all([
+        import("@/components/task-chat/composer-run-settings"),
+        issuesApi.getCore(chat.id, { cache: "no-store", fresh: true }),
+      ]);
       const updated = await issuesApi.update(chat.id, {
         assigneeAdapterOverrides: mergeComposerRunSettings(fresh.assigneeAdapterOverrides, agent.adapterType, runSettings, false, agent.adapterConfig),
       });

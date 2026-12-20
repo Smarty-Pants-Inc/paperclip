@@ -62,8 +62,8 @@ export interface AppendHeartbeatRunEventInput {
   /**
    * Cross-process work, a remote run: the controller writing its events. A native source event then
    * commits only while the run's coordinator still names this boot and generation; a takeover
-   * rewrites both. The append locks that row FOR SHARE in its own statement, so a takeover either
-   * waits for the append or commits first and refuses it. A refused append writes nothing and fails
+   * rewrites both. The append pins that identity FOR KEY SHARE, so a takeover either waits for
+   * the append or commits first and refuses it. A refused append writes nothing and fails
    * with native_session_lease_lost.
    */
   owner?: RunEventOwner;
@@ -72,11 +72,13 @@ export interface AppendHeartbeatRunEventInput {
 /** A null boot: the coordinator named no boot when the writer read it, and must still name none. */
 export type RunEventOwner = { authorityRunId: string; bootId: string | null; generation: number };
 
+// A renewal can change the deadline under KEY SHARE. Boot and generation are not key
+// columns: every writer that changes either must first lock the coordinator FOR UPDATE.
 function ownerHeldSql({ owner, companyId }: AppendHeartbeatRunEventInput): SQL {
   return owner ? sql` and exists (select 1 from native_run_finalizations owner_row
     where owner_row.run_id = ${owner.authorityRunId}::uuid and owner_row.company_id = ${companyId}::uuid
       and ${ownerBootHeldSql(owner.bootId)}
-      and owner_row.controller_generation = ${owner.generation}::integer for share)` : sql.empty();
+      and owner_row.controller_generation = ${owner.generation}::integer for key share)` : sql.empty();
 }
 
 /** An owned append the run's coordinator refused: another controller holds the run. */
@@ -469,7 +471,7 @@ function withOwnerHeld(statement: string, firstParameter: number): string {
   return statement.replace(anchor, `
       and exists (select 1 from native_run_finalizations owner_row where owner_row.run_id = ${run}::uuid
         and owner_row.company_id = $2::uuid and owner_row.controller_boot_id = ${boot}::text
-        and owner_row.controller_generation = ${generation}::integer for share)${anchor}`);
+        and owner_row.controller_generation = ${generation}::integer for key share)${anchor}`);
 }
 const APPEND_NEW_NATIVE_SOURCE_EVENTS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL, 10);
 const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_OWNED_SQL = withOwnerHeld(APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL, 12);

@@ -1,4 +1,4 @@
-// @vitest-environment node
+// @vitest-environment jsdom
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -7,6 +7,8 @@ import { ThemeProvider } from "@/context/ThemeContext";
 import { IssueOutputSection } from "../issue-output/IssueOutputSection";
 import { IssueAttachmentsSection } from "../IssueAttachmentsSection";
 import { TaskChatBubble } from "./TaskChatBubble";
+
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
 
 vi.mock("@/lib/router", () => ({
   Link: ({ to, children, ...props }: { to: string; children: React.ReactNode } & React.ComponentProps<"a">) => (

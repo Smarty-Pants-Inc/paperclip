@@ -5,8 +5,6 @@ import {
   agents,
   approvals,
   budgetIncidents,
-  decisionBundles,
-  decisions,
   invites,
   issueApprovals,
   issueRecoveryActions,
@@ -19,6 +17,7 @@ import { inUuidArray } from "../database-id-filter.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { listAttentionExhaustedRuns } from "./attention-exhausted-runs.js";
+import { loadDecisionLane } from "./attention-decision-lane.js";
 import {
   issueSummaryMap,
   loadBlockedAttentionRootsFast,
@@ -50,8 +49,8 @@ import { loadSharedAttentionLivenessFacts, type InteractionFact } from "./issue-
 import { canonicalizeStoredResolverPolicy } from "./issue-thread-interaction-resolution.js";
 import { addresseeRefusedCardIds } from "./addressed-interaction-card.js";
 import { listActiveChatEndpoints, listExternalReviewWaits, type ExternalWaitActiveEndpointRow } from "./native-runtime/external-review-wait.js";
-import { BLOCKER_ATTENTION_MAX_NODES, issueService, type PreloadedBlockerAttentionFacts } from "./issues.js";
-import { blockerHoldFields } from "./issue-blocker-attention-probe.js";
+import { BLOCKER_ATTENTION_MAX_NODES, issueService, preloadBlockerAttentionGraph, type PreloadedBlockerAttentionFacts, type PreloadedBlockerAttentionGraph } from "./issues.js";
+import { blockerHoldCondition, blockerHoldFields } from "./issue-blocker-attention-probe.js";
 
 const EXCLUDED_FEED_INTERACTION_KINDS: ReadonlySet<string> = new Set([
   "suggest_routine",
@@ -94,7 +93,7 @@ function jsonbTruthy(expr: SQL) {
 function changeHashExpr(
   summaryOnly: boolean,
   dismissals: ReadonlyMap<string, unknown>,
-  idColumn: typeof approvals.id | typeof issueThreadInteractions.id | typeof decisions.id,
+  idColumn: typeof approvals.id | typeof issueThreadInteractions.id,
   keyPrefix: string,
   hashSql: SQL<string>,
 ) {
@@ -106,6 +105,7 @@ function changeHashExpr(
 
 export type AttentionSourceLaneOptions = {
   readDb: Db;
+  cacheDb?: Db;
   companyId: string;
   readCondition: SQL<boolean>;
   dismissals: ReadonlyMap<string, unknown>;
@@ -308,7 +308,7 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
     .from(issueRecoveryActions)
     .where(and(
       eq(issueRecoveryActions.companyId, companyId),
-      sql`${issueRecoveryActions.status} IN ('active', 'escalated')`,
+      blockerHoldCondition(),
     ));
   const allRows = await timing.time("lane_recovery", () =>
     summaryOnly ? baseQuery : baseQuery.orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id)),
@@ -317,7 +317,8 @@ async function loadRecoveryLane(options: AttentionSourceLaneOptions) {
   const recoveryRows: RecoveryLaneRow[] = [];
   const activeRecoveryActionFacts: ActiveRecoveryActionFact[] = [];
   for (const row of allRows) {
-    allActiveRecoveryIssueIds.add(row.sourceIssueId);
+    // Resolved file saves cover blockers only; they are not open actions.
+    if (row.status !== "resolved") allActiveRecoveryIssueIds.add(row.sourceIssueId);
     activeRecoveryActionFacts.push({
       id: row.id, companyId, issueId: row.sourceIssueId, sourceIssueId: row.sourceIssueId, status: row.status,
       ownerType: row.ownerType, ownerAgentId: row.ownerAgentId, ownerUserId: row.ownerUserId, createdAt: row.createdAt,
@@ -383,98 +384,36 @@ async function loadBlockedGraphLane(
   options: AttentionSourceLaneOptions,
   fastRoots: Awaited<ReturnType<typeof loadBlockedAttentionRootsFast>>,
   preloaded: PreloadedBlockerAttentionFacts,
+  preloadedGraph?: PreloadedBlockerAttentionGraph,
 ) {
   const { readDb, companyId, readCondition, includeAllSources, timing } = options;
-  if (!includeAllSources) {
+  if (!includeAllSources || fastRoots.length === 0) {
     return {
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
-      usedFastBlockedOrder: false,
-    };
-  }
-  if (fastRoots.length === 0) {
-    return {
-      blockedIssues: [] as BlockedAttentionIssue[],
-      countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
-      usedFastBlockedOrder: true,
+      usedFastBlockedOrder: includeAllSources,
     };
   }
   const issuesSvc = issueService(readDb);
-  // If the blocker graph fits inside the node/edge traversal cap, classification
-  // is order-invariant across roots, so we avoid per-row comment/activity sort
-  // subqueries and full `issuesSvc.list` hydration on both summary and feed.
+  // Classification is order-invariant when the graph fits within the traversal cap.
   if (fastRoots.length <= BLOCKER_ATTENTION_MAX_NODES) {
     const batch = await timing.time("lane_blocker_graph", () =>
-      issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, { preloaded }),
+      issuesSvc.listBlockerAttentionBatch(companyId, fastRoots, readDb, {
+        preloaded, ...(preloadedGraph !== undefined ? { preloadedGraph } : {}),
+      }),
     );
-    const fitsWithinCap = batch.deferredRootIds.size === 0
-      && batch.nodeCount < BLOCKER_ATTENTION_MAX_NODES
-      && batch.edgeCount < BLOCKER_ATTENTION_MAX_NODES * 2;
-    if (fitsWithinCap) {
-      return {
-        blockedIssues: fastRoots as BlockedAttentionIssue[],
-        countedBlockerAttention: batch.attention,
-        usedFastBlockedOrder: true,
-      };
+    if (batch.deferredRootIds.size === 0 && batch.nodeCount < BLOCKER_ATTENTION_MAX_NODES && batch.edgeCount < BLOCKER_ATTENTION_MAX_NODES * 2) {
+      return { blockedIssues: fastRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: true };
     }
   }
-  // Graph hit the 2,000-node or 4,000-edge cap: fall back to canonical
-  // `listBlockerAttentionRoots` order so truncation admits the exact same roots.
+  // Graph hit the cap: fall back to canonical root order and depth-by-depth BFS without repeating the capped recursive query.
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
   const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded }),
+    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
   );
-  return {
-    blockedIssues: orderedRoots as BlockedAttentionIssue[],
-    countedBlockerAttention,
-    usedFastBlockedOrder: false,
-  };
-}
-
-async function loadDecisionLane(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, summaryOnly, dismissals, includeAllSources, all, openDecisionLimit, timing } = options;
-  if (!includeAllSources) {
-    return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
-  }
-  return timing.time("lane_decisions", async () => {
-    const openDecisionQuery = readDb
-      .select({
-        id: decisions.id,
-        bundleId: decisions.bundleId,
-        originAgentId: decisions.originAgentId,
-        ruleKey: decisions.ruleKey,
-        title: decisions.title,
-        changeContent: changeHashExpr(
-          summaryOnly,
-          dismissals,
-          decisions.id,
-          "attention:decision:",
-          sql<string>`md5(jsonb_build_object('title', ${decisions.title}, 'body', ${decisions.body}, 'options', ${decisions.options})::text)`,
-        ),
-        body: summaryOnly ? sql<string>`''` : decisions.body,
-        status: decisions.status,
-        expiresAt: decisions.expiresAt,
-        originIssueId: decisions.originIssueId,
-        createdAt: decisions.createdAt,
-        updatedAt: decisions.updatedAt,
-      })
-      .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open")))
-      .orderBy(desc(decisions.updatedAt), desc(decisions.id));
-    const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
-    const bundleIds = !summaryOnly
-      ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
-      : [];
-    const bundleRows = bundleIds.length > 0
-      ? await readDb
-          .select({ id: decisionBundles.id, title: decisionBundles.title })
-          .from(decisionBundles)
-          .where(and(eq(decisionBundles.companyId, companyId), inArray(decisionBundles.id, bundleIds)))
-      : [];
-    return { openDecisions, bundleRows };
-  });
+  return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention, usedFastBlockedOrder: false };
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {
@@ -805,6 +744,12 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       }
       return activeChatEndpointsPromise;
     };
+    if (includeAllSources) {
+      // Overlap active-chat-endpoints read with prefilter as soon as eligible reviews arrive.
+      void reviewsPromise.then((rows) => {
+        if (rows.some((row) => row.lastStatusDecisionId !== null && row.assigneeAgentId !== null)) getActiveChatEndpointsPromise();
+      }, () => undefined);
+    }
     const sharedLivenessFactsPromise = includeAllSources
       ? new Promise<Awaited<ReturnType<typeof loadSharedAttentionLivenessFacts>> | null>((resolve, reject) => {
           let settled = false;
@@ -824,15 +769,26 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       : Promise.resolve(null);
     void sharedLivenessFactsPromise.catch(() => undefined);
 
+    const preloadedBlockedGraphPromise: Promise<PreloadedBlockerAttentionGraph | undefined> = includeAllSources
+      ? fastBlockedRootsPromise.then((roots) =>
+          roots.length > 0 && roots.length < BLOCKER_ATTENTION_MAX_NODES
+            ? timing.time("lane_blocker_graph", () => preloadBlockerAttentionGraph(readDb, companyId, roots))
+            : undefined,
+        )
+      : Promise.resolve(undefined);
+    void preloadedBlockedGraphPromise.catch(() => undefined);
+
     const blockedLanePromise = reviewAndInteractionPrePromise.then(async (pre) => {
-      const shared = includeAllSources && pre.fastBlockedRoots.length > 0 ? await sharedLivenessFactsPromise : null;
+      const [shared, preloadedGraph] = includeAllSources && pre.fastBlockedRoots.length > 0
+        ? await Promise.all([sharedLivenessFactsPromise, preloadedBlockedGraphPromise])
+        : [null, undefined];
       return loadBlockedGraphLane(options, pre.fastBlockedRoots, {
         activeRuns: shared?.activeRuns ?? [], activeWakes: shared?.activeWakes ?? [],
         pendingInteractions: pre.pendingInteractionFacts, pendingOrRevisionApprovals: pre.pendingOrRevisionApprovalFacts,
         livenessEscalationIssues: shared?.livenessEscalationIssues ?? [], activeRecoveryActions: pre.activeRecoveryActionFacts,
         holdRuns: pre.blockerHoldRuns,
         agents: pre.preloadedAgents ?? [],
-      });
+      }, preloadedGraph);
     });
 
     const reviewAttentionLanePromise = reviewAndInteractionPrePromise.then((pre) => {

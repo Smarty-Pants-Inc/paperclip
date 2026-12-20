@@ -9,6 +9,8 @@ import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
+import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
@@ -42,6 +44,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
+import { isLegacyPreparationWait } from "./legacy-execution-recovery.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
 import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
 import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
@@ -376,6 +379,10 @@ export async function markExecutionReconciliation(
           automaticRecovery: undefined,
           executionReconciliation: {
             ...decision,
+            // Only this validated operator decision can authorize its own
+            // successor, not a file settlement on the same run.
+            ...(!options?.workspaceRepairOnly && !options?.controllerContainmentOnly && !deliveryOwner
+              ? { operatorActionId: action.id } : {}),
             actorId,
             recordedAt: new Date().toISOString(),
           },
@@ -640,6 +647,14 @@ export async function deliverReconciledExecutions(
           task.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'
             = ${String(task.conversationSessionGeneration)}` : undefined,
         ));
+        // Revalidate a previously recorded automatic continuation as well.
+        // A separate operator reconciliation has its own authority.
+        if (retried && await refuseCapRetry(db, retried, action.id)) {
+          await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+            continuationDelivery: "invalidated", continuationInvalidatedReason: CAP_START_REFUSED })}::jsonb` }).where(pendingDecision);
+          await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
+          continue;
+        }
         const result = parseObject(retried?.resultJson);
         const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(reply => {
           const ids = parseObject(reply).questionCommentIds;
@@ -1198,7 +1213,9 @@ export async function settleUnrecoverableExecutions(
           const [hold] = resumeHold ? await supersedingNativeWorkspaceHold(tx as unknown as Db, {
             companyId: run.companyId, issueId: task.id, runId: run.id,
           }).limit(1).for("update") : [];
-          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, { action, run, coordinator, now });
+          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, {
+            action, run, coordinator, now, current: recoveryStillCurrent(task, run, action),
+          });
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           const note = "Exact session recovery stopped. The recorded workspace recovery holds this execution without replaying its actions.";
           await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled",
@@ -1258,7 +1275,8 @@ export async function settleUnrecoverableExecutions(
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
-          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
+          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
+              (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
           }
@@ -1282,6 +1300,7 @@ export async function settleUnrecoverableExecutions(
             .update(issues)
             .set({
               status: "blocked",
+              ...(task.status !== "blocked" ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null } : {}),
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
@@ -1300,8 +1319,10 @@ export async function settleUnrecoverableExecutions(
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
         }
-        // The system gave up on its own native terminal hold: the stopped task is the board's now.
-        const handOff = current && action.ownerType === "system" && NATIVE_HANDOFF_CAUSES.includes(action.cause);
+        // A legacy preparation that outlived its controller or lease reached
+        // this refusal without cleanup proof. Hand it off, never acknowledge it.
+        const abandonedStop = run.runtimeMode === "legacy" && isLegacyPreparationWait(action);
+        const handOff = current && action.ownerType === "system" && (abandonedStop || NATIVE_HANDOFF_CAUSES.includes(action.cause));
         await tx
           .update(issueRecoveryActions)
           .set({
@@ -1342,6 +1363,7 @@ export async function settleUnrecoverableExecutions(
           .where(eq(issueRecoveryActions.id, action.id));
         // A superseded or cancelled task has no work for a person, even though the hold is retired.
         if (handOff) {
+          if (abandonedStop) await notifyIssueGraphRecovery(tx, { companyId: task.companyId, issueId: task.id });
           await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_refused");
         }
         await persistActivity(tx as unknown as Db, {
