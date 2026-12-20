@@ -204,15 +204,21 @@ async function startRecordingServer() {
     return request(app).post(`/api/tool-connections/${connectionId}/health-check`).send({});
   }
 
-  /** Opens an agent's session and finds the connection's action through GET /api/tool-gateway/tools. */
-  async function agentSession(app: express.Express, gateway: Gateway, fixture: Awaited<ReturnType<typeof companyWithWorkingAgent>>,
-    connectionId: string) {
+  /** Opens an agent's session and looks for the connection's action through GET /api/tool-gateway/tools. */
+  async function agentSessionTool(app: express.Express, gateway: Gateway,
+    fixture: Awaited<ReturnType<typeof companyWithWorkingAgent>>, connectionId: string) {
     const session = await gateway.createSession({ companyId: fixture.company.id, agentId: fixture.agent.id, runId: fixture.run.id });
     const listed = await request(app).get("/api/tool-gateway/tools").set("x-paperclip-tool-gateway-token", session.token);
     expect(listed.status).toBe(200);
     const tool = (listed.body as Array<{ name: string; connectionId?: string }>).find((entry) => entry.connectionId === connectionId);
-    expect(tool).toBeTruthy();
-    return { token: session.token, toolName: tool!.name };
+    return { token: session.token, toolName: tool?.name };
+  }
+
+  async function agentSession(app: express.Express, gateway: Gateway,
+    fixture: Awaited<ReturnType<typeof companyWithWorkingAgent>>, connectionId: string) {
+    const { token, toolName } = await agentSessionTool(app, gateway, fixture, connectionId);
+    expect(toolName).toBeTruthy();
+    return { token, toolName: toolName! };
   }
 
   /** An agent's call of that action through POST /api/tool-gateway/tools/call. */
@@ -243,10 +249,9 @@ async function startRecordingServer() {
       const checked = await healthCheck(app, connection.id);
       const sentByCheck = local.requests.slice(sentBeforeCheck);
       timeline.push(await healthOf(connection.id));
+      const offeredAfterCheck = Boolean((await agentSessionTool(app, gateway, fixture, connection.id)).toolName);
 
       const secondCall = await agentCall(app, session);
-      expect({ status: secondCall.status, reasonCode: secondCall.body.reasonCode })
-        .toEqual({ status: 422, reasonCode: "mcp_remote_missing_secret" });
       timeline.push(await healthOf(connection.id));
 
       expect({
@@ -255,7 +260,10 @@ async function startRecordingServer() {
         reportedHealth: (checked.body.connection ?? checked.body.details?.connection)?.healthStatus,
         requestsSent: sentByCheck.length,
         credentialSent: sentByCheck.some((entry) => entry.authorization === `Bearer ${credentialValue}`),
-        // Health after the first refused call, after the health check, and after the next refused call:
+        offeredAfterCheck,
+        secondCall: { status: secondCall.status, reasonCode: secondCall.body.reasonCode },
+        toolCallsSent: local.requests.filter((entry) => entry.what === "tools/call").length,
+        // Health after the first refused call, after the health check, and after the next call:
         // it must not flip back to ok in between.
         timeline,
       }).toEqual({
@@ -264,6 +272,10 @@ async function startRecordingServer() {
         reportedHealth: "missing_secret",
         requestsSent: 0,
         credentialSent: false,
+        // While it is unhealthy the connection's action is left out of agents' tools, and a call is refused.
+        offeredAfterCheck: false,
+        secondCall: { status: 404, reasonCode: "tool_not_found" },
+        toolCallsSent: 0,
         timeline: ["missing_secret", "missing_secret", "missing_secret"],
       });
     } finally {
