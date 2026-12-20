@@ -60,6 +60,8 @@ export const SERIAL_SPECS = [
   "composer-stop.spec.ts",
   "connection-intents.spec.ts",
   "document-image-gallery.spec.ts",
+  "editor-handoff.fork.spec.ts",
+  "editor-handoff-stop.fork.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
 ];
