@@ -432,10 +432,18 @@ function compactSchemaNode(
     }
     if (COMPACT_DROPPED_SCHEMA_KEYWORDS.has(key)) continue;
     if (key === "additionalProperties" && typeof value === "boolean") continue;
-    // An empty `required` list or `properties` map constrains nothing, so
-    // dropping it keeps the served schema equivalent while saving bytes.
+    // An empty `required` list constrains nothing, so dropping it keeps the
+    // served schema equivalent while saving bytes. An empty `properties` map
+    // is dropped only when the node states its type: without one, the map is
+    // what marks the node as an object (array items are normalized from it),
+    // and dropping it would also drop the node's non-empty `required` list.
     if (key === "required" && Array.isArray(value) && value.length === 0) continue;
-    if (key === "properties" && isPlainSchemaObject(value) && Object.keys(value).length === 0) continue;
+    if (
+      key === "properties" &&
+      isPlainSchemaObject(value) &&
+      Object.keys(value).length === 0 &&
+      (typeof record.type === "string" || Array.isArray(record.type))
+    ) continue;
     if (key === "type" && value === "string" && hasStringEnumOrConst) continue;
     if (key === "$defs" || key === "definitions") {
       deferredDefs.push([key, value]);
@@ -491,9 +499,9 @@ function compactSchemaNode(
  * Drops metadata/format/pattern/range keywords from schema nodes while
  * preserving all property names (including keys named `description` or
  * `title`), nullable types, literal `enum`/`const` values, and non-empty
- * `required` lists. Empty `required` lists and empty `properties` maps are
- * dropped: they constrain nothing. Calls are still validated against the
- * original full schema.
+ * `required` lists. Empty `required` lists are dropped, and so are empty
+ * `properties` maps on nodes that state their type: they constrain nothing.
+ * Calls are still validated against the original full schema.
  */
 export function compactToolInputSchema(schema: Json): Json {
   const ctx: CompactSchemaContext = {
