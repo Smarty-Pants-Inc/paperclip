@@ -372,6 +372,7 @@ import {
 } from "./issue-review-attention.js";
 import { readLimitFromEnv } from "./env-limits.js";
 import { secretSafeTaskTitle } from "./task-title-secrets.js";
+import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
 
 const ALL_ISSUE_STATUSES = [
   "backlog",
@@ -15643,8 +15644,11 @@ export function issueService(db: Db) {
                 ? eq(issueComments.authorAgentId, actor.agentId)
                 : isNull(issueComments.authorAgentId),
               eq(issueComments.body, redactedBody),
-              // Event-keyed replies may repeat the same words for distinct inputs.
-              actor.agentId && options?.clientRequestId?.startsWith("native-final:") ? eq(issueComments.clientRequestId, options.clientRequestId) : undefined,
+              // Event-keyed replies may repeat the same words for distinct inputs, and so may a primary agent's
+              // messages to another person's primary agent: each idempotency key is its own message.
+              actor.agentId && (options?.clientRequestId?.startsWith("native-final:")
+                || options?.clientRequestId?.startsWith(PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX))
+                ? eq(issueComments.clientRequestId, options.clientRequestId) : undefined,
               isNull(issueComments.deletedAt),
             ),
           )

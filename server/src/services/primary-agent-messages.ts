@@ -6,6 +6,7 @@ import { persistActivity, publishActivity, type ActivityPublication } from "./ac
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { crossIssueInfluenceLimitError, observeCrossIssueInfluence } from "./cross-issue-influence-limit.js";
 import { issueService } from "./issues.js";
+import { PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX } from "./primary-agent-message-key.js";
 import { primaryAgentOf } from "./primary-agent.js";
 import { resolveActorSourceTrustForIssue } from "./source-trust.js";
 import { resolveTaskWatchdogMutationScope } from "./task-watchdog-scope.js";
@@ -15,8 +16,8 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 export interface PrimaryAgentMessageReceipt {
   commentId: string;
   replayed: boolean;
-  /** Server-only: the receipt sent to the caller names neither the agent nor its chat. */
-  delivery: { agentId: string; conversationId: string; projectId: string | null };
+  /** Server-only, and only for a new message (a replay wakes nothing): the caller's receipt names neither. */
+  delivery: { agentId: string; conversationId: string; projectId: string | null } | null;
 }
 
 /**
@@ -49,8 +50,9 @@ export async function sendPrimaryAgentMessage(
   }
 
   const publications: ActivityPublication[] = [];
-  // The key and the text both name the message: the same key with other text is refused, not sent again.
-  const keyPrefix = `primary-agent-message:${sha256(input.idempotencyKey)}:`;
+  // The key names one message to this person, whichever agent and chat are theirs when it is sent: a retry after
+  // their primary agent changed is still the first message. The same key with other text is refused, not sent.
+  const keyPrefix = `${PRIMARY_AGENT_MESSAGE_REQUEST_PREFIX}${sha256(`${userId}\n${input.idempotencyKey}`)}:`;
   const requestId = `${keyPrefix}${sha256(body)}`;
   const receipt = await db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
@@ -58,6 +60,18 @@ export async function sendPrimaryAgentMessage(
     // then the chat's row. A refused message rolls back a chat it opened.
     await tx.select({ id: companies.id }).from(companies).where(eq(companies.id, companyId)).for("no key update");
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${companyId}`}, 0))`);
+    // One send per sender, person and key at a time, across every chat of that person.
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${companyId}:${senderId}:${keyPrefix}`}, 0))`);
+    const [prior] = await tx.select({ id: issueComments.id, clientRequestId: issueComments.clientRequestId })
+      .from(issueComments)
+      .innerJoin(issues, and(eq(issues.id, issueComments.issueId), eq(issues.companyId, issueComments.companyId)))
+      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.authorAgentId, senderId),
+        eq(issues.conversationUserId, userId), like(issueComments.clientRequestId, `${keyPrefix}%`)))
+      .limit(1);
+    if (prior) {
+      if (prior.clientRequestId !== requestId) throw conflict("This idempotencyKey was already used for a different message.");
+      return { commentId: prior.id, replayed: true, delivery: null };
+    }
     const svc = issueService(tx);
     let chat = await svc.getConversation(companyId, targetId, userId);
     if (!chat) {
@@ -80,14 +94,6 @@ export async function sendPrimaryAgentMessage(
     if (!locked || locked.conversationAgentId !== targetId || locked.conversationUserId !== userId) {
       throw conflict("This person's primary agent changed. Send the message again.");
     }
-    const [prior] = await tx.select({ id: issueComments.id, clientRequestId: issueComments.clientRequestId }).from(issueComments)
-      .where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, chatId),
-        eq(issueComments.authorAgentId, senderId), like(issueComments.clientRequestId, `${keyPrefix}%`)))
-      .limit(1);
-    if (prior) {
-      if (prior.clientRequestId !== requestId) throw conflict("This idempotencyKey was already used for a different message.");
-      return { commentId: prior.id, replayed: true, delivery: { agentId: targetId, conversationId: chatId, projectId: locked.projectId ?? null } };
-    }
     const decision = await authorizationService(tx).decide({ actor, action: "issue:comment", resource: {
       type: "issue", companyId, issueId: chatId, projectId: locked.projectId, parentIssueId: locked.parentId,
       assigneeAgentId: locked.assigneeAgentId, assigneeUserId: locked.assigneeUserId, status: locked.status,
@@ -105,6 +111,9 @@ export async function sendPrimaryAgentMessage(
     const comment = await issueService(tx).addComment(chatId, body,
       { agentId: senderId, runId, onBehalfOfUserId: actor.onBehalfOfUserId ?? null },
       { clientRequestId: requestId, sourceTrust }, tx);
+    // addComment keys its same-run dedupe on this request id (primary-agent-message-key.ts): anything else is
+    // another message, and it must not be woken or answered as this one.
+    if (comment.clientRequestId !== requestId) throw conflict("This message could not be saved as its own message. Send it again.");
     const activity = await persistActivity(tx, { companyId, actorType: "agent", actorId: senderId, agentId: senderId, runId,
       action: "issue.comment_added", entityType: "issue", entityId: chatId,
       details: { commentId: comment.id, identifier: locked.identifier, conversationUserId: userId, conversationAgentId: targetId } });

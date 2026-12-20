@@ -8,6 +8,7 @@ import {
 } from "@paperclipai/db";
 import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { issueService } from "../services/issues.js";
+import { primaryAgentService } from "../services/primary-agent.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
 import { primaryAgentRoutes } from "../routes/primary-agent.js";
@@ -117,6 +118,57 @@ if (!support.supported) console.warn(`Primary agent directory tests unavailable:
     expect(second.status, JSON.stringify(second.body)).toBe(201);
     expect((await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.conversationAgentId, f.bea.id))))).toHaveLength(1);
     expect(await db.select().from(issueComments).where(eq(issueComments.issueId, chat!.id))).toHaveLength(2);
+  });
+
+  const wakesOf = (f: Seed, agentId: string) => db.select().from(agentWakeupRequests)
+    .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, agentId)));
+  const messagesFrom = (f: Seed, agentId: string) => db.select({ id: issueComments.id, issueId: issueComments.issueId })
+    .from(issueComments).where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.authorAgentId, agentId)));
+
+  it("a retry after the person's primary agent changed returns the first receipt and sends nothing to the new agent", async () => {
+    const f = await seed();
+    const first = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b");
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    const replacement = await createAgentLifecycle(db).requestHire(f.companyId, { name: "Bea-new", adapterType: "process", status: "idle" },
+      { createdByUserId: "user-a" });
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } } }).where(eq(agents.id, replacement.id));
+    // An instance admin gives Bea a new primary agent between the send and its retry.
+    await primaryAgentService(db).setForPerson(f.companyId, "user-b", replacement.id, "admin-user");
+    const retry = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b");
+    expect(retry.status, JSON.stringify(retry.body)).toBe(200);
+    expect(retry.body).toEqual({ userId: "user-b", commentId: first.body.commentId, replayed: true });
+    expect(await messagesFrom(f, f.ann.id)).toHaveLength(1);
+    expect(await chatOf(f, replacement.id, "user-b")).toBeUndefined();
+    expect(await wakesOf(f, replacement.id)).toEqual([]);
+    // A new key reaches the new primary agent.
+    const next = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", message, "after-the-change");
+    expect(next.status, JSON.stringify(next.body)).toBe(201);
+    expect((await messagesFrom(f, f.ann.id)).map((row) => row.issueId)).toContain((await chatOf(f, replacement.id, "user-b"))!.id);
+    expect(await wakesOf(f, replacement.id)).toHaveLength(1);
+  });
+
+  it("two keys with the same text are two messages, and a retry of either wakes nothing", async () => {
+    const f = await seed();
+    const one = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", message, "key-one");
+    const two = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", message, "key-two");
+    expect([one.status, two.status]).toEqual([201, 201]);
+    expect(two.body.commentId).not.toBe(one.body.commentId);
+    for (const [key, receipt] of [["key-two", two], ["key-one", one]] as const) {
+      const again = await send(f, agentActor(f, f.ann.id, f.annRun.id), "user-b", message, key);
+      expect(again.status, JSON.stringify(again.body)).toBe(200);
+      expect(again.body).toEqual({ userId: "user-b", commentId: receipt.body.commentId, replayed: true });
+    }
+    expect(await messagesFrom(f, f.ann.id)).toHaveLength(2);
+    expect((await wakesOf(f, f.bea.id)).map((row) => (row.payload as { commentId?: string }).commentId).sort())
+      .toEqual([one.body.commentId, two.body.commentId].sort());
+  });
+
+  it("a primary agent of another company is refused the list and the message", async () => {
+    const f = await seed(), other = await seed();
+    const outsider = agentActor(other, other.ann.id, other.annRun.id);
+    expect((await request(app(outsider)).get(`/api/companies/${f.companyId}/primary-agents`)).status).toBe(403);
+    expect((await send(f, outsider, "user-b")).status).toBe(403);
+    expect(await chatOf(f, f.bea.id, "user-b")).toBeUndefined();
   });
 
   it("a worker cannot message another person's primary agent, and the chat's other checks still apply", async () => {

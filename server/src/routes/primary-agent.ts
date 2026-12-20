@@ -117,7 +117,7 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     const receipt = await sendPrimaryAgentMessage(db, req.actor, {
       companyId, userId, body: req.body.body as string, idempotencyKey: req.body.idempotencyKey as string,
     });
-    if (!receipt.replayed) {
+    if (receipt.delivery) {
       const { agentId, conversationId, projectId } = receipt.delivery;
       // A refused wake (a paused agent, say) is logged, never the sender's error: the message is saved either way.
       await heartbeat.wakeup(agentId, {
@@ -126,7 +126,15 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
         requestedByActorType: "agent", requestedByActorId: senderId,
         contextSnapshot: { issueId: conversationId, ...(projectId ? { projectId } : {}), taskId: conversationId,
           commentId: receipt.commentId, wakeCommentId: receipt.commentId, source: "issue.comment", wakeReason: "issue_commented" },
-      }).catch((err) => logger.warn({ err, companyId, commentId: receipt.commentId }, "primary agent message wake failed"));
+      }).catch((err: unknown) => {
+        // Only the error's kind: a failed query's text can carry its parameters.
+        const failure = err as { name?: unknown; status?: unknown; code?: unknown } | null;
+        logger.warn({ companyId, commentId: receipt.commentId, error: {
+          name: typeof failure?.name === "string" ? failure.name.slice(0, 80) : null,
+          status: typeof failure?.status === "number" ? failure.status : null,
+          code: typeof failure?.code === "string" ? failure.code.slice(0, 80) : null,
+        } }, "primary agent message wake failed");
+      });
     }
     res.status(receipt.replayed ? 200 : 201).json({ userId, commentId: receipt.commentId, replayed: receipt.replayed });
   });
