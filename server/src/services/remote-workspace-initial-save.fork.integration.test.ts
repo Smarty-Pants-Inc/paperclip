@@ -532,7 +532,7 @@ describe("first save of a new repository workspace", () => {
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
     "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
-    "addition offline", "addition missing ref", "addition worker stopped",
+    "addition offline", "addition missing ref", "addition worker stopped", "addition upload blocked", "addition upload blocked moves pin",
     "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
@@ -541,13 +541,16 @@ describe("first save of a new repository workspace", () => {
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
     const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
     const recordFailure = scenario === "addition offline" || scenario === "addition missing ref" || scenario === "addition worker stopped";
-    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin" || recordFailure;
+    const blockedUpload = scenario === "addition upload blocked" || scenario === "addition upload blocked moves pin";
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || blockedUpload
+      || scenario === "addition moves pin" || recordFailure;
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
       : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
       : "printf provisioned > prepared.txt";
-    const runtimeProvisionCommand = scenario === "addition moves pin" ? "printf setup >> setup.txt && git merge --ff-only origin/main"
-      : scenario === "authorized addition" || scenario === "deleted addition"
+    const runtimeProvisionCommand = scenario === "addition moves pin" || scenario === "addition upload blocked moves pin"
+      ? "printf setup >> setup.txt && git merge --ff-only origin/main"
+      : scenario === "authorized addition" || scenario === "deleted addition" || blockedUpload
         ? 'for dir in . .paperclip-repositories/*; do printf setup >> "$dir/setup.txt"; done' : undefined;
     const ready = await prepareRemoteWorkspace({ ...input, provisionCommand, runtimeProvisionCommand });
     const repositories = readRemoteWorkspaceAuthority(ready.workspace.metadata)!.source.repositories!;
@@ -729,16 +732,32 @@ describe("first save of a new repository workspace", () => {
       expect(notes.filter(n => n.authorType === "system" && n.body.includes("provisioning moved"))).toHaveLength(1);
       return;
     }
-    if (missingBranch) {
+    if (missingBranch || blockedUpload) {
       const extra = requested.repositories!.at(-1)!;
-      await git(source.paths[3]!, "branch", "-d", "requested");
-      const outcome = await recover().then(() => "ready", (error: Error) => error.message);
+      if (blockedUpload) {
+        // Block the real object write after project setup, before the originals
+        // have any committed parent. Only the recovery save can publish them.
+        const root = path.join(directory, companyId);
+        await fs.rename(root, `${root}-store`);
+        await fs.writeFile(root, "not a directory");
+        try { await expect(recover()).rejects.toMatchObject({ code: "ENOTDIR" }); }
+        finally {
+          await fs.rename(root, `${root}-blocker`);
+          await fs.rename(`${root}-store`, root);
+        }
+        const failed = await read();
+        expect(readRemoteWorkspaceAuthority(failed.metadata)?.snapshotId).toBeNull();
+        // The fallback in workspace-recovery has no preparation flags.
+        await saveRemoteWorkspace({ db, storage: input.storage, workspace: failed, runId, target, lease, assertOwned: async () => {} });
+      } else {
+        await git(source.paths[3]!, "branch", "-d", "requested");
+        const outcome = await recover().then(() => "ready", (error: Error) => error.message);
+        expect.soft(outcome).toContain("Additional repository pending");
+        expect.soft(outcome).not.toContain(path.basename(extra.relativePath));
+      }
       const preserved = await read();
       const state = readRemoteWorkspaceAuthority(preserved.metadata)!;
       expect(state.snapshotId).toEqual(expect.any(String));
-      // Run completion records the error message. Do not put a client checkout name in it.
-      expect.soft(outcome).toContain("Additional repository pending");
-      expect.soft(outcome).not.toContain(path.basename(extra.relativePath));
       expect(state.source.repositories).toContainEqual(extra);
       expect(preserved.metadata?.remoteWorkspaceSnapshotRepositories).toMatchObject({
         snapshotId: state.snapshotId, repositories });
@@ -751,16 +770,16 @@ describe("first save of a new repository workspace", () => {
         await expect(fs.stat(path.join(saved.root, "setup.txt"))).rejects.toMatchObject({ code: "ENOENT" });
       } finally { await saved.cleanup(); }
       const notes = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-      expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(1);
+      expect(notes.filter(n => n.authorType === "system" && n.body.includes("pending"))).toHaveLength(missingBranch ? 1 : 0);
       expect(await identitySnapshot(companyId, issueId)).toEqual(beforeRestore);
-      // End the failed attempt without a turn, then repair only the new ref and use a different worker.
-      const settled = await saveRemoteWorkspace({ db, storage: input.storage, workspace: preserved, runId, target, lease,
-        assertOwned: async () => {} });
+      // End the failed attempt without a turn, then use a different worker.
+      const settled = blockedUpload ? state : await saveRemoteWorkspace({ db, storage: input.storage, workspace: preserved,
+        runId, target, lease, assertOwned: async () => {} });
       await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
       await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
         executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
           { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
-      await git(source.paths[3]!, "branch", "requested");
+      if (missingBranch) await git(source.paths[3]!, "branch", "requested");
       const retry = randomUUID();
       const request = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
         idempotencyKey: randomUUID() });
@@ -776,14 +795,20 @@ describe("first save of a new repository workspace", () => {
       expect(readRemoteWorkspaceAuthority(reserved.metadata)?.snapshotId).toBe(settled.snapshotId);
       const nextLease = retryLease! as EnvironmentLease;
       const retryTarget = sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease);
-      const next = await prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
+      const preparing = prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry, lease: nextLease,
         target: retryTarget, provisionCommand, runtimeProvisionCommand });
+      if (scenario === "addition upload blocked moves pin") {
+        await expect(preparing.then(() => "ready")).rejects.toThrow("remote_workspace_initial_source_unavailable");
+        expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(settled.snapshotId);
+        return;
+      }
+      const next = await preparing;
       expect(await heads(next.remoteRoot)).toEqual(before);
       expect(await fs.readFile(path.join(next.remoteRoot, "prepared.txt"), "utf8")).toBe("provisioned");
       if (runtimeProvisionCommand) for (const dir of [...checkouts(next.remoteRoot), path.join(next.remoteRoot, extra.relativePath)]) {
         expect(await fs.readFile(path.join(dir, "setup.txt"), "utf8")).toBe("setup");
       }
-      const addedHead = await git(source.paths[3]!, "rev-parse", "requested");
+      const addedHead = await git(source.paths[3]!, "rev-parse", missingBranch ? "requested" : "main");
       expect(await git(path.join(next.remoteRoot, extra.relativePath), "rev-parse", "HEAD")).toBe(addedHead);
       // The next writer must publish the completed checkout, not just prepare it on disk.
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBe(next.reference.snapshotId);
