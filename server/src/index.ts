@@ -173,7 +173,6 @@ import { drainHttpRequestWork } from "./middleware/idle-admission.js";
 import { initializeCloudRuntimeConfig } from "./services/cloud-runtime-config.js";
 import { loadCloudBootstrapConfig, loadConfig, type Config } from "./config.js";
 import { logger } from "./middleware/logger.js";
-import { reconcileKeptStorageUsage } from "./services/tool-access/connections/kept-storage.js";
 import { startEventLoopStallMonitor } from "./event-loop-stall-monitor.js";
 import { setStartupQueuedRunPassPending, setStartupRecoveryPhase } from "./startup-recovery-state.js";
 import { startupTimeline } from "./startup-timeline.js";
@@ -844,13 +843,6 @@ async function startServerWithDatabaseTeardown(
   setSentryRunLinkResolver(createSentryRunLinkResolver(db));
   await migrateCloudConfiguration(db as any);
   await initializeAdapterSettings(db as any);
-  // The kept-storage limit is checked against one usage row that triggers keep in step. A restored database can hold
-  // that row copied at another moment than the rows it counts; set it from them before this server serves.
-  const keptStorageUsage = await reconcileKeptStorageUsage(db as any);
-  if (keptStorageUsage.changed) {
-    logger.warn({ before: keptStorageUsage.before, after: keptStorageUsage.after },
-      "Kept-storage usage row did not match the kept queue rows and company reservations; set it from them");
-  }
   
   await initializeCloudRuntimeConfig(db as any);
   let config = "deploymentMode" in startupConfig ? startupConfig : loadConfig();

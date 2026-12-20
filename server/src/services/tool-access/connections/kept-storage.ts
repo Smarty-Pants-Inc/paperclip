@@ -22,6 +22,7 @@
 import { and, count, eq, inArray, max, min, sql, type SQL } from "drizzle-orm";
 import { assets, companies, issueAttachments, keptStorageUsage, storedObjectDeletions, type Db } from "@paperclipai/db";
 import { conflict } from "../../../errors.js";
+import { logger } from "../../../middleware/logger.js";
 import { CONNECTION_CONTENT_DELETION_VARIABLE, connectionContentDeletionDisabled } from "./content-deletion-policy.js";
 import { assetKindSql, notTraceSql } from "./stored-object-deletion.js";
 
@@ -70,8 +71,9 @@ async function keptUsage(tx: Tx) {
 
 /**
  * Sets the usage row to the sums it stands for: the kept queue rows' recorded bytes and each company's largest reserved
- * entry, through the same SQL functions as the triggers (migration 0596). The server runs it at startup, before it
- * listens, and the demo reseed before it claims. A restored dump can hold a usage row copied at another moment than the
+ * entry, through the same SQL functions as the triggers (migration 0596). A server process runs it once, before its first
+ * admission or report reads the row (ensureKeptStorageUsageSet), and the demo reseed before it claims. A restored dump
+ * can hold a usage row copied at another moment than the
  * queue and the reservations (one made table by table, as the JavaScript backup was before it read one snapshot), and
  * a restore's data load fires no trigger; without this, the limit would be checked against that stale row.
  * Safe while other servers write: it takes the usage row's lock first, which every writing transaction's trigger needs
@@ -96,11 +98,33 @@ export async function reconcileKeptStorageUsage(db: Pick<Db, "transaction">) {
   });
 }
 
+let usageSet: Promise<void> | null = null;
+
+/**
+ * Sets the usage row from its sums (reconcileKeptStorageUsage) once in this server process, in its own transaction, before
+ * the process's first admission or report reads the row; a failure is reported to its caller and tried again by the
+ * next. Admissions call it before their lock, on the server's own handle, so a restored database is never checked
+ * against a stale row. It adds no step to startup.
+ */
+export async function ensureKeptStorageUsageSet(db: Pick<Db, "transaction">) {
+  usageSet ??= reconcileKeptStorageUsage(db).then((usage) => {
+    if (usage.changed) {
+      logger.warn({ before: usage.before, after: usage.after },
+        "Kept-storage usage row did not match the kept queue rows and company reservations; set it from them");
+    }
+  }, (error) => {
+    usageSet = null;
+    throw error;
+  });
+  return usageSet;
+}
+
 /**
  * The instance's count of what is kept, by kind, and of queued files that ordinary cleanup still deletes. While
  * deletion is on, the same rows are not kept: they wait for the stored-object worker, which deletes them.
  */
 export async function keptStorageReport(db: Pick<Db, "transaction">) {
+  await ensureKeptStorageUsageSet(db);
   // One snapshot for every read below (REPEATABLE READ), so the kinds, the files and the reservations agree.
   return db.transaction(async (tx) => {
     const byKind = await tx
@@ -204,8 +228,9 @@ function refusal(action: KeptAction, adding: KeptAddition) {
  * the transaction then queues what it checked, before the lock is released. It deletes nothing.
  * `addition` is read once without the lock (most removals keep nothing and never wait for it) and again under it.
  */
-export async function refuseOverKeptStorageLimit(tx: Tx, addition: () => Promise<KeptAddition>, action: Exclude<KeptAction, "company_deletion">) {
+export async function refuseOverKeptStorageLimit(db: Pick<Db, "transaction">, tx: Tx, addition: () => Promise<KeptAddition>, action: Exclude<KeptAction, "company_deletion">) {
   if (!connectionContentDeletionDisabled() || (await addition()).rows === 0) return;
+  await ensureKeptStorageUsageSet(db);
   await tx.execute(KEPT_STORAGE_LOCK);
   const adding = await addition();
   if (adding.rows === 0) return;
@@ -226,13 +251,14 @@ export async function refuseOverKeptStorageLimit(tx: Tx, addition: () => Promise
  * check again: it queues the rows and deletes the company row, and every entry with it, in one transaction; if it
  * stops first, it removes only its own entry (releaseCompanyDeletionKeptStorage).
  */
-export async function reserveCompanyDeletionKeptStorage(tx: WriteTx, companyIds: string[], claimId: string) {
+export async function reserveCompanyDeletionKeptStorage(db: Pick<Db, "transaction">, tx: WriteTx, companyIds: string[], claimId: string) {
   if (!companyIds.length || !connectionContentDeletionDisabled()) return;
   const read = async () => {
     const each = await Promise.all(companyIds.map(async (id) => ({ id, ...(await companyKeptAddition(tx, id)) })));
     return { each, total: each.reduce((sum, row) => ({ rows: sum.rows + row.rows, bytes: sum.bytes + row.bytes }), { rows: 0, bytes: 0 }) };
   };
   if ((await read()).total.rows === 0) return;
+  await ensureKeptStorageUsageSet(db);
   await tx.execute(KEPT_STORAGE_LOCK);
   const { each, total } = await read();
   if (total.rows === 0) return;
