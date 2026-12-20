@@ -8,6 +8,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MobileBottomNav } from "./MobileBottomNav";
 
+vi.hoisted(() => localStorage.setItem("paperclip.legacy-ui", "false"));
+
 const flags = vi.hoisted(() => ({ agentChat: false, coordinator: true }));
 
 vi.mock("../context/CompanyContext", () => ({
