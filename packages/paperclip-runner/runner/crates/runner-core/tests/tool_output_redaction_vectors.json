@@ -1,0 +1,52 @@
+[
+  {
+    "semantic_tool": {
+      "schema": "paperclip.prp.semantic_tool.v1",
+      "schemaVersion": 1,
+      "phase": "input",
+      "operationId": "call_api",
+      "callId": "receipt-call",
+      "input": {
+        "quantity": 1.25
+      },
+      "content": {
+        "digest": "sha256:4f332002197574cc3c73a23caa17424f0b1488a36982cd29e8377abccadb8923"
+      }
+    },
+    "inputEventSha256": "3c0c4697e206ba3e2e7b85d4ed94c9db5d65f633ec842e80dd8379b40fcf6d05"
+  },
+  {
+    "semantic_tool": {
+      "schema": "paperclip.prp.semantic_tool.v1",
+      "schemaVersion": 1,
+      "phase": "input",
+      "operationId": "call_api",
+      "callId": "receipt-call",
+      "input": {},
+      "content": {
+        "digest": "sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"
+      }
+    },
+    "inputEventSha256": "152aed21a40e5f85f8fb2c201ac8b4edf091cd1fb61a549d7c8fb852dc2b038f"
+  },
+  {
+    "semantic_tool": {
+      "schema": "paperclip.prp.semantic_tool.v1",
+      "schemaVersion": 1,
+      "phase": "input",
+      "operationId": "call_api",
+      "callId": "receipt-call",
+      "input": {
+        "a": "π",
+        "b": 1e-7,
+        "c": 1e+21,
+        "𐀀": 1,
+        "": 2
+      },
+      "content": {
+        "digest": "sha256:1e51f346b8be794979eeaf783500fddb75b38a71916060d10517d317ee71f7eb"
+      }
+    },
+    "inputEventSha256": "c287e065af3d09c058973e3b3edbded7a2d7c39ccf77cbbc198d9576aeb39c50"
+  }
+]

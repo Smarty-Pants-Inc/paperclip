@@ -67,11 +67,26 @@ pub struct DurableRunnerError(
     Option<serde_json::Value>,
     Option<&'static str>,
     Option<serde_json::Value>,
+    Option<Box<(&'static str, &'static str)>>,
 );
 
 impl DurableRunnerError {
     pub fn invalid(message: impl Into<String>) -> Self {
-        Self(message.into(), None, None, None)
+        Self(message.into(), None, None, None, None)
+    }
+
+    /// Private receipt metadata about this result, not a provider error message.
+    pub(crate) fn with_tool_output(
+        mut self,
+        kind: &'static str,
+        disposition: &'static str,
+    ) -> Self {
+        self.4 = Some(Box::new((kind, disposition)));
+        self
+    }
+
+    pub fn tool_output(&self) -> Option<(&'static str, &'static str)> {
+        self.4.as_deref().copied()
     }
 
     /// See [`crate::local_runner::LocalRunnerError::with_sidecar_rejection`].
