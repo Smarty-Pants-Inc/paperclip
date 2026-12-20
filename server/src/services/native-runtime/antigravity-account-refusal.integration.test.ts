@@ -48,12 +48,17 @@ describe("Google Antigravity account refusal at session.open", () => {
   }
 
   // An older Runner reports an untyped providerFailure beside its structured
-  // rejection code; the classifier must follow the code.
+  // rejection code; the classifier must follow the code. A current Runner types
+  // the refusal itself (it gives AGY_SIGN_IN_REQUIRED only for a definite
+  // signed-out status).
   const untypedFailure = (code: string, text: string) => ({ schema: "paperclip.provider-failure.v1", provider: "antigravity",
     phase: "startup", category: "unknown", message: `${code}: ${text}`, retryability: "unknown" });
-  const refusalError = (code: string, text: string, options: { retryable?: boolean; providerFailure?: boolean } = {}) => {
+  const typedFailure = (code: string, category: string, message: string) => ({ schema: "paperclip.provider-failure.v1",
+    provider: "antigravity", phase: "startup", category, message, retryability: "requires_action", providerCode: code });
+  const refusalError = (code: string, text: string,
+    options: { retryable?: boolean; providerFailure?: boolean; sent?: Record<string, unknown> } = {}) => {
     const message = `${code}: ${text}`;
-    const providerFailure = options.providerFailure === false ? undefined : untypedFailure(code, text);
+    const providerFailure = options.providerFailure === false ? undefined : options.sent ?? untypedFailure(code, text);
     const commandResult = { commandId: "command_prp_00000002", commandType: "session.open", controllerSeq: 2,
       result: { code: "command_execution_failed",
         message: `failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=${options.retryable === true}, classification=${code.toLowerCase()})`,
@@ -103,14 +108,16 @@ describe("Google Antigravity account refusal at session.open", () => {
     return { opens, runs, coordinator, issue, holds };
   }
 
+  const signInSent = typedFailure("AGY_SIGN_IN_REQUIRED", "authentication",
+    "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.");
   it.each([
     { code: "AGY_CREDITS_NOT_OFF", text: "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.",
-      category: "permission", reason: /useG1Credits.*useAiCredits/ },
+      category: "permission", reason: /useG1Credits.*useAiCredits/, sent: undefined },
     { code: "AGY_SIGN_IN_REQUIRED", text: "Antigravity sign-in is required on this host.",
-      category: "authentication", reason: /sign-in is required/ },
-  ])("$code stops after one refused launch and blocks the task for a person", async ({ code, text, category, reason }) => {
+      category: "authentication", reason: /sign-in is required/, sent: signInSent },
+  ])("$code stops after one refused launch and blocks the task for a person", async ({ code, text, category, reason, sent }) => {
     const { issueId } = await newAgentAndIssue(code);
-    const result = await runToRest(issueId, () => refusalError(code, text));
+    const result = await runToRest(issueId, () => refusalError(code, text, { sent }));
     const run = result.runs[0]!;
     const retryRows = result.runs
       .filter(row => row.retryOfRunId !== null || row.scheduledRetryReason !== null || row.scheduledRetryAttempt !== 0)
@@ -152,9 +159,21 @@ describe("Google Antigravity account refusal at session.open", () => {
     // The typed failure is stored as the run's providerFailure, and the failure
     // the Runner sent is kept beside it as received, on the run and on the
     // terminal attempt's record.
-    const received = untypedFailure(code, text);
+    const received = sent ?? untypedFailure(code, text);
     expect((run.resultJson as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
     expect((result.coordinator?.failureDetail as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
+  }, 120_000);
+
+  it("retries an older Runner's sign-in refusal that has no typed evidence, as a timeout may have caused it", async () => {
+    // An older Runner named every failed sign-in check AGY_SIGN_IN_REQUIRED, a
+    // timeout too, and typed none of them. Without the Runner's typed failure the
+    // code proves nothing about the account, so the launch is retried as before.
+    const { issueId } = await newAgentAndIssue("older-runner-sign-in");
+    const result = await runToRest(issueId, () => refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host."));
+    const history = (result.coordinator?.recoveryHistory ?? []) as Array<{ disposition?: string }>;
+    expect(result.opens).toBeGreaterThan(1);
+    expect(history.filter(entry => entry.disposition === "retryable_failure").length).toBeGreaterThanOrEqual(1);
+    expect(result.runs[0]!.errorCode).not.toBe("native_provider_startup_rejected");
   }, 120_000);
 
   it("still retries a sign-in status check that ended without an answer", async () => {

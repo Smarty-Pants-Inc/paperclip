@@ -261,13 +261,13 @@ process.exit(fs.existsSync('signed-in') ? 0 : 1);
   // Google documents only exit 0 (signed in) and 1 (not signed in); any other
   // ending of the status check leaves the sign-in unknown, not signed out.
   await writeFile(join(home, "status-unknown"), "fixture only");
-  try { await status().expect(200, { signedIn: null, creditsOff: true }); }
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "status_unanswered" }); }
   finally { await rm(join(home, "status-unknown"), { force: true }); }
   const checks = await readFile(join(home, "status-checks"), "utf8");
   expect(checks.length).toBeGreaterThan(0);
   const socket = createServer();
   await new Promise<void>((resolve, reject) => socket.on("error", reject).listen(host!.bus, resolve));
-  try { await status().expect(200, { signedIn: null, creditsOff: true }); }
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "session_bus" }); }
   finally { await new Promise<void>(resolve => socket.close(() => resolve())); }
   const update = (config: Record<string, unknown>) => db.update(environments).set({ config }).where(eq(environments.id, assignment.agyEnvironmentId));
   await update({ ...stored, privateKeySecretRef: { type: "secret_ref", secretId: randomUUID(), version: "latest" } });

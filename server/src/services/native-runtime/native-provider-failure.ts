@@ -49,15 +49,33 @@ const ANTIGRAVITY_ACCOUNT_REFUSALS = new Map<string, {
   }],
 ]);
 
+/**
+ * Codes an older Runner also gave without a definite answer: it named every failed sign-in check, a timeout too,
+ * AGY_SIGN_IN_REQUIRED and typed none of them. Such a code is conclusive only when the Runner typed it itself, which a
+ * Runner with the definite rule (`agy login --status` exited 1) does; otherwise the launch retries as before.
+ */
+const RUNNER_TYPED_EVIDENCE_REQUIRED = new Set(["AGY_SIGN_IN_REQUIRED"]);
+
+/** The account refusal the Runner typed itself (`requires_action` with the closed code), if any. */
+function runnerTypedAccountRefusal(value: Record<string, unknown>): string | null {
+  for (const candidate of [record(record(value.runnerCommandResult).result).providerFailure, value.providerFailure]) {
+    const failure = readProviderFailure(candidate);
+    if (failure?.provider === "antigravity" && failure.retryability === "requires_action" && failure.providerCode
+      && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode)) return failure.providerCode;
+  }
+  return null;
+}
+
 export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as Record<string, unknown>;
-  if (typeof value.code === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(value.code)) return value.code;
+  const typed = runnerTypedAccountRefusal(value);
+  if (typed) return typed;
   const result = record(record(value.runnerCommandResult).result);
-  const rejectionCode = record(result.sidecarRejection).code;
-  if (typeof rejectionCode === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(rejectionCode)) return rejectionCode;
   const providerCode = record(result.providerFailure).providerCode ?? record(value.providerFailure).providerCode;
-  if (typeof providerCode === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(providerCode)) return providerCode;
+  for (const code of [value.code, record(result.sidecarRejection).code, providerCode]) {
+    if (typeof code === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(code) && !RUNNER_TYPED_EVIDENCE_REQUIRED.has(code)) return code;
+  }
   const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
   if (causeCode) return causeCode;
   if (Array.isArray(value.errors)) {

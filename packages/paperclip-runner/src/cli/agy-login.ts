@@ -62,6 +62,8 @@ async function runAgyLogin(agy: InstalledAgy, action: string) {
   if (action === "credits-off") await turnCreditsOff(agy.home);
   else if (action !== "status") throw new Error("Invalid account action");
   let signedIn: boolean | null = null;
+  // Why the sign-in is unknown: the host user's session bus (the check is not run), or a check without a definite answer.
+  let reason: "session_bus" | "status_unanswered" = "session_bus";
   const busPath = process.platform === "linux" ? `/run/user/${process.getuid!()}/bus` : undefined;
   if (!await sessionBusPresent(busPath)) {
     try {
@@ -69,13 +71,13 @@ async function runAgyLogin(agy: InstalledAgy, action: string) {
       signedIn = true;
     } catch (error) {
       const code = (error as { code?: string }).code;
-      // A status check without a definite answer leaves the sign-in unknown, as the session-bus case does.
       if (code !== "AGY_SIGN_IN_REQUIRED" && code !== "AGY_SIGN_IN_STATUS_UNKNOWN") throw error;
       signedIn = code === "AGY_SIGN_IN_REQUIRED" ? false : null;
+      reason = "status_unanswered";
     }
   }
   const creditsOff = await assertAgyCreditsOff(agy.home).then(() => true, () => false);
-  process.stdout.write(JSON.stringify({ signedIn, creditsOff }) + "\n");
+  process.stdout.write(JSON.stringify({ signedIn, creditsOff, ...(signedIn === null ? { reason } : {}) }) + "\n");
 }
 
 const [action, osUser, home, agyPath] = process.argv.slice(2);
