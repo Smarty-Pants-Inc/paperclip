@@ -170,7 +170,7 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
         action: "tool_gateway.call_allowed",
         entityType: "issue",
         entityId: issueId,
-        details: { secret: "sensitive-payload" },
+        details: { tool: "gmail", secret: "sensitive-payload" },
         createdAt: new Date("2026-11-10T10:01:00.000Z"),
       },
     ]);
@@ -183,8 +183,10 @@ suite("activity, runs, and context-usage round-trip collapse", () => {
     expect(normal.result.body[0]).toMatchObject({
       actorType: "agent",
       actorName: "Build Bot",
-      details: { secret: "sensitive-payload" },
+      // The recent window names a tool call and leaves its record to the full read.
+      details: { tool: "gmail" },
     });
+    expect(normal.result.body[0].details).not.toHaveProperty("secret");
     expect(normal.result.body[1]).toMatchObject({
       actorType: "user",
       actorName: "Alex Rivera",

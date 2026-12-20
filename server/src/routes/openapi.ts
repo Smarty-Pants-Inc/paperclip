@@ -6972,7 +6972,7 @@ registry.registerPath({
   tags: ["activity"],
   summary: "List activity for an issue",
   request: { params: z.object({ id: z.string() }), query: z.object({
-    view: z.enum(["recent", "comment-inputs"]).optional().describe("Recent activity (at most 50 rows), or original comment/steering facts for selected comments."),
+    view: z.enum(["recent", "comment-inputs"]).optional().describe("Recent activity (at most 50 rows; a tool gateway row keeps only the keys that name the call: tool, upstreamToolName, toolTitle, source, decision, reasonCode; the full read keeps the rest), or original comment/steering facts for selected comments."),
     commentIds: z.string().optional().describe("For comment-inputs: up to 100 comma-separated comment UUIDs. Returns at most two original facts per comment."),
   }) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },

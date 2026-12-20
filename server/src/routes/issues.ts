@@ -52,6 +52,7 @@ import {
   readRecentCommentWindowsWithSidecarsForIssues,
 } from "../services/issue-chat-bootstrap.js";
 import { createChatBootstrapTiming, type ChatBootstrapTiming } from "../services/chat-bootstrap-timing.js";
+import { projectRecentIssueActivity } from "../services/recent-issue-activity.js";
 import { registerIssueDocumentBatchRoute } from "./issue-document-batch.js";
 import { pullRequestWorkProductsQueryError, pullRequestWorkProductsQuerySchema } from "./pull-request-work-product-query.js";
 import { issueRunPresenceService } from "../services/issue-run-presence.js";
@@ -9626,7 +9627,7 @@ export function issueRoutes(
     return {
       issue: issueCore,
       ...recentCommentsAndFacts,
-      recentActivity,
+      recentActivity: projectRecentIssueActivity(recentActivity),
       recentRuns,
       interactions: await projectResumeReviewActions(req, issue, interactions.map(presentReviewQuestion)),
       attachments,

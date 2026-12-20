@@ -180,6 +180,9 @@ describeEmbeddedPostgres("task chat bootstrap", () => {
     await ctx.db.update(heartbeatRuns).set({ nextAction: "Reply to the bank" }).where(eq(heartbeatRuns.id, task.runId));
     await ctx.db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: task.agentId, agentId: task.agentId, runId: task.runId,
       action: "tool_gateway.call_allowed", entityType: "issue", entityId: task.issueId, details: { argumentsSummary: "Reply to the bank" } });
+    // The recent window names a tool call only; the run's reply on the task carries its content there.
+    await ctx.db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: task.agentId, agentId: task.agentId, runId: task.runId,
+      action: "issue.comment_added", entityType: "issue", entityId: task.issueId, details: { commentId: randomUUID(), bodySnippet: "Reply to the bank" } });
     googleRunIds.add(task.runId);
     try {
       const support = app({ ...f.actor, source: "cloud_tenant", supportSession: true } as Express.Request["actor"]);

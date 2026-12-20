@@ -23,6 +23,7 @@ import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
+import { projectRecentIssueActivity } from "../services/recent-issue-activity.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -445,14 +446,13 @@ export function activityRoutes(db: Db) {
       ),
       svc.withActorNames(rows),
     ]);
-    res.json(
-      redacted === rows
-        ? named
-        : redacted.map((row, index) => ({
-            ...row,
-            actorName: named[index]?.actorName ?? row.actorId,
-          })),
-    );
+    const body = redacted === rows
+      ? named
+      : redacted.map((row, index) => ({
+          ...row,
+          actorName: named[index]?.actorName ?? row.actorId,
+        }));
+    res.json(req.query.view === "recent" ? projectRecentIssueActivity(body) : body);
   });
 
   router.get("/issues/:id/runs", async (req, res) => {

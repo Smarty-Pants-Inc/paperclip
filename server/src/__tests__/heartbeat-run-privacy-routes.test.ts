@@ -470,6 +470,10 @@ describeEmbeddedPostgres("heartbeat run privacy routes", { concurrent: false }, 
     await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, agentId: f.ownerAgentId,
       runId: f.privateRunId, action: "tool_gateway.call_allowed", entityType: "issue", entityId: f.issueId,
       details: { tool: "gmail", argumentsSummary: { summary: "Reply to the bank" } } });
+    // The recent window names a tool call only; the run's reply on the task carries its content there.
+    await db.insert(activityLog).values({ companyId: f.companyId, actorType: "agent", actorId: f.ownerAgentId, agentId: f.ownerAgentId,
+      runId: f.privateRunId, action: "issue.comment_added", entityType: "issue", entityId: f.issueId,
+      details: { commentId: randomUUID(), bodySnippet: "Reply to the bank" } });
     const [project] = await db.insert(projects).values({ companyId: f.companyId, name: "Inbox" }).returning();
     const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId, projectId: project!.id, name: "Inbox",
       mode: "isolated_workspace", strategyType: "git_worktree" }).returning();

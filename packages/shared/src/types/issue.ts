@@ -2106,6 +2106,7 @@ export interface IssueChatBootstrapItem<TRun = unknown, TLiveRun = unknown, TAct
   issue: Issue;
   recentComments: IssueRecentComments;
   commentInputFacts: ActivityEvent[];
+  /** The 50 newest rows; a tool gateway row keeps only the keys that name the call (the full `/activity` read keeps the rest). */
   recentActivity: ActivityEvent[];
   recentRuns: TRun[];
   interactions: IssueThreadInteraction[];
