@@ -458,6 +458,29 @@ const support = await getEmbeddedPostgresTestSupport();
     delivered.push({ from: "s1", messageId: after.body.messageId, companyFrom: w.a1, companyTo: w.b1, linkFrom: w.adaLink1, linkTo: w.adaLink2 });
   });
 
+  it("settles a waiting message at once when the other server confirms a new generation", async () => {
+    const ada = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1 });
+    const text = "Waiting while their setting turns off and on.";
+    await s2.close();
+    let waiting;
+    try {
+      waiting = await send(s1, ada, w.adaLink1, { body: text, idempotencyKey: "their-restart" });
+      expect(waiting.body.state).toBe("not_confirmed");
+      await setCompanySetting(s2, w.owner2, w.b1, false);
+    } finally {
+      await s2.reopen();
+    }
+    // Turning it on again ends with a hello at server 2's new generation, which server 1 confirms.
+    await setCompanySetting(s2, w.owner2, w.b1, true);
+    // No replay and no retry: the waiting message has already ended on the sender's own record.
+    const settled = (await audit(s1, w.admin1, w.a1, w.adaLink1)).events
+      .filter((event) => event.messageId === waiting.body.messageId && event.event === "message_sent");
+    expect(settled.map((event) => [event.result, event.reason])).toEqual([["cancelled", "peer_generation_changed"]]);
+    const copy = (await threadComments(s1, w.adaLink1)).find((comment) => marker(comment)?.messageId === waiting.body.messageId);
+    expect(marker(copy!)).toMatchObject({ state: "cancelled", reason: "peer_generation_changed" });
+    expect((await threadComments(s2, w.adaLink2)).filter((comment) => comment.body === text)).toEqual([]);
+  });
+
   it("refuses every worker, another person's primary agent, a run for another person and a private source", async () => {
     const before = (await threadComments(s2, w.adaLink2)).length;
     const attempt = async (run: Run, linkId = w.adaLink1) => {
@@ -540,6 +563,81 @@ const support = await getEmbeddedPostgresTestSupport();
     const mine = (res.body.links as Array<{ id: string; threadIssueId: string | null; runningWork: unknown }>).find((link) => link.id === w.adaLink2);
     expect(mine?.threadIssueId).toBe(await threadOf(s2, w.adaLink2));
     expect(Array.isArray(mine?.runningWork)).toBe(true);
+  });
+
+  it("refuses a message longer than the limit before anything is written or sent", async () => {
+    const ada = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1 });
+    const count = async (s: TestServer) => Number((await s.db.execute(sql`select
+      (select count(*) from issue_comments) + (select count(*) from primary_agent_link_audit_events)
+      + (select count(*) from primary_agent_link_messages) as n`))[0]!.n);
+    const before = { s1: await count(s1), s2: await count(s2) };
+    // One character over the shared limit of 20,000.
+    const res = await send(s1, ada, w.adaLink1, { body: "y".repeat(20_001), idempotencyKey: "too-long" });
+    expect([res.status, res.body.code]).toEqual([413, "message_too_long"]);
+    expect(JSON.stringify(res.body)).not.toContain("yyyyyyyyyy");
+    expect({ s1: await count(s1), s2: await count(s2) }).toEqual(before);
+  });
+
+  it("stops asking for a wake it could not get once its lifetime is over, and settles it once", async () => {
+    // A message server 1 received a day and more ago, whose wake was never asked.
+    const received = (await threadComments(s1, w.adaLink1)).find((comment) => marker(comment)?.direction === "inbound")!;
+    const messageId = randomUUID();
+    const wakeRequestId = randomUUID();
+    await s1.db.execute(sql`insert into primary_agent_link_messages (company_id, link_id, direction, message_id, body_sha256,
+      comment_id, state, wake_state, wake_request_id, created_at, settled_at) values (${w.a1}, ${w.adaLink1}, 'inbound',
+      ${messageId}, ${"0".repeat(64)}, ${received.id}, 'delivered', 'pending', ${wakeRequestId},
+      now() - interval '25 hours', now() - interval '25 hours')`);
+    // A new message makes the server's delivery work run, and it reconciles every wake still owed.
+    const ada = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1 });
+    const text = "A new message after a long quiet.";
+    sentTexts.push(text);
+    const nudge = await send(s1, ada, w.adaLink1, { body: text, idempotencyKey: "after-quiet" });
+    expect(nudge.body).toMatchObject({ state: "delivered" });
+    delivered.push({ from: "s1", messageId: nudge.body.messageId, companyFrom: w.a1, companyTo: w.b1, linkFrom: w.adaLink1, linkTo: w.adaLink2 });
+    await expect.poll(async () => (await s1.db.execute(sql`select wake_state, reason from primary_agent_link_messages
+      where message_id = ${messageId}`))[0], { timeout: 30_000 }).toMatchObject({ wake_state: "skipped", reason: "wake_expired" });
+    const settled = (await audit(s1, w.admin1, w.a1, w.adaLink1)).events.filter((event) => event.messageId === messageId);
+    expect(settled.map((event) => [event.event, event.result])).toEqual([["message_attempt", "wake_expired"]]);
+    expect(await s1.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wakeRequestId))).toEqual([]);
+  });
+
+  it("keeps only a known code from the other server's answer, never its text", async () => {
+    const prose = `not a code\nsecond line ${"x".repeat(600)}`;
+    // A server at the other end that answers a message with free text where its code should be.
+    const peer = createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        let kind = "";
+        try { kind = JSON.parse(raw).kind; } catch { kind = ""; }
+        res.setHeader("content-type", "application/json");
+        if (kind === "hello") { res.end(JSON.stringify({ ok: true, state: "open", generation: 0 })); return; }
+        res.statusCode = 409;
+        res.end(JSON.stringify({ code: prose, error: prose }));
+      });
+    });
+    peer.listen(0, "127.0.0.1");
+    await once(peer, "listening");
+    try {
+      const peerOrigin = `http://127.0.0.1:${(peer.address() as AddressInfo).port}`;
+      const linkId = await makeLink(s1, w.admin1, w.a1, w.ada1, { server: peerOrigin, companyId: randomUUID(), userId: "ada-elsewhere", companyName: "Elsewhere Ltd" });
+      expect((await adminLink(s1, w.admin1, w.a1, linkId)).state).toBe("open");
+      const ada = await liveRun(s1, { companyId: w.a1, agentId: w.adaA1, responsibleUserId: w.ada1, keyUserId: w.ada1 });
+      const res = await send(s1, ada, linkId, { body: "A message for a server that answers in prose.", idempotencyKey: "prose-answer" });
+      expect(res.status).toBe(201);
+      expect(JSON.stringify(res.body)).not.toContain("not a code");
+      const recorded = await audit(s1, w.admin1, w.a1, linkId);
+      expect(recorded.text).not.toContain("not a code");
+      expect(recorded.text).not.toContain("xxxxxxxxxx");
+      const reasons = recorded.events.filter((event) => event.messageId === res.body.messageId).map((event) => event.reason);
+      expect(reasons.length).toBeGreaterThan(0);
+      expect(new Set(reasons)).toEqual(new Set(["peer_code_unrecognized"]));
+      const copy = (await threadComments(s1, linkId)).find((comment) => marker(comment)?.messageId === res.body.messageId);
+      expect(JSON.stringify(copy?.metadata ?? null)).not.toContain("not a code");
+    } finally {
+      peer.closeAllConnections();
+      await new Promise<void>((resolve) => peer.close(() => resolve()));
+    }
   });
 
   it("writes one settlement on each end for each message, matching by message id, with no text", async () => {
