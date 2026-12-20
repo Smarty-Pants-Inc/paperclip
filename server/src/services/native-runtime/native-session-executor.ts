@@ -22308,6 +22308,19 @@ async function injectRunnerBindConflictForTest(runner: CommandManagedRuntimeRunn
   await onLog?.("stderr", `[paperclip-runner] test bind fault ${armed ? "armed" : "failed"} on port ${port}\n`).catch(() => undefined);
 }
 
+/** Neither an unavailable provider nor a slow host read can extend the disconnect deadline. */
+async function monitorLeaseRead<T>(deadline: number, read: () => Promise<T>): Promise<T | undefined> {
+  const remaining = Math.min(10_000, deadline - Date.now());
+  if (remaining <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read(), new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), remaining);
+    })]);
+  } catch { return undefined; }
+  finally { clearTimeout(timer); }
+}
+
 export function createRemoteRunnerProcessLauncher(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -22346,6 +22359,9 @@ export function createRemoteRunnerProcessLauncher(input: {
     let exitCommitted = false;
     let wakeVerification: (() => void) | null = null;
     let disconnected: { deadline: number; resultsIntact: () => boolean } | undefined;
+    const sandbox = input.target.transport === "sandbox" ? input.target : null;
+    const providerLeaseId = sandbox?.sandboxLeaseAcquisition?.providerLeaseId;
+    let checkReconnect: (() => Promise<void>) | undefined;
     const requestExitVerification = (committed?: boolean, resultsIntact?: () => boolean) => {
       // Only the loss of an authenticated connection to this handle supplies the result check.
       if (resultsIntact) disconnected = { deadline: Date.now() + DISCONNECTED_MONITOR_GRACE_MS, resultsIntact };
@@ -22615,9 +22631,11 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (!relaunch) reserve?.hold();
 
       let supervisionUnknownSince: number | null = null;
-      let grace: { deadline: number; error: unknown } | undefined;
+      let grace: { deadline: number; error: unknown; refused: boolean } | undefined;
       const endGrace = (outcome: "reconnected" | "expired") => {
         if (!grace) return;
+        if (outcome === "reconnected") checkReconnect = undefined;
+        else grace.refused = true;
         logger.info({ runnerInstanceId: input.runnerInstanceId, outcome }, "remote runner monitor grace ended");
         grace = undefined;
       };
@@ -22625,12 +22643,12 @@ export function createRemoteRunnerProcessLauncher(input: {
       // initial probe and all later probes against one deadline, even if the PID still answers.
       while (true) {
         if (grace) {
-          if (spec.isRunnerConnected?.()) endGrace("reconnected");
-          else if (!disconnected?.resultsIntact() || Date.now() >= grace.deadline) {
+          if (grace.refused || !disconnected?.resultsIntact() || Date.now() >= grace.deadline) {
             const { error } = grace;
             endGrace("expired");
             throw error;
           }
+          if (spec.isRunnerConnected?.()) endGrace("reconnected");
         }
         let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
         verificationRequested = false;
@@ -22675,6 +22693,11 @@ export function createRemoteRunnerProcessLauncher(input: {
         } catch (error) {
           const now = Date.now();
           supervisionUnknownSince ??= now;
+          if (grace && (grace.refused || now >= grace.deadline)) {
+            const original = grace.error;
+            endGrace("expired");
+            throw original;
+          }
           if (spec.isRunnerConnected?.() === true) {
             endGrace("reconnected");
             if (now - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS) throw error;
@@ -22688,12 +22711,38 @@ export function createRemoteRunnerProcessLauncher(input: {
               throw error;
             }
             if (!grace) {
-              grace = { deadline: disconnected.deadline, error };
-              logger.info({ runnerInstanceId: input.runnerInstanceId, remainingMs: grace.deadline - now }, "remote runner monitor grace started");
+              if (!sandbox || !providerLeaseId || !sandbox.readRunnerProviderLeaseId) throw error;
+              const window = { deadline: disconnected.deadline, error, refused: false };
+              const inspect = monitorLeaseRead(window.deadline, async () => sandbox.inspectRunnerAllocation?.()).then(box => {
+                if (!box) return "unknown";
+                if (box.providerLeaseId !== providerLeaseId) return "different";
+                if (["stopped", "archived", "destroyed"].includes(box.state)) return "stopped";
+                return box.state === "active" ? "active" : "unknown";
+              });
+              // Install the check before awaiting inspection. An unavailable provider permits
+              // observation, never adoption without the original physical binding in the host DB.
+              checkReconnect = async () => {
+                const state = await inspect;
+                if (window.refused || state === "stopped" || state === "different" ||
+                    await monitorLeaseRead(window.deadline, sandbox.readRunnerProviderLeaseId!) !== providerLeaseId ||
+                    window.refused || Date.now() >= window.deadline || !disconnected?.resultsIntact()) {
+                  window.refused = true;
+                  requestExitVerification();
+                  throw error;
+                }
+              };
+              const state = await inspect;
+              if (state === "stopped" || state === "different" || Date.now() >= window.deadline || !disconnected.resultsIntact()) {
+                window.refused = true;
+                logger.info({ runnerInstanceId: input.runnerInstanceId, inspect: state }, "remote runner monitor grace refused");
+                throw error;
+              }
+              grace = window;
+              logger.info({ runnerInstanceId: input.runnerInstanceId, inspect: state, remainingMs: grace.deadline - Date.now() }, "remote runner monitor grace started");
             }
           }
           await new Promise<void>((resolve) =>
-            setTimeout(resolve, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - now)),
+            setTimeout(resolve, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - Date.now())),
           );
           continue;
         }
@@ -22788,6 +22837,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       get startedAt() { return launchedIdentity?.startedAt; },
       isExitConfirmed: () => exitConfirmed,
       requestExitVerification,
+      beforeMonitorReconnect: () => checkReconnect?.(),
     };
   };
 }

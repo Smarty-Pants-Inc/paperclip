@@ -7444,6 +7444,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: resolve(this.#root, "control-plane"),
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
@@ -8016,6 +8017,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: controlPlaneDirectory,
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
