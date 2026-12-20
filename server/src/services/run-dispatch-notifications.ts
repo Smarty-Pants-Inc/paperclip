@@ -1,6 +1,6 @@
 import { notifyAgentRecovery, notifyCompanyRecovery, notifyIssueRecovery, notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { serverRunLimit } from "./heartbeat/run-slot-admission.js";
+import { serverRunLimit } from "./heartbeat/server-run-limit.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 export type QueuedRunAgentScope = { companyId: string; agentId?: string };

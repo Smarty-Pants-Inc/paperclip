@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { types as utilTypes } from "node:util";
-import { installDrizzleTableSettlementHooks, publishCacheInvalidation } from "./cache-invalidation-bus.js";
+import { cacheInvalidationBus, installDrizzleTableSettlementHooks, publishCacheInvalidation } from "./cache-invalidation-bus.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
 import {
   getUserSecretDefinitionCoverageSummary,
@@ -1087,12 +1087,118 @@ export type RemoveSecretOptions = {
 };
 
 const RUNTIME_TARGETS_CHANGED = new Error("Secret runtime targets changed during removal");
-// A writer may have no sandbox of its own. Publish changes to peers even then.
-// Grants still read the binding, current version and revocation state from the DB.
-const secretMutationTables = new Set<unknown>([
-  companySecrets, companySecretVersions, companySecretBindings, companySecretProviderConfigs,
+const SECRET_READ_CACHE_TTL_MS = 15_000;
+const MAX_SECRET_BY_NAME_CACHE_ENTRIES = 1024;
+const SECRET_READ_CACHE_MUTATION_TABLES = new Set<unknown>([
+  companySecrets,
+  companySecretVersions,
+  companySecretBindings,
+  companySecretProviderConfigs,
 ]);
-const hookedSecretDbs = new WeakSet<object>();
+
+type CachedSecretByNameEntry = {
+  companyId: string;
+  secret: typeof companySecrets.$inferSelect | null;
+  expiresAtMs: number;
+  peerEpoch: number;
+};
+
+type InFlightSecretByNameEntry = {
+  promise: Promise<typeof companySecrets.$inferSelect | null>;
+  version: number;
+  peerEpoch: number;
+};
+
+type SecretReadCacheState = {
+  version: number;
+  byName: Map<string, CachedSecretByNameEntry>;
+  byNameInFlight: Map<string, InFlightSecretByNameEntry>;
+};
+
+let globalSecretReadCachePeerEpoch = 0;
+const secretReadCaches = new WeakMap<object, SecretReadCacheState>();
+const hookedSecretReadCacheDbs = new WeakSet<object>();
+
+cacheInvalidationBus.subscribe(
+  "company_secrets",
+  () => {
+    globalSecretReadCachePeerEpoch += 1;
+  },
+  { includeLocal: false },
+);
+
+function isCacheableDrizzleDbHandle(db: unknown): boolean {
+  if (!db || typeof db !== "object" || utilTypes.isProxy(db)) return false;
+  try {
+    if (!Object.isExtensible(db)) return false;
+    if (typeof (db as { rollback?: unknown }).rollback === "function") return false;
+    if (!Object.prototype.hasOwnProperty.call(db, "$client")) return false;
+    const candidate = db as Record<string, unknown>;
+    for (const method of ["insert", "update", "delete", "transaction"] as const) {
+      const fn = candidate[method];
+      if (typeof fn !== "function" || "mock" in fn) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function invalidateSecretReadCacheState(cache: SecretReadCacheState, companyId?: string): void {
+  cache.version += 1;
+  if (!companyId) {
+    cache.byName.clear();
+    cache.byNameInFlight.clear();
+    return;
+  }
+  for (const [key, entry] of cache.byName) {
+    if (entry.companyId === companyId) cache.byName.delete(key);
+  }
+  const companyPrefix = `${companyId}:`;
+  for (const key of cache.byNameInFlight.keys()) {
+    if (key.startsWith(companyPrefix)) cache.byNameInFlight.delete(key);
+  }
+}
+
+function getSecretReadCache(db: Db | DbTransaction): SecretReadCacheState | null {
+  if (!isCacheableDrizzleDbHandle(db)) {
+    return null;
+  }
+  let cache = secretReadCaches.get(db);
+  if (!cache) {
+    cache = {
+      version: 0,
+      byName: new Map(),
+      byNameInFlight: new Map(),
+    };
+    secretReadCaches.set(db, cache);
+    const cacheRef = cache;
+    installDrizzleTableSettlementHooks(db, {
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
+      onSettled: (hint) => {
+        invalidateSecretReadCacheState(cacheRef, hint.companyId);
+        publishCacheInvalidation({
+          scope: "company_secrets",
+          ...(hint.companyId ? { companyId: hint.companyId } : {}),
+          ...(hint.reason ? { reason: hint.reason } : {}),
+        });
+      },
+    });
+  }
+  return cache;
+}
+
+function setBoundedLruEntry<V>(map: Map<string, V>, key: string, value: V, maxEntries: number): void {
+  if (map.has(key)) {
+    map.delete(key);
+  } else if (map.size >= maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
 const secretServiceCache = new WeakMap<object, ReturnType<typeof createSecretService>>();
 
 export function secretService(db: Db | DbTransaction) {
@@ -1108,10 +1214,12 @@ export function secretService(db: Db | DbTransaction) {
 
 function createSecretService(db: Db | DbTransaction) {
   const authorization = authorizationService(db);
-  if (db && !utilTypes.isProxy(db) && Object.prototype.hasOwnProperty.call(db, "$client")) {
+  // Cache name lookups only. Grants still read current versions and bindings live.
+  const readCache = getSecretReadCache(db);
+  if (!readCache && db && !utilTypes.isProxy(db) && Object.prototype.hasOwnProperty.call(db, "$client")) {
     installDrizzleTableSettlementHooks(db, {
-      watchedTables: secretMutationTables,
-      hookedDbs: hookedSecretDbs,
+      watchedTables: SECRET_READ_CACHE_MUTATION_TABLES,
+      hookedDbs: hookedSecretReadCacheDbs,
       onSettled: (hint) => publishCacheInvalidation({ scope: "company_secrets", ...hint }),
     });
   }
@@ -1149,7 +1257,7 @@ function createSecretService(db: Db | DbTransaction) {
       .map(({ entry, found }) => ({ ...entry, disabled: Boolean(found) }));
   }
 
-  async function getByName(companyId: string, name: string) {
+  async function getByNameUncached(companyId: string, name: string) {
     return db
       .select()
       .from(companySecrets)
@@ -1161,6 +1269,60 @@ function createSecretService(db: Db | DbTransaction) {
         ne(companySecrets.status, "deleted"),
       ))
       .then((rows) => rows[0] ?? null);
+  }
+
+  async function getByName(companyId: string, name: string) {
+    if (!readCache) {
+      return getByNameUncached(companyId, name);
+    }
+    const cacheKey = `${companyId}:${name}`;
+    const nowMs = Date.now();
+    const cached = readCache.byName.get(cacheKey);
+    if (cached) {
+      if (cached.peerEpoch === globalSecretReadCachePeerEpoch && cached.expiresAtMs > nowMs) {
+        readCache.byName.delete(cacheKey);
+        readCache.byName.set(cacheKey, cached);
+        return cached.secret ? { ...cached.secret } : null;
+      }
+      readCache.byName.delete(cacheKey);
+    }
+    const readVersion = readCache.version;
+    const readPeerEpoch = globalSecretReadCachePeerEpoch;
+    const inFlight = readCache.byNameInFlight.get(cacheKey);
+    if (inFlight) {
+      if (inFlight.version === readVersion && inFlight.peerEpoch === readPeerEpoch) {
+        const resolved = await inFlight.promise;
+        return resolved ? { ...resolved } : null;
+      }
+      readCache.byNameInFlight.delete(cacheKey);
+    }
+    let flightEntry: InFlightSecretByNameEntry;
+    const pending = getByNameUncached(companyId, name)
+      .then((row) => {
+        if (readCache.version === readVersion && globalSecretReadCachePeerEpoch === readPeerEpoch) {
+          setBoundedLruEntry(
+            readCache.byName,
+            cacheKey,
+            {
+              companyId,
+              secret: row ? { ...row } : null,
+              expiresAtMs: Date.now() + SECRET_READ_CACHE_TTL_MS,
+              peerEpoch: readPeerEpoch,
+            },
+            MAX_SECRET_BY_NAME_CACHE_ENTRIES,
+          );
+        }
+        return row;
+      })
+      .finally(() => {
+        if (readCache.byNameInFlight.get(cacheKey) === flightEntry) {
+          readCache.byNameInFlight.delete(cacheKey);
+        }
+      });
+    flightEntry = { promise: pending, version: readVersion, peerEpoch: readPeerEpoch };
+    readCache.byNameInFlight.set(cacheKey, flightEntry);
+    const resolved = await pending;
+    return resolved ? { ...resolved } : null;
   }
 
   async function getByKey(companyId: string, key: string) {
@@ -2582,7 +2744,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
-    const existing = await getByName(companyId, input.name);
+    const existing = await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
     if (!key) throw unprocessable("Secret key is required");
@@ -2712,7 +2874,7 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
-    const existing = instanceOwner ? null : await getByName(companyId, input.name);
+    const existing = instanceOwner ? null : await getByNameUncached(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
     if (!key) throw unprocessable("Secret key is required");
@@ -3169,7 +3331,7 @@ function createSecretService(db: Db | DbTransaction) {
     if (secret.status === "deleted") throw notFound("Secret not found");
 
     if (patch.name && patch.name !== secret.name) {
-      const duplicate = await getByName(secret.companyId, patch.name);
+      const duplicate = await getByNameUncached(secret.companyId, patch.name);
       if (duplicate && duplicate.id !== secret.id) {
         throw conflict(`Secret already exists: ${patch.name}`);
       }

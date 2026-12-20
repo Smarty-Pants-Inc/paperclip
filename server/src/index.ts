@@ -22,6 +22,7 @@ import { registerNativeRuntimeResponseDelivery } from "./services/native-runtime
 import { registerNativeCommandTopics } from "./services/native-runtime/native-command-delivery.js";
 import { registerBoardQueuedCommentSteering } from "./modules/wake-queue/index.js";
 import { attentionRetentionService, registerAttentionRetentionWork } from "./services/attention-retention.js";
+import { registerDecisionPrioritizationWork } from "./services/decision-prioritization.js";
 import { registerRoutineExecutionStatusWork } from "./services/routine-execution-status-work.js";
 import { routineExecutionStatusService } from "./services/routine-run-status.js";
 import { registerMergeConfirmationWork } from "./services/merged-pr-confirmation-work.js";
@@ -2084,6 +2085,18 @@ async function startServerWithDatabaseTeardown(
         try { await work(); }
         catch (err) { logger.error({ err, startupRecoveryPass: name }, "startup recovery pass failed; its queue retries on its own schedule"); }
       };
+      // An API peer can enqueue after the one-shot fresh run scan. Subscribe before
+      // unrelated recovery passes can hold up those commits. Adoption is complete;
+      // the same worker still checks the dispatch lease and all admission gates.
+      const canDispatch = () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped;
+      let earlyQueue: ReturnType<typeof heartbeat.registerQueuedRunDispatchWork> | undefined;
+      if (crossProcessRunStarts) {
+        trackHeartbeatSchedulerWork(pass("QueuedRunDispatch", async () => {
+          earlyQueue = heartbeat.registerQueuedRunDispatchWork(deliveryWork, canDispatch);
+          try { await earlyQueue.ready; }
+          finally { setStartupQueuedRunPassPending(false); }
+        }));
+      }
       await pass("ResidualRecovery", () => heartbeat.registerResidualRecoveryWork(deliveryWork,
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
     // Report-only ownership reconciliation (durable ownership plan, Phase 1).
@@ -2108,8 +2121,8 @@ async function startServerWithDatabaseTeardown(
       () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped,
       () => budgetResumeDelivery.prepareChatRetry).ready);
       await pass("RunDispatch", async () => {
-        const work = heartbeat.registerRunDispatchWork(deliveryWork,
-          () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped);
+        // Keep scheduled retry promotion here, after deferred receipts and provider limits.
+        const work = heartbeat.registerRunDispatchWork(deliveryWork, canDispatch, earlyQueue);
         idleDeadlineOwners.retries = bindIdleDeadlineOwner(work.retries.reconciliationSnapshot, readIdleRetrySchedule,
           snapshot => ({ coverage: { kind: "scheduled_retries", runIds: snapshot.runIds, wakeIds: snapshot.wakeIds }, issueWaits: snapshot.issueWaits }));
         try { await work.ready; }
@@ -2254,6 +2267,10 @@ async function startServerWithDatabaseTeardown(
       });
       await step("attention_retention", () => registerAttentionRetentionWork(deliveryWork, attentionRetentionService(db as any),
         () => !isIdleTaskDrainActive() && !isWarmStandby() && !heartbeatSchedulerStopped).ready);
+      await step("decision_prioritization", () => {
+        const work = registerDecisionPrioritizationWork(deliveryWork, db as any);
+        return Promise.all([work.scoringWorker.ready, work.distillationWorker.ready]);
+      });
     };
 
     const startHeartbeatScheduler = () => {

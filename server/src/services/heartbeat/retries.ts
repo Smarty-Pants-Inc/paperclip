@@ -1,3 +1,4 @@
+import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
@@ -2272,7 +2273,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
       issues,
       and(
         eq(issues.companyId, heartbeatRuns.companyId),
-        sql`${issues.id}::text = ${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
+        eq(issues.id, textAsUuid(sql`${heartbeatRuns.contextSnapshot} ->> 'issueId'`)),
       ),
     )
     .where(
@@ -2285,7 +2286,7 @@ export async function querySharedWorkspaceHolder(db: Db, input: {
         or(sql`coalesce(${heartbeatRuns.lastOutputAt}, ${heartbeatRuns.startedAt}, ${heartbeatRuns.createdAt}) >= ${staleCutoff.toISOString()}::timestamptz`,
           runOwnerFenceHeldSql()),
         eq(issues.projectWorkspaceId, input.projectWorkspaceId),
-        ne(sql`${issues.id}::text`, input.excludeIssueId),
+        isCanonicalUuid(input.excludeIssueId) ? ne(issues.id, input.excludeIssueId) : undefined,
         ...(input.honorIsolatedWorkspaceModes
           ? [
               or(
@@ -2334,7 +2335,7 @@ export async function queryExecutionWorkspaceHolder(db: Db, input: {
         eq(issues.executionWorkspaceId, input.executionWorkspaceId),
         or(
           eq(issues.executionRunId, heartbeatRuns.id),
-          sql`${issues.id}::text = coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`,
+          eq(issues.id, textAsUuid(sql`coalesce(${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`)),
         ),
       ),
     )
