@@ -1049,7 +1049,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const [blocked] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(blocked).toMatchObject({ status: "blocked", assigneeAgentId: worker, executionRunId: null, checkoutRunId: null,
       unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
-    expect.soft(blocked!.statusVersion).toBe(1);
+    expect.soft(blocked).toMatchObject({ statusVersion: 1, lastStatusDecisionId: decision!.id });
     expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeGreaterThanOrEqual(decision!.createdAt.getTime());
     expect.soft(blocked!.blockedTransitionAt!.getTime()).toBeLessThanOrEqual(decision!.appliedAt!.getTime());
     expect.soft(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId),
