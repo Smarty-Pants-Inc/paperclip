@@ -1,4 +1,4 @@
-import { and, eq, ne } from "drizzle-orm";
+import { and, eq, exists, ne } from "drizzle-orm";
 import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -44,14 +44,18 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
 }
 
 /**
- * Under the agent's row lock, when the agent goes to a new person: retire the binding of every other person (only archived members
- * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
- * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
+ * Under the agent's row lock, when the agent goes to a new person: retire the binding of every other person whose membership is
+ * ARCHIVED (the ownership check has already refused any other state). A preference row with no membership is not this transfer's to
+ * end; it is left for a separate cleanup. A person restored later has no binding, so no second owner appears. One activity record per
+ * retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
  */
 async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+  const archivedMembership = tx.select({ id: companyMemberships.id }).from(companyMemberships).where(and(
+    eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+    eq(companyMemberships.principalId, userCompanyPreferences.userId), eq(companyMemberships.status, "archived")));
   const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
-    ne(userCompanyPreferences.userId, newUserId))).returning();
+    ne(userCompanyPreferences.userId, newUserId), exists(archivedMembership))).returning();
   const publications = [];
   for (const row of retired) {
     const { publication } = await persistActivity(tx, {
