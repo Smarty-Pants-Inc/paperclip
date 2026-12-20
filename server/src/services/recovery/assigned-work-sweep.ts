@@ -49,6 +49,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
+import { refusalEpisode, relayContinuationRefusal } from "./continuation-refusal-relay.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { personStopOutcome } from "../person-stop-result.js";
@@ -1257,6 +1258,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     | "returnOwnerAgentId" | "resolutionNote" | "nextAction" | "wakePolicy" | "monitorPolicy">;
 
   type Claimed = { kind: "claimed"; nextCheckAt: Date; activityId: string; publications: ActivityPublication[];
+    issue: IssueRow; source: AssignedWorkFacts["latestRun"];
     verdict: Extract<AssignedWorkVerdict, { kind: "violation" }>; reason: ViolationReason;
     restoredTo: "todo" | "in_progress" | "in_review" | null; restoredStatusVersion: number | null;
     blockedTransitionAt: Date | null; originalUpdatedAt: Date; unblockDescriptor: IssueRow["unblockDescriptor"];
@@ -1303,7 +1305,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const attempts = await taskAutomaticAttempts(tx as unknown as Db, issue.companyId, issue.id, at);
       const recent = attempts.continuations;
       const allowance = continuationAllowance(attempts.started, at, attempts.all);
-      if (!allowance.allowed) return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+      if (!allowance.allowed) {
+        // A cap can predate this process. Only a full band of actual refusals is owed a handoff.
+        if (allowance.capped) await relayContinuationRefusal(tx as unknown as Db, current, fresh.latestRun, true);
+        return { kind: allowance.capped ? "capped" as const : "spaced" as const, retryAt: allowance.retryAt };
+      }
       let restoredTo: Claimed["restoredTo"] = null;
       let restoredStatusVersion: number | null = null;
       let resolvedHold: ResolvedHoldSnapshot | null = null;
@@ -1351,6 +1357,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       }, publications);
       const next = continuationAllowance([at, ...attempts.started], at, [at, ...attempts.all]);
       return { kind: "claimed" as const, activityId: activity.id, publications, verdict, reason: verdict.reason, stalledFence,
+        issue: current, source: fresh.latestRun,
         restoredTo, restoredStatusVersion, blockedTransitionAt: current.blockedTransitionAt, originalUpdatedAt: current.updatedAt,
         unblockDescriptor: current.unblockDescriptor, blockedOwnerNotifiedAt: current.blockedOwnerNotifiedAt, resolvedHold,
         nextCheckAt: next.allowed ? new Date(at.getTime() + 90_000) : next.retryAt };
@@ -1435,13 +1442,24 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   /** The claim's activity entry says what happened only once the wake was
    * admitted or refused; it is published then, never before. A refused
    * continuation stays a violation and is tried again under the same cap. */
-  async function settleContinuationActivity(claimed: { activityId: string; publications: ActivityPublication[] },
+  async function settleContinuationActivity(claimed: Claimed,
     reason: ViolationReason, outcome: "queued" | "not_started" | "restored_to_review", extra: Record<string, string> = {}) {
     const update = outcome === "queued" ? { outcome, message: continuationActivityMessage(reason), ...extra }
       : outcome === "restored_to_review" ? { outcome, message: CONTINUATION_REVIEW_MESSAGE }
         : { outcome, message: CONTINUATION_REFUSED_MESSAGE, ...extra };
-    await db.update(activityLog).set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(update)}::jsonb` })
+    const settle = (tx: Db, details: typeof update & { refusalEpisode?: string }) => tx.update(activityLog)
+      .set({ details: sql`coalesce(${activityLog.details}, '{}'::jsonb) || ${JSON.stringify(details)}::jsonb` })
       .where(eq(activityLog.id, claimed.activityId));
+    // Only an actual admission refusal carries the state key, never a backoff or a saved-work wait.
+    if (outcome === "not_started" && extra.stateKey) {
+      const { issue, source } = claimed;
+      await db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, issue.companyId),
+          eq(issues.id, issue.id))).for("update");
+        await settle(tx as unknown as Db, { ...update, refusalEpisode: refusalEpisode(issue, source) });
+        await relayContinuationRefusal(tx as unknown as Db, issue, source);
+      });
+    } else await settle(db, update);
     for (const publication of claimed.publications) {
       const details = json(publication.payload.details);
       publishActivity({ companyId: publication.companyId, pluginEvent: publication.pluginEvent,
