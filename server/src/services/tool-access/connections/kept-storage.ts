@@ -130,7 +130,7 @@ async function setKeptStorageUsageOnce(tx: Tx) {
   pendingReconciliation = rows[0]?.xid == null ? null : String(rows[0].xid);
   if (usage.changed) {
     logger.warn({ before: usage.before, after: usage.after },
-      "Kept-storage usage row did not match the kept queue rows and company reservations; set it from them");
+      "Kept-storage usage row did not match the kept queue rows and company reservations; setting it from them in this transaction");
   }
 }
 

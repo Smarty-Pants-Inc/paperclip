@@ -53,8 +53,10 @@ company scope here.
   not fit, because the limit bounds one instance's storage, whichever companies
   the bytes came from. Database triggers keep it in step with each company's own
   writes, at their commit; a company's task removal, attachment removal or
-  company deletion reads only this row and its own records, never another
-  company's queue rows or reservations. The figures are never returned: a
+  company deletion compares only this row and its own records, never another
+  company's queue rows or reservations. (Until a server process has committed
+  the reconciliation below, the same transaction also sums every company's kept
+  rows and reservations into this row; no per-company figure is returned.) The figures are never returned: a
   refusal names only what the caller's own action would add (its bytes, objects
   and action), never the instance's totals, its limit or any other company's
   figures. What a caller can learn is only that the instance is too full for

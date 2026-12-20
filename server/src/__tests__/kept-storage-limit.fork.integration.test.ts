@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
-import { copyFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -306,6 +306,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
     };
     const poolHome = await mkdtemp(join(tmpdir(), "kept-storage-pool-one-"));
     await writeFile(join(poolHome, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    // The second server's storage is the first server's disk, so the check below reads the disk its removal used.
+    await symlink(join(home, "storage"), join(poolHome, "storage"));
     let poolServer: Awaited<ReturnType<typeof startServerProcess>> | null = null;
     try {
       poolServer = await startServerProcess(database.connectionString, poolHome, {
@@ -320,10 +322,13 @@ describe("what is kept while connection content deletion is off, and its limit, 
 
       const removal = poolServer.api("DELETE", `/attachments/${response.attachmentId}`)
         .catch((error: unknown) => ({ status: 0, body: { error: String(error) } as Record<string, any> }));
+      // One deadline, cleared as soon as the removal is answered.
+      let deadline: ReturnType<typeof setTimeout> | undefined;
       const outcome = await Promise.race([
         removal.then((removed) => ({ removed })),
-        new Promise<{ removed: null }>((resolve) => setTimeout(() => resolve({ removed: null }), 30_000)),
+        new Promise<{ removed: null }>((resolve) => { deadline = setTimeout(() => resolve({ removed: null }), 30_000); }),
       ]);
+      clearTimeout(deadline);
       expect(outcome.removed, "the removal was not answered within 30 s").not.toBeNull();
       expect(outcome.removed!.status, JSON.stringify(outcome.removed!.body)).toBe(200);
       expect(await exists(response.objectKey)).toBe(true);
