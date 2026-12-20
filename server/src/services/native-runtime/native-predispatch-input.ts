@@ -185,6 +185,11 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
   return sql`not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
     and (${covered} or (stopped.context_snapshot->>'wakeCommentId' = ${id}
       and stopped.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
+      -- A final explicitly attributed only to a later message cannot retire the opening.
+      and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
+        and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
+        and jsonb_typeof(final.payload#>'{prpEvent,payload,answers}') = 'array'
+        and final.payload#>'{prpEvent,payload,answers}' <> '[]'::jsonb and not (final.payload#>'{prpEvent,payload,answers}' ? ${id}))
       and exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
         and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
         and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}'

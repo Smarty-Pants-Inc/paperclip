@@ -15,6 +15,7 @@ import { setNativeExecutionActive } from "../services/native-runtime/native-acti
 import { admitPersonStop, answerPersonStop, deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
 import { requeueNativePreDispatchInput } from "../services/native-runtime/native-predispatch-input.js";
 import { AGENT_LIFECYCLE_STOP_REASON } from "../services/governance-pause-stop.js";
+import { deferManualPauseForAcceptedResult } from "../services/pause-turn-before-cancel.js";
 import { settleProviderReturnedStopInput } from "../services/person-stop-before-turn.js";
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 
@@ -71,14 +72,15 @@ describe("a manual Pause during a person's Stop", () => {
     const event = (seq: number, eventType: string) => db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq, eventType,
       payload: { prpEvent: { turnId: "turn-1" } } });
     await event(1, "turn.started");
-    const mine = await message(owner), other = await message(member);
-    if (extra === "queued") { await wake(mine, owner); await wake(other, member); }
+    const mine = extra === "queued" || extra === "returned" ? await message(owner) : null;
+    const other = extra !== "none" && extra !== "own" ? await message(member) : null;
+    if (extra === "queued") { await wake(mine!, owner); await wake(other!, member); }
     const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
     if (extra === "steer" || extra === "both") {
-      const steered = await wake(other, member);
+      const steered = await wake(other!, member);
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, steered.id));
       await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
-        [other]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date().toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
+        [other!]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date().toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
     }
     if (extra === "both") {
       await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, sourceEventId: "other-entered",
@@ -94,7 +96,7 @@ describe("a manual Pause during a person's Stop", () => {
     try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
     finally { setNativeExecutionActive(runId, false); }
     expect(await answerPersonStop(db, companyId, runId, admitted)).toEqual({ turnId: "turn-1" });
-    if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine, other]);
+    if (extra === "returned") await settleProviderReturnedStopInput(db, await readRun(), [mine!, other!]);
     return { companyId, agentId, issueId, runId, member, owner, opening, mine, other, original, readRun };
   }
 
@@ -108,6 +110,10 @@ describe("a manual Pause during a person's Stop", () => {
     expect(current.status).toBe("running");
     expect(current.resultJson?.pauseTurnStop).toBeUndefined();
     expect(result).toEqual({ pending: "run_not_terminal" });
+    // An old acknowledgement grants no exemption to a different live turn.
+    await db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId: f.runId, agentId: f.agentId, seq: 5,
+      eventType: "turn.started", payload: { prpEvent: { turnId: "turn-2" } } });
+    expect(await deferManualPauseForAcceptedResult(db, f.runId, AGENT_LIFECYCLE_STOP_REASON)).toBe(false);
   }, 60_000);
 
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only"] as const)(
@@ -164,8 +170,8 @@ describe("a manual Pause during a person's Stop", () => {
       } finally { await work.stop(); }
     });
 
-  it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"]] as const)(
-    "keeps the promoted member's %s message and session with admission closed, %s first", async (extra, first) => {
+  it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"], ["queued", "unrelated"]] as const)(
+    "checks the promoted member's %s message and session with admission closed: %s", async (extra, first) => {
     const f = await stopped(extra);
     const heartbeat = heartbeatService(db);
     const session = randomUUID();
@@ -187,6 +193,14 @@ describe("a manual Pause during a person's Stop", () => {
     const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
     try {
       await lifecycle.pauseAgent(f.agentId);
+      if (first === "unrelated") {
+        // The label alone must not exempt a run with no matching predecessor.
+        await db.update(agentWakeupRequests).set({ payload: { ...(await wake()).payload, promotedAfterPersonStopRunId: randomUUID() } })
+          .where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!));
+        await heartbeat.cancelActiveForAgent(f.agentId);
+        expect((await wake()).status).toBe("cancelled");
+        return;
+      }
       if (first === "route") await heartbeat.cancelActiveForAgent(f.agentId);
       await work.process(f.agentId);
       expect(await state()).toBe("paused");

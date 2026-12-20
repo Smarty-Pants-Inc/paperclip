@@ -303,8 +303,8 @@ async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvoc
       (direct || (agent.lifecycleOperation?.id && stop.trigger === `lifecycle:${agent.lifecycleOperation.id}`));
   }).map(agent => agent.id));
   const check = candidates.filter(run => manual.has(run.agentId));
-  // This exact user wake was re-admitted by the interrupted run for someone other than the stopper.
-  // Its run owns the task and the next turn already; cancelling it would leave only periodic recovery.
+  // Preserve the exact promoted run, not any later wake of this agent. Older promotions can
+  // prove the same link from the original run's provider handback receipt.
   const promoted = check.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
     .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
       eq(agentWakeupRequests.runId, heartbeatRuns.id), eq(agentWakeupRequests.companyId, heartbeatRuns.companyId),
@@ -314,10 +314,16 @@ async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvoc
     .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), eq(heartbeatRuns.status, "queued"),
       eq(agentWakeupRequests.reason, "issue_execution_promoted"), eq(agentWakeupRequests.requestedByActorType, "user"),
       eq(agentWakeupRequests.status, "queued"), isNull(issues.hiddenAt), sql`${issues.status} not in ('done', 'cancelled')`,
-      sql`exists (select 1 from heartbeat_runs prior where prior.company_id = ${issues.companyId}
-        and prior.native_issue_id = ${issues.id} and prior.agent_id = ${heartbeatRuns.agentId}
-        and prior.result_json#>>'{personStop,userId}' <> ${agentWakeupRequests.requestedByActorId}
-        and prior.result_json->'personStopReadmitted'->>(${heartbeatRuns.contextSnapshot}->>'wakeCommentId') = ${agentWakeupRequests.id}::text)`)) : [];
+      sql`exists (select 1 from issue_comments message join heartbeat_runs prior
+          on prior.company_id = message.company_id and prior.native_issue_id = message.issue_id
+        where message.company_id = ${issues.companyId} and message.issue_id = ${issues.id}
+          and message.id::text = ${heartbeatRuns.contextSnapshot}->>'wakeCommentId'
+          and message.author_type = 'user' and message.author_user_id = ${agentWakeupRequests.requestedByActorId}
+          and message.deleted_at is null and prior.agent_id = ${heartbeatRuns.agentId}
+          and prior.result_json#>>'{personStop,requestedAt}' is not null
+          and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
+          and (prior.id::text = ${agentWakeupRequests.payload}->>'promotedAfterPersonStopRunId'
+            or prior.result_json->'personStopReadmitted'->>(message.id::text) = ${agentWakeupRequests.id}::text))`)) : [];
   const held = new Set(promoted.map(run => run.id));
   const kept = candidates.filter(run => stopping.has(run.agentId) || held.has(run.id));
   if (!kept.length) return new Set();
