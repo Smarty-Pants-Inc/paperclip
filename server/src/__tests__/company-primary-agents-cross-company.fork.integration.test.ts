@@ -2,7 +2,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog, agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles, type Db,
@@ -83,8 +83,10 @@ const support = await getEmbeddedPostgresTestSupport();
   };
   const change = (companyId: string, headers: Record<string, string>, enabled: unknown) =>
     request(app).put(settingPath(companyId)).set(headers).send({ enabled });
+  // Oldest first: each change is its own request, so its activity row has a later creation time than the one before.
   const changes = (companyId: string) => db.select().from(activityLog)
-    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, changeAction)));
+    .where(and(eq(activityLog.companyId, companyId), eq(activityLog.action, changeAction)))
+    .orderBy(asc(activityLog.createdAt));
 
   it("is on for a company that never set it", async () => {
     const { companyId, owner } = await fixture();
