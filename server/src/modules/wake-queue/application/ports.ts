@@ -155,13 +155,6 @@ export interface WakeQueueTransaction {
   }): Promise<DeferredWakeCandidate | null>;
   /** Sets `status = 'failed'` guarded by the current `deferred_issue_execution` status. */
   failDeferredWake(input: { companyId: string; wakeId: string; agentId: string; now: Date }): Promise<boolean>;
-  /**
-   * Input a run handed back unsent (not a new person's act): why it is no longer current, or null to admit it. Null
-   * for any other wake. Read under the task lock; a refusal keeps the wake saved, neither promoted nor cancelled.
-   */
-  handedBackInputRefusal?(input: {
-    companyId: string; issueId: string; agentId: string; wakeId: string; payload: Record<string, unknown>; activePauseHold: boolean;
-  }): Promise<string | null>;
   getPauseHoldFacts(input: {
     companyId: string;
     issueId: string;

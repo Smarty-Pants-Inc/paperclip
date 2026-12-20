@@ -368,15 +368,6 @@ async function runReleaseDrain(
       workingCandidate = normalized;
     }
 
-    // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
-    // it saved for the next pass: neither promoted nor cancelled.
-    if (await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
-      agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
-      activePauseHold: pauseHold.activePauseHold })) {
-      preservedWakeIds.push(workingCandidate.id);
-      continue;
-    }
-
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },

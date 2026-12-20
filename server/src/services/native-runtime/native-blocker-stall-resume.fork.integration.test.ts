@@ -397,10 +397,6 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(source?.id).toBe(owner.runId);
   }));
 
-  // Past the bound these fence rows meet the refused-waiter end (a refused waiter that holds no session, has no recorded
-  // Stop and is not a stall notification ends at the bound, session kept); the others keep the waiter as it is.
-  const ENDED_AT_BOUND = ["other actor", "other owner", "ordinary blocked task", "wrong action", "missing action", "with a comment",
-    "unrelated grant", "other wake", "other checkout", "other request", "foreign checkpoint"];
   it.each(["other actor", "other owner", "Stop", "Stop acknowledged", "provider work", "ordinary blocked task", "wrong action", "missing action",
     "with a comment", "unrelated grant", "other wake", "turn accepted", "paused", "other checkout", "other request",
     "foreign checkpoint", "competing run", "unproven hand-back", "dropped edge"])("keeps the fence: %s", reason => withWaiter(async tx => {
@@ -446,20 +442,6 @@ describe("same-run handover for a blocked task's stall notification", () => {
     const when = reason === "dropped edge" ? new Date() : new Date(Date.now() + WARM_OWNER_HANDOVER_TIMEOUT_MS + 1_000);
     expect(await due(tx, when)).toEqual([]);
     const after = await read(tx);
-    // The fence holds either way: the waiter is never admitted as a stall notification, and no provider turn starts.
-    // A waiter that is no stall notification, holds no session and has no recorded Stop is a refused waiter past its
-    // bound, so it now ends there (the refused-waiter end): before, these rows left it running past the bound.
-    if (ENDED_AT_BOUND.includes(reason)) {
-      expect({ status: after.run.status, errorCode: after.run.errorCode, nativePhase: after.run.nativePhase }).toEqual({
-        status: "failed", errorCode: "native_warm_owner_handover_timeout", nativePhase: "terminal_failure" });
-      expect(after.run.runnerProfileJson).toEqual(before.run.runnerProfileJson);
-      expect(after.issue).toMatchObject({ status: before.issue.status, checkoutRunId: before.issue.checkoutRunId,
-        executionRunId: before.issue.executionRunId === runId ? null : before.issue.executionRunId });
-      expect(after.wake).toMatchObject({ runId: before.wake.runId,
-        status: before.wake.status === "claimed" ? "failed" : before.wake.status });
-      expect(after.owner).toMatchObject({ phase: "terminal_failure", failureCode: "native_warm_owner_handover_timeout", leaseOwner: null });
-      return;
-    }
     expect(after.run).toEqual(before.run);
     expect(after.issue).toEqual(before.issue);
     expect(after.wake).toEqual(before.wake);
