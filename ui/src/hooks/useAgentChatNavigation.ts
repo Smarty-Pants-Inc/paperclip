@@ -4,7 +4,7 @@ import type { QueryClient } from "@tanstack/react-query";
 import type { Agent, Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
-import { accountSessionQueryOptions } from "@/api/companies-query";
+import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
 import { issuesApi } from "@/api/issues";
 import { mergeComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
 import { useCompany } from "@/context/CompanyContext";
@@ -20,6 +20,7 @@ export function useAgentChatNavigation() {
   const { selectedCompanyId: companyId } = useCompany();
   const { enabled, loaded } = useAgentChatEnabled();
   const session = useQuery(accountSessionQueryOptions);
+  const { current: sessionCurrent } = useAccountIdentity();
   const userId = session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const agents = useQuery({
     queryKey: queryKeys.agents.list(companyId!),
@@ -34,7 +35,7 @@ export function useAgentChatNavigation() {
   const chats = useQuery({
     queryKey: queryKeys.agentChats.list(companyId, userId),
     queryFn: () => agentChatsApi.list(companyId!),
-    enabled: enabled && !!companyId && session.isSuccess,
+    enabled: enabled && !!companyId && sessionCurrent,
     select: seenAsRead,
     staleTime: 30_000,
     refetchOnWindowFocus: false,
