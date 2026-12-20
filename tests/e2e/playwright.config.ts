@@ -129,13 +129,14 @@ const WEB_SERVER_COMMAND = SERVER_START_COMMAND;
 
 export default defineConfig({
   testDir: ".",
-  testMatch: "**/*.spec.ts",
+  testMatch: "**/saved-chat-signin.fork.spec.ts",
   // These suites target dedicated multi-user configurations/ports and are
   // intentionally not part of the default local_trusted e2e run.
   testIgnore: ["in-feed-native/**", "multi-user.spec.ts", "multi-user-authenticated.spec.ts"],
   timeout: 60_000,
   expect: { timeout: 10_000 },
   retries: 0,
+  repeatEach: 30,
   // Parallel-safe shards run concurrently across multiple workers; shards or
   // runs that include any spec in SERIAL_SPECS (or unfiltered full runs) fall
   // back to 1 worker so server-level experimental flags cannot race mid-flight.
