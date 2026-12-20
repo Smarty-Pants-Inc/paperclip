@@ -13304,7 +13304,7 @@ export function issueService(db: Db) {
          * caller did not check (for example a checkout that landed after the
          * check) is rejected instead of released; a lock released meanwhile is fine.
          */
-        expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null };
+        expectedExecutionLock?: { executionRunId: string | null; checkoutRunId: string | null; keepUntilSettlement?: boolean };
         /** Defaults to `flatten` for parent changes. Board-user routes pass `allow_nested`. */
         parentDepthPolicy?: IssueParentDepthPolicy;
         /**
@@ -13624,7 +13624,10 @@ export function issueService(db: Db) {
       if (issueData.status && issueData.status !== "cancelled") {
         patch.cancelledAt = null;
       }
-      if (issueData.status && issueData.status !== "in_progress") {
+      // Withdrawing an automatic turn is not proof that its writer has
+      // stopped. Only the ordinary release path may clear that checked lock.
+      if (issueData.status && issueData.status !== "in_progress" &&
+          !(issueData.status === "blocked" && expectedExecutionLock?.keepUntilSettlement)) {
         patch.checkoutRunId = null;
         patch.executionRunId = null;
         patch.executionAgentNameKey = null;

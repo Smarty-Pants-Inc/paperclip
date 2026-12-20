@@ -19,6 +19,13 @@ export function isAgentChatRoute(pathname: string): boolean {
   return AGENT_CHAT_ROUTE_RE.test(pathname);
 }
 
+export function useIsAgentChatRoute(): boolean {
+  const locationContext = useContext(UNSAFE_LocationContext);
+  const pathname = locationContext?.location?.pathname
+    ?? (typeof window !== "undefined" ? window.location.pathname : "");
+  return isAgentChatRoute(pathname);
+}
+
 export function hasAgentChatPainted(): boolean {
   return agentChatPainted;
 }
@@ -111,10 +118,7 @@ export function whenAgentChatPainted(
  * non-chat routes or once settled.
  */
 export function useChatInitialLoadSettled(maxWaitMs = CHAT_CHROME_SETTLE_MAX_WAIT_MS): boolean {
-  const locationContext = useContext(UNSAFE_LocationContext);
-  const pathname = locationContext?.location?.pathname
-    ?? (typeof window !== "undefined" ? window.location.pathname : "");
-  const onAgentChatRoute = isAgentChatRoute(pathname);
+  const onAgentChatRoute = useIsAgentChatRoute();
   const [settled, setSettled] = useState(() => !onAgentChatRoute || agentChatPainted);
 
   useEffect(() => {

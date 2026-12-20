@@ -5,6 +5,7 @@ import { authorizationService } from "../../../services/authorization.js";
 import { projectGitAuthorizationService } from "../../../services/project-git-authorization.js";
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
+import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
@@ -1870,6 +1871,11 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
 
+        // Drain independently authorized input normally. Only the recovery
+        // tail (immediate or review) would act on this attempt's authority.
+        if (run.issueId && lockedIssueIds.includes(run.issueId) && await refuseCapRetry(tx, run)) {
+          runSnapshot.automaticRecoveryRefused = true;
+        }
         const candidateIssues = lockedIssueIds.length === 0
           ? []
           : await tx
@@ -2084,6 +2090,12 @@ export function createFreshIssueRunStore(
 ): FreshIssueRunStore<HeartbeatRunRow> {
   const tx = rawTx as unknown as Db;
   return {
+    async refuseAutomaticSuccessor(issueId, runId, reconciliationActionId) {
+      const [source] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId,
+        issueId: heartbeatRuns.issueId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId), eq(heartbeatRuns.issueId, issueId)));
+      return !!source && refuseCapRetry(tx, source, reconciliationActionId);
+    },
     async saveReceipt(input) {
       if (input.kind === "insert") {
         const [receipt] = await tx.insert(agentWakeupRequests).values({

@@ -22,6 +22,7 @@ import {
 import type { RecentTaskEntry } from "@/lib/recent-tasks";
 import { Link, useLocation } from "@/lib/router";
 import { agentRouteRef, cn, projectRouteRef } from "@/lib/utils";
+import { warmNewIssueDialog } from "./BoardDialogs";
 import { SidebarCompanyMenu } from "./SidebarCompanyMenu";
 import { SidebarNavItem } from "./SidebarNavItem";
 import { RecentTaskNavItem, recentTaskPathRef } from "./RecentTaskNavItem";
@@ -293,7 +294,8 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
   }
   const moreItemClass = "flex min-w-0 flex-1 items-center gap-2 rounded-sm px-2 py-1.5 pr-10 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring";
   function renderPinnedPage(key: string, className: string) {
-    if (key === "new-task") return <Button type="button" variant="ghost" className={cn(className, "design-sidebar-new-task rounded-lg")} onClick={() => openNewIssue()}>
+    if (key === "new-task") return <Button type="button" variant="ghost" className={cn(className, "design-sidebar-new-task rounded-lg")}
+      onMouseEnter={warmNewIssueDialog} onFocus={warmNewIssueDialog} onClick={() => openNewIssue()}>
       <SquarePen aria-hidden />
       <span className="truncate">New task</span>
     </Button>;
@@ -301,6 +303,7 @@ export function CoordinatorSidebar({ children }: { children?: ReactNode }) {
     if (key === "/issues") return <div className="group/coordinator-new relative">
       <SidebarNavItem to={key} label="Tasks" icon={CircleCheck} className={cn(className, "pr-24")} linkHandlers={tasksPrefetchHandlers} />
       <button type="button" aria-label="New task" title="New task" onClick={() => openNewIssue()}
+        onMouseEnter={warmNewIssueDialog} onFocus={warmNewIssueDialog}
         className="absolute right-17 top-1/2 -translate-y-1/2 rounded-md p-1 text-muted-foreground opacity-0 transition-opacity group-hover/coordinator-new:opacity-100 group-focus-within/coordinator-new:opacity-100 pointer-coarse:opacity-100 hover:bg-sidebar-accent focus-visible:ring-2 focus-visible:ring-ring"><Plus className="size-4" /></button>
     </div>;
     return null;

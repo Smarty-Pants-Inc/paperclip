@@ -1,6 +1,7 @@
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import { agents, authUsers, agentWakeupRequests, databaseClientErrorCode, heartbeatRuns, issues, nativeRunFinalizations, type Db } from "@paperclipai/db";
 import { insertIssueComment } from "../issue-comment-writes.js";
+import { beforeCapTurn, capStart } from "../native-runtime/cap-start.fork.js";
 import { systemNoticePresentation } from "../recovery/notice-format.js";
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "../delivery-work-notifications.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
@@ -16,7 +17,7 @@ type Run = typeof heartbeatRuns.$inferSelect;
 /** Park only a proven fresh, pre-handoff attempt. Keep the SAME run, issue
  * ownership, wake request and queued input. The durable receipt owns the budget
  * hold while normal executor teardown releases this preparation's resources. */
-export type ConfigurationSupersessionPark = "parked" | "refused" | "claim_lost";
+export type ConfigurationSupersessionPark = "parked" | "refused" | "claim_lost" | "cap_withdrawn";
 
 /** The run event a park keeps: the same wake is prepared again, and no provider work started. */
 export const CONFIGURATION_SUPERSEDED_EVENT = { eventType: "lifecycle", stream: "system", level: "info",
@@ -61,6 +62,13 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
     if (!current || current.status !== "running" || current.costAccountedAt || (dispatch.handedOffAt && !options.beforeRunnerLaunch) ||
       current.resultJson?.firstTurnDispatchCommitted || current.contextSnapshot?.firstTurnQueuedInput || current.resultJson?.personStop ||
       current.resultJson?.cancellation || current.resultJson?.startupCancellation || current.resultJson?.nativeCancellation) return refuse();
+    // A second preparation is not the original quiet turn. Stand down
+    // before parking rewrites its reason or retires the coordinator.
+    if (beforeCapTurn(current)) {
+      if (await refuse() === "claim_lost") return "claim_lost";
+      await capStart(tx, current, "refusal");
+      return "cap_withdrawn";
+    }
     const attempt = Number(parseObject(current.resultJson?.configurationSupersession).attempt ?? 0) + 1;
     if (attempt > 3) return refuse();
     const receipt = { attempt, state: "cleanup_pending", reservationId: dispatch.reservationId ?? null,
