@@ -69,6 +69,7 @@ import { notifyTerminalWorkspaceWork } from "./terminal-workspace-work.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import { requestIssueConnectionContentDeletion } from "./tool-access/connections/issue-content-deletion.js";
 import { storedAssetKind } from "./tool-access/connections/stored-object-deletion.js";
+import { keepsRemovedObject, refuseOverKeptStorageLimit, taskKeptAddition } from "./tool-access/connections/kept-storage.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { recordChatHandoff, recordAcceptedChatHandoff, lockAcceptedChatHandoffSource, recordChatCompletion, existingChatCompletionReply, acknowledgeChatCompletionReply } from "./chat-completion-delivery.js";
 import { mirrorSlackBoardComment, slackBoardReplyBindings } from "./slack-board-messages.js";
@@ -14647,6 +14648,9 @@ export function issueService(db: Db) {
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
           await notifyRoutineExecutionStatus(tx, id);
           if (owner) {
+            // While connection content deletion is off its saved responses stay stored: refuse past the kept-storage limit.
+            await refuseOverKeptStorageLimit(tx as unknown as Db,
+              () => taskKeptAddition(tx as unknown as Db, { companyId: owner.companyId, issueId: id }), "task_removal");
             await requestIssueConnectionContentDeletion(tx as unknown as Db, { companyId: owner.companyId, issueId: id, actorAgentId });
           }
           removedIssue = await tx
@@ -17123,13 +17127,21 @@ export function issueService(db: Db) {
         if (!removed) return null;
         // Read while the asset's record still exists: a runner API response is queued as one (stored-object-deletion.ts).
         const cleanupKind = await storedAssetKind(tx, { companyId: existing.companyId, assetId: existing.assetId, objectKey: existing.objectKey });
+        // A saved response stays stored while connection content deletion is off: refuse past the kept-storage limit.
+        // The size is read here, from the asset's record, for both the check and the queue row.
+        const [sized] = await tx.select({ byteSize: assets.byteSize }).from(assets)
+          .where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId))).for("update");
+        const byteSize = sized?.byteSize ?? existing.byteSize;
+        if (cleanupKind === "saved_response") {
+          await refuseOverKeptStorageLimit(tx as unknown as Db, async () => ({ rows: 1, bytes: byteSize }), "attachment_removal");
+        }
         await tx.delete(assets).where(and(eq(assets.companyId, existing.companyId), eq(assets.id, existing.assetId)));
         // Never delete bytes before the metadata transaction commits. A cut request leaves the existing
         // storage worker a durable cleanup record, or rolls back both the removal and that record.
         await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);
         const [cleanup] = await tx.insert(storedObjectDeletions).values({ companyId: existing.companyId,
-          kind: cleanupKind, objectKey: existing.objectKey }).returning({ id: storedObjectDeletions.id });
-        return { ...existing, cleanupId: cleanup!.id };
+          kind: cleanupKind, objectKey: existing.objectKey, byteSize }).returning({ id: storedObjectDeletions.id });
+        return { ...existing, cleanupId: cleanup!.id, keptObject: keepsRemovedObject(cleanupKind) };
       }),
 
     findMentionedAgents: async (companyId: string, body: string) => {

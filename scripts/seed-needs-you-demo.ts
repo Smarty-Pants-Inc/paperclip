@@ -109,7 +109,8 @@ import {
 } from "../packages/db/src/index.js";
 import { loadConfig } from "../server/src/config.js";
 import { companyService } from "../server/src/services/companies.js";
-import { claimCompaniesForDeletion } from "../server/src/services/company-deletion.js";
+import { claimCompaniesForDeletion, deleteClaimedCompany, releaseCompanyDeletionClaim } from "../server/src/services/company-deletion.js";
+import { reconcileKeptStorageUsage } from "../server/src/services/tool-access/connections/kept-storage.js";
 import { accessService } from "../server/src/services/access.js";
 import { issueService } from "../server/src/services/issues.js";
 import { issueThreadInteractionService } from "../server/src/services/issue-thread-interactions.js";
@@ -163,6 +164,9 @@ async function main() {
   const db: Db = createDb(url);
   console.log(`[seed] database: ${url.replace(/:[^:@/]*@/, ":***@")}`);
 
+  // This script claims and deletes companies without a server, so it sets the kept-storage usage row from the rows it
+  // counts first, as a server does at startup: a restored database's row may have been copied apart from them.
+  await reconcileKeptStorageUsage(db);
   await teardown(db);
   const summary = await seed(db);
 
@@ -191,29 +195,56 @@ async function teardown(db: Db) {
     .from(companiesTable)
     .where(eq(companiesTable.name, DEMO_COMPANY_NAME));
   // Refuse the entire reseed before archiving any match or removing demo rows.
+  const ids = existing.map(company => company.id);
+  const claimId = randomUUID();
   try {
-    await claimCompaniesForDeletion(db, existing.map(company => company.id));
+    await claimCompaniesForDeletion(db, ids, claimId);
   } catch (error) {
     const code = (error as { details?: { code?: string } }).details?.code;
     if (code !== "company_run_history_retained" && code !== "company_records_retained") throw error;
     throw new Error("A demo company has retained records. Nothing was changed. Seed into a fresh database instead.");
   }
-  for (const company of existing) {
-    // company-deletion.ts does not delete these tables, and decisions.origin_run_id
-    // keeps a FK onto heartbeat_runs that blocks the standard delete. Remove the
-    // demo rows first (interactions/approvals/recovery also cascade from issues,
-    // but deleting them here keeps teardown independent of that ordering).
-    await db.delete(decisionTargetIssues).where(eq(decisionTargetIssues.companyId, company.id));
-    await db.delete(decisions).where(eq(decisions.companyId, company.id));
-    await db.delete(inboxDismissals).where(eq(inboxDismissals.companyId, company.id));
-    await db.delete(issueApprovals).where(eq(issueApprovals.companyId, company.id));
-    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, company.id));
-    await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, company.id));
-    // company-deletion refuses to purge agents that are not terminated/rejected.
-    await db.update(agents).set({ lifecycleState: "terminated", updatedAt: now() }).where(eq(agents.companyId, company.id));
-    await companyService(db).remove(company.id);
-    console.log(`[seed]   removed company ${company.id}`);
+  // While connection content deletion is off the claim reserved the batch's kept bytes under claimId. Each removal
+  // below deletes its company under that claim (deleteClaimedCompany: no second claim and no second limit check), and
+  // its row, with the reservation. Whatever stops the loop, the claim's reservation for a company not removed is then
+  // released, so it holds no room once this reseed is over; the loop's own error is the one reported.
+  let failure: unknown = null;
+  try {
+    for (const company of existing) {
+      // company-deletion.ts does not delete these tables, and decisions.origin_run_id
+      // keeps a FK onto heartbeat_runs that blocks the standard delete. Remove the
+      // demo rows first (interactions/approvals/recovery also cascade from issues,
+      // but deleting them here keeps teardown independent of that ordering).
+      await db.delete(decisionTargetIssues).where(eq(decisionTargetIssues.companyId, company.id));
+      await db.delete(decisions).where(eq(decisions.companyId, company.id));
+      await db.delete(inboxDismissals).where(eq(inboxDismissals.companyId, company.id));
+      await db.delete(issueApprovals).where(eq(issueApprovals.companyId, company.id));
+      await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.companyId, company.id));
+      await db.delete(issueThreadInteractions).where(eq(issueThreadInteractions.companyId, company.id));
+      // company-deletion refuses to purge agents that are not terminated/rejected.
+      await db.update(agents).set({ lifecycleState: "terminated", updatedAt: now() }).where(eq(agents.companyId, company.id));
+      await deleteClaimedCompany(db, company.id);
+      console.log(`[seed]   removed company ${company.id}`);
+    }
+  } catch (error) {
+    failure = error;
   }
+  try {
+    await releaseCompanyDeletionClaim(db, ids, claimId);
+  } catch (error) {
+    if (!failure) throw error;
+    // A fixed notice and, only when it is one, a five-character SQLSTATE: nothing of the error's own text, whose
+    // message, name or stack could carry a connection string.
+    // The database's error is the query error's cause.
+    let sqlState: string | null = null;
+    for (let current: unknown = error, depth = 0; !sqlState && depth < 4 && current && typeof current === "object"; depth += 1) {
+      const code = (current as { code?: unknown }).code;
+      if (typeof code === "string" && /^[0-9A-Z]{5}$/.test(code)) sqlState = code;
+      current = (current as { cause?: unknown }).cause;
+    }
+    console.error(`[seed] releasing the reseed's claim failed too${sqlState ? ` (SQLSTATE ${sqlState})` : ""}`);
+  }
+  if (failure) throw failure;
 
   const emails = DEMO_USERS.map((u) => u.email);
   const demoUserRows = await db

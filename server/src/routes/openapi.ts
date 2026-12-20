@@ -1730,6 +1730,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/plugins/install",
   "POST /api/instance/database-backups",
   "GET /api/instance/server-metrics",
+  "GET /api/instance/kept-storage",
   "POST /api/admin/users/{userId}/promote-instance-admin",
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
@@ -11177,6 +11178,17 @@ registry.registerPath({
   summary: "Get this server process's load metrics",
   description: "Instance admins only: agent credentials and company members receive 403. Returns numbers for the one server process that answers: CPU, event-loop utilization and delay, statements per second, run event lateness and agent API pre-handler p99, missed lease renewals and dedicated database connection use, over about the last minute (windowMs). It returns 404 unless the operator set PAPERCLIP_SERVER_METRICS=true.",
   responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+});
+
+// ─── Instance kept storage ────────────────────────────────────────────────────
+
+registry.registerPath({
+  method: "get",
+  path: "/api/instance/kept-storage",
+  tags: ["instance"],
+  summary: "Count what stays in storage while connection content deletion is off",
+  description: "Instance admins only: agent credentials and company members receive 403. While PAPERCLIP_CONNECTION_CONTENT_DELETION is off (the default), run logs, saved responses and objects queued for deletion before those kinds existed (`asset`) stay stored; only objects queued as files are deleted. This counts the kept rows of the stored-object deletion queue by kind (rows, bytes recorded when queued, rows queued before sizes were recorded, oldest and newest), their totals (keptRows, keptBytes, keptRowsWithoutSize), the queued files that ordinary cleanup still deletes, the bytes reserved by company deletions claimed but not yet torn down (reservedByCompanyDeletions), what the limit is checked against (limitUsedBytes: keptBytes plus the reserved bytes), and the limit (limitBytes, from PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES or its default of 50 GiB). While deletion is off, deleting a company, removing a task or removing an attachment that would take limitUsedBytes past the limit is refused with 409 and code kept_storage_limit_reached, whose details name only what that action would add (never the instance's totals or limit); nothing is deleted to make room. A company is checked at its claim, in the transaction that archives it (a refusal leaves it as it was); its bytes are then reserved under that claim, whatever its status, until a teardown queues them or that claim's own teardown stops; a second deletion of the same company reserves beside the first, and a company counts once. While deletion is on, the same rows are not kept: they wait for the stored-object worker, which deletes them, and the limit does not apply. It reads only and changes nothing.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
 });
 
 // ─── LLM text endpoints ───────────────────────────────────────────────────────

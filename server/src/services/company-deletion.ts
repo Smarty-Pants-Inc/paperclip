@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { preparePhotonCompanyDeletion } from "./chat-channels/imessage-photon/company-retirement.js";
 import { mcpCompanyDeletion } from "./public-mcp/company-deletion.js";
 import { conflict } from "../errors.js";
@@ -25,7 +26,8 @@ import type { Db } from "@paperclipai/db";
 import { and, eq, inArray, isNotNull, or, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
-import { requestCompanyStoredObjectDeletion } from "./tool-access/connections/stored-object-deletion.js";
+import { requestCompanyStoredObjectDeletion, retractCompanyAssetCopiesQueuedElsewhere } from "./tool-access/connections/stored-object-deletion.js";
+import { releaseCompanyDeletionKeptStorage, reserveCompanyDeletionKeptStorage } from "./tool-access/connections/kept-storage.js";
 import { queueCompanyGoogleRevocations } from "./tool-access/connections/google-pending-revocation.js";
 import { agentLifecycleCompanyDeletion } from "../modules/agent-lifecycle/company-deletion.js";
 import { executionAdmissionCompanyDeletion } from "../modules/execution-admission/company-deletion.js";
@@ -183,13 +185,22 @@ async function refuseWhileBoardNotesRetained(tx: DeletionTx, companyId: string) 
  * admission rechecks the archived status under KEY SHARE. A later failure
  * during teardown can leave an eligible company archived for retry.
  */
-export async function claimCompanyForDeletion(db: Pick<Db, "transaction">, companyId: string): Promise<boolean> {
-  return claimCompaniesForDeletion(db, [companyId]);
+export async function claimCompanyForDeletion(db: Pick<Db, "transaction">, companyId: string, claimId: string = randomUUID()): Promise<boolean> {
+  return claimCompaniesForDeletion(db, [companyId], claimId);
 }
 
 /** The demo can match several companies. Lock in stable order and preflight
- * the whole batch before the first archive, not one commit per match. */
-export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids: string[]): Promise<boolean> {
+ * the whole batch before the first archive, not one commit per match.
+ * While connection content deletion is off the claim reserves the batch's kept bytes under `claimId`: the caller keeps
+ * that id and, once its deletions are over (each deletes its company row, with every reservation, or stops), calls
+ * releaseCompanyDeletionClaim with it, so a company it did not delete holds no room for the batch. */
+export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids: string[], claimId: string): Promise<boolean> {
+  return claimCompanies(db, ids, claimId);
+}
+
+/** As claimCompaniesForDeletion; with no claim id it neither checks the kept-storage limit nor reserves (see
+ * deleteClaimedCompany). */
+async function claimCompanies(db: Pick<Db, "transaction">, ids: string[], claimId: string | null): Promise<boolean> {
   if (!ids.length) return false;
   return db.transaction(async (tx) => {
     const rows = await tx.select({ id: companies.id, status: companies.status }).from(companies)
@@ -200,13 +211,58 @@ export async function claimCompaniesForDeletion(db: Pick<Db, "transaction">, ids
     for (const row of rows) {
       if (row.status !== "archived") await archiveCompanyInTransaction(tx, row.id);
     }
+    // While connection content deletion is off their saved responses stay stored: refuse past the kept-storage limit
+    // for the whole batch, or add this claim's entry to their reservations until a teardown queues them, here and only
+    // here. A second DELETE of a company already claimed adds its own entry beside the first and never replaces it.
+    // It runs after the archive, in the same transaction, so a refusal rolls the archive back. Teardown does not check
+    // again: by then its agents are being terminated, which a refusal could not undo.
+    if (claimId !== null) await reserveCompanyDeletionKeptStorage(tx, rows.map((row) => row.id), claimId);
     return true;
   });
 }
 
-export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
-  if (!(await claimCompanyForDeletion(db, id))) return null;
+/**
+ * Ends a claim's reservations for these companies: a company the claim's caller deleted has none left (its row is
+ * gone), and one it did not delete, or whose deletion stopped, keeps no room for this claim. Other claims' entries stay.
+ */
+export async function releaseCompanyDeletionClaim(db: Db, ids: string[], claimId: string) {
+  // Every company is tried, even if one fails; the first failure is reported after.
+  let failure: unknown = null;
+  for (const id of ids) {
+    try {
+      await releaseCompanyDeletionKeptStorage(db, id, claimId);
+    } catch (error) {
+      failure ??= error;
+    }
+  }
+  if (failure) throw failure;
+}
+
+/**
+ * Deletes one company of a batch the caller already claimed (claimCompaniesForDeletion), under that batch claim: the
+ * batch claim already checked the kept-storage limit and reserved the company's bytes, so this makes no claim of its
+ * own and checks the limit no second time. It locks the company, refuses it while records are retained and archives
+ * it again if it left the archive, as a claim does, then tears it down. The caller releases its batch claim when its
+ * deletions are over (releaseCompanyDeletionClaim).
+ */
+export async function deleteClaimedCompany(db: Db, id: string, actorUserId?: string | null) {
+  if (!(await claimCompanies(db, [id], null))) return null;
   return tearDownAndDeleteCompany(db, id, actorUserId);
+}
+
+export async function deleteCompany(db: Db, id: string, actorUserId?: string | null) {
+  const claimId = randomUUID();
+  if (!(await claimCompanyForDeletion(db, id, claimId))) return null;
+  try {
+    return await tearDownAndDeleteCompany(db, id, actorUserId);
+  } catch (error) {
+    // A teardown that stopped queued nothing of the company's kept bytes: remove this claim's own entry, so that it does
+    // not hold room for bytes this request will not queue. Another DELETE's entry for the company stays, as its teardown
+    // may still be running. If the removal itself fails, the entry stays counted (more than is kept, never less) until
+    // a deletion of the company finishes; the original error is the one reported.
+    await releaseCompanyDeletionKeptStorage(db, id, claimId).catch(() => undefined);
+    throw error;
+  }
 }
 
 async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string | null) {
@@ -231,7 +287,7 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         if (!existing) return null;
         // A late write must still veto the transaction; never purge it.
         await refuseWhileRetained(tx, id);
-        await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
+        const assetCopies = await requestCompanyStoredObjectDeletion(tx as unknown as Db, id);
         await queueCompanyGoogleRevocations(tx as unknown as Db, id, "company_deleted");
         await mcpCompanyDeletion.deleteCompanyData(tx, id);
         await notifyExternalObjectRefresh(tx, id);
@@ -298,7 +354,11 @@ async function tearDownAndDeleteCompany(db: Db, id: string, actorUserId?: string
         await tx.delete(documents).where(eq(documents.companyId, id));
         await tx.delete(issues).where(eq(issues.companyId, id));
         await tx.delete(companyLogos).where(eq(companyLogos.companyId, id));
-        await tx.delete(assets).where(eq(assets.companyId, id));
+        // An asset removed by another transaction since the copy above is not deleted here, and that transaction queued
+        // it: take back this teardown's second row for it, so one stored object is counted once.
+        const deletedAssetKeys = new Set((await tx.delete(assets).where(eq(assets.companyId, id))
+          .returning({ objectKey: assets.objectKey })).map((row) => row.objectKey));
+        await retractCompanyAssetCopiesQueuedElsewhere(tx as unknown as Db, id, assetCopies, deletedAssetKeys);
         await tx.delete(goals).where(eq(goals.companyId, id));
         await requestRestorePointDeletion(tx, { companyId: id });
         await tx.delete(executionWorkspaces).where(eq(executionWorkspaces.companyId, id));
