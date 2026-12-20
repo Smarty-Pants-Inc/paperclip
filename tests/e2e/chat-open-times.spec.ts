@@ -24,8 +24,9 @@ test("the chat page times its own opens and shows them on the profile page witho
     await idle(request, f.chatPath);
     await expect(reply).toBeVisible({ timeout: 30_000 });
 
-    // A refresh of the chat.
+    // A refresh of the chat. A key that types nothing (Tab) while it opens does not stop the timing.
     await page.reload();
+    await page.keyboard.press("Tab");
     await expect(conversation).toBeVisible({ timeout: 30_000 });
     await expect(reply).toBeVisible();
 

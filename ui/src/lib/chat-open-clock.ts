@@ -329,9 +329,10 @@ function onPopState(event: PopStateEvent): void {
   else cancelPending();
 }
 
-function onKeyDown(): void {
-  // Typing before the conversation is drawn (for example a first message in a
-  // new, empty chat) means the person is not waiting for the page to load.
+function onInput(): void {
+  // Typing text before the conversation is drawn (for example a first message
+  // in a new, empty chat) means the person is not waiting for the page to
+  // load. Keys that type nothing (Tab, arrows, shortcuts) fire no input event.
   if (pending && pending.shownAt === null) cancelPending();
 }
 
@@ -352,6 +353,6 @@ export function startChatOpenClock(client: QueryClient): void {
   if (isAgentChatRoute(window.location.pathname)) beginDocumentOpen(window.location.pathname);
   trackHistoryChanges();
   window.addEventListener("popstate", onPopState);
-  document.addEventListener("keydown", onKeyDown, true);
+  document.addEventListener("input", onInput, true);
   document.addEventListener("visibilitychange", onVisibilityChange);
 }

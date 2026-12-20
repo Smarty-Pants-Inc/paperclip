@@ -90,6 +90,10 @@ export function ChatOpenTimesSection() {
         The chat page times each open, from the moment you open it until its newest message from the server is in view.
         The times stay in this browser and are never sent to the server.
       </p>
+      <p className="max-w-2xl text-sm text-muted-foreground">
+        &ldquo;In app&rdquo; is an open from another page of the app, including back and forward. A new chat with no
+        messages yet, and an open you start typing into before the chat shows, are not timed.
+      </p>
       {records.length === 0 ? (
         <p className="text-sm text-muted-foreground">No chat opens timed on this browser yet.</p>
       ) : (
