@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { and, eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, closeCheckpointDb, companies, companyMemberships, createDb, environmentLeases,
@@ -24,6 +24,7 @@ import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
 import { heartbeatService } from "./heartbeat.js";
+import { createPluginWorkerManager } from "./plugin-worker-manager.js";
 import { assignedWorkSweep } from "./recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions } from "./execution-recovery-resolution.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
@@ -531,7 +532,7 @@ describe("first save of a new repository workspace", () => {
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
     "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
-    "addition offline", "addition missing ref",
+    "addition offline", "addition missing ref", "addition worker stopped",
     "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
@@ -539,7 +540,7 @@ describe("first save of a new repository workspace", () => {
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
     const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
-    const recordFailure = scenario === "addition offline" || scenario === "addition missing ref";
+    const recordFailure = scenario === "addition offline" || scenario === "addition missing ref" || scenario === "addition worker stopped";
     const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin" || recordFailure;
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
@@ -658,6 +659,33 @@ describe("first save of a new repository workspace", () => {
         adapterType: "process", adapterConfig: { command: "false", cwd: directory } }).returning();
       const [task] = await db.insert(issues).values({ companyId, assigneeAgentId: agent!.id, responsibleUserId: userId,
         title: "Check the additional checkout", status: "in_progress" }).returning();
+      if (scenario === "addition worker stopped") {
+        // Retire the actual SDK worker between the original checkpoint and the
+        // new checkout. Its handle, not the fixture, refuses environmentExecute.
+        const manager = createPluginWorkerManager(), pluginId = randomUUID();
+        onTestFinished(() => manager.stopAll());
+        const entry = "directory-lease.fork.mjs";
+        const worker = await manager.startWorker(pluginId, {
+          entrypointPath: path.join(import.meta.dirname, "../__tests__/fixtures", entry),
+          manifest: { id: `test.${pluginId}`, version: "1.0.0", apiVersion: 1, displayName: "Directory lease",
+            author: "Paperclip", description: "Directory lease", categories: ["automation"], capabilities: ["environment.drivers.register"],
+            entrypoints: { worker: entry } },
+          config: {}, execArgv: ["--import", import.meta.resolve("tsx")], hostHandlers: {},
+          instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" }, apiVersion: 1,
+        });
+        const [environment] = await db.select().from(environments).where(eq(environments.id, environmentId));
+        const provider = environmentRuntimeService(db, { pluginWorkerManager: manager });
+        const runner = (target as Extract<AdapterExecutionTarget, { transport: "sandbox" }>).runner!;
+        const execute = runner.execute;
+        const addition = requested.repositories!.at(-1)!;
+        runner.execute = async command => {
+          if (!command.args?.some(arg => arg.endsWith(`/${addition.relativePath}`))) return execute(command);
+          await worker.stop();
+          await provider.execute({ ...command, environment: environment! as Environment, lease: { ...lease,
+            metadata: { sandboxProviderPlugin: true, pluginId, provider: "directory-lease" } } });
+          throw new Error("Stopped worker executed a checkout");
+        };
+      }
       const local = environmentRuntimeService(db).getDriver("local")!;
       const runtime = environmentRuntimeService(db, { drivers: [{ ...local, async realizeWorkspace(request) {
         await recover();
@@ -674,10 +702,11 @@ describe("first save of a new repository workspace", () => {
       const persisted = JSON.stringify([failed!.error, failed!.resultJson, events]);
       expect(persisted).not.toContain(path.basename(requested.repositories!.at(-1)!.relativePath));
       expect(persisted).not.toMatch(/private-checkout|private-missing-ref|\.paperclip-repositories|git:\/\/|fatal:|Connection refused|pathspec/i);
-      const offline = scenario === "addition offline";
-      expect.soft(failed?.errorCode).toBe(offline ? "provider_transport_failed" : "setup_failed");
+      const code = scenario === "addition worker stopped" ? "plugin_worker_unavailable"
+        : scenario === "addition offline" ? "provider_transport_failed" : "setup_failed";
+      expect.soft(failed?.errorCode).toBe(code);
       const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
-      expect(retries.map(row => row.status)).toEqual(offline ? ["scheduled_retry"] : []);
+      expect(retries.map(row => row.status)).toEqual(code === "setup_failed" ? [] : ["scheduled_retry"]);
       return;
     }
     if (scenario === "addition moves pin") {
