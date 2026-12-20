@@ -98,8 +98,14 @@ confirmed ones, and the receiver checks them again.
 
 - A stop tells the other server once, only while contact is on here. With contact
   off nothing is sent: the other side learns at its next call.
-- Turning a switch back on says `hello` to every half that is usable again. A half
-  the person also stopped stays stopped.
+- Turning a switch back on says `hello` to every half that is usable again and not
+  confirmed now, in batches of ten: one batch inside the call that changed the
+  switch, and the rest in later passes, one batch each second. A half the person
+  also stopped stays stopped.
+- Saving a switch at the value it already has changes nothing: no generation
+  moves, nothing is sent and no audit row is written.
+- A membership that becomes active again (through company access, a member's
+  status or a board claim) advances the person's halves. It never clears an end.
 - A `hello` or `stop` older than one already seen is refused with
   `409 stale_generation`.
 
