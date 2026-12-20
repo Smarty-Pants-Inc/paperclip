@@ -66,7 +66,7 @@ import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { replayAdmission } from "../replay-held-obligation.js";
-import { heldPersonDecision, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard, assertNoExternalOverlap } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -2962,7 +2962,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       eq(heartbeatRuns.companyId, hinted.companyId),
       sql`${heartbeatRuns.id}::text = ${String(action.evidence.runId ?? action.evidence.sourceRunId ?? "")}`,
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`));
-    return { wake, predatesStop: Boolean(source && recordedUserStop(source) && wake.requestedAt <= userStopBoundaryAt(source)!) };
+    const stoppedAt = source && recordedUserStop(source) && userStopBoundaryAt(source);
+    if (!stoppedAt || wake.requestedAt > stoppedAt) return { wake, predatesStop: false };
+    // A Retry can be newer than the source Stop. This is only a hint;
+    // admission verifies the same evidence again under the task lock.
+    const retry = await returnedPersonRetry(db, issueId, wake);
+    return { wake, predatesStop: !retry || new Date(retry.explicitRetryAt) <= stoppedAt };
   }
 
   async function releaseSettledHoldWakes(scope: DeferredReceiptRecoveryOptions, cutoff: Date | null,
@@ -4653,8 +4658,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);
+            // An execution wait without a named hold still needs ordinary
+            // explicit-continuation admission and comment adoption below.
+            const wait = parseObject(pending?.payload?.executionWait);
             if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
-                parseObject(pending.payload?.executionWait).reason === "execution_recovery" && pending.payload?.queuedCommentInterrupt == null) {
+                wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
               savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
               if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
                 return { kind: "deferred" as const };
@@ -6542,6 +6550,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (freshRecovery.kind === "blocked") return deferBlockedExecution(continuationHold());
           const { explicitContinuation } = freshRecovery;
           if (explicitContinuation) {
+            // A verified explicit continuation owns its own run and adopts the
+            // saved comments. Do not promote their carrier as another primary.
+            if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,

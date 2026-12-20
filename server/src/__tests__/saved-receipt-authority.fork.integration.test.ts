@@ -5,6 +5,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, heartbeatRuns, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -234,7 +235,7 @@ describe("authority for a saved recovery request", () => {
     }
   });
 
-  it("an explicit Retry after Stop releases the exact saved answer once", async () => {
+  async function retryAfterStop(holdOnStoppedRun = false) {
     const f = await fixture("comment first");
     await f.restore(true);
     await f.pass();
@@ -242,12 +243,80 @@ describe("authority for a saved recovery request", () => {
     await f.stop(first.id);
     await f.pass();
     expect(await f.runs()).toHaveLength(1);
+    if (holdOnStoppedRun) {
+      // The stopped run's cleanup adopted the outstanding answer.
+      const actions = issueRecoveryActionService(ctx.db);
+      const hold = await actions.upsertSourceScoped({ companyId: f.companyId, sourceIssueId: f.issueId,
+        kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", ownerType: "board",
+        returnOwnerAgentId: f.agentId, fingerprint: randomUUID(), nextAction: "Review the stopped run.", evidence: { runId: first.id } });
+      await ctx.db.update(agentWakeupRequests).set({ payload: sql`jsonb_set(${agentWakeupRequests.payload},
+        '{executionWait,recoveryActionId}', to_jsonb(${hold.id}::text))` }).where(eq(agentWakeupRequests.id, f.saved[1].id));
+      await actions.resolveActiveForIssue({ companyId: f.companyId, sourceIssueId: f.issueId,
+        actionId: hold.id, status: "resolved", outcome: "restored" });
+    }
     await ctx.db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.blocker.id));
     const idempotencyKey = randomUUID();
     const retry = () => f.api.post(`${f.path}/retry`).send({ observedRunId: first.id, idempotencyKey }).expect(202);
     const click = await retry();
     expect(click.body.accepted).toBe(true);
     expect((await retry()).body.requestId).toBe(click.body.requestId);
+    return f;
+  }
+
+  it.each(["continue", "source Stop", "later Stop", "board block", "detached Retry"])("returns the saved answer with its Retry after a review change: %s", async change => {
+    const f = await retryAfterStop(change === "source Stop");
+    // Only the requested Retry gets a slot. Its completion queues the answer.
+    const worker = heartbeatService(ctx.db, { beforeRunAttempt: async () => closeProcessRunAdmission() });
+    resetProcessRunAdmissionForTests();
+    try {
+      await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await worker.drainActiveRunExecutions();
+    } finally { closeProcessRunAdmission(); }
+    const answer = f.saved[1];
+    const attempts = async () => (await f.runs()).filter(r => r.wakeupRequestId === answer.id);
+    const queued = await attempts();
+    expect(queued).toMatchObject([{ status: "queued", contextSnapshot: { savedPersonDecision: {
+      status: "in_review", explicitRetryAt: expect.any(String) } } }]);
+    await f.api.patch(f.path).send({ status: "in_progress" }).expect(200);
+    // Stop at the transaction boundary, before the worker can drain the returned answer.
+    expect(await createPostgresRunDispatchAdapter(ctx.db).cancelStaleQueuedRun({ companyId: f.companyId,
+      runId: queued[0].id, expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+    expect(await attempts()).toMatchObject([{ status: "cancelled", resultJson: { savedReceiptReturned: true } }]);
+    const receipt = async () => (await f.receipts()).find(w => w.id === answer.id);
+    expect.soft(await receipt()).toMatchObject({ reason: answer.reason, status: "deferred_issue_execution", runId: null });
+    if (change === "later Stop") {
+      const [other] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+        status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+      await f.stop(other.id);
+    } else if (change === "board block") {
+      await f.api.patch(f.path).send({ status: "blocked", unblockDescriptor: descriptor }).expect(200);
+    } else if (change === "detached Retry") {
+      const retry = (await f.receipts()).find(w => w.reason === "task_retry" && w.status === "coalesced")!;
+      await ctx.db.update(agentWakeupRequests).set({ runId: null }).where(eq(agentWakeupRequests.id, retry.id));
+    }
+    await Promise.all([f.pass(), f.pass()]);
+    await f.pass();
+    if (change !== "continue" && change !== "source Stop") {
+      expect(await attempts()).toHaveLength(1);
+      expect(await receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      return;
+    }
+    expect((await attempts()).map(r => r.status)).toEqual(["cancelled", "queued"]);
+    resetProcessRunAdmissionForTests();
+    try {
+      await ctx.heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await ctx.heartbeat.drainActiveRunExecutions();
+      await f.pass();
+    } finally { closeProcessRunAdmission(); }
+    const delivered = await attempts();
+    expect(delivered.map(r => r.status)).toEqual(["cancelled", "succeeded"]);
+    expect(await materializeNativeInteractionResponses({ db: ctx.db, companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: delivered[1].id, interactionIds: [f.card!.id] })).toMatchObject([{ response: {
+        status: "answered", result: { answers: [{ questionId: "scope", optionIds: ["current"] }] } } }]);
+  });
+
+  it("an explicit Retry after Stop releases the exact saved answer once", async () => {
+    const f = await retryAfterStop();
     resetProcessRunAdmissionForTests();
     try {
       for (let i = 0; i < 3; i++) {

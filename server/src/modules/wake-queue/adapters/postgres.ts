@@ -421,7 +421,11 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           }
           if (decision) {
             if (run.status === "succeeded" && run.agentId === row.agentId && decision.kind !== "dependency") {
-              decision.explicitRetryAt = await explicitRetryAt(tx, run, issueId);
+              const at = await explicitRetryAt(tx, run, issueId);
+              if (at && (!decision.explicitRetryAt || at > decision.explicitRetryAt)) {
+                decision.explicitRetryAt = at;
+                decision.explicitRetryRunId = run.id;
+              }
             }
             if (!await savedReceiptCurrent(tx, task, row.agentId, decision)) return null;
             decisions.set(row.id, decision);

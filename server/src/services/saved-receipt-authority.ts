@@ -1,4 +1,5 @@
 import { and, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
+import { alias } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issues, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
@@ -16,6 +17,8 @@ type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "st
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
   wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
+  originalReason?: string | null;
+  explicitRetryRunId?: string;
   explicitRetryAt?: string;
 };
 
@@ -42,7 +45,30 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   // source, or a typed answer, as that legacy case.
   if (!source || (!source.finishedAt && (source.named || wake.payload?.interactionId || !wake.payload?.commentId))) return null;
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
+    originalReason: wake.reason, ...await returnedPersonRetry(tx, task.id, wake),
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
+}
+
+/** A returned wait is only a pointer. Verify the exact unstarted attempt and
+ * its successful Retry, never a timestamp or Retry id from incoming payload. */
+export async function returnedPersonRetry(tx: Db, issueId: string, wake: Wake) {
+  const wait = parseObject(wake.payload?.executionWait);
+  if (typeof wait.returnedRunId !== "string" || typeof wait.recoveryActionId !== "string" ||
+      wait.reason !== "execution_recovery" || wake.requestedByActorType !== "user") return;
+  const attempt = alias(heartbeatRuns, "returned_attempt");
+  const [retry] = await tx.select({ id: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
+    contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object('wakeReason', ${heartbeatRuns.contextSnapshot}->'wakeReason',
+      'taskRetryRequestId', ${heartbeatRuns.contextSnapshot}->'taskRetryRequestId')` })
+    .from(attempt).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, wake.companyId), eq(heartbeatRuns.agentId, wake.agentId),
+      eq(boundRunIssueIdSql(), issueId), eq(heartbeatRuns.status, "succeeded"),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${attempt.contextSnapshot}#>>'{savedPersonDecision,explicitRetryRunId}'`))))
+    .where(and(eq(attempt.companyId, wake.companyId), eq(attempt.agentId, wake.agentId), eq(attempt.wakeupRequestId, wake.id),
+      eq(attempt.id, canonicalExecutionUuid(sql`${wait.returnedRunId}::text`)), eq(attempt.status, "cancelled"),
+      sql`${attempt.resultJson}->'savedReceiptReturned' = 'true'::jsonb and ${attempt.contextSnapshot}->>'issueId' = ${issueId}
+        and ${attempt.contextSnapshot}#>>'{savedPersonDecision,wakeId}' = ${wake.id}
+        and ${attempt.contextSnapshot}#>>'{savedPersonDecision,wait,recoveryActionId}' = ${wait.recoveryActionId}`));
+  const at = retry && await explicitRetryAt(tx, retry, issueId);
+  if (at) return { explicitRetryRunId: retry.id, explicitRetryAt: at };
 }
 
 /** The caller owns the task lock. A board resolution can leave both the status
@@ -100,7 +126,7 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
 
 /** Only the successful run of an actual person Retry can resume older input.
  * Never use the release time: another Stop since the click still wins. */
-export async function explicitRetryAt(tx: Db, run: Run, issueId: string) {
+export async function explicitRetryAt(tx: Db, run: Omit<Run, "wakeupRequestId">, issueId: string) {
   const requestId = run.contextSnapshot?.taskRetryRequestId;
   if (typeof requestId !== "string" || run.contextSnapshot?.wakeReason !== "task_retry") return undefined;
   const [receipt] = await tx.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
@@ -148,7 +174,9 @@ export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inf
         runId: decision.sourceRunId, statusVersion: owned.version, lastStatusDecisionId: decision.lastStatusDecisionId,
       })}::jsonb)` } : {}),
     } : {
-      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify(decision.wait)}::jsonb)`,
+      reason: decision.originalReason,
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait}', ${JSON.stringify(decision.explicitRetryRunId
+        ? { ...decision.wait, returnedRunId: run.id } : decision.wait)}::jsonb)`,
     }),
   }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.id, decision.wakeId), eq(agentWakeupRequests.runId, run.id),
