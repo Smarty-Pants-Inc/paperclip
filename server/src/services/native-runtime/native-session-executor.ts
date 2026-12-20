@@ -40,6 +40,7 @@ import { notifyNativeCommandOwnerAttached } from "./native-command-delivery.js";
 import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native-cancellation-request.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
+import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
@@ -17330,6 +17331,7 @@ async function executePaperclipNativeSessionAttempt(
               // durable input before runtime startTurn; revoking only the fence
               // afterwards would strand that receipt. No provider I/O under locks.
               // Commit settlement before throwing so returned input survives.
+              const capPublications: ActivityPublication[] = [];
               const admitted = await input.db.transaction(async tx => {
                 const binding = input.execution.binding;
                 const [task] = await tx.select(crashTurnTaskFields).from(issues).where(and(
@@ -17344,6 +17346,10 @@ async function executePaperclipNativeSessionAttempt(
                   });
                   return null;
                 }
+                // A person can change the task while the sandbox opens. Once
+                // reserved, this is an ordinary turn, even during recovery.
+                if (run?.status === "running" && beforeCapTurn(run) &&
+                    await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
                 if (run && !crashTurnStillOwned(task, run)) {
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
@@ -17368,6 +17374,7 @@ async function executePaperclipNativeSessionAttempt(
                 return reserved && { ...reserved, parkedOpening: run ? parkedInputOpeningIds(run).length > 0 : false };
               }).then(reserved => (input.afterFirstTurnAdmitted?.(Boolean(reserved)), reserved), // outside the run-row lock
                 error => { input.afterFirstTurnAdmitted?.(false); throw error; });
+              for (const publication of capPublications) publishActivity(publication);
               if (!admitted) throw new NativeCancellationPendingRecoveryError();
               if (isAntigravitySwarmExecution(input.execution)) return null;
               return claimFirstTurnQueuedInput(input.db, input.execution.binding).catch((error) => {
