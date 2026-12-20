@@ -194,6 +194,14 @@ describe("a message steered into the live run is not the next run's wake comment
       nestedWakeCommentIdIsM: false, nestedWakeIdsHaveM: false,
       payloadInteractionId: card.id, interactionId: card.id, interactionStatus: "answered",
     });
+    // After the answer, the card and the answer's run stay bound to M: only M's fresh-input role is gone.
+    const [cardAfter] = await db.select({ sourceCommentId: issueThreadInteractions.sourceCommentId })
+      .from(issueThreadInteractions).where(eq(issueThreadInteractions.id, card.id));
+    expect({
+      cardSource: cardAfter?.sourceCommentId ?? null,
+      payloadSource: a.wakePayload.sourceCommentId ?? null,
+      contextSource: a.context.sourceCommentId ?? null,
+    }).toEqual({ cardSource: messageId, payloadSource: messageId, contextSource: messageId });
   }, 90_000);
 
   it("control: without a steer, a message posted after the run ended stays fresh input", async () => {
