@@ -390,6 +390,7 @@ async function loadBlockedGraphLane(
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
       usedFastBlockedOrder: false,
+      pendingFileSaveExpiryAtMs: null as number | null,
     };
   }
   if (fastRoots.length === 0) {
@@ -397,6 +398,7 @@ async function loadBlockedGraphLane(
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
       usedFastBlockedOrder: true,
+      pendingFileSaveExpiryAtMs: null as number | null,
     };
   }
   const issuesSvc = issueService(readDb);
@@ -415,6 +417,7 @@ async function loadBlockedGraphLane(
         blockedIssues: fastRoots as BlockedAttentionIssue[],
         countedBlockerAttention: batch.attention,
         usedFastBlockedOrder: true,
+        pendingFileSaveExpiryAtMs: batch.pendingFileSaveExpiryAtMs,
       };
     }
   }
@@ -423,13 +426,14 @@ async function loadBlockedGraphLane(
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
-  const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded }),
+  const batch = await timing.time("lane_blocker_graph", () =>
+    issuesSvc.listBlockerAttentionBatch(companyId, orderedRoots, readDb, { preloaded }),
   );
   return {
     blockedIssues: orderedRoots as BlockedAttentionIssue[],
-    countedBlockerAttention,
+    countedBlockerAttention: batch.attention,
     usedFastBlockedOrder: false,
+    pendingFileSaveExpiryAtMs: batch.pendingFileSaveExpiryAtMs,
   };
 }
 
@@ -889,7 +893,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       pendingApprovals,
       { openDecisions, bundleRows },
       pendingJoins,
-      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder },
+      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder, pendingFileSaveExpiryAtMs },
       { scheduledByRun, failedRows, failedRunsWithNewerRun },
       openBudgetIncidents,
       erroredAgents,
@@ -983,6 +987,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         blockedIssues,
         blockedRowById,
         usedFastBlockedOrder,
+        pendingFileSaveExpiryAtMs,
         blockerAttentionOf,
         scheduledByRun,
         survivingFailedRows,

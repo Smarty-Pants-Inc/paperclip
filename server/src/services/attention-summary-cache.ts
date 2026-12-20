@@ -318,13 +318,25 @@ function pruneCompanySummaryBucket(
   }
 }
 
+type LoadedAttentionSummary = AttentionSummary | {
+  summary: AttentionSummary;
+  cacheExpiresAtMs?: number | null;
+};
+
+function isWrappedAttentionSummary(loaded: LoadedAttentionSummary): loaded is {
+  summary: AttentionSummary;
+  cacheExpiresAtMs?: number | null;
+} {
+  return typeof loaded === "object" && loaded !== null && "summary" in loaded && loaded.summary !== null;
+}
+
 export async function readAttentionSummaryWithSwr(params: {
   db: object;
   companyId: string;
   options: { userId?: string | null; actor?: AuthorizationActor };
   now?: () => number;
   onStoreCreate?: (db: object, store: AttentionSummaryCacheStore) => void;
-  loadColdSummary: (callOptions: { background: boolean }) => Promise<AttentionSummary>;
+  loadColdSummary: (callOptions: { background: boolean }) => Promise<LoadedAttentionSummary>;
 }): Promise<AttentionSummary> {
   const { db, companyId, options, now, onStoreCreate, loadColdSummary } = params;
   const ttlMs = attentionSummaryCacheTtlMs();
@@ -332,7 +344,8 @@ export async function readAttentionSummaryWithSwr(params: {
     ? buildAttentionSummaryCacheKey(companyId, options)
     : null;
   if (!actorCacheKey) {
-    return loadColdSummary({ background: false });
+    const loaded = await loadColdSummary({ background: false });
+    return isWrappedAttentionSummary(loaded) ? loaded.summary : loaded;
   }
   const store = getAttentionSummaryCacheStore(db, onStoreCreate);
   const bucket = getOrCreateCompanySummaryBucket(store, companyId);
@@ -343,7 +356,9 @@ export async function readAttentionSummaryWithSwr(params: {
     const startGlobalGeneration = store.globalGeneration;
     const startCompanyGeneration = bucket.generation;
     const promise = loadColdSummary({ background }).then(
-      (value) => {
+      (loaded) => {
+        const value = isWrappedAttentionSummary(loaded) ? loaded.summary : loaded;
+        const cacheExpiresAtMs = isWrappedAttentionSummary(loaded) ? loaded.cacheExpiresAtMs : undefined;
         const isCurrentOwner = bucket.inFlight.get(actorCacheKey)?.promise === promise;
         if (isCurrentOwner) {
           bucket.inFlight.delete(actorCacheKey);
@@ -356,8 +371,12 @@ export async function readAttentionSummaryWithSwr(params: {
         ) {
           const writeNowMs = now?.() ?? Date.now();
           const baseTimeMs = background ? writeNowMs : nowMs;
-          const freshUntilMs = baseTimeMs + ttlMs;
-          const staleUntilMs = freshUntilMs + swrWindowMs;
+          // A pending file save covers a blocked task only until its start
+          // bound. Never serve this snapshot past the earliest such bound.
+          const expiryCapMs = typeof cacheExpiresAtMs === "number" && Number.isFinite(cacheExpiresAtMs)
+            ? cacheExpiresAtMs : null;
+          const freshUntilMs = expiryCapMs === null ? baseTimeMs + ttlMs : Math.min(baseTimeMs + ttlMs, expiryCapMs);
+          const staleUntilMs = expiryCapMs === null ? freshUntilMs + swrWindowMs : Math.min(freshUntilMs + swrWindowMs, expiryCapMs);
           const nextSnoozeAtMs = value.nextSnoozeAt ? Date.parse(value.nextSnoozeAt) : NaN;
           if (freshUntilMs > writeNowMs) {
             pruneCompanySummaryBucket(store, bucket, writeNowMs);

@@ -734,6 +734,8 @@ type AttentionListOptions = AttentionFeedQuery & {
   timing?: AttentionReadTiming;
   /** Optional precomputed actor read predicate when the caller already built it. */
   precomputedReadCondition?: SQL<boolean>;
+  /** Internal: report the earliest clock bound that can change this snapshot's counts. */
+  onPendingFileSaveExpiry?: (expiresAtMs: number | null) => void;
 };
 
 type AttentionServiceOptions = {
@@ -1628,6 +1630,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         blockedIssues,
         blockedRowById,
         usedFastBlockedOrder,
+        pendingFileSaveExpiryAtMs,
         blockerAttentionOf,
         scheduledByRun,
         survivingFailedRows,
@@ -1651,6 +1654,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         all: options.all,
         openDecisionLimit,
       });
+      options.onPendingFileSaveExpiry?.(pendingFileSaveExpiryAtMs);
 
       const getExecutionIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
         if (!issueId) return null;
@@ -2706,15 +2710,17 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         },
       ),
     summary: async (companyId: string, options: Pick<AttentionListOptions, "userId" | "actor" | "timing"> = {}): Promise<AttentionSummary> => {
-      const loadColdSummary = async ({ background }: { background: boolean }): Promise<AttentionSummary> => {
+      const loadColdSummary = async ({ background }: { background: boolean }) => {
+        let pendingFileSaveExpiryAtMs: number | null = null;
         const { items: _items, nextCursor: _cursor, ...summary } = await list(companyId, {
           ...options,
           timing: background ? undefined : options.timing,
           all: true,
           allowUnscopedAll: true,
           countsOnly: true,
+          onPendingFileSaveExpiry: (expiresAtMs) => { pendingFileSaveExpiryAtMs = expiresAtMs; },
         });
-        return summary;
+        return { summary, cacheExpiresAtMs: pendingFileSaveExpiryAtMs };
       };
       const runWithCache = () =>
         readAttentionSummaryWithSwr({
