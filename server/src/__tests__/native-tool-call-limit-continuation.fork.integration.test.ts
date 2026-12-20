@@ -13,6 +13,7 @@ import { claimNativeRestartRecoveries } from "../services/native-runtime/native-
 import { firstPiCrashSession } from "../services/native-runtime/native-terminal-hold.js";
 import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
 import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
+import { recoveryService } from "../services/recovery/service.js";
 import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
@@ -843,13 +844,13 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
   });
 
-  it.each(["safe replacement", "materialize", "release", "provider reset", "automatic admission", "recorded delivery", "held work"])(
+  it.each(["safe replacement", "materialize", "release", "provider reset", "quota monitor", "automatic admission", "recorded delivery", "held work"])(
     "no automatic successor of an unreserved cap through %s", async sink => {
       const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(sink);
       await release(runId);
       if (cap) {
         expect(await due()).toMatchObject({ outcome: "promoted" });
-        const cause = "native_provider_terminal_failed";
+        const cause = sink === "quota monitor" ? "provider_quota" : "native_provider_terminal_failed";
         const legacy = sink === "release";
         await db.update(issues).set({ executionRunId: legacy ? cap.id : null, checkoutRunId: legacy ? cap.id : null })
           .where(eq(issues.id, issueId));
@@ -861,6 +862,11 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
         const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
         if (sink === "release") await release(cap.id, false);
+        if (sink === "quota monitor") {
+          const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+          await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).escalateStrandedAssignedIssue({ issue: issue!,
+            previousStatus: "in_progress", latestRun: (await runs()).find(r => r.id === cap.id)!, recoveryCause: "provider_quota" });
+        }
         if (sink === "materialize") await db.transaction(async tx => {
           await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
           expect.soft(await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as typeof db, companyId, issueId,

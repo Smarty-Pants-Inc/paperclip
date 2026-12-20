@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { agentWakeupRequests, approvals, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
+import { agentWakeupRequests, approvals, authUsers, companyMemberships, completionContracts, environmentLeases, heartbeatRuns, issueAccessGrants, issueRecoveryActions, issues, issueThreadInteractions,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
@@ -172,6 +172,8 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
         if (!cap) expect(successors).toMatchObject([{ scheduledRetryReason: "native_resume_refused_continuation" }]);
         else {
           expect.soft(successors).toHaveLength(0);
+          expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))
+            .filter(hold => ["active", "escalated"].includes(hold.status)).map(hold => hold.cause)).toEqual([]);
           const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
           expect(task).toMatchObject({ status: "blocked", executionRunId: null, checkoutRunId: null,
             unblockDescriptor: { owner: "board", action: scenario.endsWith(" block") ? "Wait for approval." : "Continue the work." } });
