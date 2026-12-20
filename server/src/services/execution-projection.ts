@@ -23,6 +23,7 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
@@ -31,7 +32,12 @@ import {
   executionRunColumns,
   type ExecutionProjectionRunInput,
 } from "./live-run-projection-columns.js";
+import { preparedStatement } from "./prepared-statements.js";
 export type { ExecutionProjectionRunInput } from "./live-run-projection-columns.js";
+
+function supportsPreparedStatements(db: Pick<Db, "select">): boolean {
+  return typeof (db as { transaction?: unknown }).transaction === "function" && "_" in db;
+}
 const MAX_PREDECESSOR_CLEANUP_CHECKS = 16;
 const ANOTHER_ROUTINE_TASK = "another task in this routine";
 const STRICT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -65,6 +71,47 @@ const coordinatorColumns = {
   controlDeadlineAt: nativeRunFinalizations.controlDeadlineAt,
   nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
 };
+
+const executionProjectionRunsStatement = preparedStatement((db: Db) =>
+  db
+    .select(executionRunColumns)
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.id} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .prepare("execution_projection_runs_by_ids"),
+);
+
+const executionProjectionCoordinatorsStatement = preparedStatement((db: Db) =>
+  db
+    .select(coordinatorColumns)
+    .from(nativeRunFinalizations)
+    .where(
+      and(
+        eq(nativeRunFinalizations.companyId, sql.placeholder("companyId")),
+        sql`${nativeRunFinalizations.runId} = any(${sql.placeholder("runIds")}::uuid[])`,
+      ),
+    )
+    .prepare("execution_projection_coordinators_by_run_ids"),
+);
+
+const executionProjectionRunningAgentCountsStatement = preparedStatement((db: Db) =>
+  db
+    .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
+    .from(heartbeatRuns)
+    .where(
+      and(
+        eq(heartbeatRuns.companyId, sql.placeholder("companyId")),
+        sql`${heartbeatRuns.agentId} = any(${sql.placeholder("agentIds")}::uuid[])`,
+        sql`${heartbeatRuns.status} = 'running'`,
+      ),
+    )
+    .groupBy(heartbeatRuns.agentId)
+    .prepare("execution_projection_running_agent_counts"),
+);
 type WaitingExternalProvider = "muse" | "openai_dot";
 type Recovery = Pick<
   typeof issueRecoveryActions.$inferSelect,
@@ -111,15 +158,21 @@ export async function executionProjectionsForRuns(
     : null;
   const runs = preloadedById && uniqueRunIds.every((id) => preloadedById.has(id))
     ? uniqueRunIds.map((id) => preloadedById.get(id)!)
-    : await read(async () => db
-      .select(executionRunColumns)
-      .from(heartbeatRuns)
-      .where(
-        and(
-          eq(heartbeatRuns.companyId, companyId),
-          inUuidArray(heartbeatRuns.id, uniqueRunIds),
-        ),
-      ));
+    : await read(async () =>
+      supportsPreparedStatements(db)
+        ? executionProjectionRunsStatement(db).execute({
+            companyId,
+            runIds: uniqueRunIds,
+          })
+        : db
+            .select(executionRunColumns)
+            .from(heartbeatRuns)
+            .where(
+              and(
+                eq(heartbeatRuns.companyId, companyId),
+                inUuidArray(heartbeatRuns.id, uniqueRunIds),
+              ),
+            ));
   if (!runs.length) return projections;
 
   const issueIdOf = (run: Run) => run.nativeIssueId ?? text(run.contextSnapshot?.issueId);
@@ -183,15 +236,21 @@ export async function executionProjectionsForRuns(
     latestSettled,
   ] = await timePhase("finalizations", () => Promise.all([
     coordinatorTargetRunIds.length
-      ? read(async () => db
-        .select(coordinatorColumns)
-        .from(nativeRunFinalizations)
-        .where(
-          and(
-            eq(nativeRunFinalizations.companyId, companyId),
-            inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
-          ),
-        ))
+      ? read(async () =>
+        supportsPreparedStatements(db)
+          ? executionProjectionCoordinatorsStatement(db).execute({
+              companyId,
+              runIds: coordinatorTargetRunIds,
+            })
+          : db
+              .select(coordinatorColumns)
+              .from(nativeRunFinalizations)
+              .where(
+                and(
+                  eq(nativeRunFinalizations.companyId, companyId),
+                  inUuidArray(nativeRunFinalizations.runId, coordinatorTargetRunIds),
+                ),
+              ))
       : Promise.resolve([]),
     succeededIssueIds.length
       ? read(async () => db
@@ -276,15 +335,21 @@ export async function executionProjectionsForRuns(
         .where(and(eq(agents.companyId, companyId), inUuidArray(agents.id, unstartedAgentIds))))
       : Promise.resolve([]),
     unstartedAgentIds.length
-      ? read(async () => db
-        .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
-        .from(heartbeatRuns)
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
-          sql`${heartbeatRuns.status} = 'running'`,
-        ))
-        .groupBy(heartbeatRuns.agentId))
+      ? read(async () =>
+        supportsPreparedStatements(db)
+          ? executionProjectionRunningAgentCountsStatement(db).execute({
+              companyId,
+              agentIds: unstartedAgentIds,
+            })
+          : db
+              .select({ agentId: heartbeatRuns.agentId, count: sql<number>`count(*)::int` })
+              .from(heartbeatRuns)
+              .where(and(
+                eq(heartbeatRuns.companyId, companyId),
+                inUuidArray(heartbeatRuns.agentId, unstartedAgentIds),
+                sql`${heartbeatRuns.status} = 'running'`,
+              ))
+              .groupBy(heartbeatRuns.agentId))
       : Promise.resolve([]),
     // A routine runs one execution at a time (issues_open_routine_execution_uq):
     // a never-started run of a routine task waits while another open task of
@@ -603,11 +668,11 @@ export function projectExecution(
       return set("failed", "Execution contained");
     }
     const deliveredRunId = text(recoveryAction.evidence.continuationRunId);
-    // A person's Stop whose retained files were settled asks for no continuation (the fallback records
-    // not_requested): nothing is queued, and the person's message continues the task. Show that route. The hold
-    // records it (stopRoute): the run row this projection loads does not carry the Stop.
+    // File settlement is not a queued continuation after a person's Stop
+    // or an unreserved cap attempt. Show the route recorded on the hold.
     if (!deliveredRunId && recoveryAction.evidence.continuationDelivery === "not_requested"
-      && recoveryAction.evidence.retainedSourceFallback && recoveryAction.evidence.stopRoute === "message") {
+      && recoveryAction.evidence.retainedSourceFallback && (recoveryAction.evidence.stopRoute === "message"
+        || recoveryAction.evidence.continuationInvalidatedReason === CAP_START_REFUSED)) {
       projection.cause = null;
       projection.nextAction = recoveryAction.nextAction;
       return set("recovery_needed", "Stopped");

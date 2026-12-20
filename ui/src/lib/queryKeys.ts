@@ -706,6 +706,8 @@ export const queryKeys = {
       ["inbox-agent-policy", companyId, "me"] as const,
   },
   sidebarPreferences: {
+    pins: (companyId: string | null, userId: string | null) =>
+      ["sidebar-preferences", "pins", companyId, userId] as const,
     companyOrder: (userId: string) =>
       ["sidebar-preferences", "company-order", userId] as const,
     projectOrder: (companyId: string, userId: string) =>
