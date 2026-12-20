@@ -1,5 +1,5 @@
 import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
-import { isPiPolicyRefusal } from "./native-runtime/native-provider-failure.js";
+import { isPiPolicyRefusal, PROVIDER_POLICY_REFUSAL } from "./native-runtime/native-provider-failure.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -717,7 +717,8 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     actionEvidence: action?.evidence,
   })) return base;
   if (issue.status === "blocked" && !issue.conversationAgentId && run.status === "failed" && run.runtimeMode === "native" &&
-      run.nativeIssueId === issue.id && run.agentId === issue.assigneeAgentId && isPiPolicyRefusal(providerFailure)) {
+      run.nativeIssueId === issue.id && run.agentId === issue.assigneeAgentId &&
+      run.resultJson?.finalizationReasonCode === PROVIDER_POLICY_REFUSAL && isPiPolicyRefusal(providerFailure)) {
     return { ...base, state: "failed", canRetry: false };
   }
   return { ...base, state: "failed", canRetry: true, ...(projectAccess ? { projectAccess } : {}) };

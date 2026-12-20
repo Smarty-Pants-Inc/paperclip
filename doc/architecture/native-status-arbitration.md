@@ -197,7 +197,7 @@ conditions before model disposition:
 | Workspace finalization failed | Preserve | Record a retryable finalization error |
 | Run performs a named native completion review | Preserve | The recorded review decision controls the child; unresolved review records a reviewer recovery action |
 | Run was cancelled | Preserve | Release run resources |
-| Pi refuses a task turn on provider policy | `blocked` | Ask the board to change the text or model and start a fresh session. Keep any existing block. |
+| Pi refuses the first request of a task turn before any output or tool work | `blocked` | Ask the board to change the text or model and start a fresh session. Keep any existing block. |
 | Other run failure | Preserve | Schedule recovery unless the failure needs a person |
 | Approval, interaction, or execution stage is pending | `in_review` | Materialize/bind the governance gate and notify its owner |
 | Completion satisfies its authority policy | `done` | Release checkout |
@@ -327,7 +327,7 @@ Examples:
   result with an informational run-log entry and no task warning or repair action;
 - other workspace-finalization failures preserve the claim and record a retryable
   error rather than falsely completing the issue;
-- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task does not schedule another attempt with the refused text;
+- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task stops automatic recovery only at the start of the turn. Pi can omit all-zero usage. A later refusal after output, reasoning, tool work or multiple requests follows normal failed-turn recovery, as does incomplete usage;
 - a status-version race causes bounded reassessment against current issue
   state; and
 - a materialization failure records the failed phase and next retry time rather
