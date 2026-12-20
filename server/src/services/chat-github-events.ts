@@ -19,6 +19,7 @@ import {
   type GitHubAutomaticEventContext,
 } from "@paperclipai/shared";
 import { notifyGitHubReviewChecks } from "./chat-channels/github/review-check-work.js";
+import { githubReviewRun, githubReviewRunEnded } from "./chat-channels/github/review-check-state.js";
 import {
   effectiveGitHubReviewPolicy,
   githubReviewSchedulingDecision,
@@ -366,12 +367,12 @@ export async function githubAutomaticAdmission(
 
 /**
  * The admitted check covers the gap before a review row exists. A closed
- * pull pauses only the check, not the review: resume that same action if
- * its review is still pending. Other terminal outcomes stay terminal.
+ * pull pauses only the check, not the review: resume that same action
+ * while its review's run has not ended. Other terminal outcomes stay terminal.
  */
 export async function githubPendingReview(
   tx: Parameters<Parameters<Db["transaction"]>[0]>[0],
-  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId" | "setup">,
+  endpoint: Pick<typeof chatEndpoints.$inferSelect, "id" | "companyId" | "setup" | "assignedAgentId">,
   event: Pick<GitHubReviewEventContext, "event" | "repositoryId" | "pullNumber" | "headSha" | "deliveryId">,
 ) {
   // Different deliveries have different action IDs. Serialize the pending read
@@ -404,6 +405,7 @@ export async function githubPendingReview(
   const [review] = await tx
     .select({
       deliveryId: sql<string>`${chatGitHubReviews.event}->>'deliveryId'`,
+      runId: chatGitHubReviews.runId,
       state: chatGitHubReviews.state,
       assessed: isNotNull(chatGitHubReviews.assessment),
     })
@@ -418,6 +420,13 @@ export async function githubPendingReview(
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
   if (!review || review.assessed || !["queued", "running"].includes(review.state)) return null;
+  // The row's state is the check's projection, and a cancelled check stops
+  // advancing it. Read the run itself: one that ended without an assessment
+  // leaves no one reviewing this head, so the event is admitted as usual.
+  if (githubReviewRunEnded(await githubReviewRun(tx, {
+    companyId: endpoint.companyId, endpointId: endpoint.id,
+    assignedAgentId: endpoint.assignedAgentId, deliveryId: review.deliveryId,
+  }, review))) return null;
 
   await notifyGitHubReviewChecks(tx, {
     companyId: endpoint.companyId, endpointId: endpoint.id,

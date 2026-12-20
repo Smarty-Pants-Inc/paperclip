@@ -4,6 +4,64 @@ import { chatActions, chatDeliveries, chatEndpoints, chatEndpointResources,
   heartbeatRuns, type Db } from "@paperclipai/db";
 import type { GitHubReviewEventContext } from "@paperclipai/shared";
 
+type Reader = Db | Parameters<Parameters<Db["transaction"]>[0]>[0];
+
+/** A review's run has ended once its heartbeat run is terminal. No run yet is not an ended run. */
+export function githubReviewRunEnded(run: { status: string } | undefined): boolean {
+  return !!run && ["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status);
+}
+
+/**
+ * The heartbeat run serving a review: the run that claimed it, else the
+ * newest run that the admitting GitHub delivery's comments woke. Undefined
+ * while no run has started.
+ */
+export async function githubReviewRun(
+  db: Reader,
+  scope: { companyId: string; endpointId: string; assignedAgentId: string; deliveryId: string },
+  review: { runId: string | null },
+) {
+  let [run] = review.runId
+    ? await db
+        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, review.runId))
+    : [];
+  if (run) return run;
+  // Read the delivery's few comments first. A join lets the planner walk
+  // the agent's whole run history by creation time; a known comment list
+  // uses the wake-comment index, and no comment means no run to find.
+  const commentIds = [...new Set((await db
+    .select({ commentId: chatMessageLinks.commentId })
+    .from(chatDeliveries)
+    .innerJoin(
+      chatMessageLinks,
+      eq(chatMessageLinks.deliveryId, chatDeliveries.id),
+    )
+    .where(
+      and(
+        eq(chatDeliveries.endpointId, scope.endpointId),
+        sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${scope.deliveryId}`,
+        isNotNull(chatMessageLinks.commentId),
+      ),
+    )).map(link => link.commentId!))];
+  if (commentIds.length) {
+    [run] = await db
+      .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, scope.companyId),
+          eq(heartbeatRuns.agentId, scope.assignedAgentId),
+          inArray(sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`, commentIds),
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.createdAt))
+      .limit(1);
+  }
+  return run;
+}
+
 export async function githubReviewCheckState(db: Db, action: typeof chatActions.$inferSelect) {
   const event = action.payload.event as GitHubReviewEventContext;
   const [source] = await db
@@ -57,47 +115,14 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     .orderBy(desc(chatGitHubReviews.createdAt))
     .limit(1);
   if (review?.assessment) return { disposition: "assessment_owns_check" as const, reviewId: review.id };
-  let run = review?.runId
-    ? (
-        await db
-          .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, review.runId))
-      )[0]
+  const run = review
+    ? await githubReviewRun(db, {
+        companyId: action.companyId,
+        endpointId: action.endpointId,
+        assignedAgentId: source.endpoint.assignedAgentId,
+        deliveryId: event.deliveryId,
+      }, review)
     : undefined;
-  if (review && !run) {
-    // Read the delivery's few comments first. A join lets the planner walk
-    // the agent's whole run history by creation time; a known comment list
-    // uses the wake-comment index, and no comment means no run to find.
-    const commentIds = [...new Set((await db
-      .select({ commentId: chatMessageLinks.commentId })
-      .from(chatDeliveries)
-      .innerJoin(
-        chatMessageLinks,
-        eq(chatMessageLinks.deliveryId, chatDeliveries.id),
-      )
-      .where(
-        and(
-          eq(chatDeliveries.endpointId, action.endpointId),
-          sql`${chatDeliveries.normalizedEvent}->'githubAutomatic'->'context'->>'deliveryId' = ${event.deliveryId}`,
-          isNotNull(chatMessageLinks.commentId),
-        ),
-      )).map(link => link.commentId!))];
-    if (commentIds.length) {
-      [run] = await db
-        .select({ id: heartbeatRuns.id, status: heartbeatRuns.status })
-        .from(heartbeatRuns)
-        .where(
-          and(
-            eq(heartbeatRuns.companyId, action.companyId),
-            eq(heartbeatRuns.agentId, source.endpoint.assignedAgentId),
-            inArray(sql`${heartbeatRuns.contextSnapshot}->>'wakeCommentId'`, commentIds),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt))
-        .limit(1);
-    }
-  }
   const [delivery] = await db
     .select({ state: chatDeliveries.state })
     .from(chatDeliveries)
@@ -111,15 +136,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   const admissionEnded =
     !review &&
     (delivery?.state === "filtered" || delivery?.state === "failed");
-  const terminal =
-    !!run &&
-    [
-      "succeeded",
-      "failed",
-      "cancelled",
-      "timed_out",
-      "interrupted",
-    ].includes(run.status);
+  const terminal = githubReviewRunEnded(run);
   const state: (typeof chatGitHubReviews.$inferSelect)["state"] =
     (!action.payload.admitted && !review) || admissionEnded
       ? "manual_required"
