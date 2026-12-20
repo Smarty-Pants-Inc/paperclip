@@ -141,8 +141,8 @@ import { inheritNativeRunnerAdapterConfig, nativeRunnerHireProvider } from "../s
 import { agentInstructionRevisionService } from "../services/agent-instruction-revisions.js";
 import { agentInstructionWorkingCopyService } from "../services/agent-instruction-working-copies.js";
 import { authorizeInstructionRead } from "../services/agent-instruction-authorization.js";
-import { instructionBytes, instructionPath } from "../services/agent-instruction-files.js";
-import { agentInstructionsBundleMode, deriveBundleState } from "../services/agent-instructions.js";
+import { instructionPath } from "../services/agent-instruction-files.js";
+import { agentInstructionsBundleMode, assertManagedBundleInput, deriveBundleState } from "../services/agent-instructions.js";
 import {
   agentService,
   agentInstructionsService,
@@ -673,7 +673,9 @@ export function agentRoutes(
   const router = Router();
   const managementGuard = connectionManagementGuard(db, "ai");
   const svc = agentService(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
-  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) });
+  // Hires through this lifecycle write the new agent's membership and tasks:assign grant in their transaction.
+  const svcLifecycle = createAgentLifecycle(db, { cancelWorkForScope: scope => heartbeat.cancelBudgetScopeWork(scope) },
+    { hiresGrantMembership: true });
   const access = accessService(db);
   const approvalsSvc = approvalService(db);
   const budgets = budgetService(db);
@@ -1514,13 +1516,16 @@ export function agentRoutes(
     };
   }
 
+  // Pass the access service bound to the hire's transaction. After commit this
+  // runs only for a lifecycle whose hires do not write these rows themselves.
   async function applyDefaultAgentTaskAssignGrant(
+    txAccess: Pick<typeof access, "ensureMembership" | "setPrincipalPermission">,
     companyId: string,
     agentId: string,
     grantedByUserId: string | null,
   ) {
-    await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    await access.setPrincipalPermission(
+    await txAccess.ensureMembership(companyId, "agent", agentId, "member", "active");
+    await txAccess.setPrincipalPermission(
       companyId,
       "agent",
       agentId,
@@ -1528,6 +1533,28 @@ export function agentRoutes(
       true,
       grantedByUserId,
     );
+  }
+
+  // An agent actor's hire on /agent-hires: the route opens the transaction, so it
+  // writes the membership and tasks:assign grant there with the agent row; all of
+  // them commit, or none. `prepare` runs first and returns the data to hire with.
+  type HireArgs = Parameters<typeof svcLifecycle.requestHire>;
+  async function hireAgentInTransaction(
+    companyId: string,
+    data: HireArgs[1],
+    hireOptions: HireArgs[2],
+    grantedByUserId: string | null,
+    prepare?: (tx: Db, data: HireArgs[1]) => Promise<HireArgs[1]>,
+  ) {
+    const agent = await withAccountingTransaction(db, companyId, async (tx, publications) => {
+      const hired = await requestAgentHireInTransaction(tx, publications, companyId, prepare ? await prepare(tx, data) : data, hireOptions);
+      if (!hireOptions?.setupOnly) {
+        await applyDefaultAgentTaskAssignGrant(accessService(tx), companyId, hired.id, grantedByUserId);
+      }
+      return hired;
+    });
+    scheduleAgentLifecycle(db, agent.id);
+    return agent;
   }
 
   async function assertCanCreateAgentsForCompany(req: Request, companyId: string, options?: { hiring?: true }) {
@@ -2769,14 +2796,21 @@ export function agentRoutes(
     agent: { role: string; adapterType: string; adapterConfig?: unknown },
     input?: { files: Record<string, string>; entryFile?: string },
   ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
-    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return input;
+    // The bundle the hire will write is checked here with the write's own checks,
+    // before the agent row exists: a bundle the write would refuse fails the hire.
+    // The entry is the one the write uses (materializeDefaultInstructionsBundleForNewAgent).
+    const checked = (bundle?: { files: Record<string, string>; entryFile?: string }) => {
+      if (bundle) assertManagedBundleInput(bundle.files, bundle.entryFile ?? "AGENTS.md");
+      return bundle;
+    };
+    if (!adapterSupportsInstructionsBundle(agent.adapterType)) return input;
     if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return input;
+    if (!company.instructionsPrefix?.trim()) return checked(input);
     const entryFile = input?.entryFile ?? "AGENTS.md";
     const files = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
     const entry = withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix);
-    instructionBytes(entry);
-    return { files: { ...files, [entryFile]: entry }, entryFile };
+    return checked({ files: { ...files, [entryFile]: entry }, entryFile });
   }
 
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
@@ -5106,19 +5140,16 @@ export function agentRoutes(
       }
       const managedHireConnection = managedHireBinding ? await validateManagedAgentBinding(req, companyId, hiredAgentId, normalizedHireInput.adapterType, normalizedHireInput.adapterConfig, managedHireBinding, normalizedHireInput.defaultEnvironmentId, "none", true) : undefined;
       // Both native caller-runtime and explicit hires converge here, after the
-      // untrusted env guards. Board hires retain their existing lifecycle path.
+      // untrusted env guards. An agent actor's hire first inherits its privacy
+      // settings in the same transaction.
       const requestHire: typeof svcLifecycle.requestHire = req.actor.type === "agent"
-        ? async (targetCompanyId, data, options) => {
-          const agent = await withAccountingTransaction(db, targetCompanyId, async (tx, publications) => {
-            const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, data.adapterConfig ?? {});
-            if (adapterConfig !== data.adapterConfig) {
-              configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, data.defaultEnvironmentId));
-            }
-            return requestAgentHireInTransaction(tx, publications, targetCompanyId, { ...data, adapterConfig }, options);
-          });
-          scheduleAgentLifecycle(db, agent.id);
-          return agent;
-        }
+        ? (targetCompanyId, data, options) => hireAgentInTransaction(targetCompanyId, data, options, null, async (tx, hireData) => {
+          const adapterConfig = await applyHiringAgentPrivacyInheritance(tx, req, targetCompanyId, hireData.adapterConfig ?? {});
+          if (adapterConfig !== hireData.adapterConfig) {
+            configurationWarnings.push(...await checkAgentProtectedEnvironmentKeys(tx, adapterConfig, hireData.defaultEnvironmentId));
+          }
+          return { ...hireData, adapterConfig };
+        })
         : svcLifecycle.requestHire;
       // The instructions this hire is written with, composed (and size-checked) before its row exists.
       const newAgentBundle = await composeNewAgentInstructionsBundle(company, { role: normalizedHireInput.role ?? "general",
@@ -5267,11 +5298,9 @@ export function agentRoutes(
         );
       }
 
-      await applyDefaultAgentTaskAssignGrant(
-        companyId,
-        agent.id,
-        actor.actorType === "user" ? actor.actorId : null,
-      );
+      if (req.actor.type !== "agent" && !svcLifecycle.hiresGrantMembership) {
+        await applyDefaultAgentTaskAssignGrant(access, companyId, agent.id, actor.actorType === "user" ? actor.actorId : null);
+      }
 
       if (approval) {
         await logActivity(db, {
@@ -5506,11 +5535,9 @@ export function agentRoutes(
       trackAgentCreated(telemetryClient, { agentRole: agent.role, agentId: agent.id });
     }
 
-    await applyDefaultAgentTaskAssignGrant(
-      companyId,
-      agent.id,
-      req.actor.type === "board" ? (req.actor.userId ?? null) : null,
-    );
+    if (!svcLifecycle.hiresGrantMembership) {
+      await applyDefaultAgentTaskAssignGrant(access, companyId, agent.id, req.actor.type === "board" ? (req.actor.userId ?? null) : null);
+    }
     await builtInAgentService(db).ensureCompanyDefaultAgentGrants(companyId);
 
     res.status(201).json({ ...redactAgentRowForResponse(agent), ...(configurationWarnings.length ? { configurationWarnings } : {}) });
