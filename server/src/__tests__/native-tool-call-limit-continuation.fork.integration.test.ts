@@ -11,6 +11,9 @@ import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMe
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { firstPiCrashSession } from "../services/native-runtime/native-terminal-hold.js";
+import { materializeNativeResumeRefusedContinuation } from "../services/native-runtime/native-provider-capacity-retry.js";
+import { reconcileSafeNativeReplacements } from "../services/native-runtime/native-safe-replacement.js";
+import { ensureFreshContinuation } from "../services/fresh-continuation-fallback.js";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
 import { shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake } from "../services/heartbeat/queue.js";
@@ -384,7 +387,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   // Use the same release drain as heartbeat completion, not a hand-cleared execution lock.
-  async function release(runId: string) {
+  async function release(runId: string, suppressImmediateRecovery = true) {
     const prep = createHeartbeatRunPreparation(db);
     const state = createHeartbeatRunState(db);
     const unexpected = async (): Promise<never> => { throw new Error("Unexpected escalation on release"); };
@@ -400,7 +403,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
         shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
       recovery: { escalateStrandedAssignedIssue: unexpected, escalateStrandedRecoveryIssueInPlace: unexpected },
-    }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true });
+    }).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery });
   }
 
   it.each([0, 3])("delivers an answer after a capped external report with %i prior continuations", async priorContinuations => {
@@ -839,6 +842,61 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     await routes.heartbeat.drainActiveRunExecutions();
     expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === request)).toMatchObject([{ status: "succeeded" }]);
   });
+
+  it.each(["safe replacement", "materialize", "release", "provider reset", "automatic admission", "recorded delivery", "held work"])(
+    "no automatic successor of an unreserved cap through %s", async sink => {
+      const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(sink);
+      await release(runId);
+      if (cap) {
+        expect(await due()).toMatchObject({ outcome: "promoted" });
+        const cause = "native_provider_terminal_failed";
+        const legacy = sink === "release";
+        await db.update(issues).set({ executionRunId: legacy ? cap.id : null, checkoutRunId: legacy ? cap.id : null })
+          .where(eq(issues.id, issueId));
+        await db.update(heartbeatRuns).set({ status: "failed", startedAt: new Date(), finishedAt: new Date(), responsibleUserId: userId,
+          errorCode: legacy ? "process_lost" : cause, error: "Stopped before turn", resultJson: {},
+          ...(!legacy ? { runtimeMode: "native", nativeIssueId: issueId, nativePhase: "terminal_failure", driverKind: "pi_rpc" } : {}),
+          runnerProfileJson: { recoveryEventInventoryVersion: 1, nativeExecutionInput: { provider: { kind: "pi_rpc" }, workspace: { cwd: process.cwd() } } } })
+          .where(eq(heartbeatRuns.id, cap.id));
+        await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.runId, cap.id));
+        const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+        if (sink === "release") await release(cap.id, false);
+        if (sink === "materialize") await db.transaction(async tx => {
+          await tx.select().from(issues).where(eq(issues.id, issueId)).for("update");
+          expect.soft(await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as typeof db, companyId, issueId,
+            runId: cap.id, agentId: worker }, "session_state_incompatible")).toBeNull();
+        });
+        if (sink === "safe replacement") {
+          await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: cap.id, phase: "terminal_failure", failureCode: cause,
+            attempt: 1, failureDetail: { originalFailureCode: "native_provider_terminal_failed" } });
+          await reconcileSafeNativeReplacements(db, new Date());
+          await settleUnrecoverableExecutions(db, new Date());
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+        }
+        if (sink === "provider reset") expect.soft((await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+          observedRunId: cap.id, idempotencyKey: randomUUID(), initiatedBy: "provider_limit_reset" })).accepted).toBe(false);
+        if (sink === "automatic admission") await heartbeat.wakeup(worker, { source: "automation", triggerDetail: "system",
+          reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId },
+          contextSnapshot: { issueId, taskId: issueId, retryOfRunId: cap.id } });
+        if (sink === "recorded delivery") {
+          // Pending decision left by an older worker; delivery must revalidate its own source.
+          await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog", cause,
+            fingerprint: cap.id, status: "resolved", outcome: "restored", ownerType: "system", returnOwnerAgentId: worker,
+            nextAction: "Continue", evidence: { runId: cap.id, continuationDelivery: "pending",
+              executionReconciliation: { runId: cap.id, providerStopped: true, actionOutcome: "not_performed", outcomeEvidence: "Previous run ended" },
+              freshContinuation: { schema: "paperclip.fresh-continuation.v1", sourceRunId: cap.id, recordedAt: new Date().toISOString() } } });
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+          expect.soft((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId)))[0]!
+            .evidence.continuationDelivery).toBe("invalidated");
+        }
+        if (sink === "held work") expect.soft(await ensureFreshContinuation(db, { companyId, runId: cap.id, trigger: "held_recovery" }))
+          .toMatchObject({ kind: "person_owned" });
+      }
+      expect.soft((await runs()).filter(r => r.id !== runId && r.id !== cap?.id).map(r => r.status)).toEqual([]);
+      expect.soft((await wakes()).filter(w => w.runId !== cap?.id && w.runId !== runId).map(w => w.reason)).toEqual([]);
+      expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{
+        status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+    });
 
   it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
     const { worker, runId, issueId, routes, cap, due, runs } = await pendingCap(order);
