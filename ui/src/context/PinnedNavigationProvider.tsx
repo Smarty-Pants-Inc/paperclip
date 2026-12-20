@@ -5,11 +5,23 @@ import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { PinnedNavigationContext } from "@/hooks/usePinnedNavigation";
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
+import { retryTransientOnly } from "@/lib/query-client";
 import { queryKeys } from "@/lib/queryKeys";
 import { useCompany } from "./CompanyContext";
 
 const initialPages = ["new-task", "/issues", "/decisions"];
 const defaults = [...initialPages, "/apps"];
+
+function cachedPins(key: string): string[] | undefined {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    return Array.isArray(value) && value.every(pin => typeof pin === "string") ? [...new Set(value)] : undefined;
+  } catch { return undefined; }
+}
+
+function cachePins(key: string, pins: string[]) {
+  try { localStorage.setItem(key, JSON.stringify(pins)); } catch { /* Optional browser cache. */ }
+}
 
 function browserPins(userId: string, companyId: string) {
   try {
@@ -46,7 +58,14 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     queryKey,
     enabled,
     queryFn: () => loadPins(userId!, companyId!),
+    // Do not leave the main navigation blank during the transient-error backoff.
+    retry: retryTransientOnly(0),
+    placeholderData: () => enabled ? cachedPins(cacheKey) : undefined,
   });
+  const canPin = enabled && query.isSuccess && !query.isPlaceholderData;
+  useEffect(() => {
+    if (canPin && query.data && !client.isMutating({ mutationKey: queryKey })) cachePins(cacheKey, query.data);
+  }, [cacheKey, canPin, client, query.data, queryKey]);
   const mutation = useAccountBoundMutation({
     mutationKey: queryKey,
     // Do not let a slower earlier drag arrive after a newer edit.
@@ -55,7 +74,7 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     onSuccess: ({ pinnedNavigation }) => {
       if (client.isMutating({ mutationKey: queryKey }) !== 1 || !pinnedNavigation) return;
       client.setQueryData(queryKey, pinnedNavigation);
-      try { localStorage.setItem(cacheKey, JSON.stringify(pinnedNavigation)); } catch { /* Optional cross-tab cache. */ }
+      cachePins(cacheKey, pinnedNavigation);
     },
     onError: () => {
       if (client.isMutating({ mutationKey: queryKey }) === 1) void client.invalidateQueries({ queryKey });
@@ -74,9 +93,11 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
 
   return <PinnedNavigationContext.Provider value={{
     userId,
-    pins: enabled ? query.data : undefined,
-    read: () => client.getQueryData<string[]>(queryKey),
+    pins: !enabled ? undefined : query.isError ? defaults : query.data,
+    canPin,
+    read: () => canPin ? client.getQueryData<string[]>(queryKey) : undefined,
     save: pins => {
+      if (!canPin) return;
       void client.cancelQueries({ queryKey });
       client.setQueryData(queryKey, pins);
       mutation.mutate(pins);

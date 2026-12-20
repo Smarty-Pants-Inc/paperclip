@@ -5,6 +5,7 @@ export { projectPinKey } from "@/lib/navigation-pin-keys";
 export const PinnedNavigationContext = createContext<{
   userId: string | null;
   pins?: string[];
+  canPin: boolean;
   read: () => string[] | undefined;
   save: (pins: string[]) => void;
   error: string | null;
@@ -75,5 +76,5 @@ export function usePinnedNavigation(userId: string | null | undefined) {
     save(current.map(entry => visible.has(entry) ? ordered[index++] : entry));
   }
 
-  return { pins, keys, toggle, reorder, canPin: !!active || !!key, error: store ? store.error : failure?.key === key ? failure.message : null };
+  return { pins, keys, toggle, reorder, canPin: active?.canPin ?? !!key, error: store ? store.error : failure?.key === key ? failure.message : null };
 }
