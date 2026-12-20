@@ -248,6 +248,24 @@ describe("an ended native writer whose save was not recorded still gets a system
     expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(false);
   });
 
+  it("the orphan lease sweep records the save of a writer whose coordinator ended, and leaves its stored result as it is", async () => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const failed = await failBeforeProviderWork(f);
+    expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+    const recordBefore = await readRun(f);
+    const resultBefore = await storedResultText(f);
+
+    expect(await preserveOrphanedNativeWorkspace(db, f.lease)).toBe(true);
+
+    await expectSystemSave(f, "late");
+    await expectFilesKept(f);
+    await expectRecordKept(f, recordBefore, resultBefore);
+    // Retry after it records nothing more and still changes nothing.
+    await preserveTaskRemoteWorkspaceWriter(db, f.companyId, f.issueId);
+    expect(await holdsOf(f)).toHaveLength(1);
+    await expectRecordKept(f, recordBefore, resultBefore);
+  });
+
   it("Retry and a person's message record the save of a writer whose coordinator ended, and leave its stored result as it is", async () => {
     const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
     const failed = await failBeforeProviderWork(f);

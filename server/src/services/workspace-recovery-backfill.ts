@@ -2,7 +2,7 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { awaitingWorkspaceAdoption, terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-recovery-source.js";
-import { hasLateWorkspaceRestoreRetention, WORKSPACE_RESTORE_RETENTION_KEY, workspaceRestoreResult,
+import { hasLateWorkspaceRestoreRetention, LEGACY_WORKSPACE_RECOVERY_SCHEMA, WORKSPACE_RESTORE_RETENTION_KEY, workspaceRestoreResult,
   workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 
 /** Progress lives on each source, so restarts and additional servers neither
@@ -26,6 +26,12 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     select heartbeat_run_id from ${environmentLeases}
       where lease_policy = 'retain_on_failure' and heartbeat_run_id is not null
       and not (coalesce(metadata, '{}'::jsonb) ? 'systemRecoveryAdoption')
+    union
+    select run.id from ${issueRecoveryActions} action join ${heartbeatRuns} run
+      on run.company_id = action.company_id and run.id::text = action.evidence->>'runId'
+      where action.evidence->'workspaceRestoreRecovery'->>'schema' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
+      and jsonb_typeof(run.runner_profile_json->${WORKSPACE_RESTORE_RETENTION_KEY}::text) = 'object'
+      and not (run.runner_profile_json->${WORKSPACE_RESTORE_RETENTION_KEY}::text ? 'systemRecoveryAdoption')
   )`;
   const missing = await db.select({ run: heartbeatRuns, issue: issues }).from(heartbeatRuns).innerJoin(issues, and(
     eq(issues.companyId, heartbeatRuns.companyId),
@@ -82,10 +88,10 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     // A save recorded after the run's result was stored keeps its adoption beside its other facts, not in the result.
     if (hasLateWorkspaceRestoreRetention(current)) await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(
       ${heartbeatRuns.runnerProfileJson}, ${`{${WORKSPACE_RESTORE_RETENTION_KEY},systemRecoveryAdoption}`}::text[], ${JSON.stringify(adoption)}::jsonb, true)` })
-      .where(eq(heartbeatRuns.id, run.id));
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${JSON.stringify({ systemRecoveryAdoption: adoption })}::jsonb` })
-      .where(eq(heartbeatRuns.id, run.id));
+      .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
     if (retained.length) await tx.update(environmentLeases).set({
       metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ systemRecoveryAdoption: adoption })}::jsonb`,
     }).where(and(eq(environmentLeases.companyId, run.companyId), inArray(environmentLeases.id, retained.map(lease => lease.id))));

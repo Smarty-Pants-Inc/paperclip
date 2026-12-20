@@ -498,7 +498,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
       // Historical deadline failures can predate their preservation record.
       // Register the exact prepared source; this proves neither a stopped
       // executor nor permission to replay its work.
-      try { await preserveNativeFailedWorkspace(db, latest); }
+      try { await preserveNativeFailedWorkspace(db, latest, { keepRunResult: true }); }
       catch (error) { if (!(error instanceof NativeWorkspaceFinalizationBusyError)) throw error; }
     }
     const retrySources = !busy ? await taskRetryRunAncestry({ db, companyId: issue.companyId,

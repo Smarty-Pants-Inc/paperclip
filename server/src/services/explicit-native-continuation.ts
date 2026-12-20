@@ -702,7 +702,7 @@ export async function admitExplicitNativeContinuation(input: {
             ? "The cancelled run still needs verified cleanup. Your message is saved. Inspect the run and its environment for details."
             : "Waiting for the previous run to finish recovery. Your message will start automatically.");
     const preserved = hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)) ? null
-      : await preserveNativeFailedWorkspace(db, run);
+      : await preserveNativeFailedWorkspace(db, run, { keepRunResult: true });
     if (preserved && hasRequiredWorkspaceRecovery(workspaceRestoreResult(preserved))) return blocked("workspace_repair_required",
       "Paperclip is recovering saved work before continuing. Your message is saved.");
     const leases = await db.select()

@@ -354,8 +354,9 @@ export async function preserveOrphanedNativeWorkspace(db: Db, lease: Pick<typeof
       return Boolean(retained && hasRequiredWorkspaceRecovery(workspaceRestoreResult(retained)));
     }
     if (run.status !== "failed") return false;
+    // The sweep reaches a run whose result is already stored: its save leaves that result as it is.
     if (await pinFailedObservedWorkspace(db, run.companyId, run.id)) return true;
-    const retained = await preserveNativeFailedWorkspace(db, run);
+    const retained = await preserveNativeFailedWorkspace(db, run, { keepRunResult: true });
     return Boolean(retained && hasRequiredWorkspaceRecovery(workspaceRestoreResult(retained)));
   } catch (error) {
     if (error instanceof NativeWorkspaceFinalizationBusyError) return false;

@@ -48,7 +48,8 @@ export async function retireSupersededNativeRetry(db: Db, input: {
   const [retired] = await db.update(heartbeatRuns).set({ nativePhase: "terminal_failure",
     nativePhaseUpdatedAt: now, updatedAt: now,
   }).where(eq(heartbeatRuns.id, run.id)).returning();
-  const preserved = await preserveNativeFailedWorkspace(db, retired!);
+  // The retired run's result was stored when it failed: its save leaves that result as it is.
+  const preserved = await preserveNativeFailedWorkspace(db, retired!, { keepRunResult: true });
   if (!preserved || !hasRequiredWorkspaceRecovery(workspaceRestoreResult(preserved))) {
     throw new Error("superseded_native_retry_preservation_not_recorded");
   }

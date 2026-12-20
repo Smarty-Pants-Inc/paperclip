@@ -116,9 +116,16 @@ describe("workspace recovery after a hold closes", () => {
     expect(readSystemRecovery((await action(hold!.id)).evidence)?.state).toBe("complete");
     expect(await readFile(path.join(f.host, "saved.txt"), "utf8")).toBe("finished work\n");
     expect(await readFile(path.join(f.host, "newer.txt"), "utf8")).toBe("newer local work\n");
-    // Historical adoption reads the same facts and writes its own note beside them, never into the result.
+    // The run's detail shows the save beside its small stored result.
+    expect((await heartbeatService(db).getRun(f.runId))?.resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed",
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA } });
+    // Historical adoption finds the run through its hold, also when its sandbox lease is a stopped reusable one
+    // (no retention policy on the lease), and writes its note beside the facts, never into the result.
+    await db.update(environmentLeases).set({ leasePolicy: "reuse_by_environment" }).where(eq(environmentLeases.id, f.lease.id));
     await adoptHistoricalWorkspaceRecoveries(db);
     expect(await storedText()).toBe(before);
+    expect((await run(f.runId)).runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY])
+      .toMatchObject({ systemRecoveryAdoption: { policyVersion: 1, actionId: hold!.id } });
   });
 
   it("preserves a historical source created after the task finished", async () => {

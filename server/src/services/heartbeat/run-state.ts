@@ -436,11 +436,13 @@ function boundedRunDiagnosticText(field: "title" | "details", maxBytes: number) 
       || E'\\n[truncated for run retrieval; full text in run error/transcript]' end`;
 }
 
+// A save recorded after the result was stored is read with it, whatever the result's size.
 const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
   case
-    when ${heartbeatRuns.resultJson} is null then null
+    when ${workspaceRestoreResultSql()} is null then null
     when pg_column_size(${heartbeatRuns.resultJson}) <= ${HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES}
-      then ${heartbeatRuns.resultJson}
+      or ${heartbeatRuns.resultJson} is null
+      then ${workspaceRestoreResultSql()}
     else jsonb_strip_nulls(
       jsonb_build_object(
         'summary', left(${heartbeatRuns.resultJson} ->> 'summary', ${HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS}),
