@@ -47,16 +47,17 @@ describe("Google Antigravity account refusal at session.open", () => {
     return { agentId, issueId };
   }
 
-  const refusalError = (code: string, text: string) => {
+  // An older Runner reports an untyped providerFailure beside its structured
+  // rejection code; the classifier must follow the code.
+  const untypedFailure = (code: string, text: string) => ({ schema: "paperclip.provider-failure.v1", provider: "antigravity",
+    phase: "startup", category: "unknown", message: `${code}: ${text}`, retryability: "unknown" });
+  const refusalError = (code: string, text: string, options: { retryable?: boolean; providerFailure?: boolean } = {}) => {
     const message = `${code}: ${text}`;
-    // The base Runner sidecar reports an untyped providerFailure beside its
-    // structured rejection code; the classifier must follow the code.
-    const providerFailure = { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
-      category: "unknown", message, retryability: "unknown" };
+    const providerFailure = options.providerFailure === false ? undefined : untypedFailure(code, text);
     const commandResult = { commandId: "command_prp_00000002", commandType: "session.open", controllerSeq: 2,
       result: { code: "command_execution_failed",
-        message: `failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=false, classification=${code === "AGY_CREDITS_NOT_OFF" ? "agy_credits_not_off" : "agy_sign_in_required"})`,
-        providerFailure, sidecarRejection: { command: "session.open", code, message } }, status: "failed" };
+        message: `failed to start ACPX provider: ACPX sidecar command session.open was rejected (retryable=${options.retryable === true}, classification=${code.toLowerCase()})`,
+        ...(providerFailure ? { providerFailure } : {}), sidecarRejection: { command: "session.open", code, message } }, status: "failed" };
     const reported = { ...commandResult, result: { code: "command_execution_failed", message: "Provider request failed" } };
     return Object.defineProperty(new Error(`PRP command session.open failed: ${JSON.stringify(reported)}`),
       "runnerCommandResult", { value: commandResult, enumerable: false });
@@ -148,6 +149,23 @@ describe("Google Antigravity account refusal at session.open", () => {
     });
     expect(run.error).toMatch(reason);
     expect(run.error).not.toContain("PRP command session.open");
+    // The typed failure is stored as the run's providerFailure, and the failure
+    // the Runner sent is kept beside it as received, on the run and on the
+    // terminal attempt's record.
+    const received = untypedFailure(code, text);
+    expect((run.resultJson as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
+    expect((result.coordinator?.failureDetail as Record<string, unknown> | null)?.receivedProviderFailure).toEqual(received);
+  }, 120_000);
+
+  it("still retries a sign-in status check that ended without an answer", async () => {
+    const { issueId } = await newAgentAndIssue("status-unknown");
+    const result = await runToRest(issueId, () => refusalError("AGY_SIGN_IN_STATUS_UNKNOWN",
+      "Could not confirm the Antigravity sign-in on this host.", { retryable: true, providerFailure: false }));
+    const history = (result.coordinator?.recoveryHistory ?? []) as Array<{ disposition?: string }>;
+    expect(result.opens).toBeGreaterThan(1);
+    expect(history.filter(entry => entry.disposition === "retryable_failure").length).toBeGreaterThanOrEqual(1);
+    expect(result.runs[0]!.errorCode).not.toBe("native_provider_startup_rejected");
+    expect(JSON.stringify(result.runs[0]!.resultJson ?? {})).not.toContain("AGY_SIGN_IN_REQUIRED");
   }, 120_000);
 
   it("still retries a spawn timeout that is not an account refusal", async () => {

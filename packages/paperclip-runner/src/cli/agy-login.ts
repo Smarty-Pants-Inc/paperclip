@@ -68,8 +68,10 @@ async function runAgyLogin(agy: InstalledAgy, action: string) {
       await accountCommand(agy, "status");
       signedIn = true;
     } catch (error) {
-      if ((error as { code?: string }).code !== "AGY_SIGN_IN_REQUIRED") throw error;
-      signedIn = false;
+      const code = (error as { code?: string }).code;
+      // A status check without a definite answer leaves the sign-in unknown, as the session-bus case does.
+      if (code !== "AGY_SIGN_IN_REQUIRED" && code !== "AGY_SIGN_IN_STATUS_UNKNOWN") throw error;
+      signedIn = code === "AGY_SIGN_IN_REQUIRED" ? false : null;
     }
   }
   const creditsOff = await assertAgyCreditsOff(agy.home).then(() => true, () => false);

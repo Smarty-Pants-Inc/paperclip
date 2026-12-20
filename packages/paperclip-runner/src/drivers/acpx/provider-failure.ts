@@ -243,6 +243,16 @@ export function antigravityAccountRefusalCode(error: unknown, depth = 0): string
  */
 export function acpxProviderFailure(error: unknown, agent: string, phase: ProviderFailure["phase"],
   environment: NodeJS.ProcessEnv = {}, ownMessage = false, sessionFailure?: AcpxTerminalSessionFailure): ProviderFailure | null {
+  // A deterministic Antigravity account refusal is typed by its closed code alone, before any message is read: the
+  // sidecar's session.open answer passes the bare refusal, which has no ACP error and no own message here.
+  if (agent === "antigravity") {
+    const refusalCode = antigravityAccountRefusalCode(error);
+    const refusal = refusalCode ? ACCOUNT_REFUSAL_DETAILS.get(refusalCode) : undefined;
+    if (refusal && refusalCode) {
+      return createProviderFailure({ provider: "antigravity", phase, message: refusal.message,
+        providerCode: refusalCode, category: refusal.category, environment });
+    }
+  }
   const acp = acpError(error);
   const data = record(acp?.data);
   const detail = record(data.error);
@@ -270,14 +280,6 @@ export function acpxProviderFailure(error: unknown, agent: string, phase: Provid
       category: structured.kind === "connection" ? "unknown" : structured.kind,
       retryAt: structured.retryAfterSeconds === undefined ? undefined : new Date(Date.now() + structured.retryAfterSeconds * 1000).toISOString(),
       environment });
-  }
-  if (agent === "antigravity") {
-    const refusalCode = antigravityAccountRefusalCode(error);
-    const refusal = refusalCode ? ACCOUNT_REFUSAL_DETAILS.get(refusalCode) : undefined;
-    if (refusal && refusalCode) {
-      return createProviderFailure({ provider: "antigravity", phase, message: refusal.message,
-        providerCode: refusalCode, category: refusal.category, environment });
-    }
   }
   const code = detail.type ?? detail.code ?? data.errorType ?? data.errorKind;
   const category = (typeof code === "string" ? CATEGORIES.get(code) : undefined)

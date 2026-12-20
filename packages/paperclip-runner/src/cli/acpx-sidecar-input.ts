@@ -142,6 +142,8 @@ const STABLE_ACPX_SIDECAR_CODES = new Set([
   "AGY_VERSION_UNAVAILABLE",
   "AGY_VERSION_UNSUPPORTED",
   "AGY_SIGN_IN_REQUIRED",
+  // The sign-in check ended without a definite answer (a timeout, say): retryable, not a sign-in refusal.
+  "AGY_SIGN_IN_STATUS_UNKNOWN",
   "AGY_CREDITS_NOT_OFF",
   // Typed /swarm refusals: the swarm route's own closed codes (antigravity-swarm-guard.ts).
   "ANTIGRAVITY_SWARM_UNAVAILABLE",
