@@ -621,6 +621,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     {
       context: RuntimeContext;
       discordGatewayOwned: boolean;
+      endpointRuntime?: ChatEndpointRuntime;
       promise: Promise<ChatEndpointRuntime>;
       version: string;
     }
@@ -693,6 +694,10 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     return runtimeLocalEpochs.get(endpointId) ?? 0;
   }
 
+  function currentRuntimeForInternal(endpointId: string): ChatEndpointRuntime | null {
+    return runtime.get(endpointId) ?? runtimeInitializations.get(endpointId)?.endpointRuntime ?? null;
+  }
+
   function runtimeContextForRecord(
     record: Pick<NonNullable<Awaited<ReturnType<typeof endpointRecord>>>, "endpoint" | "credentialSecretRefs">,
   ): RuntimeContext {
@@ -715,7 +720,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       expectedContext &&
       !matchesExpectedRuntimeContext(
         {
-          endpointRuntime: runtime.get(endpointId),
+          endpointRuntime: currentRuntimeForInternal(endpointId),
           version: runtimeVersions.get(endpointId),
           ownershipContext: discordGatewayOwnerships.get(endpointId)?.context,
         },
@@ -724,7 +729,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     ) {
       return false;
     }
-    discardPhotonInboundMessages(liveInboundMessages, () => runtime.get(endpointId));
+    discardPhotonInboundMessages(liveInboundMessages, () => currentRuntimeForInternal(endpointId));
     runtimeLocalEpochs.set(endpointId, localRuntimeEpoch(endpointId) + 1);
     runtimeVersions.delete(endpointId);
     const discordOwnership = discordGatewayOwnerships.get(endpointId);
@@ -951,7 +956,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       runtimeGeneration(record.endpoint.setup) === context.generation &&
       credentialFingerprint(record.credentialSecretRefs) ===
         context.credentialFingerprint &&
-      runtime.get(endpointId) === context.endpointRuntime &&
+      (context.endpointRuntime !== undefined && runtimeIsCurrent(endpointId, context.endpointRuntime)) &&
       (!isLeasedChatEndpoint(record.endpoint) || externalPhoton ||
         discordGatewayRuntimeIsCurrent(endpointId, context))
       ? record
@@ -1019,7 +1024,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     broker: photonConnector,
     withReceiverLease: (record, work) => withReceiverLease(record.endpoint, runtimeContextForRecord(record), ownership => work({ token: ownership.token })),
     endpointRecord, runtimeFor, context: instance => runtimeContexts.get(instance),
-    ownership: id => discordGatewayOwnerships.get(id), currentRuntime: id => runtime.get(id),
+    ownership: id => discordGatewayOwnerships.get(id), currentRuntime: id => currentRuntimeForInternal(id),
     runtimeQuiescent: id => !shuttingDown && !runtimeInitializations.has(id) && !runtime.hasUnsettledLifecycle(),
     release: ownership => stopDiscordGatewayOwnership(ownership, { removeRuntime: false, notifyStopped: false }),
     removeRuntime: async id => { runtimeVersions.delete(id); return runtime.removeEndpoint(id); },
@@ -1080,6 +1085,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const instance = runtime.get(endpointId);
       if (instance) await reconcileDiscordRuntime(endpointId, instance);
     }), () => !shuttingDown && canRun());
+  }
+
+  function runtimeIsCurrent(endpointId: string, instance: object): boolean {
+    return typeof runtime.isCurrentEndpoint === "function"
+      ? runtime.isCurrentEndpoint(endpointId, instance)
+      : runtime.get(endpointId) === instance;
+  }
+
+  function publishRuntime(endpointId: string, instance: object): boolean {
+    return typeof runtime.publishEndpoint === "function"
+      ? runtime.publishEndpoint(endpointId, instance)
+      : true;
   }
 
   async function runtimeFor(
@@ -1170,6 +1187,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const initialization: {
         context: RuntimeContext;
         discordGatewayOwned: boolean;
+        endpointRuntime?: ChatEndpointRuntime;
         promise: Promise<ChatEndpointRuntime>;
         version: string;
       } = {
@@ -1327,7 +1345,8 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
                   ? (event) => handleSlashCommand(event, context)
                   : undefined,
             },
-          });
+          }, { deferred: true });
+          initialization.endpointRuntime = instance;
           if (photonAllocation) photonExternalRuntimeOwner.attachLocalRuntime(photonAllocation.resourceId, instance);
           if (photonSenderAllocation) photonExternalRuntimeOwner.attachSenderRuntime(photonSenderAllocation.resourceId, instance);
           context.endpointRuntime = instance;
@@ -1337,7 +1356,15 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
           }
           await instance.initialize();
           const latest = await endpointRecord(endpoint.id);
-          const stillRegistered = runtime.get(endpoint.id) === instance;
+          if (
+            discordOwnership &&
+            (discordGatewayOwnerships.get(endpoint.id) !== discordOwnership ||
+              discordOwnership.stopping ||
+              discordOwnership.expiresAt.getTime() <= Date.now())
+          ) {
+            throw discordGatewayNotOwnedError();
+          }
+          const stillRegistered = runtimeIsCurrent(endpoint.id, instance);
           const stillCurrent =
             latest !== null &&
             (latest.endpoint.status === record.endpoint.status || record.endpoint.provider === "imessage-photon" && photonRuntimeStatusMayAdvance(record.endpoint, latest.endpoint)) &&
@@ -1354,18 +1381,18 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
               },
             );
           }
-          if (
-            discordOwnership &&
-            (discordGatewayOwnerships.get(endpoint.id) !== discordOwnership ||
-              discordOwnership.stopping ||
-              discordOwnership.expiresAt.getTime() <= Date.now())
-          ) {
-            throw discordGatewayNotOwnedError();
+          if (!publishRuntime(endpoint.id, instance)) {
+            throw conflict(
+              "Chat endpoint runtime changed while it was initializing",
+              {
+                code: "chat_endpoint_runtime_superseded",
+              },
+            );
           }
           runtimeVersions.set(endpoint.id, context.version);
           return instance;
         } catch (error) {
-          if (instance && runtime.get(endpoint.id) === instance) {
+          if (instance && runtimeIsCurrent(endpoint.id, instance)) {
             await runtime.removeEndpoint(endpoint.id).catch(() => undefined);
             runtimeVersions.delete(endpoint.id);
           } else if (!runtime.get(endpoint.id)) {
