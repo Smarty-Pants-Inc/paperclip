@@ -15,6 +15,7 @@ import { RUNNER_PROBE_INTERRUPTED_CODE } from "./native-runtime/setup-probe-fail
 import { logger } from "../middleware/logger.js";
 import { agentInstanceSecretService } from "./agent-instance-secrets.js";
 import { AGENT_LIFECYCLE_STOP_REASON, COMPANY_ARCHIVED_STOP_REASON } from "./governance-pause-stop.js";
+import { manualOnly, manualPauseKeepsComment } from "./pause-turn-before-cancel.js";
 
 const INTERRUPTED_TESTS_BEFORE_NOTICE = 3;
 
@@ -107,8 +108,13 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
             'holds', ${JSON.stringify(cause?.holds ?? agent.lifecycleHolds ?? [])}::jsonb,
             'companyPauseReason', ${cause ? sql`${cause.companyPauseReason}::text`
               : sql`(select ${companies.pauseReason} from ${companies} where ${companies.id} = ${agent.companyId})`}))`;
+          // A retained run must stay eligible for a later Stop's actual cause. In particular,
+          // Raise budget needs to distinguish a budget cancellation from a manual pause.
+          const stamp = manualOnly(agent)
+            ? sql`case when ${manualPauseKeepsComment} then '{"manualPauseKept":true}'::jsonb else ${pauseStop} end`
+            : pauseStop;
           await db.update(heartbeatRuns).set({
-            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${pauseStop}`,
+            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${stamp}`,
           }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
             or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), pendingFailedNativeRetryCancellationCondition()),
             sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop')`));

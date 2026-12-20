@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, environmentLeases, heartbeatRunEvents, heartbeatRuns, nativeRunFinalizations, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
 import { AGENT_LIFECYCLE_STOP_REASON, AGENT_PAUSE_STOP_REASON } from "./governance-pause-stop.js";
 import { nativeReviewRepairIntentSql, notifyDeferredExecutionWork } from "./deferred-execution-notifications.js";
@@ -272,10 +272,10 @@ function stopsForOrdinaryCompanyPause(agent: PausingAgent, stop: StopInvocationO
     && cause.companyPauseReason == null && (agent.lifecycleHolds ?? []).every(hold => hold === "company_paused");
 }
 
-function manualOnly(agent: PausingAgent) {
+export function manualOnly(agent: Pick<PausingAgent, "lifecycleOperation"> & { lifecycleHolds?: readonly string[] }) {
   const cause = agent.lifecycleOperation?.pauseCause;
   return cause?.holds.length === 1 && cause.holds[0] === "manual" && cause.companyPauseReason === null &&
-    agent.lifecycleHolds.every(hold => hold === "manual");
+    (agent.lifecycleHolds ?? []).every(hold => hold === "manual");
 }
 
 /** Queued and never started: no start, controller, process or execution stage. */
@@ -283,6 +283,29 @@ function neverStarted(run: QueuedRun) {
   return run.status === "queued" && !run.startedAt && !run.controllerBootId && !run.controllerLeaseExpiresAt
     && run.processPid == null && !run.executionStage;
 }
+
+/** The lifecycle stamp and the cancellation pass must agree: a kept comment is not
+ * work stopped by this pause. Older promotions can prove the same link from the
+ * stopped run's provider handback instead of the promotion's predecessor id. */
+export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
+  and heartbeat_runs.started_at is null and heartbeat_runs.controller_boot_id is null
+  and heartbeat_runs.controller_lease_expires_at is null and heartbeat_runs.process_pid is null
+  and heartbeat_runs.execution_stage is null
+  and not exists (select 1 from environment_leases l where l.heartbeat_run_id = heartbeat_runs.id)
+  and exists (select 1 from agent_wakeup_requests w
+    join issues task on task.company_id = w.company_id and task.execution_run_id = w.run_id and task.assignee_agent_id = w.agent_id
+    join issue_comments message on message.company_id = task.company_id and message.issue_id = task.id
+    join heartbeat_runs prior on prior.company_id = task.company_id and prior.native_issue_id = task.id and prior.agent_id = w.agent_id
+    where w.company_id = heartbeat_runs.company_id and w.agent_id = heartbeat_runs.agent_id
+      and w.run_id = heartbeat_runs.id and w.id = heartbeat_runs.wakeup_request_id
+      and w.status = 'queued' and w.reason = 'issue_execution_promoted' and w.requested_by_actor_type = 'user'
+      and task.hidden_at is null and task.status not in ('done', 'cancelled')
+      and message.id::text = heartbeat_runs.context_snapshot->>'wakeCommentId'
+      and message.author_type = 'user' and message.author_user_id = w.requested_by_actor_id and message.deleted_at is null
+      and prior.result_json#>>'{personStop,requestedAt}' is not null
+      and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
+      and (prior.id::text = w.payload->>'promotedAfterPersonStopRunId'
+        or prior.result_json->'personStopReadmitted'->>(message.id::text) = w.id::text))`;
 
 /**
  * An ordinary company pause keeps unstarted runs. A manual pause keeps only another person's promoted
@@ -303,28 +326,10 @@ async function queuedRunsKeptForPause(db: Db, runs: QueuedRun[], stop: StopInvoc
       (direct || (agent.lifecycleOperation?.id && stop.trigger === `lifecycle:${agent.lifecycleOperation.id}`));
   }).map(agent => agent.id));
   const check = candidates.filter(run => manual.has(run.agentId));
-  // Preserve the exact promoted run, not any later wake of this agent. Older promotions can
-  // prove the same link from the original run's provider handback receipt.
   const promoted = check.length ? await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-    .innerJoin(agentWakeupRequests, and(eq(agentWakeupRequests.id, heartbeatRuns.wakeupRequestId),
-      eq(agentWakeupRequests.runId, heartbeatRuns.id), eq(agentWakeupRequests.companyId, heartbeatRuns.companyId),
-      eq(agentWakeupRequests.agentId, heartbeatRuns.agentId)))
-    .innerJoin(issues, and(eq(issues.executionRunId, heartbeatRuns.id), eq(issues.companyId, heartbeatRuns.companyId),
-      eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
-    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), eq(heartbeatRuns.status, "queued"),
-      eq(agentWakeupRequests.reason, "issue_execution_promoted"), eq(agentWakeupRequests.requestedByActorType, "user"),
-      eq(agentWakeupRequests.status, "queued"), isNull(issues.hiddenAt), sql`${issues.status} not in ('done', 'cancelled')`,
-      sql`exists (select 1 from issue_comments message join heartbeat_runs prior
-          on prior.company_id = message.company_id and prior.native_issue_id = message.issue_id
-        where message.company_id = ${issues.companyId} and message.issue_id = ${issues.id}
-          and message.id::text = ${heartbeatRuns.contextSnapshot}->>'wakeCommentId'
-          and message.author_type = 'user' and message.author_user_id = ${agentWakeupRequests.requestedByActorId}
-          and message.deleted_at is null and prior.agent_id = ${heartbeatRuns.agentId}
-          and prior.result_json#>>'{personStop,requestedAt}' is not null
-          and prior.result_json#>>'{personStop,userId}' <> message.author_user_id
-          and (prior.id::text = ${agentWakeupRequests.payload}->>'promotedAfterPersonStopRunId'
-            or prior.result_json->'personStopReadmitted'->>(message.id::text) = ${agentWakeupRequests.id}::text))`)) : [];
+    .where(and(inArray(heartbeatRuns.id, check.map(run => run.id)), manualPauseKeepsComment)) : [];
   const held = new Set(promoted.map(run => run.id));
+  if (!stopping.size) return held; // The manual predicate already checked for a lease.
   const kept = candidates.filter(run => stopping.has(run.agentId) || held.has(run.id));
   if (!kept.length) return new Set();
   const leased = new Set((await db.select({ runId: environmentLeases.heartbeatRunId }).from(environmentLeases)
