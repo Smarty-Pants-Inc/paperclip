@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { beforeAll, describe, vi } from "vitest";
 import { agents, createDb, environments, issues } from "@paperclipai/db";
-import { buildSshEnvLabFixtureConfig, shellQuote, startSshEnvLabFixture, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
+import { buildSshEnvLabFixtureConfig, runSshCommand, shellQuote, startSshEnvLabFixture, stopSshEnvLabFixture } from "@paperclipai/adapter-utils/ssh";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { collectEnvironmentSecretRefs, normalizeEnvironmentConfigForPersistence } from "../services/environment-config.js";
 import { secretService } from "../services/secrets.js";
@@ -42,7 +42,8 @@ async function startHost(root: string) {
 // test-budget:allow-standalone-db: the API and controller are separate processes sharing real leases.
 describe("a person stops a native writer on SSH", () => {
   beforeAll(prepareMaintenanceRuntime, 150_000);
-  maintenanceTest("saves the files once and runs the next comment without replaying the stopped turn", async ({ databaseUrl, expect }) => {
+  for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history"] as const)
+  maintenanceTest(`Stop then a new comment: ${scenario}`, async ({ databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
     const { home: root, cleanup } = createIsolatedTestHome();
     const db = createDb(databaseUrl, { maxConnections: 3 });
@@ -60,7 +61,7 @@ describe("a person stops a native writer on SSH", () => {
       from heartbeat_runs r left join environment_leases l on l.heartbeat_run_id = r.id
       where r.agent_id = ${agentId} and r.issue_id = ${issueId} order by r.created_at`;
     const stop = (id: string) => api!.api("POST", `/heartbeat-runs/${id}/cancel`, {});
-    const comment = (body: string) => api!.api("POST", `/issues/${issueId}/comments`, { body });
+    const comment = (body: string) => api!.api<{ id: string }>("POST", `/issues/${issueId}/comments`, { body });
     const storage = createMaintenanceS3Boundary();
     try {
       host = await startHost(root);
@@ -106,10 +107,73 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           expect(first!.cwd.startsWith(`${root}/`)).toBe(true);
           const note = randomUUID();
           await writeFile(join(first!.cwd, "note.txt"), note);
+          if (scenario === "detached child") {
+            // A tool which will keep writing independently of the Runner, until the test releases it.
+            const child = `const fs=require('node:fs'); const fd=fs.openSync('extra','a');
+              const end=Date.now()+90000; setInterval(()=>{if(Date.now()>end||!fs.existsSync('write'))process.exit();
+              fs.writeSync(fd,'x')},100);`;
+            await writeFile(join(first!.cwd, "write"), "");
+            const launch = `require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(child)}],
+              {detached:true,stdio:'ignore'}).unref()`;
+            await runSshCommand(config, `cd ${shellQuote(first!.cwd)} && node -e ${shellQuote(launch)}`);
+            await expect.poll(() => existsSync(join(first!.cwd, "extra"))).toBe(true);
+          }
+          if (scenario === "lost lease" || scenario === "lost owner") {
+            // Cross the fence after the upload but before publication, not at admission.
+            await db.$client.unsafe(`create function change_owner() returns trigger language plpgsql as $$ begin
+              ${scenario === "lost lease" ? `update environment_leases set expires_at=now() where heartbeat_run_id=new.source_run_id;`
+                : `update heartbeat_runs set runner_profile_json=jsonb_set(runner_profile_json,
+                  '{nativeWorkspaceFinalizationOwner,token}', '"changed"') where id=new.source_run_id;`}
+              return new; end $$;
+              create trigger change_owner after update of status on execution_workspace_snapshots
+                for each row when (new.status='uploaded') execute function change_owner()`);
+          }
+          if (scenario === "unverified history" || scenario === "repair refused") {
+            // No receipt exists for this identity: never infer a history seal from a suspended Runner.
+            await db.$client`update heartbeat_runs set driver_kind='pi_rpc' where id=${first!.id}`;
+          }
+          if (scenario === "repair refused") {
+            await db.$client.unsafe(`create function refuse_repair() returns trigger language plpgsql as $$ begin
+              raise exception 'fixture repair write refused'; end $$;
+              create trigger refuse_repair before insert on issue_recovery_actions for each row
+                when (new.evidence ? 'sshWorkspaceRepair') execute function refuse_repair()`);
+          }
+          if (scenario === "unreachable") {
+            // Refuse new SSH connections without removing the workspace or the running transport.
+            await writeFile(host!.authorizedKeysPath, "");
+          }
           await stop(first!.id);
+          if (scenario === "repair refused") {
+            await expect.poll(async () => [...await db.$client`select status, released_at is null as pending,
+              metadata#>>'{releaseDeferral,reason}' as reason from environment_leases where heartbeat_run_id=${first!.id}`],
+              { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
+            expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
+            return;
+          }
           await expect.poll(runs, { timeout: 45_000 }).toMatchObject([{ status: "cancelled", lease: "expired" }]);
           await stop(first!.id);
-          await comment("Read the note.");
+          const followUp = await comment("Read the note.");
+          if (scenario !== "quiet") {
+            const repair = await db.$client`select owner_type, next_action, evidence#>>'{sshWorkspaceRepair,reason}' as reason
+              from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`;
+            expect([...repair]).toMatchObject([{ owner_type: "board", next_action: expect.stringContaining("Your next message will wait") }]);
+            if (scenario === "unverified history") expect(repair[0]!.next_action).toContain("Pi conversation seal not verified");
+            const view = await api.api<{ executionBlocker?: { nextAction?: string } }>("GET", `/issues/${issueId}`);
+            expect(view.executionBlocker?.nextAction).toContain("Your next message will wait");
+            await expect.poll(async () => [...await db.$client`select status,run_id from agent_wakeup_requests where agent_id=${agentId}
+              and payload->>'commentId'=${followUp.id}`], { timeout: 5_000 }).toEqual([{ status: "deferred_issue_execution", run_id: null }]);
+            expect(await runs()).toMatchObject([{ id: first!.id, status: "cancelled", workspace: "prepared" }]);
+            expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
+            const [authority] = await db.$client`select metadata#>>'{remoteWorkspace,writerRunId}' as writer,
+              metadata#>>'{remoteWorkspace,dirty}' as dirty from execution_workspaces where source_issue_id=${issueId}`;
+            expect(authority).toEqual({ writer: first!.id, dirty: "true" });
+            if (scenario === "lost lease" || scenario === "lost owner") {
+              const uploads = await db.$client`select status from execution_workspace_snapshots where source_run_id=${first!.id}
+                and parent_snapshot_id is not null`;
+              expect([...uploads]).toEqual([{ status: "uploaded" }]);
+            }
+            return;
+          }
           await expect.poll(runs, { timeout: 30_000 }).toMatchObject([
             { id: first!.id, status: "cancelled", workspace: "saved" }, { accepted: true },
           ]);
