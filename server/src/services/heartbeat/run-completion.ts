@@ -1103,6 +1103,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       keepIdleOnFailure:
         outcome === "failed" &&
         (autoRetryScheduled ||
+          finalizedRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ||
+          runErrorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ||
           (finalizedRun
             ? readHeartbeatRunErrorFamily(finalizedRun) === "provider_quota"
             : runErrorCode === "provider_quota") ||
@@ -2018,6 +2020,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
+        failedRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE ||
         Boolean(nonRetryablePreflightFailureCode(err)) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
@@ -2722,7 +2725,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // Keep the failed run and its safe provider refusal authoritative,
         // but return the agent to idle so clients do not also announce a
         // misleading agent-wide error for the same rejected chat turn.
-        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled,
+        // A sandbox provider refusal never makes the agent itself unhealthy.
+        keepIdleOnFailure: Boolean(nonRetryablePreflightCode) || controllerLeaseLost || setupRetryScheduled
+          || setupFailureErrorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
       }).catch(() => undefined);
     }
     } finally {

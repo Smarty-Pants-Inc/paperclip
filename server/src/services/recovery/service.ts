@@ -786,6 +786,13 @@ function isPreDispatchEnvironmentProviderFailure(latestRun: LatestIssueRun) {
   return recovery.kind === "bootstrap" && recovery.providerWorkStarted === false;
 }
 
+/** A sandbox provider HTTP 429 is transient environment backoff, never a task block. */
+function isEnvironmentProviderRateLimitFailure(latestRun: LatestIssueRun) {
+  if (latestRun?.errorCode !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
+  const failure = parseObject(parseObject(latestRun.resultJson).providerFailure);
+  return failure.category === "rate_limit" || failure.httpStatus === 429;
+}
+
 function resolveStrandedRecoveryCause(
   latestRun: LatestIssueRun,
   explicitCause?: StrandedRecoveryCause,
@@ -4799,6 +4806,7 @@ export function recoveryService(
   ) {
     // Bind implicit settings and policy reads to the held connection as well.
     const transactionIssuesSvc = issueService(tx as unknown as Db);
+    if (isEnvironmentProviderRateLimitFailure(input.latestRun)) return null;
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
         issue: input.issue,

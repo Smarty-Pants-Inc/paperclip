@@ -1,11 +1,12 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, gte, inArray, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { connectionGrants, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { infrastructureRetryDelayMs, PROVIDER_LIMIT_DEFAULT_COOLDOWN_MS } from "../system-recovery-state.js";
 import { isProviderQuotaActionRequired, parseProviderQuotaClockReset } from "../provider-quota-reset.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
+import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
 
 /** Categories that report an exhausted account or request allowance. */
 const PROVIDER_LIMIT_CATEGORIES = ["rate_limit", "quota_exhausted"];
@@ -17,9 +18,15 @@ const LIMIT_EVIDENCE_ROWS = 20;
 
 type ProviderLimitEvidence = { resetAt: number; resetReported: boolean; category: string; sourceRunId: string | null; grantId?: string | null };
 
-function limitEvidence(failure: ProviderFailure | null, observedAt: Date, sourceRunId: string | null): ProviderLimitEvidence | null {
+function limitEvidence(
+  failure: ProviderFailure | null,
+  observedAt: Date,
+  sourceRunId: string | null,
+  errorCode?: string | null,
+): ProviderLimitEvidence | null {
+  if (errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return null;
   if (!failure || !PROVIDER_LIMIT_CATEGORIES.includes(failure.category)) return null;
-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, observedAt)) return null;
+  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure }, errorCode }, observedAt)) return null;
   const retryAt = failure.retryAt ? Date.parse(failure.retryAt) : Number.NaN;
   if (Number.isFinite(retryAt)) return { resetAt: retryAt, resetReported: true, category: failure.category, sourceRunId };
   // ACP harnesses report the reset only in the provider's own wording.
@@ -124,6 +131,7 @@ export async function agentHasProviderLimitEvidence(db: Db, input: {
     eq(heartbeatRuns.companyId, input.companyId),
     eq(heartbeatRuns.agentId, input.agentId),
     gte(heartbeatRuns.startedAt, new Date(input.now.getTime() - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+    or(isNull(heartbeatRuns.errorCode), ne(heartbeatRuns.errorCode, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE)),
     ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
     or(
       inArray(heartbeatRuns.errorCode, PROVIDER_LIMIT_ERROR_CODES),
@@ -157,15 +165,17 @@ export async function agentProviderLimitCooldown(db: Db, input: {
   /** Excluded from the evidence; the caller supplies its own failure. */
   runId?: string;
   failure?: ProviderFailure | null;
+  /** The run error this failure belongs to; environment refusals never count. */
+  errorCode?: string | null;
   /** The credential being checked. The caller's failure was reported on it. */
   credential: ProviderLimitCredential;
   /** The quota scope being checked (see PROVIDER_QUOTA_SCOPE_CONTEXT_KEY); null or absent is the default quota. */
   quotaScope?: string | null;
   now: Date;
 }): Promise<AgentProviderLimitCooldown | null> {
-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now)) return null;
+  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure }, errorCode: input.errorCode }, input.now)) return null;
   const now = input.now.getTime();
-  let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null);
+  let latest = limitEvidence(input.failure ?? null, input.now, input.runId ?? null, input.errorCode);
   const rows = await db
     .select({
       id: heartbeatRuns.id,
@@ -181,6 +191,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       eq(heartbeatRuns.companyId, input.companyId),
       eq(heartbeatRuns.agentId, input.agentId),
       gte(heartbeatRuns.startedAt, new Date(now - NATIVE_PROVIDER_LIMIT_WINDOW_MS)),
+      or(isNull(heartbeatRuns.errorCode), ne(heartbeatRuns.errorCode, ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE)),
       ...(input.runId ? [ne(heartbeatRuns.id, input.runId)] : []),
       ...credentialEvidenceFilter(input.credential),
       // Another quota's limits, and its successes, say nothing about this one.
@@ -223,8 +234,8 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     if (enabledAt !== undefined && row.observedAt.getTime() < enabledAt) break;
     const failure = readProviderFailure(row.providerFailure);
     // A newer billing refusal supersedes an older estimate or reported reset.
-    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure } }, row.observedAt)) break;
-    let recorded = limitEvidence(failure, row.observedAt, row.id);
+    if (isProviderQuotaActionRequired({ resultJson: { providerFailure: failure }, errorCode: row.errorCode }, row.observedAt)) break;
+    let recorded = limitEvidence(failure, row.observedAt, row.id, row.errorCode);
     if (recorded === null && PROVIDER_LIMIT_ERROR_CODES.includes(row.errorCode ?? "")) {
       const reset = row.retryNotBefore ? Date.parse(row.retryNotBefore) : Number.NaN;
       recorded = Number.isFinite(reset)
@@ -256,20 +267,24 @@ export async function planNativeStartupRetry(input: {
   attempt: number;
   retryable: boolean;
   failure: ProviderFailure | null;
+  /** The run's error code; a sandbox refusal never becomes an AI-provider cooldown. */
+  errorCode?: string | null;
   now: Date;
 }): Promise<{ nextAttemptAt: Date | null; providerCooldownAt: Date | null }> {
-  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure } }, input.now))
+  if (isProviderQuotaActionRequired({ resultJson: { providerFailure: input.failure }, errorCode: input.errorCode }, input.now))
     return { nextAttemptAt: null, providerCooldownAt: null };
   // Limit evidence only refines the schedule. A failed read must not stop the
   // failure from settling, so the retry falls back to plain backoff.
   const providerCooldownAt = await input.db
-    .select({ contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns)
+    .select({ contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+      errorCode: heartbeatRuns.errorCode }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.binding.companyId), eq(heartbeatRuns.id, input.binding.runId)))
     .then(([run]) => agentProviderLimitCooldown(input.db, {
       companyId: input.binding.companyId,
       agentId: input.binding.agentId,
       runId: input.binding.runId,
       failure: input.failure,
+      errorCode: input.errorCode ?? run?.errorCode ?? null,
       // The failure was reported on the account this run started with.
       credential: runProviderLimitCredential(run?.contextSnapshot),
       quotaScope: runProviderQuotaScope(run?.contextSnapshot, run?.runnerProfileJson),
