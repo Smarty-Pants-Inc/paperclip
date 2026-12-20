@@ -59,6 +59,10 @@ const CONNECTION_OWNED_SECRET_KEY_PREFIX = "tool_app.";
  * operator made it by hand), or something outside this connection names it.
  * Writing such a secret changes what its other holders read. A secret that is
  * not a company secret, or is missing, answers false.
+ *
+ * A key in that namespace does not prove the connection made the secret: an
+ * operator can choose such a key. A reconnect also requires its ref's
+ * `madeByConnection` mark before it rotates a secret in place.
  */
 export async function companySecretHeldBeyondConnection(
   db: Parameters<typeof findSecretConsumers>[0],

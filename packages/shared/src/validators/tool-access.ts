@@ -162,6 +162,37 @@ export const mcpConnectionCredentialRefSchema = z.object({
 
 export const toolTransportConfigSchema = z.record(z.string(), z.unknown()).superRefine(rejectSensitiveConfigKeys);
 
+// A connection holds one credential per config path: a header or URL
+// credentialRef's path is its name, under `credentials.` unless it already
+// names a credential namespace. Two refs at one path would leave its readers
+// disagreeing on which secret is current, so a list naming a path twice is
+// refused before anything is written.
+function connectionRefConfigPath(name: string) {
+  return /^(credentials|headers|oauth|remote)\./.test(name) ? name : `credentials.${name}`;
+}
+
+function rejectDuplicateConfigPaths<T>(configPath: (entry: T) => string) {
+  return (entries: T[], ctx: z.RefinementCtx) => {
+    const seen = new Set<string>();
+    entries.forEach((entry, index) => {
+      const path = configPath(entry);
+      if (seen.has(path)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [index],
+          message: `Only one credential may use the config path ${path}`,
+        });
+      }
+      seen.add(path);
+    });
+  };
+}
+
+const connectionCredentialRefsSchema = z.array(mcpConnectionCredentialRefSchema)
+  .superRefine(rejectDuplicateConfigPaths((ref: { name: string }) => connectionRefConfigPath(ref.name)));
+const connectionCredentialSecretRefsSchema = z.array(toolCredentialSecretRefSchema)
+  .superRefine(rejectDuplicateConfigPaths((ref: { configPath: string }) => ref.configPath));
+
 export const toolRedactedValueSummarySchema = z.object({
   summary: z.string().max(4000),
   sizeBytes: z.number().int().min(0).optional().nullable(),
@@ -206,8 +237,8 @@ export const createToolConnectionSchema = z.object({
   config: toolTransportConfigSchema.optional(),
   // No default: when the caller omits it, the service stores `config` here.
   transportConfig: toolTransportConfigSchema.optional(),
-  credentialRefs: z.array(mcpConnectionCredentialRefSchema).optional(),
-  credentialSecretRefs: z.array(toolCredentialSecretRefSchema).default([]),
+  credentialRefs: connectionCredentialRefsSchema.optional(),
+  credentialSecretRefs: connectionCredentialSecretRefsSchema.default([]),
   enabled: z.boolean().optional(),
 });
 

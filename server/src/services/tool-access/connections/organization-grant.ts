@@ -3,8 +3,76 @@ import { and, eq, inArray } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
+import { unprocessable } from "../../../errors.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
+
+/**
+ * Refuses, before anything is written, any secret ref that is not a company
+ * secret of this company. A shared connection's default organization grant
+ * copies the connection's `credentialSecretRefs`, and an organization grant
+ * resolves only company secrets: a personal secret there would replace a
+ * working company credential with one no agent call can use.
+ */
+export async function assertCompanyScopedSecretRefs(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  refs: ToolCredentialSecretRef[],
+) {
+  const ids = [...new Set(refs.map((ref) => ref.secretId))];
+  if (ids.length === 0) return;
+  const companyScoped = new Set((await dbClient
+    .select({ id: companySecrets.id })
+    .from(companySecrets)
+    .where(and(
+      eq(companySecrets.companyId, companyId),
+      eq(companySecrets.scope, "company"),
+      inArray(companySecrets.id, ids),
+    ))).map((row) => row.id));
+  const other = refs.find((ref) => !companyScoped.has(ref.secretId));
+  if (other) {
+    throw unprocessable("A shared connection can only use company secrets. Choose a company secret for this credential.", {
+      code: "shared_connection_secret_not_company", credential: other.configPath,
+    });
+  }
+}
+
+/**
+ * A request never carries `madeByConnection`: the ref schema drops it. Keep the
+ * mark on a ref that names the same secret at the same path as a marked ref the
+ * connection already holds, so sending a connection's refs back unchanged does
+ * not lose it.
+ */
+export function keepConnectionMadeMarks(
+  requested: ToolCredentialSecretRef[],
+  current: ToolCredentialSecretRef[],
+): ToolCredentialSecretRef[] {
+  return requested.map((ref) => {
+    const { madeByConnection: _ignored, ...rest } = ref;
+    const marked = current.some((candidate) => candidate.madeByConnection === true
+      && candidate.secretId === ref.secretId && candidate.configPath === ref.configPath);
+    return marked ? { ...rest, madeByConnection: true as const } : rest;
+  });
+}
+
+/**
+ * A shared connection's header or URL credential has a secret ref at its config
+ * path naming the same secret. When an edit of `credentialRefs` removes that
+ * credential or moves it to another path, the ref at the old path goes with
+ * it. A ref at a path no removed credential used, or naming another secret, is
+ * one the operator added and stays.
+ */
+export function dropRemovedCredentialSecretRefs(
+  current: Pick<typeof toolConnections.$inferSelect, "credentialRefs" | "credentialSecretRefs">,
+  nextCredentialRefs: McpConnectionCredentialRef[],
+): ToolCredentialSecretRef[] {
+  const kept = new Set(nextCredentialRefs.map((ref) => connectionCredentialConfigPath(ref)));
+  const removed = current.credentialRefs
+    .filter((ref) => (ref.placement === "header" || ref.placement === "url") && !kept.has(connectionCredentialConfigPath(ref)))
+    .map((ref) => ({ configPath: connectionCredentialConfigPath(ref), secretId: ref.secretId }));
+  return current.credentialSecretRefs.filter((ref) => !removed.some((gone) =>
+    gone.configPath === ref.configPath && gone.secretId === ref.secretId));
+}
 
 function defaultGrantSecretRefs(
   connection: typeof toolConnections.$inferSelect,
@@ -68,8 +136,14 @@ export async function alignSharedCredentialRefs(
       return companyScoped.has(secretRef.secretId)
         ? { ...ref, secretId: secretRef.secretId, version: secretRef.versionSelector ?? "latest" }
         : ref;
-    if (companyScoped.has(ref.secretId))
-      credentialSecretRefs[index] = { ...secretRef, secretId: ref.secretId, versionSelector: ref.version ?? "latest" };
+    if (companyScoped.has(ref.secretId)) {
+      // The connection did not make a secret named by this edit, so a ref that
+      // now names another secret loses the mark.
+      const { madeByConnection: _ignored, ...rest } = secretRef;
+      credentialSecretRefs[index] = secretRef.secretId === ref.secretId
+        ? { ...secretRef, versionSelector: ref.version ?? "latest" }
+        : { ...rest, secretId: ref.secretId, versionSelector: ref.version ?? "latest" };
+    }
     return ref;
   });
   return { credentialRefs, credentialSecretRefs };
@@ -84,7 +158,9 @@ export async function syncActiveDefaultOrganizationGrant(
   connection: typeof toolConnections.$inferSelect,
   dbClient: ToolAccessMutationDb,
 ) {
-  if (connection.credentialPolicy !== "shared") return null;
+  // A per_user_with_fallback connection's agent calls without a personal
+  // grant read the same default organization grant.
+  if (connection.credentialPolicy !== "shared" && connection.credentialPolicy !== "per_user_with_fallback") return null;
   const active = and(
     eq(connectionGrants.companyId, connection.companyId),
     eq(connectionGrants.connectionId, connection.id),
