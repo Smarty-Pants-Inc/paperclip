@@ -1,34 +1,34 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 
 // The source cursor of a native event stream with holes: the acknowledgement of each append is exactly what is
 // stored from source sequence 1, whatever order the holes fill in, whoever wrote the events below the cursor.
-const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_ATOMIC_EVENTS_TEST_DATABASE_URL");
-const embeddedPostgresSupport = externalTestDatabaseUrl ? { supported: true } : await getEmbeddedPostgresTestSupport();
+// Each invocation runs on its own new embedded database with its own ids, and drops the whole database at the end: it
+// never deletes stored events, and never touches rows it did not create.
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
 
 describeEmbeddedPostgres("native source cursors through holes", () => {
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
   let otherDb: ReturnType<typeof createDb>;
-  const companyId = "31000000-0000-4000-8000-000000000001";
-  const agentId = "31000000-0000-4000-8000-000000000002";
-  let ordinal = 10;
+  const companyId = randomUUID();
+  const agentId = randomUUID();
 
   const makeRun = async () => {
-    const id = `31000000-0000-4000-8000-${String(ordinal++).padStart(12, "0")}`;
+    const id = randomUUID();
     await db.insert(heartbeatRuns).values({ id, companyId, agentId, status: "running" });
     return id;
   };
-  const readRun = async (id: string) => (await db.select().from(heartbeatRuns)
-    .where(eq(heartbeatRuns.id, id)))[0]!;
+  const ownRun = (id: string) => and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, id));
+  const readRun = async (id: string) => (await db.select().from(heartbeatRuns).where(ownRun(id)))[0]!;
   const readEvents = (id: string) => db.select().from(heartbeatRunEvents)
-    .where(eq(heartbeatRunEvents.runId, id)).orderBy(heartbeatRunEvents.seq);
+    .where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, id))).orderBy(heartbeatRunEvents.seq);
   const nativeEvent = (runId: string, sourceSeq: number, eventType = "item.delta") => ({
     companyId, agentId, runId, eventType, stream: "system", level: "info", payload: { prpEvent: { sourceSeq } },
     nativeSource: { sourceInstanceId: "native-writer", sourceEventId: `native-writer:${sourceSeq}`, sourceSeq,
@@ -37,36 +37,26 @@ describeEmbeddedPostgres("native source cursors through holes", () => {
   const nativeTaskRun = async (title: string) => {
     const runId = await makeRun();
     const [issue] = await db.insert(issues).values({ companyId, title }).returning();
-    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(eq(heartbeatRuns.id, runId));
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue!.id, runtimeMode: "native" }).where(ownRun(runId));
     return runId;
   };
 
   beforeAll(async () => {
-    if (!externalTestDatabaseUrl) temporary = await startEmbeddedPostgresTestDatabase("paperclip-source-cursor-holes-");
-    const connectionString = externalTestDatabaseUrl ?? temporary!.connectionString;
-    db = createDb(connectionString);
-    otherDb = createDb(connectionString);
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-source-cursor-holes-", { localOnly: true });
+    db = createDb(temporary.connectionString);
+    otherDb = createDb(temporary.connectionString);
     await db.insert(companies).values({ id: companyId, name: "Source cursor holes", issuePrefix: "SCH" });
     await db.insert(agents).values({ id: agentId, companyId, name: "Event agent" });
   }, 60_000);
   afterAll(async () => {
-    try {
-      if (externalTestDatabaseUrl && db) {
-        await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
-        await db.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-        await db.delete(issues).where(eq(issues.companyId, companyId));
-        await db.delete(agents).where(eq(agents.companyId, companyId));
-        await db.delete(companies).where(eq(companies.id, companyId));
-      }
-    } finally {
-      await otherDb?.$client.end({ timeout: 1 });
-      await db?.$client.end({ timeout: 1 });
-      await temporary?.cleanup();
-    }
+    // Nothing to delete: the database is this invocation's own, and cleanup drops it.
+    await otherDb?.$client.end({ timeout: 1 });
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
   });
 
   it.each(["default", "prepared"] as const)("acknowledges exactly the stored run from 1 through holes, fills in any order, replays and wakes (%s statements)", async (mode) => {
-    const connection = mode === "default" ? db : createDb(externalTestDatabaseUrl ?? temporary!.connectionString, { prepare: true });
+    const connection = mode === "default" ? db : createDb(temporary!.connectionString, { prepare: true });
     let state = mode === "default" ? 0x51c0_7e11 : 0x0dd5_eed5;
     const random = (limit: number) => {
       state = (Math.imul(state ^ (state >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) >>> 0;
@@ -148,14 +138,14 @@ describeEmbeddedPostgres("native source cursors through holes", () => {
   /** Stores source events the way a writer that keeps no cursor does (the run coordinator store, an older server). */
   const storeWithoutCursor = async (runId: string, sourceSeqs: number[], cursor?: number) => db.transaction(async tx => {
     const [run] = await tx.select({ nextEventSeq: heartbeatRuns.nextEventSeq }).from(heartbeatRuns)
-      .where(eq(heartbeatRuns.id, runId)).for("update");
+      .where(ownRun(runId)).for("update");
     await tx.insert(heartbeatRunEvents).values(sourceSeqs.map((sourceSeq, index) => ({
       companyId, agentId, runId, seq: run!.nextEventSeq + index, eventType: "item.delta", stream: "system", level: "info",
       payload: { prpEvent: { sourceSeq } }, sourceInstanceId: "native-writer", sourceEventId: `native-writer:${sourceSeq}`,
       sourceSeq, sourcePayloadSha256: nativeSha256({ sourceSeq }), protocolSchemaVersion: 1,
     })));
     await tx.update(heartbeatRuns).set({ nextEventSeq: run!.nextEventSeq + sourceSeqs.length,
-      ...(cursor === undefined ? {} : { nativeSourceCursors: { "native-writer": cursor } }) }).where(eq(heartbeatRuns.id, runId));
+      ...(cursor === undefined ? {} : { nativeSourceCursors: { "native-writer": cursor } }) }).where(ownRun(runId));
   });
 
   it("acknowledges everything stored from 1 when a replay falls at or below a cursor that another writer left behind", async () => {

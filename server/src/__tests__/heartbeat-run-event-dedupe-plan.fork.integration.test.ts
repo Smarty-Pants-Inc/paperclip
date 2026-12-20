@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -40,9 +41,11 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
   let otherWriter: ReturnType<typeof createDb>;
   let measuredPid = 0;
   let eventIndexes = new Set<string>();
-  const companyId = "40000000-0000-4000-8000-000000000001";
-  const agentId = "40000000-0000-4000-8000-000000000002";
-  const run = (ordinal: number) => `40000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
+  // This invocation's own ids, on its own new database (dropped at the end; nothing is deleted).
+  const companyId = randomUUID();
+  const agentId = randomUUID();
+  const runPrefix = randomUUID().slice(0, 24);
+  const run = (ordinal: number) => `${runPrefix}${String(ordinal).padStart(12, "0")}`;
   // Each case has its own run, so any case runs alone.
   const runs = {
     control: run(10), gap: run(11), replay: run(12), resend: run(13), twoWriters: run(14), lateFirst: run(15),
@@ -234,17 +237,10 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       mkdirSync(out, { recursive: true });
       writeFileSync(join(out, "dedupe-plan.json"), `${JSON.stringify(report, null, 2)}\n`);
     }
-    try {
-      await db?.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
-      await db?.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
-      await db?.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-      await db?.delete(issues).where(eq(issues.companyId, companyId));
-    } finally {
-      await measured?.$client.end({ timeout: 1 });
-      await otherWriter?.$client.end({ timeout: 1 });
-      await db?.$client.end({ timeout: 1 });
-      await temporary?.cleanup();
-    }
+    await measured?.$client.end({ timeout: 1 });
+    await otherWriter?.$client.end({ timeout: 1 });
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
   });
 
   it("control: a run that streamed 1..50000 in order appends the next 20 in one statement", async () => {
