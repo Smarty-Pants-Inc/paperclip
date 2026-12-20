@@ -3956,7 +3956,13 @@ export function toolAccessPolicyService(db: Pick<Db, "select" | "insert" | "upda
     const match = matchEnabledToolPolicies(indexEnabledToolPolicies(policies), ctx);
     if ("unsupportedConditions" in match) return false;
     if (match.matching.some(({ policy }) => policy.policyType === "block")) return false;
-    return match.matching.some(({ policy }) => policy.policyType === "allow" && policyNamesAgentById(policy, input.agentId!));
+    // In priority order, as tool calls are decided. Resources and prompts have no approval step, so a connection an
+    // approval governs ahead of the naming allow stays hidden.
+    for (const { policy } of match.matching) {
+      if (policy.policyType === "require_approval") return false;
+      if (policy.policyType === "allow" && policyNamesAgentById(policy, input.agentId!)) return true;
+    }
+    return false;
   }
 
   async function prefetchForListing(

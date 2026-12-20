@@ -768,6 +768,19 @@ describeDb("low-trust company-wide tool gateway access", () => {
     });
     // The named allow alone lets the agent see the connection's resources.
     expect((await list()).resources.length).toBeGreaterThan(0);
+    // A company approval ahead of the named allow hides them too: resources have no approval step.
+    const [approval] = await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Approve remote MCP use",
+      description: "Company approval.",
+      policyType: "require_approval",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id },
+    }).returning();
+    expect((await list()).resources).toEqual([]);
+    await db.delete(toolPolicies).where(eq(toolPolicies.id, approval!.id));
+    expect((await list()).resources.length).toBeGreaterThan(0);
     await db.insert(toolPolicies).values({
       companyId: f.company.id,
       name: "Block the remote MCP application",
