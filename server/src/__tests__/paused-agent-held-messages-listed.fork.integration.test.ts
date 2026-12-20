@@ -222,6 +222,53 @@ describe.skipIf(!support.supported)("paused agent held messages", () => {
       .toEqual([first, second]);
   }, 60_000);
 
+  it("keeps the first held message editable with the revision the board shows", async () => {
+    const f = await seedCase();
+    await f.pauseAgent(f.owner);
+    const first = await f.postComment(f.owner, "First held message");
+    await f.waitForDeferredWakes([[first]]);
+    const second = await f.postComment(f.member, "Second held message");
+    await f.waitForDeferredWakes([[first], [second]]);
+    const path = `/issues/${f.issueId}/queued-comments`;
+    const { body: queue } = await f.call(f.owner, "GET", path);
+    expect(queue.entries[0]).toMatchObject({ comment: { id: first }, canEdit: true });
+    const steer = await f.call(f.owner, "POST", `${path}/${first}/steer`, {
+      queueId: queue.queueId, revision: queue.revision, targetRunId: randomUUID(),
+    });
+    expect(steer.status, steer.text).toBe(409);
+    expect(steer.body.code).toBe("queued_comment_stale_target");
+    const edit = await f.call(f.owner, "PATCH", `${path}/${first}`, {
+      queueId: queue.queueId, revision: queue.revision, body: "Edited first message",
+    });
+    expect(edit.status, edit.text).toBe(200);
+    expect(edit.body.entries[0].comment.body).toBe("Edited first message");
+    await f.waitForDeferredWakes([[first], [second]]);
+    const { body: updated } = await f.call(f.owner, "GET", path);
+    const discard = await f.call(f.owner, "DELETE", `${path}/${first}`, {
+      queueId: updated.queueId, revision: updated.revision,
+    });
+    expect(discard.status, discard.text).toBe(200);
+    expect(await f.readHeld(f.member)).toEqual([second]);
+    const { body: remaining } = await f.call(f.member, "GET", path);
+    expect(remaining.entries[0]).toMatchObject({ comment: { id: second }, canEdit: true, canDiscard: true });
+  }, 60_000);
+
+  it("lists a repeated comment only once in first-seen dispatch order", async () => {
+    const f = await seedCase();
+    await f.pauseAgent(f.owner);
+    const first = await f.postComment(f.owner, "First held message");
+    await f.waitForDeferredWakes([[first]]);
+    const second = await f.postComment(f.member, "Second held message");
+    await f.waitForDeferredWakes([[first], [second]]);
+    const [, later] = await f.deferredWakes();
+    await f.server.db.update(agentWakeupRequests).set({
+      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{_paperclipWakeContext,wakeCommentIds}', ${JSON.stringify([first, second])}::jsonb)`,
+    }).where(eq(agentWakeupRequests.id, later!.id));
+    expect(await f.readHeld(f.member)).toEqual([first, second]);
+    const { body: queue } = await f.call(f.member, "GET", `/issues/${f.issueId}/queued-comments`);
+    expect(queue.entries[1]).toMatchObject({ position: 1, canEdit: false, canDiscard: false });
+  }, 60_000);
+
   it("lists both messages while the agent is paused when both wait in the same deferred wake", async () => {
     const f = await seedCase();
     await f.pauseAgent(f.member);
