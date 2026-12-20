@@ -130,7 +130,7 @@ export type ExecutionPhase =
   | "workspace.remote.export_cleanup" | "workspace.remote.snapshot_lookup" | "workspace.remote.retired_check"
   | "workspace.remote.snapshot_download" | "workspace.remote.directory_prepare" | "workspace.remote.repositories"
   | "workspace.remote.recovery_attachments" | "workspace.remote.commit" | "workspace.remote.provision"
-  | "workspace.remote.initial_save"
+  | "workspace.remote.initial_stage" | "workspace.remote.initial_save"
   | "environment.acquire.settle_wait" | "environment.acquire.fingerprint" | "environment.acquire.pass_over"
   | "environment.acquire.candidates" | "environment.acquire.guards" | "environment.acquire.last_run"
   | "environment.acquire.snapshot_qualification" | "environment.acquire.guard_export_pending" | "environment.acquire.guard_legacy_shutdown"

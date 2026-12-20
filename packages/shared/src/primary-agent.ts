@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { multilineTextSchema } from "./validators/text.js";
 
 export interface PrimaryAgentPreference {
   companyId: string;
@@ -14,3 +15,11 @@ export const updatePrimaryAgentSchema = z.object({
 }).strict();
 
 export type UpdatePrimaryAgent = z.infer<typeof updatePrimaryAgentSchema>;
+
+/** A primary agent's message to another person's primary agent, addressed by the person. */
+export const primaryAgentMessageSchema = z.object({
+  body: multilineTextSchema.pipe(z.string().trim().min(1).max(20000)),
+  idempotencyKey: z.string().trim().min(1).max(240),
+}).strict();
+
+export type PrimaryAgentMessage = z.infer<typeof primaryAgentMessageSchema>;
