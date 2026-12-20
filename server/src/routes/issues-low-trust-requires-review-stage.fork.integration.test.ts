@@ -440,6 +440,16 @@ describe("a low-trust boundary that requires an agent review stage", () => {
     expect((await f.issueById(f.targetIssueId)).status).toBe("in_progress");
   });
 
+  it("lets the board cancel an existing task when the workflow clears its monitor", async () => {
+    const f = await fixture();
+    const nextCheckAt = new Date(Date.now() + 60_000);
+    await db.update(issues).set({ status: "in_progress", assigneeAgentId: f.workerId, monitorNextCheckAt: nextCheckAt,
+      executionPolicy: { stages: [], monitor: { nextCheckAt: nextCheckAt.toISOString() } } }).where(eq(issues.id, f.targetIssueId));
+    const cancelled = await f.clientFor("board").patchIssue(f.targetIssueId, { status: "cancelled" });
+    expect(cancelled.status, JSON.stringify(cancelled.body)).toBe(200);
+    expect(await f.issueById(f.targetIssueId)).toMatchObject({ status: "cancelled", monitorNextCheckAt: null });
+  });
+
   it("refuses a new assignee before stopping the current run", async () => {
     const f = await fixture();
     await db.update(issues).set({ executionRunId: f.managerRunId }).where(eq(issues.id, f.parentIssueId));

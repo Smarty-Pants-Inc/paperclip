@@ -34,6 +34,7 @@ export interface LowTrustOutputPromotionTarget {
 export interface LowTrustBoundary {
   mode: typeof LOW_TRUST_REVIEW_PRESET;
   companyId?: string;
+  requireAgentReviewStage?: boolean;
   projectIds?: string[];
   rootIssueId?: string;
   issueIds?: string[];

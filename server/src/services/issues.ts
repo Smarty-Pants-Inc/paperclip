@@ -307,6 +307,7 @@ import {
 } from "./issue-goal-fallback.js";
 import { getDefaultCompanyGoal } from "./goals.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
+import { assertRequiredAgentReviewStage, assertReviewStageForTaskChange } from "./assignee-trust-boundary.js";
 import { assertAssigneesNotRetired, lockAgentWork } from "./hiring-manager.js";
 import {
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
@@ -12807,6 +12808,10 @@ export function issueService(db: Db) {
           issueNumber,
           identifier,
         } as typeof issues.$inferInsert;
+        // The task now has its final project (including inheritance). A chat is not a task assignment.
+        if (!values.conversationAgentId) {
+          await assertRequiredAgentReviewStage(tx, companyId, values.assigneeAgentId, values);
+        }
         if (values.status === "in_progress" && !values.startedAt) {
           values.startedAt = new Date();
         }
@@ -13994,6 +13999,12 @@ export function issueService(db: Db) {
         }
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        await assertReviewStageForTaskChange(tx, receiptExisting, {
+          status: lockedNextStatus,
+          assigneeAgentId: lockedNextAssigneeAgentId,
+          projectId: effectiveNextProjectId,
+          executionPolicy: patch.executionPolicy === undefined ? receiptExisting.executionPolicy : patch.executionPolicy,
+        }, workflowControlledAssignment);
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
@@ -14810,9 +14821,13 @@ export function issueService(db: Db) {
             throw conflict("Issue checkout conflict");
           }
         }
-        const checkoutPrevious = options.actorUserId
+        // Continuations already require the same assignee in the checkout UPDATE.
+        const checkoutPrevious = options.actorUserId || !options.continuationState
           ? await tx
               .select({
+                status: issues.status,
+                projectId: issues.projectId,
+                executionPolicy: issues.executionPolicy,
                 assigneeAgentId: issues.assigneeAgentId,
                 assigneeUserId: issues.assigneeUserId,
                 responsibleUserId: issues.responsibleUserId,
@@ -14822,10 +14837,16 @@ export function issueService(db: Db) {
               })
               .from(issues)
               .where(and(eq(issues.id, id), eq(issues.companyId, companyId)))
-              .for("update")
+              .for(options.actorUserId ? "update" : "no key update")
               .then((rows) => rows[0] ?? null)
           : null;
-        const claimedResponsibleUserId = checkoutPrevious
+        if (
+          checkoutPrevious && !checkoutPrevious.conversationAgentId && expectedStatuses.includes(checkoutPrevious.status) &&
+          (!checkoutPrevious.assigneeAgentId || (checkoutPrevious.status === "backlog" && checkoutPrevious.assigneeAgentId === agentId))
+        ) {
+          await assertRequiredAgentReviewStage(tx, companyId, agentId, checkoutPrevious);
+        }
+        const claimedResponsibleUserId = options.actorUserId && checkoutPrevious
           ? resolveResponsibleUserIdForAssignmentUpdate({
               previousAssigneeAgentId: checkoutPrevious.assigneeAgentId,
               previousAssigneeUserId: checkoutPrevious.assigneeUserId,

@@ -85,7 +85,7 @@ import { ToolGatewayHttpError } from "../tool-gateway.js";
 import { formatAssignedToolGatewayError, type createAssignedMcpTools } from "./assigned-mcp-tools.js";
 import { CLAUDE_RUNNER_TOOL_RESULT_MAX_BYTES, captureRunnerToolResult, fitRunnerToolResultPage, READ_TOOL_RESULT, READ_TOOL_RESULT_DEFINITION, readToolResultSchema, RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import { assertAssignableAgent } from "../agent-assignability.js";
-import { assertAgentTaskInAssigneeTrustBoundary } from "../assignee-trust-boundary.js";
+import { assertAgentTaskInAssigneeTrustBoundary, assertRequiredAgentReviewStage } from "../assignee-trust-boundary.js";
 import { approvalReadSqlCondition, canActorReadApproval, authorizationService, authorizationServiceWithRetainedRows, issueReadPrivacySelection, issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { normalizeIssueExecutionPolicy, redactIssueMonitorExternalRef } from "../issue-execution-policy.js";
@@ -3840,6 +3840,7 @@ export class PaperclipRunnerToolAuthority {
         throw new Error("paperclip_runner_reassignment_conflict: refresh search_tasks before deciding again");
       }
       if (target.assigneeAgentId !== assigneeAgentId) {
+        await assertRequiredAgentReviewStage(tx, this.binding.companyId, assigneeAgentId, target);
         await assertAgentTaskInAssigneeTrustBoundary(tx, this.#privacyActor(run), this.binding.companyId, assigneeAgentId,
           { id: target.id, projectId: target.projectId, parentId: target.parentId, executionPolicy: target.executionPolicy }, "assigned");
       }
