@@ -864,12 +864,13 @@ export function activityService(db: Db) {
       // A run whose own task is another task is not one of this task's runs, even when it wrote this
       // task's activity (a parent's run that created this child). An older task run with no own task
       // is still found through the task's activity; a chat's runs must always be its own.
-      const ownRun = sql<boolean>`(coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-          ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId}
-        or (coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-          ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') is null
-          and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-            and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`;
+      const runIssueId = sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
+        ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId')`;
+      const ownRun = options.conversationIssueIds?.has(issueId)
+        ? sql<boolean>`${runIssueId} = ${issueId}`
+        : sql<boolean>`(${runIssueId} = ${issueId} or (${runIssueId} is null
+            and not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
+              and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)))`;
       const readRuns = (limitPerIssue: number | undefined) => {
         const matchedRunsSubquery = buildMatchedRunsForIssuesSubquery({
           companyId,
