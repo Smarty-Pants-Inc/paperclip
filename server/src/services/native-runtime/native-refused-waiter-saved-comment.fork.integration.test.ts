@@ -179,6 +179,83 @@ describe("a person's message saved behind a blocked task's refused waiter", () =
     await service.drainActiveRunExecutions?.();
   }, 90_000);
 
+  // The person writes into an OLDER block, so the hand-back may take the task's next turn. The board then resolves the
+  // task's recovery action as blocked WITHOUT changing its status (routes/issues.ts records issue.recovery_action_resolved,
+  // not another issue.updated). That newer board outcome must hold the messages: drains start no run and keep them
+  // saved. A later move to in_review gives them exactly one run.
+  it("keeps the handed-back messages saved when the board resolves the task's recovery as blocked", async () => {
+    const { heartbeatService } = await import("../heartbeat.js");
+    const seeded = await seed();
+    const service = heartbeatService(db);
+    // The board's block, OLDER than the messages.
+    await db.insert(activityLog).values({ companyId: seeded.companyId, actorType: "user", actorId: "test-board", action: "issue.updated",
+      entityType: "issue", entityId: seeded.issueId, details: { status: "blocked" }, createdAt: new Date(Date.now() - hours(30)) });
+    const [first, second] = await db.insert(issueComments).values([
+      { companyId: seeded.companyId, issueId: seeded.issueId, authorType: "user", authorUserId: "test-board",
+        body: "TEST: please continue with the next step", createdAt: new Date(Date.now() - hours(28) - 2_000) },
+      { companyId: seeded.companyId, issueId: seeded.issueId, authorType: "user", authorUserId: "test-board",
+        body: "TEST: and then report back", createdAt: new Date(Date.now() - hours(28) - 1_000) },
+    ]).returning();
+    const ids = [first!.id, second!.id];
+    const context = { issueId: seeded.issueId, source: "issue.comment", wakeReason: "issue_commented",
+      wakeCommentId: second!.id, commentId: second!.id, wakeCommentIds: ids };
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    const [own] = await db.insert(agentWakeupRequests).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "claimed",
+      requestedByActorType: "user", requestedByActorId: "test-board", requestedAt: first!.createdAt,
+      claimedAt: run!.startedAt, runId: seeded.runId,
+      payload: { issueId: seeded.issueId, commentId: second!.id, mutation: "comment", _paperclipWakeContext: context } }).returning();
+    await db.update(heartbeatRuns).set({ wakeupRequestId: own!.id, contextSnapshot: context }).where(eq(heartbeatRuns.id, seeded.runId));
+
+    // The live-recovery re-check of the waiter, past its bound, while the task is blocked: the waiter ends.
+    expect(await recheck(seeded.runId)).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)))[0]!.status).toBe("failed");
+
+    // The board resolves the task's recovery action as blocked; the task's status stays blocked.
+    const resolvedAt = new Date();
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId: seeded.companyId, sourceIssueId: seeded.issueId,
+      ownerType: "board", kind: "active_run_watchdog", cause: "native_retained_owner_wait", fingerprint: `wait-${seeded.runId}`,
+      nextAction: "Decide on the stalled run.", evidence: { runId: seeded.runId }, status: "resolved", outcome: "blocked",
+      resolvedAt, updatedAt: resolvedAt }).returning();
+    await db.insert(activityLog).values({ companyId: seeded.companyId, actorType: "user", actorId: "test-board",
+      action: "issue.recovery_action_resolved", entityType: "issue", entityId: seeded.issueId,
+      details: { actionId: action!.id, outcome: "blocked" }, createdAt: resolvedAt });
+
+    const others = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, seeded.companyId),
+      ne(heartbeatRuns.id, seeded.runId), ne(heartbeatRuns.id, seeded.ownerRunId)));
+    const saved = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, seeded.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).filter(wake => ids.some(id => JSON.stringify(wake.payload).includes(id)));
+    const savedIds = (wake: typeof agentWakeupRequests.$inferSelect) =>
+      ((wake.payload as Record<string, any>)?._paperclipWakeContext?.wakeCommentIds ?? []) as string[];
+    const drain = async (at: number) => {
+      for (let pass = 0; pass < 3; pass++) {
+        await service.resumeDeferredExecutionReceipts({ companyId: seeded.companyId });
+        await service.reconcileStrandedAssignedIssues({ companyId: seeded.companyId, issueId: seeded.issueId });
+        expect(await recheck(seeded.runId, new Date(Date.now() + at + 31_000 * (pass + 1)))).toEqual([]);
+      }
+    };
+
+    // Drains under the board's newer blocked outcome: no run, and the messages stay saved in order.
+    await drain(0);
+    expect({ runs: (await others()).map(row => `${row.status}:${row.invocationSource}`), saved: (await saved()).map(savedIds) })
+      .toEqual({ runs: [], saved: [ids] });
+
+    // The board then moves the task blocked -> in_review: the messages get exactly one run, in order.
+    await db.update(issues).set({ status: "in_review", updatedAt: new Date() }).where(eq(issues.id, seeded.issueId));
+    await drain(120_000);
+    const carried = (row: typeof heartbeatRuns.$inferSelect) => {
+      const snapshot = row.contextSnapshot as Record<string, unknown> | null;
+      return [...new Set([...((snapshot?.wakeCommentIds as string[] | undefined) ?? []), snapshot?.wakeCommentId])]
+        .filter((id): id is string => typeof id === "string");
+    };
+    const after = await others();
+    const carrying = after.filter(row => ids.some(id => carried(row).includes(id)));
+    expect({ carrying: carrying.length, messages: carrying[0] ? carried(carrying[0]).filter(id => ids.includes(id)) : [],
+      pending: (await saved()).length }, JSON.stringify(after.map(row => `${row.status}:${carried(row).join(",")}`)))
+      .toEqual({ carrying: 1, messages: ids, pending: 0 });
+    await service.drainActiveRunExecutions?.();
+  }, 90_000);
+
   // The person's messages are the waiter's OWN claimed wake (it started the warm follow-up) and a second message merged
   // into the same run, queued in the person's order B, A. The board blocked the task after they wrote them. The end
   // settles that claim; the messages must not end with it, and must not start a run against the newer block. Drains
