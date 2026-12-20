@@ -1,8 +1,10 @@
 import { Fragment, type ReactNode } from "react";
 import { cn } from "../lib/utils";
 import { imageSyntax, mentionSyntax, parsePlainMentionHref, plainTextLines, plainTextLinks } from "../lib/plain-text-syntax";
+import { parseIssueReferenceFromHref } from "../lib/issue-reference";
 import { localImageUrl, safeNavigableUrl } from "../lib/safe-url";
 import { MentionChipLink } from "./MarkdownBody";
+import { SidebarDocumentLink } from "./SidebarDocumentLink";
 import { splitPlainMessage } from "./task-chat/task-chat-attachments";
 
 function imageLabel(alt: string) {
@@ -45,6 +47,16 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
         <Fragment key={lineIndex}>
           {lineIndex > 0 ? "\n" : null}
           {segments.map((segment, index) => {
+            if (segment.kind === "document") {
+              const href = segment.href.startsWith("#")
+                ? segment.href
+                : parseIssueReferenceFromHref(segment.href)?.href ?? segment.href;
+              return (
+                <SidebarDocumentLink key={index} href={href} variant="inline">
+                  <span className="underline underline-offset-4">{segment.label}</span>
+                </SidebarDocumentLink>
+              );
+            }
             if (segment.kind === "mention") {
               const mention = parsePlainMentionHref(segment.href);
               return mention

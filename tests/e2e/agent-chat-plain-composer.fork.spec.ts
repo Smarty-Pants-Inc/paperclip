@@ -125,7 +125,7 @@ test("delivered plain messages keep remote images literal and preserve document 
       await expect(link).toBeVisible({ timeout: 30_000 });
       await expect.poll(() => message.locator('img[alt="local"]').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
       expect.soft(await link.getAttribute("href")).toBe(href);
-      await expect(message.getByRole("link", { name: "Task output" })).toHaveAttribute("href", uuidHref);
+      await expect(message.getByRole("link", { name: "Task output" })).toHaveAttribute("href", `/${f.company.issuePrefix}${uuidHref}`);
       expect.soft(await message.textContent()).toContain(remote);
       expect.soft(requests).toEqual([]);
     }));
@@ -185,5 +185,34 @@ test("a queued plain message keeps external images literal and shows its screens
       await row.screenshot({ path: testInfo.outputPath(`queued-${width}.png`) });
     }
     expect(requests).toEqual([]);
+  } finally { await f.restore(); }
+});
+
+test("a plain message document link opens the plan in the sidebar", async ({ page, request }) => {
+  const f = await setup(request);
+  await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
+    userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
+  }}));
+  try {
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Plain link to plan", status: "todo", assigneeUserId: null,
+    } }));
+    await json(await request.put(`/api/issues/${task.id}/documents/plan`, { data: {
+      title: "Plan", format: "markdown", body: "# Plan\n\nOpen the plan from chat.",
+    } }));
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    await expect(page.getByTestId("issue-plan-document")).toHaveCount(0);
+    await send(page, "[Plan](#document-plan)");
+    const message = page.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
+    const link = message.getByRole("link", { name: "Plan", exact: true });
+    await expect(link).toBeVisible({ timeout: 30_000 });
+    await expect(link).toHaveAttribute("data-sidebar-document-link", "true");
+    await link.click();
+    await expect(page).toHaveURL(/#document-plan$/);
+    const plan = page.getByTestId("issue-plan-document");
+    await expect(plan).toBeVisible();
+    await expect(plan).toContainText("Open the plan from chat.");
+    await expect(page.locator('[role="tab"][data-side-panel-tab-target="document:plan"]')).toHaveAttribute("aria-selected", "true");
   } finally { await f.restore(); }
 });

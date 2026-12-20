@@ -1,17 +1,20 @@
 import { isUuidLike } from "@paperclipai/shared";
+import { parseDocumentAnnotationHash } from "./document-annotation-hash";
+import { parseIssueReferenceFromHref } from "./issue-reference";
 import { parseMentionChipHref } from "./mention-chips";
 
 /**
  * The stored syntax of plain text (a chat message is an agent's prompt). The
- * text is shown as typed; only mention chips, `[label](href)`, and images,
- * `![alt](src)`, have a syntax. The plain-text editor and the plain message
- * bubble both read text with `plainTextLines`, so the box, the bubble and the
- * agent's bytes agree.
+ * text is shown as typed; only mention chips, document links, `[label](href)`,
+ * and images, `![alt](src)`, have a syntax. The plain-text editor and the plain
+ * message bubble both read text with `plainTextLines`, so the box, the bubble
+ * and the agent's bytes agree.
  */
 
 export type PlainTextSegment =
   | { kind: "text"; text: string }
   | { kind: "mention"; label: string; href: string }
+  | { kind: "document"; label: string; href: string }
   | { kind: "image"; alt: string; src: string; title: string | undefined };
 
 // The composer escapes brackets in filenames. Keep the escapes for byte-for-byte serialization.
@@ -29,6 +32,16 @@ export function parsePlainMentionHref(href: string) {
 
 export function mentionSyntax(label: string, href: string) {
   return `[${label}](${href})`;
+}
+
+/**
+ * Whether `href` is a document link: the same document hash parser Markdown
+ * uses, on this task (`#document-plan`) or another issue's document.
+ */
+export function isPlainDocumentHref(href: string): boolean {
+  const hashAt = href.indexOf("#");
+  if (hashAt < 0 || !parseDocumentAnnotationHash(href.slice(hashAt))) return false;
+  return href.startsWith("#") || Boolean(parseIssueReferenceFromHref(href));
 }
 
 /** The ranges of a line that are inline code (a backtick run up to the next run of the same length). */
@@ -70,12 +83,15 @@ export function plainTextLines(text: string): PlainTextSegment[][] {
     for (const match of line.matchAll(NODE_SYNTAX)) {
       const [whole, bang, label, href, title] = match;
       const image = bang === "!";
-      if (!image && (!label || title !== undefined || !parsePlainMentionHref(href))) continue;
+      const document = !image && isPlainDocumentHref(href);
+      if (!image && (!label || title !== undefined || (!document && !parsePlainMentionHref(href)))) continue;
       const start = match.index ?? 0;
       if (start < last || code.some(([from, to]) => start < to && start + whole.length > from)) continue;
       if ((image ? imageSyntax(label, href, title) : mentionSyntax(label, href)) !== whole) continue;
       if (start > last) segments.push({ kind: "text", text: line.slice(last, start) });
-      segments.push(image ? { kind: "image", alt: label, src: href, title } : { kind: "mention", label, href });
+      segments.push(image
+        ? { kind: "image", alt: label, src: href, title }
+        : document ? { kind: "document", label, href } : { kind: "mention", label, href });
       last = start + whole.length;
     }
     if (last < line.length) segments.push({ kind: "text", text: line.slice(last) });
