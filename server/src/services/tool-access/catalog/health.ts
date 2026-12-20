@@ -142,14 +142,14 @@ type HealthDependencies = {
   discovery: ToolCatalogDiscovery;
   setupPolicy: ConnectionSetupPolicy;
   resolveCredentialHeaders: ConnectionCredentialAccess["resolveCredentialHeaders"];
-  resolveSharedGrantCredentialHeaders: ConnectionCredentialAccess["resolveSharedGrantCredentialHeaders"];
+  resolveCredentialHeadersHeldByGrant: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
   refreshManagedGitHubGrantAccess: ReturnType<typeof createGitHubGrantContinuity>["refreshManagedGitHubGrantAccess"];
   ensureRuntimeSlot: ReturnType<typeof createToolRuntimeSlots>["ensureRuntimeSlot"];
   stdioTemplateId(companyId: string, config: Record<string, unknown>): Promise<string>;
 };
 
-export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, discovery, setupPolicy, resolveCredentialHeaders, resolveSharedGrantCredentialHeaders, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
+export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, discovery, setupPolicy, resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId }: HealthDependencies) {
   const { discoverTools, remoteTools, validateAgentMailConnection, validateCogneeConnection } = discovery;
   const { assertConnectorConnectionSetupEnabled } = setupPolicy;
   async function updateConnectionHealth(
@@ -256,7 +256,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
         // A plugin-served connector is healthy when its tools can be listed
         // and its plugin's worker is running to serve them.
         await discoverTools(connection,
-          restConnectorFor(connection) ? await resolveSharedGrantCredentialHeaders(connection, actor) : undefined, actor);
+          restConnectorFor(connection) ? await resolveCredentialHeadersHeldByGrant(connection, actor) : undefined, actor);
         if (connection.transport === "plugin") {
           try {
             await assertPluginConnectionWorker(db, connection);
@@ -282,7 +282,7 @@ export function createConnectionHealth(db: Db, { now, audit, getConnectionRow, d
               })
             : canProbeWithoutAuthorization
               ? {}
-              : await resolveSharedGrantCredentialHeaders(connection, actor)
+              : await resolveCredentialHeadersHeldByGrant(connection, actor)
                 .then((headers) => headers && { ...projectedConnectionHeaders(connection), ...headers });
         // A health check must reach the server, never a cached tool list.
         await remoteTools(connection, credentialHeaders, actor, undefined, unavailableServices, { live: true });

@@ -330,7 +330,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return headers;
   }
 
-  async function resolveSharedGrantCredentialHeaders(
+  async function resolveCredentialHeadersHeldByGrant(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
   ): Promise<Record<string, string> | undefined> {
@@ -341,6 +341,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     ) return undefined;
     const headerRefs = connection.credentialRefs.filter((ref) => ref.placement === "header");
     if (headerRefs.length === 0) return undefined;
+    const headers = await resolveCredentialHeaders(connection, actor);
     const [grant] = await db.select().from(connectionGrants).where(and(
       eq(connectionGrants.companyId, connection.companyId),
       eq(connectionGrants.connectionId, connection.id),
@@ -348,43 +349,11 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       eq(connectionGrants.isDefault, true),
       eq(connectionGrants.status, "active"),
     )).limit(1);
-    if (!grant) return undefined;
-    const scope = credentialScope(connection);
-    const details = {
-      credentialCount: connection.credentialRefs.length,
-      credentialSecretRefCount: connection.credentialSecretRefs.length,
-      credentialScopeType: scope.type,
-      credentialScopeHash: scope.hash,
-    };
-    const headers: Record<string, string> = {};
-    try {
-      for (const ref of headerRefs) {
-        const grantRef = connectionGrantCredentialRef(grant, ref);
-        if (!grantRef) throw unprocessable("A configured credential secret could not be resolved.", {
-          code: "mcp_remote_missing_secret", connectionId: connection.id,
-        });
-        headers[ref.key] = `${ref.prefix ?? ""}${(await resolveOAuthGrantSecret(connection, grant, grantRef, actor, undefined)).value}`;
-      }
-    } catch (error) {
-      await audit({
-        companyId: connection.companyId,
-        connectionId: connection.id,
-        action: "tool_connection.credential_resolution",
-        outcome: "failure",
-        reasonCode: error instanceof HttpError
-          ? String(asRecord(error.details).code ?? "secret_resolution_failed")
-          : "secret_resolution_failed",
-        details,
+    if (grant && headerRefs.some((ref) => !connectionGrantCredentialRef(grant, ref))) {
+      throw unprocessable("A configured credential secret could not be resolved.", {
+        code: "mcp_remote_missing_secret", connectionId: connection.id,
       });
-      throw error;
     }
-    await audit({
-      companyId: connection.companyId,
-      connectionId: connection.id,
-      action: "tool_connection.credential_resolution",
-      outcome: "success",
-      details,
-    });
     return headers;
   }
 
@@ -430,7 +399,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       badRequest(message, { code }),
     ).toString();
   }
-  return { vaultGrantForConnection, resolveCredentialHeaders, resolveSharedGrantCredentialHeaders, resolvedRemoteEndpoint };
+  return { vaultGrantForConnection, resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant, resolvedRemoteEndpoint };
 }
 
 export type ConnectionCredentialAccess = ReturnType<typeof createConnectionCredentialAccess>;
