@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
-import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns } from "@paperclipai/db";
+import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, issues } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -25,7 +25,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
   const headB = "e".repeat(40);
 
   // A review bot whose repository requires the native-sample label, and one pull request on headA.
-  async function labeledPull() {
+  async function labeledPull(onCheckRequest?: (stage: "lookup" | "in_progress") => Promise<void>) {
     const f = await rev.reviewBotFixture();
     const saved = await f.management.configuration(f.endpoint.id, "owner-user");
     await f.management.saveConfiguration(f.endpoint.id, { expectedRevision: saved.revision, configuration: {
@@ -35,13 +35,24 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const pull = { number: 419, title: "Review", body: "", state: "open", draft: true,
       base: { sha: "a".repeat(40), ref: "master" }, head: { sha: headA },
       user: { id: 42, login: "octocat", type: "User" }, labels: [] as Array<{ name: string }> };
+    const writes: Array<{ id: number; external_id: string; status: string; conclusion?: string }> = [];
     f.setSupplementalProviderFetch(async (input, init) => {
       const url = String(input);
       if (url.endsWith("/pulls/419")) return Response.json(pull);
       if (url.includes("/pulls/419/files?"))
         return Response.json([{ filename: "src/math.ts", status: "modified", patch: "@@ -1 +1 @@\n-old\n+new" }]);
-      if (url.includes("/check-runs?")) return Response.json({ check_runs: [] });
-      if (url.includes("/check-runs") && init?.method) return Response.json({ id: 420, html_url: "https://github.com/checks/420" });
+      if (url.includes("/check-runs?")) {
+        await onCheckRequest?.("lookup");
+        const latest = writes.at(-1);
+        return Response.json({ check_runs: latest ? [{ ...latest, app: { id: Number(f.endpoint.botExternalId) } }] : [] });
+      }
+      if (url.includes("/check-runs") && (init?.method === "POST" || init?.method === "PATCH")) {
+        const id = init.method === "POST" ? 420 + writes.length : Number(url.split("/").at(-1));
+        const body = JSON.parse(String(init.body));
+        writes.push({ id, external_id: body.external_id, status: body.status, conclusion: body.conclusion });
+        if (body.status === "in_progress") await onCheckRequest?.("in_progress");
+        return Response.json({ id, html_url: `https://github.com/checks/${id}` });
+      }
       return undefined;
     });
     const webhook = (action: string, delivery: string, label?: string) => f.service.handleWebhook(f.endpoint.publicId, "github",
@@ -79,7 +90,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     const checks = async () => (await actions("github_review_check")).filter(row => (row.payload as { admitted?: boolean }).admitted);
     // The run a delivery's wake starts, once its reviewer has begun the review of the head.
     const begin = async (head: string, delivery: string) => {
-      const receipt = (await reviews()).find(row => row.headSha === head)!;
+      const receipt = (await reviews()).find(row => row.headSha === head && row.event.deliveryId === delivery)!;
       const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId,
         status: "running", runtimeMode: "native", contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id,
           issueId: receipt.issueId, provider: "github", providerMessageId: `pr-event:${delivery}` }) }).returning();
@@ -88,13 +99,13 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       await tools.execute(session, "begin_review", { reviewedCommit: head });
       return { run, session, tools };
     };
-    const assess = async (head: string, delivery: string) => {
-      const { run, session, tools } = await begin(head, delivery);
+    const submit = async (head: string, { run, session, tools }: Awaited<ReturnType<typeof begin>>) => {
       await tools.execute(session, "submit_review", { reviewedCommit: head, score: 5, complete: true,
         summary: "Ready", rationale: "Reviewed the file",
         coverage: { reviewedPaths: ["src/math.ts"], omittedPaths: [], limitations: [] }, findings: [] });
       await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, run.id));
     };
+    const assess = async (head: string, delivery: string) => submit(head, await begin(head, delivery));
     // The check worker's pass: an assessed head's check is settled as owned by its assessment.
     const settleChecks = () => githubReviewCheckService(db, f.providerFetch).processPending();
     // What one delivery left behind for this pull request.
@@ -108,20 +119,23 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
       .map(row => (row.normalizedEvent.githubAutomatic as { context: Record<string, unknown> }).context);
     // The server's check and review projection workers, run until `settled` holds. The check worker waits for the
     // pull's publication lane and publishes a changed state before the check's saved poll deadline.
-    const serveChecks = async (settled: () => Promise<boolean>) => {
+    const withCheckWorkers = async (exercise: () => Promise<void>) => {
       const errors: unknown[] = [];
       const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => errors.push(error) });
       try {
         await registerGitHubReviewProjectionWork(db, coordinator, () => true).ready;
         await githubReviewCheckService(db, f.providerFetch).registerCheckWork(coordinator, () => true).ready;
-        await expect.poll(settled, { timeout: 15_000 }).toBe(true);
+        await exercise();
       } finally {
         await coordinator.stop();
       }
       expect(errors).toEqual([]);
     };
     return { f, pull, webhook, reviews, deliveries, filtered, admitted, handled, actions, checks, begin, assess, settleChecks,
-      serveChecks, outcome, context };
+      withCheckWorkers, writes, submit, outcome, context,
+      serveChecks: (settled: () => Promise<boolean>) => withCheckWorkers(async () => {
+        await expect.poll(settled, { timeout: 15_000 }).toBe(true);
+      }) };
   }
 
   it.each(["sequential", "concurrent"])("admits one review per head: %s label and reopen give one request and one wake", async timing => {
@@ -283,6 +297,107 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     expect(await checks()).toHaveLength(2);
     expect(await status(fresh.id)).toMatchObject({ result: { code: "assessment_owns_check", reviewId: assessed.id } });
     expect(await status(check.id)).toMatchObject({ status: "cancelled", result: { code: "pull_closed" } });
+  });
+
+  it.each(["succeeded", "interrupted"])("replaces a %s run on fast reopen before the worker cancels its check", async terminal => {
+    // Hold the in-progress response through closure, then the old worker's terminal
+    // check lookup through reopen. It will read the *open* pull on its way out.
+    const running = Promise.withResolvers<void>(), lookup = Promise.withResolvers<void>();
+    let ending = false, lookingUp = false;
+    const { pull, webhook, reviews, checks, actions, begin, submit, outcome, writes, withCheckWorkers } =
+      await labeledPull(async stage => {
+        if (stage === "in_progress") await running.promise;
+        if (ending && stage === "lookup") {
+          lookingUp = true;
+          await lookup.promise;
+        }
+      });
+    await withCheckWorkers(async () => {
+      pull.labels = [{ name: "native-sample" }];
+      const labeled = randomUUID(), reopened = randomUUID();
+      let response: Response;
+      try {
+        expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
+          .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+        const { run, tools, session } = await begin(headA, labeled);
+        await expect.poll(() => writes.at(-1)?.status, { timeout: 10_000 }).toBe("in_progress");
+        pull.state = "closed";
+        expect((await webhook("closed", randomUUID())).status).toBe(200);
+        await expect(tools.execute(session, "read_pull_request", { section: "metadata" }))
+          .rejects.toMatchObject({ details: { reasonCode: "github_review_superseded", pullRequestClosed: true } });
+
+        // Teardown after the task is done succeeds; losing the lease before that interrupts the run.
+        if (terminal === "succeeded") await db.update(issues).set({ status: "done" }).where(eq(issues.id, session.issueId));
+        const heartbeat = heartbeatService(db);
+        await heartbeat.terminalizeRunOnLeaseRelease(run);
+        expect(await heartbeat.getRun(run.id)).toMatchObject({ status: terminal });
+        ending = true;
+        running.resolve();
+        await expect.poll(() => lookingUp, { timeout: 10_000 }).toBe(true);
+        expect(await checks()).toMatchObject([{ status: "received", result: { state: "running" } }]);
+        expect(await reviews()).toMatchObject([{ runId: run.id, assessment: null }]);
+
+        pull.state = "open";
+        // Hold back only the new receipt: the replacement check must not inherit
+        // the old run, even if dispatched before its delivery creates the review.
+        response = await db.transaction(async tx => {
+          await tx.execute(sql`lock table chat_github_reviews in share mode`);
+          const result = await webhook("reopened", reopened);
+          expect(result.status).toBe(202);
+          lookup.resolve();
+          await expect.poll(async () => (await checks()).find(row => row.providerActionId === `github-check:${reopened}`)?.result?.state,
+            { timeout: 10_000 }).toBe("queued");
+          expect(await reviews()).toHaveLength(1);
+          return result;
+        });
+      } finally {
+        running.resolve();
+        lookup.resolve();
+      }
+      expect(await outcome(response.status, reopened)).toEqual({ status: 202, admitted: 1, reviews: 2, wakes: 2, checks: 2, filtered: [] });
+      expect((await actions("inbound_wakeup")).map(wake => wake.status)).toEqual(["processed", "processed"]);
+      const fresh = (await reviews()).find(row => row.event.deliveryId === reopened)!;
+      await expect.poll(async () => (await reviews()).find(row => row.id !== fresh.id)?.state, { timeout: 10_000 })
+        .toBe("superseded");
+      const replacement = await begin(headA, reopened);
+      await expect.poll(async () => (await reviews()).find(row => row.id === fresh.id), { timeout: 10_000 })
+        .toMatchObject({ state: "running", runId: replacement.run.id, checkId: String(writes[0].id) });
+      await submit(headA, replacement);
+      await expect.poll(async () => (await checks()).find(row => row.providerActionId === `github-check:${reopened}`)?.result,
+        { timeout: 15_000 }).toMatchObject({ code: "assessment_owns_check", reviewId: fresh.id });
+      expect((await checks()).find(row => row.providerActionId === `github-check:${labeled}`)).toMatchObject({ status: "cancelled" });
+      expect(new Set(writes.map(write => write.external_id)).size).toBe(1);
+      expect(writes.some(write => write.conclusion === "action_required")).toBe(false);
+      expect(writes.at(-1)).toMatchObject({ id: writes[0].id, status: "in_progress" });
+    });
+  });
+
+  it.each(["succeeded", "running"])("ignores another company's %s run when deciding whether to resume a cancelled check", async status => {
+    const { f, pull, webhook, reviews, checks, serveChecks, outcome } = await labeledPull();
+    pull.labels = [{ name: "native-sample" }];
+    const labeled = randomUUID(), reopened = randomUUID();
+    expect(await outcome((await webhook("labeled", labeled, "native-sample")).status, labeled))
+      .toEqual({ status: 202, admitted: 1, reviews: 1, wakes: 1, checks: 1, filtered: [] });
+    pull.state = "closed";
+    expect((await webhook("closed", randomUUID())).status).toBe(200);
+    await serveChecks(async () => (await checks())[0]?.result?.code === "pull_closed");
+
+    // The run FK is by id alone. A foreign terminal run must not retire a local wake;
+    // a foreign live run must not hide a terminal run found via the local wake comment.
+    const [review] = await reviews();
+    const other = await h.seedCompany();
+    const [foreign] = await db.insert(heartbeatRuns).values({ companyId: other.companyId, agentId: other.assignedAgentId,
+      status }).returning();
+    await db.update(chatGitHubReviews).set({ runId: foreign.id }).where(eq(chatGitHubReviews.id, review.id));
+    if (status === "running") {
+      await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.assignedAgentId, status: "succeeded",
+        contextSnapshot: await h.chatWakeContext({ endpointId: f.endpoint.id, issueId: review.issueId,
+          provider: "github", providerMessageId: `pr-event:${labeled}` }) });
+    }
+    pull.state = "open";
+    expect(await outcome((await webhook("reopened", reopened)).status, reopened)).toEqual(status === "running"
+      ? { status: 202, admitted: 1, reviews: 2, wakes: 2, checks: 2, filtered: [] }
+      : { status: 200, admitted: 0, reviews: 1, wakes: 1, checks: 1, filtered: ["review_already_pending"] });
   });
 
   it("starts no second review when the pull request is closed and reopened on its settled head", async () => {
