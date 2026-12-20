@@ -23,7 +23,8 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
   // A peer waiting for this controller to close reclaims the wait. A restart scan may then
   // append its observation of the live peer without changing who owns either run.
   it.each(["idle", "first wait", "peer claim", "peer claim then restart scan",
-    "other owner", "successor starting", "new work", "replaced"] as const)(
+    "other owner", "successor starting", "new work", "replaced",
+    "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"] as const)(
     "allows only close commands while an untouched follow-up waits for this owner: %s", async scenario => {
       vi.stubEnv("PAPERCLIP_CROSS_PROCESS_WORK", "true");
       const { companyId, agentId, runtimeRoot } = environment.current;
@@ -67,7 +68,8 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         if (scenario !== "idle" && scenario !== "replaced") {
           const id = randomUUID();
-          const waitingForOwner = { runId, controllerBootId: scenario === "other owner" ? randomUUID() : bootId };
+          const waitingForOwner = scenario === "unnamed wait after scan" ? undefined
+            : { runId, controllerBootId: scenario === "other owner" ? randomUUID() : bootId };
           await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
             status: "running", invocationSource: "assignment", nativeSessionId: native.normalizedSessionId,
             runnerProfileJson: profile(id) });
@@ -87,7 +89,20 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
               .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, id)));
             expect(peerRow).toMatchObject({ phase: "observed", leaseOwner: claim!.leaseOwner, controllerGeneration: 1 });
             expect(peerRow!.recoveryHistory.at(-1)?.disposition).toBe(scanned ? "awaiting_evidence" : "same_run_resume");
-            expect(currentSameRunResumeClaim(peerRow!)).toMatchObject({ evidence: { waitingForOwner } });
+            expect(currentSameRunResumeClaim(peerRow!)).toMatchObject({ evidence: { waitingForOwner: waitingForOwner ?? null } });
+            // The wait did not prove retirement. A live claim cannot outlast a change of
+            // generation, and a restart observation cannot give the old writer back its run.
+            const peer = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, id));
+            if (scenario === "peer generation lost") {
+              await db.update(nativeRunFinalizations).set({ controllerGeneration: 2, leaseOwner: randomUUID() }).where(peer);
+            } else if (scenario === "peer lease expired") {
+              await db.update(nativeRunFinalizations).set({ leaseExpiresAt: new Date(0) }).where(peer);
+            } else if (scenario === "producer lost after scan") {
+              const [moved] = await db.update(nativeRunFinalizations).set({ controllerBootId: randomUUID(), controllerGeneration: 2 })
+                .where(predecessor).returning();
+              expect(moved!.runnerRetirement).toBeNull();
+              await expect(assertNativeHarnessBackupOwner(db, backupOwner)).rejects.toThrow("native_runner_checkpoint_owner_lost");
+            }
             if (scenario === "successor starting") {
               await db.insert(heartbeatRunEvents).values({ companyId, runId: id, agentId, seq: 1, eventType: PROCESS_START_REQUESTED });
             }
@@ -96,7 +111,8 @@ describeEmbeddedPostgres("settled warm owner's idle close", () => {
 
         const before = (await loadNativeRunnerCheckpoint(db, binding))!;
         authority.queueCommand(scenario === "new work" ? "turn.start" : "runner.drain", {}, "idle-close");
-        if (["other owner", "successor starting", "new work", "replaced"].includes(scenario)) {
+        if (["other owner", "successor starting", "new work", "replaced",
+          "peer generation lost", "peer lease expired", "producer lost after scan", "unnamed wait after scan"].includes(scenario)) {
           await expect(authority.flushCheckpoint()).rejects.toThrow("native_runner_checkpoint_owner_lost");
           expect((await loadNativeRunnerCheckpoint(db, binding))!.records).toEqual(before.records);
           return;
