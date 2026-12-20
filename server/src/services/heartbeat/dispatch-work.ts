@@ -11,18 +11,21 @@ import { logger } from "../../middleware/logger.js";
 
 const MAX_IMMEDIATE_DISPATCHES = 8;
 
+type DispatchOwner = {
+  promoteDueScheduledRetries(): Promise<unknown>;
+  nextScheduledRetryAt(): Promise<number | null>;
+  resolveQueuedRunAgent?(companyId: string, runId: string): Promise<string | undefined>;
+  resumeQueuedRunsAfterDrain(scope?: QueuedRunAgentScope): Promise<unknown>;
+  listUndispatchedQueuedRuns?(scope?: QueuedRunAgentScope): Promise<UndispatchedQueuedRun[]>;
+  schedulingSuppressed(): Promise<boolean>;
+  localDispatch?: ReturnType<typeof processRunDispatch>;
+};
+
 export function registerRunDispatchWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
-  owner: {
-    promoteDueScheduledRetries(): Promise<unknown>;
-    nextScheduledRetryAt(): Promise<number | null>;
-    resolveQueuedRunAgent?(companyId: string, runId: string): Promise<string | undefined>;
-    resumeQueuedRunsAfterDrain(scope?: QueuedRunAgentScope): Promise<unknown>;
-    listUndispatchedQueuedRuns?(scope?: QueuedRunAgentScope): Promise<UndispatchedQueuedRun[]>;
-    schedulingSuppressed(): Promise<boolean>;
-    localDispatch?: ReturnType<typeof processRunDispatch>;
-  },
+  owner: DispatchOwner,
   canRun: () => boolean,
+  earlyQueue?: ReturnType<typeof registerQueuedRunDispatchWork>,
 ) {
   let suppressed = false;
   const retries = registerDeadlineWork(coordinator, DELIVERY_QUEUES.scheduledRetryDispatch, {
@@ -36,6 +39,20 @@ export function registerRunDispatchWork(
     },
     next: () => suppressed ? Promise.resolve(null) : owner.nextScheduledRetryAt(),
   });
+  const queue = earlyQueue ?? registerQueuedRunDispatchWork(coordinator, owner, canRun);
+  return {
+    retries,
+    ready: Promise.all([retries.ready, queue.ready]),
+    wake() { retries.wake(); queue.wake(); },
+    async stop() { await Promise.all([retries.stop(), queue.stop()]); },
+  };
+}
+
+export function registerQueuedRunDispatchWork(
+  coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
+  owner: DispatchOwner,
+  canRun: () => boolean,
+) {
   const scoped = crossProcessWorkEnabled();
   const Hints = scoped ? BoundedDispatchHints : Set<string>;
   const scopes = new Hints(["*"]);
@@ -156,12 +173,7 @@ export function registerRunDispatchWork(
   const unsubscribe = [subscribeTaskDrainChanges(refresh), subscribeTaskDrainExpiry(refresh)];
   if (owner.localDispatch) unsubscribe.push(owner.localDispatch.subscribeAffinityDeadlines(queue.wake));
   unsubscribeRefresh = () => { for (const stop of unsubscribe) stop(); };
-  return {
-    retries,
-    ready: Promise.all([retries.ready, queue.ready]),
-    wake() { scopes.add("*"); retries.wake(); queue.wake(); },
-    async stop() { await Promise.all([retries.stop(), queue.stop()]); },
-  };
+  return { ready: queue.ready, stop: queue.stop, wake() { scopes.add("*"); queue.wake(); } };
 }
 
 const isUuid = (id: unknown): id is string => typeof id === "string" && /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(id);
