@@ -1,4 +1,5 @@
-// Fork-only: a Retry on a task under a board hold is refused by code and names the hold.
+// Fork-only: a custody pause still refuses Retry. The policy note, not the free-text reason,
+// puts it outside ordinary manual pauses, including on a newly added child.
 // Real server, real Postgres, real HTTP routes and a real local process agent; nothing mocked.
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -60,15 +61,17 @@ describeDatabase("Retry on a held task", () => {
           runtimeConfig: { heartbeat: { enabled: true, intervalSec: 0, wakeOnDemand: true } } }).returning();
         const [parent] = await fixture.insert(issues).values({ companyId: company.id, title: "Held parent", status: "todo", responsibleUserId: "local-board" }).returning();
         // Under a held parent, the hold is placed before the task exists, so the task is not one of its members.
+        const custody = { mode: "pause", reason: "Custody hold for the review",
+          releasePolicy: { strategy: "manual", note: "custody" } };
         const parentHold = where === "parent"
-          ? await server.api<{ hold: { id: string } }>("POST", `/issues/${parent!.id}/tree-holds`, { mode: "pause", reason: "Custody hold for the review" })
+          ? await server.api<{ hold: { id: string } }>("POST", `/issues/${parent!.id}/tree-holds`, custody)
           : null;
         const [task] = await fixture.insert(issues).values({ companyId: company.id, title: "Held task", status: "todo", parentId: parent!.id,
           assigneeAgentId: agent!.id, responsibleUserId: "local-board" }).returning();
         const [source] = await fixture.insert(heartbeatRuns).values({ companyId: company.id, agentId: agent!.id, issueId: task!.id, status: "failed", finishedAt: new Date(), responsibleUserId: "local-board", errorCode: "process_failed",
           contextSnapshot: { issueId: task!.id }, resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).returning();
         const taskHold = parentHold
-          ?? await server.api<{ hold: { id: string } }>("POST", `/issues/${task!.id}/tree-holds`, { mode: "pause", reason: "Custody hold for the review" });
+          ?? await server.api<{ hold: { id: string } }>("POST", `/issues/${task!.id}/tree-holds`, custody);
         const holdRoot = where === "task" ? task! : parent!;
         await settleClock(server);
 
