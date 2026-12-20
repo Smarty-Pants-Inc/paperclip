@@ -31,7 +31,10 @@ async function makeRepository(folder: string) {
   await git(folder, "init", "-q", "-b", "main");
   await fs.writeFile(path.join(folder, "a.txt"), "one\n");
   await git(folder, "add", ".");
-  await git(folder, "commit", "-qm", "one");
+  // Fixed dates keep this commit's objects out of .git/objects/aa, which the link cases replace.
+  await run("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "-C", folder, "commit", "-qm", "one"], {
+    env: { ...plainEnv, GIT_AUTHOR_DATE: "@1797718399 +0000", GIT_COMMITTER_DATE: "@1797718399 +0000" },
+  });
 }
 
 beforeEach(async () => {
