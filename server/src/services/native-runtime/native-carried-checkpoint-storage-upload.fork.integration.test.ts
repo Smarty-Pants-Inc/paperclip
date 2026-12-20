@@ -254,10 +254,11 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
   }, 120_000);
 
   it.each([
+    ["Boat signed upload failed: HTTP 403", "native_session_interrupted"],
     ["Unrelated signed upload failed", "native_session_interrupted"],
     ["native_event_replay_conflict: Boat signed upload failed", "native_event_replay_conflict"],
   ])("does not authorize a retry from incidental upload text: %s", async (message, failureCode) => {
-    const f = await seedContinuation(`STORAGE-${failureCode}`, message);
+    const f = await seedContinuation(`STORAGE-${randomUUID()}`, message);
     await f.attempt();
     expect(await f.finalization()).toMatchObject({
       phase: "terminal_failure", failureCode, nextAttemptAt: null,
