@@ -31,9 +31,20 @@ import {
 type ManagedAiRuntime = Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
 type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment>>;
 
+type ValidationInputs = {
+  wakeCommentIds: readonly string[];
+  storedSkillVersions: Record<string, string | null> | null;
+  savedShadowedSkills: ReadonlyArray<{ key: string; shadowedBy: string }>;
+};
+
+function validationKey(input: ValidationInputs) {
+  return JSON.stringify([input.wakeCommentIds, input.storedSkillVersions, input.savedShadowedSkills]);
+}
+
 export interface WarmPrepareSpeculation {
   readonly inputDigest: string;
-  readonly matchesScope: (db: Db, cache: WarmTurnPrepareCache, key: WarmTurnPrepareCacheKey, adapterType: string) => boolean;
+  readonly tryClaim: () => boolean;
+  readonly matchesScope: (db: Db, cache: WarmTurnPrepareCache, key: WarmTurnPrepareCacheKey, adapterType: string, inputs: ValidationInputs) => boolean;
   readonly lookupStartedAtMs: number;
   readonly consume: () => Promise<{
     lookup: WarmTurnPrepareCacheLookupResult;
@@ -69,6 +80,7 @@ export function startWarmPrepareSpeculation(params: {
   resolveObservability?: () => Promise<ResolvedAgentObservability | null>;
   requirePeekHit?: boolean;
 }): WarmPrepareSpeculation | null {
+  const validationInputs = validationKey(params);
   const peeked = params.warmCache.peekCandidate(params.key, params.inputDigest, {
     storedSkillVersions: params.storedSkillVersions,
     savedShadowedSkills: params.savedShadowedSkills,
@@ -135,6 +147,7 @@ export function startWarmPrepareSpeculation(params: {
     observabilityPromise.catch(() => {});
   }
 
+  let claimed = false;
   let disposed = false;
   let ownershipTransferred = false;
   const transferAiRuntimeOwnership = () => {
@@ -159,9 +172,15 @@ export function startWarmPrepareSpeculation(params: {
 
   return {
     inputDigest: params.inputDigest,
-    matchesScope: (db, cache, key, adapterType) => !disposed && !ownershipTransferred &&
+    tryClaim: () => {
+      if (claimed || disposed || ownershipTransferred) return false;
+      claimed = true;
+      return true;
+    },
+    matchesScope: (db, cache, key, adapterType, inputs) => !disposed && !ownershipTransferred &&
       db === params.db && cache === params.warmCache && adapterType === params.adapterType &&
-      key.companyId === params.companyId && key.agentId === params.agentId && key.issueId === params.issueId,
+      key.companyId === params.key.companyId && key.agentId === params.key.agentId && key.issueId === params.key.issueId &&
+      validationInputs === validationKey(inputs),
     lookupStartedAtMs,
     transferAiRuntimeOwnership,
     dispose,

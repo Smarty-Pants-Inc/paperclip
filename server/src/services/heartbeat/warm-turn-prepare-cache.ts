@@ -240,6 +240,11 @@ export class WarmTurnPrepareCache {
     return this.entries.has(formatWarmTurnPrepareCacheKey(key));
   }
 
+  isCurrentEntry(key: WarmTurnPrepareCacheKey, version: number): boolean {
+    const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
+    return entry?.entryVersion === version && this.now() - entry.cachedAtMs <= this.ttlMs;
+  }
+
   peekCandidate(
     key: WarmTurnPrepareCacheKey,
     inputDigest: string,
@@ -266,7 +271,7 @@ export class WarmTurnPrepareCache {
       entryVersion: entry.entryVersion,
       resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
       observabilityCache: entry.snapshot.observabilityCache,
-      hasEmptySecretManifest: entry.snapshot.secretManifest.length === 0,
+      hasEmptySecretManifest: Array.isArray(entry.snapshot.secretManifest) && entry.snapshot.secretManifest.length === 0,
     };
   }
 
@@ -336,6 +341,8 @@ export class WarmTurnPrepareCache {
         ? { fingerprint: entry.fingerprint, watermarks: entry.watermarks }
         : undefined,
     });
+    // A concurrent replacement or invalidation wins over this in-flight read.
+    if (this.entries.get(formatted) !== entry) return { hit: false, reason: "no_entry" };
     if (!validation.ok) {
       this.entries.delete(formatted);
       return {
@@ -364,6 +371,7 @@ export class WarmTurnPrepareCache {
     // A cached configuration outlives a single preparation. A lost or
     // damaged bundle must go through authorized selection and publication again.
     const available = await Promise.all(entry.snapshot.runtimeSkillEntries.map(preparedSkillAvailable));
+    if (this.entries.get(formatted) !== entry) return { hit: false, reason: "no_entry" };
     if (available.includes(false)) {
       this.entries.delete(formatted);
       return { hit: false, reason: "skill_versions_changed" };

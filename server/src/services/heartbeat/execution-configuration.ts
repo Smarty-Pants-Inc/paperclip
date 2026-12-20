@@ -170,9 +170,11 @@ export function buildHeartbeatWorkspaceConfiguration(
 
 /** Assembles effective run configuration; the executor retains cleanup ownership. */
 export async function prepareHeartbeatExecutionConfiguration(db: Db, input: HeartbeatExecutionConfigurationInput) {
-  let activeSpeculation: WarmPrepareSpeculation | null = input.prefetchedWarm ?? null;
+  // Claim before the first await. A second caller must neither take nor dispose the first caller's runtime.
+  const prefetchedWarm = input.prefetchedWarm?.tryClaim() ? input.prefetchedWarm : null;
+  let activeSpeculation: WarmPrepareSpeculation | null = prefetchedWarm;
   try {
-    return await prepareHeartbeatExecutionConfigurationInner(db, input, (spec) => {
+    return await prepareHeartbeatExecutionConfigurationInner(db, { ...input, prefetchedWarm }, (spec) => {
       activeSpeculation = spec;
     });
   } finally {
@@ -348,9 +350,12 @@ async function prepareHeartbeatExecutionConfigurationInner(
   if (!warmEligible && warmCacheKey) {
     warmCache.invalidate(warmCacheKey);
   }
+  const matchesPrefetch = (spec: WarmPrepareSpeculation, key: WarmTurnPrepareCacheKey) =>
+    spec.inputDigest === warmInputDigest && spec.matchesScope(db, warmCache, key, agent.adapterType, {
+      wakeCommentIds, storedSkillVersions: normalizedStoredSkillVersions, savedShadowedSkills,
+    });
   const reusablePrefetch =
-    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest &&
-    input.prefetchedWarm.matchesScope(db, warmCache, warmCacheKey, agent.adapterType)
+    warmEligible && warmCacheKey && input.prefetchedWarm && matchesPrefetch(input.prefetchedWarm, warmCacheKey)
       ? input.prefetchedWarm
       : null;
   if (input.prefetchedWarm && !reusablePrefetch) {
@@ -410,9 +415,19 @@ async function prepareHeartbeatExecutionConfigurationInner(
     // The revision fingerprint need not change when a consumed secret rotates or is revoked.
     // Reject before reuse; the dispatch and replacement-launch fences recheck under lock.
     if (lookup.hit && !await runtimeSecretManifestIsCurrent(db, agent.companyId, lookup.snapshot.secretManifest)) {
-      warmCache.invalidate(warmCacheKey);
+      if (warmCache.isCurrentEntry(warmCacheKey, lookup.entryVersion)) warmCache.invalidate(warmCacheKey);
       await speculation.dispose();
       lookup = { hit: false, reason: "secret_manifest_changed" };
+    }
+    // Resolve the speculative runtime before the final identity check. Hand off
+    // synchronously so an intervening replacement cannot inherit the runtime.
+    const prefetchedAi = lookup.hit && prefetchedAiPromise
+      ? await prefetchedAiPromise.then(runtime => ({ runtime }), error => ({ error }))
+      : null;
+    if (lookup.hit && (!warmCache.isCurrentEntry(warmCacheKey, lookup.entryVersion) ||
+        (prefetchedAi && !matchesPrefetch(speculation, warmCacheKey)))) {
+      await speculation.dispose();
+      lookup = { hit: false, reason: "no_entry" };
     }
     warmCacheSpans.push(recordWarmPrepareCacheLookupTelemetry({
       runId: run.id, companyId: agent.companyId, agentId: agent.id, issueId,
@@ -440,7 +455,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
         : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
+          if (prefetchedAi && "error" in prefetchedAi) throw prefetchedAi.error;
+          managedAiRuntime = prefetchedAi?.runtime ?? await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             responsibleUserId,
@@ -448,9 +464,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
-          })));
+          }));
           onManagedAiRuntimeAcquired(managedAiRuntime);
-          if (prefetchedAiPromise) speculation.transferAiRuntimeOwnership();
+          if (prefetchedAi) speculation.transferAiRuntimeOwnership();
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =
