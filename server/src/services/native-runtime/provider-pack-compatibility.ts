@@ -30,6 +30,21 @@ export type ProviderPackIdentity = {
   };
 };
 
+/**
+ * Smarty seam: whether the operator's current Pi pack replaces a continuing
+ * conversation's saved one. Only a different pack that keeps the saved pack's Pi interface does:
+ * same schema and target, same pi_rpc compatibility revision, contract digest and Pi version.
+ */
+export function supersedesSavedPiProviderPack(saved: ProviderPackIdentity, current: ProviderPackIdentity): boolean {
+  const revision = current.payload?.compatibility?.pi_rpc;
+  return saved.digest !== current.digest && saved.schema === current.schema
+    && canonicalProviderPackJson(saved.payload?.target) === canonicalProviderPackJson(current.payload?.target)
+    && Number.isSafeInteger(revision) && revision! >= 1 && saved.payload?.compatibility?.pi_rpc === revision
+    && /^sha256:[a-f0-9]{64}$/.test(current.payload?.contractDigest ?? "") && saved.payload?.contractDigest === current.payload.contractDigest
+    && typeof current.payload.pi_rpc?.version === "string" && !!current.payload.pi_rpc.version
+    && saved.payload?.pi_rpc?.version === current.payload.pi_rpc.version;
+}
+
 export function providerPackIncompatible(check: string, detail: string): Error & { failureCheck: string } {
   return Object.assign(new Error(`runner_remote_provider_artifact_incompatible: ${detail}`), { failureCheck: check });
 }
