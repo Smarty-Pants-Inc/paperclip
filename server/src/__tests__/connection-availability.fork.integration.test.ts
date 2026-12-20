@@ -145,7 +145,8 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       db = createDb(store.connectionString);
     }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
     afterAll(async () => { await db?.$client.end(); await store?.cleanup(); });
-    it.each(["different grant", "edit", "unchanged"])("keeps the first app's evidence when a second disappears: %s", async change => {
+    for (const legacy of [false, true]) it.each(["different grant", "edit", "unchanged"])(
+      `keeps the first app's evidence when a second disappears (${legacy ? "pre-update" : "current"}): %s`, async change => {
       const { companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service, run } = await task("policy", {}, db);
       await db.update(toolApplications).set({ name: "First ledger" }).where(eq(toolApplications.id, connection.applicationId));
       await db.update(toolConnections).set({ name: "First ledger connection" }).where(eq(toolConnections.id, connection.id));
@@ -164,7 +165,7 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
         contractJson: { revision: "standalone-v1", objective: "Conformance", criteria: [{ id: "objective", requirement: "Complete" }] },
         canonicalSha256: contract.completionContractSha256, createdByActorType: "system", createdByActorId: "test" });
       const pointer = () => createHeartbeatRunState(db).getTaskSession(companyId, agentId, adapterType, issueId);
-      async function publish(expected: string[]) {
+      async function publish(expected: string[], preUpdate = false) {
         const runId = randomUUID(), sourceInstanceId = randomUUID();
         const prior = await pointer();
         await db.insert(heartbeatRuns).values({ ...scope, ...contract, id: runId, status: "running", runtimeMode: "native", nativeIssueId: issueId,
@@ -180,6 +181,7 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
         await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", controllerBootId: owner.bootId,
           controllerGeneration: 1, leaseOwner: owner.leaseOwner, leaseExpiresAt: new Date(Date.now() + 60_000) });
         const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams({ sessionId }, current.prepared.configuredModel, current.prepared.sessionConfigMetadata);
+        if (preUpdate && sessionParamsJson) delete sessionParamsJson.__paperclipConnectionSources;
         const port = new PaperclipControlPlanePort(db, { ...identity, ...contract, sourceInstanceId, controlPlaneSourceInstanceId: randomUUID() },
           { taskSessionPublicationOwner: owner, taskSessionPublication: { taskKey: issueId, adapterType, sessionParamsJson } });
         await port.openRun({ ...CONTROL_PLANE_CONFORMANCE_OPEN, identity, sourceInstanceId });
@@ -192,11 +194,18 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
         expect(published!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
         expect(await pointer()).toMatchObject({ lastRunId: runId, sessionParamsJson: { sessionId } });
       }
-      await publish([connection.id, second.connection.id]);
+      // The earlier release could also save a conversation while the first app was already hidden.
+      if (!legacy) await publish([connection.id, second.connection.id]);
       await visible(false);
-      await publish([second.connection.id]);
+      await publish([second.connection.id], legacy);
       if (change === "different grant") await service.addConnectionInstallation(connection.id, { isDefault: true });
-      if (change === "edit") await edit("Use the replacement ledger.");
+      if (change === "edit") {
+        await edit("Use the replacement ledger.");
+        // The PATCH route records this activity after its service call. Pre-update rows have only this evidence.
+        if (legacy) await db.insert(activityLog).values({ companyId, actorType: "user", actorId: "owner", action: "tool_connection.updated",
+          entityType: "tool_connection", entityId: connection.id, details: { agentInstructionsChanged: true } });
+      }
+      if (legacy) await publish([second.connection.id]);
       await db.insert(toolPolicies).values({ companyId, policyType: "block", name: "Pause second ledger", selectors: { connectionId: second.connection.id } });
       await publish([]);
       await visible(true);
