@@ -9,6 +9,7 @@ import { hasPendingNativeRunStop } from "./native-cancellation-request.js";
 import { settleNativeTerminalWake } from "./native-run-projection.js";
 import { notifyDeferredWakesForIssue } from "../deferred-execution-notifications.js";
 import { REFUSED_WAITER_ENDED_AT_BOUND } from "./refused-waiter-end-receipt.js";
+import { handBackRefusedWaiterMessages } from "./refused-waiter-handback.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { currentSameRunResumeClaim, dueWithinOwnerWaitBound, FROM_SAME_RUN_CLAIM_KEY, sameRunClaimOwnerWait } from "./same-run-resume-disposition.js";
 import { OWN_PROCESS_START_EVENT_TYPES } from "../native-process-start-events.js";
@@ -277,6 +278,9 @@ export async function endRefusedOwnerWaitAtBound(tx: Parameters<Parameters<Db["t
   await tx.update(nativeRunFinalizations).set({
     failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ [REFUSED_WAITER_ENDED_AT_BOUND]: true })}::jsonb`,
   }).where(and(eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId)));
+  // A person's messages that started it (its own claimed wake, and wakes merged into it) were never sent: hand them
+  // back once, in order, before that claim settles.
+  await handBackRefusedWaiterMessages(tx as unknown as Db, { run: ended, issueId: coordinator.issueId });
   // Its own claimed wake ends with it, as a run's end settles it.
   await settleNativeTerminalWake(tx as unknown as Db, ended);
   await tx.update(issues).set({ executionRunId: null, executionAgentNameKey: null, executionLockedAt: null, updatedAt: now })
