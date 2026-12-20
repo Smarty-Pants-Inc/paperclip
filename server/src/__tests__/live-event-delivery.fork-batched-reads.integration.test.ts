@@ -66,6 +66,16 @@ const support = await getEmbeddedPostgresTestSupport();
     await drain();
     expect.soft(gaps.splice(0)).toEqual([]);
 
+    // The lost runner activity activates a task panel, even if no other state changes follow it.
+    const eventType = "runtime.activity.recorded";
+    publishLiveEvent({ companyId: b, type: "heartbeat.run.event", payload: {
+      issueId: randomUUID(), runId: randomUUID(), agentId: randomUUID(), seq: 1, eventType,
+      payload: { prpEvent: { eventType, sourceKind: "runner", payload: { namespace: "test", activityKey: "open" } } },
+    } });
+    overflow();
+    await drain();
+    expect.soft(gaps.splice(0)).toEqual([b]);
+
     publishLiveEvent({ companyId: b, type: "activity.logged", payload: { action: "issue.comment_added" } });
     overflow();
     overflow();

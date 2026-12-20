@@ -6,13 +6,14 @@ type LiveEventPayload = Record<string, unknown>;
 type LiveEventListener = (event: LiveEvent) => void;
 export type LiveEventSource = { activityId: string } | { runEventId: number };
 
-// Neither controller handoff nor a full publication queue needs to refresh REST
-// queries for lost transcript chunks. Progress and unknown types still need it.
+// Controller handoff skips these four streams. On cross-process overflow only logs, tool
+// progress, activity and plain assistant or item.delta rows are stream-only. A prpEvent
+// or an issue ID with a run ID makes even those rows state (see isStreamingOnly).
 export const STREAMING_ONLY_LIVE_EVENTS: ReadonlySet<LiveEventType> = new Set<LiveEventType>([
-  "heartbeat.run.event",
-  "heartbeat.run.log",
-  "heartbeat.run.tool_progress",
-  "heartbeat.run.activity",
+  "heartbeat.run.event", // Transcript rows, native frames, plugin activations and run receipts.
+  "heartbeat.run.log", // Output chunks.
+  "heartbeat.run.tool_progress", // Latest progress snapshot for a running tool call.
+  "heartbeat.run.activity", // Last output time for a run without a transcript subscription.
 ]);
 type CompanyPublicationListener = (event: LiveEvent, source?: LiveEventSource) => void;
 

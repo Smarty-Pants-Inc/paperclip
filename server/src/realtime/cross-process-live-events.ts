@@ -69,6 +69,17 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isStreamingOnly(event: LiveEvent) {
+  if (event.type !== "heartbeat.run.event") return STREAMING_ONLY_LIVE_EVENTS.has(event.type);
+  const { eventType, payload, issueId, runId } = event.payload;
+  // Only plain output can be lost without recovery. Activations, run receipts and unknown types need it.
+  if (eventType !== "assistant" && eventType !== "item.delta") return false;
+  // Any native frame can reveal runtime selection, including a usage item or a text delta.
+  if (record(payload) && "prpEvent" in payload) return false;
+  // The first frame a tab sees for an issue run refreshes context usage. Only the tab knows which one.
+  return typeof issueId !== "string" || typeof runId !== "string";
+}
+
 function parseEntry(entry: unknown): LiveEventEntry {
   if (!Array.isArray(entry)) throw new Error("Invalid live event entry");
   if (entry[0] === "g") {
@@ -251,7 +262,7 @@ export function registerCrossProcessLiveEvents(db: Db) {
 
   const unsubscribe = subscribeCompanyLivePublications((event, source) => {
     if (stopped || !isUuidLike(event.companyId)) return;
-    const streaming = STREAMING_ONLY_LIVE_EVENTS.has(event.type);
+    const streaming = isStreamingOnly(event);
     let encoded: EncodedLiveEvent | undefined;
     let oversizedBytes: number | null = null;
     try {
