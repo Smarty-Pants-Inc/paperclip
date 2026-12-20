@@ -68,7 +68,9 @@ describe('board-filed low trust work returning to the configured checker', () =>
   }
 
   for (const via of ['native','API']) for (const mode of ['active','none','paused','terminated','cap','wake-off','board-auth','agent-create','worker-api',...(via==='native'?['live-event']:[])]) {
-    it(`${via} ${mode}`,async () => {
+    // Known RED (#28693): remove .fails when Resume delivers a paused checker's review.
+    const check = mode === 'paused' ? it.fails : it;
+    check(`${via} ${mode}`,async () => {
       const companyId=randomUUID(), userId=randomUUID(), worker=randomUUID(), checker=randomUUID(), projectId=randomUUID(), stageId=randomUUID();
       const label=`${via} ${mode}`;
       await db.insert(authUsers).values({id:userId,name:'Filer', email:`${userId}@example.invalid`, createdAt:new Date(),updatedAt:new Date()});
@@ -156,7 +158,7 @@ describe('board-filed low trust work returning to the configured checker', () =>
           }:undefined);
           await snapshot(mode==='live-event'?'after-finish':'before-dispatch');
           expect(finished.phase).toBe(mode==='terminated'?'retryable_failure':'committed');
-          if(!['none','terminated','live-event'].includes(mode)) expect(await wakes()).toMatchObject([{reason:'execution_review_requested',status:'queued',runId:null}]);
+          if(!['none','terminated','live-event','paused'].includes(mode)) expect(await wakes()).toMatchObject([{reason:'execution_review_requested',status:'queued',runId:null}]);
           if(mode!=='live-event') await heartbeat.registerDeferredReceiptWork(coordinator,()=>true).ready;
         } else {
           if(mode==='worker-api') {
@@ -168,7 +170,7 @@ describe('board-filed low trust work returning to the configured checker', () =>
           expect(change.status).toBe(mode==='terminated'?409:200);
         }
         await heartbeat.drainActiveRunExecutions();
-        if (mode!=='none' && (await task()).status==='in_review' && !(via==='API'&&mode==='paused')) {
+        if (mode!=='none' && (await task()).status==='in_review' && mode!=='paused') {
           await vi.waitFor(async()=>{
             const ws=await wakes();
             expect(ws.some(w=>w.requestedByActorId!=='native-status-committer')).toBe(true);
@@ -179,29 +181,27 @@ describe('board-filed low trust work returning to the configured checker', () =>
         if (!['none','terminated'].includes(mode)) expect(await task()).toMatchObject({status:'in_review',assigneeAgentId:checker,
           executionState:{status:'pending',currentStageId:stageId,currentParticipant:{type:'agent',agentId:checker},returnAssignee:{type:'agent',agentId:worker}}});
         if (mode==='paused') {
-          expect(await runs()).toHaveLength(0);
-          if(via==='native') {
-            const intent=async()=>(await wakes()).find(w=>w.requestedByActorId==='native-status-committer');
-            expect(await intent()).toMatchObject({status:'queued',error:expect.stringContaining('not invokable')});
-            const resumed=await api('POST',`/agents/${checker}/resume`,{});
-            expect(resumed.status).toBe(200);
-            resetProcessRunAdmissionForTests();
-            await lifecycle!.process(checker);
-            const ready=await checkerState();
-            console.log('RESUME',JSON.stringify({label,code:resumed.status,ready}));
-            expect(ready).toMatchObject({status:'idle',lifecycle:'ready'});
-            await vi.waitFor(async()=>expect(['skipped','coalesced','completed']).toContain((await intent())?.status),{timeout:65000,interval:250});
-            await snapshot('resumed-by-deadline');
-            expect((await intent())?.status).toBe('skipped');
-            expect(await runs()).toHaveLength(0);
-          } else {
-            expect(await wakes()).toHaveLength(0);
-            const resumed=await api('POST',`/agents/${checker}/resume`,{}); expect(resumed.status).toBe(200);
-            resetProcessRunAdmissionForTests(); await lifecycle!.process(checker);
-            expect(await checkerState()).toMatchObject({status:'idle',lifecycle:'ready'});
-            await heartbeat.drainActiveRunExecutions(); await snapshot('resumed');
-            expect(await wakes()).toHaveLength(0);
-          }
+          expect((await runs()).filter(run => run.startedAt)).toHaveLength(0);
+          if (via === 'API') await heartbeat.registerDeferredReceiptWork(coordinator, () => true).ready;
+          await heartbeat.registerRunDispatchWork(coordinator, () => true).ready;
+          const resumed = await api('POST', `/agents/${checker}/resume`, {});
+          expect(resumed.status).toBe(200);
+          resetProcessRunAdmissionForTests();
+          await lifecycle!.process(checker);
+          expect((await checkerState()).lifecycle).toBe('ready');
+          // Let outstanding intents settle on their real deadlines. One intent and
+          // its delivery name one run, not two independent review requests.
+          const reviewWakes = async () => (await wakes()).filter(w => w.reason === 'execution_review_requested');
+          await vi.waitFor(async () => {
+            const pending = (await reviewWakes()).filter(w => ['queued', 'claimed', 'deferred_issue_execution'].includes(w.status));
+            expect(pending).toHaveLength(0);
+          }, { timeout: 65_000, interval: 250 });
+          await heartbeat.drainActiveRunExecutions();
+          await snapshot('resumed');
+          const starts = (await runs()).filter(r => r.contextSnapshot?.wakeReason === 'execution_review_requested' && r.startedAt);
+          expect(starts, 'Resume must start exactly one review run').toHaveLength(1);
+          const deliveries = (await reviewWakes()).filter(w => w.requestedByActorId !== 'native-status-committer' && w.runId);
+          expect(deliveries).toMatchObject([{ runId: starts[0]!.id }]);
         } else if(mode==='terminated') {
           expect((await task()).status).toBe('in_progress'); expect(await wakes()).toHaveLength(0);
         } else if(mode==='wake-off') {
