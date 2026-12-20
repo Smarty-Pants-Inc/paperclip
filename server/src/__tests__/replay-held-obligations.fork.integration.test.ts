@@ -1163,7 +1163,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         if (steps.includes("stop")) return;
         const directions = async () => ((await api.get(`${path}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[])
           .filter(row => row.authorType === "system" && /Send a new message/.test(row.body));
-        if (!blocked) expect.soft(await directions(), "tell the board why work is waiting").toHaveLength(1);
+        if (!blocked) {
+          const notices = await directions();
+          expect.soft(notices, "tell the board why work is waiting").toHaveLength(1);
+          if (steps.includes("discard all")) expect.soft(notices[0]?.body ?? "").not.toContain("waiting from");
+        }
         closeProcessRunAdmission();
         if (!blocked) await api.patch(path).send({ status: "blocked", unblockDescriptor: hold }).expect(200);
         await api.patch(path).send({ status: "todo" }).expect(200);
