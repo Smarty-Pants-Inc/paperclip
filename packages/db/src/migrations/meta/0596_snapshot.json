@@ -1,5 +1,5 @@
 {
-  "id": "9e5cb953-ed69-44ac-b85e-b8c8067d8436",
+  "id": "a2f38d51-0161-4d93-9cb8-a65265cff7d7",
   "prevId": "f8c2a31e-0279-4357-8f0f-2af6755834cd",
   "version": "7",
   "dialect": "postgresql",
@@ -19630,12 +19630,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": "'active'"
-        },
-        "deletion_reservations": {
-          "name": "deletion_reservations",
-          "type": "jsonb",
-          "primaryKey": false,
-          "notNull": false
         },
         "pause_reason": {
           "name": "pause_reason",
@@ -54035,45 +54029,6 @@
       "checkConstraints": {},
       "isRLSEnabled": false
     },
-    "public.kept_storage_usage": {
-      "name": "kept_storage_usage",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "boolean",
-          "primaryKey": true,
-          "notNull": true,
-          "default": true
-        },
-        "kept_bytes": {
-          "name": "kept_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        },
-        "reserved_bytes": {
-          "name": "reserved_bytes",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 0
-        }
-      },
-      "indexes": {},
-      "foreignKeys": {},
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {},
-      "checkConstraints": {
-        "kept_storage_usage_one_row": {
-          "name": "kept_storage_usage_one_row",
-          "value": "\"kept_storage_usage\".\"id\""
-        }
-      },
-      "isRLSEnabled": false
-    },
     "public.labels": {
       "name": "labels",
       "schema": "",
@@ -69474,12 +69429,6 @@
           "primaryKey": false,
           "notNull": true
         },
-        "byte_size": {
-          "name": "byte_size",
-          "type": "bigint",
-          "primaryKey": false,
-          "notNull": false
-        },
         "attempts": {
           "name": "attempts",
           "type": "integer",
@@ -78026,6 +77975,13 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
+        },
+        "primary_agent_listed": {
+          "name": "primary_agent_listed",
+          "type": "boolean",
+          "primaryKey": false,
+          "notNull": true,
+          "default": true
         },
         "created_at": {
           "name": "created_at",

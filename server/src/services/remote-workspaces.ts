@@ -1,6 +1,10 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
+import { firstPublication, joinInitialSave, reportInitialSaveFailure, startInitialSave } from "./remote-workspace-initial-save.js";
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, checkoutMismatch, provisionedCheckoutMismatch, newInitialRecipe,
+  pinnedInitialSource, recipeOwnsSource, sealInitialRecipe, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
+import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
@@ -12,7 +16,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { sandboxDiskFullFaultTarget } from "./sandbox-disk-full-fault.js";
 import { REUSABLE_SANDBOX_MIN_FREE_BYTES, retireFullReusableSandbox, retireLowSpaceReusableSandbox } from "./full-reusable-sandbox.js";
 import {
-  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issues, workspaceOperations, type Db,
+  companies, environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueComments, issues, workspaceOperations, type Db,
 } from "@paperclipai/db";
 import {
   adapterSupportsRemoteManagedEnvironments, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, remoteWorkspaceSourceSchema,
@@ -274,6 +278,23 @@ export async function reserveRemoteWorkspace(input: {
     let selected = input.fresh
       ? input.fresh.attemptId
       : (bindIssueWorkspace ? (input.existingWorkspaceId ?? issue.executionWorkspaceId) : input.existingWorkspaceId);
+    // Retry can request a fresh checkout when preparation failed before publishing a run
+    // reference. That is not a request to discard the bound task's only restore point.
+    // A deliberate change of workspace clears or replaces the binding before reservation.
+    if (input.fresh && bindIssueWorkspace && issue.executionWorkspaceId && issue.executionWorkspaceId !== selected) {
+      const previous = await currentWorkspace(tx, input.companyId, issue.executionWorkspaceId);
+      const prior = readRemoteWorkspaceAuthority(previous.metadata);
+      const recipe = prior && !prior.snapshotId ? initialRecipe(previous) : null;
+      if (recipe?.sealedAt && !recipe.publication && recipe.issueId === issue.id) {
+        // Keep the normal writer/epoch checks below. Only a fenced epoch can start a
+        // replacement; an unsaved live allocation must not be reused as a fresh one.
+        if (!prior || prior.epoch <= recipe.epoch || prior.location || prior.dirty || previous.sourceIssueId !== issue.id
+          || previous.projectWorkspaceId !== input.projectWorkspaceId) {
+          throw new Error(`${INITIAL_SOURCE_UNAVAILABLE}: Finish recovery of the original workspace or deliberately reset the task to a new isolated workspace.`);
+        }
+        selected = previous.id;
+      }
+    }
     // Without a workspace chosen by the caller, a task still bound to a retired
     // workspace gets a new one. The retired row and its snapshot stay unchanged.
     if (!input.fresh && !input.existingWorkspaceId && selected) {
@@ -465,6 +486,61 @@ async function isRetiredOwnAllocation(db: Db, workspace: Workspace, lease: Envir
   return Boolean(snapshot && !["pending", "uploaded"].includes(snapshot.status));
 }
 
+// The loss warning predates this decision. Serialize preparation and save retries on the
+// task: system comments have no author ID, so their request key alone is not unique.
+async function refuseInitialRecovery(input: { db: Db; runId: string }, recipe: InitialRecipe, epoch: number,
+  failure: { path: string | null; moved?: boolean }, cause?: unknown): Promise<never> {
+  const { companyId, issueId, workspaceId } = recipe;
+  await input.db.transaction(async tx => {
+    await lockWorkspaceRunParents(tx, companyId, input.runId, issueId);
+    const workspace = await currentWorkspace(tx, companyId, workspaceId);
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!authority || authority.epoch !== epoch || authority.writerRunId !== input.runId || authority.snapshotId
+      || initialRecipe(workspace)?.operationId !== recipe.operationId) return;
+    const clientRequestId = `initial-recovery-stopped:${workspaceId}:${epoch}`;
+    const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+      eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    if (prior) return;
+    // Never copy remote paths, repository URLs, branch names or Git errors into task text.
+    const pin = recipe.repositories.find(repo => repo.path === failure.path);
+    const label = pin?.path === "." ? "primary checkout"
+      : `additional checkout ${recipe.repositories.filter(repo => repo.path !== ".").findIndex(repo => repo === pin) + 1}`;
+    const reason = !pin ? "the original checkouts or provisioning steps could not be verified"
+      : failure.moved ? `provisioning moved the ${label} from its recorded commit or branch (commit ${pin.commit.slice(0, 12)})`
+      : `the recorded commit ${pin.commit.slice(0, 12)} for the ${label} was unavailable or could not be verified`;
+    const { issueService } = await import("./issues.js");
+    await issueService(tx as unknown as Db).addComment(issueId,
+      `Recovery stopped because ${reason}. ` + (failure.moved
+        // Recovery reruns the recorded provisioning steps, so no retry can keep that checkout where it was recorded.
+        ? "Recovery reruns the recorded provisioning steps, so a retry stops the same way: explicitly choose to start from the current source."
+        : "Restore the original source and retry, or explicitly choose to start from the current source."),
+      {}, { authorType: "system", clientRequestId,
+        presentation: systemNoticePresentation({ tone: "warning", title: "Workspace recovery stopped" }) });
+  });
+  throw new Error(INITIAL_SOURCE_UNAVAILABLE, { cause });
+}
+
+async function reportPendingRepository(input: { db: Db; runId: string }, recipe: InitialRecipe, epoch: number) {
+  const { companyId, issueId, workspaceId } = recipe;
+  await input.db.transaction(async tx => {
+    await lockWorkspaceRunParents(tx, companyId, input.runId, issueId);
+    const workspace = await currentWorkspace(tx, companyId, workspaceId);
+    const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+    if (!authority?.snapshotId || authority.epoch !== epoch || authority.writerRunId !== input.runId) return;
+    const clientRequestId = `recovered-repository-pending:${workspaceId}:${epoch}`;
+    const [prior] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+      eq(issueComments.clientRequestId, clientRequestId))).limit(1);
+    if (prior) return;
+    const { issueService } = await import("./issues.js");
+    await issueService(tx as unknown as Db).addComment(issueId,
+      "The original checkouts were restored and saved. An additional repository is pending. Check its branch and access, then retry.",
+      {}, { authorType: "system", clientRequestId,
+        presentation: systemNoticePresentation({ tone: "warning", title: "Additional repository pending" }) });
+  });
+}
+
 function isLocalDiskFullError(error: unknown): boolean {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth++) {
     const code = (cause as { code?: unknown }).code;
@@ -478,6 +554,7 @@ export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   source?: RemoteWorkspaceSource; assertOwned?: () => Promise<void>;
+  deferInitialSave?: boolean;
   provisionCommand?: string | null; runtimeProvisionCommand?: string | null; storage?: StorageService;
   buildLeaseMetadata?: (ctx: { lease: EnvironmentLease; remoteRoot: string }) => Record<string, unknown>;
 }) {
@@ -490,6 +567,15 @@ export async function prepareRemoteWorkspace(input: {
   if (!initial || initial.writerRunId !== input.runId || !input.lease.environmentId || !input.lease.providerLeaseId
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
+  const commands = [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand];
+  const priorRecipe = initial.snapshotId ? null : initialRecipe(input.workspace);
+  const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
+  const source = input.source ?? initial.source;
+  let checkout = source;
+  if (recovering) {
+    try { checkout = pinnedInitialSource(recovering, source, commands, input.workspace.projectWorkspaceId); }
+    catch (error) { return refuseInitialRecovery(input, recovering, initial.epoch, { path: null }, error); }
+  }
   const sameAllocation = initial.location?.providerLeaseId === input.lease.providerLeaseId
     && initial.location?.environmentId === input.lease.environmentId;
   if (initial.location && !sameAllocation && initial.dirty) {
@@ -594,12 +680,13 @@ export async function prepareRemoteWorkspace(input: {
       }
     } else {
       try {
-        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: initial.source,
+        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: recovering ? checkout : initial.source,
           preparationIdentity,
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
           resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId) })) === true;
       } catch (error) {
+        if (recovering) return refuseInitialRecovery(input, recovering, initial.epoch, { path: "." }, error);
         if (error instanceof RemoteWorkspaceOperationTimeoutError && error.operation === "prepare"
           && !initial.dirty && !initial.location) {
           const [latest] = await input.db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
@@ -614,7 +701,8 @@ export async function prepareRemoteWorkspace(input: {
       }
     }
   }
-  const sourceRepositories = (input.source ?? initial.source).repositories ?? [];
+  const sourceRepositories = checkout.repositories ?? [];
+  const additions: NonNullable<RemoteWorkspaceSource["repositories"]> = [];
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
@@ -623,10 +711,21 @@ export async function prepareRemoteWorkspace(input: {
         // Only repositories already owned by the saved authority may rely on the
         // archive when their old local origin was intentionally omitted. New source
         // descriptors still follow normal acquisition and origin verification.
+        const pin = recovering?.repositories.find(pin => pin.repositoryId === repository.id && pin.path === repository.relativePath);
+        // A new project can be unavailable independently of the recorded sources.
+        // Do not let it prevent the replacement's first verified publication.
+        if (recovering && !pin) {
+          additions.push(repository);
+          continue;
+        }
         await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
           repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
+          restoreBranch: pin?.branch,
           savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth });
+          resolveGitAuth }).catch(error => {
+            if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
+            throw error;
+          });
       }
     });
   }
@@ -679,6 +778,15 @@ export async function prepareRemoteWorkspace(input: {
       remoteRoot, target, recoveredFiles, retiredOperationIds, assertOwned: input.assertOwned, storage: input.storage }));
   }
   await input.assertOwned?.();
+  const eligible = input.deferInitialSave && target.transport === "sandbox" && initial.epoch === 1 && !initial.location
+    && !initial.snapshotId && !priorRecipe && !migration && !recoveredFiles.length && !input.workspace.metadata?.remoteWorkspaceRecoverySourceRunIds
+    && input.workspace.metadata?.workspaceFilesUnavailable === undefined;
+  const checked = eligible || recovering
+    ? await inspectInitialRepositories(target, remoteRoot, source, input.workspace.projectWorkspaceId, recovering) : null;
+  if (recovering) {
+    const mismatch = checkoutMismatch(recovering, checked);
+    if (mismatch) return refuseInitialRecovery(input, recovering, initial.epoch, { path: mismatch.path });
+  }
   const prepared = await measureRunPhase("workspace.remote.commit", () => input.db.transaction(async tx => {
     const lockedRun = await lockWorkspaceRunParentsWithProfile(
       tx,
@@ -686,6 +794,7 @@ export async function prepareRemoteWorkspace(input: {
       input.runId,
       input.issueId,
     );
+    const taskId = lockedRun.issueId;
     const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
     const current = readRemoteWorkspaceAuthority(workspace.metadata);
     if (!current || current.epoch !== initial.epoch || current.writerRunId !== input.runId) throw new Error("remote_workspace_authority_changed");
@@ -713,8 +822,12 @@ export async function prepareRemoteWorkspace(input: {
       metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
       updatedAt: new Date(),
     }).where(eq(environmentLeases.id, lease.id)).returning();
+    const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
+      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE]
+      ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
+        ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
         // A live copy names the run it is shown to; the next preparation retires
         // it once that run has succeeded. Retired records stay so a sandbox
         // restored from an older save is cleaned up too.
@@ -752,8 +865,25 @@ export async function prepareRemoteWorkspace(input: {
   try {
     await measureRunPhase("workspace.remote.provision", () => provisionRemoteWorkspace({ db: input.db, companyId: input.workspace.companyId, workspaceId: input.workspace.id,
       runId: input.runId, epoch: initial.epoch, remoteCwd: remoteRoot, target, assertOwned: input.assertOwned,
-      commands: [!initial.snapshotId ? input.provisionCommand : null, input.runtimeProvisionCommand] }));
+      commands }));
     if (!initial.snapshotId) {
+      const pending = initialRecipe(prepared.workspace);
+      const reprovisioned = commands.some(command => command?.trim());
+      const mismatch = pending && reprovisioned
+        ? await provisionedCheckoutMismatch(pending, target, remoteRoot, source, input.workspace.projectWorkspaceId) : null;
+      if (recovering && mismatch) await refuseInitialRecovery(input, recovering, initial.epoch, mismatch);
+      if (pending && !pending.sealedAt && recipeOwnsSource(pending, readRemoteWorkspaceAuthority(prepared.workspace.metadata)!)) {
+        await input.assertOwned?.();
+        prepared.workspace = await sealInitialRecipe(input.db, pending, !mismatch);
+        const sealed = initialRecipe(prepared.workspace);
+        if (sealed) {
+          startInitialSave(input.db, sealed, target, prepared.lease);
+          return prepared;
+        }
+      } else if (pending?.sealedAt && recipeOwnsSource(pending, readRemoteWorkspaceAuthority(prepared.workspace.metadata)!)) {
+        // The candidate is durable. A retry must not publish a dirty root as a pristine save.
+        return prepared;
+      }
       // Nothing has written to the folder since this call made it: no repository, import, recovered file or provision command.
       const effective = input.source ?? initial.source, metadata = prepared.workspace.metadata ?? {};
       const seed = createdStandardFolder && recoveredFiles.length === 0 && effective.kind === "empty" && !effective.repositories?.length
@@ -764,6 +894,21 @@ export async function prepareRemoteWorkspace(input: {
         ? peekStandardInitialSeed() : null;
       await measureRunPhase("workspace.remote.initial_save", () => saveRemoteWorkspace({ ...input, workspace: prepared.workspace, lease: prepared.lease, target,
         assertOwned: input.assertOwned ?? (async () => undefined), boundary: "initial", initialSeed: seed ?? undefined }));
+      if (recovering && additions.length) {
+        for (const repository of additions) {
+          try {
+            // The repository service reads the newly committed authority and saves
+            // each acquired checkout. A pending one stays in source, not the receipt.
+            await prepareRemoteWorkspaceRepository({ ...input, workspace: prepared.workspace, lease: prepared.lease, target, repository });
+          } catch (error) {
+            if (error instanceof Error && error.name === "AbortError") throw error;
+            await input.assertOwned?.();
+            await reportPendingRepository(input, recovering, initial.epoch);
+            throw new Error(`Additional repository pending: ${repository.relativePath}. Check the branch and access, then retry.`,
+              { cause: error });
+          }
+        }
+      }
       const [workspace] = await input.db.select().from(executionWorkspaces).where(and(eq(executionWorkspaces.id, input.workspace.id), eq(executionWorkspaces.companyId, input.workspace.companyId)));
       prepared.workspace = workspace!;
       prepared.reference = reference(workspace!.id, readRemoteWorkspaceAuthority(workspace!.metadata)!, "prepared");
@@ -908,6 +1053,18 @@ export async function saveRemoteWorkspace(input: {
   const target = requireRemoteWorkspaceTarget(input.target), boundary = input.boundary ?? "final";
   const expected = readRemoteWorkspaceAuthority(input.workspace.metadata);
   if (!expected?.location || expected.location.providerLeaseId !== input.lease.providerLeaseId || expected.location.leaseId !== input.lease.id) throw new Error("remote_workspace_save_binding_mismatch");
+  if (!expected.snapshotId) {
+    await joinInitialSave(input, expected);
+    // A failed replacement may reach recovery or finalization under a different boundary.
+    // Never let those callers publish the branch tip that preparation already refused.
+    const recipe = initialRecipe(input.workspace);
+    if (recipe?.sealedAt && recipe.epoch !== expected.epoch) {
+      await input.assertOwned();
+      const mismatch = await provisionedCheckoutMismatch(recipe, target, expected.location.remoteCwd, expected.source,
+        input.workspace.projectWorkspaceId);
+      if (mismatch) await refuseInitialRecovery(input, recipe, expected.epoch, mismatch);
+    }
+  }
   await input.assertOwned();
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
@@ -949,6 +1106,34 @@ export async function saveRemoteWorkspace(input: {
           unknown: work?.unknown ?? true, quiescedAt: null, owners: { ...(work?.owners ?? {}), ...owner } } }, updatedAt: new Date() })
         .where(eq(workspaceOperations.id, previous.id)).returning();
       return { kind: "registered" as const, operation: registered! };
+    }
+    // The fresh writer already reserved its first generation before dispatch. Claim that same
+    // operation once, under the ordinary workspace lock. Staging is never proof of saved bytes:
+    // the boundary performs the entire capture and verification itself, even after a restart.
+    const recipe = !current.snapshotId ? initialRecipe(workspace) : null;
+    if (recipe?.operationId && recipeOwnsSource(recipe, current)) {
+      // Retention can have retired an unused pending reservation. Never reopen a deleted
+      // generation: in that case reserve the next number below, from the same held source.
+      const [candidate] = await tx.select({ id: workspaceOperations.id, metadata: workspaceOperations.metadata,
+        status: workspaceOperations.status, startedAt: workspaceOperations.startedAt, issueId: workspaceOperations.issueId,
+      }).from(workspaceOperations).innerJoin(executionWorkspaceSnapshots, and(
+        eq(executionWorkspaceSnapshots.companyId, workspace.companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.sourceOperationId, workspaceOperations.id), eq(executionWorkspaceSnapshots.status, "pending"),
+      )).where(and(eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+        eq(workspaceOperations.id, recipe.operationId), eq(workspaceOperations.phase, INITIAL_RESERVATION),
+        eq(workspaceOperations.heartbeatRunId, input.runId))).for("update");
+      if (candidate) {
+        if (!recipe.sealedAt || recipe.issueId !== issueId || candidate.issueId !== issueId || candidate.metadata?.epoch !== current.epoch
+          || !sameExportLocation(current.location, expected.location!)) throw new Error("remote_workspace_authority_changed");
+        const [claimed] = await tx.update(workspaceOperations).set({ phase: "remote_workspace_snapshot", status: "running",
+          startedAt: new Date(), finishedAt: null, updatedAt: new Date(), metadata: {
+            boundary, epoch: current.epoch, generation: 1, parentSnapshotId: null,
+            initialStage: { ...candidate.metadata, status: candidate.status, startedAt: candidate.startedAt.toISOString() },
+            saveWork: { schema: SAVE_WORK_SCHEMA, activeIds: [invocationId], unknown: false, quiescedAt: null, owners: owner },
+            exportCleanup: { ...current.location, state: "pending" },
+          } }).where(and(eq(workspaceOperations.id, candidate.id), eq(workspaceOperations.companyId, workspace.companyId))).returning();
+        return { kind: "registered" as const, operation: claimed! };
+      }
     }
     // The workspace lock serializes generation reservations. Failed/deleted
     // snapshots still own their generation, and an operation can be committed
@@ -1110,13 +1295,13 @@ export async function saveRemoteWorkspace(input: {
         ...priorRepositories, ...(expected.source.repositories ?? []), ...(input.repositories ?? []),
       ].map(repository => [repository.id, repository])).values()]
         .filter(repository => !repository.readOnly && capturedDirectories.has(repository.relativePath));
-      // A workspace's first save captures the folder its writer prepared, so at this commit
-      // the folder is that saved version. Later writes leave their own durable records.
+      // Only a synchronous preparation still owns an unexposed folder at publication.
       const initialBaseline: UnchangedBaseline | undefined = boundary === "initial" && current.snapshotId === null
         && current.writerRunId === input.runId
         ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: current.epoch, runId: input.runId, snapshotId: saved.id } : undefined;
       await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
         remoteWorkspaceSnapshotRepositories: { snapshotId: saved.id, repositories },
+        ...firstPublication(workspace, current, saved.id, at, boundary === "initial"),
         ...(initialBaseline ? { [UNCHANGED_BASELINE_KEY]: initialBaseline } : {}),
       }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
       await tx.update(workspaceOperations).set({ status: "succeeded", finishedAt: at, updatedAt: at,
@@ -1145,6 +1330,8 @@ export async function saveRemoteWorkspace(input: {
       ...(unchanged ? { unchanged: true as const } : {}) };
   } catch (error) {
     failure = remoteWorkspaceSaveFailure(error);
+    const recipe = !expected.snapshotId ? initialRecipe(input.workspace) : null;
+    if (recipe?.sealedAt && recipeOwnsSource(recipe, expected)) await reportInitialSaveFailure(input.db, recipe);
     throw error;
   } finally {
     // Every upload/capture promise has settled before its durable token clears.

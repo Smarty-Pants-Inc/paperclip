@@ -46,7 +46,7 @@ company scope here.
   and timestamps only: no object keys, names or IDs. It changes no record a
   company owns; its first call in a server process may set the instance-owned
   usage row below from its sums, as any first checked action does.
-- **The kept-storage usage row** (`kept_storage_usage`, migration 0596, read
+- **The kept-storage usage row** (`kept_storage_usage`, migration 0597, read
   by `kept-storage.ts`: `refuseOverKeptStorageLimit` and
   `reserveCompanyDeletionKeptStorage`) is one instance-owned row: the bytes of
   kept queue rows and the bytes reserved by company deletions. Company scope does

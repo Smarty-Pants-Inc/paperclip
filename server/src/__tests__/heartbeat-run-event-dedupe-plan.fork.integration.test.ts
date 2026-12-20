@@ -188,7 +188,9 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-dedupe-plan-", { localOnly: true });
     db = createDb(temporary.connectionString);
     otherWriter = createDb(temporary.connectionString, { prepare: true });
-    measured = createDb(temporary.connectionString, { maxConnections: 1, prepare: true });
+    // This connection carries session-scoped auto_explain settings into every case. A 60 s idle
+    // reap during the heavy seed below would replace it with a connection without them.
+    measured = createDb(temporary.connectionString, { maxConnections: 1, prepare: true, idleTimeoutSeconds: 0 });
     await measured.execute(sql`load 'auto_explain'`);
     for (const setting of ["auto_explain.log_min_duration = 0", "auto_explain.log_analyze = on", "auto_explain.log_buffers = on",
       "auto_explain.log_timing = off", "auto_explain.log_format = 'json'", "auto_explain.log_level = 'notice'",

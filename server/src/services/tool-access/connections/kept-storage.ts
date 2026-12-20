@@ -54,7 +54,7 @@ const companyReservedSql = (deletionReservations: SQL) =>
 
 /**
  * What counts against the limit, from the instance-owned row kept_storage_usage: the kept queue rows' recorded bytes and
- * the bytes reserved by claimed company deletions. Database triggers (migration 0596) keep that row in step with every
+ * the bytes reserved by claimed company deletions. Database triggers (migration 0597) keep that row in step with every
  * write to the queue and to companies.deletion_reservations, when the writing transaction commits; so an admission
  * compares this one row and no company's records (until a reconciliation of its server process has committed, it also
  * sets the row from every company's sums first: setKeptStorageUsageOnce). A teardown queues a company's rows and deletes its reservation in one commit,
@@ -72,7 +72,7 @@ async function keptUsage(tx: Tx) {
 
 /**
  * Sets the usage row to the sums it stands for: the kept queue rows' recorded bytes and each company's largest reserved
- * entry, through the same SQL functions as the triggers (migration 0596). A server process runs it once, before its first
+ * entry, through the same SQL functions as the triggers (migration 0597). A server process runs it once, before its first
  * admission or report reads the row (setKeptStorageUsageOnce), and the demo reseed before it claims. A restored dump
  * can hold a usage row copied at another moment than the
  * queue and the reservations (one made table by table, as the JavaScript backup was before it read one snapshot), and
