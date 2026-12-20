@@ -1,6 +1,7 @@
 // test-budget:allow-standalone-db: fork-only GitHub bot attribution integration test; no upstream test is edited
 import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
+import type { Message, Thread } from "chat";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import {
   authUsers,
@@ -12,7 +13,7 @@ import {
   issues,
 } from "@paperclipai/db";
 import { githubChatManagementService } from "../../services/chat-github-management.js";
-import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
+import { type TestDb, describeEmbeddedPostgres, makeMessage } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
 
@@ -88,7 +89,10 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
 
   const comment = (number: number, commentId: number, user: Record<string, unknown>, body: string, action = "created") => payload({
     action,
-    issue: { number, body: "", title: `Sample issue ${number}` },
+    issue: {
+      number, body: "", title: `Sample issue ${number}`,
+      pull_request: { url: `https://api.github.com/repos/paperclipai/paperclip/pulls/${number}` },
+    },
     comment: {
       id: commentId, body,
       created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
@@ -101,6 +105,77 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
     f.service.handleWebhook(f.endpoint.publicId, "github", gh.signedGitHubWebhookRequest({
       event, delivery: randomUUID(), webhookSecret: f.webhookSecret, payload: body,
     }));
+
+  // The fake runtime does not run the GitHub adapter's thread subscription
+  // state machine, so model the adapter's subscribed-message route for
+  // issue_comment webhooks: a subscribed thread dispatches every comment to
+  // onSubscribedMessage with the adapter's isBot author flag, and a comment
+  // is parsed by the same adapter contract the product uses.
+  function attachSubscribedIssueCommentWebhook(f: Awaited<ReturnType<typeof setup>>) {
+    const providerRuntime = f.runtime.endpoints.get(f.endpoint.id);
+    if (!providerRuntime) throw new Error("Expected GitHub runtime");
+    const subscribedThreads = new Set<string>();
+    const baseThread = providerRuntime.thread.bind(providerRuntime);
+    providerRuntime.thread = (threadId: string) => {
+      const thread = baseThread(threadId);
+      const subscribe = thread.subscribe.bind(thread);
+      thread.subscribe = async () => {
+        subscribedThreads.add(threadId);
+        await subscribe();
+      };
+      return thread;
+    };
+    providerRuntime.webhookResponse = new Response("ok", { status: 200 });
+    providerRuntime.webhookHook = async (request: Request) => {
+      if (request.headers.get("x-github-event") !== "issue_comment") return;
+      const event = await request.clone().json() as {
+        action?: unknown;
+        issue?: { number?: unknown; pull_request?: unknown };
+        repository?: { full_name?: unknown };
+        comment?: { id?: unknown; body?: unknown; user?: { id?: unknown; login?: unknown; type?: unknown } };
+      };
+      if (event.action !== "created" || typeof event.repository?.full_name !== "string" ||
+          typeof event.issue?.number !== "number" || typeof event.comment?.body !== "string" ||
+          (typeof event.comment?.id !== "number" && typeof event.comment?.id !== "string") ||
+          event.comment?.user === undefined || event.comment.user.id === undefined ||
+          typeof event.comment.user.login !== "string") return;
+      const fullName = event.repository.full_name;
+      const threadId = `github:${fullName}${event.issue.pull_request ? "" : ":issue"}:${event.issue.number}`;
+      const thread = providerRuntime.thread(threadId);
+      const botName = f.endpoint.botUsername?.replace(/\[bot\]$/i, "");
+      const mentioned = !!botName && new RegExp(`(?<![\\w-])@${botName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\[bot\\])?(?![\\w-])`, "i").test(event.comment.body);
+      const trigger = subscribedThreads.has(threadId)
+        ? "subscribed_message"
+        : mentioned ? "mention" : "unaddressed_message";
+      const baseMessage = makeMessage({
+        id: String(event.comment.id),
+        raw: event,
+        text: event.comment.body,
+        mentioned,
+        userId: String(event.comment.user.id),
+        userName: event.comment.user.login,
+      });
+      const message = {
+        ...baseMessage,
+        author: {
+          ...baseMessage.author,
+          userName: event.comment.user.login,
+          fullName: event.comment.user.login,
+          isBot: event.comment.user.type === "Bot",
+          isMe: false,
+          isSystem: false,
+        },
+      } as unknown as Message;
+      await f.callbacks.onMessage({
+        endpointId: f.endpoint.id,
+        provider: "github",
+        thread: thread as unknown as Thread,
+        message,
+        trigger,
+      });
+    };
+    return subscribedThreads;
+  }
 
   const deliveriesFor = (f: Awaited<ReturnType<typeof setup>>) =>
     db.select().from(chatDeliveries).where(eq(chatDeliveries.endpointId, f.endpoint.id));
@@ -213,25 +288,68 @@ describeEmbeddedPostgres("chat channels: GitHub bot attribution", () => {
     expect(issue).toMatchObject({ createdByUserId: "owner-user", responsibleUserId: "owner-user" });
   });
 
-  it("(e) drops a bot comment on a subscribed thread before delivery admission", async () => {
+  it("(e) processes a listed human guest's unmentioned follow-up on a subscribed PR thread and drops listed and unlisted bot follow-ups before admission", async () => {
     const f = await setup([
       { kind: "guest", githubUserId: String(ids.listedHuman.id), login: ids.listedHuman.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
+      { kind: "guest", githubUserId: String(ids.listedBot.id), login: ids.listedBot.login, sponsorUserId: "owner-user", permissionProfile: "restricted" },
     ]);
+    const subscribedThreads = attachSubscribedIssueCommentWebhook(f);
     const root = await webhook(f, "issue_comment", comment(805, 9901, ids.listedHuman, `@${f.endpoint.botUsername} start`));
     expect(root.status).toBe(202);
-    await waitForTerminal(f, 1);
+    const rootRows = await waitForTerminal(f, 1);
+    expect(rootRows[0]).toMatchObject({ state: "processed", redactedError: null });
+    expect(subscribedThreads.has("github:paperclipai/paperclip:805")).toBe(true);
 
-    const botComment = await webhook(f, "issue_comment", comment(805, 9902, ids.unlistedBot, "Bot follow-up without a mention"));
-    expect([200, 202]).toContain(botComment.status);
-    const rows = await waitForTerminal(f, 1);
-    expect(rows[0]).toMatchObject({ state: "processed", redactedError: null });
-    expect(rows.some((row) => row.providerEventId.endsWith(":805:9902"))).toBe(false);
-    const [principal] = await db.select().from(chatExternalPrincipals).where(and(
+    const humanBody = `Guest follow-up without a mention ${tag}`;
+    const human = await webhook(f, "issue_comment", comment(805, 9902, ids.listedHuman, humanBody));
+    expect(human.status).toBe(200);
+    const rowsAfterControl = await waitForTerminal(f, 2);
+    const humanDelivery = rowsAfterControl.find((row) => row.providerEventId.endsWith(":805:9902"));
+    expect(humanDelivery).toMatchObject({ state: "processed", redactedError: null });
+    const [guestPrincipal] = await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
+      eq(chatExternalPrincipals.externalId, String(ids.listedHuman.id)),
+    ));
+    expect(guestPrincipal).toMatchObject({ handle: ids.listedHuman.login, kind: "user", isBot: false });
+    expect(humanDelivery!.principalId).toBe(guestPrincipal!.id);
+    const commentsAfterControl = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
+    expect(commentsAfterControl).toHaveLength(2);
+    const humanComment = commentsAfterControl.find((row) => row.body.includes(humanBody));
+    expect(humanComment).toMatchObject({ authorUserId: null, authorType: "system" });
+    expect(authorityLabel(humanComment!)).toBe("Sponsored external guest (restricted)");
+    expect(JSON.stringify(humanComment!.metadata)).toContain(ids.listedHuman.login);
+    expect(JSON.stringify(humanComment!.metadata)).toContain(String(ids.listedHuman.id));
+    expect(f.wakeup).toHaveBeenCalledTimes(2);
+
+    const listedBotBody = `Listed bot follow-up without a mention ${tag}`;
+    const listedBotResponse = await webhook(f, "issue_comment", comment(805, 9903, ids.listedBot, listedBotBody));
+    expect(listedBotResponse.status).toBe(200);
+    const rowsAfterListedBot = await waitForTerminal(f, 2);
+    expect(rowsAfterListedBot.some((row) => row.providerEventId.endsWith(":805:9903"))).toBe(false);
+    const commentsAfterListedBot = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
+    expect(commentsAfterListedBot).toHaveLength(2);
+    expect(commentsAfterListedBot.some((row) => row.body.includes(listedBotBody))).toBe(false);
+    expect(await db.select().from(chatExternalPrincipals).where(and(
+      eq(chatExternalPrincipals.companyId, f.fixture.companyId),
+      eq(chatExternalPrincipals.externalId, String(ids.listedBot.id)),
+      eq(chatExternalPrincipals.kind, "user"),
+    ))).toHaveLength(0);
+    expect(f.wakeup).toHaveBeenCalledTimes(2);
+
+    const unlistedBotBody = `Unlisted bot follow-up without a mention ${tag}`;
+    const unlistedBotResponse = await webhook(f, "issue_comment", comment(805, 9904, ids.unlistedBot, unlistedBotBody));
+    expect(unlistedBotResponse.status).toBe(200);
+    const rowsAfterUnlistedBot = await waitForTerminal(f, 2);
+    expect(rowsAfterUnlistedBot.some((row) => row.providerEventId.endsWith(":805:9904"))).toBe(false);
+    const commentsAfterUnlistedBot = await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId));
+    expect(commentsAfterUnlistedBot).toHaveLength(2);
+    expect(commentsAfterUnlistedBot.some((row) => row.body.includes(unlistedBotBody))).toBe(false);
+    expect(await db.select().from(chatExternalPrincipals).where(and(
       eq(chatExternalPrincipals.companyId, f.fixture.companyId),
       eq(chatExternalPrincipals.externalId, String(ids.unlistedBot.id)),
-    ));
-    expect(principal).toBeUndefined();
-    expect(await db.select().from(issueComments).where(eq(issueComments.companyId, f.fixture.companyId))).toHaveLength(1);
+      eq(chatExternalPrincipals.kind, "user"),
+    ))).toHaveLength(0);
+    expect(f.wakeup).toHaveBeenCalledTimes(2);
   });
 
   it("(f) processes a listed author's synchronize when an unlisted bot is the sender", async () => {
