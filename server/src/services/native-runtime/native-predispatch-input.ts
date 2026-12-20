@@ -176,26 +176,48 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
   return !boundary || boundary.createdAt > at;
 }
 
+/** A reused task comment has no sourceEventId in the decision. Require the actual final
+ * on the stopped turn, not a status note or an earlier answer that happens to name this id. */
+function reusedFinalCoversInput() {
+  const id = sql`${issueComments.id}::text`;
+  const opening = sql`stopped.context_snapshot->>'wakeCommentId' = ${id}`;
+  const ack = sql`stopped.result_json->'queuedSteeringAcknowledgements'->(${id})`;
+  return sql`exists (select 1 from lateral (
+    select e.seq, e.payload#>>'{prpEvent,turnId}' turn_id, e.payload#>>'{prpEvent,itemId}' item_id,
+      e.payload#>>'{prpEvent,payload,text}' body, e.payload#>'{prpEvent,payload,answers}' answers
+    from heartbeat_run_events e where e.company_id = stopped.company_id and e.run_id = stopped.id
+      and e.agent_id = stopped.agent_id and e.event_type = 'item.completed'
+      and e.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and e.payload#>>'{prpEvent,payload,channel}' = 'final'
+      and e.payload#>>'{prpEvent,turnId}' = stopped.result_json#>>'{personStop,interrupt,turnId}'
+    order by e.seq desc limit 1
+  ) final where coalesce(final.item_id, '') not like '%:stopped' and btrim(final.body) <> ''
+    and strpos(chr(10) || btrim(reply.body) || chr(10), chr(10) || btrim(final.body) || chr(10)) > 0
+    and (case when final.answers is null or final.answers = '[]'::jsonb then
+      ${opening} and not exists (select 1 from jsonb_each(stopped.result_json->'queuedSteeringAcknowledgements') a
+        where a.value->>'status' = 'acknowledged')
+    else jsonb_typeof(final.answers) = 'array' and final.answers ? ${id} and (${opening} or (
+      ${ack}->>'status' = 'acknowledged' and ${ack}->>'turnId' = final.turn_id
+      and reply.created_at > (${ack}->>'acknowledgedAt')::timestamptz
+      and exists (select 1 from heartbeat_run_events en where en.company_id = stopped.company_id and en.run_id = stopped.id
+        and en.event_type = 'item.started' and en.seq < final.seq and en.payload#>>'{prpEvent,turnId}' = final.turn_id
+        and en.payload#>>'{prpEvent,payload,kind}' = 'userMessage'
+        and en.payload#>>'{prpEvent,itemId}' = final.turn_id || ':input:' || ${id}))) end))`;
+}
+
 /** A cancellation can follow publication. The opening's own published answer, or a final
  * attributed to a steer, still counts. A Stop marker and a progress note do not. */
 function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: string) {
   const id = sql`${issueComments.id}::text`;
-  const cutoffs = effectivePersonStopPresses(run).flatMap(press => press.userId && Number.isFinite(Date.parse(press.pressedAt))
-    ? [{ user_id: press.userId, pressed_at: press.pressedAt }] : []);
+  const cutoffs = effectivePersonStopPresses(run).filter(press => press.userId).map(press => ({
+    user_id: press.userId, pressed_at: Number.isFinite(Date.parse(press.pressedAt)) ? press.pressedAt : null,
+  }));
   const covered = steeredReplyCoversSql({ companyId: sql`${run.companyId}::uuid`, issueId: sql`${issueId}::uuid`,
     runId: sql`${run.id}::uuid`, agentId: sql`${run.agentId}::uuid`, commentId: id,
     ackAt: sql`(stopped.result_json->'queuedSteeringAcknowledgements'->(${id})->>'acknowledgedAt')::timestamptz` });
   return sql`not exists (select 1 from jsonb_to_recordset(${JSON.stringify(cutoffs)}::jsonb) press(user_id text, pressed_at timestamptz)
-    where press.user_id = ${issueComments.authorUserId} and ${issueComments.createdAt} <= press.pressed_at)
+    where press.user_id = ${issueComments.authorUserId} and (press.pressed_at is null or ${issueComments.createdAt} <= press.pressed_at))
     and not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
-    and (${covered} or (stopped.context_snapshot->>'wakeCommentId' = ${id}
-      and stopped.result_json#>>'{presentationDecision,chosenSource}' in ('final_agent_message', 'existing_issue_comment')
-      -- A final explicitly attributed only to a later message cannot retire the opening.
-      and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
-        and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
-        and jsonb_typeof(final.payload#>'{prpEvent,payload,answers}') = 'array'
-        and final.payload#>'{prpEvent,payload,answers}' <> '[]'::jsonb and not (final.payload#>'{prpEvent,payload,answers}' ? ${id}))
-      and exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
+    and (${covered} or exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
         and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
         and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}' and reply.author_type = 'agent'
         -- Explicit reply receipts have already retired exactly the ids they named below.
@@ -207,7 +229,15 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
         and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'semanticToolReceipts') = 'object'
           then stopped.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
           where receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = reply.id::text)
-        and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'))))`;
+        and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'
+        and case stopped.result_json#>>'{presentationDecision,chosenSource}'
+          when 'existing_issue_comment' then ${reusedFinalCoversInput()}
+          when 'final_agent_message' then stopped.context_snapshot->>'wakeCommentId' = ${id}
+            and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
+              and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
+              and jsonb_typeof(final.payload#>'{prpEvent,payload,answers}') = 'array'
+              and final.payload#>'{prpEvent,payload,answers}' <> '[]'::jsonb and not (final.payload#>'{prpEvent,payload,answers}' ? ${id}))
+          else false end)))`;
 }
 
 /** Issue-release hook: settle proved Pi input, park input from a failed start, or save

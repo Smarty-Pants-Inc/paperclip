@@ -81,8 +81,17 @@ function holdsStop(press: Press, attempts: Attempt[]) {
 /** The run mark names only the first person. Read all effective presses on the locked run,
  * including those that joined the same interrupt. A missed press takes no input. */
 export function effectivePersonStopPresses(run: Pick<Run, "id" | "resultJson">) {
-  const { presses, attempts } = readRecords(run.resultJson, run.id);
-  return presses.filter(press => press.target === "startup" || holdsStop(press, attempts));
+  const { mark, presses, attempts } = readRecords(run.resultJson, run.id);
+  const effective = presses.filter(press => press.target === "startup" || holdsStop(press, attempts));
+  // Empty or unreadable arrays must not hide the original user's cutoff. A recorded
+  // miss still stands. Never apply the first user's clock to another user's press.
+  if (mark?.userId && mark.requestedAt && mark.interrupt?.state !== "no_turn" &&
+      !presses.some(press => press.userId === mark.userId && (press.target === "turn" || press.target === "hold" ||
+        press.target === "startup" || press.target === "finalization"))) {
+    return [...effective, { userId: mark.userId, pressedAt: mark.requestedAt }];
+  }
+  return effective.map(press => press.userId === mark?.userId && mark?.requestedAt && !Number.isFinite(Date.parse(press.pressedAt))
+    ? { userId: press.userId, pressedAt: mark.requestedAt } : press);
 }
 
 /** The mark stays while a press can still stop, has stopped or owes a cancellation. When every press
