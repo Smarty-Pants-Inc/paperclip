@@ -97,7 +97,8 @@ test("two open browsers that pin at the same moment keep both pins", async ({ pa
       second.getByRole("button", { name: "Pin Skills", exact: true }).click(),
     ]);
     const saved = () => request.get(`/api/companies/${f.company.id}/sidebar-preferences/me/navigation-pins`).then(json);
-    await expect.poll(async () => [...(await saved()).pins].sort())
+    // Before either save lands the server still answers null; read that as no pins, so the poll keeps polling.
+    await expect.poll(async () => [...((await saved()).pins ?? [])].sort())
       .toEqual(["/apps", "/decisions", "/issues", "/routines", "/skills", "new-task"]);
     for (const view of [page, second]) {
       await view.reload();
