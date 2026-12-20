@@ -220,7 +220,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     (agent: Agent) => <AgentChatPin agent={agent} pins={agentChatPinsRef.current} inline />,
     [],
   );
-  const sidebarLoading = [agents, chats, session].some((query) => {
+  const sidebarLoading = [agents, session].some((query) => {
     const kind = queryViewKind(query);
     return kind === "loading" || kind === "reconnecting";
   });
