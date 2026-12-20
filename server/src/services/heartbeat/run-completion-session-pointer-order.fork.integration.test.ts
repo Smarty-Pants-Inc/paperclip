@@ -7,6 +7,7 @@ import { agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TES
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import * as usageReceipts from "../usage-receipts.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
+import { NativeProviderStateIncompatibleError } from "../../vendor/paperclip-runner/index.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
 import { createHeartbeatRunState, getAdapterSessionCodec } from "./run-state.js";
@@ -133,6 +134,35 @@ describe.skipIf(!support.supported)("native first-run session pointer at the iss
       sessionDisplayId: f.nativeSessionId,
       lastError: null,
     });
+  });
+
+  /** A native first run whose own checkpoint names the session it opened. */
+  function openedFirstRun() {
+    const id = randomUUID(), sessionId = randomUUID();
+    return { id, sessionId, runPatch: { id, nativeSessionId: sessionId,
+      runnerProfileJson: { sessionCheckpoint: { identity: { runId: id, sessionId }, providerSessionId: sessionId } } } };
+  }
+
+  it("saves a failed native first run's session pointer before failRun releases the issue", async () => {
+    const firstRun = openedFirstRun();
+    const atRelease: TaskSessionRow[] = [];
+    const f = await fixture(firstRun.runPatch, async () => {
+      atRelease.push(await f.deps.getTaskSession(f.company.id, f.agent.id, f.agent.adapterType, f.taskKey));
+    });
+    await f.completion.failRun(f.failure(new Error("Native session failed after it opened")));
+    expect(atRelease).toHaveLength(1);
+    expect(atRelease[0]).toMatchObject({ lastRunId: firstRun.id, sessionParamsJson: { sessionId: firstRun.sessionId } });
+  });
+
+  it("saves no pointer for a failed first run whose session cannot be resumed", async () => {
+    const firstRun = openedFirstRun();
+    const atRelease: TaskSessionRow[] = [];
+    const f = await fixture(firstRun.runPatch, async () => {
+      atRelease.push(await f.deps.getTaskSession(f.company.id, f.agent.id, f.agent.adapterType, f.taskKey));
+    });
+    await f.completion.failRun(f.failure(new NativeProviderStateIncompatibleError("saved provider state is not restorable")));
+    const after = await f.deps.getTaskSession(f.company.id, f.agent.id, f.agent.adapterType, f.taskKey);
+    expect({ atRelease, after }).toEqual({ atRelease: [null], after: null });
   });
 
   it("leaves no session pointer when a native run never opened a session", async () => {
