@@ -342,6 +342,33 @@ describe("a low-trust boundary that requires an agent review stage", () => {
     expect((await f.issueById(issueId)).assigneeAgentId).toBeNull();
   });
 
+  it("does not let a policy edit remove the reviewer while starting the review", async () => {
+    const f = await fixture({ projectRequiresAgentReviewStage: true });
+    const board = f.clientFor("board");
+    const created = await board.createIssue({ title: "Review handoff", status: "todo", projectId: f.insideProjectId,
+      assigneeAgentId: f.workerId, executionPolicy: f.agentReviewPolicy }).expect(201);
+    const changed = await board.patchIssue(created.body.id, { status: "in_review", executionPolicy: f.userReviewPolicy });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(422);
+    expect(changed.body.code).toBe(REVIEW_STAGE_CODE);
+    expect((await f.issueById(created.body.id)).assigneeAgentId).toBe(f.workerId);
+    // The workflow can still hand off to the named reviewer. The reviewer is not a new worker.
+    await board.patchIssue(created.body.id, { status: "in_review" }).expect(200);
+    expect((await f.issueById(created.body.id)).assigneeAgentId).toBe(f.reviewerId);
+  });
+
+  it("still requires a reviewer when a conflicting issue boundary denies execution", async () => {
+    const f = await fixture();
+    const response = await f.clientFor("board").createIssue({
+      title: "Conflicting scopes", status: "todo", projectId: f.insideProjectId, assigneeAgentId: f.workerId,
+      executionPolicy: { authorizationPolicy: { trustBoundary: {
+        mode: "low_trust_review", companyId: f.companyId, projectIds: [f.outsideProjectId],
+      } } },
+    });
+    expect(response.status, JSON.stringify(response.body)).toBe(422);
+    expect(response.body.code).toBe(REVIEW_STAGE_CODE);
+    expect(await f.issuesByTitle("Conflicting scopes")).toEqual([]);
+  });
+
   it("checks a change of participants even if the agent keeps the stage id", async () => {
     const f = await fixture();
     const id = randomUUID();
