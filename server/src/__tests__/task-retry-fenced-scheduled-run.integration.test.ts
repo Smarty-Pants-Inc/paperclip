@@ -7,6 +7,7 @@ import { agents, authUsers, budgetPolicies, companyMemberships, costEvents, crea
 import { beforeAll, describe, expect, it } from "vitest";
 import { boardAuthService } from "../services/board-auth.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { flushBudgetEvaluationWork } from "../services/budgets.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { createMaintenanceArtifacts, maintenanceDatabaseSupport } from "./helpers/maintenance/environment.js";
@@ -215,6 +216,13 @@ describeDatabase("Retry on a scheduled run that Stop has fenced", () => {
     const { server, sql, gate, waiting, runs, scheduledId, dispose, companyId, agentId } = await scheduledRun(databaseUrl);
     const budgetDb = createDb(databaseUrl, { maxConnections: 3 });
     try {
+      // Drain the source run's own budget evaluation before the direct writes below, so the budget worker
+      // cannot evaluate this policy and overrun cost and advance its enforcement version ahead of the
+      // version-1 fan-out.
+      await until("source budget evaluation drained", async () => {
+        await flushBudgetEvaluationWork(budgetDb, { companyId });
+        return (await sql`select 1 from budget_evaluation_work where company_id=${companyId}`).length === 0;
+      });
       // A real policy that is already over its limit. Its enforcement is marked delivered, so no worker repeats it.
       const [policy] = await budgetDb.insert(budgetPolicies).values({ companyId, scopeType: "agent", scopeId: agentId,
         windowKind: "lifetime", amount: 1, enforcementVersion: 1, enforcementDeliveredVersion: 1 }).returning();
