@@ -10,6 +10,7 @@ import {
   environments,
   heartbeatRunEvents,
   heartbeatRuns,
+  issueComments,
   issues,
 } from "@paperclipai/db";
 import { JsonRpcCallError } from "@paperclipai/plugin-sdk";
@@ -17,7 +18,10 @@ import { registerServerAdapter, unregisterServerAdapter } from "../adapters/inde
 import { drainHeartbeatRunsToQuiescence } from "./helpers/drain-heartbeat-runs.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../services/environment-provider-unavailable-error.js";
+import {
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+  ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS,
+} from "../services/environment-provider-unavailable-error.js";
 import {
   ENVIRONMENT_PROVIDER_WAIT,
   ENVIRONMENT_PROVIDER_WAIT_KEY,
@@ -28,6 +32,8 @@ import {
   agentProviderLimitCooldown,
 } from "../services/native-runtime/native-startup-retry.js";
 import { isProviderQuotaActionRequired } from "../services/provider-quota-reset.js";
+import { sharedContinuationAttempts } from "../services/recovery/continuation-ledger.js";
+import { taskAutomaticAttempts } from "../services/recovery/task-automatic-attempts.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -667,5 +673,128 @@ describeEmbeddedPostgres("environment provider rate-limit backoff", () => {
     expect(low).not.toBe(high);
     expect(sourceRunId).toBeTruthy();
     expect(ENVIRONMENT_PROVIDER_WAIT_KEY).toBe("environmentProviderWait");
+  });
+
+  it("counts sandbox 429 wait retries toward the task's shared automatic-work limit", async () => {
+    const { companyId, agentId, environmentId, environmentName, issueId } = await seedFixture();
+    const heartbeat = heartbeatService(db);
+    const now = new Date();
+    const sourceRunId = await seedFailedEnvironment429({
+      companyId, agentId, environmentId, environmentName, issueId, now,
+    });
+    const scheduled = await heartbeat.scheduleBoundedRetry(sourceRunId, {
+      now, random: () => 0.5,
+    });
+    expect(scheduled).toMatchObject({
+      outcome: "scheduled",
+      run: { status: "scheduled_retry", scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON },
+    });
+    expect((await taskAutomaticAttempts(db, companyId, issueId, now)).all).toHaveLength(1);
+    expect(await sharedContinuationAttempts(db, companyId, issueId, now)).toHaveLength(1);
+  });
+
+  it("blocks the task and posts the terminal notice once a sandbox 429 provider wait expires", async () => {
+    const { companyId, agentId, environmentId, environmentName, issueId } = await seedFixture();
+    const heartbeat = serviceFor(async () => { throw sandboxRefusal(429); });
+    const runId = randomUUID();
+    const now = new Date();
+    try {
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId,
+        invocationSource: "timer",
+        triggerDetail: "system",
+        status: "scheduled_retry",
+        scheduledRetryAt: new Date(now.getTime() - 1_000),
+        scheduledRetryAttempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts,
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        createdAt: now,
+        updatedAt: now,
+        contextSnapshot: {
+          issueId,
+          wakeReason: "issue_assigned",
+          [ENVIRONMENT_PROVIDER_WAIT_KEY]: {
+            environmentId,
+            environmentName,
+            waitingSince: new Date(now.getTime() - ENVIRONMENT_PROVIDER_UNAVAILABLE_UNTIL_TOTAL_MAX_MS
+              - ENVIRONMENT_PROVIDER_WAIT.ceilingMs - 1_000).toISOString(),
+          },
+        },
+      });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+
+      await heartbeat.promoteDueScheduledRetries(new Date());
+      await heartbeat.resumeQueuedRuns();
+      const finalRun = await waitForRunToFinish(heartbeat, runId);
+      expect(finalRun).toMatchObject({
+        status: "failed",
+        errorCode: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+        resultJson: { providerFailure: { category: "rate_limit", httpStatus: 429, phase: "startup" } },
+      });
+
+      await expect.poll(async () => {
+        const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        return issue?.status;
+      }, { timeout: 5_000, interval: 20 }).toBe("blocked");
+      const [blocked] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(blocked).toMatchObject({ status: "blocked", executionRunId: null });
+      const notices = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+      expect(notices.map(comment => (comment.presentation as { title?: string } | null)?.title))
+        .toContain("Environment provider was temporarily unavailable");
+    } finally {
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    }
+  });
+
+  it("keeps a non-429 environment provider outage's agent error state", async () => {
+    const { companyId, agentId, environmentId, environmentName, issueId } = await seedFixture();
+    const heartbeat = serviceFor(async () => { throw sandboxRefusal(502); });
+    const runId = randomUUID();
+    const now = new Date();
+    try {
+      await db.insert(heartbeatRuns).values({
+        id: runId,
+        companyId,
+        agentId,
+        scopeKind: "issue",
+        issueId,
+        invocationSource: "timer",
+        triggerDetail: "system",
+        status: "scheduled_retry",
+        scheduledRetryAt: new Date(now.getTime() - 1_000),
+        scheduledRetryAttempt: ENVIRONMENT_PROVIDER_WAIT.maxAttempts,
+        scheduledRetryReason: ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+        createdAt: now,
+        updatedAt: now,
+        contextSnapshot: {
+          issueId,
+          wakeReason: "issue_assigned",
+          [ENVIRONMENT_PROVIDER_WAIT_KEY]: {
+            environmentId,
+            environmentName,
+            waitingSince: new Date(now.getTime() - 31 * 60_000).toISOString(),
+          },
+        },
+      });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+
+      await heartbeat.promoteDueScheduledRetries(new Date());
+      await heartbeat.resumeQueuedRuns();
+      const finalRun = await waitForRunToFinish(heartbeat, runId);
+      expect(finalRun).toMatchObject({
+        status: "failed",
+        errorCode: ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
+        resultJson: { providerFailure: { httpStatus: 502, phase: "startup" } },
+      });
+      await expect.poll(async () => {
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        return agent?.status;
+      }, { timeout: 5_000, interval: 20 }).toBe("error");
+    } finally {
+      await drainHeartbeatRunsToQuiescence(db, heartbeat);
+    }
   });
 });

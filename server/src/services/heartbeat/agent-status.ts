@@ -9,7 +9,7 @@ import { resolveTelemetryPerson, withTelemetryActor } from "../../telemetry-comp
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import { publishLiveEvent } from "../live-events.js";
 import { finishedIdleRun, finishedIdleWake, finishedFailedIdleLease } from "../idle-work-proof.js";
-import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import { environmentProviderRateLimitFailure } from "../environment-provider-wait.js";
 
 type Outcome = "succeeded" | "interrupted" | "failed" | "cancelled" | "timed_out";
 
@@ -158,11 +158,12 @@ export function createHeartbeatAgentStatus(db: Db) {
           lte(agents.updatedAt, cutoff), settledAgentWorkCondition(liveRunIds(), now),
         ));
         if (!current) return null;
-        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode })
+        const [lastRun] = await tx.select({ status: heartbeatRuns.status, error: heartbeatRuns.error, errorCode: heartbeatRuns.errorCode,
+          resultJson: heartbeatRuns.resultJson })
           .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
             eq(heartbeatRuns.agentId, candidate.id)))
           .orderBy(desc(heartbeatRuns.finishedAt), desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
-        const nextStatus = settledStatus(lastRun?.status, lastRun?.errorCode === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE);
+        const nextStatus = settledStatus(lastRun?.status, lastRun ? environmentProviderRateLimitFailure(lastRun) : false);
         await notifyAttentionRetentionWork(tx, { companyId: candidate.companyId, sourceKind: "agent_error_alert" });
         // Settling the agent's runs records a heartbeat, as finalizeAgentStatus
         // does; see the agent rule in recovery/changed-tasks.ts.

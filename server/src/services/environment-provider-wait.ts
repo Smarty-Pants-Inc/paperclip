@@ -17,6 +17,9 @@ export const ENVIRONMENT_PROVIDER_WAIT = {
 
 export const ENVIRONMENT_PROVIDER_WAIT_KEY = "environmentProviderWait";
 
+/** Marks the retries of one sandbox 429 provider wait for shared automatic-work accounting. */
+export const ENVIRONMENT_PROVIDER_RATE_LIMIT_RETRY_KEY = "environmentProviderRateLimitRetry";
+
 /** Short retry backoff for a sandbox provider's HTTP 429 without a Retry-After time. */
 export const ENVIRONMENT_PROVIDER_RATE_LIMIT_BACKOFF = {
   minMs: 30_000,

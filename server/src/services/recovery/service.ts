@@ -28,6 +28,11 @@ import { REUSABLE_SANDBOX_RESUME_FAILED_CODE } from "../reusable-sandbox-resume-
 import { PLUGIN_WORKER_UNAVAILABLE_CODE } from "../plugin-worker-unavailable-error.js";
 import { PLUGIN_RUNNER_TASK_CLEANUP_PENDING_CODE } from "../plugin-runner-task-cleanup-pending-error.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
+import {
+  ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON,
+  environmentProviderWaitHonoursUnavailableUntil,
+  readEnvironmentProviderWait,
+} from "../environment-provider-wait.js";
 import { REPOSITORY_BUSY_CODE, REPOSITORY_NOT_WRITABLE_CODE } from "../repository-busy-error.js";
 import { MANAGED_PROJECT_AUTH_CHECK_UNAVAILABLE_CODE } from "../managed-project-auth-check-unavailable-error.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "../runner-revision-mismatch.js";
@@ -791,6 +796,19 @@ function isEnvironmentProviderRateLimitFailure(latestRun: LatestIssueRun) {
   if (latestRun?.errorCode !== ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE) return false;
   const failure = parseObject(parseObject(latestRun.resultJson).providerFailure);
   return failure.category === "rate_limit" || failure.httpStatus === 429;
+}
+
+/**
+ * While a sandbox 429's provider wait is still running, the task is waiting,
+ * not stranded: skip the block. Once the wait has expired the normal terminal
+ * escalation must run, block the task and post its final notice.
+ */
+function isEnvironmentProviderRateLimitWaitActive(latestRun: LatestIssueRun, now = new Date()) {
+  if (!latestRun || !isEnvironmentProviderRateLimitFailure(latestRun)) return false;
+  if (latestRun.scheduledRetryReason !== ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON) return false;
+  const wait = readEnvironmentProviderWait(latestRun.contextSnapshot);
+  if (!wait) return false;
+  return environmentProviderWaitHonoursUnavailableUntil(latestRun, wait.environmentId, now);
 }
 
 function resolveStrandedRecoveryCause(
@@ -4806,7 +4824,7 @@ export function recoveryService(
   ) {
     // Bind implicit settings and policy reads to the held connection as well.
     const transactionIssuesSvc = issueService(tx as unknown as Db);
-    if (isEnvironmentProviderRateLimitFailure(input.latestRun)) return null;
+    if (isEnvironmentProviderRateLimitWaitActive(input.latestRun)) return null;
     if (isStrandedIssueRecoveryIssue(input.issue)) {
       return escalateStrandedRecoveryIssueInPlace({
         issue: input.issue,
