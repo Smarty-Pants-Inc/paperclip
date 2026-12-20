@@ -166,7 +166,6 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     return adoptedAgentChatBootstrap;
   }
   const startedAt = typeof early.startedAt === "number" ? early.startedAt : Date.now();
-  if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
   if (sessionAccount(queryClient) === null) return null;
   const owner = newOwner(queryClient);
   const saved = owner.account ? savedChatForRoute(queryClient, owner.account, early.prefix, early.agentRef) : undefined;
@@ -194,7 +193,16 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     }
     if (!isValidEarlyAgentChatPayload(raw)) return null;
     if (saved && raw.userId !== saved.conversationUserId) return refuse(true);
-    if (saved && raw.chat === null) forgetSavedAgentChat(queryClient, saved);
+    const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
+    if (saved && raw.chat === null) {
+      // An empty conversation is a successful draft read. Detach the matching
+      // detail from the old issue before revoking its saved history, so we
+      // don't cancel the mounted reader or replace a newer conversation.
+      if (queryClient.getQueryData<Issue>(detailKey)?.id === saved.id) {
+        queryClient.setQueryData<Issue | null>(detailKey, null);
+      }
+      forgetSavedAgentChat(queryClient, saved);
+    }
     if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
     const currentAccount = sessionAccount(queryClient);
     if (!agentChatBootstrapOwnerMatches(adopted, currentAccount, raw.userId)) {
@@ -208,7 +216,6 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     if (chat && raw.bootstrap?.issue?.id === chat.id && raw.bootstrap.issue.companyId === raw.companyId) {
       seedIssueBootstrap(queryClient, raw.companyId, raw.bootstrap, startedAt, raw.userId);
     }
-    const detailKey = queryKeys.agentChats.detail(raw.companyId, raw.userId, raw.agent.id);
     const existingDetail = queryClient.getQueryState(detailKey);
     if (
       !existingDetail ||
@@ -225,6 +232,9 @@ export function consumeGlobalEarlyAgentChatBootstrap(
     if (refusal === "auth" || refusal === "forbidden") return refuse(true);
     return null;
   });
+  // A slow entry bundle can miss the sharing window. Still observe the
+  // inline answer above for refusals and absences, but never share stale data.
+  if (Date.now() - startedAt >= ISSUE_CHAT_BOOTSTRAP_FRESH_MS) return null;
   adoptedAgentChatBootstrap = adopted;
   return adopted;
 }

@@ -74,7 +74,7 @@
     "tests/e2e/railway-catalog.spec.ts": 7400,
     "tests/e2e/runner-e2e-dashboard.spec.ts": 3492,
     "tests/e2e/runner-task-creation.spec.ts": 46950,
-    "tests/e2e/saved-chat-signin.fork.spec.ts": 35000,
+    "tests/e2e/saved-chat-signin.fork.spec.ts": 21100,
     "tests/e2e/sidebar-takeover.spec.ts": 18450,
     "tests/e2e/signoff-policy.spec.ts": 73155,
     "tests/e2e/task-loading-frame.spec.ts": 50100,
