@@ -28,7 +28,9 @@ describe("a person's message saved behind a blocked task's refused waiter", () =
 
   const hours = (n: number) => n * 3_600_000;
   const nativeSessionId = randomUUID();
-  const checkpoint = { providerSessionId: "kept-provider-session", providerIdentity: { kind: "codex", id: "kept-provider-session" } };
+  // A rebindable source: a resume rebinds only a checkpoint that names its session (native-session-resume.ts).
+  const checkpoint = { sessionId: "kept-provider-session", providerSessionId: "kept-provider-session",
+    providerIdentity: { kind: "codex", id: "kept-provider-session" } };
 
   async function goneBoot(stoppedHoursAgo: number) {
     const bootId = randomUUID();
@@ -123,10 +125,9 @@ describe("a person's message saved behind a blocked task's refused waiter", () =
     const wake = await saved();
     const facts = { afterBound: afterBound.status, waiter: waiter.status, phase: coordinator.phase, admitted: admitted.includes(seeded.runId),
       wake: wake.status, wakeRunId: wake.runId, otherRuns: others.map(run => `${run.status}:${run.invocationSource}`), carrying: carrying.length };
-    // Delivered: a run carries the message, or the message still waits behind the waiter that the re-check admitted
-    // (its turn resumes, and the saved message follows it as on any run's end).
-    const delivered = carrying.length > 0 || (admitted.includes(seeded.runId) && wake.status === "deferred_issue_execution");
-    expect({ delivered }, JSON.stringify(facts)).toEqual({ delivered: true });
+    // Delivered exactly once: one run carries the message, and the message's saved receipt is that run's.
+    expect({ carrying: carrying.length, admitted: admitted.includes(seeded.runId), wakeRunId: wake.runId }, JSON.stringify(facts))
+      .toEqual({ carrying: 1, admitted: false, wakeRunId: carrying[0]?.id });
     await service.drainActiveRunExecutions?.();
   }, 90_000);
 
@@ -175,6 +176,65 @@ describe("a person's message saved behind a blocked task's refused waiter", () =
     expect({ fromThisTask: ([seeded.runId, seeded.ownerRunId] as string[]).includes(source!.id), nativeSessionId: source!.nativeSessionId,
       providerSessionId: (source!.runnerProfileJson as Record<string, any>)?.sessionCheckpoint?.providerSessionId })
       .toEqual({ fromThisTask: true, nativeSessionId, providerSessionId: checkpoint.providerSessionId });
+    await service.drainActiveRunExecutions?.();
+  }, 90_000);
+
+  // The person's message is the waiter's OWN claimed wake (it started the warm follow-up), with a second message merged
+  // into the same run. The end settles that claim; the messages must not end with it. After the board moves the task
+  // blocked -> in_review, repeated drains give the messages exactly one run, in their order.
+  it("delivers the waiter's own claimed messages exactly once after the end and a later in_review", async () => {
+    const { heartbeatService } = await import("../heartbeat.js");
+    const seeded = await seed();
+    const service = heartbeatService(db);
+    const [first, second] = await db.insert(issueComments).values([
+      { companyId: seeded.companyId, issueId: seeded.issueId, authorType: "user", authorUserId: "test-board",
+        body: "TEST: please continue with the next step", createdAt: new Date(Date.now() - hours(28) - 2_000) },
+      { companyId: seeded.companyId, issueId: seeded.issueId, authorType: "user", authorUserId: "test-board",
+        body: "TEST: and then report back", createdAt: new Date(Date.now() - hours(28) - 1_000) },
+    ]).returning();
+    const ids = [first!.id, second!.id];
+    const context = { issueId: seeded.issueId, source: "issue.comment", wakeReason: "issue_commented",
+      wakeCommentId: second!.id, commentId: second!.id, wakeCommentIds: ids };
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId));
+    const [own] = await db.insert(agentWakeupRequests).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "claimed",
+      requestedByActorType: "user", requestedByActorId: "test-board", requestedAt: first!.createdAt,
+      claimedAt: run!.startedAt, runId: seeded.runId,
+      payload: { issueId: seeded.issueId, commentId: second!.id, mutation: "comment", _paperclipWakeContext: context } }).returning();
+    await db.insert(agentWakeupRequests).values({ companyId: seeded.companyId, agentId: seeded.agentId,
+      source: "automation", triggerDetail: "system", reason: "issue_commented", status: "coalesced",
+      requestedByActorType: "user", requestedByActorId: "test-board", requestedAt: second!.createdAt, runId: seeded.runId,
+      payload: { issueId: seeded.issueId, commentId: second!.id, mutation: "comment", coalescedIntoWakeupRequestId: own!.id,
+        _paperclipWakeContext: { ...context, wakeCommentIds: [second!.id] } } });
+    await db.update(heartbeatRuns).set({ wakeupRequestId: own!.id, contextSnapshot: context }).where(eq(heartbeatRuns.id, seeded.runId));
+
+    // The live-recovery re-check of the waiter, past its bound, while the task is blocked: the waiter ends.
+    expect(await recheck(seeded.runId)).toEqual([]);
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, seeded.runId)))[0]!.status).toBe("failed");
+
+    // The board moves the task blocked -> in_review, same assignee: no wake from the board's update.
+    await db.update(issues).set({ status: "in_review", updatedAt: new Date() }).where(eq(issues.id, seeded.issueId));
+
+    // Repeated drains: every saved receipt's worker, the stranded-work sweep, and the ended waiter's re-check.
+    for (let pass = 0; pass < 3; pass++) {
+      await service.resumeDeferredExecutionReceipts({ companyId: seeded.companyId });
+      await service.reconcileStrandedAssignedIssues({ companyId: seeded.companyId, issueId: seeded.issueId });
+      expect(await recheck(seeded.runId, new Date(Date.now() + 31_000 * (pass + 1)))).toEqual([]);
+    }
+
+    const others = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, seeded.companyId),
+      ne(heartbeatRuns.id, seeded.runId), ne(heartbeatRuns.id, seeded.ownerRunId)));
+    const carried = (row: typeof heartbeatRuns.$inferSelect) => {
+      const snapshot = row.contextSnapshot as Record<string, unknown> | null;
+      return [...new Set([...((snapshot?.wakeCommentIds as string[] | undefined) ?? []), snapshot?.wakeCommentId])].filter(Boolean);
+    };
+    const carrying = others.filter(row => ids.some(id => carried(row).includes(id)));
+    const pending = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, seeded.companyId),
+      eq(agentWakeupRequests.status, "deferred_issue_execution")))).filter(wake =>
+      ids.some(id => JSON.stringify(wake.payload).includes(id)));
+    const facts = { runs: others.map(row => `${row.status}:${row.invocationSource}:${carried(row).join(",")}`), pending: pending.length };
+    expect({ carrying: carrying.length, messages: carrying[0] ? carried(carrying[0]).filter(id => ids.includes(id)) : [],
+      pending: pending.length }, JSON.stringify(facts)).toEqual({ carrying: 1, messages: ids, pending: 0 });
     await service.drainActiveRunExecutions?.();
   }, 90_000);
 });
