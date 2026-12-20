@@ -4590,6 +4590,19 @@ export function issueRoutes(
     return true;
   }
 
+  function redactQuarantinedCommentForReader<
+    T extends {
+      body?: string | null;
+      authorAgentId?: string | null;
+      sourceTrust?: SourceTrustMetadata | null;
+    },
+  >(comment: T, actor: ReturnType<typeof getActorInfo>): T {
+    // Board users are trusted reviewers and the low-trust author may read its own output.
+    if (actor.actorType !== "agent") return comment;
+    if (actor.agentId !== null && comment.authorAgentId === actor.agentId) return comment;
+    return redactQuarantinedBodyForHigherTrust(comment);
+  }
+
   async function lookupLowTrustSourceArtifact(input: {
     issueId: string;
     artifactKind: "comment" | "document" | "work_product" | "issue";
@@ -19023,15 +19036,19 @@ export function issueRoutes(
       limitRaw && Number.isFinite(limitRaw) && limitRaw > 0
         ? Math.min(Math.floor(limitRaw), MAX_ISSUE_COMMENT_LIMIT)
         : null;
+    const actor = getActorInfo(req);
     const comments = await svc.listComments(issue.id, {
       companyId: issue.companyId,
       afterCommentId,
       order,
       limit,
     });
+    const visibleComments = comments.map((comment) =>
+      redactQuarantinedCommentForReader(comment, actor),
+    );
     res.json(
       await runRedactions.redactForIssue(issue.companyId, issue.id,
-        await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, comments)),
+        await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, visibleComments)),
     );
   });
 
@@ -20890,7 +20907,11 @@ export function issueRoutes(
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
     res.json(
-      await runRedactions.redactForIssue(issue.companyId, issue.id, marked),
+      await runRedactions.redactForIssue(
+        issue.companyId,
+        issue.id,
+        redactQuarantinedCommentForReader(marked, getActorInfo(req)),
+      ),
     );
   });
 
