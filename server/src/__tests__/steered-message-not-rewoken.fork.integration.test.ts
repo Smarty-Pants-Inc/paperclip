@@ -204,6 +204,40 @@ describe("a message steered into the live run is not the next run's wake comment
     }).toEqual({ cardSource: messageId, payloadSource: messageId, contextSource: messageId });
   }, 90_000);
 
+  it("negative: a steered message the run read only after it asked stays fresh input to the answer's run", async () => {
+    const f = await seedLiveChat("LATE");
+    await f.append("turn.started", { turnId: "turn-1" });
+    const { messageId, wake: messageWake } = await postPersonMessage(f, "Also rename it", f.at(30_000));
+    await db.update(wakes).set({ status: "cancelled", finishedAt: f.at(30_500) }).where(eq(wakes.id, messageWake.id));
+    const [afterTurnStart] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    await db.update(runs).set({ resultJson: {
+      queuedSteeringAcknowledgements: { [messageId]: { status: "acknowledged", queueId: messageWake.id,
+        turnId: "turn-1", acknowledgedAt: f.at(30_500).toISOString(), afterEventSeq: afterTurnStart!.nextEventSeq - 1 } },
+    } }).where(eq(runs.id, f.runId));
+    // The model asked first; the steered message entered the turn only after the card's tool call.
+    await f.append("item.started", { itemId: "call-ask", payload: { kind: "dynamicToolCall" } });
+    await f.append("item.started", { itemId: `turn-1:input:${messageId}`, payload: { kind: "userMessage" } });
+    const sourceCommentId = await nativeQuestionSourceCommentId(db, { companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: f.runId });
+    expect(sourceCommentId).toBe(messageId);
+    const { card } = await askCard(f, sourceCommentId);
+
+    await endRunA(f);
+    const answered = await answerThroughRoute(f, card.id);
+    expect(answered).toMatchObject({ id: card.id, status: "answered" });
+    const a = await answerWakeAndRun(f, card.id);
+    process.stdout.write(`NEGATIVE_READ_AFTER_ASK ${JSON.stringify({ wakeCommentId: a.contextWakeCommentId,
+      wakeCommentIds: a.contextWakeIds, payloadWakeCommentIds: a.payloadWakeIds, nestedWakeIds: a.nestedWakeIds,
+      payloadSource: a.wakePayload.sourceCommentId ?? null })}\n`);
+    // The card did not take M up, so M stays the answer run's fresh input, as before.
+    expect({
+      payloadWakeIdsHaveM: a.payloadWakeIds.includes(messageId),
+      nestedWakeIdsHaveM: a.nestedWakeIds.includes(messageId),
+      payloadSource: a.wakePayload.sourceCommentId ?? null,
+    }).toEqual({ payloadWakeIdsHaveM: true, nestedWakeIdsHaveM: true, payloadSource: messageId });
+    if (a.runB) expect(a.contextWakeIds).toContain(messageId);
+  }, 90_000);
+
   it("control: without a steer, a message posted after the run ended stays fresh input", async () => {
     const f = await seedLiveChat("NOSTEER");
     await f.append("turn.started", { turnId: "turn-1" });
@@ -255,5 +289,11 @@ describe("a message steered into the live run is not the next run's wake comment
     expect(a.wakePayload.interactionId).toBe(card.id);
     if (a.runB) expect(a.context.interactionId).toBe(card.id);
     expect(mInBWakeIds || mOwnPendingWake || Boolean(mRun)).toBe(true);
+    // The card's own source was not a steer, so the answer still carries it as fresh input, as before.
+    expect(card.sourceCommentId).toBeTruthy();
+    expect({ payloadWakeIds: a.payloadWakeIds, payloadWakeCommentId: a.payloadWakeCommentId,
+      nestedWakeIds: a.nestedWakeIds, payloadSource: a.wakePayload.sourceCommentId ?? null }).toEqual({
+      payloadWakeIds: [card.sourceCommentId], payloadWakeCommentId: card.sourceCommentId,
+      nestedWakeIds: [card.sourceCommentId], payloadSource: card.sourceCommentId });
   }, 90_000);
 });
