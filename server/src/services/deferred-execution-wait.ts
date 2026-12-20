@@ -89,6 +89,11 @@ export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId:
   return db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [task] = await tx.select({ status: issues.status, agentId: issues.assigneeAgentId,
+      report: sql<boolean>`exists (select 1 from ${agentWakeupRequests}
+        where ${agentWakeupRequests.companyId} = ${scope.companyId} and ${agentWakeupRequests.agentId} = ${issues.assigneeAgentId}
+          and ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+          and ${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId} and ${agentWakeupRequests.payload} ? 'replayInputOnlyAt'
+          and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_children_completed')`,
       repair: sql<string | null>`(select ${issueRecoveryActions.id} from ${issueRecoveryActions}
         where ${issueRecoveryActions.companyId} = ${scope.companyId} and ${issueRecoveryActions.sourceIssueId} = ${scope.issueId}
         and ${issueRecoveryActions.returnOwnerAgentId} = ${issues.assigneeAgentId} and ${issueRecoveryActions.status} = 'resolved'
@@ -102,7 +107,7 @@ export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId:
         eq(issueComments.authorType, "system"), inArray(sql`${issueComments.presentation}->>'title'`, [title, waiting, released])))
       .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1);
     const repair = ["todo", "in_progress", "blocked"].includes(task.status) && task.repair;
-    if (task.status !== "blocked" && !notice && !repair) return;
+    if (task.status !== "blocked" && !notice && !repair && !task.report) return;
 
     let count = 0;
     let senders: string[] = [];
@@ -126,13 +131,16 @@ export async function upsertParkedAgentMessageNotice(db: Db, scope: { companyId:
       count = pending.length;
       if (repair) senders = [...new Set(pending.map(comment => comment.sender ?? "another agent"))].sort();
     }
-    if (!notice && !count && !repair) return;
+    if (!notice && !count && !repair && !task.report) return;
     const afterRepair = notice?.presentation?.title === waiting || notice?.presentation?.title === released;
     const presentation = { ...systemNoticePresentation({ tone: "warning", title: repair ? waiting
-      : afterRepair && task.status !== "blocked" ? released : title }), detailsDefaultOpen: Boolean(repair) };
+      : afterRepair && !task.report && task.status !== "blocked" ? released : title }), detailsDefaultOpen: Boolean(repair || task.report) };
+    const report = "A child report is waiting.";
     const body = repair
       ? "The files were repaired. Work has not restarted. " + (task.status === "blocked" ? "Unblock the task to continue."
         : "Send a new message or choose Retry to continue.") + (count ? ` ${count} ${count === 1 ? "message is" : "messages are"} waiting from ${senders.join(", ")}.` : "")
+        + (task.report ? ` ${report}` : "")
+      : task.report ? `${report} ${task.status === "blocked" ? "Unblock the task" : "Send a new message"} to continue.`
       : afterRepair && task.status !== "blocked" ? "The file repair was recorded."
       : task.status !== "blocked"
       ? "This task is no longer blocked. Saved agent messages follow normal execution admission."

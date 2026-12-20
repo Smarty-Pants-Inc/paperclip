@@ -184,14 +184,19 @@ export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.
     issueId, actionId, wakeId: run.wakeupRequestId, binding: { runId: run.id } }, now);
   // Already parked inputs retain their original wait details. Later messages
   // belonged to the ordinary busy queue until this exact run stood down.
-  await tx.update(w).set({ ...returned, payload: sql`case when ${w.runId} is null
+  const parked = await tx.update(w).set({ ...returned, payload: sql`case when ${w.runId} is null
     then (${w.payload} - 'replayCarrierRunId') || ${JSON.stringify(passive)}::jsonb
     else jsonb_set(${w.payload}, '{replayInputOnlyAt}', to_jsonb(${now.getTime()}::bigint)) end` })
     .where(and(scope, or(
       and(eq(w.runId, run.id), eq(w.status, "coalesced"), sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`,
         sql`${w.payload}->'preDispatchInputOnly' = 'true'::jsonb and ${w.payload} ? 'replayInputOnlyAt'`),
       and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
-        sql`${w.payload}->>'replayCarrierRunId' = ${run.id} and not (${w.payload} ? 'replayStatus')`))));
+        sql`${w.payload}->>'replayCarrierRunId' = ${run.id} and not (${w.payload} ? 'replayStatus')`))))
+    .returning({ reason: sql<string>`${w.payload}#>>'{_paperclipWakeContext,wakeReason}'` });
+  if (parked.some(row => row.reason === "issue_children_completed")) {
+    const { upsertParkedAgentMessageNotice } = await import("./deferred-execution-wait.js");
+    await upsertParkedAgentMessageNotice(tx, { companyId: run.companyId, issueId });
+  }
   return null;
 }
 

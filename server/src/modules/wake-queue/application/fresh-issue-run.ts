@@ -103,7 +103,7 @@ type FreshIssueRunInput = {
 
 /** Both fresh admission and a promoted board Continue take the exact hold's
  * inputs. A child report contributes results, never its authority or actor. */
-export function takeReplayInput(wake: DeferredCommentCandidate, actionId: string | null | undefined, context: Record<string, unknown>) {
+export function takeReplayInput(wake: Pick<DeferredCommentCandidate, "payload">, actionId: string | null | undefined, context: Record<string, unknown>) {
   const data = parseObject(wake.payload);
   const wait = parseObject(data.executionWait);
   if (!actionId || data.preDispatchInputOnly !== true || typeof data.replayInputOnlyAt !== "number" ||
