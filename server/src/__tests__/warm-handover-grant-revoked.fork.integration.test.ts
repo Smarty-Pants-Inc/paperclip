@@ -2,7 +2,9 @@ import { readdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agents, connectionGrants } from "@paperclipai/db";
+import { agents, connectionGrants, toolConnections } from "@paperclipai/db";
+import { ConfigurationIncompleteFailure } from "../services/heartbeat/run-preparation.js";
+import { secretService } from "../services/secrets.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import type { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "../services/heartbeat/warm-prepare-speculation.js";
@@ -207,5 +209,59 @@ describeEmbedded("warm hand-over of a managed AI runtime when the underlying gra
       : "turn preparation returned without error";
     expect(served, outcome).not.toBe(revokedCredential);
     expect(acquired.map(runtimeCredential)).not.toContain(revokedCredential);
+    expect(acquired).toHaveLength(0);
+    expect(await aiHomeDirs(f.companyId)).toEqual([]);
+  });
+
+  it("reacquires after a same-grant secret rotation even when the session epoch is preserved", async () => {
+    const f = await harness.seedFixture();
+    const before = "fixture-before-rotation-0123456789";
+    const after = "fixture-after-rotation-0123456789";
+    const account = await seedManagedConnection(f, before);
+    const { cache, spec, prefetchedRuntime } = await coldTurnAndResolvePrefetch(f, before);
+    const [grant] = await db.select().from(connectionGrants).where(eq(connectionGrants.id, account.grantId));
+    const ref = grant!.credentialSecretRefs.find(entry => entry.configPath === "ai.credential")!;
+    await secretService(db).rotate(ref.secretId, { value: after, preserveAiSessionEpoch: true });
+
+    const acquired: ManagedAiRuntime[] = [];
+    const turn = await harness.runPrepare(f, cache, {
+      aiBinding, prefetchedWarm: spec,
+      onManagedAiRuntimeAcquired(runtime) {
+        acquired.push(runtime);
+        runtimeCleanup.track(runtime);
+      },
+    });
+    expect(acquired).toHaveLength(1);
+    expect(acquired[0] === prefetchedRuntime).toBe(false);
+    expect(runtimeCredential(acquired[0]!) === after).toBe(true);
+    expect(servedCredential(turn.prepared) === after).toBe(true);
+    expect(await aiHomeDirs(f.companyId)).toHaveLength(1);
+  });
+
+  it("refuses a disabled connection before transferring its prefetched runtime", async () => {
+    const f = await harness.seedFixture();
+    const value = "fixture-disable-connection-0123456789";
+    const account = await seedManagedConnection(f, value);
+    const { cache, spec } = await coldTurnAndResolvePrefetch(f, value);
+    const [disabled] = await db.update(toolConnections).set({ enabled: false })
+      .where(eq(toolConnections.id, account.connectionId)).returning({ enabled: toolConnections.enabled });
+    expect(disabled?.enabled).toBe(false);
+
+    const acquired: ManagedAiRuntime[] = [];
+    let failure: unknown;
+    try {
+      await harness.runPrepare(f, cache, {
+        aiBinding, prefetchedWarm: spec,
+        onManagedAiRuntimeAcquired(runtime) {
+          acquired.push(runtime);
+          runtimeCleanup.track(runtime);
+        },
+      });
+    } catch (error) {
+      failure = error;
+    }
+    expect(acquired).toHaveLength(0);
+    expect(failure).toBeInstanceOf(ConfigurationIncompleteFailure);
+    expect(await aiHomeDirs(f.companyId)).toEqual([]);
   });
 });
