@@ -204,6 +204,10 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           }
           await expect.poll(runs, { timeout: 45_000 }).toMatchObject([{ status: "cancelled", lease: "expired" }]);
           await stop(first!.id);
+          // The task page shows a required repair, with no Retry, before the person writes again.
+          const repairView = { workspaceRepairRequired: true, canRecordWorkspaceRepair: false, canRetry: false, canContinue: false };
+          if (scenario !== "quiet") expect((await api.api<{ executionBlocker?: unknown }>("GET", `/issues/${issueId}`)).executionBlocker)
+            .toMatchObject({ ...repairView, savedMessageCount: 0 });
           const followUp = await comment("Read the note.");
           if (scenario !== "quiet") {
             const repair = await db.$client`select id, owner_type, status, outcome, next_action, evidence#>>'{automaticRecovery,replay}' as replay
@@ -213,6 +217,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             if (scenario === "unverified history") expect(repair[0]!.next_action).toContain("Pi conversation seal not verified");
             const view = await api.api<{ executionBlocker?: { nextAction?: string } }>("GET", `/issues/${issueId}`);
             expect(view.executionBlocker?.nextAction).toContain("Your next message will wait");
+            expect(view.executionBlocker).toMatchObject(repairView);
             await expect.poll(async () => [...await db.$client`select status,run_id from agent_wakeup_requests where agent_id=${agentId}
               and payload->>'commentId'=${followUp.id}`], { timeout: 5_000 }).toEqual([{ status: "deferred_issue_execution", run_id: null }]);
             expect(await runs()).toMatchObject([{ id: first!.id, status: "cancelled", workspace: "prepared" }]);
