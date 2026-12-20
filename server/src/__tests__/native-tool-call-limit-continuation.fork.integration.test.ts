@@ -675,16 +675,24 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     const { issueId, runId, cap, routes, due, runs, wakes, worker } = task;
     await release(runId);
     expect(await due()).toMatchObject({ outcome: "promoted" });
-    const free = await occupy(worker);
-    await db.update(heartbeatRuns).set({ status: "running", executionStage: "preparing", startedAt: new Date() })
-      .where(eq(heartbeatRuns.id, cap.id));
-    await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId));
-    const id = kind === "person" ? await routes.relay(issueId, "Add a checklist.")
-      : kind === "peer" ? await routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
+    let id: string | undefined, free: Awaited<ReturnType<typeof occupy>> | undefined;
+    const execution = heartbeatService(db, { beforeRunAttempt: async runId => {
+      if (runId !== cap.id) return;
+      free = await occupy(worker);
+      id = kind === "person" ? await routes.relay(issueId, "Add a checklist.")
+        : kind === "peer" ? await routes.agentComment(issueId, true) : (await routes.channel(issueId, true)).commentId;
+      expect((await runs()).find(r => r.id === cap.id)?.status).toBe("cancelled");
+    } });
+    await execution.resumeQueuedRunsForAgent(companyId, worker);
+    await execution.drainActiveRunExecutions();
+    expect(id).toBeDefined();
     expect((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", errorCode: "pi_tool_call_limit_start_refused" });
     expect((await wakes()).filter(w => w.runId === cap.id)).toMatchObject([{ id: cap.wakeupRequestId, status: "cancelled" }]);
-    await free();
-    await runSaved(task, [id]);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId)))
+      .toMatchObject([{ status: "blocked", executionRunId: null, checkoutRunId: null }]);
+    expect((await runs()).filter(r => r.status === "queued")).toHaveLength(1);
+    await free!();
+    await runSaved(task, [id!]);
   });
 
   it.each(["peer", "email", "person"])("after reservation ordinary Done handles a waiting %s message", async kind => {
@@ -728,7 +736,7 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
   });
 
   it.each(["live", "orphan", "orphan swept"])("restores the board action at once instead of waiting on %s cleanup", async order => {
-    const { issueId, runId, cap, due, routes, runs } = await pendingCap(order, order !== "live", order === "live");
+    const { issueId, runId, cap, due, routes, runs, processWorker } = await pendingCap(order, order !== "live", order === "live");
     if (order === "orphan swept") await routes.heartbeat.sweepStaleIssueLocks({ companyId, issueId });
     expect.soft(await due()).toMatchObject({ outcome: "gate_suppressed" });
     expect.soft((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
@@ -737,11 +745,23 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       expect(source!.status).toBe("running");
       expect.soft(await db.select().from(issues).where(eq(issues.id, issueId)))
         .toMatchObject([{ executionRunId: runId, checkoutRunId: runId }]);
-    }
-    else expect(source!.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toMatchObject({ token: expect.any(String) });
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await release(runId);
+      expect(await db.select().from(issues).where(eq(issues.id, issueId)))
+        .toMatchObject([{ executionRunId: null, checkoutRunId: null }]);
+    } else expect(source!.runnerProfileJson?.nativeWorkspaceFinalizationOwner).toMatchObject({ token: expect.any(String) });
     const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
     expect(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
     expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: true });
+    if (order === "live") {
+      await processWorker();
+      const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
+        idempotencyKey: randomUUID(), observedRunId: cap.id });
+      expect(retry.accepted).toBe(true);
+      await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+      await routes.heartbeat.drainActiveRunExecutions();
+      expect((await runs()).filter(r => r.contextSnapshot?.taskRetryRequestId === retry.requestId)).toMatchObject([{ status: "succeeded" }]);
+    }
   });
 
   it("masks the original action on the restored task and board card", async () => {

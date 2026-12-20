@@ -333,7 +333,7 @@ export interface HeartbeatQueueDependencies extends Pick<HeartbeatRetryDependenc
   applyWakeQueuePostCommitEffects: (effects: WakeQueuePostCommitEffect[]) => Promise<void>;
   publishRunLifecyclePluginEvent: (run: HeartbeatRun) => void;
   cancelRunInternal: (runId: string, reason?: string,
-    options?: { errorCode?: string; resultJson?: Record<string, unknown> }) => Promise<unknown>;
+    options?: { errorCode?: string; resultJson?: Record<string, unknown>; expectedStatus?: "running"; finishRecordedStop?: boolean }) => Promise<unknown>;
   cancelActiveForAgentInternal: (agentId: string, reason: string) => Promise<unknown>;
   resumeExecutionWaitComments: (scope?: DeferredReceiptRecoveryOptions) => Promise<unknown>;
   resumeQueuedCommentInterrupt: (companyId: string, queueId: string) => Promise<unknown>;
@@ -4525,6 +4525,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const agentNameKey = normalizeAgentNameKey(agent.name);
 
       const cancelledRunsToEmit: (typeof heartbeatRuns.$inferSelect)[] = [];
+      let openingCapToStop: string | undefined;
       const issueActivityPublications: ActivityPublication[] = [];
       const issuePostCommitActions: IssuePostCommitAction[] = [];
       let incomingRequestedAt = receiptRequest?.requestedAt ?? wakeRequestedAt;
@@ -5296,13 +5297,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (cap) {
               const [current] = await tx.select().from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, scheduledRun.id),
-                eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]),
+                eq(heartbeatRuns.issueId, issue.id), inArray(heartbeatRuns.status, ["scheduled_retry", "queued", "running"]),
               )).for("update");
-              if (!current || current.resultJson?.startupCancellation || !beforeCapTurn(current)) return false;
-              scheduledRun = current;
-              if (await capStart(tx as unknown as Db, current, "input", issueActivityPublications) === "restored") {
-                Object.assign(issue, await lockIssue());
+              if (!current || !beforeCapTurn(current)) return false;
+              const result = await capStart(tx as unknown as Db, current, "input", issueActivityPublications);
+              if (result === "stopping") return false;
+              if (result === "restored") Object.assign(issue, await lockIssue());
+              if (current.status === "running") {
+                openingCapToStop = current.id;
+                return false;
               }
+              scheduledRun = current;
             } else if (scheduledRun.status !== "scheduled_retry" ||
               (scheduledRun.agentId === issue.assigneeAgentId && !issueCancelled)) return false;
 
@@ -6018,7 +6023,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             }
           }
 
-          if (activeExecutionRun) {
+          // The opening cap is fenced, not a consumer. Queue the input as
+          // fresh work; claim still waits for the writer's actual release.
+          if (activeExecutionRun && activeExecutionRun.id !== openingCapToStop) {
             // The resolved action is already a durable retry outbox. Do not merge
             // its fresh-session contract into unrelated work or create a second
             // deferred wake that could later replay the same reconciliation.
@@ -6607,6 +6614,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (issueId) publishQueuedCommentsUpdated(issueId);
           },
           async executeIssueActions() {
+            // Input and the opening fence are durable. Never wait for a
+            // sandbox or provider acknowledgement while holding the issue.
+            if (openingCapToStop) await cancelRunInternal(openingCapToStop, CAP_START_MESSAGE, {
+              expectedStatus: "running", finishRecordedStop: true, errorCode: CAP_START_REFUSED,
+            });
             await executeIssuePostCommitActions(db, issuePostCommitActions);
             // Agent-authored comments from either HTTP or plugin callers use
             // one post-commit door. admitIssueWake awaits its transaction before

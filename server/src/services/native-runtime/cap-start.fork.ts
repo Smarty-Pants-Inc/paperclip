@@ -3,11 +3,13 @@ import { agentWakeupRequests, heartbeatRuns, issues, issueThreadInteractions, na
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
+import { requestedRunCancellation } from "../run-cancellation.js";
+import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 export function beforeCapTurn(run: Run) {
-  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && run.retryOfRunId &&
+  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && Boolean(run.retryOfRunId) &&
     run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
 }
 
@@ -18,6 +20,8 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
   publications?: ActivityPublication[]) {
   const source = run.retryOfRunId, issueId = run.issueId;
   if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
+      nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status,
     executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId,
     action: sql<string | null>`${workAssessments.assessmentJson}#>>'{blocker,unblockAction}'` })
@@ -32,14 +36,15 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
-  if (!prior || [prior.executionRunId, prior.checkoutRunId].some(id => id && id !== run.id && id !== source)) return "superseded";
+  const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
 
   // Both services depend on heartbeat. Resolve them only on the cap path.
   const [{ issueService, TERMINAL_HEARTBEAT_RUN_STATUSES }, { hasPendingRunCleanup }] = await Promise.all([
     import("../issues.js"), import("../execution-blocker.js"),
   ]);
-  if (cause === "check" && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
-      !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" })) {
+  const sourceSettled = ownsTask && TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status) &&
+    !await hasPendingRunCleanup(tx, run.companyId, source, { ignoreHeldReusableLease: prior.status === "succeeded" });
+  if (cause === "check" && sourceSettled) {
     const [waiting] = await tx.execute(sql`select 1 where exists (select 1 from ${agentWakeupRequests}
       where company_id = ${run.companyId} and agent_id = ${run.agentId} and status = 'deferred_issue_execution'
         and payload->>'issueId' = ${issueId}) or exists (select 1 from ${issueThreadInteractions}
@@ -47,11 +52,19 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
         and status = 'pending' and (dismissed_at is null or source_run_id = ${source}))`);
     if (!waiting) return "quiet";
   }
-  // Never take the lock from a live writer. Startup cancellation owns its settlement.
-  if (run.status === "running") return "opening";
+  // Claim may have started sandbox setup. Fence reservation under these
+  // locks, then let normal Stop settlement prove termination and drain input.
+  if (run.status === "running") {
+    const { runCancellationFenceSql } = await import("../heartbeat/run-control.js");
+    await tx.update(heartbeatRuns).set({ resultJson: runCancellationFenceSql({
+      cancellation: requestedRunCancellation({}, CAP_START_MESSAGE), errorCode: CAP_START_REFUSED, preserveCancellation: true,
+    }) }).where(eq(heartbeatRuns.id, run.id));
+  }
+  if (!ownsTask) return "superseded";
   const action = typeof prior.action === "string" && prior.action.trim() ? redactNativeResultText(prior.action) : CAP_START_MESSAGE;
   await issueService(tx).updateForCompany(issueId, run.companyId, { status: "blocked", unblockDescriptor: { owner: "board", action },
-    expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId } }, tx, publications);
+    expectedExecutionLock: { executionRunId: prior.executionRunId, checkoutRunId: prior.checkoutRunId,
+      keepUntilSettlement: run.status === "running" || !sourceSettled } }, tx, publications);
   return "restored";
 }
 
