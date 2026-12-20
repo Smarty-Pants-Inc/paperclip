@@ -208,10 +208,14 @@ import type {
   UpdateToolMcpGateway,
 } from "@paperclipai/shared";
 import {
+  checkMcpRemoteHeaderName,
+  checkMcpRemoteHeaderValue,
   checkOAuthEndpointUrl,
   getConnectableAppDefinition,
   isGitHubConnectorProfileId,
   isGoogleWorkspaceConnectorProfileId,
+  mcpRemoteHeaderNameFromConfigPath,
+  mcpRemoteHeaderRejectionMessage,
   type GitHubConnectorProfileId,
   type GoogleWorkspaceConnectorProfileId,
 } from "@paperclipai/shared";
@@ -6339,10 +6343,13 @@ export function createToolGatewayService(
       }
     }
     const headers: Record<string, string> = {};
+    const handledSecretConfigPaths = new Set<string>();
+    const setHeaderNames = new Set<string>();
     for (const ref of connection.credentialRefs ?? []) {
       if (ref.placement !== "header") continue;
       const grantRef = grantRefForCredential(grant, ref);
       if (!grantRef) continue;
+      handledSecretConfigPaths.add(grantRef.configPath);
       try {
         const value = await resolveGrantSecretValue(
           session,
@@ -6351,6 +6358,7 @@ export function createToolGatewayService(
           grantRef,
         );
         headers[ref.key] = `${ref.prefix ?? ""}${value}`;
+        setHeaderNames.add(ref.key.toLowerCase());
       } catch (error) {
         await markRemoteConnectionHealth(
           connection,
@@ -6366,10 +6374,62 @@ export function createToolGatewayService(
         );
       }
     }
+    if (connection.transport === "mcp_remote") {
+      for (const secretRef of grant.credentialSecretRefs ?? []) {
+        if (handledSecretConfigPaths.has(secretRef.configPath)) continue;
+        const headerName = mcpRemoteHeaderNameFromConfigPath(secretRef.configPath);
+        if (!headerName || setHeaderNames.has(headerName.toLowerCase())) continue;
+        const nameCheck = checkMcpRemoteHeaderName(headerName);
+        if (!nameCheck.ok) {
+          throw new ToolGatewayHttpError(
+            422,
+            mcpRemoteHeaderRejectionMessage(headerName, nameCheck.reason!),
+            "mcp_header_rejected",
+            { connectionId: connection.id, credential: secretRef.configPath },
+          );
+        }
+        let value: string;
+        try {
+          value = await resolveGrantSecretValue(
+            session,
+            connection,
+            grant,
+            secretRef,
+          );
+        } catch (error) {
+          await markRemoteConnectionHealth(
+            connection,
+            "missing_secret",
+            "A configured credential secret could not be resolved.",
+          );
+          if (error instanceof ToolGatewayHttpError && error.reasonCode === "grant_credential_invalid") throw error;
+          throw new ToolGatewayHttpError(
+            422,
+            "A configured credential secret could not be resolved.",
+            "mcp_remote_missing_secret",
+            { connectionId: connection.id, credential: secretRef.configPath },
+          );
+        }
+        const valueCheck = checkMcpRemoteHeaderValue(value);
+        if (!valueCheck.ok) {
+          throw new ToolGatewayHttpError(
+            422,
+            mcpRemoteHeaderRejectionMessage(headerName, valueCheck.reason!),
+            "mcp_header_rejected",
+            { connectionId: connection.id, credential: secretRef.configPath },
+          );
+        }
+        headers[headerName] = value;
+        setHeaderNames.add(headerName.toLowerCase());
+      }
+    }
     const oauthAccessRef = grant.credentialSecretRefs.find(
       (ref) => ref.configPath === "oauth.access_token",
     );
-    if (oauthAccessRef && headers.Authorization === undefined) {
+    if (
+      oauthAccessRef &&
+      !Object.keys(headers).some((name) => name.toLowerCase() === "authorization")
+    ) {
       try {
         const value = await resolveGrantSecretValue(
           session,
