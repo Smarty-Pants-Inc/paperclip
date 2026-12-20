@@ -18,6 +18,7 @@ import {
 } from "./native-speed-budgets.js";
 import { noteRunStartupStep } from "../run-startup-stage.js";
 import { captureRunAttemptScope } from "../run-attempt-owner.js";
+import { readProviderPackFailure } from "./provider-pack-compatibility.js";
 
 export const NATIVE_RUN_SPAN_EVENT_TYPE = "run.performance.span";
 export const NATIVE_RUN_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
@@ -235,6 +236,8 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "connectionOwner",
   "detail",
   "digestEntriesForCompany",
+  "expectedDigest",
+  "installedDigest",
   "driver",
   "duration_ms",
   "eventKind",
@@ -724,8 +727,15 @@ export function createNativeRunTrace(input: {
       return await run(scope, fn);
     } catch (error) {
       outcome = "failed";
-      const check = nativeRunFailureCheck(error);
-      if (check) annotate(scope, { check });
+      const packFailure = readProviderPackFailure(error);
+      const check = nativeRunFailureCheck(error) ?? packFailure?.check;
+      if (check) {
+        annotate(scope, {
+          check,
+          ...(packFailure?.installedDigest ? { installedDigest: packFailure.installedDigest } : {}),
+          ...(packFailure?.expectedDigest ? { expectedDigest: packFailure.expectedDigest } : {}),
+        });
+      }
       throw error;
     } finally {
       await end(scope, { outcome, deferRunLog: options.deferRunLog });

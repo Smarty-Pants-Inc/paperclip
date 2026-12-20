@@ -30,8 +30,48 @@ export type ProviderPackIdentity = {
   };
 };
 
-export function providerPackIncompatible(check: string, detail: string): Error & { failureCheck: string } {
-  return Object.assign(new Error(`runner_remote_provider_artifact_incompatible: ${detail}`), { failureCheck: check });
+const PROVIDER_PACK_DIGEST = /^sha256:[a-f0-9]{64}$/;
+const PROVIDER_PACK_CHECK = /^[A-Za-z0-9_.:,@/-]{1,120}$/;
+
+export type ProviderPackFailure = {
+  check: string;
+  installedDigest: string | null;
+  expectedDigest: string | null;
+};
+
+function packDigest(value: unknown): string | null {
+  return typeof value === "string" && PROVIDER_PACK_DIGEST.test(value) ? value : null;
+}
+
+export function readProviderPackFailure(error: unknown): ProviderPackFailure | null {
+  const value = (error as { providerPackFailure?: unknown } | null)?.providerPackFailure;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  if (typeof record.check !== "string" || !PROVIDER_PACK_CHECK.test(record.check)) return null;
+  return {
+    check: record.check,
+    installedDigest: packDigest(record.installedDigest),
+    expectedDigest: packDigest(record.expectedDigest),
+  };
+}
+
+export function providerPackIncompatible(
+  check: string,
+  detail: string,
+  identity?: { installedDigest?: unknown; expectedDigest?: unknown },
+): Error & { failureCheck: string; providerPackFailure: ProviderPackFailure } {
+  const providerPackFailure: ProviderPackFailure = {
+    check,
+    installedDigest: packDigest(identity?.installedDigest),
+    expectedDigest: packDigest(identity?.expectedDigest),
+  };
+  const digests = providerPackFailure.installedDigest !== null || providerPackFailure.expectedDigest !== null
+    ? `, installedDigest=${providerPackFailure.installedDigest ?? "unavailable"}, expectedDigest=${providerPackFailure.expectedDigest ?? "unavailable"}`
+    : "";
+  return Object.assign(
+    new Error(`runner_remote_provider_artifact_incompatible: ${detail} (check=${check}${digests})`),
+    { failureCheck: check, providerPackFailure },
+  );
 }
 
 export type ProviderPackInstallation = { root: string; manifest: unknown; immutable: boolean };
@@ -161,18 +201,21 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
     : payload.contractDigest === undefined ? "contract_digest_missing"
     : payload.contractDigest !== expected.payload.contractDigest ? "contract_digest"
     : null;
+  const identity = { installedDigest: actual?.digest, expectedDigest: expected.digest };
+  const incompatible = (check: string, detail: string) =>
+    providerPackIncompatible(check, detail, identity);
   if (failed || !actual || !payload || !piRpcOnlyPackPayload(payload) && typeof payload.pins?.opencode !== "string") {
-    throw providerPackIncompatible(failed ?? "opencode_pin_missing", "installed provider pack interface or installation is incompatible");
+    throw incompatible(failed ?? "opencode_pin_missing", "installed provider pack interface or installation is incompatible");
   }
   for (const [name, expectedArtifact] of Object.entries(expected.payload.artifacts)) {
     const artifact = payload.artifacts?.[name];
     if (artifact?.path !== expectedArtifact.path || !/^sha256:[a-f0-9]{64}$/.test(artifact.sha256)) {
-      throw providerPackIncompatible(`artifact:${name}`, "installed provider pack artifact identity is invalid");
+      throw incompatible(`artifact:${name}`, "installed provider pack artifact identity is invalid");
     }
   }
   if (provider.kind === "opencode" && requireCurrentOpenCodeProxy
     && payload.artifacts.opencodeProxy?.sha256 !== expected.payload.artifacts.opencodeProxy?.sha256) {
-    throw providerPackIncompatible("opencode_proxy", "installed proxy does not match the requested OpenCode diagnostics");
+    throw incompatible("opencode_proxy", "installed proxy does not match the requested OpenCode diagnostics");
   }
   if (provider.kind === "acpx") {
     const agent = provider.agent;
@@ -182,12 +225,12 @@ export function compatibleProviderPackInstallation<T extends ProviderPackIdentit
     if (pinnedReceipt) {
       const installedProfile = payload.acpxProfileDigests?.[agent];
       if (!/^sha256:[a-f0-9]{64}$/.test(installedProfile ?? "") && !installed) {
-        throw providerPackIncompatible("acpx_profile", "selected ACPX provider profile is incompatible");
+        throw incompatible("acpx_profile", "selected ACPX provider profile is incompatible");
       }
     } else if (currentProfile ? payload.acpxProfileDigests?.[agent] !== currentProfile
       : !selected || !installed || ["version", "profileDigest", "closureDigest", "qualification", "path"].some(key =>
           (installed as Record<string, unknown>)[key] !== (selected as Record<string, unknown>)[key])) {
-      throw providerPackIncompatible("acpx_profile", "selected ACPX provider profile is incompatible");
+      throw incompatible("acpx_profile", "selected ACPX provider profile is incompatible");
     }
   }
   return structuredClone(actual);

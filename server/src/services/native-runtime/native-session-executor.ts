@@ -78,7 +78,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
-import { toPackProvider } from "./provider-pack-compatibility.js";
+import { readProviderPackFailure, toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
 export { renewNativeSessionExecutionLease } from "./native-execution-lease.js";
@@ -469,6 +469,7 @@ import { resolveRemoteOpenCodeArtifacts } from "./remote-opencode-runtime.js";
 import {
   createNativeRunTrace,
   isNativeRunRootHistoricalSpan,
+  nativeRunFailureCheck,
   nativeRunPreparationStarts,
   recordNativeProviderPerformanceSpans,
   recordNativeRunnerStartupStep,
@@ -18887,6 +18888,11 @@ async function executePaperclipNativeSessionAttempt(
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const pluginTaskError = readPluginTaskError(error);
+      const failureCheck = nativeRunFailureCheck(error);
+      const providerPackFailure = readProviderPackFailure(error)
+        ?? (sourceFailureCode === "runner_remote_provider_artifact_incompatible" && failureCheck
+          ? { check: failureCheck, installedDigest: null, expectedDigest: null }
+          : null);
       // Set inside the transaction only when the write below genuinely
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
@@ -19002,10 +19008,11 @@ async function executePaperclipNativeSessionAttempt(
               costAccountingPending: true,
             } : {}),
             error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError' - 'providerPackFailure')
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
+                ...(providerPackFailure ? { providerPackFailure } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -19081,6 +19088,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(providerCrash ? { providerCrash } : {}),
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
+              ...(providerPackFailure ? { providerPackFailure } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
               originalFailureCode:
                 error instanceof NativeProviderTerminalFailure
