@@ -14,7 +14,7 @@ type Run = Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId
 type Task = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "statusVersion" | "lastStatusDecisionId" |
   "assigneeAgentId" | "executionRunId" | "checkoutRunId">;
 export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusDecisionId"> & {
-  wakeId: string; sourceRunId: string; kind: "answer" | "comment" | "dependency";
+  wakeId: string; sourceRunId: string | null; kind: "answer" | "comment" | "dependency";
   wait?: Record<string, unknown>;
   explicitRetryAt?: string;
 };
@@ -31,13 +31,16 @@ export async function heldPersonDecision(tx: Db, task: Task, wake: Wake): Promis
   const wait = parseObject(wake.payload?.executionWait);
   const holdId = wait.recoveryActionId;
   if (typeof holdId !== "string" || wait.reason !== "execution_recovery" || wake.requestedByActorType !== "user") return null;
-  const [source] = await tx.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt })
-    .from(issueRecoveryActions).innerJoin(heartbeatRuns, and(
+  const [source] = await tx.select({ id: heartbeatRuns.id, finishedAt: heartbeatRuns.finishedAt,
+    named: sql<boolean>`${issueRecoveryActions.evidence} ?| array['runId', 'sourceRunId']` })
+    .from(issueRecoveryActions).leftJoin(heartbeatRuns, and(
       eq(heartbeatRuns.companyId, wake.companyId), eq(boundRunIssueIdSql(), task.id),
       eq(heartbeatRuns.id, canonicalExecutionUuid(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')`)),
     )).where(and(eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
-      sql`${issueRecoveryActions.id}::text = ${holdId}`, eq(issueRecoveryActions.status, "resolved"))).for("share");
-  if (!source?.finishedAt) return null;
+      sql`${issueRecoveryActions.id}::text = ${holdId}`, eq(issueRecoveryActions.status, "resolved"))).for("share", { of: issueRecoveryActions });
+  // A legacy comment can predate any run. Never treat a missing named
+  // source, or a typed answer, as that legacy case.
+  if (!source || (!source.finishedAt && (source.named || wake.payload?.interactionId || !wake.payload?.commentId))) return null;
   return { wakeId: wake.id, sourceRunId: source.id, kind: wake.payload?.interactionId ? "answer" : "comment", wait,
     status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
 }
@@ -64,7 +67,8 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
     const [veto] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, task.companyId), eq(issueRecoveryActions.sourceIssueId, task.id),
       eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "blocked"),
-      or(sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${decision.sourceRunId}`,
+      or(sql`${issueRecoveryActions.id}::text = ${decision.wait?.recoveryActionId ?? null}`,
+        sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId') = ${decision.sourceRunId}`,
         task.status === "blocked" ? gte(issueRecoveryActions.resolvedAt, wake.requestedAt) : undefined),
     )).limit(1);
     if (veto) return false;
@@ -74,7 +78,8 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
       'personStop', ${heartbeatRuns.resultJson}->'personStop')` }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, task.companyId), eq(boundRunIssueIdSql(), task.id),
     eq(heartbeatRuns.agentId, agentId),
-    or(eq(heartbeatRuns.id, decision.sourceRunId), gte(heartbeatRuns.finishedAt, cutoff), isNull(heartbeatRuns.finishedAt)),
+    or(decision.sourceRunId ? eq(heartbeatRuns.id, decision.sourceRunId) : undefined,
+      gte(heartbeatRuns.finishedAt, cutoff), isNull(heartbeatRuns.finishedAt)),
     sql`${heartbeatRuns.resultJson} ?| array['cancellation', 'personStop']`,
   ));
   for (const run of stops) {
