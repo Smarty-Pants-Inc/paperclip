@@ -18,6 +18,7 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
 import { createToolGatewayService } from "../services/tool-gateway.js";
@@ -120,6 +121,14 @@ async function startRecordingMcpServer() {
 }
 
 function toolAccessApp(db: Db) {
+  return boardApp(toolAccessRoutes(db));
+}
+
+function secretsApp(db: Db) {
+  return boardApp(secretRoutes(db));
+}
+
+function boardApp(router: express.Router) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
@@ -133,7 +142,7 @@ function toolAccessApp(db: Db) {
     };
     next();
   });
-  app.use("/api", toolAccessRoutes(db));
+  app.use("/api", router);
   app.use(errorHandler);
   return app;
 }
@@ -145,6 +154,35 @@ async function createSecret(db: Db, companyId: string, value: string) {
     provider: "local_encrypted",
     value,
   });
+}
+
+// Adds a version to a company secret through the secrets route.
+async function rotateSecret(db: Db, secretId: string, value: string) {
+  const response = await request(secretsApp(db))
+    .post(`/api/secrets/${secretId}/rotate`)
+    .send({ value });
+  expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(200);
+  return response.body as { latestVersion: number };
+}
+
+// A company secret whose version 1 holds `first` and version 2, its latest,
+// holds `second`.
+async function secretWithTwoVersions(db: Db, companyId: string) {
+  const first = `synthetic-${randomUUID()}`;
+  const second = `synthetic-${randomUUID()}`;
+  const secret = await createSecret(db, companyId, first);
+  expect((await rotateSecret(db, secret.id, second)).latestVersion).toBe(2);
+  return { secret, first, second };
+}
+
+// The company bindings a secret has on one connection, as `<path>@<version>`,
+// read through the secret's usage route.
+async function connectionBindings(db: Db, secretId: string, connectionId: string) {
+  const response = await request(secretsApp(db)).get(`/api/secrets/${secretId}/usage`);
+  expect(response.status, JSON.stringify(response.body?.error ?? null)).toBe(200);
+  return (response.body.bindings as Array<{ targetType: string; targetId: string; configPath: string; versionSelector: string }>)
+    .filter((binding) => binding.targetType === "tool_connection" && binding.targetId === connectionId)
+    .map((binding) => `${binding.configPath}@${binding.versionSelector}`);
 }
 
 function headerRef(secretId: string, name = HEADER_PATH) {
@@ -669,4 +707,108 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
       }
     },
   );
+
+  // A credential can pin one version of a company secret. The catalog refresh
+  // takes the version from credentialRefs and the agent call from the grant's
+  // secret ref, so both must name the same version as well as the same secret.
+  it("version pin: a shared connection made with a header credentialRef pinned to version 1 sends version 1 on the catalog refresh and the agent call", async () => {
+    const company = await createCompany(db);
+    const { secret, first } = await secretWithTwoVersions(db, company.id);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [{ ...headerRef(secret.id), version: 1 }],
+      });
+
+      await expectRefreshSendsWith(db, connection.id, remote, first);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, first);
+      expect(await connectionBindings(db, secret.id, connection.id)).toEqual([`${HEADER_PATH}@1`]);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("version pin: a PATCH of credentialRefs that changes only the version moves the catalog refresh and the agent call together, and a reconnect then moves both to the new key", async () => {
+    const company = await createCompany(db);
+    const { secret, first, second } = await secretWithTwoVersions(db, company.id);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await expectRefreshSendsWith(db, connection.id, remote, second);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, second);
+
+      const patch = await request(toolAccessApp(db))
+        .patch(`/api/tool-connections/${connection.id}`)
+        .send({ credentialRefs: [{ ...headerRef(secret.id), version: 1 }] });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+      await expectRefreshSendsWith(db, connection.id, remote, first);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, first);
+      expect(await connectionBindings(db, secret.id, connection.id)).toEqual([`${HEADER_PATH}@1`]);
+
+      const replacement = `synthetic-${randomUUID()}`;
+      await reconnect(db, connection.id, replacement);
+
+      await expectRefreshSendsWith(db, connection.id, remote, replacement);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, replacement);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("version pin: when credentialSecretRefs pin a version of the header's own secret, on create or by a PATCH, the catalog refresh sends that version as the agent call does", async () => {
+    const company = await createCompany(db);
+    const { secret, first, second } = await secretWithTwoVersions(db, company.id);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+        credentialSecretRefs: [{ ...secretRef(secret.id), versionSelector: 1 }],
+      });
+      await expectRefreshSendsWith(db, connection.id, remote, first);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, first);
+
+      for (const [versionSelector, value] of [["latest", second], [1, first]] as const) {
+        const patch = await request(toolAccessApp(db))
+          .patch(`/api/tool-connections/${connection.id}`)
+          .send({ credentialSecretRefs: [{ ...secretRef(secret.id), versionSelector }] });
+        expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+        await expectRefreshSendsWith(db, connection.id, remote, value);
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+      }
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("control: a shared connection on the latest version follows a new version of its secret on the catalog refresh and the agent call", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+        credentialSecretRefs: [secretRef(secret.id)],
+      });
+      await expectRefreshSendsWith(db, connection.id, remote, value);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+
+      const next = `synthetic-${randomUUID()}`;
+      expect((await rotateSecret(db, secret.id, next)).latestVersion).toBe(2);
+
+      await expectRefreshSendsWith(db, connection.id, remote, next);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, next);
+      expect(await connectionBindings(db, secret.id, connection.id)).toEqual([`${HEADER_PATH}@latest`]);
+    } finally {
+      await remote.close();
+    }
+  });
 });
