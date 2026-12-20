@@ -31,7 +31,7 @@ export function trackNativePastes(pastes: NativePaste[], before: string, after: 
     const end = paste.start + paste.text.length;
     if (before.slice(paste.start, end) !== paste.text) return false;
     if (end <= left) return true;
-    if (!newPaste && left > paste.start && right < end) {
+    if (!newPaste && left >= paste.start && right <= end && end + delta > paste.start) {
       paste.text = after.slice(paste.start, end + delta);
       return true;
     }
@@ -94,6 +94,11 @@ export function finishNativePastes(
 ) {
   const deferred: NativePaste[] = [];
   const replace = (start: number, end: number, converted: string) => {
+    // Two individually valid endpoints may straddle a formatting delimiter.
+    // Replacing that source range could leave half a link or a bold opener.
+    // Keep an intersecting selection in visible coordinates until it is edited.
+    if (preserveSelection && field.selectionStart < field.selectionEnd
+      && field.selectionStart < end && field.selectionEnd > start) return false;
     const inside = (pos: number) => pos >= start && pos < end;
     const offsets = preserveSelection && (inside(field.selectionStart) || inside(field.selectionEnd))
       ? pastedOffsets(field.value.slice(start, end), converted) : null;

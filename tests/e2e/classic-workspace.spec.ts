@@ -53,7 +53,11 @@ test("expanding an already visible plan briefly highlights it and preserves keyb
 test.describe("Classic task comments", () => {
   test.use({ serviceWorkers: "block", permissions: ["clipboard-read", "clipboard-write"] });
 
-  test("a caret moved into a paste edits the visible word on either side of conversion", async ({ page, request }) => {
+  for (const { name, start, end, stored } of [
+    { name: "caret inside bold", start: 3, end: 3, stored: "**RepXort**: value" },
+    { name: "Select All", start: 0, end: 13, stored: "**X**" },
+    { name: "selection spanning bold and plain text", start: 3, end: 9, stored: "**RepX**alue" },
+  ]) test(`rich paste: ${name} before and after the editor loads`, async ({ page, request }) => {
     const company = await json(await request.post("/api/companies", { data: { name: "Description paste" } }));
     const api = `/api/companies/${company.id}`;
     const preferences = `${api}/workspace-preferences/me`;
@@ -81,15 +85,21 @@ test.describe("Classic task comments", () => {
           })]));
           await page.keyboard.press("Control+v");
           await expect(shell).toHaveValue("Report: value");
-          await shell.evaluate(field => (field as HTMLTextAreaElement).setSelectionRange(3, 3));
+          if (start === 0) await page.keyboard.press("Control+a");
+          else await shell.evaluate((field, range) => {
+            (field as HTMLTextAreaElement).setSelectionRange(range.start, range.end);
+          }, { start, end });
           if (beforeRelease) await page.keyboard.type("X");
           release();
-          await expect(shell).toHaveValue(beforeRelease ? "**RepXort**: value" : "**Report**: value");
+          // The task's message field uses the same editor module. Its live
+          // root confirms the download has finished even if the body must
+          // stay native to avoid splitting a formatting delimiter.
+          await expect(page.getByTestId("task-chat-composer-input").locator('[contenteditable="true"]')).toBeEditable();
           await expect(shell).toBeFocused();
           if (!beforeRelease) await page.keyboard.type("X");
           await page.keyboard.press("Control+Enter");
           await expect.poll(async () => (await json(await request.get(`/api/issues/${issue.id}`))).description)
-            .toBe("**RepXort**: value");
+            .toBe(stored);
         } finally {
           release();
         }

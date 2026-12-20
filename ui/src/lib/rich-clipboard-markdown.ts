@@ -202,24 +202,28 @@ export function importRichPaste(data: DataTransfer, visible: string): string | n
       $insertDataTransferForRichText(data, paragraph.selectStart(), editor);
       const original = data.getData("text/plain");
       if (visible !== original) {
-        // A key landed inside the paste before the import finished. Edit
-        // that same run before exporting, preserving its formatting. Across
-        // ambiguous runs prefer the person's visible text to a stale import.
+        // Apply the user's edit to the imported range, not its Markdown.
+        // Lexical carries the starting format across a replacement. If the
+        // clipboard flavors disagree, never replay stale content.
         const runs = root.getAllTextNodes();
         if (runs.map(node => node.getTextContent()).join("") !== original) return;
         let first = 0;
         while (original[first] === visible[first]) first++;
-        let offset = 0;
-        const run = runs.find(node => {
-          if (offset + node.getTextContentSize() >= first) return true;
-          offset += node.getTextContentSize();
-          return false;
-        });
-        if (!run) return;
-        const end = offset + run.getTextContentSize();
-        const newEnd = end + visible.length - original.length;
-        if (newEnd < first || !visible.endsWith(original.slice(end))) return;
-        run.setTextContent(visible.slice(offset, newEnd));
+        const delta = visible.length - original.length;
+        let end = original.length;
+        while (end > first && end + delta > first && original[end - 1] === visible[end + delta - 1]) end--;
+        const point = (offset: number) => {
+          for (const node of runs) {
+            if (offset <= node.getTextContentSize()) return { node, offset };
+            offset -= node.getTextContentSize();
+          }
+        };
+        const from = point(first), to = point(end);
+        if (!from || !to) return;
+        const range = from.node.select(from.offset, from.offset);
+        range.setTextNodeRange(from.node, from.offset, to.node, to.offset);
+        range.setFormat(from.node.getFormat());
+        range.insertText(visible.slice(first, end + delta));
       }
       markdown = exportMarkdown({
         root,
