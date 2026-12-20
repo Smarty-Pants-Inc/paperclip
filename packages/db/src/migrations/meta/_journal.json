@@ -4068,6 +4068,13 @@
       "when": 1797682357873,
       "tag": "0589_task_redaction_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 590,
+      "version": "7",
+      "when": 1797760186791,
+      "tag": "0590_sidebar_navigation_pins",
+      "breakpoints": true
     }
   ]
 }

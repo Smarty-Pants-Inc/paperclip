@@ -143,6 +143,12 @@ export {
   sidebarOrderPreferenceSchema,
   upsertSidebarOrderPreferenceSchema,
   type UpsertSidebarOrderPreference,
+  upsertSidebarNavigationPinsSchema,
+  type UpsertSidebarNavigationPins,
+  isNavigationPin,
+  navigationPinCompanyId,
+  NEW_TASK_NAVIGATION_PIN,
+  SIDEBAR_NAVIGATION_PINS_MAX,
 } from "./sidebar-preferences.js";
 export {
   importRecentTasksSchema,

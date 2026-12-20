@@ -88,6 +88,7 @@ const API_ROUTE_RULES: ReadonlyArray<{ readonly pattern: string; readonly route:
   { pattern: "/companies/:id/agents", route: "/companies/:id/agents" },
   { pattern: "/companies/:id/recent-tasks/me", route: "/companies/:id/recent-tasks/me" },
   { pattern: "/companies/:id/sidebar-badges", route: "/companies/:id/sidebar-badges" },
+  { pattern: "/companies/:id/sidebar-preferences/me/navigation-pins", route: "/companies/:id/sidebar-preferences/me/navigation-pins" },
   { pattern: "/companies/:id/sidebar-preferences/me", route: "/companies/:id/sidebar-preferences/me" },
   { pattern: "/companies/:id/workspace-preferences/me", route: "/companies/:id/workspace-preferences/me" },
   { pattern: "/companies/:id/projects", route: "/companies/:id/projects" },

@@ -199,6 +199,7 @@ import {
   adjustCostSchema,
   // Sidebar
   upsertSidebarOrderPreferenceSchema,
+  upsertSidebarNavigationPinsSchema,
   recordRecentTaskSchema,
   importRecentTasksSchema,
   // Announcements
@@ -7795,6 +7796,29 @@ registry.registerPath({
     body: jsonBody(upsertSidebarOrderPreferenceSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "get",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/navigation-pins",
+  tags: ["sidebar"],
+  summary: "Get your pinned sidebar items for a company, in order",
+  description: "pins is null until you first save; the sidebar then shows its default pins.",
+  request: { params: z.object({ companyId: z.string() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/sidebar-preferences/me/navigation-pins",
+  tags: ["sidebar"],
+  summary: "Replace your pinned sidebar items for a company",
+  description: "Each pin is new-task, a route starting with /, or an agent-chat:, task: or project: key of this company. At most 100 pins of 200 characters.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(upsertSidebarNavigationPinsSchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden },
 });
 
 registry.registerPath({

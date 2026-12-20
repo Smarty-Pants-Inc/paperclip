@@ -235,6 +235,7 @@ export function persistedQueryScope(key: readonly unknown[], data: unknown, user
   if (["sidebar-badges", "agents", "built-in-agents"].includes(String(root)) && key.length === 2) return second;
   if (root === "sidebar-badges" && key.length === 3 && third === "joins") return second;
   if (root === "projects" && key.length <= 3) return second;
+  if (root === "navigation-pins" && third === userId && key.length === 3) return second;
   if (root === "agent-chats" && key.length === 3 && third === userId) return second;
   if (root === "primary-agent" && third === userId && key.length === 3) return second;
   if (root === "issues" && third === "mine-context" && key.length === 4 && key[3] === userId && object(data)?.userId === userId) return second;

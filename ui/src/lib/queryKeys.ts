@@ -711,6 +711,8 @@ export const queryKeys = {
     projectOrder: (companyId: string, userId: string) =>
       ["sidebar-preferences", "project-order", companyId, userId] as const,
   },
+  // Not under "sidebar-preferences": pins change on other clients, so a page load reads them again.
+  navigationPins: (companyId: string, userId: string) => ["navigation-pins", companyId, userId] as const,
   recentTasks: {
     all: (companyId: string) => ["recent-tasks", companyId] as const,
     list: (companyId: string, userId: string | null | undefined) =>

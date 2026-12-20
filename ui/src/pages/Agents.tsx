@@ -204,7 +204,6 @@ export function filterOrgTree(nodes: OrgNode[], tab: FilterTab, builtInAgentIds:
 export type AgentsView = "list" | "org";
 
 export function Agents({ initialView = "list" }: { initialView?: AgentsView } = {}) {
-  const agentChatPins = useAgentChatPins();
   const [query, setQuery] = useState("");
   const chartActionsRef = useRef<OrgChartActions | null>(null);
   const chartActions = useMemo<OrgChartActions>(() => ({
@@ -215,6 +214,7 @@ export function Agents({ initialView = "list" }: { initialView?: AgentsView } = 
   const [orgControlsContainer, setOrgControlsContainer] = useState<HTMLDivElement | null>(null);
   const agentChat = useAgentChatEnabled();
   const { selectedCompanyId } = useCompany();
+  const agentChatPins = useAgentChatPins(selectedCompanyId);
   const { openNewAgent } = useDialogActions();
   const { setBreadcrumbs } = useBreadcrumbs();
   const navigate = useNavigate();

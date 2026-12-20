@@ -24,7 +24,7 @@ const AGENT_NAME_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base" }
 export function AgentConversationsSidebar({ compact = false, mobileSwitcher = false, detailed = false }: { compact?: boolean; mobileSwitcher?: boolean; detailed?: boolean } = {}) {
   const queryClient = useQueryClient();
   const { companyId, userId, agents, chats, session } = useAgentChatNavigation();
-  const agentChatPins = useAgentChatPins();
+  const agentChatPins = useAgentChatPins(companyId);
   const chatByAgentId = useMemo(
     () =>
       new Map(
@@ -108,8 +108,8 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
   const chatActivity = useMemo(() => Object.fromEntries(listed.map(chat => [chat.conversationAgentId!, { at: chat.updatedAt }])), [listed]);
   const pinnedAgentIds = useMemo(() => {
     const prefix = `agent-chat:${companyId}:`;
-    return agentChatPins.orderedKeys.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
-  }, [companyId, agentChatPins.orderedKeys]);
+    return agentChatPins.pins.filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length));
+  }, [companyId, agentChatPins.pins]);
   const preloadTargets = useMemo(() => {
     if (!isChatsRoute || !chats.data?.length) return [];
     const chatsData: Issue[] = chats.data;

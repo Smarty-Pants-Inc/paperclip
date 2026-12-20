@@ -8,11 +8,10 @@ import { cn } from "@/lib/utils";
 
 export { agentChatPinKey };
 
-export function useAgentChatPins() {
+export function useAgentChatPins(companyId: string | null | undefined) {
   const session = useQuery({ queryKey: queryKeys.auth.session, queryFn: () => authApi.getSession() });
   const userId = session.data?.user?.id ?? session.data?.session?.userId;
-  const navigation = usePinnedNavigation(userId);
-  return { ...navigation, orderedKeys: navigation.pins };
+  return usePinnedNavigation(userId, companyId);
 }
 
 export function AgentChatPin({ agent, pins, className, inline = false, showError = !inline }: {
