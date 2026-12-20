@@ -94,16 +94,24 @@ async function postPersonMessage(f: Awaited<ReturnType<typeof seedLiveChat>>, bo
 async function askCard(f: Awaited<ReturnType<typeof seedLiveChat>>, sourceCommentId: string | null) {
   const authority = new PaperclipRunnerToolAuthority(db, { companyId: f.companyId, agentId: f.agentId,
     issueId: f.issueId, runId: f.runId });
-  const created = await authority.execute({ tool: "request_human_input", callId: "call-ask", arguments: {
+  const args = {
     idempotencyKey: "question-1", interactionKind: "questions", title: "Which folder?", prompt: "Which folder?",
     continuationPolicy: "wake_assignee", payload: { questions: [{ id: "q", prompt: "Which folder?",
       selectionMode: "single", options: [{ id: "a", label: "Blue" }, { id: "b", label: "Other" }] }] },
-  } }) as { interaction: { id: string } };
+  };
+  const ask = (callId: string) => authority.execute({ tool: "request_human_input", callId, arguments: args });
+  const created = await ask("call-ask") as { interaction: { id: string } };
   const [card] = await db.select().from(issueThreadInteractions)
     .where(eq(issueThreadInteractions.id, created.interaction.id));
   expect({ kind: card?.kind, sourceRunId: card?.sourceRunId, sourceCommentId: card?.sourceCommentId ?? null })
     .toEqual({ kind: "ask_user_questions", sourceRunId: f.runId, sourceCommentId });
-  return { card: card!, cardKey: card!.idempotencyKey };
+  return { card: card!, cardKey: card!.idempotencyKey, ask };
+}
+
+async function receiptOf(f: Awaited<ReturnType<typeof seedLiveChat>>, cardKey: string) {
+  const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
+  const result = (run!.resultJson ?? {}) as Record<string, unknown>;
+  return ((result.semanticToolReceipts ?? {}) as Record<string, Record<string, unknown>>)[cardKey];
 }
 
 async function endRunA(f: Awaited<ReturnType<typeof seedLiveChat>>) {
@@ -167,7 +175,13 @@ describe("a message steered into the live run is not the next run's wake comment
     const sourceCommentId = await nativeQuestionSourceCommentId(db, { companyId: f.companyId, issueId: f.issueId,
       agentId: f.agentId, runId: f.runId });
     expect(sourceCommentId).toBe(messageId);
-    const { card } = await askCard(f, sourceCommentId);
+    const { card, cardKey, ask } = await askCard(f, sourceCommentId);
+    // The tool kept the call that made the card; a replay of the same question keeps the first call's id.
+    expect((await receiptOf(f, cardKey))?.callId).toBe("call-ask");
+    expect(await ask("call-replay")).toMatchObject({ interaction: { id: card.id } });
+    expect((await receiptOf(f, cardKey))?.callId).toBe("call-ask");
+    expect(await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions)
+      .where(eq(issueThreadInteractions.issueId, f.issueId))).toEqual([{ id: card.id }]);
 
     await endRunA(f);
     const answered = await answerThroughRoute(f, card.id);
@@ -233,6 +247,40 @@ describe("a message steered into the live run is not the next run's wake comment
       wakeCommentIds: a.contextWakeIds, payloadWakeCommentIds: a.payloadWakeIds, nestedWakeIds: a.nestedWakeIds,
       payloadSource: a.wakePayload.sourceCommentId ?? null })}\n`);
     // The card did not take M up, so M stays the answer run's fresh input, as before.
+    expect({
+      payloadWakeIdsHaveM: a.payloadWakeIds.includes(messageId),
+      nestedWakeIdsHaveM: a.nestedWakeIds.includes(messageId),
+      payloadSource: a.wakePayload.sourceCommentId ?? null,
+    }).toEqual({ payloadWakeIdsHaveM: true, nestedWakeIdsHaveM: true, payloadSource: messageId });
+    if (a.runB) expect(a.contextWakeIds).toContain(messageId);
+  }, 90_000);
+
+  it("a card whose receipt has no call id, as before this change, leaves the steered message fresh input", async () => {
+    const f = await seedLiveChat("OLDRCPT");
+    await f.append("turn.started", { turnId: "turn-1" });
+    const { messageId, wake: messageWake } = await postPersonMessage(f, "Use the blue folder", f.at(30_000));
+    await db.update(wakes).set({ status: "cancelled", finishedAt: f.at(30_500) }).where(eq(wakes.id, messageWake.id));
+    const [afterTurnStart] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    await db.update(runs).set({ resultJson: {
+      queuedSteeringAcknowledgements: { [messageId]: { status: "acknowledged", queueId: messageWake.id,
+        turnId: "turn-1", acknowledgedAt: f.at(30_500).toISOString(), afterEventSeq: afterTurnStart!.nextEventSeq - 1 } },
+    } }).where(eq(runs.id, f.runId));
+    await f.append("item.started", { itemId: `turn-1:input:${messageId}`, payload: { kind: "userMessage" } });
+    await f.append("item.started", { itemId: "call-ask", payload: { kind: "dynamicToolCall" } });
+    const sourceCommentId = await nativeQuestionSourceCommentId(db, { companyId: f.companyId, issueId: f.issueId,
+      agentId: f.agentId, runId: f.runId });
+    const { card, cardKey } = await askCard(f, sourceCommentId);
+    // The receipt as the tool wrote it before it kept the call id.
+    const [run] = await db.select().from(runs).where(eq(runs.id, f.runId));
+    const result = (run!.resultJson ?? {}) as Record<string, unknown>;
+    const receipts = (result.semanticToolReceipts ?? {}) as Record<string, Record<string, unknown>>;
+    const { callId: _dropped, ...older } = receipts[cardKey]!;
+    await db.update(runs).set({ resultJson: { ...result, semanticToolReceipts: { ...receipts, [cardKey]: older } } })
+      .where(eq(runs.id, f.runId));
+
+    await endRunA(f);
+    expect(await answerThroughRoute(f, card.id)).toMatchObject({ id: card.id, status: "answered" });
+    const a = await answerWakeAndRun(f, card.id);
     expect({
       payloadWakeIdsHaveM: a.payloadWakeIds.includes(messageId),
       nestedWakeIdsHaveM: a.nestedWakeIds.includes(messageId),
