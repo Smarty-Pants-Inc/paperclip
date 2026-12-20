@@ -592,6 +592,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     }
 
     await sql`SELECT 1`;
+    // Every table is read in one snapshot, as pg_dump reads it: rows that one transaction wrote to several tables,
+    // and rows that triggers keep in step with others, are copied as of the same moment. The per-table COPY
+    // connections below join this snapshot.
+    await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+    const snapshot = (await sql<{ snapshot: string }[]>`SELECT pg_export_snapshot() AS snapshot`)[0]?.snapshot;
 
     const emit = (line: string) => writer.emit(line);
     const emitStatement = (statement: string) => {
@@ -982,6 +987,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         await writer.writeRaw("\n");
         const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout });
         try {
+          if (!snapshot) throw new Error("The backup's snapshot was not exported, so a table cannot be copied in it");
+          await copySql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          await copySql.unsafe(`SET TRANSACTION SNAPSHOT '${snapshot.replaceAll("'", "''")}'`);
           const copyStream = await copySql
             .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
             .readable();
@@ -1063,6 +1071,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       emit("");
     }
 
+    await sql.unsafe("COMMIT");
     emitStatement("COMMIT;");
     emit("");
 

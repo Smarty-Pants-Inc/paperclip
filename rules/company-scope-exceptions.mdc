@@ -61,7 +61,9 @@ company scope here.
   company's kept queue rows and reservations (`reconcileKeptStorageUsage`), so
   that a restored database's row agrees with the rows it counts. That step runs
   in no company's action, returns nothing to any caller, logs only the instance
-  figures, and writes only the usage row.
+  figures, and writes only the usage row. The demo reseed
+  (`scripts/seed-needs-you-demo.ts`), which claims companies without a server,
+  runs the same step before its claim.
 
 ## Requirements
 

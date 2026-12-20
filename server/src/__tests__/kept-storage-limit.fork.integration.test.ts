@@ -905,26 +905,92 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("after restoring a backup taken while a removal committed, checks the limit against what the restored database keeps", async () => {
-    const { companyId } = await company();
-    const issueId = await task(companyId);
-    const response = await attachment(companyId, issueId, "saved_response", 30);
+  it("sets a stale usage row from its sums before the demo reseed claims, as after restoring a dump copied apart", async () => {
+    // A dump copied apart from the rows the usage row counts (an older JavaScript backup, or one made by hand) restores
+    // a row behind them, and the demo reseed claims without a server. Here the row is set 30 bytes under its sums, as
+    // such a restore leaves it. With LIMIT - 5 counted by its sums, D's 10 bytes do not fit, though the stale row would
+    // say LIMIT - 35. The reseed must set the row from its sums and be refused before it archives D.
+    let removeFill: (() => Promise<unknown>) | null = null;
+    let reseed: ReturnType<typeof startDemoReseed> | null = null;
+    try {
+      const d = await demoCompany();
+      const savedD = await savedResponse(d.companyId, 10);
+      removeFill = await keepUpTo(LIMIT - 5);
+      await db.execute(sql`update kept_storage_usage set kept_bytes = kept_bytes - 30 where id`);
+
+      reseed = startDemoReseed();
+      const dArchived = async () => (await db.select().from(companies).where(eq(companies.id, d.companyId)))[0]?.status === "archived";
+      const outcome = await untilDoneOrExited(reseed, dArchived, "the demo reseed answering or archiving D");
+      expect(outcome, `the reseed archived D: its claim was admitted against the stale row\n${reseed.tail()}`).toBe("exited");
+      expect(reseed.ended(), reseed.tail()).toEqual({ code: 1, signal: null });
+      expect(reseed.has("Deleting this company was refused, and nothing was deleted"), reseed.tail()).toBe(true);
+      expect((await db.select().from(companies).where(eq(companies.id, d.companyId)))[0]?.status).toBe("active");
+      expect(await exists(savedD.objectKey)).toBe(true);
+      expect(await queued(d.companyId)).toEqual([]);
+      // The row was set from its sums: the report's check of the row against them holds again.
+      expect((await report()).limitUsedBytes).toBe(LIMIT - 5);
+    } finally {
+      await reseed?.stop();
+      await db.update(companies).set({ name: "Kept storage" }).where(eq(companies.name, DEMO_NAME));
+      // Whatever happened above, the row is left equal to its sums for the cases after this one.
+      await db.execute(sql`update kept_storage_usage set
+          kept_bytes = (select coalesce(sum(byte_size), 0) from stored_object_deletions where stored_object_deletion_kept(kind, object_key)),
+          reserved_bytes = (select coalesce(sum(kept_storage_reserved(deletion_reservations)), 0) from companies where deletion_reservations is not null)
+        where id`);
+      await removeFill?.();
+    }
+  }, 180_000);
+
+  it("after restoring a backup taken while a teardown and a removal committed, counts each byte once and checks the limit", async () => {
+    // Company A's DELETE is held after its claim (30 bytes reserved), as above. A JavaScript backup is then stopped by a
+    // lock on person_stop_receipts, which it reads after companies and kept_storage_usage and before
+    // stored_object_deletions. While it waits, A's teardown finishes (its 30 bytes move from reserved to kept) and an
+    // attachment removal keeps 20 more. A backup copied table by table would hold A's reservation and A's queued row
+    // both. The restored database must hold the instance as it was at one moment, and a server started on it must check
+    // the limit against that.
+    const hold = `kept_storage_hold_${randomUUID().replaceAll("-", "")}`;
+    const key = 1 + Math.floor(Math.random() * 2_000_000_000);
+    const a = await company();
+    const savedA = await savedResponse(a.companyId, 30);
+    const other = await company();
+    const issueId = await task(other.companyId);
+    const response = await attachment(other.companyId, issueId, "saved_response", 20);
     const backupDir = await mkdtemp(join(home, "backup-"));
     const restoredName = `kept_storage_restored_${randomUUID().replaceAll("-", "")}`;
     const restoredUrl = Object.assign(new URL(database.connectionString), { pathname: `/${restoredName}` }).toString();
     const restoredHome = await mkdtemp(join(tmpdir(), "kept-storage-restored-"));
     let restoredServer: Awaited<ReturnType<typeof startServerProcess>> | undefined;
     let restoredDb: ReturnType<typeof createDb> | undefined;
-    // The JavaScript backup reads each table on its own, rows in name order: kept_storage_usage, then
-    // person_stop_receipts, then stored_object_deletions. A lock held on person_stop_receipts stops the backup after it
-    // has read the usage row and before it reads the queue. The removal commits there, as an ordinary removal does while
-    // a backup runs.
-    const holder = await db.$client.reserve();
+    let release: () => void = () => undefined;
+    let teardownHolder: Promise<unknown> | null = null;
+    let deletion: Promise<{ status: number; body: Record<string, any> }> | null = null;
+    const backupHolder = await db.$client.reserve();
     let held = true;
     let backup: Promise<{ backupFile: string }> | undefined;
     try {
-      await holder`begin`;
-      await holder`lock table person_stop_receipts in access exclusive mode`;
+      await db.execute(sql.raw(`create function ${hold}() returns trigger language plpgsql as $$ begin
+          perform pg_advisory_xact_lock_shared(${key}); return new; end $$;
+        create trigger ${hold} before update of lifecycle_operation on agents for each row
+          when (new.company_id = '${a.companyId}' and new.lifecycle_state = 'terminating'
+            and new.lifecycle_operation ->> 'leaseOwner' is not null
+            and (new.lifecycle_operation ->> 'leaseOwner') is distinct from (old.lifecycle_operation ->> 'leaseOwner'))
+          execute function ${hold}();`));
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let taken: () => void = () => undefined;
+      const lockTaken = new Promise<void>((resolve) => { taken = resolve; });
+      teardownHolder = db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(${key})`);
+        taken();
+        await gate;
+      });
+      await lockTaken;
+      let answer: { status: number; body: Record<string, any> } | null = null;
+      deletion = server.api("DELETE", `/companies/${a.companyId}`).then((result) => (answer = result));
+      await waitingOn(key, "company A's DELETE terminating its agent", () => answer);
+      const before = await report();
+
+      await backupHolder`begin`;
+      await backupHolder`lock table person_stop_receipts in access exclusive mode`;
       backup = runDatabaseBackup({
         connectionString: database.connectionString, backupDir, backupEngine: "javascript",
         retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
@@ -939,39 +1005,53 @@ describe("what is kept while connection content deletion is off, and its limit, 
           where l.relation = 'person_stop_receipts'::regclass and not l.granted`) as unknown as Array<{ query: unknown }>)
           .map((row) => String(row.query)).join("\n");
       }
-      expect(waiting, "the backup waits while it reads rows, past the usage row").toContain("SELECT count(*)::int AS n FROM \"public\".\"person_stop_receipts\"");
+      expect(waiting, "the backup waits while it reads rows, past companies and the usage row")
+        .toContain("SELECT count(*)::int AS n FROM \"public\".\"person_stop_receipts\"");
+
+      release();
+      await teardownHolder;
+      const finished = await deletion;
+      expect(finished.status, JSON.stringify(finished.body)).toBe(200);
       const removed = await server.api("DELETE", `/attachments/${response.attachmentId}`);
       expect(removed.status, JSON.stringify(removed.body)).toBe(200);
-      await holder`commit`;
-      holder.release();
+      const after = await report();
+      expect(after.keptBytes - before.keptBytes).toBe(50);
+      expect(before.reservedByCompanyDeletions.bytes - after.reservedByCompanyDeletions.bytes).toBe(30);
+      await backupHolder`commit`;
+      backupHolder.release();
       held = false;
 
       const { backupFile } = await backup;
       await db.execute(sql.raw(`create database "${restoredName}" template template0`));
       await runDatabaseRestore({ connectionString: restoredUrl, backupFile });
       restoredDb = createDb(restoredUrl);
-      // The removal's queue row is in the backup; the usage row was copied before it.
+      // The instance as it was when the backup began: A claimed, with its 30 bytes reserved and none queued, and the
+      // attachment not yet removed.
+      const [restoredA] = await restoredDb.select({ reservations: companies.deletionReservations }).from(companies)
+        .where(eq(companies.id, a.companyId));
+      expect(Object.values(restoredA?.reservations ?? {}).map(Number)).toEqual([30]);
       expect(await restoredDb.select({ objectKey: storedObjectDeletions.objectKey }).from(storedObjectDeletions)
-        .where(eq(storedObjectDeletions.objectKey, response.objectKey))).toEqual([{ objectKey: response.objectKey }]);
+        .where(sql`${storedObjectDeletions.objectKey} in (${savedA.objectKey}, ${response.objectKey})`)).toEqual([]);
 
       await copyFile(join(home, "master.key"), join(restoredHome, "master.key"));
       restoredServer = await startServerProcess(restoredUrl, restoredHome, { PAPERCLIP_KEPT_STORAGE_LIMIT_BYTES: String(LIMIT) });
       const restoredReport = async () => {
         const read = await restoredServer!.api("GET", "/instance/kept-storage");
         expect(read.status, JSON.stringify(read.body)).toBe(200);
+        expect(read.body.limitUsedBytes, "the restored server's usage against what the restored database keeps")
+          .toBe(Number(read.body.keptBytes) + Number(read.body.reservedByCompanyDeletions?.bytes));
         return read.body;
       };
       const first = await restoredReport();
-      expect(first.limitUsedBytes, "the restored server's usage against what the restored database keeps")
-        .toBe(Number(first.keptBytes) + Number(first.reservedByCompanyDeletions?.bytes));
+      expect(first.keptBytes).toBe(before.keptBytes);
+      expect(first.reservedByCompanyDeletions.bytes).toBe(before.reservedByCompanyDeletions.bytes);
 
-      // Filled to the limit by what the restored database keeps, the next one-byte removal is refused.
+      // Filled to the limit by what the restored database counts, the next one-byte removal is refused.
       await restoredDb.insert(storedObjectDeletions).values({
         companyId: randomUUID(), kind: "saved_response", objectKey: `fixture/runner-api/${randomUUID()}.json`,
-        byteSize: LIMIT - Number(first.keptBytes) - Number(first.reservedByCompanyDeletions?.bytes),
+        byteSize: LIMIT - Number(first.limitUsedBytes),
       });
       const full = await restoredReport();
-      expect(Number(full.keptBytes) + Number(full.reservedByCompanyDeletions?.bytes)).toBe(LIMIT);
       expect(full.limitUsedBytes).toBe(LIMIT);
       const restoredCompanyId = randomUUID();
       await restoredDb.insert(companies).values({ id: restoredCompanyId, name: "Kept storage", issuePrefix: `KR${restoredCompanyId.slice(0, 6).toUpperCase()}` });
@@ -990,17 +1070,19 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const refused = await restoredServer.api("DELETE", `/attachments/${link!.id}`);
       expect(refused.status, JSON.stringify(refused.body)).toBe(409);
       expect(refused.body).toMatchObject({ details: { code: "kept_storage_limit_reached", action: "attachment_removal", addingBytes: 1 } });
-      const after = await restoredReport();
-      expect(after.keptBytes).toBe(full.keptBytes);
-      expect(after.limitUsedBytes).toBe(LIMIT);
+      expect((await restoredReport()).limitUsedBytes).toBe(LIMIT);
     } finally {
       if (held) {
-        await holder`rollback`.catch(() => undefined);
-        holder.release();
+        await backupHolder`rollback`.catch(() => undefined);
+        backupHolder.release();
       }
+      release();
+      await teardownHolder?.catch(() => undefined);
+      await deletion?.catch(() => undefined);
       await backup?.catch(() => undefined);
       await restoredServer?.stop();
       await restoredDb?.$client.end();
+      await db.execute(sql.raw(`drop trigger if exists ${hold} on agents; drop function if exists ${hold}();`));
       await db.execute(sql.raw(`drop database if exists "${restoredName}" with (force)`));
       await rm(restoredHome, { recursive: true, force: true });
       await rm(backupDir, { recursive: true, force: true });

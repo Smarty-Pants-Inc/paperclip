@@ -110,6 +110,7 @@ import {
 import { loadConfig } from "../server/src/config.js";
 import { companyService } from "../server/src/services/companies.js";
 import { claimCompaniesForDeletion, deleteClaimedCompany, releaseCompanyDeletionClaim } from "../server/src/services/company-deletion.js";
+import { reconcileKeptStorageUsage } from "../server/src/services/tool-access/connections/kept-storage.js";
 import { accessService } from "../server/src/services/access.js";
 import { issueService } from "../server/src/services/issues.js";
 import { issueThreadInteractionService } from "../server/src/services/issue-thread-interactions.js";
@@ -163,6 +164,9 @@ async function main() {
   const db: Db = createDb(url);
   console.log(`[seed] database: ${url.replace(/:[^:@/]*@/, ":***@")}`);
 
+  // This script claims and deletes companies without a server, so it sets the kept-storage usage row from the rows it
+  // counts first, as a server does at startup: a restored database's row may have been copied apart from them.
+  await reconcileKeptStorageUsage(db);
   await teardown(db);
   const summary = await seed(db);
 
