@@ -17,6 +17,12 @@ export async function remainingChatInput(tx: Db, issueId: string, wake: Deferred
   const ids = [...new Set([...(returned ? wake.queuedCommentIds : []), ...carried])].filter(isUuidLike);
   if (!ids.length) return null;
   const close = payload.interactionStatus === "cancelled" && payload.interactionId === payload.restoredFromCard;
+  // A question-only answer refers to the opening the original run read, not to a later edit.
+  // Only a fresh copy in the answer's input moves that boundary. A close still needs an explicit receipt.
+  const readAt = close ? sql`answered.started_at` : sql`case
+    when jsonb_typeof(answered.context_snapshot->'wakeCommentIds') = 'array'
+      and answered.context_snapshot->'wakeCommentIds' ? person.id::text then answered.started_at
+    else origin.started_at end`;
   // A Pi final's answers list names steers. An empty list on a question's answer run covers
   // only that question's source. A cancelled card grants no such credit, even for its source.
   const paid = await tx.execute(sql`
@@ -33,10 +39,11 @@ export async function remainingChatInput(tx: Db, issueId: string, wake: Deferred
       and answered.native_issue_id = chat.id and answered.agent_id = chat.conversation_agent_id and answered.status = 'succeeded'
       -- Match arrivedAfterSql in queued-comment-delivery: a later edit needs a new turn.
       -- An interrupt can touch updated_at alone; saving unchanged text logs an edit alone.
-      and answered.started_at is not null and not (person.updated_at > answered.started_at and exists (
+      and answered.started_at is not null and ${readAt} is not null
+      and not (person.updated_at > ${readAt} and exists (
         select 1 from activity_log edited where edited.company_id = chat.company_id
           and edited.entity_type = 'issue' and edited.entity_id = chat.id::text and edited.action = 'issue.queued_comment_edited'
-          and edited.details->>'commentId' = person.id::text and edited.created_at > answered.started_at))
+          and edited.details->>'commentId' = person.id::text and edited.created_at > ${readAt}))
       and answered.context_snapshot->>'conversationSessionGeneration' = chat.conversation_session_generation::text
       and answered.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
       and answered.result_json#>>'{presentationDecision,commentId}' = reply.id::text
