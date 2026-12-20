@@ -1,10 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { agents, applyPendingMigrations, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRunEvents, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { resolveExternalTestDatabaseUrl } from "../../__tests__/helpers/external-test-database.js";
 import { environmentRuntimeService } from "../environment-runtime.js";
 import { environmentService } from "../environments.js";
 import { appendHeartbeatRunEventBatch } from "../heartbeat-run-events.js";
@@ -88,17 +87,17 @@ function callbacks(db: Db) {
   } satisfies HeartbeatRecoveryDependencies;
 }
 
-const externalUrl = resolveExternalTestDatabaseUrl("PAPERCLIP_RECOVERY_TEST_DATABASE_URL");
-const support = externalUrl ? { supported: true, reason: undefined } : await getEmbeddedPostgresTestSupport();
+// Each invocation runs on its own new embedded database with random ids, and drops the whole database at the end: it
+// never deletes stored events, and never touches rows it did not create.
+const support = await getEmbeddedPostgresTestSupport();
 const describePostgres = support.supported ? describe : describe.skip;
 
 describePostgres("recovery of a lost run whose output touches updated_at at most every interval", () => {
   let db: Db;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   beforeAll(async () => {
-    if (externalUrl) await applyPendingMigrations(externalUrl);
-    else database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-recovery-touch-");
-    db = createDb(externalUrl ?? database.connectionString);
+    database = await startEmbeddedPostgresTestDatabase("paperclip-heartbeat-recovery-touch-", { localOnly: true });
+    db = createDb(database.connectionString);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
   afterAll(async () => { await db?.$client.end(); await database?.cleanup(); });
 
@@ -144,10 +143,6 @@ describePostgres("recovery of a lost run whose output touches updated_at at most
         onDeferredDeadline: at => deadlines.push(at) }, { staleThresholdMs });
       return { recovered, deadline: deadlines.length ? Math.min(...deadlines) : null };
     };
-    const cleanup = async (run: Run) => {
-      await db.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, run.id));
-      await db.delete(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
-    };
 
     it("does not reach a lost run that streams output for six minutes without a state change, and reaches it once it is quiet", async () => {
       const start = Date.now();
@@ -170,7 +165,7 @@ describePostgres("recovery of a lost run whose output touches updated_at at most
         expect((await sweep(run)).recovered).toEqual([]);
         vi.setSystemTime(last + staleThresholdMs + RUN_ACTIVITY_TOUCH_INTERVAL_MS + 1_000);
         expect((await sweep(run)).recovered).toEqual([run.id]);
-      } finally { vi.useRealTimers(); await cleanup(run); }
+      } finally { vi.useRealTimers(); }
     });
 
     it("defers a run whose last output the touch interval suppressed for five minutes from that output", async () => {
@@ -192,7 +187,7 @@ describePostgres("recovery of a lost run whose output touches updated_at at most
         const edge = await sweep(run);
         expect(edge.recovered).toEqual([]);
         expect(edge.deadline).toBeGreaterThanOrEqual(last + staleThresholdMs);
-      } finally { vi.useRealTimers(); await cleanup(run); }
+      } finally { vi.useRealTimers(); }
     });
 
     it("reaches a lost run that wrote nothing for six minutes", async () => {
@@ -202,7 +197,7 @@ describePostgres("recovery of a lost run whose output touches updated_at at most
       try {
         vi.setSystemTime(start + 6 * 60_000);
         expect((await sweep(run)).recovered).toEqual([run.id]);
-      } finally { vi.useRealTimers(); await cleanup(run); }
+      } finally { vi.useRealTimers(); }
     });
   });
 });

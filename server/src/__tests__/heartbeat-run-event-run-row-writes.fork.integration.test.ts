@@ -1,6 +1,7 @@
+import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { eq, sql } from "drizzle-orm";
-import { agents, companies, createDb, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
+import { agents, companies, createDb, heartbeatRuns } from "@paperclipai/db";
 import { appendHeartbeatRunEvent, appendHeartbeatRunEventBatch } from "../services/heartbeat-run-events.js";
 import { publishRunSpanBatches } from "../services/heartbeat/run-span-index.js";
 import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../services/run-activity-clock.js";
@@ -21,9 +22,12 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
   let temporary: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
   let db: ReturnType<typeof createDb>;
   let writer: ReturnType<typeof createDb>;
-  const companyId = "50000000-0000-4000-8000-000000000001";
-  const agentId = "50000000-0000-4000-8000-000000000002";
-  const runId = "50000000-0000-4000-8000-000000000003";
+  // This invocation's own ids, on its own new database (dropped at the end; nothing is deleted).
+  const idPrefix = randomUUID().slice(0, 24);
+  const id = (ordinal: number) => `${idPrefix}${String(ordinal).padStart(12, "0")}`;
+  const companyId = id(1);
+  const agentId = id(2);
+  const runId = id(3);
 
   const nativeEvent = (sourceSeq: number, forRun = runId) => ({
     companyId, agentId, runId: forRun, eventType: "item.delta", stream: "assistant", level: "info",
@@ -54,14 +58,9 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
   }, 60_000);
 
   afterAll(async () => {
-    try {
-      await db?.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
-      await db?.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    } finally {
-      await writer?.$client.end({ timeout: 1 });
-      await db?.$client.end({ timeout: 1 });
-      await temporary?.cleanup();
-    }
+    await writer?.$client.end({ timeout: 1 });
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
   });
 
   it("moves a running native run's updated_at from its output at most every RUN_ACTIVITY_TOUCH_INTERVAL_MS, and at once on a turn end", async () => {
@@ -109,7 +108,7 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
 
   it("never moves updated_at back when two appends commit out of the order of their stamps", async () => {
     // An append stamps its time before it waits for the run row. A writer that stamped later can commit first.
-    const raced = "50000000-0000-4000-8000-000000000004";
+    const raced = id(4);
     await db.insert(heartbeatRuns).values({ id: raced, companyId, agentId, status: "running", runtimeMode: "native", startedAt: new Date() });
     await appendHeartbeatRunEventBatch(writer, [nativeEvent(1, raced)]);
     const start = Date.now();
@@ -169,7 +168,7 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
     async (runtimeMode, status) => {
       // recovery/ownership-registry.ts: a legacy controller lease's record version is heartbeat_runs.updated_at, and a
       // confirmation applies only while that version is unchanged. An append inside the touch interval must still change it.
-      const other = runtimeMode === "legacy" ? "50000000-0000-4000-8000-000000000005" : "50000000-0000-4000-8000-000000000006";
+      const other = runtimeMode === "legacy" ? id(5) : id(6);
       await db.insert(heartbeatRuns).values({ id: other, companyId, agentId, status, runtimeMode, startedAt: new Date() });
       const start = Date.now();
       vi.useFakeTimers({ toFake: ["Date"], now: start });
@@ -200,7 +199,7 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
     const batch = (offset: number) => [{ offset, length: 10, count: 2, ts: new Date().toISOString() }];
 
     it("stamp a legacy run as before: the later of updated_at and the database's now(), and not on a repeated range", async () => {
-      const run = await spanRun("50000000-0000-4000-8000-000000000007", "legacy", new Date(Date.now() - 1_000));
+      const run = await spanRun(id(7), "legacy", new Date(Date.now() - 1_000));
       const before = Date.now();
       await publishRunSpanBatches(db, run, handle, batch(0));
       const stamped = await updatedAt(run.id);
@@ -218,7 +217,7 @@ describeEmbeddedPostgres("run row versions written by streamed output batches", 
 
     it("leave a running native run's updated_at inside the interval, and move it with the database's now() past it", async () => {
       const recent = Date.now() - 1_000;
-      const run = await spanRun("50000000-0000-4000-8000-000000000008", "native", new Date(recent));
+      const run = await spanRun(id(8), "native", new Date(recent));
       await publishRunSpanBatches(db, run, handle, batch(0));
       expect(await updatedAt(run.id)).toBe(recent);
       await db.update(heartbeatRuns).set({ updatedAt: new Date(recent - RUN_ACTIVITY_TOUCH_INTERVAL_MS) }).where(eq(heartbeatRuns.id, run.id));
