@@ -21,7 +21,6 @@ export const FORK_CARRIED_E2E_SPECS = new Set([
   "tests/e2e/agent-chat-runner-reply-permalink.spec.ts",
   "tests/e2e/definite-failure-settles-with-retry.spec.ts",
   "tests/e2e/hourly-backoff-person-input.spec.ts",
-  "tests/e2e/phone-chat-input.spec.ts",
   "tests/e2e/phone-tab-bar.spec.ts",
   "tests/e2e/smoke-lab-p1-p4.spec.ts",
   "tests/e2e/smoke-lab-p5-p7.spec.ts",
