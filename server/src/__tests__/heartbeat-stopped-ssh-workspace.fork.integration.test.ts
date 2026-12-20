@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { mkdir, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -61,7 +62,7 @@ async function startHost(root: string) {
 describe("a person stops a native writer on SSH", () => {
   beforeAll(prepareMaintenanceRuntime, 150_000);
   for (const scenario of ["quiet", "detached child", "lost lease", "lost owner", "unreachable", "repair refused", "unverified history", "busy finalizer",
-    "board repair", "interrupted finalizer", "outside loop", "write during save", "rejected upload retry"] as const)
+    "board repair", "interrupted finalizer", "outside loop", "write during save", "rejected upload retry", "unchanged retry", "unchanged quiet"] as const)
   maintenanceTest(`Stop then a new comment: ${scenario}`, async ({ databaseUrl, expect }) => {
     if (!bins) throw new Error("Build paperclip-runnerd and fake-codex-app-server before the native SSH suite");
     const { home: root, cleanup } = createIsolatedTestHome();
@@ -134,7 +135,10 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
           const [first] = await runs();
           expect(first!.cwd.startsWith(`${root}/`)).toBe(true);
           const note = randomUUID();
-          await writeFile(join(first!.cwd, "note.txt"), note);
+          // The unchanged cases leave the files as the last save had them.
+          const writesNote = scenario !== "unchanged retry" && scenario !== "unchanged quiet";
+          const quiet = scenario === "quiet" || scenario === "unchanged quiet";
+          if (writesNote) await writeFile(join(first!.cwd, "note.txt"), note);
           if (scenario === "detached child") {
             // A tool which will keep writing independently of the Runner, until the test releases it.
             const child = `const fs=require('node:fs'); const fd=fs.openSync('extra','a');
@@ -160,8 +164,28 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               create trigger hold_upload after update of status on execution_workspace_snapshots
                 for each row when (new.status='uploaded') execute function hold_upload()`);
           }
-          if (scenario === "rejected upload retry") {
-            // The repair write fails once, after the second check rejected the upload.
+          const retried = scenario === "rejected upload retry" || scenario === "unchanged retry";
+          let headHeld = false, releaseHead = () => {};
+          if (scenario === "unchanged retry") {
+            // Without the per-tree capture cache, the first save makes a full capture of its own, which
+            // matches the last save. Hold its check of the last save's stored copy: that runs after the
+            // capture and before the second check.
+            await rm(join(first!.cwd, ".paperclip-runtime", "workspace-capture-cache"), { recursive: true, force: true });
+            const [last] = await db.$client`select object_key from execution_workspace_snapshots
+              where source_run_id=${first!.id} and parent_snapshot_id is null and status='committed'`;
+            const released = new Promise<void>(resolve => { releaseHead = () => resolve(); });
+            const [handler] = storage.server.listeners("request") as Array<(req: IncomingMessage, res: ServerResponse) => void>;
+            storage.server.removeAllListeners("request");
+            storage.server.on("request", (req: IncomingMessage, res: ServerResponse) => {
+              if (!headHeld && req.method === "HEAD"
+                && decodeURIComponent(new URL(req.url ?? "/", "http://s3").pathname).endsWith(`/${last!.object_key}`)) {
+                headHeld = true;
+                void released.then(() => handler!(req, res));
+              } else handler!(req, res);
+            });
+          }
+          if (retried) {
+            // The repair write fails once, after the first save was rejected.
             await db.$client.unsafe(`create sequence repair_refusals;
               create function refuse_repair_once() returns trigger language plpgsql as $$ begin
                 if nextval('repair_refusals') = 1 then raise exception 'fixture repair write refused once'; end if;
@@ -169,7 +193,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               create trigger refuse_repair_once before insert on issue_recovery_actions for each row
                 when (new.evidence ? 'sshWorkspaceRepair') execute function refuse_repair_once()`);
           }
-          const stoppedFiles = scenario === "quiet" ? await files(first!.cwd) : undefined;
+          const stoppedFiles = quiet ? await files(first!.cwd) : undefined;
           if (scenario === "lost lease" || scenario === "lost owner") {
             // Cross the fence after the upload but before publication, not at admission.
             await db.$client.unsafe(`create function change_owner() returns trigger language plpgsql as $$ begin
@@ -267,12 +291,25 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
               await expect.poll(() => existsSync(join(first!.cwd, "gone"))).toBe(true);
             }
           } else await stop(first!.id);
+          if (scenario === "unchanged retry") {
+            // The capture matched the last save. A late file arrives before the second check.
+            await expect.poll(() => headHeld, { timeout: 60_000 }).toBe(true);
+            await writeFile(join(first!.cwd, "late.txt"), note);
+            releaseHead();
+            // The second check rejects that save, and the repair write fails once. Nothing was uploaded.
+            // The release then retries on its own, with the files now still.
+            await expect.poll(async () => [...await db.$client`select is_called from repair_refusals`], { timeout: 30_000 })
+              .toEqual([{ is_called: true }]);
+            await expect.poll(deferred, { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
+            expect([...await db.$client`select status from execution_workspace_snapshots where source_run_id=${first!.id}
+              and parent_snapshot_id is not null`]).toEqual([{ status: "pending" }]);
+          }
           if (scenario === "repair refused") {
             await expect.poll(deferred, { timeout: 30_000 }).toEqual([{ status: "active", pending: true, reason: "workspace_retention_busy" }]);
             expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
             return;
           }
-          await expect.poll(runs, { timeout: scenario === "rejected upload retry" ? 120_000 : 90_000 })
+          await expect.poll(runs, { timeout: retried ? 120_000 : 90_000 })
             .toMatchObject([{ status: "cancelled", lease: "expired" }]);
           if (stoppedFiles) {
             // The published save, restored into a fresh directory, holds exactly the stopped writer's files.
@@ -286,24 +323,26 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             await loadWorkspaceSnapshotArchive({ storage: getStorageService(), reference: reference!, targetPath: archivePath });
             await restoreRemoteWorkspaceArchive({ archivePath, targetDir: restored, expectedManifestDigest: reference!.manifestDigest });
             expect(await files(restored)).toEqual(stoppedFiles);
-            expect(stoppedFiles["note.txt"]).toBe(createHash("sha256").update(note).digest("hex"));
+            if (writesNote) expect(stoppedFiles["note.txt"]).toBe(createHash("sha256").update(note).digest("hex"));
           }
           await stop(first!.id);
           // The task page shows a required repair, with no Retry, before the person writes again.
           const repairView = { workspaceRepairRequired: true, canRecordWorkspaceRepair: false, canRetry: false, canContinue: false };
-          if (scenario !== "quiet") expect((await api.api<{ executionBlocker?: unknown }>("GET", `/issues/${issueId}`)).executionBlocker)
+          if (!quiet) expect((await api.api<{ executionBlocker?: unknown }>("GET", `/issues/${issueId}`)).executionBlocker)
             .toMatchObject({ ...repairView, savedMessageCount: 0 });
           const followUp = await comment("Read the note.");
-          if (scenario !== "quiet") {
+          if (!quiet) {
             const repair = await db.$client`select id, owner_type, status, outcome, next_action, evidence#>>'{automaticRecovery,replay}' as replay,
               evidence#>>'{sshWorkspaceRepair,reason}' as reason
               from issue_recovery_actions where source_issue_id=${issueId} and evidence ? 'sshWorkspaceRepair'`;
             expect([...repair]).toMatchObject([{ owner_type: "board", status: "resolved", outcome: "blocked", replay: "blocked",
               next_action: expect.stringContaining("Your next message will wait") }]);
             const reason = { "outside loop": "ssh_writer_not_stopped", "write during save": "ssh_writer_not_stopped",
-              "rejected upload retry": "upload_unpublished" }[scenario as string];
+              "rejected upload retry": "earlier_save_unpublished", "unchanged retry": "earlier_save_unpublished" }[scenario as string];
             if (reason) expect(repair[0]!.reason).toBe(reason);
-            if (scenario === "write during save") expect(await readFile(join(first!.cwd, "late.txt"), "utf8")).toBe(note);
+            if (scenario === "write during save" || scenario === "unchanged retry") {
+              expect(await readFile(join(first!.cwd, "late.txt"), "utf8")).toBe(note);
+            }
             if (scenario === "rejected upload retry") expect(existsSync(join(first!.cwd, "gone"))).toBe(true);
             if (scenario === "unverified history") expect(repair[0]!.next_action).toContain("Pi conversation seal not verified");
             const view = await api.api<{ executionBlocker?: { nextAction?: string } }>("GET", `/issues/${issueId}`);
@@ -312,7 +351,7 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             await expect.poll(async () => [...await db.$client`select status,run_id from agent_wakeup_requests where agent_id=${agentId}
               and payload->>'commentId'=${followUp.id}`], { timeout: 5_000 }).toEqual([{ status: "deferred_issue_execution", run_id: null }]);
             expect(await runs()).toMatchObject([{ id: first!.id, status: "cancelled", workspace: "prepared" }]);
-            expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
+            if (writesNote) expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
             const [authority] = await db.$client`select metadata#>>'{remoteWorkspace,writerRunId}' as writer,
               metadata#>>'{remoteWorkspace,dirty}' as dirty from execution_workspaces where source_issue_id=${issueId}`;
             expect(authority).toEqual({ writer: first!.id, dirty: "true" });
@@ -340,13 +379,25 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
                 and parent_snapshot_id is not null`;
               expect([...uploads]).toEqual([{ status: "uploaded" }]);
             }
+            if (scenario === "unchanged retry") {
+              expect([...await db.$client`select status from execution_workspace_snapshots where source_run_id=${first!.id}
+                and parent_snapshot_id is not null`]).toEqual([{ status: "pending" }]);
+            }
             return;
           }
           await expect.poll(runs, { timeout: 30_000 }).toMatchObject([
             { id: first!.id, status: "cancelled", workspace: "saved" }, { accepted: true },
           ]);
           const [, next] = await runs();
-          expect(await readFile(join(next!.cwd, "note.txt"), "utf8")).toBe(note);
+          if (writesNote) expect(await readFile(join(next!.cwd, "note.txt"), "utf8")).toBe(note);
+          if (scenario === "unchanged quiet") {
+            // An unchanged stopped writer keeps the last save: nothing new is uploaded.
+            expect([...await db.$client`select status from execution_workspace_snapshots where source_run_id=${first!.id}
+              and parent_snapshot_id is not null`]).toEqual([{ status: "deleted" }]);
+            expect([...await db.$client`select metadata->>'reusedSnapshotId' is not null as reused from workspace_operations
+              where heartbeat_run_id=${first!.id} and phase='remote_workspace_snapshot' and metadata->>'boundary'='final'`])
+              .toEqual([{ reused: true }]);
+          }
           // The follow-up turn's latest request is the person's message, exactly.
           const requests = (await readFile(join(root, "provider-requests.jsonl"), "utf8")).split("\n").filter(Boolean)
             .map(line => JSON.parse(line) as { method?: string; params?: { input?: Array<{ type?: string; text?: string }> } });
