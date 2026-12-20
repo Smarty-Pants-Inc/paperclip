@@ -1709,7 +1709,7 @@ async function scheduledPostAuthorAccessRefusal(
   return null;
 }
 
-/** Skips this one occurrence: nothing posted or woken, a company-activity record carrying a reason code only, the series kept. */
+/** Cancels the series at its first refusal: nothing posted or woken, a company-activity record carrying a reason code only. */
 async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inferSelect, now: Date, reason: string) {
   await tx.insert(activityLog).values({
     companyId: row.companyId,
@@ -1723,7 +1723,10 @@ async function refuseOccurrence(tx: DbOrTx, row: typeof scheduledBoardPosts.$inf
     // member can read company activity and the target may be private.
     details: { reason },
   });
-  await advanceSeries(tx, row, now, false);
+  await tx
+    .update(scheduledBoardPosts)
+    .set({ status: "cancelled", updatedAt: now })
+    .where(eq(scheduledBoardPosts.id, row.id));
 }
 
 /**
@@ -1835,8 +1838,8 @@ export function createScheduledBoardPostsWorker(
                 ),
               );
 
-            // Recheck the author and conversation at each occurrence: a refusal skips that one occurrence (nothing is
-            // posted or woken) and records it; the series stays, and its next occurrence is decided again.
+            // Recheck the author and conversation at each occurrence: a refusal cancels the series (nothing is posted
+            // or woken) and records it.
             // The author's current access is checked first, on every delivery, as creation checks it: a post is never
             // written for someone who can no longer read and comment on its target, whatever refused it before.
             const refusalReason = !issue ? null
@@ -1924,7 +1927,7 @@ export function createScheduledBoardPostsWorker(
               .where(eq(channels.id, row.channelId));
 
             // The same recheck for a channel target, which creates a thread or task (or posts) as the author: an author
-            // that is nobody, or whose access to the channel cannot be proven, has only this occurrence refused.
+            // that is nobody, or whose access to the channel cannot be proven, cancels the series at this occurrence.
             const channelRefusal = ch ? await scheduledPostAuthorAccessRefusal(tx, row, { issue: null, channel: ch }, opts.deploymentMode) : null;
             if (channelRefusal) {
               await refuseOccurrence(tx, row, now, channelRefusal);
