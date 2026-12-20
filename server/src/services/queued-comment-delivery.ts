@@ -13,6 +13,9 @@ export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
 
+// Contention before provider work only, not quota or account fallback.
+const capWaitReasons = ["workspace_busy", "ai_connection_busy", "agent_directory_busy"];
+
 /** A cap can delay an independently admitted message until after Done. Verify
  * its original receipt at release, then the exact promoted binding at dispatch.
  * This permits reading the message, not reopening the task. */
@@ -45,7 +48,8 @@ export async function isCapDeferredMessage(db: Db, input: {
     union
     select r.id, r.retry_of_run_id from lineage child join heartbeat_runs r on r.id = child.retry_of_run_id
       where r.company_id = ${companyId} and r.issue_id = ${issueId} and r.agent_id = ${agentId}
-        and ${preDispatchResourceWaitSql("r")} and not (r.result_json ? 'personStop')
+        and ${inArray(sql`r.error_code`, capWaitReasons)} and ${preDispatchResourceWaitSql("r")}
+        and not (r.result_json ? 'personStop')
   ) select d.id from lineage s
     join native_run_finalizations f on f.run_id = s.retry_of_run_id and f.company_id = ${companyId} and f.issue_id = ${issueId}
     join status_decisions d on d.id = f.decision_id and d.company_id = f.company_id and d.issue_id = f.issue_id
@@ -62,7 +66,7 @@ export async function capDeliveryWaitReceipt(db: Db, input: {
   companyId: string; issueId: string; agentId: string; runId: string; commentId: unknown; retryReason: string | null;
 }): Promise<string | null> {
   const { companyId, issueId, agentId, runId, commentId, retryReason } = input;
-  if ((retryReason !== "workspace_busy" && retryReason !== "ai_connection_busy") || typeof commentId !== "string") return null;
+  if (!retryReason || !capWaitReasons.includes(retryReason) || typeof commentId !== "string") return null;
   const [wait] = await db.execute<{ id: string }>(sql`select a.wakeup_request_id as id from heartbeat_runs a
     join issues i on i.id = a.issue_id and i.company_id = a.company_id and i.assignee_agent_id = a.agent_id
     join heartbeat_runs r on r.id = case when a.status = 'cancelled' then a.id
