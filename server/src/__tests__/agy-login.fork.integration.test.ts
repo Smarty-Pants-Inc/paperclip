@@ -208,6 +208,7 @@ if (process.argv[2] === 'usage') {
 if (process.argv[2] !== 'login' || process.argv[3] !== '--status') process.exit(22);
 fs.appendFileSync('status-checks', '.');
 console.log('${canary}'); console.error('${canary}');
+if (fs.existsSync('status-unknown')) process.exit(7);
 process.exit(fs.existsSync('signed-in') ? 0 : 1);
 `, { mode: 0o500 });
   await writeFile(cli, JSON.stringify({ useG1Credits: false, other: 3 }));
@@ -257,11 +258,16 @@ process.exit(fs.existsSync('signed-in') ? 0 : 1);
   await turnOff().expect(200, { signedIn: false, creditsOff: true });
   await writeFile(join(home, "signed-in"), "fixture only");
   await status().expect(200, { signedIn: true, creditsOff: true });
+  // Google documents only exit 0 (signed in) and 1 (not signed in); any other
+  // ending of the status check leaves the sign-in unknown, not signed out.
+  await writeFile(join(home, "status-unknown"), "fixture only");
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "status_unanswered" }); }
+  finally { await rm(join(home, "status-unknown"), { force: true }); }
   const checks = await readFile(join(home, "status-checks"), "utf8");
   expect(checks.length).toBeGreaterThan(0);
   const socket = createServer();
   await new Promise<void>((resolve, reject) => socket.on("error", reject).listen(host!.bus, resolve));
-  try { await status().expect(200, { signedIn: null, creditsOff: true }); }
+  try { await status().expect(200, { signedIn: null, creditsOff: true, reason: "session_bus" }); }
   finally { await new Promise<void>(resolve => socket.close(() => resolve())); }
   const update = (config: Record<string, unknown>) => db.update(environments).set({ config }).where(eq(environments.id, assignment.agyEnvironmentId));
   await update({ ...stored, privateKeySecretRef: { type: "secret_ref", secretId: randomUUID(), version: "latest" } });
