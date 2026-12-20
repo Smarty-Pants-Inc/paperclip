@@ -7826,8 +7826,7 @@ export function createToolGatewayService(
       );
     const settings = rows.some(row => getAppDefinitionForApplicationKey(row.applicationKey)?.experimentalFeatureKey)
       ? await instanceSettingsService(db).getExperimental() : undefined;
-    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings))
-      .map(row => row.connection);
+    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings));
   }
 
   async function callRemoteConnectionProtocol(input: {
@@ -8251,12 +8250,14 @@ export function createToolGatewayService(
     await assertGatewayTokenAction(session, input.method);
     const assignedConnections = await fullyAssignedMcpConnections(session);
     const connections = session.agentId
-      ? (await Promise.all(assignedConnections.map(async (connection) =>
+      ? (await Promise.all(assignedConnections.map(async ({ connection, applicationKey }) =>
           (await basePolicyService.lowTrustConnectionContextAllowed({
             companyId: session.companyId,
             agentId: session.agentId,
             connectionId: connection.id,
             applicationId: connection.applicationId,
+            applicationKey,
+            providerType: connection.transport === "local_stdio" ? "mcp_local_stdio" : "mcp_remote_http",
             connectionTransport: connection.transport,
             heartbeatRunId: session.runId,
             issueId: session.issueId,
@@ -8266,7 +8267,7 @@ export function createToolGatewayService(
             ? connection
             : null,
         ))).filter((connection): connection is NonNullable<typeof connection> => connection !== null)
-      : assignedConnections;
+      : assignedConnections.map(({ connection }) => connection);
     if (input.method === "resources/list") {
       const resources = [] as Array<Record<string, unknown>>;
       for (const connection of connections) {

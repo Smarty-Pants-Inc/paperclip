@@ -11,7 +11,9 @@ import {
   connectionGrants,
   createDb,
   heartbeatRuns,
+  issueThreadInteractions,
   issues,
+  toolActionRequests,
   toolApplications,
   toolCatalogEntries,
   toolConnectionInstalls,
@@ -26,6 +28,7 @@ import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded
 import { createToolGatewayService } from "../services/tool-gateway.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
@@ -110,6 +113,7 @@ describeDb("low-trust company-wide tool gateway access", () => {
       agentId: lowTrustAgent.id,
       invocationSource: "assignment",
       status: "running",
+      responsibleUserId: userId,
       contextSnapshot: { issueId: issue.id },
     }).returning().then((rows) => rows[0]!);
     const standardRun = await db.insert(heartbeatRuns).values({
@@ -117,6 +121,7 @@ describeDb("low-trust company-wide tool gateway access", () => {
       agentId: standardAgent.id,
       invocationSource: "assignment",
       status: "running",
+      responsibleUserId: userId,
       contextSnapshot: { issueId: null },
     }).returning().then((rows) => rows[0]!);
 
@@ -925,6 +930,169 @@ describeDb("low-trust company-wide tool gateway access", () => {
       .rejects.toMatchObject({ status: 404, reasonCode: "mcp_resource_not_found" });
     const promptName = `paperclip-prompt://${f.remoteMcp.connection.id}/${Buffer.from("summarize").toString("base64url")}`;
     await expect(context("prompts/get", { name: promptName }))
+      .rejects.toMatchObject({ status: 404, reasonCode: "mcp_prompt_not_found" });
+  });
+
+  it("completes a low-trust agent's Ask-first grant and lets it use the tool, while an explicit block still denies after the grant", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const { gateway } = createGateway();
+    const writeEntry = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.remoteMcp.application.id,
+      connectionId: f.remoteMcp.connection.id,
+      entryKind: "tool",
+      name: "remember_org_fact_write",
+      toolName: "remember_org_fact_write",
+      title: "remember_org_fact_write",
+      riskLevel: "write",
+      isReadOnly: false,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning().then((rows) => rows[0]!);
+    const intent = connectionIntentService(db);
+    const claims = {
+      sub: f.lowTrustAgent.id,
+      company_id: f.company.id,
+      run_id: f.run.id,
+      responsible_user_id: f.userId,
+    };
+    const requested = await intent.request(claims, `connection:${f.remoteMcp.connection.id}`, {
+      connectionId: f.remoteMcp.connection.id,
+      toolNames: [writeEntry.toolName],
+    });
+    const loaded = await intent.loadIntent(requested.interactionId!);
+    expect(loaded.interaction).toMatchObject({
+      payload: {
+        accessRequest: {
+          connectionId: f.remoteMcp.connection.id,
+          tools: [{ catalogEntryId: writeEntry.id, permission: "ask_first" }],
+        },
+      },
+    });
+    await expect(intent.complete(requested.interactionId!, f.remoteMcp.connection.id, f.userId, { canManageOrganizationGrant: true }))
+      .resolves.toMatchObject({ status: "accepted" });
+
+    const session = await gateway.createSession({
+      companyId: f.company.id,
+      agentId: f.lowTrustAgent.id,
+      runId: f.run.id,
+      issueId: f.issue.id,
+    });
+    const grantedTool = (await gateway.listToolsForSession(session.token))
+      .find((tool) => tool.connectionId === f.remoteMcp.connection.id && tool.name.includes("remember-org-fact-write"));
+    expect(grantedTool).toBeDefined();
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: grantedTool!.name,
+      parameters: { fact: "granted" },
+    })).rejects.toMatchObject({ status: 409, reasonCode: "approval_required" });
+    const [actionRequest] = await db
+      .select()
+      .from(toolActionRequests)
+      .where(eq(toolActionRequests.companyId, f.company.id));
+    expect(actionRequest).toMatchObject({ status: "pending", invocationId: expect.any(String) });
+    const approvedAt = new Date();
+    await db.update(issueThreadInteractions).set({
+      status: "accepted", resolvedByUserId: f.userId, resolvedAt: approvedAt, updatedAt: approvedAt,
+    }).where(eq(issueThreadInteractions.id, actionRequest!.interactionId!));
+    await db.update(toolActionRequests).set({
+      status: "approved", resolvedByUserId: f.userId, resolvedAt: approvedAt, updatedAt: approvedAt,
+    }).where(eq(toolActionRequests.id, actionRequest!.id));
+    await db.update(toolInvocations).set({ approvalState: "approved", updatedAt: approvedAt })
+      .where(eq(toolInvocations.id, actionRequest!.invocationId));
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: grantedTool!.name,
+      parameters: { fact: "granted" },
+      approvedActionRequestId: actionRequest!.id,
+    })).resolves.toMatchObject({ status: "completed" });
+
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Block the granted write tool",
+      description: "Explicit block after the grant.",
+      policyType: "block",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id, catalogEntryId: writeEntry.id },
+    });
+    await expect(gateway.executeTool({
+      sessionToken: session.token,
+      tool: grantedTool!.name,
+      parameters: { fact: "blocked" },
+    })).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  });
+
+  it("applies a provider-type restriction to a named gateway's resources and prompts", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const { gateway } = createGateway();
+    const [profile] = await db.insert(toolProfiles).values({
+      companyId: f.company.id,
+      profileKey: `named-provider-${randomUUID()}`,
+      name: "Named provider gateway",
+      status: "active",
+    }).returning();
+    await db.insert(toolProfileEntries).values({
+      companyId: f.company.id,
+      profileId: profile!.id,
+      selectorType: "connection",
+      effect: "include",
+      connectionId: f.remoteMcp.connection.id,
+    });
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Allow remote MCP to low-trust agent",
+      description: "Named allow.",
+      policyType: "allow",
+      priority: 10,
+      enabled: true,
+      selectors: { agentId: f.lowTrustAgent.id, connectionId: f.remoteMcp.connection.id },
+    });
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: { name: "Low trust provider gateway", profileId: profile!.id, agentId: f.lowTrustAgent.id, issueId: f.issue.id },
+    });
+    const token = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: { name: "Context client", clientLabel: "Context client", ownerNote: "" },
+    });
+    const context = (
+      method: "resources/list" | "resources/read" | "prompts/list" | "prompts/get",
+      params?: Record<string, unknown>,
+    ) => gateway.executeContextForNamedGateway({
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: token.token,
+      method,
+      params,
+    });
+    const resources = await context("resources/list");
+    const prompts = await context("prompts/list");
+    const resource = (resources.resources as Array<{ uri: string }>)[0]!;
+    const prompt = (prompts.prompts as Array<{ name: string }>)[0]!;
+    expect(resource.uri).toBeTruthy();
+    expect(prompt.name).toBeTruthy();
+    expect(await context("resources/read", { uri: resource.uri }))
+      .toMatchObject({ contents: [{ uri: resource.uri, text: "fixture resource" }] });
+    expect(await context("prompts/get", { name: prompt.name }))
+      .toMatchObject({ messages: [{ role: "user" }] });
+
+    await db.insert(toolPolicies).values({
+      companyId: f.company.id,
+      name: "Restrict remote HTTP MCP",
+      description: "Provider-type restriction.",
+      policyType: "block",
+      priority: 1,
+      enabled: true,
+      selectors: { connectionId: f.remoteMcp.connection.id },
+      conditions: { trustBoundary: { remoteHttpOnly: true } },
+    });
+    expect((await context("resources/list")).resources).toEqual([]);
+    expect((await context("prompts/list")).prompts).toEqual([]);
+    await expect(context("resources/read", { uri: resource.uri }))
+      .rejects.toMatchObject({ status: 404, reasonCode: "mcp_resource_not_found" });
+    await expect(context("prompts/get", { name: prompt.name }))
       .rejects.toMatchObject({ status: 404, reasonCode: "mcp_prompt_not_found" });
   });
 });
