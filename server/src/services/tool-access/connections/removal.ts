@@ -25,7 +25,7 @@ import { emitChatChannelDisconnectedAfterCommit } from "../../chat-channels/tele
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
-import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary } from "@paperclipai/shared";
+import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary, ToolCredentialSecretRef } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
@@ -147,10 +147,19 @@ export function createConnectionRemoval(db: Db, { options, secrets, runtimeSuper
    * either way. Retaining a secret nobody can reach is a leak of an unused row;
    * deleting one another target still resolves is an outage, so the ambiguous
    * case fails towards retention.
+   *
+   * A `tool_app.` key alone does not prove the connection made a company
+   * secret: an operator can choose such a key and name the secret in an edit.
+   * A company secret this connection or its grants name at a credential path
+   * an edit can set (a header, URL or other credential, not the `oauth.` and
+   * `railway.` paths only the sign-in flows write) is owned only when a ref
+   * naming it carries the `madeByConnection` mark that the connection's own
+   * setup or reconnect writes.
    */
 async function classifyConnectionSecrets(
     connection: typeof toolConnections.$inferSelect,
     secretIds: string[],
+    grants: Array<{ credentialSecretRefs: ToolCredentialSecretRef[] | null }>,
   ): Promise<{ owned: string[]; retained: string[] }> {
     const unique = [
       ...new Set(
@@ -180,6 +189,13 @@ async function classifyConnectionSecrets(
       removingConnection: true, liveOnly: false,
     });
 
+    const secretRefs = [...connection.credentialSecretRefs, ...grants.flatMap((grant) => grant.credentialSecretRefs ?? [])];
+    const markedByConnection = new Set(secretRefs.filter((ref) => ref.madeByConnection === true).map((ref) => ref.secretId));
+    const namedAtEditablePath = new Set([
+      ...connection.credentialRefs.map((ref) => ref.secretId),
+      ...secretRefs.filter((ref) => !/^(oauth|railway)\./.test(ref.configPath)).map((ref) => ref.secretId),
+    ]);
+
     const definitionIds = secretRows.flatMap((row) => row.userSecretDefinitionId ? [row.userSecretDefinitionId] : []);
     const definitions = definitionIds.length ? await db.select().from(userSecretDefinitions)
       .where(and(eq(userSecretDefinitions.companyId, connection.companyId), inArray(userSecretDefinitions.id, definitionIds))) : [];
@@ -198,7 +214,8 @@ async function classifyConnectionSecrets(
       const dedicated = row.scope === "user" && row.userSecretDefinitionId
         ? dedicatedDefinitions.has(row.userSecretDefinitionId)
         : row.scope === "company" && row.userSecretDefinitionId === null
-          && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX);
+          && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)
+          && (!namedAtEditablePath.has(secretId) || markedByConnection.has(secretId));
       if (dedicated && !referencedElsewhere.has(secretId)) owned.push(secretId);
       else retained.push(secretId);
     }
@@ -290,7 +307,7 @@ async function removeConnection(
     let secretsRevoked = 0;
     const providerAccessRemoval = await managedGoogleAccess.prepare(connection, grantRows, actor, {
       removingConnection: true,
-      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId])).owned.includes(secretId),
+      canRemoveSecret: async (secretId) => (await classifyConnectionSecrets(connection, [secretId], grantRows)).owned.includes(secretId),
       removeSecret: async (secretId, expectedVersion) => {
         if (await secrets.remove(secretId, { expectedVersion })) secretsRevoked += 1;
       },
@@ -709,6 +726,7 @@ async function removeConnection(
     const { owned, retained } = await classifyConnectionSecrets(
       connection,
       candidateSecretIds,
+      grantRows,
     );
     for (const secretId of owned) {
       const removed = await secrets.remove(secretId);
