@@ -83,6 +83,8 @@ export interface CommandManagedRuntimeRunner {
     env?: Record<string, string>;
     stdin?: string;
     timeoutMs?: number;
+    /** Optional cancellation signal for this command. */
+    signal?: AbortSignal;
     /** Optional execution deadline for a session command, separate from an
      * individual provider observation timeout. Zero means no command deadline. */
     commandTimeoutMs?: number;

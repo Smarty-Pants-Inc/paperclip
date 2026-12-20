@@ -425,10 +425,28 @@ const TREE_SIZE_SCRIPT = String.raw`const treeBytes=(root,limit,ms)=>new Promise
     else if(entry.isFile())bytes+=(await fs.lstat(file)).size;}}
   done(Math.min(bytes,limit));})().catch(()=>done(null));});`;
 
+async function runWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return await promise;
+  if (signal.aborted) {
+    promise.catch(() => undefined);
+    throw signal.reason ?? new Error("Aborted");
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener("abort", onAbort); resolve(value); },
+      error => { signal.removeEventListener("abort", onAbort); reject(error); },
+    );
+  });
+}
+
 async function command(target: RemoteWorkspaceTarget, operation: RemoteWorkspaceOperation,
-  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) {
-  const execute = () => target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
-    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true });
+  args: string[], env?: Record<string, string>, timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS, signal?: AbortSignal) {
+  if (signal?.aborted) throw signal.reason ?? new Error("Aborted");
+  const execute = () => runWithAbort(target.runner!.execute({ command: "node", args, cwd: target.remoteCwd,
+    env: { NODE_OPTIONS: "", NODE_PATH: "", ...env, NODE_NO_WARNINGS: "1" }, timeoutMs, bypassSession: true,
+    ...(signal ? { signal } : {}) }), signal);
   // Copy-back and restore record why the provider refused the command.
   const result = operation === "capture" || operation === "archive_helper" || operation === "restore"
     ? await execute().catch((error: unknown) => { noteProviderRefusal(operation, error); throw error; })
@@ -787,7 +805,7 @@ export async function prepareRemoteRepository(input: {
 }
 
 async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: string, operationId: string,
-  options: { measureTree?: boolean } = {}) {
+  options: { measureTree?: boolean; signal?: AbortSignal } = {}) {
   if (!/^[a-f0-9-]{36}$/.test(operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const directory = path.posix.join(remoteCwd, ".paperclip-runtime", "workspace-snapshots", operationId);
   const helper = path.posix.join(directory, "archive.cjs");
@@ -805,7 +823,7 @@ async function installArchiveHelper(target: RemoteWorkspaceTarget, remoteCwd: st
   })().catch(error=>{const detail=failureDetail(error),message=diskFull(error)?${JSON.stringify(REMOTE_WORKSPACE_SANDBOX_DISK_FULL)}
    :captureFailure(error)??'remote_workspace_capture_failed: stage=helper'+(detail?' '+detail:'');process.stderr.write(message);process.exitCode=1});`;
   const installed = await command(target, "archive_helper", ["-e", install, remoteCwd, directory, helper, Buffer.from(remoteWorkspaceArchiveScript()).toString("base64"),
-    ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])]);
+    ...(options.measureTree ? [String(remoteWorkspaceTreeSizeLimit())] : [])], undefined, undefined, options.signal);
   let treeBytes: number | null = null;
   if (options.measureTree) {
     try {
@@ -871,6 +889,8 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  /** The run's abort signal; ends the wait for an in-sandbox capture when Stop lands. */
+  signal?: AbortSignal;
   /**
    * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
    * returns true the caller has proven these exact bytes are already saved, so only the archive's
@@ -932,11 +952,11 @@ const READONLY_VERIFY_MAX_ATTEMPTS = 3;
 /** Captures a sandbox directory without writing to the sandbox. The copy is
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
-  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
+  target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; signal?: AbortSignal;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const inspect = async (timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) => {
-    const value = JSON.parse(await command(input.target, "capture", ["-e", readonlyWorkspaceInventoryScript(), input.remoteCwd], undefined, timeoutMs)) as Awaited<ReturnType<typeof readWorkspaceInventory>>;
+    const value = JSON.parse(await command(input.target, "capture", ["-e", readonlyWorkspaceInventoryScript(), input.remoteCwd], undefined, timeoutMs, input.signal)) as Awaited<ReturnType<typeof readWorkspaceInventory>>;
     if (!/^[a-f0-9]{64}$/.test(value.sha256) || !Number.isSafeInteger(value.byteSize) || value.byteSize < 0
       || !Number.isSafeInteger(value.entries) || value.entries < 0 || !Array.isArray(value.exclude)
       || value.exclude.length > 4096 || !value.exclude.every(item => typeof item === "string" && item.length > 0
@@ -1003,8 +1023,10 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  signal?: AbortSignal;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
+  input.signal?.throwIfAborted();
   const timing = input.timing ?? {};
   const captureStarted = performance.now();
   // A tree whose metadata still matches the last full capture's record reuses that capture's receipt
@@ -1025,7 +1047,7 @@ async function captureSandboxWorkspaceArchive(input: {
       await manifest.cleanup();
     }
   }
-  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true });
+  const staged = await installArchiveHelper(input.target, input.remoteCwd, input.operationId, { measureTree: true, signal: input.signal });
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
@@ -1076,14 +1098,14 @@ async function captureSandboxWorkspaceArchive(input: {
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
   const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs, input.signal);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
     if (!(error instanceof Error) || error.message !== REMOTE_WORKSPACE_RESTORE_PENDING) throw error;
     // Each step keeps its own limit: the wait polls the sandbox's mount table for up to 120 s, then the capture runs once more.
     const waitStarted = performance.now();
-    const waited = JSON.parse(await command(input.target, "capture", ["-e", RESTORE_WAIT_SCRIPT, input.remoteCwd], undefined, 150_000)
+    const waited = JSON.parse(await command(input.target, "capture", ["-e", RESTORE_WAIT_SCRIPT, input.remoteCwd], undefined, 150_000, input.signal)
       .catch((error: unknown) => { Object.assign(timing, { restoreWaitMs: elapsedSince(waitStarted), restoreRetried: false }); throw error; })) as { waitedMs?: unknown };
     if (Number.isSafeInteger(waited.waitedMs) && (waited.waitedMs as number) >= 0) Object.assign(timing, { restoreWaitMs: waited.waitedMs, restoreRetried: true });
     output = await runCapture().catch((retry: unknown) => {
