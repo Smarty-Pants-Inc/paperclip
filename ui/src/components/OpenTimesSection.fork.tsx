@@ -27,11 +27,18 @@ function seconds(ms: number): string {
   return ms < 0 ? "–" : (ms / 1000).toFixed(2);
 }
 
-function median(values: number[]): number {
+// A complete open can still miss a milestone (-1). Each median counts only the
+// values it uses, so the shown count is that median's own.
+function median(values: number[]): { ms: number; count: number } {
   const sorted = values.filter((value) => value >= 0).sort((a, b) => a - b);
-  if (sorted.length === 0) return -1;
+  if (sorted.length === 0) return { ms: -1, count: 0 };
   const middle = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[middle]! : Math.round((sorted[middle - 1]! + sorted[middle]!) / 2);
+  const ms = sorted.length % 2 ? sorted[middle]! : Math.round((sorted[middle - 1]! + sorted[middle]!) / 2);
+  return { ms, count: sorted.length };
+}
+
+function medianText(value: { ms: number; count: number }): string {
+  return value.count === 0 ? "not seen" : `${seconds(value.ms)} s (median of ${value.count})`;
 }
 
 /**
@@ -83,8 +90,10 @@ export function OpenTimesSection() {
       </div>
       <p className="max-w-2xl text-sm text-muted-foreground">
         Each time you open a chat or a task as a new page, or refresh it, this browser times it: from the start of the
-        load until the newest message is in view, and until the message box is ready. The last 64 opens stay in this
-        browser and are never sent to the server. Opens from inside the app are not timed.
+        load until the newest message is in view, and until the message box is ready. This browser keeps its last 64
+        opens, for every account signed in here, and never sends them to the server. Opens from inside the app are not
+        timed. The medians use every kept open that ran to the end; the list shows the latest 20. Clear removes them
+        all.
       </p>
       {rows === null ? null : rows.length === 0 ? (
         <p className="text-sm text-muted-foreground">No opens timed on this browser yet.</p>
@@ -94,9 +103,8 @@ export function OpenTimesSection() {
             <ul className="flex flex-wrap gap-x-6 gap-y-1 text-sm" aria-label="Median times of complete opens">
               {medians.map((entry) => (
                 <li key={entry.key} data-testid="open-times-median">
-                  {entry.label}: newest message <span className="font-medium">{seconds(entry.newest)} s</span>, message
-                  box <span className="font-medium">{seconds(entry.editable)} s</span>
-                  <span className="text-muted-foreground"> (median of {entry.count})</span>
+                  {entry.label}: newest message <span className="font-medium">{medianText(entry.newest)}</span>, message
+                  box <span className="font-medium">{medianText(entry.editable)}</span>
                 </li>
               ))}
             </ul>

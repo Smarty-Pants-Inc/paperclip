@@ -47,7 +47,7 @@ test("the profile page lists this browser's open times and clears them", async (
     await expect(rows.first()).toContainText(/Chat\s*New page\s*Complete\s*\d+\.\d\d/);
     await expect(rows.nth(1)).toContainText(/Chat\s*Refresh\s*Complete\s*\d+\.\d\d/);
     await expect(section.getByTestId("open-times-median").filter({ hasText: "Chat, refresh: newest message" }))
-      .toContainText("(median of 1)");
+      .toContainText(/newest message \d+\.\d\d s \(median of 1\)/);
     await expect(section.getByTestId("open-times-median").filter({ hasText: "Chat, new page: newest message" }))
       .toBeVisible();
 
