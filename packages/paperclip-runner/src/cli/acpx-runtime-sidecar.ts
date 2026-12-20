@@ -449,6 +449,10 @@ async function dispatch(
     if (bootstrapTiming) {
       diagnostic("acpx_bootstrap_timing", JSON.stringify(bootstrapTiming));
     }
+    const agyLaunchRecord = openedHost.agyLaunchRecord?.();
+    if (agyLaunchRecord) {
+      diagnostic("acpx_agy_launch", JSON.stringify(agyLaunchRecord));
+    }
     return {
       identity: acpxProviderSessionIdentity(
         openedHost.identity(),

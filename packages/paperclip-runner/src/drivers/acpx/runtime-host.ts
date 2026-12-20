@@ -15,7 +15,7 @@ import { resolveAcpxProviderMode } from "./provider-mode.js";
 import { resolvePiThinkingLevel, type PiThinkingLevel } from "./pi-thinking.js";
 import { preparedHarnessHome, preconfiguredHomeEnvironment, usesPreconfiguredHome } from "../preconfigured-home.js";
 import { mkdir } from "node:fs/promises";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { bindAcpxAgentFiles } from "./agent-files-binding.js";
 import { assertAcpxProfileEnvironment, assertAcpxProfileWorkspace, classifyAcpxProfileError, verifyAcpxProfileInstallation } from "./profile-installation.js";
 import { createAcpxRuntimeSkillLease } from "./runtime-skill-lease.js";
@@ -216,6 +216,55 @@ export interface AcpxBootstrapTiming {
   spans: readonly AcpxBootstrapSpan[];
 }
 
+export interface AcpxAgyLaunchRecord {
+  /** Sealed executable basename followed by the fixed agy arguments, with account-home paths reduced to their basenames. */
+  argv: readonly string[];
+  /** The single update switch that prevents the operator-owned CLI from self-updating during the launch. */
+  updateSwitch: Readonly<{ AGY_CLI_DISABLE_AUTO_UPDATE: string | null }>;
+  /** SHA-256 of the operator-owned agy binary admitted for this launch. */
+  binarySha256: string;
+}
+
+/** Remove any path beneath the account home from launch arguments, keeping only basenames. */
+function redactAgyLaunchArgument(argument: string, home: string): string {
+  const prefix = `${home}/`;
+  if (argument === home) return basename(home);
+  if (argument.startsWith(prefix)) return basename(argument);
+  const at = argument.indexOf(prefix);
+  if (at >= 0) {
+    const before = argument.slice(0, at);
+    const pathStart = at;
+    const boundary = argument.slice(pathStart).search(/\s/);
+    const path = boundary < 0 ? argument.slice(pathStart) : argument.slice(pathStart, pathStart + boundary);
+    const after = boundary < 0 ? "" : argument.slice(pathStart + boundary);
+    return `${before}${basename(path)}${after}`;
+  }
+  if (argument.includes(home)) return argument.split(home).join("").replace(/^\/+/, "");
+  return argument;
+}
+
+function createAcpxAgyLaunchRecord(
+  agy: InstalledAgy,
+  command: VerifiedAcpxCommandLease,
+  launchEnvironment: Readonly<NodeJS.ProcessEnv>,
+): AcpxAgyLaunchRecord {
+  const fixedArguments = command.fixedArguments;
+  if (!fixedArguments) {
+    throw new Error("The operator-owned agy launch omitted its sealed arguments");
+  }
+  const value = launchEnvironment.AGY_CLI_DISABLE_AUTO_UPDATE;
+  return Object.freeze({
+    argv: Object.freeze([
+      basename(agy.path),
+      ...fixedArguments.map(argument => redactAgyLaunchArgument(argument, agy.home)),
+    ]),
+    updateSwitch: Object.freeze({
+      AGY_CLI_DISABLE_AUTO_UPDATE: typeof value === "string" ? value : null,
+    }),
+    binarySha256: agy.sha256,
+  });
+}
+
 export interface AcpxRuntimePortOpenOptions {
   /** A durable identity was admitted; restored native mode must already match. */
   resumeIdentity?: AcpxRuntimePortIdentity;
@@ -384,6 +433,7 @@ export class AcpxRuntimeHost {
   readonly #candidateAdmission: AcpxCandidateStartupAdmission | undefined;
   readonly #shapeTurnEvents: ((events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>) | undefined;
   readonly #bootstrapTiming: AcpxBootstrapTiming;
+  readonly #agyLaunchRecord: AcpxAgyLaunchRecord | null;
   #activeTurn: AcpxRuntimeTurn | null = null;
   #activeTurnInterruption: AcpxRuntimeTurn["cancel"] | null = null;
   #closingStarted = false;
@@ -404,6 +454,7 @@ export class AcpxRuntimeHost {
     /** Provider-owned projection of a turn's events before they leave the host. */
     shapeTurnEvents?: (events: AsyncIterable<AcpRuntimeEvent>) => AsyncIterable<AcpRuntimeEvent>;
     bootstrapTiming: AcpxBootstrapTiming;
+    agyLaunchRecord: AcpxAgyLaunchRecord | null;
   }) {
     this.#runtime = input.runtime;
     this.#binding = input.binding;
@@ -417,6 +468,7 @@ export class AcpxRuntimeHost {
     this.#candidateAdmission = input.candidateAdmission ? structuredClone(input.candidateAdmission) : undefined;
     this.#shapeTurnEvents = input.shapeTurnEvents;
     this.#bootstrapTiming = input.bootstrapTiming;
+    this.#agyLaunchRecord = input.agyLaunchRecord;
   }
 
   static async open(
@@ -869,6 +921,9 @@ export class AcpxRuntimeHost {
         signal => installation.openCommand({ signal }),
       );
       command = commandOwner.command;
+      const agyLaunchRecord = agy
+        ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
+        : null;
       const admittedLifetime = credential;
       if (admittedLifetime === null) {
         throw new Error("ACPX provider lifetime lease is unavailable");
@@ -1016,6 +1071,7 @@ export class AcpxRuntimeHost {
           ? (options.runtimeContext?.skills.map((skill) => skill.runtimeName) ?? [])
           : [],
         bootstrapTiming,
+        agyLaunchRecord,
       });
     } catch (error) {
       error = classifyAcpxProfileError(options.agent, error) ?? error;
@@ -1106,6 +1162,10 @@ export class AcpxRuntimeHost {
 
   bootstrapTiming(): AcpxBootstrapTiming {
     return structuredClone(this.#bootstrapTiming);
+  }
+
+  agyLaunchRecord(): AcpxAgyLaunchRecord | null {
+    return this.#agyLaunchRecord === null ? null : structuredClone(this.#agyLaunchRecord);
   }
 
   runtimeRoot(): string {
