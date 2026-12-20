@@ -48,6 +48,9 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
     activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
   }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
     eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
+    // The old run can still owe files after reassignment, but it cannot do the new owner's work.
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId),
+      eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
   const now = new Date();
