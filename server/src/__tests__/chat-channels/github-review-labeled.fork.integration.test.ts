@@ -1,7 +1,7 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { beforeAll, expect, it } from "vitest";
-import { chatActions, chatDeliveries, chatGitHubReviews, heartbeatRuns, issues } from "@paperclipai/db";
+import { chatActions, chatDeliveries, chatEndpointLeases, chatGitHubReviews, heartbeatRuns, issues } from "@paperclipai/db";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
 import { heartbeatService } from "../../services/heartbeat.js";
@@ -305,7 +305,7 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
     // check lookup through reopen. It will read the *open* pull on its way out.
     const running = Promise.withResolvers<void>(), lookup = Promise.withResolvers<void>();
     let ending = false, lookingUp = false;
-    const { pull, webhook, reviews, checks, actions, begin, submit, outcome, writes, withCheckWorkers } =
+    const { f, pull, webhook, reviews, checks, actions, begin, submit, outcome, writes, withCheckWorkers } =
       await labeledPull(async stage => {
         if (stage === "in_progress") await running.promise;
         if (ending && stage === "lookup") {
@@ -341,16 +341,22 @@ describeEmbeddedPostgres("chat channels: github review started by a label", () =
         pull.state = "open";
         // Hold back only the new receipt: the replacement check must not inherit
         // the old run, even if dispatched before its delivery creates the review.
-        response = await db.transaction(async tx => {
-          await tx.execute(sql`lock table chat_github_reviews in share mode`);
-          const result = await webhook("reopened", reopened);
-          expect(result.status).toBe(202);
+        const thread = `github:paperclipai/paperclip:${pull.number}`;
+        const [inbound] = await db.insert(chatEndpointLeases).values({
+          companyId: f.companyId, endpointId: f.endpoint.id, token: randomUUID(),
+          leaseKey: `inbound:${createHash("sha256").update(thread).digest("hex")}`,
+          expiresAt: new Date(Date.now() + 90_000),
+        }).returning();
+        try {
+          response = await webhook("reopened", reopened);
+          expect(response.status).toBe(202);
           lookup.resolve();
           await expect.poll(async () => (await checks()).find(row => row.providerActionId === `github-check:${reopened}`)?.result?.state,
             { timeout: 10_000 }).toBe("queued");
           expect(await reviews()).toHaveLength(1);
-          return result;
-        });
+        } finally {
+          await db.delete(chatEndpointLeases).where(eq(chatEndpointLeases.id, inbound.id));
+        }
       } finally {
         running.resolve();
         lookup.resolve();
