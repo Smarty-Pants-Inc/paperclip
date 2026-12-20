@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments, heartbeatRunEvents,
   heartbeatRuns, issueComments, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { configureAgentLifecycle, createAgentLifecycle } from "../services/agent-lifecycle.js";
@@ -153,6 +153,41 @@ describe("a manual Pause during a person's Stop", () => {
           contextSnapshot: { wakeCommentIds: [scenario === "opening" ? f.opening : f.other] } }] : []);
       } finally { await work.stop(); }
     });
+
+  it("keeps the promoted member's run and session through Pause with admission closed", async () => {
+    const f = await stopped("returned");
+    const heartbeat = heartbeatService(db);
+    const session = randomUUID();
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
+      taskKey: f.issueId, lastRunId: f.runId, sessionDisplayId: session, sessionParamsJson: { sessionId: session } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(), sessionIdAfter: session }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(nativeRunFinalizations).set({ phase: "committed", leaseOwner: null, leaseExpiresAt: null }).where(eq(nativeRunFinalizations.runId, f.runId));
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, f.original.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    const successors = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
+    const queued = await successors();
+    expect(queued).toMatchObject([{ status: "queued", startedAt: null, sessionIdBefore: session,
+      responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+    const wake = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, queued[0]!.wakeupRequestId!)))[0]!;
+    expect(await wake()).toMatchObject({ status: "queued", reason: "issue_execution_promoted", requestedByActorId: f.member });
+    const lifecycle = createAgentLifecycle(db);
+    const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+    const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
+    try {
+      await lifecycle.pauseAgent(f.agentId);
+      await heartbeat.cancelActiveForAgent(f.agentId);
+      await work.process(f.agentId);
+      expect(await state()).toBe("paused");
+      expect(await wake()).toMatchObject({ status: "queued", runId: queued[0]!.id });
+      expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", startedAt: null }]);
+      await lifecycle.resumeAgent(f.agentId);
+      await work.process(f.agentId);
+      expect(await state()).toBe("ready");
+      expect(await successors()).toMatchObject([{ id: queued[0]!.id, status: "queued", sessionIdBefore: session,
+        responsibleUserId: f.member, contextSnapshot: { wakeCommentIds: [f.other] } }]);
+    } finally { await work.stop(); }
+  });
 
   it.each(["queued", "returned"] as const)("sends the other person's %s follow-up once after Resume", async extra => {
     const f = await stopped(extra);
