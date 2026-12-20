@@ -199,17 +199,25 @@ async function reconnect(db: Db, connectionId: string, value: string) {
   expect(response.status, JSON.stringify(response.body?.details ?? response.body?.error ?? null)).toBe(200);
 }
 
-// A connection left by older code: its default organization grant holds no
-// secret ref. This is the one row the test writes directly.
-async function emptyDefaultOrganizationGrant(db: Db, connectionId: string) {
-  await db
-    .update(connectionGrants)
-    .set({ credentialSecretRefs: [] })
-    .where(and(
-      eq(connectionGrants.connectionId, connectionId),
-      eq(connectionGrants.kind, "organization"),
-      eq(connectionGrants.isDefault, true),
-    ));
+// A shared connection with a header credentialRef whose active default
+// organization grant holds no secret ref, as older code left such a
+// connection. Reached through routes: the connection is made per_user, then a
+// PATCH of its policy alone makes it shared. That PATCH names no credential,
+// so the connection and its grant keep the empty secret refs they were made with.
+async function sharedConnectionWithEmptyGrant(db: Db, companyId: string, url: string, secretId: string) {
+  const connection = await createConnectionThroughRoute(db, companyId, {
+    config: { url },
+    credentialPolicy: "per_user",
+    credentialRefs: [headerRef(secretId)],
+  });
+  const patch = await request(toolAccessApp(db))
+    .patch(`/api/tool-connections/${connection.id}`)
+    .send({ credentialPolicy: "shared" });
+  expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+  const grants = await defaultOrganizationGrants(db, connection.id);
+  expect(grants).toHaveLength(1);
+  expect(grants[0]).toMatchObject({ status: "active", credentialSecretRefs: [] });
+  return connection;
 }
 
 async function defaultOrganizationGrants(db: Db, connectionId: string) {
@@ -345,12 +353,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const secret = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
     const remote = await startRecordingMcpServer();
     try {
-      const connection = await createConnectionThroughRoute(db, company.id, {
-        config: { url: remote.url },
-        credentialRefs: [headerRef(secret.id)],
-      });
+      const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, secret.id);
       await refreshCatalog(db, connection.id);
-      await emptyDefaultOrganizationGrant(db, connection.id);
 
       const replacement = `synthetic-${randomUUID()}`;
       const reconnect = await request(toolAccessApp(db))
@@ -371,12 +375,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const second = await createSecret(db, company.id, value);
     const remote = await startRecordingMcpServer();
     try {
-      const connection = await createConnectionThroughRoute(db, company.id, {
-        config: { url: remote.url },
-        credentialRefs: [headerRef(first.id)],
-      });
+      const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, first.id);
       await refreshCatalog(db, connection.id);
-      await emptyDefaultOrganizationGrant(db, connection.id);
 
       const patch = await request(toolAccessApp(db))
         .patch(`/api/tool-connections/${connection.id}`)
@@ -396,12 +396,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     const secret = await createSecret(db, company.id, value);
     const remote = await startRecordingMcpServer();
     try {
-      const connection = await createConnectionThroughRoute(db, company.id, {
-        config: { url: remote.url },
-        credentialRefs: [headerRef(secret.id)],
-      });
+      const connection = await sharedConnectionWithEmptyGrant(db, company.id, remote.url, secret.id);
       await refreshCatalog(db, connection.id);
-      await emptyDefaultOrganizationGrant(db, connection.id);
 
       const patch = await request(toolAccessApp(db))
         .patch(`/api/tool-connections/${connection.id}`)
@@ -478,6 +474,26 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
     },
   );
 
+  it("create: when credentialRefs and credentialSecretRefs name different secrets at the header's config path, the catalog refresh and the agent call both send the secret ref's secret", async () => {
+    const company = await createCompany(db);
+    const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+    const value = `synthetic-${randomUUID()}`;
+    const second = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(first.id)],
+        credentialSecretRefs: [secretRef(second.id)],
+      });
+
+      await expectRefreshSendsWith(db, connection.id, remote, value);
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
   it("PATCH: a shared connection made with no key and then given a header credentialRef sends it on an agent call", async () => {
     const company = await createCompany(db);
     const value = `synthetic-${randomUUID()}`;
@@ -551,6 +567,8 @@ describeEmbeddedPostgres("a shared connection's default organization grant follo
 
   // The revoke route also clears isDefault; a grant revoked by other means can
   // still be the default. A PATCH must neither reactivate it nor add another.
+  // No route revokes a default grant and keeps it the default, so that case is
+  // the one row this test writes directly.
   it.each(["through the revoke route", "in place, still the default"] as const)(
     "control: a PATCH that changes credential refs leaves a default organization grant revoked %s",
     async (revokedHow) => {
