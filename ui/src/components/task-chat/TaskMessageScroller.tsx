@@ -488,10 +488,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
           startReaderInput();
           settleReaderInputNextFrame();
         }}
-        onBlur={keyboardTranscript ? event => {
-          delete event.currentTarget.dataset.silentTaskFocus;
-          delete event.currentTarget.dataset.keyboardEntryFocus;
-        } : undefined}
         tabIndex={keyboardTranscript || scrollingHistory ? 0 : undefined}
         role={keyboardTranscript || scrollingHistory ? "region" : undefined}
         aria-label={transcriptKind === "task" ? "Task conversation messages" : keyboardTranscript || scrollingHistory ? "Conversation messages" : undefined}
@@ -504,12 +500,9 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
           if (control && control !== currentTarget) return;
           const selection = currentTarget.ownerDocument.getSelection();
           if (selection && !selection.isCollapsed) return;
-          delete currentTarget.dataset.keyboardEntryFocus;
-          currentTarget.dataset.silentTaskFocus = "true";
           if (currentTarget.ownerDocument.activeElement !== currentTarget) {
             currentTarget.focus({ preventScroll: true });
           }
-          if (currentTarget.ownerDocument.activeElement !== currentTarget) delete currentTarget.dataset.silentTaskFocus;
         } : undefined}
         onKeyDown={event => {
           if (keyboardTranscript && (event.defaultPrevented || event.target !== event.currentTarget)) return;
@@ -547,11 +540,6 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
           settleReaderInputNextFrame();
         }}
         onWheel={event => {
-          const el = event.currentTarget;
-          if (keyboardTranscript && el.ownerDocument.activeElement === el) {
-            delete el.dataset.keyboardEntryFocus;
-            el.dataset.silentTaskFocus = "true";
-          }
           pendingHashTarget.current = null;
           upwardIntent.current = event.deltaY < 0;
           if (event.deltaY < 0) startReaderInput();
@@ -565,8 +553,7 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         // right gutter; matching padding preserves the message column while
         // placing the scrollbar against the properties-panel boundary.
         className={cn(
-          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto",
-          keyboardTranscript && "data-[silent-task-focus=true]:outline-none [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:-outline-offset-2 [:is(:focus-visible:not([data-silent-task-focus]),[data-keyboard-entry-focus])]:outline-ring",
+          "task-chat-scroll-viewport scrollbar-while-scrolling absolute inset-y-0 left-0 overflow-y-auto outline-none focus-visible:outline-none",
           streamlined
             ? "-right-4 overflow-x-hidden pr-4 md:-right-6 md:pr-6"
             : "right-0",

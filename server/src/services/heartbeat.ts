@@ -66,6 +66,7 @@ import { AgentDirectoryPreparationDeferral, agentDirectoryBusyRetryDelayMs, defe
 import { preparePredecessorRetirementFallback } from "./heartbeat/predecessor-retirement-fallback.js";
 import { prepareHeartbeatRuntimeServiceIntents, startHeartbeatRuntimeServices, recordHeartbeatAdapterRuntimeServices } from "./heartbeat/runtime-services.js";
 import { bindHeartbeatRunnerHomeMode, buildHeartbeatWorkspaceConfiguration, prepareHeartbeatExecutionConfiguration } from "./heartbeat/execution-configuration.js";
+import { prefetchHeartbeatWarmExecutionConfiguration, type WarmPrepareSpeculation } from "./heartbeat/warm-prepare-speculation.js";
 import { adoptsLiveRemoteRunner, adoptsLiveRunner } from "./heartbeat/live-runner-adoption.js";
 import { createRunLogWriterAuthority } from "./heartbeat/run-log-authority.js";
 import { watchShutdownHandoff } from "./heartbeat/shutdown-handoff.js";
@@ -308,6 +309,7 @@ import {
 } from "./chat-completion-delivery.js";
 import {
   createClaimedRunPrefetchCache,
+  executePostCheckoutPreparationWave,
   loadInitialRunAttempt,
   needsChatCompletionPreparation,
   readIssueConversationIdentity,
@@ -2661,7 +2663,7 @@ export function heartbeatService(
       const taskKey = deriveTaskKeyWithHeartbeatFallback(context, null);
       const sessionCodec = getAdapterSessionCodec(agent.adapterType);
       const issueId = readNonEmptyString(context.issueId);
-      let { freshWorkspace, issueContext, issueDependencyReadiness, experimentalInstanceSettings } =
+      let { freshWorkspace, issueContext, issueDependencyReadiness, experimentalInstanceSettings, taskSession } =
         await settleWorkspaceAndContextWave({
           loadWorkspaceSelection: () =>
             timePreparation("workspace_selection", async () => {
@@ -2693,6 +2695,10 @@ export function heartbeatService(
               : Promise.resolve(null),
           loadExperimentalSettings: () =>
             timePreparation("instance_settings", () => instanceSettings.getExperimental()),
+          loadTaskSession: () =>
+            taskKey
+              ? getTaskSession(agent.companyId, agent.id, agent.adapterType, taskKey)
+              : Promise.resolve(null),
           shouldRefetchIssueContext: () => Boolean(issueId && context.workspaceSelectionChanged === true),
         });
       // A verified human answer on a task with open blockers is a bounded turn
@@ -2954,120 +2960,230 @@ export function heartbeatService(
               "request_confirmation" &&
             readNonEmptyString(context.interactionStatus) === "accepted")
         : false;
-      const [
-        taskWorkspaceIntentRows,
-        boundSourceWorkspace,
-        prefetchedWorkspaceSourceRows,
-        taskProjectContext,
-        acceptedPlanWakeRoutingDecision,
-        routineEnvContext,
-      ] = await Promise.all([
-        issueId && !externalProvider
-          ? timePreparation("workspace_context", () => db.select({ intent: issues.workspaceSelection }).from(issues)
-            .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))))
-          : Promise.resolve([]),
-        !externalProvider && executionWorkspaceId
-          ? timePreparation("workspace_context", () => executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId))
-          : Promise.resolve(null),
-        !externalProvider && !executionWorkspaceId && projectWorkspaceId
-          ? timePreparation("workspace_context", () => db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
-            .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))))
-          : Promise.resolve([]),
-        loadProjectContext(taskProjectId),
-        issueContext
-          ? timePreparation("plan_wake_routing", () => resolveAcceptedPlanWakeRoutingDecision({
-              db,
-              companyId: agent.companyId,
-              agentId: agent.id,
-              issueId,
-              acceptedPlanContinuationWake,
+      const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
+      const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
+      const applyPlanWakeDecisionToContext = (
+        decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
+      ) => {
+        if (decision) {
+          context.forceFreshSession = true;
+          context.acceptedPlanWakeRouting = {
+            reason: "other_issue_claim_in_flight",
+            otherActiveClaimIssueId: decision.otherActiveClaimIssueId,
+            otherActiveClaimIdentifier: decision.otherActiveClaimIdentifier,
+            otherActiveClaimTitle: decision.otherActiveClaimTitle,
+          };
+          if (decision.suppressAcceptedContinuation) {
+            clearInteractionContinuationWakeContext(context);
+            delete context.workspaceRefreshReason;
+          }
+        } else {
+          delete context.acceptedPlanWakeRouting;
+        }
+      };
+      const postCheckoutWave = await executePostCheckoutPreparationWave({
+        loadRoutineEnv: () =>
+          timePreparation("routine_environment", () =>
+            getRoutineEnvForExecutionIssueWithFence(agent.companyId, issueContext),
+          ),
+        loadPlanWake: () =>
+          issueContext
+            ? timePreparation("plan_wake_routing", () =>
+                resolveAcceptedPlanWakeRoutingDecision({
+                  db,
+                  companyId: agent.companyId,
+                  agentId: agent.id,
+                  issueId,
+                  acceptedPlanContinuationWake,
+                  contextSnapshot: context,
+                }),
+              )
+            : Promise.resolve(null),
+        applyPlanWakeBeforeIdentity: applyPlanWakeDecisionToContext,
+        waitForPlanWakeBeforeIdentity: acceptedPlanContinuationWake,
+        loadIdentity: async (resolvedRoutineEnv) => {
+          const resolvedResponsibleUserId = await timePreparation("responsible_user", () =>
+            resolveResponsibleUserIdForRun({
+              run,
               contextSnapshot: context,
-            }))
-          : Promise.resolve(null),
-        timePreparation("routine_environment", () => getRoutineEnvForExecutionIssueWithFence(
-          agent.companyId,
-          issueContext,
-        )),
-      ]);
-      const [taskWorkspaceIntentRow] = taskWorkspaceIntentRows;
-      const [selectedWorkspaceSource] = !externalProvider && !boundSourceWorkspace && projectWorkspaceId
-        ? (executionWorkspaceId
-            ? await timePreparation("workspace_context", () => db.select({ projectId: projectWorkspaces.projectId }).from(projectWorkspaces)
-              .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))))
-            : prefetchedWorkspaceSourceRows)
-        : [];
-      const executionProjectId = externalProvider ? null : boundSourceWorkspace ? boundSourceWorkspace.projectId
-        : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory" ? null
-          : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);
+              issueContext,
+              routineEnvContext: resolvedRoutineEnv,
+            }),
+          );
+          return timePreparation("run_identity", () =>
+            initializeRunIdentity(db, {
+              companyId: agent.companyId,
+              runId: run.id,
+              responsibleUserId: resolvedResponsibleUserId,
+              interactionId: readNonEmptyString(context.interactionId),
+              issueId,
+              messageIds:
+                (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
+                  ? []
+                  : queuedCommentIdsFromRunContext(context).length
+                    ? queuedCommentIdsFromRunContext(context)
+                    : Array.isArray(context.wakeCommentIds)
+                      ? context.wakeCommentIds.filter(
+                          (id): id is string => typeof id === "string",
+                        )
+                      : wakeCommentId
+                        ? [wakeCommentId]
+                        : [],
+              parentContextId:
+                run.retryOfRunId || context.retryOfRunId
+                  ? null
+                  : (readNonEmptyString(context.originIdentityContextId) ??
+                    (run.triggerDetail === "manual" || context.parentRunId
+                      ? null
+                      : (issueContext?.continuationIdentityContextId ??
+                        issueContext?.originIdentityContextId))),
+              parentRunId:
+                run.retryOfRunId ??
+                readNonEmptyString(context.retryOfRunId) ??
+                readNonEmptyString(context.parentRunId),
+              cause:
+                readNonEmptyString(context.executionIdentityCause) ??
+                readNonEmptyString(context.wakeReason) ??
+                "dispatch",
+            }),
+          );
+        },
+        loadWorkspaceAndTrust: async () => {
+          const [
+            taskWorkspaceIntentRows,
+            boundSourceWorkspace,
+            prefetchedWorkspaceSourceRows,
+            taskProjectContext,
+          ] = await Promise.all([
+            issueId && !externalProvider
+              ? timePreparation("workspace_context", () =>
+                  db
+                    .select({ intent: issues.workspaceSelection })
+                    .from(issues)
+                    .where(and(eq(issues.id, issueId), eq(issues.companyId, agent.companyId))),
+                )
+              : Promise.resolve([]),
+            !externalProvider && executionWorkspaceId
+              ? timePreparation("workspace_context", () =>
+                  executionWorkspacesSvc.getStoredById(agent.companyId, executionWorkspaceId),
+                )
+              : Promise.resolve(null),
+            !externalProvider && !executionWorkspaceId && projectWorkspaceId
+              ? timePreparation("workspace_context", () =>
+                  db
+                    .select({ projectId: projectWorkspaces.projectId })
+                    .from(projectWorkspaces)
+                    .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                )
+              : Promise.resolve([]),
+            loadProjectContext(taskProjectId),
+          ]);
+          const [taskWorkspaceIntentRow] = taskWorkspaceIntentRows;
+          const [selectedWorkspaceSource] =
+            !externalProvider && !boundSourceWorkspace && projectWorkspaceId
+              ? executionWorkspaceId
+                ? await timePreparation("workspace_context", () =>
+                    db
+                      .select({ projectId: projectWorkspaces.projectId })
+                      .from(projectWorkspaces)
+                      .where(and(eq(projectWorkspaces.id, projectWorkspaceId), eq(projectWorkspaces.companyId, agent.companyId))),
+                  )
+                : prefetchedWorkspaceSourceRows
+              : [];
+          const executionProjectId = externalProvider
+            ? null
+            : boundSourceWorkspace
+              ? boundSourceWorkspace.projectId
+              : taskWorkspaceIntentRow?.intent?.selection.kind === "task_directory"
+                ? null
+                : selectedWorkspaceSource?.projectId ?? (taskProjectContext?.hasWorkspace ? taskProjectId : null);
+          const workspaceProjectContext = externalProvider
+            ? null
+            : executionProjectId === taskProjectId
+              ? taskProjectContext
+              : await loadProjectContext(executionProjectId);
+          const workspacePolicyContext =
+            workspaceProjectContext ??
+            (!boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
+              ? taskProjectContext
+              : null);
+          const [parsedProjectExecutionWorkspacePolicy, retainedTrust] = await Promise.all([
+            workspacePolicyContext?.hasWorkspace
+              ? effectiveProjectWorkspacePolicy(
+                  db,
+                  agent.companyId,
+                  workspacePolicyContext.executionWorkspacePolicy,
+                  workspacePolicyContext.hasGitSource,
+                )
+              : Promise.resolve(sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy)),
+            timePreparation("trust_preset", () =>
+              resolveAndRetainRunTrustPreset(db, {
+                companyId: agent.companyId,
+                agentId: agent.id,
+                runId: run.id,
+                agent: {
+                  companyId: agent.companyId,
+                  permissions: agent.permissions,
+                },
+                project: taskProjectContext
+                  ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
+                  : null,
+                workspaceSourceProject:
+                  workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
+                    ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
+                    : null,
+                issue: issueContext
+                  ? {
+                      companyId: agent.companyId,
+                      executionPolicy: issueContext.executionPolicy,
+                    }
+                  : null,
+              }),
+            ),
+          ]);
+          return {
+            taskWorkspaceIntentRow,
+            boundSourceWorkspace,
+            selectedWorkspaceSource,
+            taskProjectContext,
+            executionProjectId,
+            workspaceProjectContext,
+            parsedProjectExecutionWorkspacePolicy,
+            retainedTrust,
+          };
+        },
+        loadEarlySshAuth: !routerHasPersistedInput && !taskEnvironmentId
+          ? () =>
+              resolveSshAuthenticationBeforeRouting({
+                agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+                lowTrustIssueEnvironmentId: null,
+                environmentsSvc,
+                instanceSettings,
+              })
+          : undefined,
+      });
+      const {
+        routineEnvContext,
+        acceptedPlanWakeRoutingDecision,
+        identity: identityContext,
+        earlySshAuth,
+      } = postCheckoutWave;
+      const {
+        taskWorkspaceIntentRow,
+        boundSourceWorkspace,
+        selectedWorkspaceSource,
+        taskProjectContext,
+        executionProjectId,
+        workspaceProjectContext,
+        parsedProjectExecutionWorkspacePolicy,
+        retainedTrust,
+      } = postCheckoutWave.workspaceAndTrust;
       if (issueContext) {
         if (taskProjectId) context.projectId = taskProjectId;
         else delete context.projectId;
       }
-      const workspaceProjectContext = externalProvider ? null : executionProjectId === taskProjectId
-        ? taskProjectContext : await loadProjectContext(executionProjectId);
-      if (acceptedPlanWakeRoutingDecision) {
-        context.forceFreshSession = true;
-        context.acceptedPlanWakeRouting = {
-          reason: "other_issue_claim_in_flight",
-          otherActiveClaimIssueId:
-            acceptedPlanWakeRoutingDecision.otherActiveClaimIssueId,
-          otherActiveClaimIdentifier:
-            acceptedPlanWakeRoutingDecision.otherActiveClaimIdentifier,
-          otherActiveClaimTitle:
-            acceptedPlanWakeRoutingDecision.otherActiveClaimTitle,
-        };
-        if (acceptedPlanWakeRoutingDecision.suppressAcceptedContinuation) {
-          clearInteractionContinuationWakeContext(context);
-          delete context.workspaceRefreshReason;
-        }
-      } else {
-        delete context.acceptedPlanWakeRouting;
-      }
-      let responsibleUserId: string | null =
-        await timePreparation("responsible_user", () => resolveResponsibleUserIdForRun({
-          run,
-          contextSnapshot: context,
-          issueContext,
-          routineEnvContext,
-        }));
-      const identityContext = await timePreparation("run_identity", () => initializeRunIdentity(db, {
-        companyId: agent.companyId,
-        runId: run.id,
-        responsibleUserId,
-        interactionId: readNonEmptyString(context.interactionId),
-        issueId,
-        messageIds:
-          (run.retryOfRunId || context.retryOfRunId) && !isFailedChatRunRetry
-            ? []
-            : queuedCommentIdsFromRunContext(context).length
-              ? queuedCommentIdsFromRunContext(context)
-              : Array.isArray(context.wakeCommentIds)
-                ? context.wakeCommentIds.filter(
-                    (id): id is string => typeof id === "string",
-                  )
-                : wakeCommentId
-                  ? [wakeCommentId]
-                  : [],
-        parentContextId:
-          run.retryOfRunId || context.retryOfRunId
-            ? null
-            : (readNonEmptyString(context.originIdentityContextId) ??
-              (run.triggerDetail === "manual" || context.parentRunId
-                ? null
-                : (issueContext?.continuationIdentityContextId ??
-                  issueContext?.originIdentityContextId))),
-        parentRunId:
-          run.retryOfRunId ??
-          readNonEmptyString(context.retryOfRunId) ??
-          readNonEmptyString(context.parentRunId),
-        cause:
-          readNonEmptyString(context.executionIdentityCause) ??
-          readNonEmptyString(context.wakeReason) ??
-          "dispatch",
-      }));
-      // Initialization has persisted the active context, including an explicit
-      // absence of identity inherited from an automatic continuation.
-      responsibleUserId = identityContext.responsibleUserId;
+      let responsibleUserId: string | null = identityContext.responsibleUserId;
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;
       if (issueId && freshRetryFallback && !externalProvider &&
@@ -3106,13 +3222,6 @@ export function heartbeatService(
           );
         issueContext = { ...issueContext, responsibleUserId };
       }
-      const workspacePolicyContext = workspaceProjectContext ?? (
-        !boundSourceWorkspace && !taskWorkspaceIntentRow?.intent && !issueContext?.projectWorkspaceId
-          ? taskProjectContext : null
-      );
-      const parsedProjectExecutionWorkspacePolicy = workspacePolicyContext?.hasWorkspace
-        ? await effectiveProjectWorkspacePolicy(db, agent.companyId, workspacePolicyContext.executionWorkspacePolicy, workspacePolicyContext.hasGitSource)
-        : sourcelessProjectWorkspacePolicy(workspacePolicyContext?.executionWorkspacePolicy);
       const projectExecutionWorkspacePolicy =
         applyDefaultIsolatedExecutionWorkspacePolicy({
           projectPolicy: gateProjectExecutionWorkspacePolicy(
@@ -3120,8 +3229,6 @@ export function heartbeatService(
             isolatedWorkspacesEnabled || Boolean(parsedProjectExecutionWorkspacePolicy?.storageProviderPluginId),
           ),
           defaultIsolatedWorkspacesEnabled,
-          // Projects without workspace configuration get a plain managed
-          // directory. The operator default cannot turn it into a worktree.
           hasProjectWorkspace: workspaceProjectContext?.hasWorkspace ?? false,
         });
       const runtimeWorkspaceSelectionEnabled = !externalProvider && (freshWorkspace?.mode === "fresh_isolated_workspace" || taskWorkspaceRuntimeSelectionEnabled({ legacyUiEnabled: isolatedWorkspacesEnabled || Boolean(projectExecutionWorkspacePolicy?.storageProviderPluginId), hasTypedSelection: Boolean(taskWorkspaceIntentRow?.intent), hasBinding: Boolean(issueContext?.executionWorkspaceId) }));
@@ -3137,57 +3244,25 @@ export function heartbeatService(
           parsedIssueExecutionWorkspaceSettings,
           runtimeWorkspaceSelectionEnabled,
         );
-      const [retainedTrust, taskSession] = await Promise.all([
-        timePreparation("trust_preset", () => resolveAndRetainRunTrustPreset(db, {
-          companyId: agent.companyId,
-          agentId: agent.id,
-          runId: run.id,
-          agent: {
-            companyId: agent.companyId,
-            permissions: agent.permissions,
-          },
-          project: taskProjectContext
-            ? { companyId: agent.companyId, executionWorkspacePolicy: taskProjectContext.executionWorkspacePolicy }
-            : null,
-          workspaceSourceProject: workspaceProjectContext && workspaceProjectContext.id !== taskProjectContext?.id
-            ? { companyId: agent.companyId, executionWorkspacePolicy: workspaceProjectContext.executionWorkspacePolicy }
-            : null,
-          issue: issueContext
-            ? {
-                companyId: agent.companyId,
-                executionPolicy: issueContext.executionPolicy,
-              }
-            : null,
-        })),
-        taskKey
-          ? getTaskSession(
-              agent.companyId,
-              agent.id,
-              agent.adapterType,
-              taskKey,
-            )
-          : Promise.resolve(null),
-      ]);
       const trustPreset = retainedTrust.trustPreset;
       if (retainedTrust.executionPolicy !== undefined) {
-        // Later launch-context writes must preserve the boundary already made
-        // durable for authorization and operation-time credential resolution.
         context.executionPolicy = retainedTrust.executionPolicy;
       }
       let config = parseObject(agent.adapterConfig);
-      const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
-      const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
       if (agent.adapterType === "paperclip_runner") {
         const homeConfig = bindHeartbeatRunnerHomeMode(config, savedRouterInput);
         if ("homeMode" in homeConfig) config = { ...config, homeMode: homeConfig.homeMode };
       }
       const persistedRouterPoolId = routerHasPersistedInput ? readNonEmptyString(parseObject(context.aiRouterSelection).poolId) : null;
-      const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
-      const sshAuthentication = routerHasPersistedInput ? null : await resolveSshAuthenticationBeforeRouting({
-        agentDefaultEnvironmentId: agent.defaultEnvironmentId,
-        lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review" ? taskEnvironmentId : null,
-        environmentsSvc, instanceSettings,
-      });
+      const sshAuthentication = routerHasPersistedInput
+        ? null
+        : !taskEnvironmentId
+          ? earlySshAuth
+          : await resolveSshAuthenticationBeforeRouting({
+              agentDefaultEnvironmentId: agent.defaultEnvironmentId,
+              lowTrustIssueEnvironmentId: trustPreset.kind === "low_trust_review" ? taskEnvironmentId : null,
+              environmentsSvc, instanceSettings,
+            });
       // A task that names its own environment left the usage-limit check
       // undecided before workspace preparation. Its account is known now.
       if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
@@ -3347,64 +3422,111 @@ export function heartbeatService(
         }));
         return { ...selection, sourceWorkspaceConfig };
       };
-      const preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
-        context,
-        prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
-          run, agent,
-          task: { issueRef, issueContext, context, taskSession },
-          policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
-          services: { issuesSvc, getPinnedSkillTestContext },
-        })),
-        persistLedgerScope,
-        selectWorkspace,
+      const adoptingLiveRunner = adoptsLiveRemoteRunner({
+        run,
+        restartRecovery: runOptions.nativeRestartRecovery,
+        leaseOwner: runOptions.nativeLeaseOwner,
       });
-      const { continuationSummary, executionContinuation: preparedContinuation, pinnedSkillTest } = preparedTaskAndEnvironment.taskContext;
+      let prefetchedWarm: WarmPrepareSpeculation | null = null;
+      const selectWorkspaceWithWarmPrefetch = async () => {
+        const selection = await selectWorkspace();
+        // Speculation itself excludes managed runtime acquisition for secret-bearing snapshots.
+        if (issueRef?.workMode !== "skill_test") {
+          const effectiveRequestedMode = selection.detachedCrossStorageReview
+            ? "isolated_workspace"
+            : requestedExecutionWorkspaceMode;
+          prefetchedWarm = prefetchHeartbeatWarmExecutionConfiguration(db, {
+            run,
+            agent,
+            issueId,
+            context,
+            responsibleUserId,
+            acceptedPlanContinuationWake,
+            taskProjectContext,
+            routineEnvContext,
+            adoptingLiveRunner,
+            sourceWorkspaceConfig: selection.sourceWorkspaceConfig,
+            aiBinding,
+            policy: {
+              trustPreset,
+              useIsolatedTaskDirectory: selection.useIsolatedTaskDirectory,
+              explicitTaskDirectory: selection.explicitTaskDirectory,
+              requestedExecutionWorkspaceMode: effectiveRequestedMode,
+            },
+            environment: selection,
+            pluginWorkerManager,
+            bindHomeMode: bindHeartbeatRunnerHomeMode,
+          });
+        }
+        return selection;
+      };
+      let preparedTaskAndEnvironment: Awaited<ReturnType<typeof executeParallelTaskAndEnvironmentPreparation<
+        Awaited<ReturnType<typeof prepareHeartbeatTaskContext>>,
+        Awaited<ReturnType<typeof persistLedgerScope>>,
+        Awaited<ReturnType<typeof selectWorkspace>>
+      >>>;
+      let workspaceSelection: Awaited<ReturnType<typeof selectWorkspace>>;
+      let executionConfiguration: Awaited<ReturnType<typeof prepareHeartbeatExecutionConfiguration>>;
+      // The launch fence evaluates adoption after the target has been realized.
+      let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
+      try {
+        preparedTaskAndEnvironment = await executeParallelTaskAndEnvironmentPreparation({
+          context,
+          prepareTaskContext: () => timePreparation("task_context", () => prepareHeartbeatTaskContext(db, {
+            run, agent,
+            task: { issueRef, issueContext, context, taskSession },
+            policy: { trustPreset, experimentalInstanceSettings, recovering: Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner) },
+            services: { issuesSvc, getPinnedSkillTestContext },
+          })),
+          persistLedgerScope,
+          selectWorkspace: selectWorkspaceWithWarmPrefetch,
+        });
+        workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
+        if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
+          const releasedAfterLocalFailure = heartbeatQueue.takePluginWorkerFailure(run.id);
+          pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
+            pluginWorkerManager, executionControl.controller.signal);
+          // Only release once; a repeat start failure takes the ordinary bounded retry.
+          if (pluginWorkerWait && releasedAfterLocalFailure) pluginWorkerWait = null;
+          if (pluginWorkerWait) return;
+        }
+        if (takeDeferredRunStart(run.id)) publishRunLifecyclePluginEvent(run);
+        if (workspaceSelection.detachedCrossStorageReview) {
+          requestedExecutionWorkspaceMode = "isolated_workspace";
+        }
+        executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
+          run, agent,
+          task: { issueId, issueLaunchConfiguration: issueContext, context, responsibleUserId, acceptedPlanContinuationWake,
+            acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest: preparedTaskAndEnvironment.taskContext.pinnedSkillTest,
+            adoptingLiveRunner,
+            liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
+              leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
+            claimedStopCleanup: async transaction => {
+              if (runOptions.nativeRestartRecovery?.kind !== "reattach_remote_runner") return false;
+              const [current] = await transaction.select().from(heartbeatRuns)
+                .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
+              return !!current && await readClaimedNativeStopRecovery(transaction, current, runOptions.nativeLeaseOwner);
+            },
+            protectedRecovery: runOptions.nativeLeaseOwner !== undefined },
+          config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
+          policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
+            explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
+          environment: workspaceSelection,
+          services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
+          onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
+          onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
+          onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
+          onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
+          prefetchedWarm,
+        }));
+      } finally {
+        await (prefetchedWarm as WarmPrepareSpeculation | null)?.dispose();
+      }
+      const { continuationSummary, executionContinuation: preparedContinuation } = preparedTaskAndEnvironment.taskContext;
       let executionContinuation = preparedContinuation;
       let { paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = preparedTaskAndEnvironment.taskContext;
       const providerExcerpts = preparedTaskAndEnvironment.taskContext.refreshProviderExcerpts.sources;
       const runLedgerScope = preparedTaskAndEnvironment.ledgerScope;
-      let workspaceSelection = preparedTaskAndEnvironment.workspaceSelection;
-      // Fork: plugin-worker readiness gate and deferred run-start event, after upstream's parallel preparation.
-      if (crossProcessWorkEnabled() && !runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery && !runOptions.portablePreparationLeaseId) {
-        const releasedAfterLocalFailure = heartbeatQueue.takePluginWorkerFailure(run.id);
-        pluginWorkerWait = await prepareEnvironmentPluginWorker(db, workspaceSelection.selectedEnvironmentForConfig,
-          pluginWorkerManager, executionControl.controller.signal);
-        // This process already gave the run back once after its worker failed
-        // to start. Continue instead, so the run meets the ordinary unavailable
-        // worker failure and its bounded retry rather than another release.
-        if (pluginWorkerWait && releasedAfterLocalFailure) pluginWorkerWait = null;
-        if (pluginWorkerWait) return;
-      }
-      if (takeDeferredRunStart(run.id)) publishRunLifecyclePluginEvent(run);
-      if (workspaceSelection.detachedCrossStorageReview) {
-        requestedExecutionWorkspaceMode = "isolated_workspace";
-      }
-      // Realized below, before dispatch. The fence reads it to tell a reattach claim whose box restarted.
-      let fenceExecutionTarget: AdapterExecutionTarget | null | undefined;
-      const executionConfiguration = await timePreparation("execution_configuration", () => prepareHeartbeatExecutionConfiguration(db, {
-        run, agent,
-        task: { issueId, issueLaunchConfiguration: issueContext,
-          context, responsibleUserId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision, taskProjectContext, routineEnvContext, pinnedSkillTest,
-          adoptingLiveRunner: adoptsLiveRemoteRunner({ run, restartRecovery: runOptions.nativeRestartRecovery, leaseOwner: runOptions.nativeLeaseOwner }),
-          liveRunnerAdoption: () => adoptsLiveRunner({ run, restartRecovery: runOptions.nativeRestartRecovery,
-            leaseOwner: runOptions.nativeLeaseOwner, executionTarget: fenceExecutionTarget }),
-          claimedStopCleanup: async transaction => {
-            if (runOptions.nativeRestartRecovery?.kind !== "reattach_remote_runner") return false;
-            const [current] = await transaction.select().from(heartbeatRuns)
-              .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId)));
-            return !!current && await readClaimedNativeStopRecovery(transaction, current, runOptions.nativeLeaseOwner);
-          },
-          protectedRecovery: runOptions.nativeLeaseOwner !== undefined },
-        config: { sourceWorkspaceConfig: workspaceSelection.sourceWorkspaceConfig, aiBinding },
-        policy: { trustPreset, useIsolatedTaskDirectory: workspaceSelection.useIsolatedTaskDirectory,
-          explicitTaskDirectory: workspaceSelection.explicitTaskDirectory, requestedExecutionWorkspaceMode },
-        environment: workspaceSelection,
-        services: { secretsSvc, companySkills, appendRunEvent, finalizeAiConnectionBusyDeferral, pluginWorkerManager },
-        onFailureSecretsResolved: (readSecrets) => { readFailureReportSecrets = () => [...readSecrets(), ...identityRedactor.values, ...identityRedactor.protectedValues]; },
-        onManagedAiRuntimeAcquired: (runtime) => { managedAiRuntime = runtime; },
-        onCloudTrialRuntimeCleanup: (cleanup) => { cloudTrialRuntimeCleanup = cleanup; },
-        onIdentityRedactorPrepared: (redactor) => { identityRedactor = redactor; },
-      }));
       if (!executionConfiguration.prepared) return;
       // Ours: the task's text was masked before this run's environment resolved. Register the values it resolved to
       // (as runtime-execution.ts does again before dispatch) and mask the provider-bound context and the wake copies
