@@ -6,7 +6,7 @@ import { projectGitAuthorizationService } from "../../../services/project-git-au
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
-import { savedReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
+import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -613,7 +613,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (activePauseHold) return "pause_hold";
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
       if (!task) return "task_missing";
-      return await savedReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
+      return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
     },
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
