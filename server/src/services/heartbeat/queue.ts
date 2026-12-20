@@ -440,6 +440,10 @@ const touchDeferredWakeupStatement = preparedStatement<any, Db>((db) =>
     .prepare("heartbeat_touch_deferred_wakeup"),
 );
 
+// Stop can return a receipt with its original pause trigger intact. The text
+// still belongs to its author, but the receipt can no longer start a run.
+const resumableReceipt = sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`;
+
 const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
   db
     .select({ wake: agentWakeupRequests })
@@ -457,6 +461,7 @@ const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`,
       isNull(agentWakeupRequests.runId),
+      resumableReceipt,
       sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' in ('pause_lifted', 'reconciler_backstop')`,
       sql`(${agentWakeupRequests.payload}->'executionWait'->>'reason' in ('company.inactive', 'agent.not_invokable', 'wake_lost') or coalesce(${agentWakeupRequests.payload}->'executionWait'->'savedAtPauseStop' = 'true'::jsonb, false))`,
       sql`${agentWakeupRequests.requestedByActorType} = 'user'`,
@@ -3154,6 +3159,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             .where(and(scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
               scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
               sql`${agentWakeupRequests.status} = 'deferred_issue_execution'`, isNull(agentWakeupRequests.runId),
+              resumableReceipt,
               // Only messages the pause path saved (never a chat-inbound receipt,
               // which resumes through its own live authorization), and only pauses
               // this query can see lifted. A refusal by any other gate rewrites the
@@ -5153,6 +5159,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
               eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+              // Stop can win after selection. Recheck under the task lock;
+              // an explicit Interrupt has its own persisted actor check below.
+              opts.queuedCommentInterruptId === executionWaitRequestId ? undefined : resumableReceipt,
               // A user message can join a queue originally created by a
               // system wake. Admission validates the saved user comment or board click.
               (opts.queuedCommentInterruptId ?? opts.queuedCommentRequestId) === executionWaitRequestId
