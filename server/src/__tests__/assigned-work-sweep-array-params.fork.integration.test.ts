@@ -148,7 +148,17 @@ describePostgres("assigned-work sweep array parameters", () => {
       issueId: ids[0]!,
       kind: "ask_user_questions",
       status: "pending",
-      payload: { questions: [{ id: "q1", title: "Proceed?", prompt: "Approve the next step" }] },
+      title: "Proceed?",
+      payload: {
+        version: 1,
+        questions: [{
+          id: "q1",
+          prompt: "Approve the next step",
+          selectionMode: "single",
+          required: true,
+          options: [{ id: "yes", label: "Yes" }],
+        }],
+      },
     });
     const approvalId = randomUUID();
     await db.insert(approvals).values({
