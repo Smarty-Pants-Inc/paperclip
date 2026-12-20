@@ -23,7 +23,7 @@ describe("automatic continuation refusal relay", () => {
   beforeEach(() => { closeProcessRunAdmission(); });
   afterEach(() => { resetProcessRunAdmissionForTests(); });
 
-  async function seed(options: { parent?: boolean; admit?: boolean } = {}) {
+  async function seed(options: { parent?: boolean; admit?: boolean; neverStarted?: boolean } = {}) {
     const db = ctx.db;
     const { companyId, actor, userId } = await seedCompanyWithBoardAccess(db, "Refusal relay");
     await db.insert(authUsers).values({ id: userId, name: "Reviewer", email: `${userId}@example.invalid`,
@@ -45,7 +45,7 @@ describe("automatic continuation refusal relay", () => {
       status: "in_progress", assigneeAgentId: parentAgentId, responsibleUserId: userId });
     await db.insert(issues).values({ id: childId, parentId, companyId, title: raw, description: raw, identifier,
       status: "in_progress", assigneeAgentId: childAgentId, responsibleUserId: userId, createdAt: at, updatedAt: at });
-    await db.insert(heartbeatRuns).values({ companyId, agentId: childAgentId, issueId: childId,
+    if (!options.neverStarted) await db.insert(heartbeatRuns).values({ companyId, agentId: childAgentId, issueId: childId,
       invocationSource: "on_demand", status: "failed", error: raw, errorCode: "controller_lease_lost", livenessState: "failed",
       startedAt: at, finishedAt: at, contextSnapshot: { issueId: childId, taskId: childId }, createdAt: at });
     await db.insert(issueComments).values({ companyId, issueId: childId, authorType: "agent", authorAgentId: childAgentId,
@@ -131,6 +131,7 @@ describe("automatic continuation refusal relay", () => {
     await f.priorAttempts(CONTINUATION_CAP - 1, 20 * 60_000);
     expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
     expect(await f.check(new Date(Date.now() + 3 * 60_000))).toMatchObject({ outcome: "deferred_cap" });
+    expect(await f.holds()).toEqual([]);
     expect(await f.comments()).toHaveLength(1);
     expect(await f.parentWakes()).toHaveLength(1);
     expect(await f.check(new Date(Date.now() + 2 * HOUR))).toMatchObject({ outcome: "enqueue_refused" });
@@ -167,6 +168,37 @@ describe("automatic continuation refusal relay", () => {
     await ctx.db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, f.childId));
     await f.check(new Date(Date.now() + 10 * 60_000));
     expect(await f.holds()).toEqual([]);
+  });
+
+  it.each([
+    ["done", { status: "done" }],
+    ["cancelled", { status: "cancelled" }],
+    ["without an agent", { assigneeAgentId: null }],
+  ] as const)("hands exhaustion to the board once when the parent is %s", async (_name, change) => {
+    const f = await seed({ parent: true });
+    await ctx.db.update(issues).set(change).where(eq(issues.id, f.parentId!));
+    await f.priorAttempts(CONTINUATION_CAP - 1, 20 * 60_000);
+    expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    expect(await f.comments()).toEqual([]);
+    expect(await f.parentWakes()).toEqual([]);
+    expect(await f.holds()).toMatchObject([{ ownerType: "board", kind: "stranded_assigned_issue" }]);
+    expect(await ctx.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.childId)))
+      .toEqual([{ status: "blocked" }]);
+  });
+
+  it.each([false, true])("relays after the sweep restores a block with no hold (never started: %s)", async neverStarted => {
+    const f = await seed({ parent: true, neverStarted });
+    await ctx.db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date(Date.now() - HOUR) })
+      .where(eq(issues.id, f.childId));
+    expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
+    expect(await f.comments()).toEqual([]);
+    expect(await f.check(new Date(Date.now() + 5 * 60_000))).toMatchObject({ outcome: "enqueue_refused" });
+    expect(await ctx.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.childId)))
+      .toEqual([{ status: "blocked" }]);
+    expect(await f.holds()).toEqual([]);
+    expect(await f.comments()).toHaveLength(1);
+    expect(await f.parentWakes()).toHaveLength(1);
   });
 
   it("does not count admitted runs as a band of refusals", async () => {

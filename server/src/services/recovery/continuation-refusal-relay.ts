@@ -7,12 +7,17 @@ import { enqueueWake } from "../native-runtime/status-decision-committer.js";
 import { CONTINUATION_CAP, CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, type AssignedWorkFacts } from "./assigned-work-invariant.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK } from "./task-automatic-attempts.js";
 
-type Task = Pick<typeof issues.$inferSelect, "companyId" | "id" | "assigneeAgentId" | "status" | "statusVersion" | "createdAt">;
+type Task = Pick<typeof issues.$inferSelect, "companyId" | "id" | "assigneeAgentId" | "status" | "statusVersion"
+  | "createdAt" | "blockedTransitionAt" | "updatedAt">;
 
 /** A refusal belongs to the run that needed a successor, not to the hourly
  * allowance shared with starts, backoffs and other kinds of retry. */
 export function refusalEpisode(issue: Task, source: AssignedWorkFacts["latestRun"]) {
-  return `${issue.assigneeAgentId}:${source?.id ?? `unstarted:${issue.statusVersion}`}`;
+  // With no source run the sweep's own lift and revert change the version
+  // twice. The original block time, unlike the version, survives both writes.
+  const unstarted = issue.status === "blocked" ? `blocked:${(issue.blockedTransitionAt ?? issue.updatedAt).toISOString()}`
+    : `unstarted:${issue.statusVersion}`;
+  return `${issue.assigneeAgentId}:${source?.id ?? unstarted}`;
 }
 
 /** The caller holds the task lock. The comment and its durable wake, or the
@@ -53,7 +58,11 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   )).limit(1);
   if (pending) return;
 
-  if (current.parentId) {
+  // Decide the recipient before writing. A null result from the writer can
+  // mean this parent already received the episode, not that the board is next.
+  const [recipient] = current.parentId ? await tx.select({ agentId: issues.assigneeAgentId, status: issues.status })
+    .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update") : [];
+  if (recipient?.agentId && recipient.status !== "done" && recipient.status !== "cancelled") {
     const relay = await issueService(tx).addStopRelayCommentIfNeeded(current, tx, { episode, band, attempt });
     if (!relay?.parent.assigneeAgentId) return;
     const { parent, comment, relayKey } = relay;

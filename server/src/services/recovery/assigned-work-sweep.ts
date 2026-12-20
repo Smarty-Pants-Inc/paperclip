@@ -1392,7 +1392,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   /** Put back a block lifted for a continuation that admission refused, when
    * nothing changed the task since: same status version, nothing pending. */
   async function revertRestoredBlock(issue: IssueRow, claimed: Claimed) {
-    await db.transaction(async tx => {
+    const reverted = await db.transaction(async tx => {
       const [current] = await tx.select(issueColumns).from(issues)
         .where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id))).for("update");
       if (!current || current.status !== claimed.restoredTo || current.statusVersion !== claimed.restoredStatusVersion) return;
@@ -1408,12 +1408,13 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       // blockedTransitionAt was null so the 7-day stale window never resets), its
       // updatedAt, its declared unblock action, that its owner was told, and any
       // continuedBySweep recovery hold resolved for the refused claim.
-      await tx.update(issues).set({
+      const [restored] = await tx.update(issues).set({
         blockedTransitionAt: claimed.blockedTransitionAt ?? claimed.originalUpdatedAt,
         updatedAt: claimed.originalUpdatedAt,
         unblockDescriptor: claimed.unblockDescriptor,
         blockedOwnerNotifiedAt: claimed.blockedOwnerNotifiedAt,
-      }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
+      }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)))
+        .returning({ statusVersion: issues.statusVersion });
       if (claimed.resolvedHold) {
         const hold = claimed.resolvedHold;
         await tx.update(issueRecoveryActions).set({
@@ -1436,7 +1437,11 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           eq(issueRecoveryActions.resolutionNote, STRANDED_TRANSIENT_CONTINUED_OUTCOME),
         ));
       }
+      return restored;
     });
+    // The sweep can put back a block with no hold to notify anyone. Only our
+    // own committed revert advances the version used to check this refusal.
+    if (reverted) claimed.issue.statusVersion = reverted.statusVersion;
   }
 
   /** The claim's activity entry says what happened only once the wake was
