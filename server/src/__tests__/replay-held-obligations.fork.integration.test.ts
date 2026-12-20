@@ -1020,7 +1020,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   // two queued messages; final Discard needs one; Stop targets the new run.
   type Event = "operator" | "pending" | "repair" | "deliver" | "opening" | "board opening" | "child" | "late peer" |
     "discard" | "discard opening" | "discard rider" | "reorder" | "block" | "peer reopen" | "person" | "continue" | "stop" |
-    "aged sweep" | "sweep admission";
+    "aged sweep" | "sweep admission" | "discard all";
   function* crossings(prefix: Event[] = []): Generator<{ order: string; steps: Event[] }> {
     const last = prefix.at(-1);
     const next: Event[] = [];
@@ -1037,9 +1037,11 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     if (last === "block" && prefix.includes("repair")) next.push("person");
     if (last === "person") next.push("continue");
     if (last === "continue") next.push("stop");
-    if (last === "peer reopen" || last === "discard") next.push("aged sweep", "sweep admission");
+    if (last === "peer reopen") next.push("discard all");
+    if (last === "peer reopen" || last === "discard" || last === "discard all") next.push("aged sweep", "sweep admission");
     if (!next.length || last && ["child", "late peer", "discard", "reorder", "peer reopen", "continue"].includes(last)) {
-      yield { order: prefix.join("/"), steps: prefix };
+      yield { order: prefix.map(s => s.replace("operator", "op").replace("deliver", "run").replace("peer reopen", "reopen")
+        .replace("aged sweep", "age").replace("sweep admission", "admit").replace("discard all", "empty")).join("/"), steps: prefix };
     }
     for (const step of next) yield* crossings([...prefix, step]);
   }
@@ -1104,6 +1106,20 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           await deliverReconciledExecutions(h.db, f.heartbeat.wakeup);
           if (!steps.includes("deliver")) expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
           blocked = false;
+        } else if (step === "discard all") {
+          // Removing the last passive message is not permission to work.
+          if (steps.includes("deliver")) {
+            await drain(f);
+            closeProcessRunAdmission();
+          }
+          for (const _ of ids) {
+            const { body } = await api.get(`${path}/queued-comments`).expect(200);
+            expect(body.state).toBe("deferred");
+            const id = body.entries[0].comment.id;
+            await api.delete(`${path}/queued-comments/${id}`).send({ queueId: body.queueId, revision: body.revision }).expect(200);
+            discarded.push(id);
+          }
+          expect(new Set(discarded)).toEqual(new Set(ids));
         } else if (step === "aged sweep" || step === "sweep admission") {
           if (steps.includes("deliver")) {
             await drain(f);
