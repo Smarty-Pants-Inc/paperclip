@@ -140,12 +140,15 @@ if (!support.supported) console.warn(`Primary agent database tests unavailable: 
     expect((await memberships.listForUser(c, "user-a", actor(c))).agentMemberships[a.id]).toBe("joined");
     await memberships.updateAgent({ companyId: c, userId: "user-a", agentId: a.id, starred: true, actor: actor(c) });
     const b = await create(c, "Alex");
-    await request(app(actor(c))).put(url(c)).send({ primaryAgentId: b.id }).expect(200);
+    await assignAsAdmin(c, "user-a", b.id).expect(200);
     expect((await memberships.listForUser(c, "user-a", actor(c))).starredAgentIds).toContain(a.id);
   });
 
   it("allows viewers to choose their own primary without granting company write permissions", async () => {
-    const c = await company(); const a = await create(c, "Maia");
+    const c = await company(); const a = await create(c, "Maia", "user-a");
+    // Clear the automatic selection so the viewer makes a first choice, not a replacement.
+    await db.update(userCompanyPreferences).set({ primaryAgentId: null })
+      .where(and(eq(userCompanyPreferences.companyId, c), eq(userCompanyPreferences.userId, "user-a")));
     await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(eq(companyMemberships.companyId, c), eq(companyMemberships.principalId, "user-a")));
     const viewer = { ...actor(c), memberships: [{ companyId: c, membershipRole: "viewer" as const, status: "active" as const }] };
     await request(app(viewer)).put(url(c)).send({ primaryAgentId: a.id }).expect(200);
