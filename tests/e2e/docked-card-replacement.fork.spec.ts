@@ -56,20 +56,28 @@ for (const legacy of [true, false]) test.describe(legacy ? "Legacy" : "Refresh",
     expect(await page.evaluate(() => (window as unknown as { folds: string[] }).folds)).toEqual([]);
   });
 
-  test("reopening a dismissed request near the bottom leaves its actions available", async ({ page, request }) => {
-    const { card, scroller, distance, afterLayout } = await openTask(page, request, legacy, ["First question"]);
-    await card.getByRole("button", { name: "Dismiss First question" }).click();
+  for (const indicator of [false, true]) test(indicator
+    ? "opening the remaining pending input near the bottom leaves its actions available"
+    : "reopening a dismissed request near the bottom leaves its actions available", async ({ page, request }) => {
+    const titles = indicator ? ["First question", "Other question"] : ["First question"];
+    const { card, scroller, distance, afterLayout } = await openTask(page, request, legacy, titles);
+    const dismissed = await card.getAttribute("aria-label");
+    await card.getByRole("button", { name: `Dismiss ${dismissed}` }).click();
     await expect(card).toHaveCount(0);
-    const reopen = page.getByRole("button", { name: "Open request: First question" });
+    const reopen = indicator
+      ? page.getByTestId("task-chat-pending-input-indicator").filter({ hasText: "1 pending input" })
+      : page.getByRole("button", { name: "Open request: First question" });
     await expect(reopen).toBeInViewport();
     await expect.poll(distance).toBeLessThan(1);
     await scroller.hover({ position: { x: 50, y: 60 } });
     await page.mouse.wheel(0, -40);
     await expect.poll(distance).toBeCloseTo(40, 0);
     await expect(page.getByRole("button", { name: "Scroll to latest" })).toBeVisible();
+    if (indicator) await reopen.click();
     // Activate the already visible row without Playwright scrolling it to the center.
-    await reopen.evaluate(button => (button as HTMLButtonElement).click());
+    else await reopen.evaluate(button => (button as HTMLButtonElement).click());
     await expect(card).toBeVisible();
+    if (indicator) await expect(card).not.toHaveAttribute("aria-label", dismissed!);
     await afterLayout();
     await expect(card.getByRole("button", { name: "Approve", exact: true })).toBeInViewport();
     await expect.poll(distance).toBeLessThan(1);

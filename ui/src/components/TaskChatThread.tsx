@@ -5647,6 +5647,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       setSelectedPendingKey(pendingReminderInputs[0]?.key ?? null);
     }
     setTakeoverMode("open");
+    setOpenRequests(count => count + 1);
   }, [pendingReminderInputs, selectedPendingInput]);
   const showNextPendingInput = useCallback(() => {
     if (pendingReminderInputs.length < 2) return;
