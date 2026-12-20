@@ -149,6 +149,7 @@ import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
 import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { measureNativeCloseWait } from "./native-close-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
@@ -21182,13 +21183,13 @@ export function remoteProviderStateUnreadable(readFailure: unknown): Error {
  * Any other failure, and the last transient one, is thrown unchanged.
  */
 export async function retryTransientRemoteCheckpointRead<T>(
-  read: () => Promise<T>,
+  read: (attempt: number) => Promise<T>,
   onRetry: (attempt: number, attempts: number) => Promise<void> | void,
   retryDelayMs = REMOTE_CHECKPOINT_CAPTURE_RETRY_MS,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await read();
+      return await read(attempt);
     } catch (error) {
       if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error)) throw error;
       await onRetry(attempt, REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS);
@@ -24047,6 +24048,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
+        onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         onCredentialsUpdated: event => owner.credentialsUpdated(event),
         controlPlaneRegistration: async (authority, identity, signal) => {
@@ -26073,7 +26075,7 @@ async function createRunnerdBackendWithinSessionClaim(
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
               let handedOver = false;
-              const captureSettledState = async () => {
+              const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
@@ -26108,7 +26110,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     await removeNativeHarnessBackup(handover.staging.root);
                     delete handover.staging;
                   }
-                  await syncRemoteRunnerDirectoryOut({
+                  await measureNativeCloseWait("warm_close.checkpoint.sync_out", {
+                    directory: directory.name, location: directory.location, attempt,
+                  }, () => syncRemoteRunnerDirectoryOut({
                     // Boat maps every regular file to 0700. Preserve the original modes until we
                     // know whether this private transfer must match the suspended source.
                     onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
@@ -26126,7 +26130,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     // The live and copied journal comparisons below still fence the save.
                     providerSnapshot: warm?.custody === false && input.execution.provider.kind === "pi_rpc"
                       && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat",
-                  });
+                  }));
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
@@ -26786,6 +26790,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
+        onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         // Remote launchers record their own stage and launch spans.
         onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
           recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local"),
