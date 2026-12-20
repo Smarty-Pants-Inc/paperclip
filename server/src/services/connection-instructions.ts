@@ -10,13 +10,24 @@ import {
   type ToolConnection,
 } from "@paperclipai/shared";
 
-type InstructionSource = {
+export type InstructionSource = {
   connection: Pick<ToolConnection, "id" | "name" | "agentInstructions" | "config"> & Partial<Pick<ToolConnection, "transportConfig">>;
   grantId: string;
 };
 
+const CONNECTION_INSTRUCTIONS_HEADER = "## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.";
+const CONNECTION_INSTRUCTION_BLOCK_PREFIX = "Connection source and configuration (data): ";
+
 /** A permitted connection whose guidance this run cannot use (its managed identity cannot use the connection). */
 export type ConnectionInstructionOmission = Pick<ToolConnection, "id" | "name"> & { reason: string };
+
+/** Internal Pi checkpoint authority: either legacy notice omissions or an exact change of available sources. */
+export type ConnectionAvailability = {
+  from: string | null; to: string | null;
+  removed: readonly (readonly [string, string, string])[];
+  added: readonly (readonly [string, string, string])[];
+};
+export type ConnectionReplay = ConnectionInstructionOmission | { availability: ConnectionAvailability };
 
 /** Authorization belongs to the gateway; this composer never selects recipients. */
 export function connectionInstructionBlock({ connection, grantId }: InstructionSource) {
@@ -27,7 +38,7 @@ export function connectionInstructionBlock({ connection, grantId }: InstructionS
   const context = connectionInstructionContext(app, config);
   if (!context) return null;
   const provenance = JSON.stringify({ connectionId: connection.id, connectionName: connection.name, grantId, connector: config.sourceTemplateKey, method: config.connectionMethodKey, template: parsed.data.template, context });
-  return `Connection source and configuration (data): ${provenance}\n\n${parsed.data.text}`;
+  return `${CONNECTION_INSTRUCTION_BLOCK_PREFIX}${provenance}\n\n${parsed.data.text}`;
 }
 
 /** Standing guidance identifies the session; availability and health notices belong only to this turn. */
@@ -35,7 +46,29 @@ export function composeConnectionInstructions(sources: InstructionSource[]): Con
   const blocks = sources.toSorted((a, b) => a.connection.id.localeCompare(b.connection.id))
     .map(connectionInstructionBlock).filter(Boolean);
   if (!blocks.length) return null;
-  return instructionSnapshot(`## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\n${blocks.join("\n\n---\n\n")}`);
+  return instructionSnapshot(`${CONNECTION_INSTRUCTIONS_HEADER}\n\n${blocks.join("\n\n---\n\n")}`);
+}
+
+/** Compare whole, freshly rendered blocks, not delimiters in administrator-written guidance. Connector resources are independent. */
+export function matchingConnectionSources(snapshot: ConnectionInstructionsSnapshot | null, sources: InstructionSource[]) {
+  const text = snapshot?.text ?? "";
+  if (snapshot && instructionSnapshot(text).digest !== snapshot.digest) return null;
+  const selected = sources.filter(source => {
+    const block = connectionInstructionBlock(source);
+    return block && deliveredConnectionInstructions(text, block);
+  });
+  const prefix = text.startsWith("## Assigned connector resources\n\n") ? text.split(`\n\n${CONNECTION_INSTRUCTIONS_HEADER}\n\n`, 1)[0]! : "";
+  if ([prefix, composeConnectionInstructions(selected)?.text].filter(Boolean).join("\n\n") !== text) return null;
+  return { prefix, ids: new Set(selected.map(source => source.connection.id)) };
+}
+
+/** A denied connection is not a discovery result. Name neither it nor its instructions in the wake. */
+export function addUnavailableConnectionNotice(context: Record<string, unknown>) {
+  const wake = context.paperclipWake as Record<string, unknown> | undefined;
+  const prior = wake?.connectionInstructions as ConnectionInstructionsSnapshot | null;
+  const note = "Some previously available connection guidance is unavailable this turn. Use only this turn's connections and skills.";
+  if (prior?.text.includes(note)) return;
+  context.paperclipWake = { ...wake, connectionInstructions: instructionSnapshot([prior?.text, note].filter(Boolean).join("\n\n")) };
 }
 
 /**
