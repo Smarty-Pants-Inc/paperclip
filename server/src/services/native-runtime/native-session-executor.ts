@@ -22636,7 +22636,7 @@ export function createRemoteRunnerProcessLauncher(input: {
         verificationRequested = false;
         try {
           const budget = input.target.transport === "ssh" ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS;
-          observed = await readRemoteRunnerRecoveryProbe({
+          const probe = readRemoteRunnerRecoveryProbe({
             runner,
             stage: "process_verification",
             deadline: Math.min(Date.now() + budget, grace?.deadline ?? Infinity),
@@ -22659,6 +22659,19 @@ export function createRemoteRunnerProcessLauncher(input: {
               bypassSession: true,
             },
           });
+          if (grace) {
+            // The sandbox can still be looking up the command after timeoutMs. Bound our
+            // wait independently. The read-only probe cannot retry past the same deadline.
+            const { deadline, error } = grace;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              observed = await Promise.race([probe, new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(error), deadline - Date.now());
+              })]);
+            } finally {
+              clearTimeout(timer);
+            }
+          } else observed = await probe;
         } catch (error) {
           const now = Date.now();
           supervisionUnknownSince ??= now;
