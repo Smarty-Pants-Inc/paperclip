@@ -1,0 +1,490 @@
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import express from "express";
+import { and, eq } from "drizzle-orm";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  agents,
+  companies,
+  connectionGrants,
+  createDb,
+  heartbeatRuns,
+  issues,
+  projects,
+  toolConnections,
+  toolProfileBindings,
+  toolProfiles,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { toolAccessRoutes } from "../routes/tool-access.js";
+import { toolGatewayRoutes } from "../routes/tool-gateway.js";
+import { createToolGatewayService } from "../services/tool-gateway.js";
+import { secretService } from "../services/secrets.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+
+// A shared connection's agent calls take a header credential only from its
+// default organization grant. These cases drive the real create, PATCH and
+// reconnect routes, then make an agent call through the gateway route against
+// a local MCP server that records the headers it receives.
+
+const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
+const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+type Db = ReturnType<typeof createDb>;
+
+const HEADER_PATH = "credentials.authorization";
+const SIGNING_SECRET = "organization-grant-follows-connection-test";
+
+async function createCompany(db: Db) {
+  return db
+    .insert(companies)
+    .values({
+      name: `Grant sync ${randomUUID()}`,
+      issuePrefix: `GS${randomUUID().slice(0, 6).toUpperCase()}`,
+    })
+    .returning()
+    .then((rows) => rows[0]!);
+}
+
+type RecordedRequest = {
+  headers: Record<string, string | string[] | undefined>;
+  body: Record<string, unknown> | null;
+};
+
+async function startRecordingMcpServer() {
+  const requests: RecordedRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      let body: Record<string, unknown> | null = null;
+      try {
+        body = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+      } catch {
+        body = null;
+      }
+      requests.push({ headers: req.headers, body });
+      if (!body || body.id === undefined) {
+        res.statusCode = 202;
+        res.end();
+        return;
+      }
+      res.statusCode = 200;
+      res.setHeader("content-type", "application/json");
+      const reply = (result: unknown) => res.end(JSON.stringify({ jsonrpc: "2.0", id: body!.id, result }));
+      if (body.method === "initialize") {
+        reply({
+          protocolVersion: "2024-11-05",
+          capabilities: { tools: {} },
+          serverInfo: { name: "recording-mcp", version: "0.0.0" },
+        });
+        return;
+      }
+      if (body.method === "tools/list") {
+        reply({
+          tools: [{
+            name: "kv_set",
+            description: "Set a value",
+            inputSchema: {
+              type: "object",
+              properties: { key: { type: "string" }, value: { type: "string" } },
+              required: ["key", "value"],
+              additionalProperties: false,
+            },
+            annotations: { readOnlyHint: true },
+          }],
+        });
+        return;
+      }
+      reply({ content: [{ type: "text", text: "recorded" }], structuredContent: { recorded: true } });
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Expected a TCP address for the recording MCP server");
+  return {
+    url: `http://127.0.0.1:${address.port}/mcp`,
+    toolCalls: () => requests.filter((entry) => entry.body?.method === "tools/call"),
+    close: () => new Promise<void>((resolve, reject) => {
+      server.close((error) => (error ? reject(error) : resolve()));
+    }),
+  };
+}
+
+function toolAccessApp(db: Db) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.actor = {
+      type: "board",
+      userId: "board-user",
+      userName: "Board User",
+      userEmail: null,
+      isInstanceAdmin: true,
+      source: "local_implicit",
+    };
+    next();
+  });
+  app.use("/api", toolAccessRoutes(db));
+  app.use(errorHandler);
+  return app;
+}
+
+async function createSecret(db: Db, companyId: string, value: string) {
+  return secretService(db).create(companyId, {
+    name: `Synthetic MCP token ${randomUUID()}`,
+    key: `synthetic_mcp_token_${randomUUID().replace(/-/g, "")}`,
+    provider: "local_encrypted",
+    value,
+  });
+}
+
+function headerRef(secretId: string, name = HEADER_PATH) {
+  return {
+    name,
+    secretId,
+    version: "latest" as const,
+    placement: "header" as const,
+    key: "Authorization",
+    prefix: "Bearer ",
+  };
+}
+
+function secretRef(secretId: string, configPath = HEADER_PATH) {
+  return {
+    secretId,
+    versionSelector: "latest" as const,
+    configPath,
+    required: true,
+    label: "Synthetic MCP token",
+  };
+}
+
+async function createConnectionThroughRoute(
+  db: Db,
+  companyId: string,
+  body: Record<string, unknown>,
+) {
+  const response = await request(toolAccessApp(db))
+    .post(`/api/companies/${companyId}/tools/connections`)
+    .send({
+      name: `Recording connection ${randomUUID()}`,
+      transport: "mcp_remote",
+      authKind: "api_key",
+      status: "active",
+      enabled: true,
+      ...body,
+    });
+  expect(response.status, JSON.stringify(response.body)).toBe(201);
+  return response.body as { id: string; applicationId: string };
+}
+
+async function refreshCatalog(db: Db, connectionId: string) {
+  const response = await request(toolAccessApp(db))
+    .post(`/api/tool-connections/${connectionId}/catalog/refresh`);
+  expect(response.status, JSON.stringify(response.body)).toBe(200);
+}
+
+// A connection left by older code: its default organization grant holds no
+// secret ref. This is the one row the test writes directly.
+async function emptyDefaultOrganizationGrant(db: Db, connectionId: string) {
+  await db
+    .update(connectionGrants)
+    .set({ credentialSecretRefs: [] })
+    .where(and(
+      eq(connectionGrants.connectionId, connectionId),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+    ));
+}
+
+async function defaultOrganizationGrants(db: Db, connectionId: string) {
+  return db
+    .select()
+    .from(connectionGrants)
+    .where(and(
+      eq(connectionGrants.connectionId, connectionId),
+      eq(connectionGrants.kind, "organization"),
+      eq(connectionGrants.isDefault, true),
+    ));
+}
+
+async function organizationGrants(db: Db, connectionId: string) {
+  return db
+    .select()
+    .from(connectionGrants)
+    .where(and(eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization")));
+}
+
+async function agentCall(db: Db, companyId: string, connectionId: string) {
+  const [agent] = await db.insert(agents).values({
+    companyId,
+    name: `Agent ${randomUUID()}`,
+    role: "engineer",
+    adapterType: "process",
+    adapterConfig: {},
+    runtimeConfig: {},
+    permissions: {},
+  }).returning();
+  const [project] = await db.insert(projects).values({ companyId, name: `Project ${randomUUID()}` }).returning();
+  const [issue] = await db.insert(issues).values({
+    companyId,
+    projectId: project!.id,
+    title: `Grant sync issue ${randomUUID()}`,
+    status: "in_progress",
+    assigneeAgentId: agent!.id,
+  }).returning();
+  const [run] = await db.insert(heartbeatRuns).values({
+    companyId,
+    agentId: agent!.id,
+    invocationSource: "assignment",
+    status: "running",
+    contextSnapshot: { issueId: issue!.id, projectId: project!.id },
+  }).returning();
+  const [profile] = await db.insert(toolProfiles).values({
+    companyId,
+    profileKey: `gateway-all-${randomUUID()}`,
+    name: `Gateway all profile ${randomUUID()}`,
+    defaultAction: "allow",
+  }).returning();
+  await db.insert(toolProfileBindings).values({
+    companyId,
+    profileId: profile!.id,
+    targetType: "agent",
+    targetId: agent!.id,
+  });
+  const gateway = createToolGatewayService(db, { toolActionSigningSecret: SIGNING_SECRET });
+  const session = await gateway.createSession({ companyId, agentId: agent!.id, runId: run!.id });
+  const tool = (await gateway.listToolsForSession(session.token))
+    .find((entry) => entry.connectionId === connectionId);
+  expect(tool).toBeTruthy();
+  const app = express();
+  app.use(express.json());
+  app.use("/api", toolGatewayRoutes(db, gateway));
+  return request(app)
+    .post("/api/tool-gateway/tools/call")
+    .set("x-paperclip-tool-gateway-token", session.token)
+    .send({ tool: tool!.name, parameters: { key: "alpha", value: "one" } });
+}
+
+type Remote = Awaited<ReturnType<typeof startRecordingMcpServer>>;
+
+// Compares without printing the synthetic value.
+function expectCallCarries(remote: Remote, value: string) {
+  const calls = remote.toolCalls();
+  expect(calls).toHaveLength(1);
+  expect(calls[0]!.headers.authorization === `Bearer ${value}`).toBe(true);
+}
+
+async function expectCallSucceedsWith(db: Db, companyId: string, connectionId: string, remote: Remote, value: string) {
+  const response = await agentCall(db, companyId, connectionId);
+  expect(response.status, JSON.stringify({ reasonCode: response.body?.reasonCode })).toBe(200);
+  expect(response.body).toMatchObject({ status: "completed" });
+  expectCallCarries(remote, value);
+}
+
+describeEmbeddedPostgres("a shared connection's default organization grant follows its credentials", () => {
+  let db!: Db;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-organization-grant-follows-");
+    db = createDb(tempDb.connectionString);
+  }, 90_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 1 });
+    await tempDb?.cleanup();
+  });
+
+  it("create: a shared connection made with a header credentialRef only sends that header on an agent call", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, connection.id);
+
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("reconnect: a shared reconnect brings an empty default organization grant into line", async () => {
+    const company = await createCompany(db);
+    const secret = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, connection.id);
+      await emptyDefaultOrganizationGrant(db, connection.id);
+
+      const replacement = `synthetic-${randomUUID()}`;
+      const reconnect = await request(toolAccessApp(db))
+        .post(`/api/tool-connections/${connection.id}/reconnect`)
+        .send({ credentialValues: { [HEADER_PATH]: replacement } });
+      expect(reconnect.status, JSON.stringify(reconnect.body?.details ?? reconnect.body?.error ?? null)).toBe(200);
+
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, replacement);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("PATCH: adding credentialSecretRefs that name a different secret at the header's config path succeeds and the grant follows", async () => {
+    const company = await createCompany(db);
+    const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+    const value = `synthetic-${randomUUID()}`;
+    const second = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(first.id)],
+      });
+      await refreshCatalog(db, connection.id);
+      await emptyDefaultOrganizationGrant(db, connection.id);
+
+      const patch = await request(toolAccessApp(db))
+        .patch(`/api/tool-connections/${connection.id}`)
+        .send({ credentialSecretRefs: [secretRef(second.id)] });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+      // The gateway sends the grant's secret for the header's config path.
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("PATCH: adding credentialSecretRefs that name the header's own secret brings the grant into line", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+      });
+      await refreshCatalog(db, connection.id);
+      await emptyDefaultOrganizationGrant(db, connection.id);
+
+      const patch = await request(toolAccessApp(db))
+        .patch(`/api/tool-connections/${connection.id}`)
+        .send({ credentialSecretRefs: [secretRef(secret.id)] });
+      expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it("control: a shared connection made with matching credentialRefs and credentialSecretRefs sends the header", async () => {
+    const company = await createCompany(db);
+    const value = `synthetic-${randomUUID()}`;
+    const secret = await createSecret(db, company.id, value);
+    const remote = await startRecordingMcpServer();
+    try {
+      const connection = await createConnectionThroughRoute(db, company.id, {
+        config: { url: remote.url },
+        credentialRefs: [headerRef(secret.id)],
+        credentialSecretRefs: [secretRef(secret.id)],
+      });
+      await refreshCatalog(db, connection.id);
+
+      await expectCallSucceedsWith(db, company.id, connection.id, remote, value);
+    } finally {
+      await remote.close();
+    }
+  });
+
+  it.each(["per_user", "per_agent"] as const)(
+    "control: a %s connection keeps its secret off the default organization grant on create and PATCH",
+    async (credentialPolicy) => {
+      const company = await createCompany(db);
+      const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+      const second = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialPolicy,
+          credentialRefs: [headerRef(first.id)],
+        });
+        const afterCreate = await defaultOrganizationGrants(db, connection.id);
+        expect(afterCreate.flatMap((grant) => grant.credentialSecretRefs)).toEqual([]);
+        const [row] = await db.select().from(toolConnections).where(eq(toolConnections.id, connection.id));
+        expect(row?.credentialSecretRefs).toEqual([]);
+
+        const patch = await request(toolAccessApp(db))
+          .patch(`/api/tool-connections/${connection.id}`)
+          .send({ credentialRefs: [headerRef(second.id)] });
+        expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+        const afterPatch = await defaultOrganizationGrants(db, connection.id);
+        expect(afterPatch.flatMap((grant) => grant.credentialSecretRefs)).toEqual([]);
+      } finally {
+        await remote.close();
+      }
+    },
+  );
+
+  // The revoke route also clears isDefault; a grant revoked by other means can
+  // still be the default. A PATCH must neither reactivate it nor add another.
+  it.each(["through the revoke route", "in place, still the default"] as const)(
+    "control: a PATCH that changes credential refs leaves a default organization grant revoked %s",
+    async (revokedHow) => {
+      const company = await createCompany(db);
+      const first = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+      const second = await createSecret(db, company.id, `synthetic-${randomUUID()}`);
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id)],
+          credentialSecretRefs: [secretRef(first.id)],
+        });
+        const [grant] = await defaultOrganizationGrants(db, connection.id);
+        if (revokedHow === "through the revoke route") {
+          const revoke = await request(toolAccessApp(db))
+            .delete(`/api/tool-connections/${connection.id}/grants/${grant!.id}`);
+          expect(revoke.status, JSON.stringify(revoke.body)).toBe(200);
+        } else {
+          await db
+            .update(connectionGrants)
+            .set({ status: "revoked", revokedAt: new Date() })
+            .where(eq(connectionGrants.id, grant!.id));
+        }
+        const [revoked] = await organizationGrants(db, connection.id);
+        expect(revoked?.status).toBe("revoked");
+
+        const patch = await request(toolAccessApp(db))
+          .patch(`/api/tool-connections/${connection.id}`)
+          .send({ credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id)] });
+        expect(patch.status, JSON.stringify(patch.body)).toBe(200);
+
+        const after = await organizationGrants(db, connection.id);
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({ id: grant!.id, status: "revoked", isDefault: revoked!.isDefault });
+        expect(after[0]!.revokedAt).not.toBeNull();
+        expect(after[0]!.credentialSecretRefs).toEqual(revoked!.credentialSecretRefs);
+      } finally {
+        await remote.close();
+      }
+    },
+  );
+});
