@@ -1,5 +1,5 @@
-import { and, eq, ne } from "drizzle-orm";
-import { agentMemberships, agents, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
+import { and, eq, isNotNull, ne, type SQL } from "drizzle-orm";
+import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -27,6 +27,45 @@ export async function initializePrimaryAgent(db: Db, companyId: string, userId: 
   });
   // A half still bound to another agent ends; one bound to this agent is untouched.
   if (row) await endPrimaryAgentLinksFor(db, companyId, userId, "primary_agent_replaced");
+}
+
+/** The implicit account of a local-trusted deployment (server/src/index.ts, board-claim.ts): never a person. */
+export const LOCAL_BOARD_USER_ID = "local-board";
+
+/**
+ * Each person's primary agent in a company. People only: the person must be an ACTIVE 'user' member with a user
+ * record (a former member's preference outlives their membership), and not the implicit local board account. A
+ * terminated agent is nobody's primary agent here.
+ */
+function primaryAgentRows(db: Db, companyId: string, ...conditions: Array<SQL | undefined>) {
+  return db.select({
+    userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
+  }).from(userCompanyPreferences)
+    .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
+    .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      eq(companyMemberships.status, "active")))
+    .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
+    .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
+      ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, LOCAL_BOARD_USER_ID), ...conditions));
+}
+
+/**
+ * The list of who is whose primary agent, for people and for primary agents alike. It is the one place a person's
+ * own choice to leave their primary agent off the list applies. Delivery to a person's primary agent never reads
+ * this list (primaryAgentOf).
+ */
+export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {}) {
+  return primaryAgentRows(db, companyId,
+    exclude.userId ? ne(userCompanyPreferences.userId, exclude.userId) : undefined,
+    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined)
+    .orderBy(agents.name, userCompanyPreferences.userId);
+}
+
+/** The person's current primary agent in the company, for delivery: the same people as the list, with no list filter. */
+export async function primaryAgentOf(db: Db, companyId: string, userId: string): Promise<string | null> {
+  const [row] = await primaryAgentRows(db, companyId, eq(userCompanyPreferences.userId, userId)).limit(1);
+  return row?.agentId ?? null;
 }
 
 /** True when an active member of the company has this agent as their primary. Used to keep its name fixed. */

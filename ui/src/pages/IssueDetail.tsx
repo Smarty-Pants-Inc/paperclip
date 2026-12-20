@@ -1497,8 +1497,8 @@ type IssueDetailChatTabProps = {
   initialHistoryError?: boolean;
   onRetryInitialHistory?: () => void;
   locallyQueuedCommentRunIds: ReadonlyMap<string, string>;
-  /** Saved plain sends that the server is expected to steer into this live run, by comment id. */
-  expectedSteerCommentRunIds: ReadonlyMap<string, string>;
+  /** Plain sends that the server is expected to steer into this live run, by the send's request id. */
+  expectedSteerRequestRunIds: ReadonlyMap<string, string>;
   interactions: IssueThreadInteraction[];
   documents: IssueDocumentSummary[];
   createdTasks: Issue[];
@@ -1679,7 +1679,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   initialHistoryError = false,
   onRetryInitialHistory,
   locallyQueuedCommentRunIds,
-  expectedSteerCommentRunIds,
+  expectedSteerRequestRunIds,
   interactions,
   documents,
   createdTasks,
@@ -2842,13 +2842,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
         (retriedIds.has(comment.id) && !returnedIds.has(comment.id)) ||
         steerReceipts.has(comment.id);
       const inThread = sent || incomingIds.has(comment.id) || afterStopCommentIds.has(comment.id);
-      const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment &&
-        (comment.chatDeliveryPreview === "interrupt" ||
-          (comment.chatDeliveryPreview === "steer" && queuedMessageAutoSteerDelayMs === 0));
+      const stagedSend = comment.id.startsWith("optimistic-") && "chatDeliveryPreview" in comment && comment.chatDeliveryPreview === "interrupt";
       // A saved plain send stays "Sending into this reply" until the steer lands, unless the server
       // refuses it for now (its queue lists it without steering available, or holds it for the next run)
       // or its run ended first.
-      const expectedSteerRunId = expectedSteerCommentRunIds.get(comment.id);
+      const expectedSteerRunId = comment.clientRequestId ? expectedSteerRequestRunIds.get(comment.clientRequestId) : undefined;
       const expectedSteer = Boolean(expectedSteerRunId && liveRunIds.has(expectedSteerRunId) &&
         !queuedCommentHeldFromLiveReply(authoritativeQueuedCommentQueue, comment.id));
       // "Sending into this reply" only while a steer is under way: the person's own Steer, or one the server's
@@ -2893,8 +2891,8 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     return { visibleQueuedCommentQueue, commentsForThread, sentCommentIds, hiddenThreadCommentIds, hiddenQueuedCommentIds };
   }, [effectiveQueuedCommentQueue, commentsWithRunMeta, resolvedLinkedRuns, discardedQueuedComments, showPausedQueueInThread,
     consumedQueuedCommentIds, startingCommentIds, localSteeringPlacements, localInterruptPlacements, retainedSubmissionId,
-    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity, queuedMessageAutoSteerDelayMs,
-    expectedSteerCommentRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
+    classicTaskInterfaceEnabled, issueId, restoredStoppedCommentIds, conversationMode, resolvedActivity,
+    expectedSteerRequestRunIds, liveRunIds, authoritativeQueuedCommentQueue, deferredQueue]);
   useLayoutEffect(() => {
     paintedComments.current.rows = commentsForThread.filter(comment =>
       !comment.id.startsWith("optimistic-") && !comment.deletedAt && !hiddenThreadCommentIds.has(comment.id));
@@ -4043,7 +4041,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const [locallyQueuedCommentRunIds, setLocallyQueuedCommentRunIds] = useState<
     Map<string, string>
   >(() => new Map());
-  const [expectedSteerCommentRunIds, setExpectedSteerCommentRunIds] = useState<
+  const [expectedSteerRequestRunIds, setExpectedSteerRequestRunIds] = useState<
     Map<string, string>
   >(() => new Map());
   const [pendingCommentComposerFocusKey, setPendingCommentComposerFocusKey] =
@@ -4587,10 +4585,10 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     if (!hasLiveRuns && locallyQueuedCommentRunIds.size > 0) {
       setLocallyQueuedCommentRunIds(new Map());
     }
-    if (!hasLiveRuns && expectedSteerCommentRunIds.size > 0) {
-      setExpectedSteerCommentRunIds(new Map());
+    if (!hasLiveRuns && expectedSteerRequestRunIds.size > 0) {
+      setExpectedSteerRequestRunIds(new Map());
     }
-  }, [hasLiveRuns, locallyQueuedCommentRunIds.size, expectedSteerCommentRunIds.size]);
+  }, [hasLiveRuns, locallyQueuedCommentRunIds.size, expectedSteerRequestRunIds.size]);
   const sourceBreadcrumb = useMemo(
     () =>
       readIssueDetailBreadcrumb(issueId, location.state, location.search) ?? {
@@ -6359,6 +6357,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           })
         : null;
 
+      // The composer chose steer (explicitly, or by default into this live reply): the server steers it. Keyed by the
+      // request id every copy carries (echo, live read, POST response), so none lands in the tray meanwhile.
+      const expectedSteer = chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
+        instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true;
+      if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
         setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
@@ -6375,9 +6378,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return {
         optimisticCommentId: optimisticComment?.clientId ?? null,
         queuedCommentTargetRunId: queuedComment?.id ?? null,
-        // The composer chose steer (explicitly, or by default into this live reply): the server steers it.
-        expectedSteer: chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
-          instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true,
+        expectedSteer,
         previousIssue,
         targetIssue: loadedIssue ?? previousIssue ?? null,
       };
@@ -6421,12 +6422,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           });
         }
       }
-      if (context?.queuedCommentTargetRunId) {
-        (context.expectedSteer ? setExpectedSteerCommentRunIds : setLocallyQueuedCommentRunIds)((current) => {
-          const next = new Map(current);
-          next.set(comment.id, context.queuedCommentTargetRunId!);
-          return next;
-        });
+      if (context?.queuedCommentTargetRunId && !context.expectedSteer) {
+        setLocallyQueuedCommentRunIds(current => new Map(current).set(comment.id, context.queuedCommentTargetRunId!));
       }
       // The server can have a newer live reply than our optimistic snapshot.
       if (context?.queuedCommentTargetRunId || comment.chatInterrupt?.status === "not_applied") {
@@ -10390,7 +10387,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                     void refetchWorkProducts();
                   }}
                   locallyQueuedCommentRunIds={locallyQueuedCommentRunIds}
-                  expectedSteerCommentRunIds={expectedSteerCommentRunIds}
+                  expectedSteerRequestRunIds={expectedSteerRequestRunIds}
                   interactions={interactions}
                   documents={issue.documentSummaries ?? []}
                   createdTasks={threadCreatedTasks}

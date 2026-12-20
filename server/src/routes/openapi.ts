@@ -89,6 +89,7 @@ import {
   createAgentHireSchema,
   updateAgentSchema,
   updatePrimaryAgentSchema,
+  primaryAgentMessageSchema,
   updateAgentPermissionsSchema,
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
@@ -1643,7 +1644,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
-  "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "GET /api/companies/{companyId}/primary-agent-links/me",
   "POST /api/companies/{companyId}/primary-agent-links/me/{linkId}/stop",
@@ -1864,6 +1864,7 @@ function resolveOperationAuthLevel(
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
   if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/messages") return "agent_heartbeat";
+  if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -8023,7 +8024,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/primary-agents",
   tags: ["agents"],
   summary: "List other people's primary agents",
-  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. An agent is never given conversationIssueId (always null): it addresses a person's primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
   request: { params: z.object({ companyId: z.string().uuid() }) },
   responses: {
     200: r.ok(z.array(z.object({
@@ -8034,6 +8035,29 @@ registry.registerPath({
     }))),
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/primary-agents/{userId}/messages",
+  tags: ["agents"],
+  summary: "Message another person's primary agent",
+  description: "For a primary agent only: the current primary agent of an active member of the company, in its own running task run, with a standard credential. Every other agent and every person is refused with 403. The server finds the named person's current primary agent and that person's chat with it (it opens the chat when there is none), posts the text there as the sending agent's message, and wakes the receiving agent as for a comment. The person is found whether or not their primary agent is listed by GET /api/companies/{companyId}/primary-agents. The answer names neither the receiving agent nor the chat. The checks of a message in another agent's chat apply: the run's own task must not be private, the receiving agent's interaction settings, the comment permission and the shared cross-issue run cap. A retry with the same idempotencyKey and text returns the first receipt with 200 and no second message or wake; the same key with other text is refused with 409. 404 means the person has no primary agent in this company.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(primaryAgentMessageSchema),
+  },
+  responses: {
+    200: r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(true) })),
+    201: { ...r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(false) })), description: "Message saved" },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+    429: r.tooManyRequests,
   },
 });
 

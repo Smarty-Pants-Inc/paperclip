@@ -273,7 +273,8 @@ export interface HeartbeatRuntimeSelectionInput {
     agentIdentity: { keyId: string } | undefined;
     issueAssigneeOverrides: { adapterConfig: Record<string, unknown> | null } | null;
     resolvedConfig: Record<string, unknown>;
-    managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    // Selection receives an acquired runtime. Only configuration can accept a prefetch.
+    managedAiRuntime: Omit<Awaited<ReturnType<typeof prepareManagedAiRuntime>>, "isCurrentForHandoff"> | undefined;
     codeModeEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
