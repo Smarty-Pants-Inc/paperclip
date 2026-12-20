@@ -13,6 +13,8 @@ import {
   companyMemberships,
   environments,
   heartbeatRuns,
+  issueComments,
+  issueRelations,
   issues,
   projects,
   projectWorkspaces,
@@ -33,7 +35,7 @@ import {
 // moves the task to Backlog while that retry waits, letting the retry come due
 // must not start a new run, take a checkout, or pull the task out of Backlog.
 // Control: without the board move the same retry starts once and succeeds.
-describeEmbeddedPostgres("scheduled workspace-busy retry after moving a task to Backlog", () => {
+describeEmbeddedPostgres("scheduled workspace-busy retry after a board decision", () => {
   const ctx = useEmbeddedPostgres("workspace-busy-retry-board-move-", {
     resetEach: async (db) => {
       await db.transaction(async (tx) => {
@@ -244,19 +246,22 @@ describeEmbeddedPostgres("scheduled workspace-busy retry after moving a task to 
   async function initialRunRefusedAndRetryScheduled(
     f: Awaited<ReturnType<typeof seedFixture>>,
     heartbeat: ReturnType<typeof heartbeatService>,
+    commentId?: string,
   ) {
+    const reason = commentId ? "issue_commented" : "issue_assigned";
     const initial = await heartbeat.wakeup(f.workerAgentId, {
-      source: "assignment",
+      source: commentId ? "automation" : "assignment",
       triggerDetail: "system",
-      reason: "issue_assigned",
+      reason,
       requestedByActorType: "user",
       requestedByActorId: f.userId,
-      payload: { issueId: f.issueId },
+      payload: { issueId: f.issueId, ...(commentId && { commentId }) },
       contextSnapshot: {
         issueId: f.issueId,
         taskId: f.issueId,
-        wakeReason: "issue_assigned",
-        source: "issue.assignment",
+        wakeReason: reason,
+        source: commentId ? "issue.comment" : "issue.assignment",
+        ...(commentId && { wakeCommentId: commentId }),
       },
     });
     expect(initial).not.toBeNull();
@@ -264,14 +269,14 @@ describeEmbeddedPostgres("scheduled workspace-busy retry after moving a task to 
 
     const runsAfterRefusal = await taskRuns(f.companyId, f.issueId);
     const refused = runsAfterRefusal.find((run) => run.id === initial!.id);
-    expect(refused, "the assignment run was recorded").toBeDefined();
+    expect(refused, "the initial run was recorded").toBeDefined();
     expect(
       {
         status: refused!.status,
         errorCode: refused!.errorCode,
         startedAt: refused!.startedAt !== null,
       },
-      "the shared sandbox workspace holder refuses the assignment run",
+      "the shared sandbox workspace holder refuses the initial run",
     ).toEqual({ status: "cancelled", errorCode: "workspace_busy", startedAt: true });
 
     const retry = runsAfterRefusal.find((run) => run.retryOfRunId === initial!.id);
@@ -284,7 +289,7 @@ describeEmbeddedPostgres("scheduled workspace-busy retry after moving a task to 
     }).toEqual({
       status: "scheduled_retry",
       scheduledRetryReason: "workspace_busy",
-      wakeReason: "workspace_busy_retry",
+      wakeReason: commentId ? "issue_commented" : "workspace_busy_retry",
       startedAt: null,
     });
     return { initial: refused!, retry: retry! };
@@ -344,6 +349,56 @@ describeEmbeddedPostgres("scheduled workspace-busy retry after moving a task to 
       executionRunId: null,
       newlyStartedRuns: [],
     });
+  }, 60_000);
+
+  it("cancels an assignment retry if the board blocked the task during the wait", async () => {
+    const heartbeat = serviceWithLocalSandboxExecution();
+    const f = await seedFixture();
+    const { retry } = await initialRunRefusedAndRetryScheduled(f, heartbeat);
+    const unblockDescriptor = { owner: "board", action: "Wait for sign-off." };
+    await request(routeApp(ctx.db, f.actor, issueRoutes))
+      .patch(`/api/issues/${f.issueId}`)
+      .send({ status: "blocked", unblockDescriptor })
+      .expect(200);
+
+    await releaseHolder(f);
+    await heartbeat.promoteDueScheduledRetries(retry.scheduledRetryAt!);
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.workerAgentId);
+    await drainHeartbeatRunsToQuiescence(ctx.db, heartbeat);
+    const runs = await taskRuns(f.companyId, f.issueId);
+    expect(runs.find(run => run.id === retry.id)).toMatchObject({
+      status: "cancelled", errorCode: "issue_blocked", startedAt: null,
+    });
+    const [after] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(after).toMatchObject({ status: "blocked", unblockDescriptor, checkoutRunId: null, executionRunId: null });
+  }, 60_000);
+
+  it("delivers a person's reply-only comment once without unblocking the task", async () => {
+    const heartbeat = serviceWithLocalSandboxExecution();
+    const f = await seedFixture();
+    await ctx.db.update(issues).set({ status: "blocked" }).where(eq(issues.id, f.issueId));
+    await ctx.db.insert(issueRelations).values({
+      companyId: f.companyId, issueId: f.holderIssueId, relatedIssueId: f.issueId, type: "blocks",
+    });
+    const [comment] = await ctx.db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.userId,
+      body: "Explain the dependency without starting blocked work.",
+    }).returning();
+    const { retry } = await initialRunRefusedAndRetryScheduled(f, heartbeat, comment!.id);
+    expect(retry.contextSnapshot).toMatchObject({ dependencyBlockedInteraction: true, wakeCommentId: comment!.id });
+
+    // The holder releases the workspace, not the dependency.
+    await releaseHolder(f);
+    expect((await heartbeat.promoteDueScheduledRetries(retry.scheduledRetryAt!)).runIds).toContain(retry.id);
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.workerAgentId);
+    await drainHeartbeatRunsToQuiescence(ctx.db, heartbeat);
+    const runs = await taskRuns(f.companyId, f.issueId);
+    expect(runs.find(run => run.id === retry.id)).toMatchObject({
+      status: "succeeded", errorCode: null, contextSnapshot: { dependencyBlockedInteraction: true, wakeCommentId: comment!.id },
+    });
+    expect(runs.filter(run => run.status === "succeeded").map(run => run.id)).toEqual([retry.id]);
+    const [after] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(after).toMatchObject({ status: "blocked", checkoutRunId: null, executionRunId: null });
   }, 60_000);
 
   it("control: an unchanged task retries exactly once and succeeds", async () => {
