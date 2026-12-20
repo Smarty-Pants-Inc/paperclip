@@ -5710,7 +5710,10 @@ async function readIssueBlockerAttentionBatch(
     });
     const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (rootCovered || savingFilesIssueIds.has(root.id)) {
+      // An empty edge list can also mean the graph ran out of budget. Only the
+      // direct probe or a complete expansion proves the save is the only wait.
+      const confirmedBare = bareHeldRoots.has(root.id) || expanded.has(root.id);
+      if (rootCovered || (confirmedBare && savingFilesIssueIds.has(root.id))) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
