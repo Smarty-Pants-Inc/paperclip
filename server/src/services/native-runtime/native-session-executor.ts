@@ -41,6 +41,7 @@ import { hasPendingNativeRunStop, readClaimedNativeStopRecovery } from "./native
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
+import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
@@ -18370,7 +18371,7 @@ async function executePaperclipNativeSessionAttempt(
         attempt, now, adoptedRunnerUnanswered,
         replacing: input.restartRecovery?.kind === "reattach_remote_runner" && input.restartRecovery.replaceUnansweredRunner === true,
       });
-      const phase =
+      const plannedPhase =
         recoveryEvidence.recoveryMode === "ambiguous_state"
           ? ("terminal_failure" as const)
           : disposition.phase;
@@ -18413,18 +18414,18 @@ async function executePaperclipNativeSessionAttempt(
         : null;
       const startupRetry =
         recoveryEvidence.recoveryMode === "bootstrap_retry" &&
-        (phase === "retryable_failure" || startupRetryExhausted)
+        (plannedPhase === "retryable_failure" || startupRetryExhausted)
           ? await planNativeStartupRetry({
               db: input.db,
               binding: input.execution.binding,
               attempt,
-              retryable: phase === "retryable_failure",
+              retryable: plannedPhase === "retryable_failure",
               failure: providerFailure,
               now,
             })
           : null;
       const providerCooldownAt = startupRetry?.providerCooldownAt ?? null;
-      const nextAttemptAt =
+      const plannedRetryAt =
         recoveryEvidence.recoveryMode === "ambiguous_state"
           ? null
           : startupRetry
@@ -18434,7 +18435,7 @@ async function executePaperclipNativeSessionAttempt(
       // a same-run disposition recovery) leaves saved work; say so plainly. The
       // task disposition may still be missing, so ownership is unchanged.
       const completedTurnCleanup = sourceFailureCode === NATIVE_SESSION_CLEANUP_QUARANTINED
-        && phase === "terminal_failure" && await input.db
+        && plannedPhase === "terminal_failure" && await input.db
           .select({ id: heartbeatRuns.id, runnerProfileJson: heartbeatRuns.runnerProfileJson })
           .from(heartbeatRuns).where(eq(heartbeatRuns.id, input.execution.binding.runId))
           .then(rows => rows.some(row => nativeCheckpointRecordsCompletedTurn(row.runnerProfileJson, input.execution.binding.runId)))
@@ -18446,7 +18447,7 @@ async function executePaperclipNativeSessionAttempt(
       // failure. The hold keeps it: the run row keeps an earlier attempt's failure.
       const startupProviderLimit = sourceFailureCode === "native_provider_usage_limit" && providerFailure?.phase === "startup"
         ? { failure: providerFailure, observedAt: now } : undefined;
-      const providerLimit = deadlineArmed && sourceFailureCode === "native_provider_usage_limit" && phase === "terminal_failure"
+      const providerLimit = deadlineArmed && sourceFailureCode === "native_provider_usage_limit" && plannedPhase === "terminal_failure"
         ? await import("./provider-limit-resume.js").then(async ({ planProviderLimitResume, providerLimitNextAction }) => {
           const plan = await planProviderLimitResume(input.db, input.execution.binding.runId, startupProviderLimit);
           return { plan, nextAction: providerLimitNextAction(plan) };
@@ -18456,17 +18457,10 @@ async function executePaperclipNativeSessionAttempt(
         })
         : null;
       // A continuation submits a task opening. Never turn a maintenance control into task work.
-      const crashSession = phase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
+      const crashSession = plannedPhase === "terminal_failure" && failureCode === NATIVE_PROVIDER_PROCESS_CRASHED
         && !input.sessionCompaction && !input.sessionGoalControl && !input.resumeSessionGoalHeartbeat
         && input.execution.provider.kind === "pi_rpc" && !requireSameSession
         ? await firstPiCrashSession(input.db, input.execution.binding) : null;
-      const recoveryProjection = nativeSessionRecoveryProjection({
-        phase,
-        failureCode,
-        agentId: input.execution.binding.agentId,
-        sessionKeptOnContinuation: crashSession !== null,
-      });
-      const { exhausted } = recoveryProjection;
       const integrityFailure =
         sourceFailureCode === "native_event_replay_conflict";
       const originalMessage = redactOutputText(
@@ -18554,6 +18548,19 @@ async function executePaperclipNativeSessionAttempt(
           .from(heartbeatRuns)
           .where(boundFailureRun)
           .for("update");
+        // A proven exit before reservation must not re-arm the same turn
+        // either. Check the reservation under the issue and run locks, not
+        // on the executor's initial snapshot (recovery can resume a turn).
+        const exited = !ownershipUnverified && remoteRunnerRecovery?.stage === "process_verification" &&
+          remoteRunnerRecovery.reason === "process_not_running";
+        const [exitedRun] = exited ? await tx.select().from(heartbeatRuns).where(boundFailureRun) : [];
+        const capExit = exitedRun && beforeCapTurn(exitedRun);
+        const phase = capExit ? "terminal_failure" : plannedPhase;
+        const nextAttemptAt = capExit ? null : plannedRetryAt;
+        const recoveryProjection = nativeSessionRecoveryProjection({
+          phase, failureCode, agentId: input.execution.binding.agentId, sessionKeptOnContinuation: crashSession !== null,
+        });
+        const { exhausted } = recoveryProjection;
         const unusedTerminal = !!recoveryEvidence.unclaimedBootstrap && phase === "terminal_failure"
           && !runBeforeWrite?.costAccountedAt;
         const executionStatusDeliveryId = ownershipUnverified ? null : randomUUID();
@@ -18683,7 +18690,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(providerLimit?.plan.resetAt ? { providerLimitResetAt: providerLimit.plan.resetAt.toISOString() } : {}),
               recoveryOwner: recoveryProjection.recoveryOwner,
               nextAction:
-                providerLimit
+                capExit ? CAP_START_MESSAGE : providerLimit
                   ? providerLimit.nextAction
                   : sourceFailureCode === "native_provider_output_without_result"
                   ? "The provider produced output but no complete answer could be saved. This question remains unanswered. Automatic retries are stopped; nothing was re-sent."
@@ -18830,10 +18837,17 @@ async function executePaperclipNativeSessionAttempt(
             failureTask.executionRunId === input.execution.binding.runId) &&
           (!failureTask.checkoutRunId ||
             failureTask.checkoutRunId === input.execution.binding.runId);
-        const resumeRefusedSuccessor = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
+        const replaceRefusedResume = !requireSameSession && !ownershipUnverified && stillOwnsTask && phase === "terminal_failure"
           && (sourceFailureCode === "runner_task_admission_rejected" || providerRefusedResume)
           // Ours (T11c): never a fresh session after a refused stale or missing checkpoint, however wrapped.
-          && !findNativeCheckpointResumeRefusal(error)
+          && !findNativeCheckpointResumeRefusal(error);
+        if (capExit || (replaceRefusedResume && beforeCapTurn(updatedRun))) {
+          // Neither a fresh-session replacement nor the generic failure
+          // projection may displace the original action or a newer decision.
+          if (stillOwnsTask) await capStart(tx as unknown as Db, updatedRun, "refusal", failurePublications);
+          return;
+        }
+        const resumeRefusedSuccessor = replaceRefusedResume
           ? await materializeNativeResumeRefusedContinuation({ tx: tx as unknown as Db,
             companyId: input.execution.binding.companyId, issueId: input.execution.binding.issueId,
             runId: input.execution.binding.runId, agentId: input.execution.binding.agentId },
