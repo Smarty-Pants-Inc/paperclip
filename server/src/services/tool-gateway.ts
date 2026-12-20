@@ -2725,12 +2725,13 @@ export function createToolGatewayService(
     companyId: string,
     agentId: string,
     runId?: string | null,
-  ): Promise<void> {
+  ): Promise<string | null> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.agentChecked ?? null, `${companyId}\0${agentId}`, async () => {
       const [agent] = await db
         .select({
           companyId: agents.companyId,
+          trustPreset: sql<string | null>`${agents.permissions}->>'trustPreset'`,
         })
         .from(agents)
         .where(eq(agents.id, agentId))
@@ -2743,6 +2744,7 @@ export function createToolGatewayService(
           "agent_not_found",
         );
       }
+      return agent.trustPreset ?? null;
     });
   }
 
@@ -5087,10 +5089,13 @@ export function createToolGatewayService(
     prewarmedDecisionCache?: ToolAccessDecisionCache,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    const [, connectionTools, agentTools] = await Promise.all([
-      session.agentId && !agentVerified
+    // The agent's trust preset decides the low-trust default deny, so it is read even when the
+    // caller already verified the agent (the read is cached per discovery scope).
+    void agentVerified;
+    const [agentTrustPreset, connectionTools, agentTools] = await Promise.all([
+      session.agentId
         ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
-        : Promise.resolve(),
+        : Promise.resolve(null),
       preloadedConnectionTools ?? connectionToolsForContext(session),
       connectionsOnly ? [] : toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
@@ -5112,7 +5117,7 @@ export function createToolGatewayService(
           ...verified,
           ...seedRows,
           // assertAgentInCompany above verified this agent is in the company.
-          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId } } : {}),
+          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId, trustPreset: agentTrustPreset } } : {}),
         });
       }
       const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
@@ -8243,7 +8248,24 @@ export function createToolGatewayService(
       callerHeaders: input.callerHeaders,
     });
     await assertGatewayTokenAction(session, input.method);
-    const connections = await fullyAssignedMcpConnections(session);
+    const assignedConnections = await fullyAssignedMcpConnections(session);
+    const connections = session.agentId
+      ? (await Promise.all(assignedConnections.map(async (connection) =>
+          (await basePolicyService.lowTrustConnectionContextAllowed({
+            companyId: session.companyId,
+            agentId: session.agentId,
+            connectionId: connection.id,
+            applicationId: connection.applicationId,
+            connectionTransport: connection.transport,
+            heartbeatRunId: session.runId,
+            issueId: session.issueId,
+            projectId: session.projectId,
+            gatewayId: session.gatewayId ?? null,
+          }))
+            ? connection
+            : null,
+        ))).filter((connection): connection is typeof connection => connection !== null)
+      : assignedConnections;
     if (input.method === "resources/list") {
       const resources = [] as Array<Record<string, unknown>>;
       for (const connection of connections) {
