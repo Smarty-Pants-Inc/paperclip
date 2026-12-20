@@ -1,4 +1,7 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { runningProcesses } from "../adapters/index.js";
 import express from "express";
 import request from "supertest";
 import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
@@ -38,8 +41,8 @@ const support = await getEmbeddedPostgresTestSupport();
    * A chat run that opened on ALPHA, with KIWI steered into its turn: the ACK is recorded on the run and KIWI's wake is cancelled, as the ACK leaves them. `end` says how the run ended and
    * `reply` when (if at all) the run saved a reply relative to the ACK.
    */
-  async function ended(input: { status: "succeeded" | "failed" | "cancelled"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean;
-    duringTool?: boolean; secondFinal?: boolean; receipt?: boolean; batch?: boolean; noNote?: boolean; laterTurn?: boolean;
+  async function ended(input: { status: "succeeded" | "failed" | "cancelled" | "running"; reply?: "after_ack" | "before_ack" | "none"; waiting?: boolean;
+    revisedBeforeStart?: boolean; duringTool?: boolean; secondFinal?: boolean; receipt?: boolean; batch?: boolean; noNote?: boolean; laterTurn?: boolean;
     attribution?: "omitted" | "empty" | "malformed" | "opening" | "progress" | "other_turn" | "early_final" | "wrong_source" | "no_entry" | "steer_only" }) {
     const companyId = randomUUID(), agentId = randomUUID(), userId = "local-board", runId = randomUUID();
     const t0 = new Date(Date.now() - 600_000);
@@ -49,15 +52,16 @@ const support = await getEmbeddedPostgresTestSupport();
     const [issue] = await db.insert(issues).values({ companyId, title: "Chat", status: "in_progress", assigneeAgentId: agentId,
       conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" }).returning();
     const alphaId = randomUUID(), kiwiId = randomUUID();
-    await db.insert(issueComments).values({ id: alphaId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "ALPHA", createdAt: at(-30) });
+    await db.insert(issueComments).values({ id: alphaId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "ALPHA", createdAt: at(-30), updatedAt: at(-30) });
+    if (input.revisedBeforeStart) await reviseOpening({ companyId, issueId: issue!.id, alphaId, userId }, at(-10));
     await db.insert(issueComments).values({ id: kiwiId, companyId, issueId: issue!.id, authorType: "user", authorUserId: userId, body: "KIWI", createdAt: at(30) });
     const ackAt = at(60);
     await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: input.status, runtimeMode: "native", nativeIssueId: issue!.id,
-      invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: at(120),
+      invocationSource: "on_demand", createdAt: t0, startedAt: t0, finishedAt: input.status === "running" ? null : at(120),
       contextSnapshot: { issueId: issue!.id, taskId: issue!.id, wakeCommentId: alphaId, wakeCommentIds: input.batch ? [alphaId, randomUUID()] : [alphaId], conversationSessionGeneration: issue!.conversationSessionGeneration },
       resultJson: {} });
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issue!.id));
-    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: "committed" });
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId: issue!.id, phase: input.status === "running" ? "executing" : "committed" });
     if (input.duringTool) {
       const event = { companyId, runId, agentId };
       if (input.laterTurn) await db.insert(heartbeatRunEvents).values({ ...event, seq: 0, eventType: "turn.started",
@@ -140,17 +144,22 @@ const support = await getEmbeddedPostgresTestSupport();
 
   // The tray shows KIWI first. Stage the boundary controls while ALPHA is behind it, with the
   // revision and edit record the route saves together. Use the route once ALPHA is at the front.
-  async function reviseOpening(f: { companyId: string; issueId: string; alphaId: string; userId: string }) {
+  async function reviseOpening(f: { companyId: string; issueId: string; alphaId: string; userId: string }, at = new Date()) {
     await db.transaction(async tx => {
-      await tx.update(issueComments).set({ body: "ALPHA revised", updatedAt: new Date() }).where(eq(issueComments.id, f.alphaId));
-      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.userId,
+      await tx.update(issueComments).set({ body: "ALPHA revised", updatedAt: at }).where(eq(issueComments.id, f.alphaId));
+      await tx.insert(activityLog).values({ companyId: f.companyId, actorType: "user", actorId: f.userId, createdAt: at,
         action: "issue.queued_comment_edited", entityType: "issue", entityId: f.issueId, details: { commentId: f.alphaId } });
     });
   }
 
   it.each(["opening", "steer only", "anonymous", "no reply", "failed", "refused", "stopped",
-    "edit before start", "edit during answer", "edit after answer", "unchanged save", "metadata only"])("a question before the steer: /approve's run answered %s", async reply => {
-    const f = await ended({ status: "succeeded", duringTool: true, noNote: true });
+    "edit before original turn", "edit before answer", "edit before named answer", "edit before fresh answer",
+    "edit during answer", "edit after answer", "unchanged save", "metadata only"])("a question before the steer: %s", async reply => {
+    const revisedBeforeStart = reply === "edit before original turn";
+    // If the person answers before the original turn ends, KIWI runs first and ALPHA becomes editable before the answer runs.
+    const beforeAnswer = reply.startsWith("edit before") && !revisedBeforeStart;
+    const fresh = reply === "edit before fresh answer";
+    const f = await ended({ status: beforeAnswer ? "running" : "succeeded", duringTool: true, noNote: true, revisedBeforeStart });
     const { companyId, issueId, agentId, userId, runId, alphaId, kiwiId } = f;
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: "owner@example.test", createdAt: new Date(), updatedAt: new Date() }).onConflictDoNothing();
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "owner" });
@@ -169,25 +178,62 @@ const support = await getEmbeddedPostgresTestSupport();
       { companyId, runId, agentId, seq: 4, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: "ask", payload: { kind: "dynamicToolCall" } } } },
       { companyId, runId, agentId, seq: 92, eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${kiwiId}`, payload: { kind: "userMessage" } } } },
     ]);
-    await f.settle();
+    if (!beforeAnswer) await f.settle();
     const app = express();
     app.use(express.json(), (req, _res, next) => {
       (req as unknown as { actor: unknown }).actor = { type: "board", userId, companyIds: [companyId], source: "session", isInstanceAdmin: true };
       next();
     });
     app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" } as never), errorHandler);
-    await request(app).post(`/api/issues/${issueId}/approve`).send({ interactionId: card, answer: "Spring" }).expect(200);
+    app.use("/api", issueRoutes(db, {} as never, {}), errorHandler);
+    if (fresh) {
+      await request(app).post(`/api/issues/${issueId}/interactions/${card}/respond`)
+        .send({ answers: [{ questionId: "season", optionIds: ["spring"] }] }).expect(200);
+    } else {
+      // Keep the live owner registered through /approve. An untracked run takes the zombie path instead.
+      const child = beforeAnswer ? spawn(process.execPath, ["-e", "process.stdin.resume()"]) : null;
+      const closed = child && once(child, "close");
+      if (child) runningProcesses.set(runId, { child, graceSec: 1, processGroupId: null });
+      try {
+        await request(app).post(`/api/issues/${issueId}/approve`).send({ interactionId: card, answer: "Spring" }).expect(200);
+      } finally {
+        if (child) {
+          runningProcesses.delete(runId);
+          child.stdin.end();
+          await closed;
+        }
+      }
+    }
     await questionResponseDeliveryService(db, { heartbeat: heartbeatService(db) }).deliver(card);
+    if (beforeAnswer) {
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, runId));
+      await f.settle();
+    }
     await f.end();
     const queued = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")));
     const presented: string[] = [];
     const openingBodies: unknown[] = [];
-    if (reply === "edit before start") await reviseOpening(f);
+    const edit = async () => {
+      const path = `/api/issues/${issueId}/queued-comments`;
+      const { body: queue } = await request(app).get(path).expect(200);
+      expect(queue.entries[0]).toMatchObject({ comment: { id: alphaId, body: "ALPHA" }, canEdit: true });
+      await request(app).patch(`${path}/${alphaId}`).send({ queueId: queue.queueId, revision: queue.revision,
+        body: reply === "unchanged save" ? "ALPHA" : "ALPHA revised" }).expect(200);
+    };
+    let answers = 0;
     for (let turn = 0; turn < 3; turn++) {
       const next = await queued();
       if (!next.length) break;
       expect(next).toHaveLength(1);
       const run = next[0]!;
+      const question = run.contextSnapshot?.interactionId === card;
+      expect(question).toBe(turn === (beforeAnswer ? 1 : 0));
+      if (beforeAnswer && question) {
+        expect(presented).toEqual([kiwiId]);
+        expect(run.startedAt).toBeNull();
+        await edit();
+      }
       const [started] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt: new Date() })
         .where(eq(heartbeatRuns.id, run.id)).returning();
       await prepareConversationTurn(db, started!);
@@ -195,21 +241,14 @@ const support = await getEmbeddedPostgresTestSupport();
       if (!wake) throw new Error("missing promoted wake");
       presented.push(...wake.commentIds);
       openingBodies.push(...wake.comments.filter(c => c.id === alphaId).map(c => c.body));
-      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) {
-        app.use("/api", issueRoutes(db, {} as never, {}), errorHandler);
-        const path = `/api/issues/${issueId}/queued-comments`;
-        const { body: queue } = await request(app).get(path).expect(200);
-        expect(queue.entries[0]).toMatchObject({ comment: { id: alphaId, body: "ALPHA" }, canEdit: true });
-        await request(app).patch(`${path}/${alphaId}`).send({ queueId: queue.queueId, revision: queue.revision,
-          body: reply === "unchanged save" ? "ALPHA" : "ALPHA revised" }).expect(200);
-      }
-      if (turn === 0) {
+      if (turn === 1 && (reply === "edit after answer" || reply === "unchanged save")) await edit();
+      if (question) {
+        answers++;
         if (reply === "edit during answer") await reviseOpening(f);
         if (reply === "metadata only") await db.update(issueComments).set({
           chatDeliveryIntent: { mode: "interrupt", state: "pending", runId: run.id, revision: randomUUID() }, updatedAt: new Date(),
         }).where(eq(issueComments.id, alphaId));
-        expect(run.contextSnapshot?.interactionId).toBe(card);
-        expect(wake.commentIds).toEqual([]);
+        expect(wake.commentIds).toEqual(fresh ? [alphaId] : []);
         if (reply === "refused" || reply === "stopped") {
           const [notice] = await db.insert(issueComments).values({ companyId, issueId, authorType: "agent", authorAgentId: agentId,
             createdByRunId: run.id, body: reply === "refused" ? "The model refused the request." : "Stopped." }).returning();
@@ -221,19 +260,20 @@ const support = await getEmbeddedPostgresTestSupport();
             createdByRunId: run.id, body: reply === "steer only" ? "KIWI only" : "ALPHA: Spring" }).returning();
           await db.insert(heartbeatRunEvents).values({ companyId, runId: run.id, agentId, seq: 300, eventType: "item.completed", sourceEventId,
             payload: { prpEvent: { turnId: "turn-2", itemId: "turn-2:final", payload: { kind: "agentMessage", channel: "final", text: saved!.body,
-              answers: reply === "opening" ? [alphaId] : reply === "steer only" ? [kiwiId] : [] } } } });
+              answers: reply === "opening" || reply === "edit before named answer" ? [alphaId] : reply === "steer only" ? [kiwiId] : [] } } } });
           await db.update(heartbeatRuns).set({ resultJson: { presentationDecision: { chosenSource: "final_agent_message", commentId: saved!.id, sourceEventId } } })
             .where(eq(heartbeatRuns.id, run.id));
         }
       }
-      const status = turn !== 0 ? "succeeded" : reply === "stopped" ? "cancelled" : ["failed", "refused"].includes(reply) ? "failed" : "succeeded";
+      const status = !question ? "succeeded" : reply === "stopped" ? "cancelled" : ["failed", "refused"].includes(reply) ? "failed" : "succeeded";
       await db.update(heartbeatRuns).set({ status, finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId: run.id, phase: "committed" }).onConflictDoNothing();
       await f.release({ companyId, runId: run.id, now: new Date(), suppressImmediateRecovery: true });
     }
     expect(presented.filter(id => id === kiwiId)).toHaveLength(1);
-    if (reply.startsWith("edit")) expect(openingBodies).toEqual(reply === "edit before start" ? [] : ["ALPHA revised"]);
-    expect(presented.filter(id => id === alphaId)).toHaveLength(["opening", "anonymous", "edit before start", "metadata only", "unchanged save"].includes(reply) ? 0 : 1);
+    expect(answers).toBe(1);
+    if (reply.startsWith("edit")) expect(openingBodies).toEqual(revisedBeforeStart ? [] : ["ALPHA revised"]);
+    expect(presented.filter(id => id === alphaId)).toHaveLength(revisedBeforeStart || ["opening", "anonymous", "metadata only", "unchanged save"].includes(reply) ? 0 : 1);
     expect(await queued()).toHaveLength(0);
   }, 60_000);
 
