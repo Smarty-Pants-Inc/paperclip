@@ -792,6 +792,21 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     expect((await runs()).find(row => row.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
   });
 
+  it("withdraws the queued cap if a retained lease needs cleanup before claim", async () => {
+    const { issueId, worker, runId, cap, due, runs, routes } = await pendingCap("late cleanup");
+    await release(runId);
+    const [lease] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
+      leasePolicy: "reuse_by_environment", status: "retained", cleanupStatus: "success", provider: "sandbox" }).returning();
+    expect(await due()).toMatchObject({ outcome: "promoted" });
+    await db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed", releasedAt: new Date() })
+      .where(eq(environmentLeases.id, lease!.id));
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    expect.soft((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } });
+    expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ canRetry: true });
+  });
+
   it("does not commit a review wait after dismissal between arbitration and commit", async () => {
     const id = randomUUID();
     const key = `dismiss_${id.replaceAll("-", "")}`;
