@@ -26,6 +26,8 @@ async function seedSplitTurn(
     first: string;
     second: string;
     savedBody: string;
+    secondSavedBody?: string;
+    reusedBoth?: boolean;
     heldReuse?: boolean;
     heldFinalRecorded?: boolean;
     deletedSaved?: boolean;
@@ -42,6 +44,7 @@ async function seedSplitTurn(
     const turnId = randomUUID();
     const openingId = randomUUID();
     const savedCommentId = randomUUID();
+    const secondSavedCommentId = randomUUID();
     const now = Date.now();
     const startedAt = new Date(now - 50_000);
     const finishedAt = new Date(now - 10_000);
@@ -60,7 +63,16 @@ async function seedSplitTurn(
       { seq: 3, type: "item.completed", itemId: `${turnId}:reasoning-1`, payload: { kind: "reasoning", channel: "summary", text: "Checking the two parts of the reply." } },
       { seq: 4, type: "item.completed", itemId: `${turnId}:answer-2`, payload: { kind: "agentMessage", channel: "final", text: input.second } },
     ];
-    const resultJson = input.heldReuse ? {
+    const resultJson = input.reusedBoth ? {
+      // Both answers were reused into longer saved comments, with no source recorded for either.
+      presentationDecision: {
+        schema: "paperclip.run_presentation_decision.v1",
+        chosenSource: "existing_issue_comment",
+        commentAction: "reuse",
+        reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
+        commentId: secondSavedCommentId,
+      },
+    } : input.heldReuse ? {
       presentationDecision: {
         schema: "paperclip.run_presentation_decision.v1",
         chosenSource: "existing_issue_comment",
@@ -127,6 +139,13 @@ async function seedSplitTurn(
       values (${savedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
         ${input.deletedSaved ? "" : input.savedBody},
         ${generation}, ${savedAt}, ${savedAt}, ${input.deletedSaved ? new Date(now - 9_000) : null})`;
+    if (input.secondSavedBody) {
+      await sql`insert into issue_comments
+        (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
+         conversation_session_generation, created_at, updated_at)
+        values (${secondSavedCommentId}, ${f.company.id}, ${chat.id}, ${f.agent.id}, 'agent', ${runId},
+          ${input.secondSavedBody}, ${generation}, ${new Date(now - 11_000)}, ${new Date(now - 11_000)})`;
+    }
     if (input.note) {
       await sql`insert into issue_comments
         (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
@@ -236,6 +255,28 @@ test("a reused longer saved comment with no recorded source still carries its fi
     await expect(scroller.getByText(first, { exact: false }), "the earlier answer stays visible").toBeVisible({ timeout: 10_000 });
     await expect(scroller.getByText(second, { exact: false }),
       "the reused answer is drawn once, not also as a separate native final").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("two answers each reused into longer saved comments with no recorded source show once each", async ({ page, request }) => {
+  const f = await setup(request);
+  const first = "First part: the beds are watered.";
+  const second = "Second part: the seeds arrive on Monday.";
+  const firstSavedBody = `Here is the first answer:\n\n${first}\n\nLet me know if you need more.`;
+  const secondSavedBody = `Here is the second answer:\n\n${second}\n\nThat should cover it.`;
+  try {
+    await seedSplitTurn(request, f, { first, second, savedBody: firstSavedBody, secondSavedBody, reusedBoth: true });
+    await page.goto(f.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText(firstSavedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(secondSavedBody, { exact: false })).toBeVisible({ timeout: 30_000 });
+    await expect(scroller.getByText(first, { exact: false }),
+      "the first reused answer is drawn once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: false }),
+      "the second reused answer is drawn once").toHaveCount(1, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
