@@ -1,6 +1,6 @@
 import { and, eq, inArray, isNotNull, isNull, ne, notExists, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { agents, authUsers, companies, companyMemberships, decisionRetention, decisionTriage, heartbeatRuns,
+import { agents, authUsers, chatPublications, companies, companyMemberships, decisionRetention, decisionTriage, heartbeatRuns,
   inboxDismissals, issueComments, issueRecoveryActions, issueRelations, issues, issueThreadInteractions, statusDecisions, type Db } from "@paperclipai/db";
 import { RESPONSIBILITY_DASHBOARD_ORIGIN_KIND } from "@paperclipai/shared";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
@@ -15,18 +15,31 @@ import { runCanDeliverCommentRevision } from "./queued-comment-delivery.js";
 
 // Delivery uses the explicit source or infers it from the questioning run's last wake comment.
 // For a held answer, count only the direct opening we can prove was already delivered.
-function heldAnswerSourceCovered() {
+function heldAnswerSourceCovered(db: Db) {
   const question = issueThreadInteractions;
   const context = heartbeatRuns.contextSnapshot;
   const source = sql`coalesce(${question.sourceCommentId}::text, ${context}#>>'{wakeCommentIds,-1}',
     ${context}->>'wakeCommentId', ${context}->>'commentId')`;
-  return sql`((${question.sourceRunId} is null and ${question.sourceCommentId} is null) or
-    (${question.sourceRunId} = ${heartbeatRuns.id} and (${source} is null or exists (
-      select 1 from ${issueComments} where ${issueComments.companyId} = ${issues.companyId}
-        and ${issueComments.issueId} = ${issues.id} and ${issueComments.id} = ${canonicalExecutionUuid(source)}
-        and ${context}->'wakeCommentIds' ? ${issueComments.id}::text
-        and ${runCanDeliverCommentRevision(sql`${heartbeatRuns}`)}
-    ))))`;
+  // question-response-delivery isolates published questions and chat turns even for
+  // a board answer. queuedInteractionId cannot replay that receipt. If a live turn
+  // could also affect isolation, leave coverage to the active-work check instead.
+  const live = alias(heartbeatRuns, "live_turn");
+  return and(
+    notExists(db.select({ id: chatPublications.id }).from(chatPublications).where(and(
+      eq(chatPublications.companyId, question.companyId), eq(chatPublications.issueId, question.issueId),
+      sql`${chatPublications.payload}->>'interactionId' = ${question.id}::text`))),
+    notExists(db.select({ id: live.id }).from(live).where(and(
+      eq(live.companyId, question.companyId), eq(live.agentId, agents.id), inArray(live.status, ["queued", "running", "scheduled_retry"]),
+      sql`(${live.contextSnapshot}->>'issueId' = ${question.issueId}::text or ${live.contextSnapshot}->>'taskId' = ${question.issueId}::text)`))),
+    sql`(${question.sourceRunId} is null or coalesce(${context}->>'source', '') !~ '^[[:space:]]*(chat:|external_chat[.]interaction[.]resolve[[:space:]]*$)')`,
+    sql`((${question.sourceRunId} is null and ${question.sourceCommentId} is null) or
+      (${question.sourceRunId} = ${heartbeatRuns.id} and (${source} is null or exists (
+        select 1 from ${issueComments} where ${issueComments.companyId} = ${issues.companyId}
+          and ${issueComments.issueId} = ${issues.id} and ${issueComments.id} = ${canonicalExecutionUuid(source)}
+          and ${context}->'wakeCommentIds' ? ${issueComments.id}::text
+          and ${runCanDeliverCommentRevision(sql`${heartbeatRuns}`)}
+      ))))`,
+  );
 }
 
 /** Only suppress a task's own generic request if a person can still see and answer
@@ -63,7 +76,7 @@ export async function questionCoveredRootIds(db: Db, companyId: string, candidat
         eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issues.id),
         inArray(issueRecoveryActions.status, ["active", "escalated"]),
         sql`(coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')
-          is distinct from ${heartbeatRuns.id}::text or ${heldAnswerSourceCovered()} is not true)`))),
+          is distinct from ${heartbeatRuns.id}::text or ${heldAnswerSourceCovered(db)} is not true)`))),
       // A separate task blocked on this one still needs the impact card.
       notExists(db.select({ id: downstream.id }).from(issueRelations)
         .innerJoin(downstream, and(eq(downstream.companyId, issueRelations.companyId), eq(downstream.id, issueRelations.relatedIssueId)))
