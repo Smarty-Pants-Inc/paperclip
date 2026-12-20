@@ -10,9 +10,12 @@ import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentRuntimeState, agentTaskSessions, createDb, heartbeatRuns, issues, type Db,
+  agents, agentRuntimeState, agentTaskSessions, createDb, heartbeatRuns, issues, plugins, type Db,
 } from "@paperclipai/db";
 import { agentRoutes } from "./agents.js";
+import { pluginManagedAgentService } from "../services/plugin-managed-agents.js";
+import { agentService } from "../services/agents.js";
+import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { routeApp, seedCompanyWithBoardAccess } from "../__tests__/helpers/route-test-harness.js";
 import { companySkillService } from "../services/company-skills.js";
@@ -185,13 +188,15 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     return { prepared, taskSession, adapterSession };
   }
 
-  async function expectSavedSessionsReused(f: Fixture, saved: Awaited<ReturnType<typeof saveTaskSessions>>) {
+  async function expectSavedSessionsReused(f: Fixture, saved: Awaited<ReturnType<typeof saveTaskSessions>>, model = MODEL_A) {
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows.map(row => row.id).sort()).toEqual(saved.map(entry => entry.row.id).sort());
     for (const entry of saved) {
       const row = rows.find(candidate => candidate.id === entry.row.id);
       expect(row?.taskKey).toBe(entry.issueId);
       const next = await nextRunSelection(f, entry.issueId);
+      expect(next.prepared.configured.runtimeConfig.model).toBe(model);
+      expect(next.prepared.session.configuredModel).toBe(model);
       expect(next.taskSession?.id, "the saved task session is still selected").toBe(entry.row.id);
       expect(next.prepared.session.resetTaskSession, String(next.prepared.session.sessionResetReason)).toBe(false);
       expect(next.prepared.session.taskSessionForRun?.id).toBe(entry.row.id);
@@ -215,7 +220,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
 
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows, "model change must keep every saved task session").toHaveLength(2);
-    await expectSavedSessionsReused(f, saved);
+    await expectSavedSessionsReused(f, saved, MODEL_B);
   }, 120_000);
 
   it("control: a thinking-level-only change keeps the saved task sessions and their selection", async () => {
@@ -274,6 +279,53 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows.map(row => row.id).sort()).toEqual(saved.map(entry => entry.row.id).sort());
   }, 120_000);
+
+  it("asks before changing the ACP agent within a provider, but not when no session exists", async () => {
+    const f = await seedAgent();
+    const patch = (acpxAgent: string) => request(f.app).patch(`/api/agents/${f.agent.id}`)
+      .send({ adapterType: "paperclip_runner", adapterConfig: { provider: "acpx", acpxAgent, model: "provider-model" } });
+    const first = await patch("cursor");
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agent.id, adapterType: "paperclip_runner",
+      taskKey: f.issues[0]!.id, sessionParamsJson: { sessionId: randomUUID() } });
+    const response = await patch("claude");
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(response.body.details).toMatchObject({ code: "agent_config_change_resets_conversations", savedSessionCount: 1 });
+    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({ acpxAgent: "cursor" });
+  });
+
+  it("keeps an explicit revision rollback outside the PATCH confirmation contract", async () => {
+    const f = await seedAgent();
+    const service = agentService(db);
+    await service.update(f.agent.id, { title: "Saved configuration" }, { recordRevision: { source: "patch" } });
+    const [revision] = await service.listConfigRevisions(f.agent.id);
+    await service.update(f.agent.id, { adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agent.id, adapterType: "process",
+      taskKey: f.issues[0]!.id, sessionParamsJson: { sessionId: randomUUID() } });
+    const restored = await service.rollbackConfigRevision(f.agent.id, revision!.id, { userId: f.userId });
+    expect(restored?.adapterType).toBe("paperclip_runner");
+    expect(await readSessionRows(f.agent.id, f.companyId)).toHaveLength(0);
+  });
+
+  it("still resets an explicitly managed agent to its declared adapter", async () => {
+    const { companyId } = await seedCompanyWithBoardAccess(db, "Managed reset");
+    const pluginId = randomUUID();
+    const manifest: PaperclipPluginManifestV1 = {
+      id: "paperclip.reset-check", apiVersion: 1, version: "0.1.0", displayName: "Reset check", description: "Test plugin",
+      author: "Paperclip", categories: ["automation"], capabilities: ["agents.managed"], entrypoints: { worker: "./dist/worker.js" },
+      agents: [{ agentKey: "writer", displayName: "Writer", role: "engineer", adapterType: "process", adapterConfig: { command: "true" } }],
+    };
+    await db.insert(plugins).values({ id: pluginId, pluginKey: manifest.id, packageName: "@paperclipai/reset-check",
+      version: manifest.version, apiVersion: manifest.apiVersion, categories: manifest.categories, manifestJson: manifest,
+      status: "ready", installOrder: 1 });
+    const managed = pluginManagedAgentService(db, { pluginId, pluginKey: manifest.id, manifest });
+    const { agentId } = await managed.reconcile("writer", companyId);
+    await db.update(agents).set({ adapterType: "codex_local", adapterConfig: {} }).where(eq(agents.id, agentId!));
+    await db.insert(agentTaskSessions).values({ companyId, agentId: agentId!, adapterType: "codex_local",
+      taskKey: randomUUID(), sessionParamsJson: { sessionId: randomUUID() } });
+    expect((await managed.reset("writer", companyId)).agent?.adapterType).toBe("process");
+    expect(await readSessionRows(agentId!, companyId)).toHaveLength(0);
+  });
 
   it("control: a non-Paperclip-Runner model change behaves as today and keeps its session rows", async () => {
     const f = await seedAgent({ adapterType: "codex_local", sessionCount: 2 });
