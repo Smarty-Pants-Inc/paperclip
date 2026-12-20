@@ -142,12 +142,12 @@ function maskCheckpointQuestionIds(snapshot: PersistedNativeSession, mask: (valu
   let changed = false;
   const maskedPending = pending.map((request) => {
     if (!request || typeof request !== "object" || Array.isArray(request)) return request;
-    const entry = request as Record<string, unknown>;
+    const entry = request as unknown as Record<string, unknown>;
     const input = maskQuestionIds(entry.input, mask);
     const details = maskQuestionIds(entry.details, mask);
     if (input === entry.input && details === entry.details) return request;
     changed = true;
-    return { ...entry, input, details } as typeof request;
+    return { ...entry, input, details } as unknown as typeof request;
   });
   return changed ? { ...snapshot, pendingRuntimeRequests: maskedPending } : snapshot;
 }
