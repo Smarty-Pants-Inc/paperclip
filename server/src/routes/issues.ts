@@ -12474,6 +12474,14 @@ export function issueRoutes(
           issue = updatedIssue;
         }
 
+        // The operator authorized this resulting task decision, not a later
+        // move back to To do. Use the version returned by the locked update.
+        if (executionReconciliation && activeRecoveryAction.evidence.replayDisposition && !chatRetry && !controllerContainment) {
+          const replayTurn = { status: issue.status, statusVersion: issue.statusVersion, lastStatusDecisionId: issue.lastStatusDecisionId };
+          await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({ replayTurn })}::jsonb` })
+            .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
+              eq(issueRecoveryActions.id, activeRecoveryAction.id)));
+        }
         const recordedOutcome = controllerContainment ? "restored" :
           outcome === "restored" &&
           issue.status === "todo" &&

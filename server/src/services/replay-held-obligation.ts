@@ -34,8 +34,8 @@ export async function replayAdmission(tx: Db, task: Task, agentId: string, sourc
   if (!operator && !evidence.replayTurn) return null;
   const recordedAt = parseObject(evidence.executionReconciliation).recordedAt;
   if (typeof recordedAt !== "string" || !["todo", "in_progress"].includes(task.status)
-    || (!operator && (prior.status !== task.status || prior.statusVersion !== task.statusVersion
-      || prior.lastStatusDecisionId !== task.lastStatusDecisionId))
+    || prior.status !== task.status || prior.statusVersion !== task.statusVersion
+    || prior.lastStatusDecisionId !== task.lastStatusDecisionId
     || await replayStopped(tx, task, agentId, operator ? null : sourceRunId, new Date(recordedAt))) return false;
   // Use the saved-comment checkout policy: this is neither the answer to a
   // question nor authority to reopen a dependency block. The system receipt
@@ -136,16 +136,20 @@ export async function parkGrantMessage(tx: Db, input: {
 }, now: Date) {
   const w = agentWakeupRequests;
   const primary = and(eq(w.companyId, input.companyId), eq(w.agentId, input.agentId), eq(w.id, input.wakeId),
-    sql`${w.payload}->>'issueId' = ${input.issueId}`, eq(w.requestedByActorType, "user"),
+    sql`${w.payload}->>'issueId' = ${input.issueId}`, inArray(w.requestedByActorType, ["user", "agent"]),
     "runId" in input.binding
       ? and(eq(w.runId, input.binding.runId), inArray(w.status, ["queued", "claimed"]),
         or(inArray(w.reason, ["issue_commented", "issue_reopened_via_comment"]),
           and(eq(w.reason, "issue_execution_promoted"), sql`${w.payload} ? 'replayStatus'`)))
       : and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
         sql`${w.payload}->>'replayCarrierRunId' = ${input.binding.carrierId}`));
+  // A peer or run-bound author can supply the opening of an already
+  // authorized turn. Returning that text does not return the grant.
   const [message] = await tx.select({ id: issueComments.id, payload: w.payload }).from(w).innerJoin(issueComments, and(
-    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.authorType, "user"),
-    eq(issueComments.authorUserId, w.requestedByActorId), isNull(issueComments.deletedAt), isNull(issueComments.createdByRunId),
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), isNull(issueComments.deletedAt),
+    eq(issueComments.authorType, w.requestedByActorType),
+    or(and(eq(w.requestedByActorType, "user"), eq(issueComments.authorUserId, w.requestedByActorId)),
+      and(eq(w.requestedByActorType, "agent"), sql`${issueComments.authorAgentId}::text = ${w.requestedByActorId}`)),
     sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
   if (!message) return false;
   const { replayStatus: _move, replayCarrierRunId: _carrier, ...payload } = message.payload ?? {};
@@ -166,6 +170,16 @@ export async function returnReplayInputs(tx: Db, run: Pick<typeof heartbeatRuns.
   const passive = { preDispatchInputOnly: true, replayInputOnlyAt: now.getTime(),
     executionWait: { reason: "execution_recovery", recoveryActionId: actionId } };
   const returned = { status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, updatedAt: now };
+  // Stop already returned these instructions to their author's composer.
+  // Each passive message has its own receipt. Leave other authors and reports alone.
+  const withdrawn = parseObject(run.resultJson?.personStop).returned;
+  if (Array.isArray(withdrawn) && withdrawn.length) {
+    await tx.update(w).set({ status: "cancelled", finishedAt: now, updatedAt: now }).where(and(scope,
+      eq(w.runId, run.id), inArray(w.status, ["coalesced", "queued", "claimed"]), eq(w.requestedByActorType, "user"),
+      inArray(sql`${w.payload}->>'commentId'`, withdrawn),
+      or(run.wakeupRequestId ? eq(w.id, run.wakeupRequestId) : undefined,
+        sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId} and ${w.payload} ? 'replayInputOnlyAt'`)));
+  }
   if (run.wakeupRequestId) await parkGrantMessage(tx, { companyId: run.companyId, agentId: run.agentId,
     issueId, actionId, wakeId: run.wakeupRequestId, binding: { runId: run.id } }, now);
   // Already parked inputs retain their original wait details. Later messages
