@@ -44,7 +44,7 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRun
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -2286,12 +2286,24 @@ export async function finalizeNativeRun(input: {
     const capReport = capDecision(proposedDecision.reasonCode);
     const providerReply = (proposedDecision.statusAction === "done" || (capReport && result.reportedWorkDisposition === "done"))
       && reportsOnlyProviderMessage(result);
-    if ((providerReply || (capReport && result.reportedWorkDisposition === "blocked")) &&
-        !isConversation(authoritativeIssue) && await pendingOwnQuestionId(input.db, {
-          companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId,
-        })) {
+    const ownQuestion = (providerReply || capReport) && !isConversation(authoritativeIssue)
+      ? await pendingOwnQuestionId(input.db, { companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId }) : null;
+    if (ownQuestion) {
       proposedDecision = { ...proposedDecision, statusAction: "in_review", toStatus: "in_review",
         reasonCode: OWN_QUESTION_UNANSWERED_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
+    } else if (capReport) {
+      // A dismissal before the status commit cannot have released an applied
+      // question wait. Do not manufacture that wait or continue past it.
+      const [dismissed] = await input.db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, run.companyId), eq(issueThreadInteractions.issueId, authoritativeIssue.id),
+        eq(issueThreadInteractions.sourceRunId, run.id), eq(issueThreadInteractions.kind, "ask_user_questions"),
+        isNotNull(issueThreadInteractions.dismissedAt),
+      )).limit(1);
+      if (dismissed) {
+        const action = redactNativeResultText(assessment.blocker?.unblockAction || CAP_START_MESSAGE);
+        proposedDecision = { ...proposedDecision, statusAction: "blocked", toStatus: "blocked", reasonCode: CAP_START_REFUSED,
+          unblockDescriptor: { owner: "board", action }, effects: [{ kind: "bind_blocker", owner: "board", action }] };
+      }
     }
     if (proposedDecision.statusAction === "done" || proposedDecision.reasonCode === COMPLETION_REVIEW_STAGE_REASON) {
       if (authoritativeIssue.resultSchemaRef) {
@@ -2450,6 +2462,7 @@ export async function finalizeNativeRun(input: {
         requirePlanWaitSource:
           decision.reasonCode === "native_plan_accepted_waiting_for_continuation"
             ? planWait?.source : undefined,
+        requirePendingCapQuestionId: capReport && decision.reasonCode === OWN_QUESTION_UNANSWERED_REASON ? ownQuestion ?? undefined : undefined,
         requireNoPendingChildCompletion: (decision.statusAction === "done" || capDecision(decision.reasonCode)) && !reviewContext
           ? childCompletionRecipient : undefined,
         requireModelRejectionOwner: decision.reasonCode === "native_provider_model_rejected"
@@ -2458,7 +2471,7 @@ export async function finalizeNativeRun(input: {
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
-          || capDecision(decision.reasonCode)
+          || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_CODE
           || decision.reasonCode === NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE
           || decision.reasonCode === NATIVE_AGENT_BLOCKER_CONTINUATION_CODE

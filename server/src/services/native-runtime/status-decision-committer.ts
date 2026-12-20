@@ -1875,6 +1875,7 @@ export async function commitNativeStatusDecision(input: {
   requireMonitorDelivery?: NativeMonitorDelivery;
   requirePreservedMonitorWait?: NativePreservedMonitorWait;
   requireSupersededMonitorWait?: NativeSupersededMonitorWait;
+  requirePendingCapQuestionId?: string;
   requireNoPendingChildCompletion?: NativeChildCompletionRecipient;
   requireReassessmentSource?: {
     phase: string; resultId: string; assessmentId: string; decisionId: string | null; agentId: string;
@@ -2282,6 +2283,16 @@ export async function commitNativeStatusDecision(input: {
         }
         throw error;
       }
+    }
+    if (input.requirePendingCapQuestionId) {
+      // Dismissal takes this same issue lock. If it went first there was no
+      // committed wait for its callback to wake; arbitrate the report again.
+      const [pending] = await tx.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+        eq(issueThreadInteractions.companyId, input.companyId), eq(issueThreadInteractions.issueId, input.issueId),
+        eq(issueThreadInteractions.id, input.requirePendingCapQuestionId), eq(issueThreadInteractions.status, "pending"),
+        isNull(issueThreadInteractions.dismissedAt),
+      ));
+      if (!pending) throw new NativeStatusRaceError();
     }
     // Recheck under the parent status lock: a child can finish between the
     // finalizer's read and this commit. Re-arbitrate instead of discarding its wake.
