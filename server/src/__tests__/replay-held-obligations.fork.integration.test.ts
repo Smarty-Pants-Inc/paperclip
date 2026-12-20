@@ -31,6 +31,7 @@ import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.j
 import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
 import { updateSystemRecovery } from "../services/system-recovery.js";
 import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
+import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision", () => {
@@ -250,11 +251,47 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     return request(app);
   }
 
-  it.each(["complete", "exhausted"] as const)("the retained-file writer leaves the return owner empty: %s", async state => {
+  async function checkFenced(f: Awaited<ReturnType<typeof fixture>>, drainFirst: boolean, descriptor?: Record<string, unknown>) {
+    const saved = (await f.wakes()).find(w => w.payload?.commentId === f.commentId)!;
+    await f.sweep(drainFirst);
+    await f.sweep(!drainFirst);
+    expect.soft(await f.runs()).toHaveLength(0);
+    expect.soft((await f.wakes()).find(w => w.id === saved.id)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      requestedByActorId: f.sender, requestedByActorType: "agent", payload: { commentId: f.commentId } });
+    const [issue] = await h.db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(issue).toMatchObject(descriptor ? { status: "blocked", unblockDescriptor: descriptor } : { status: "in_progress" });
+  }
+
+  async function newMessage(f: Awaited<ReturnType<typeof fixture>>) {
+    const result = await board(f).post(`/api/issues/${f.issueId}/comments`).send({ body: "The review is complete. Continue the task." }).expect(201);
+    await waitForReal(async () => expect((await f.runs()).map(r => r.status)).toEqual(["succeeded"]), { timeout: 10_000 });
+    await f.sweep();
+    const runs = await f.runs();
+    expect(runs).toHaveLength(1);
+    expect((await f.wakes()).find(w => w.payload?.commentId === f.commentId && w.requestedByActorId === f.sender)).toMatchObject({ runId: runs[0]!.id });
+    const ids = [f.commentId, result.body.id];
+    expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId, commentIds: ids })).toEqual(new Set(ids));
+  }
+
+  it.each([false, true])("a board block after the continuation decision survives release, drain first: %s", async drainFirst => {
+    const f = await fixture();
+    await f.peer();
+    await f.approve();
+    await continueHeldExecutions(h.db);
+    expect((await f.readAction()).evidence.continuationDelivery).toBe("pending");
+    const unblockDescriptor = { owner: "board", action: "Wait for board sign-off" };
+    await board(f).patch(`/api/issues/${f.issueId}`).send({ status: "blocked", unblockDescriptor }).expect(200);
+    await checkFenced(f, drainFirst, unblockDescriptor);
+    expect((await f.readAction()).evidence.continuationDelivery).toBe("invalidated");
+  });
+
+  it.each([["complete", false], ["exhausted", false], ["exhausted", true]] as const)(
+    "the retained-file writer leaves the return owner empty: %s, peer and drain first: %s", async (state, peerFirst) => {
     const f = await fixture("native_session_interrupted", 0, state);
     expect((await f.readAction()).returnOwnerAgentId).toBeNull();
+    if (peerFirst) await f.peer();
     await f.intent();
-    await f.peer();
+    if (!peerFirst) await f.peer();
     await f.approve();
     await f.sweep();
     await f.sweep(true);
@@ -275,6 +312,8 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
           workspaceRepairEvidence: "Copied the retained files and checked the staged changes." } }).expect(200);
       expect(await f.readAction()).toMatchObject({ status: "resolved", evidence: { continuationDelivery: "not_requested" } });
       expect(await f.runs()).toHaveLength(0);
+      await checkFenced(f, peerFirst);
+      await newMessage(f);
     }
     expect((await f.readAction()).returnOwnerAgentId).toBe(f.agentId);
   });
