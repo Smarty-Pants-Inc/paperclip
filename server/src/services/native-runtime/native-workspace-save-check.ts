@@ -2,6 +2,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRunEvents, type Db } from "@paperclipai/db";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import { logger } from "../../middleware/logger.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { readRemoteWorkspaceSaveCheck, remoteWorkspaceCheckScript, remoteWorkspaceSaveCheckTimedOut, type RemoteWorkspaceSaveCheck } from "../remote-workspace-snapshot-archive.js";
 
@@ -31,13 +32,13 @@ export async function finishWorkspaceSaveCheck(input: {
 }): Promise<void> {
   const blocked = input.result.reportedWorkDisposition === "blocked";
   const startedAt = Date.now();
-  const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false) => {
+  const record = (outcome: SaveCheckOutcome["outcome"], reason: string | null, handedBack = false, handedBackReason?: string) => {
     const durationMs = Date.now() - startedAt;
     return appendHeartbeatRunEvent(input.db, { companyId: input.binding.companyId, agentId: input.binding.agentId, runId: input.runId,
       eventType: WORKSPACE_SAVE_CHECK_EVENT_TYPE, stream: "system", level: outcome === "refused" || outcome === "timed_out" ? "warn" : "info",
       message: `workspace save check: ${outcome}${reason ? ` (${reason})` : ""} in ${durationMs} ms`,
       payload: { schema: "paperclip.workspace-save-check.v1", outcome, reason, durationMs, startedAt: new Date(startedAt).toISOString(),
-        ...(blocked ? { disposition: "blocked", handedBack } : {}) },
+        ...(blocked ? { disposition: "blocked", handedBack, ...(handedBackReason ? { handedBackReason } : {}) } : {}) },
     }).then(() => true, () => false); // The record cannot change the finish.
   };
   const workspaceId = input.binding.executionWorkspaceId, leaseId = input.remoteTarget?.leaseId;
@@ -62,10 +63,13 @@ export async function finishWorkspaceSaveCheck(input: {
   }
   // A blocked report hears the refusal once per run. Its record is the mark, so a hand-back that could not be
   // recorded is not made, nor one whose mark cannot be read (unknown): the report goes through, and the save after the
-  // turn holds the task as before.
-  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch(() => null);
+  // turn holds the task as before. An unreadable mark is logged and recorded as such; `reason` keeps the refusal's code.
+  const handedBack = await blockedRefusalHandedBack(input.db, input.binding.companyId, input.runId).catch((error: unknown) => {
+    logger.warn({ runId: input.runId, ...errorKind(error) }, "workspace save check: the blocked refusal's hand-back mark is unreadable");
+    return null;
+  });
   const handBack = handedBack === false;
-  if (await record(outcome, reason, handBack) && handBack) throw new Error(refusal);
+  if (await record(outcome, reason, handBack, handedBack === null ? "check_unreadable" : undefined) && handBack) throw new Error(refusal);
 }
 
 async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string): Promise<boolean> {
@@ -75,6 +79,18 @@ async function blockedRefusalHandedBack(db: Db, companyId: string, runId: string
     sql`${heartbeatRunEvents.payload}->>'disposition' = 'blocked'`,
     sql`${heartbeatRunEvents.payload}->'handedBack' = 'true'::jsonb`)).limit(1);
   return Boolean(row);
+}
+
+/** An error's SQLSTATE code (from it or a cause) and its class: never its message, query, parameters or a path. */
+function errorKind(error: unknown): { code: string | null; errorClass: string } {
+  const seen = new Set<object>();
+  let code: string | null = null;
+  for (let at = error; typeof at === "object" && at !== null && !seen.has(at) && !code; at = (at as { cause?: unknown }).cause) {
+    seen.add(at);
+    const candidate = (at as { code?: unknown }).code;
+    if (typeof candidate === "string" && /^[0-9A-Z]{5}$/.test(candidate)) code = candidate;
+  }
+  return { code, errorClass: error instanceof Error ? error.constructor.name : typeof error };
 }
 
 /**
