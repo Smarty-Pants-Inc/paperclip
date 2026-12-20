@@ -147,9 +147,17 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     await heartbeatService(h.db).drainActiveRunExecutions();
   }
 
-  it.each(["adopted", "unbound", "held"] as const)("only a block waiting for this answer can resume: %s", async phase => {
-    const held = phase === "held";
-    const { app, api, companyId, issueId, ask, runId, workerId, recipient, board } = await setup(true, phase, "wake_assignee", held);
+  it.each(["adopted", "unbound", "held", "held on accept", "wrong source"] as const)("only a block waiting for this answer can resume: %s", async phase => {
+    const held = phase === "held" || phase === "held on accept";
+    const { app, api, companyId, issueId, ask, runId, workerId, recipient, board } = await setup(true,
+      phase === "wrong source" || held ? "held" : phase, phase === "held on accept" ? "wake_assignee_on_accept" : "wake_assignee", held);
+    if (phase === "wrong source") {
+      const other = await h.insertIssue({ companyId, identifier: "ATN-2", title: "Other", status: "done" });
+      const [source] = await h.db.insert(heartbeatRuns).values({ companyId, agentId: workerId, issueId: other,
+        status: "failed", finishedAt: new Date() }).returning();
+      await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{runId}', to_jsonb(${source!.id}::text))` })
+        .where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    }
     const mine = `${api}/attention?view=mine&all=true`;
     const respondent = board(recipient);
     const items = (await request(respondent).get(mine).expect(200)).body;

@@ -215,7 +215,7 @@ export async function probeBlockedRootsFastPath(
           )
         )
       end as has_active_work,
-      case when p.has_blocker_edge then false else ${pendingQuestion} end as has_pending_question,
+      ${pendingQuestion} as has_pending_question,
       case when p.has_blocker_edge then false else ${openRecovery} end as has_open_recovery
     from probed p
   `);
