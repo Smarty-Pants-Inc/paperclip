@@ -35,9 +35,9 @@ export async function isAbandonedPreparedRemoteWorkspace(db: Db, run: Run): Prom
   return matchesAbandonedPreparedRemoteWorkspace(run.id, reference, workspace?.metadata);
 }
 
-const abandonedEpochSchemaLiteral = sql.raw(`'${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA.replaceAll("'", "''")}'`);
-
 export function abandonedPreparedRemoteWorkspaceExists() {
+  // The epoch module can still be initializing when recovery loads this service.
+  const abandonedEpochSchemaLiteral = sql.raw(`'${REMOTE_WORKSPACE_ABANDONED_EPOCH_SCHEMA.replaceAll("'", "''")}'`);
   const reference = sql`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`;
   const workspaceId = textAsUuid(sql`(${reference}->>'workspaceId')`);
   return sql`(${heartbeatRuns.runnerProfileJson}->'nativeWorkspaceSync' is null and ${reference}->>'state' = 'prepared'
