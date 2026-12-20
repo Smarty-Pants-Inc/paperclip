@@ -1,6 +1,7 @@
-import { and, desc, eq, gte, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, personStopReceipts, type Db, type issues } from "@paperclipai/db";
 import { parseObject } from "../adapters/utils.js";
+import { withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import type { SavedDecision } from "./saved-receipt-authority.js";
 
@@ -97,18 +98,43 @@ export async function personReplayGrant(tx: Db, task: Task, evidence: Record<str
   return !!message;
 }
 
+export function beforeReplayHandoff(run: Pick<typeof heartbeatRuns.$inferSelect, "resultJson" | "usageJson">) {
+  return !run.resultJson?.firstTurnDispatchCommitted && !parseObject(run.usageJson?.budgetDispatch).handedOffAt;
+}
+
 /** A newer decision can win after admission but before the provider handoff.
  * Return only the passive inputs of the cancelled turn, never its authority. */
 export async function returnReplayInputs(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, now: Date) {
   const actionId = parseObject(parseObject(run.contextSnapshot?.savedPersonDecision).wait).recoveryActionId ?? run.contextSnapshot?.recoveryActionId;
-  if (typeof actionId !== "string" || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
-  await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null,
-    updatedAt: now, payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{replayInputOnlyAt}', to_jsonb(${now.getTime()}::bigint))`,
-  }).where(and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
-    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-    sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`,
-    sql`${agentWakeupRequests.payload}->'preDispatchInputOnly' = 'true'::jsonb and ${agentWakeupRequests.payload} ? 'replayInputOnlyAt'`));
+  if (typeof actionId !== "string" || !beforeReplayHandoff(run)) return null;
+  const w = agentWakeupRequests;
+  const scope = and(eq(w.companyId, run.companyId), eq(w.agentId, run.agentId), sql`${w.payload}->>'issueId' = ${issueId}`);
+  const passive = { preDispatchInputOnly: true, replayInputOnlyAt: now.getTime(),
+    executionWait: { reason: "execution_recovery", recoveryActionId: actionId } };
+  const returned = { status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, updatedAt: now };
+  // The primary's envelope also lists its riders. Give back just the
+  // person's own committed instruction on that receipt, never a Retry,
+  // status change or the system wake that originally authorized the turn.
+  if (run.wakeupRequestId) {
+    const primary = and(scope, eq(w.id, run.wakeupRequestId), eq(w.runId, run.id), inArray(w.status, ["queued", "claimed"]),
+      eq(w.requestedByActorType, "user"), inArray(w.reason, ["issue_commented", "issue_reopened_via_comment"]));
+    const [message] = await tx.select({ id: issueComments.id, payload: w.payload }).from(w).innerJoin(issueComments, and(
+      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
+      eq(issueComments.authorUserId, w.requestedByActorId), isNull(issueComments.deletedAt),
+      sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
+    if (message) await tx.update(w).set({ ...returned,
+      payload: withQueuedCommentIdsInWakePayload({ ...message.payload, ...passive }, [message.id]) }).where(primary);
+  }
+  // Already parked inputs retain their original wait details. Later messages
+  // belonged to the ordinary busy queue until this exact run stood down.
+  await tx.update(w).set({ ...returned, payload: sql`case when ${w.runId} is null
+    then (${w.payload} - 'replayCarrierRunId') || ${JSON.stringify(passive)}::jsonb
+    else jsonb_set(${w.payload}, '{replayInputOnlyAt}', to_jsonb(${now.getTime()}::bigint)) end` })
+    .where(and(scope, or(
+      and(eq(w.runId, run.id), eq(w.status, "coalesced"), sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`,
+        sql`${w.payload}->'preDispatchInputOnly' = 'true'::jsonb and ${w.payload} ? 'replayInputOnlyAt'`),
+      and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
+        sql`${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented' and ${w.payload}->>'replayCarrierRunId' = ${run.id}`))));
   return null;
 }
 

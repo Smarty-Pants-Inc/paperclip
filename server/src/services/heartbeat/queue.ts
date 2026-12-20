@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { parkReplayInputs, personReplayGrant, replayAdmission, replayTurn, replayWait } from "../replay-held-obligation.js";
+import { beforeReplayHandoff, parkReplayInputs, personReplayGrant, replayAdmission, replayTurn, replayWait } from "../replay-held-obligation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
@@ -6830,6 +6830,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
+            // A newer decision may withdraw this carrier before dispatch. Keep
+            // each ordinary follow-up separate so only that cancellation can
+            // park it; a successful release still uses the ordinary drain.
+            const behindReplay = reason === "issue_commented" && wakeCommentId && !durableRequest && !executionWaitRequestId &&
+              holder.agentId === agentId && savedDecision(holder)?.wait?.reason === "replay_continuation" && beforeReplayHandoff(holder);
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
               issueId: issue.id,
@@ -6844,7 +6849,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+              allowRunCoalescing: behindReplay || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
@@ -6861,7 +6866,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
+              payload: behindReplay ? { ...payload, replayCarrierRunId: holder.id }
+                : source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
                 ? { ...payload, dependencyWait: { runId: activeExecutionRun.id, statusVersion: issue.statusVersion,
                   lastStatusDecisionId: issue.lastStatusDecisionId } } : payload,
               requestedByActorType: opts.requestedByActorType ?? null,
@@ -7241,7 +7247,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             async recordContinuationDelivery(runId) {
               if (waiting?.repair && replay) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence}
-                  || ${JSON.stringify({ replayReleasedByRunId: runId })}::jsonb` }).where(eq(issueRecoveryActions.id, waiting.id));
+                  || ${JSON.stringify({ replayReleasedByRunId: runId })}::jsonb` }).where(and(
+                    eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, waiting.id)));
               }
               // Bind an automatic crash continuation to its run before dispatch can read the decision.
               if (ownsReconstructionContinuation || (keptCrash && reconciledSourceRunId)) {
