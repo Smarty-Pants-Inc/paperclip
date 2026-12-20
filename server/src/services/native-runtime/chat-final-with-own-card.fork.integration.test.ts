@@ -314,6 +314,26 @@ suite("the final text of a chat run that makes its own card or ends yielded", ()
       chat: (await db.select({ status: issues.status, state: issues.conversationState }).from(issues).where(eq(issues.id, issueId)))[0] };
   }
 
+  it("a promoted chat wake never takes another company's session with the same task key", async () => {
+    const chat = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "unread" });
+    const other = await chatRun({ disposition: "yielded", ownCard: true, parked: true, ackedSteer: "unread" });
+    const owner = { companyId: other.companyId, agentId: other.agentId, adapterType: "paperclip_runner" };
+    const promote = async ({ companyId, agentId, issueId, userId, runId, queueId }: typeof chat) => {
+      await wakeQueue(userId).releaseIssueExecution({ companyId, runId, now: new Date(), suppressImmediateRecovery: true } as never);
+      const rows = await db.select({ session: heartbeatRuns.sessionIdBefore }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.wakeupRequestId, queueId!),
+        sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
+      ));
+      expect(rows).toHaveLength(1);
+      return rows[0]!.session;
+    };
+    // The only saved session belongs to the other company. Then give that agent its own matching task as well.
+    await db.insert(agentTaskSessions).values({ ...owner, taskKey: chat.issueId, sessionDisplayId: "other-company" });
+    expect(await promote(chat)).toBeNull();
+    await db.insert(agentTaskSessions).values({ ...owner, taskKey: other.issueId, sessionDisplayId: "own-task" });
+    expect(await promote(other)).toBe("own-task");
+  }, 60_000);
+
   it("control: a finished turn with no card of its own puts its final text in the chat", async () => {
     const settled = await chatRun({ disposition: "done", ownCard: false });
     expect(settled.bodies).toEqual([FINAL]);
