@@ -1,14 +1,17 @@
+import { randomUUID } from "node:crypto";
 import { and, eq, ne } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues } from "@paperclipai/db";
+import { agentWakeupRequests, completionContracts, heartbeatRuns, issueComments, issueQuestionResponseDeliveries,
+  issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, statusDecisions } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
+import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
 import { readSystemRecovery } from "../services/system-recovery-state.js";
@@ -20,8 +23,37 @@ describe("a person's answer behind a recovery hold", () => {
   beforeAll(() => closeProcessRunAdmission());
   afterAll(() => resetProcessRunAdmissionForTests());
 
-  it.each(["resolved", "no hold", "comment", "Stop", "turn Stop", "wrong actor", "unassigned", "closed", "already delivered"])(
-    "preserves the saved input: %s", async scenario => {
+  async function commitBlock(companyId: string, issueId: string, runId: string, userId: string, questionId: string) {
+    const { db } = ctx;
+    // Make the pending question historical during finalization, then current again.
+    const [note] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "I will answer shortly.", createdAt: new Date(Date.now() + 1_000) }).returning();
+    const contractId = randomUUID(), resultId = randomUUID();
+    await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+      completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "test", criteria: [] }, canonicalSha256: randomUUID(),
+      createdByActorType: "system", createdByActorId: "test" });
+    await db.update(heartbeatRuns).set({ completionContractId: contractId, responsibleUserId: userId }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+      serverFingerprint: randomUUID(), canonicalSha256: randomUUID(), schemaStatus: "accepted", resultJson: {
+        result: { schema: "paperclip.run_result.v1", reportedWorkDisposition: "blocked", summary: "Waiting for the report choice.",
+          completionClaim: { contractRevision: "test", objectiveSatisfied: false, criteria: [],
+            remainingWork: [{ description: "Write the report", blocksCompletion: true }] },
+          blocker: { owner: { kind: "external", name: "Editor" }, scope: "current_track", reasonCode: "other", unblockAction: "Choose a report" },
+          evidence: [], verification: [], attentionRequests: [], artifacts: [] },
+        terminal: { schema: "paperclip.prp.terminal.v1", runTerminalState: "succeeded", turnTerminalState: "completed", reportedWorkDisposition: "blocked" },
+      } });
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed", resultId });
+    expect(await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true })).toMatchObject({ phase: "committed" });
+    const [decision] = await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
+    expect(decision).toMatchObject({ applicationState: "applied", toStatus: "blocked", decisionJson: { awaitingInteractionIds: [questionId] } });
+    await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, note.id));
+  }
+
+  const cases = ["resolved", "decision", "no hold", "comment", "Stop", "turn Stop", "wrong actor", "unassigned", "closed", "already delivered"];
+  it.each(cases)("preserves the saved input: %s", async scenario => {
     const { companyId, issue, source, agent, actorId } = await ctx.fixture();
     const { db, heartbeat } = ctx;
     const issueId = issue.id, runId = source.id, agentId = agent.id;
@@ -33,9 +65,10 @@ describe("a person's answer behind a recovery hold", () => {
       payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?", selectionMode: "single", required: true,
         options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
     }, { agentId, runId });
-    await db.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure", errorCode: "native_session_interrupted",
+    await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
+    if (scenario === "decision" || scenario === "no hold") await commitBlock(companyId, issueId, runId, actorId, card!.id);
+    else await db.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure", errorCode: "native_session_interrupted",
       finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
-    if (scenario !== "no hold") await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
     const [hold] = scenario === "no hold" ? [] : await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId,
       kind: "active_run_watchdog", cause: "native_continuation_requires_reconciliation", ownerType: "system",
       fingerprint: `native-terminal:${runId}`, nextAction: "Recover workspace", evidence: { runId } }).returning();
@@ -88,12 +121,18 @@ describe("a person's answer behind a recovery hold", () => {
         { ...current, state: "complete", phase: "reconcile_effects", revision: current.revision + 1, attempts: 1 })).toBe(true);
       expect(await issueRecoveryActionService(db).resolveActiveForIssue({ companyId, sourceIssueId: issueId,
         actionId: hold.id, status: "resolved", outcome: "restored" })).toMatchObject({ status: "resolved" });
-      if (scenario !== "closed") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
+      if (scenario === "resolved") {
+        // Resolving recovery alone does not authorize checkout of an unrelated block.
+        await pass();
+        expect(await runs()).toEqual([]);
+        expect(await wakes()).toMatchObject([{ id: saved.id, status: "deferred_issue_execution", runId: null }]);
+      }
+      if (scenario !== "closed" && scenario !== "decision") await db.update(issues).set({ status: "in_progress" }).where(eq(issues.id, issueId));
     }
     const before = await runs();
     await Promise.all([pass(), pass()]);
     await pass();
-    if (!["resolved", "no hold", "comment"].includes(scenario)) {
+    if (!["resolved", "decision", "no hold", "comment"].includes(scenario)) {
       expect(await runs()).toEqual(before);
       expect(await wakes()).toMatchObject([{ id: saved.id, status: "deferred_issue_execution", runId: null }]);
     } else if (card) {
