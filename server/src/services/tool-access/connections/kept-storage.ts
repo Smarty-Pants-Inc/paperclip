@@ -249,7 +249,9 @@ export async function reserveCompanyDeletionKeptStorage(tx: WriteTx, companyIds:
   const limit = keptStorageLimit();
   // A claim that adds nothing beyond the entries its companies already hold is never refused, even while the count is past
   // the limit: admitting it cannot raise the count, and its teardown is what clears an entry no teardown is running for.
-  if (charged > 0 && now.bytes + charged > limit.bytes) throw refusal("company_deletion", total);
+  // The refusal names what the claim would add to the count: its bytes beyond its companies' own entries, and the rows
+  // their teardowns would queue.
+  if (charged > 0 && now.bytes + charged > limit.bytes) throw refusal("company_deletion", { rows: total.rows, bytes: charged });
   for (const row of each) {
     if (!row.rows) continue;
     await tx.update(companies).set({

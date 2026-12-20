@@ -40,8 +40,9 @@ export type CompanyAssetCopy = { id: string; objectKey: string };
 /**
  * Queues a company's stored objects, early in its teardown, while their records still say what they are. Returns the
  * rows written for its assets: the teardown deletes the assets only later, and an asset another transaction removes in
- * between (an attachment removal, a task removal, capture retention) is queued by that transaction too. The teardown
- * then hands these rows to retractCompanyAssetCopiesQueuedElsewhere.
+ * between (an attachment removal or a task removal) is queued by that transaction too. The teardown then hands these
+ * rows to retractCompanyAssetCopiesQueuedElsewhere. Until the teardown ends, such an object counts twice: queued by the
+ * removal, and within the company's reservation; more than is kept, never less.
  */
 export async function requestCompanyStoredObjectDeletion(tx: Db, companyId: string): Promise<CompanyAssetCopy[]> {
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.toolConnectionContentDeletion);

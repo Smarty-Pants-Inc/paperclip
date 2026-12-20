@@ -91,7 +91,10 @@ async function startServerProcess(databaseUrl: string, home: string, env: Record
     async stop() {
       if (exited) return;
       child.kill("SIGTERM");
+      // A server still waiting on work (a backup that never returns, on an older head) is killed after the deadline.
+      const killer = setTimeout(() => child.kill("SIGKILL"), DEADLINE_MS);
       await exit;
+      clearTimeout(killer);
     },
   };
 }
@@ -480,7 +483,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
     // reserved), and its teardown copies the attachment's asset into the queue: a trigger on that copy then waits on a
     // lock this test holds, before the teardown locks A's tasks or deletes the asset. Meanwhile the board removes the
     // same attachment: it deletes the asset and queues it itself. When A's teardown finishes, the object must be queued
-    // once and counted once (LIMIT - 40), so that company B's 20-byte attachment removal, which fits, is admitted.
+    // once and counted once (LIMIT - 40), so that company B's 20-byte attachment removal, which fits, is admitted. While
+    // A's teardown still runs, A's 30 bytes count twice (queued, and within A's reservation), and B's removal is refused.
     const suffix = randomUUID().replaceAll("-", "");
     const hold = `kept_storage_copy_hold_${suffix}`;
     const key = 1 + Math.floor(Math.random() * 2_000_000_000);
@@ -518,6 +522,15 @@ describe("what is kept while connection content deletion is off, and its limit, 
       const removed = await server.api("DELETE", `/attachments/${savedA.attachmentId}`);
       expect(removed.status, JSON.stringify(removed.body)).toBe(200);
       expect(answer).toBeNull();
+      // Until A's teardown ends, A's 30 bytes count twice: queued by the board, and still within A's reservation (990).
+      // B's 20 bytes would fit next to the 960 distinct bytes, but not next to 990: refused, and nothing deleted. More
+      // is counted than is kept, never less, and only while A's own teardown runs.
+      expect((await report()).limitUsedBytes, "A's bytes queued and still reserved while its teardown runs").toBe(LIMIT - 10);
+      const meanwhile = await server.api("DELETE", `/attachments/${savedB.attachmentId}`);
+      expect(meanwhile.status, JSON.stringify(meanwhile.body)).toBe(409);
+      expect(meanwhile.body).toMatchObject({ details: { code: "kept_storage_limit_reached", action: "attachment_removal", addingBytes: 20 } });
+      expect(await exists(savedB.objectKey)).toBe(true);
+      expect(await queued(b.companyId)).toEqual([]);
 
       release();
       await holder;
@@ -1275,61 +1288,74 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("returns from a backup whose connection outlived its lifetime and then dropped, and its owner takes the next one", async () => {
-    // The server's backup owner runs a backup on a connection string that asks the driver for a one-second connection
-    // lifetime (its max_lifetime option). A lock held on verification stops the backup there, past that lifetime;
-    // then the backup's database session is ended, as a dropped connection would be. The failed backup must return
-    // within the deadline, so that the same owner, which runs one backup at a time, takes the next request.
-    const { createDatabaseBackupOwner } = await import("../services/database-backup-owner.js");
-    const backupDir = await mkdtemp(join(home, "backup-"));
-    const url = new URL(database.connectionString);
-    url.searchParams.set("max_lifetime", "1");
-    const quiet = { info: () => undefined, warn: () => undefined, error: () => undefined };
-    const owner = createDatabaseBackupOwner({ connectionString: url.toString(), backupDir, logger: quiet,
-      getRetention: async () => ({ dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 }) });
-    const holder = await db.$client.reserve();
-    let held = true;
+  it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
+    // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second
+    // connection lifetime (its max_lifetime option). Its manual backup (POST /api/instance/database-backups) is stopped
+    // by a lock this test holds on verification, at that table's row count. Once the backup's session is older than its
+    // lifetime, the session is ended, as a dropped connection would be. The failed request must be answered within the
+    // deadline, and the same server, which runs one backup at a time, must then take the next request.
+    const lifetimeHome = await mkdtemp(join(tmpdir(), "kept-storage-lifetime-"));
+    await writeFile(join(lifetimeHome, "master.key"), randomBytes(32).toString("hex"), { mode: 0o600 });
+    let lifetimeDatabase: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+    let lifetimeServer: Awaited<ReturnType<typeof startServerProcess>> | null = null;
+    let lifetimeDb: ReturnType<typeof createDb> | null = null;
+    let holder: Awaited<ReturnType<ReturnType<typeof createDb>["$client"]["reserve"]>> | null = null;
+    let held = false;
     let first: Promise<unknown> | undefined;
     try {
+      lifetimeDatabase = await startEmbeddedPostgresTestDatabase("paperclip-kept-storage-lifetime-");
+      const url = new URL(lifetimeDatabase.connectionString);
+      url.searchParams.set("max_lifetime", "1");
+      lifetimeServer = await startServerProcess(url.toString(), lifetimeHome, {});
+      lifetimeDb = createDb(lifetimeDatabase.connectionString);
+      holder = await lifetimeDb.$client.reserve();
       await holder`begin`;
       await holder`lock table verification in access exclusive mode`;
-      const holderPid = Number((await holder`select pg_backend_pid() as pid`)[0]?.pid);
-      let settled: { ok: boolean; error?: unknown } | null = null;
-      first = owner("manual").then(() => { settled = { ok: true }; }, (error: unknown) => { settled = { ok: false, error }; });
-      const waiting = async () => (await db.execute(sql`select l.pid from pg_locks l
-        where l.relation = 'verification'::regclass and not l.granted and l.pid <> ${holderPid}`) as unknown as Array<{ pid: unknown }>)
-        .map((row) => Number(row.pid));
-      let backupPid: number | undefined;
-      const reachedBy = Date.now() + DEADLINE_MS;
-      while (backupPid === undefined) {
-        backupPid = (await waiting())[0];
-        if (settled) throw new Error(`The backup ended before it reached verification: ${JSON.stringify(settled)}`);
-        if (Date.now() > reachedBy) throw new Error("Not reached by the deadline: the backup waiting on verification");
-        if (backupPid === undefined) await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      // Past the one-second lifetime, its connection still in the backup's transaction; then it drops.
-      await new Promise((resolve) => setTimeout(resolve, 2_500));
-      expect(settled).toBeNull();
-      await db.execute(sql`select pg_terminate_backend(${backupPid})`);
-      const returnedBy = Date.now() + 30_000;
-      while (!settled) {
-        if (Date.now() > returnedBy) throw new Error("The backup did not return after its connection dropped");
+      held = true;
+      let answer: { status: number; body: Record<string, any> } | null = null;
+      // A request that fails without an answer (the server gone) counts as answered with status 0.
+      first = lifetimeServer.api("POST", "/instance/database-backups").then((response) => (answer = response),
+        (error: unknown) => (answer = { status: 0, body: { error: String(error) } }));
+      // The backup's own session, waiting on verification at its row count, read from pg_stat_activity and pg_locks.
+      const countQuery = 'SELECT count(*)::int AS n FROM "public"."verification"';
+      const backupSession = async () => (await lifetimeDb!.execute(sql`select a.pid, a.query,
+          extract(epoch from now() - a.backend_start)::float8 as age
+        from pg_locks l join pg_stat_activity a on a.pid = l.pid
+        where l.relation = 'verification'::regclass and not l.granted and a.datname = current_database()`) as unknown as
+        Array<{ pid: unknown; query: unknown; age: unknown }>).filter((row) => String(row.query).endsWith(countQuery));
+      const deadline = Date.now() + DEADLINE_MS;
+      let pid: number | undefined;
+      for (;;) {
+        const [session] = await backupSession();
+        if (answer) throw new Error(`The backup was answered before it reached verification: ${JSON.stringify(answer)}`);
+        // Past its one-second lifetime, with half a second to spare, and still in the backup's transaction.
+        if (session && Number(session.age) > 1.5) { pid = Number(session.pid); break; }
+        if (Date.now() > deadline) throw new Error("Not reached by the deadline: the backup's session waiting on verification past its lifetime");
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      expect((settled as { ok: boolean }).ok, "the backup whose connection dropped fails").toBe(false);
+      const [ended] = await lifetimeDb.execute(sql`select pg_terminate_backend(${pid}) as ended`) as unknown as Array<{ ended: unknown }>;
+      expect(ended?.ended).toBe(true);
+      const answeredBy = Date.now() + 30_000;
+      while (!answer) {
+        if (Date.now() > answeredBy) throw new Error("The backup was not answered after its connection dropped");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect((answer as { status: number }).status, "the backup whose connection dropped fails").toBeGreaterThanOrEqual(500);
 
       await holder`commit`;
-      holder.release();
       held = false;
-      const next = await owner("manual");
-      expect(next?.backupFile, "the same owner takes the next backup").toBeTruthy();
-      expect((await stat(next!.backupFile)).size).toBeGreaterThan(0);
+      const next = await lifetimeServer.api("POST", "/instance/database-backups");
+      expect(next.status, JSON.stringify(next.body)).toBe(201);
+      expect(next.body.backupFile, "the same server takes the next backup").toBeTruthy();
+      expect((await stat(next.body.backupFile)).size).toBeGreaterThan(0);
     } finally {
-      if (held) {
-        await holder`rollback`.catch(() => undefined);
-        holder.release();
-      }
-      await rm(backupDir, { recursive: true, force: true });
+      if (held && holder) await holder`rollback`.catch(() => undefined);
+      holder?.release();
+      await lifetimeServer?.stop();
+      await first?.catch(() => undefined);
+      await lifetimeDb?.$client.end();
+      await lifetimeDatabase?.cleanup();
+      await rm(lifetimeHome, { recursive: true, force: true });
     }
-  }, 180_000);
+  }, 420_000);
 });
