@@ -25,7 +25,7 @@ import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/n
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
 import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource } from "../fresh-continuation-fallback.js";
-import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
+import { endedBeforeStartingWorkSql, notifyLateReplayWait } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
 import { isRunControllerReady, lockRunControllerReadiness, refreshRunStartYieldIfStale } from "../run-start-handover.js";
@@ -5228,6 +5228,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // person's own message or Retry is saved, its backed-off task continues now.
             if (opts.requestedByActorType === "user") {
               await continueBackedOffTaskForPersonInput(tx as unknown as Db, { companyId: issue.companyId, issueId: issue.id });
+            } else if (!wakeCommentId && !taskRetryActorId && executionBlocker.recoveryActionId && continuationWait.reason === "execution_recovery") {
+              await notifyLateReplayWait(tx as unknown as Db, issue.companyId, issue.id, executionBlocker.recoveryActionId);
             }
             return deferred;
           };

@@ -101,12 +101,43 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
   return { recent, personAsked };
 }
 
+/** A later request for this task met this exact no-replay veto. A skipped
+ * automatic wake only identifies an outstanding obligation; it isn't input. */
+export function lateReplayWait() {
+  return sql`(${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.outcome} = 'blocked'
+    and ${issueRecoveryActions.evidence}#>>'{automaticRecovery,replay}' = 'blocked'
+    and exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${issueRecoveryActions.companyId}
+      and w.payload->>'issueId' = ${issueRecoveryActions.sourceIssueId}::text and w.agent_id = ${issues.assigneeAgentId}
+      and w.run_id is null and w.requested_at >= ${issueRecoveryActions.resolvedAt}
+      and w.payload#>>'{executionWait,reason}' = 'execution_recovery'
+      and w.payload#>>'{executionWait,recoveryActionId}' = ${issueRecoveryActions.id}::text
+      and ((w.status = 'skipped' and w.reason = 'execution_reconciliation_required' and w.requested_by_actor_type = 'system')
+        or (w.status = 'deferred_issue_execution' and ((w.requested_by_actor_type = 'agent' and w.reason = 'issue_commented')
+          or (w.requested_by_actor_type = 'system' and w.reason = 'issue_blockers_resolved'
+            and w.requested_by_actor_id like 'native-status-wake-dispatch:%'))))))`;
+}
+
+/** The disposition worker may already be asleep when the receipt arrives.
+ * Comment admission already notifies it when rearming the continuation cap. */
+export async function notifyLateReplayWait(tx: Db, companyId: string, issueId: string, actionId: string) {
+  const [owed] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.id, actionId), lateReplayWait()));
+  if (owed) await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionDisposition);
+}
+
 /** The backlog pass's eligibility: the one predicate its listing and its deadline query share. */
 export function recentInterruptionSourceSql(now: Date) {
   const { recent, personAsked } = interruptionEligibility({ now, companyId: sql`${issueRecoveryActions.companyId}`,
     issueId: sql`${issueRecoveryActions.sourceIssueId}`,
     sourceRunId: heldRunIdSql() });
-  return sql`(${recent} or ${personAsked})`;
+  // The late request is reason to surface a decision, not permission to
+  // retry an old provider failure. Keep the existing automatic window.
+  return sql`(${recent} or ${personAsked} or (${lateReplayWait()} and exists (
+    select 1 from ${heartbeatRuns} refused where refused.company_id = ${issueRecoveryActions.companyId}
+      and refused.id = ${sourceRunKey(heldRunIdSql())} and refused.runtime_mode = 'native'
+      and refused.error_code in ('cancelled', 'provider_tool_definition_invalid'))))`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],
