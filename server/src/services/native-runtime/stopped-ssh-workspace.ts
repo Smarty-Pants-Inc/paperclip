@@ -253,7 +253,15 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
           || witness.state?.runnerInstanceId !== runnerInstanceId || witness.state.runId !== runId
           || witness.state.normalizedSessionId !== nativeSessionId || witness.state.lifecycle !== "suspended"
           || !witness.state.settled || witness.processes.some(p => p.carriesRunnerId)) throw new Error("ssh_runner_not_stopped");
-        const check = await runner.execute({ command: "node", args: ["-e", CHECK_DIRECTORY, remoteCwd], cwd: "/", timeoutMs: 60_000 });
+        const inspect = () => runner.execute({ command: "node", args: ["-e", CHECK_DIRECTORY, remoteCwd], cwd: "/", timeoutMs: 60_000 });
+        let check = await inspect();
+        // Runner's detached stderr trimmer sleeps 15 s between checks of Runner. Before the capture,
+        // wait a bounded time for such processes to end; after the upload, any process is a writer.
+        for (const deadline = Date.now() + 20_000; firstFiles === undefined && !check.timedOut && check.exitCode === 1
+          && Date.now() < deadline;) {
+          await new Promise(resolve => setTimeout(resolve, 1_000));
+          check = await inspect();
+        }
         const quiet = /^quiet ([0-9a-f]{64})$/.exec(check.stdout);
         if (check.timedOut || check.exitCode !== 0 || !quiet || (firstFiles ??= quiet[1]) !== quiet[1]) throw new Error("ssh_writer_not_stopped");
       };

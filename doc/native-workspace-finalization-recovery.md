@@ -55,7 +55,10 @@ does any other live process of the directory owner's or the SSH account: only
 the check's own ancestors are allowed, because a loop elsewhere can open,
 write and close a task file between two samples. The check runs before the
 capture and again after the upload; each records the size, mode and change
-times of every saved entry, and any difference prevents publication. Only a
+times of every saved entry, and any difference prevents publication. Before
+the capture it waits up to 20 seconds for other processes to end: Runner's
+detached stderr trimmer can outlive Runner by 15 seconds. After the upload it
+does not wait. Only a
 verified writer can publish under the finalizer lock; publication checks the
 same owner, source, lease and workspace generation before waking waiters. A
 later pass never publishes an upload from an earlier stopped save that did
