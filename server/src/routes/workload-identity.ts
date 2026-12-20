@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { z } from "zod";
 import { validate } from "../middleware/validate.js";
 import { workloadIdentityService } from "../services/workload-identity.js";
+import { primaryAgentLinksEnabled } from "../services/primary-agent-links.js";
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 
 const companyIdSchema = z.string().uuid();
@@ -27,6 +28,16 @@ export function workloadIdentityPublicRoutes(db: Db) {
     if (!document) return notPublished(res);
     res.setHeader("Cache-Control", "public, max-age=300");
     res.json(document);
+  });
+  // Links between a person's primary agents have their own key set, never the one connection tokens use.
+  const linkKeys = workloadIdentityService(db, { purpose: "primary_agent_link" });
+  router.get("/oidc/companies/:companyId/primary-agent-links/jwks.json", async (req, res) => {
+    const companyId = companyIdSchema.safeParse(req.params.companyId);
+    if (!companyId.success || !(await primaryAgentLinksEnabled(db))) return notPublished(res);
+    const keySet = await linkKeys.publicKeySet(companyId.data);
+    if (!keySet) return notPublished(res);
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.json(keySet);
   });
   router.get("/oidc/companies/:companyId/jwks.json", async (req, res) => {
     const companyId = companyIdSchema.safeParse(req.params.companyId);

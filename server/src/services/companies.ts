@@ -40,6 +40,7 @@ import {
 import { environmentService } from "./environments.js";
 import { logActivity, persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { builtInAgentService } from "./built-in-agents.js";
+import { announcePrimaryAgentLinksAfterSwitch, onPrimaryAgentLinkSwitchChanged } from "./primary-agent-links.js";
 import type { Company } from "@paperclipai/shared";
 
 
@@ -333,6 +334,11 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
           .update(companies)
           .set({ primaryAgentsCrossCompanyEnabled: enabled, updatedAt: new Date() })
           .where(eq(companies.id, id));
+        // Links between a person's primary agents change with the setting, in this transaction: their stop
+        // history advances, their waiting work stops, and the change is in their audit.
+        await onPrimaryAgentLinkSwitchChanged(tx as unknown as Db, id, {
+          kind: "company_setting", on: enabled, actor: { actorType: "user", actorId: actorUserId },
+        });
         const { publication } = await persistActivity(tx as unknown as Db, {
           companyId: id,
           actorType: "user",
@@ -346,6 +352,8 @@ export function companyService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
       });
       if (!changed) return null;
       if (changed.publication) publishActivity(changed.publication);
+      // Turned back on: say hello to the other half of each link that is usable again. Nothing goes out on Off.
+      if (changed.publication && enabled) await announcePrimaryAgentLinksAfterSwitch(db, id);
       const row = await getCompanyQuery(db)
         .where(eq(companies.id, id))
         .then((rows) => rows[0] ?? null);

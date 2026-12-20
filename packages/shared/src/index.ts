@@ -3321,3 +3321,5 @@ export * from "./records-schema.js";
 export * from "./types/coordination.js";
 export * from "./validators/coordination.js";
 export * from "./coordination-cel.js";
+export * from "./types/primary-agent-link.js";
+export * from "./validators/primary-agent-link.js";

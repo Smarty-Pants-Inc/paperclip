@@ -1,0 +1,58 @@
+import { z } from "zod";
+import {
+  PRIMARY_AGENT_LINK_EXCHANGE_KINDS,
+  PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS,
+  PRIMARY_AGENT_LINK_PEER_REFUSALS,
+} from "../types/primary-agent-link.js";
+
+const peerServerSchema = z.string().trim().min(1).max(2048);
+
+/** R1: an instance admin makes (or reads back, or remakes) one half. Only public facts cross: an address and two ids. */
+export const makePrimaryAgentLinkSchema = z.object({
+  userId: z.string().trim().min(1).max(256),
+  peer: z.object({
+    server: peerServerSchema,
+    companyId: z.string().uuid(),
+    userId: z.string().trim().min(1).max(256),
+    companyName: z.string().trim().max(200).optional().nullable(),
+  }).strict(),
+  /** The evidence date of the checked line that these two logins are one person. */
+  checkedAt: z.string().datetime({ offset: true }),
+}).strict();
+export type MakePrimaryAgentLink = z.infer<typeof makePrimaryAgentLinkSchema>;
+
+export const listPrimaryAgentLinksQuerySchema = z.object({
+  userId: z.string().trim().min(1).max(256).optional(),
+}).strict();
+export type ListPrimaryAgentLinksQuery = z.infer<typeof listPrimaryAgentLinksQuerySchema>;
+
+export const primaryAgentLinkAuditQuerySchema = z.object({
+  linkId: z.string().uuid().optional(),
+  limit: z.coerce.number().int().min(1).max(500).default(100),
+}).strict();
+export type PrimaryAgentLinkAuditQuery = z.infer<typeof primaryAgentLinkAuditQuerySchema>;
+
+/** Admin stop and restart take no fields. */
+export const primaryAgentLinkEmptyBodySchema = z.object({}).strict();
+
+/**
+ * Re-issue: clears "needs re-issue" and re-binds the half to this server's current address. A new address for
+ * the other server is a new bind: it needs a fresh `checkedAt`, later than the half's.
+ */
+export const reissuePrimaryAgentLinkSchema = z.object({
+  peer: z.object({ server: peerServerSchema }).strict().optional(),
+  checkedAt: z.string().datetime({ offset: true }).optional(),
+}).strict();
+export type ReissuePrimaryAgentLink = z.infer<typeof reissuePrimaryAgentLinkSchema>;
+
+/** The body of a call from the other half. Text only; its hash is bound into the signed statement. */
+export const primaryAgentLinkExchangeEnvelopeSchema = z.object({
+  kind: z.enum(PRIMARY_AGENT_LINK_EXCHANGE_KINDS),
+  generation: z.number().int().min(0).max(2_147_483_647),
+  peerGeneration: z.number().int().min(0).max(2_147_483_647).optional(),
+  messageId: z.string().uuid().optional(),
+  inReplyToMessageId: z.string().uuid().optional().nullable(),
+  body: z.string().max(PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS).optional(),
+  refusal: z.enum(PRIMARY_AGENT_LINK_PEER_REFUSALS).optional(),
+}).strict();
+export type PrimaryAgentLinkExchangeEnvelopeInput = z.infer<typeof primaryAgentLinkExchangeEnvelopeSchema>;
