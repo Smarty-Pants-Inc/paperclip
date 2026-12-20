@@ -275,6 +275,206 @@ describeEmbeddedPostgres("remoteWorkspaceSnapshotRetentionService", () => {
     expect(releasedTick).toEqual({ checked: 1, pinned: 0, scheduled: 1, deleted: 0, failed: 0, truncated: false });
   });
 
+  it("keeps a deleted workspace's newest committed generation after the grace and removes only older committed generations", async () => {
+    const start = new Date("2026-12-14T15:00:00.000Z");
+    const { storage, objects, deletedKeys } = createMemoryStorage();
+    const workspaceId = randomUUID();
+    const newestId = randomUUID();
+    const older = [
+      { id: randomUUID(), generation: 1 },
+      { id: randomUUID(), generation: 2 },
+    ];
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "deleted-workspace",
+      status: "archived",
+      metadata: { remoteWorkspace: { snapshotId: newestId, epoch: 1, dirty: false } },
+    });
+    const committedRows: Array<typeof executionWorkspaceSnapshots.$inferInsert> = [
+      ...older.map(row => ({
+        id: row.id,
+        companyId,
+        executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(),
+        generation: row.generation,
+        epoch: 1,
+        status: "committed" as const,
+        deleteAfter: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${row.id}/archive.tar`,
+      })),
+      {
+        id: newestId,
+        companyId,
+        executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(),
+        generation: 3,
+        epoch: 1,
+        status: "committed" as const,
+        deleteAfter: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${newestId}/archive.tar`,
+      },
+    ];
+    for (const row of committedRows) objects.add(row.objectKey!);
+    await db.insert(executionWorkspaceSnapshots).values(committedRows);
+    await db.delete(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId));
+
+    let now = start;
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now });
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 2, deleted: 0, failed: 0, truncated: false });
+    const afterSchedule = new Map((await db.select().from(executionWorkspaceSnapshots)).map(row => [row.id, row]));
+    expect(afterSchedule.get(newestId)).toMatchObject({ status: "committed", deleteAfter: null });
+    for (const row of older) {
+      expect(afterSchedule.get(row.id)).toMatchObject({
+        status: "superseded",
+        deleteAfter: new Date(start.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS),
+      });
+    }
+
+    now = new Date(start.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS + 1_000);
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 0, deleted: 2, failed: 0, truncated: false });
+    const afterCleanup = new Map((await db.select().from(executionWorkspaceSnapshots)).map(row => [row.id, row]));
+    expect(afterCleanup.get(newestId)).toMatchObject({ status: "committed", deleteAfter: null });
+    for (const row of older) expect(afterCleanup.get(row.id)).toMatchObject({ status: "deleted", deleteAfter: null });
+    const olderKeys = committedRows.filter(row => older.some(item => item.id === row.id)).map(row => row.objectKey!);
+    expect(deletedKeys.sort()).toEqual(olderKeys.sort());
+    expect(objects.has(committedRows.find(row => row.id === newestId)!.objectKey!)).toBe(true);
+  });
+
+  it("keeps the newest committed generation of a re-pointed workspace's old line", async () => {
+    const start = new Date("2026-12-14T15:00:00.000Z");
+    const { storage, deletedKeys } = createMemoryStorage();
+    const workspaceId = randomUUID();
+    const replacementWorkspaceId = randomUUID();
+    const replacementSnapshotId = randomUUID();
+    const oldLine = [
+      { id: randomUUID(), generation: 1 },
+      { id: randomUUID(), generation: 2 },
+      { id: randomUUID(), generation: 3 },
+    ];
+    const originalNewestId = oldLine[2]!.id;
+    await db.insert(executionWorkspaces).values([
+      {
+        id: workspaceId,
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "old-workspace",
+        status: "active",
+        metadata: { remoteWorkspace: { snapshotId: originalNewestId, epoch: 1, dirty: false } },
+      },
+      {
+        id: replacementWorkspaceId,
+        companyId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        name: "replacement-workspace",
+        status: "active",
+        metadata: { remoteWorkspace: { snapshotId: replacementSnapshotId, epoch: 1, dirty: false } },
+      },
+    ]);
+    const snapshots: Array<typeof executionWorkspaceSnapshots.$inferInsert> = [
+      ...oldLine.map(row => ({
+        id: row.id,
+        companyId,
+        executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(),
+        generation: row.generation,
+        epoch: 1,
+        status: "committed" as const,
+        deleteAfter: null,
+        objectKey: `${companyId}/workspace-snapshots/${workspaceId}/${row.id}/archive.tar`,
+      })),
+      {
+        id: replacementSnapshotId,
+        companyId,
+        executionWorkspaceId: replacementWorkspaceId,
+        sourceOperationId: randomUUID(),
+        generation: 1,
+        epoch: 1,
+        status: "committed" as const,
+        deleteAfter: null,
+      },
+    ];
+    await db.insert(executionWorkspaceSnapshots).values(snapshots);
+    await db.update(executionWorkspaces).set({
+      metadata: { remoteWorkspace: { snapshotId: replacementSnapshotId, epoch: 1, dirty: false } },
+    }).where(eq(executionWorkspaces.id, workspaceId));
+
+    let now = start;
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now });
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 2, deleted: 0, failed: 0, truncated: false });
+    now = new Date(start.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS + 1_000);
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 0, deleted: 2, failed: 0, truncated: false });
+
+    const rows = new Map((await db.select().from(executionWorkspaceSnapshots)).map(row => [row.id, row]));
+    expect(rows.get(originalNewestId)).toMatchObject({ status: "committed", deleteAfter: null });
+    expect(rows.get(oldLine[0]!.id)).toMatchObject({ status: "deleted", deleteAfter: null });
+    expect(rows.get(oldLine[1]!.id)).toMatchObject({ status: "deleted", deleteAfter: null });
+    expect(rows.get(replacementSnapshotId)).toMatchObject({ status: "committed", deleteAfter: null });
+    expect(deletedKeys).toHaveLength(2);
+  });
+
+  it("still removes superseded generations of a live workspace after the grace", async () => {
+    const start = new Date("2026-12-14T15:00:00.000Z");
+    const { storage, objects, deletedKeys } = createMemoryStorage();
+    const workspaceId = randomUUID();
+    const newestId = randomUUID();
+    await db.insert(executionWorkspaces).values({
+      id: workspaceId,
+      companyId,
+      mode: "isolated_workspace",
+      strategyType: "git_worktree",
+      name: "live-workspace",
+      status: "active",
+      metadata: { remoteWorkspace: { snapshotId: newestId, epoch: 1, dirty: false } },
+    });
+    const superseded = [
+      { id: randomUUID(), generation: 1 },
+      { id: randomUUID(), generation: 2 },
+    ];
+    const keyFor = (id: string) => `${companyId}/workspace-snapshots/${workspaceId}/${id}/archive.tar`;
+    const rows: Array<typeof executionWorkspaceSnapshots.$inferInsert> = [
+      ...superseded.map(row => ({
+        id: row.id,
+        companyId,
+        executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(),
+        generation: row.generation,
+        epoch: 1,
+        status: "superseded" as const,
+        deleteAfter: new Date(start.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS),
+        objectKey: keyFor(row.id),
+      })),
+      {
+        id: newestId,
+        companyId,
+        executionWorkspaceId: workspaceId,
+        sourceOperationId: randomUUID(),
+        generation: 3,
+        epoch: 1,
+        status: "committed" as const,
+        deleteAfter: null,
+        objectKey: keyFor(newestId),
+      },
+    ];
+    for (const row of rows) objects.add(row.objectKey!);
+    await db.insert(executionWorkspaceSnapshots).values(rows);
+
+    let now = start;
+    const service = remoteWorkspaceSnapshotRetentionService(db, { storage, now: () => now });
+    expect(await service.tick()).toEqual({ checked: 0, pinned: 0, scheduled: 0, deleted: 0, failed: 0, truncated: false });
+    now = new Date(start.getTime() + REMOTE_WORKSPACE_SNAPSHOT_GRACE_MS + 1_000);
+    expect(await service.tick()).toEqual({ checked: 2, pinned: 0, scheduled: 0, deleted: 2, failed: 0, truncated: false });
+    const afterCleanup = new Map((await db.select().from(executionWorkspaceSnapshots)).map(row => [row.id, row]));
+    expect(afterCleanup.get(newestId)).toMatchObject({ status: "committed", deleteAfter: null });
+    for (const row of superseded) expect(afterCleanup.get(row.id)).toMatchObject({ status: "deleted", deleteAfter: null });
+    expect(deletedKeys.sort()).toEqual(superseded.map(row => keyFor(row.id)).sort());
+    expect(objects.has(keyFor(newestId))).toBe(true);
+  });
+
   it("uses execution_workspace_snapshots_cleanup_idx under force_generic_plan with 20,000+ historical snapshots", async () => {
     const now = new Date("2026-12-14T15:00:00.000Z");
     const { storage } = createMemoryStorage();
