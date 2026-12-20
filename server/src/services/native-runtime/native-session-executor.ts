@@ -22897,6 +22897,20 @@ export function createRemoteRunnerProcessLauncher(input: {
           );
           continue;
         }
+        if (grace && observed?.exitCode === 45) {
+          // A negative PID read is exit proof only on the original allocation. It may
+          // arrive after a refused reconnect, or before the first reconnect attempt.
+          const window = grace;
+          const bound = !window.refused && !observed.timedOut && providerLeaseId && sandbox?.readRunnerProviderLeaseId &&
+            await monitorLeaseRead(window.deadline, sandbox.readRunnerProviderLeaseId) === providerLeaseId;
+          if (grace !== window) {
+            // Authentication superseded this probe while we checked the lease.
+            observed = null;
+          } else if (!bound || window.refused || !disconnected?.resultsIntact() || Date.now() >= window.deadline) {
+            endGrace("expired");
+            throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
+          }
+        }
         supervisionUnknownSince = null;
         if (grace && spec.isRunnerConnected?.()) endGrace("reconnected");
         if (observed === null || (observed.exitCode === 0 && !observed.timedOut)) {
