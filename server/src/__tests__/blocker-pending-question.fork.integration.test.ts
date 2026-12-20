@@ -20,7 +20,7 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer", () => {
   const h = createAttentionServiceHarness();
 
-  async function setup(question: boolean, adopted: boolean) {
+  async function setup(question: boolean, adopted: boolean, policy: "wake_assignee" | "wake_assignee_on_accept" = "wake_assignee") {
     const { db } = h;
     const { companyId, workerId, reviewerId, errorAgentId } = await h.seedCompany();
     const userId = randomUUID();
@@ -36,11 +36,11 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
       runtimeMode: "native", nativeIssueId: issueId, status: "running", startedAt: new Date(), contextSnapshot: { issueId } }).returning();
     const runId = run!.id;
     const ask = question ? await issueThreadInteractionService(db).create({ companyId, id: issueId }, {
-      kind: "ask_user_questions", sourceRunId: runId, continuationPolicy: "wake_assignee", addresseeUserId: userId,
+      kind: "ask_user_questions", sourceRunId: runId, continuationPolicy: policy, addresseeUserId: userId,
       payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?", selectionMode: "single",
         options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
     }, { agentId: workerId, runId }) : null;
-    if (question) expect(ask).toMatchObject({ status: "pending", continuationPolicy: "wake_assignee" });
+    if (question) expect(ask).toMatchObject({ status: "pending", continuationPolicy: policy });
     await db.update(heartbeatRuns).set({ status: "failed", nativePhase: "terminal_failure",
       errorCode: "native_session_interrupted", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await db.update(issues).set({ status: "blocked" }).where(eq(issues.id, issueId));
@@ -60,19 +60,28 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
     });
     app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))), attentionRoutes(db));
     app.use(errorHandler);
-    return { app, api: `/api/companies/${companyId}`, companyId, issueId, ask, userId, workerId, reviewerId };
+    return { app, api: `/api/companies/${companyId}`, companyId, issueId, ask, userId, reviewerId };
   }
 
-  it.each([true, false])("shows only the pending question, with an adopted recovery: %s", async adopted => {
-    const { app, api, issueId, ask } = await setup(true, adopted);
+  it.each([
+    { adopted: true, policy: "wake_assignee" },
+    { adopted: false, policy: "wake_assignee" },
+    { adopted: true, policy: "wake_assignee_on_accept" },
+  ] as const)("shows only the pending question ($policy, adopted recovery: $adopted)", async ({ adopted, policy }) => {
+    const { app, api, companyId, issueId, ask, userId } = await setup(true, adopted, policy);
+    // A new instruction on another task must not make this question historical.
+    const other = await h.insertIssue({ companyId, identifier: "ATN-2", title: "Other", status: "todo" });
+    await h.db.insert(issueComments).values({ companyId, issueId: other, authorType: "user", authorUserId: userId,
+      body: "Proceed.", createdAt: new Date(new Date(ask!.createdAt).getTime() + 1_000) });
     const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
     expect.soft(mine.items.map((item: { sourceKind: string }) => item.sourceKind)).toEqual(["issue_thread_interaction"]);
-    expect(mine.items.find((item: { sourceKind: string }) => item.sourceKind === "issue_thread_interaction").subject.id).toBe(ask!.id);
+    expect(mine.items).toContainEqual(expect.objectContaining({ subject: expect.objectContaining({ id: ask!.id }) }));
     expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
     const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
     const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
     expect.soft(detail.blockerAttention.state).toBe("covered");
     expect.soft(summary.blockerAttention.state).toBe("covered");
+    expect(summary).not.toHaveProperty("hasPendingPersonQuestion");
   });
 
   it.each(["answered", "dismissed", "historical", "non-waking", "agent-addressed", "unassigned", "cancelled dependency"])(
@@ -85,7 +94,7 @@ describeAttentionEmbeddedPostgres("a blocked task waiting for a person's answer"
         await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: issueId, type: "blocks" });
       } else if (scenario === "historical") {
         await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
-          body: "Continue without this answer.", createdAt: new Date(ask!.createdAt.getTime() + 1_000) });
+          body: "Continue without this answer.", createdAt: new Date(new Date(ask!.createdAt).getTime() + 1_000) });
       } else if (scenario === "unassigned") {
         await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, issueId));
       } else {
