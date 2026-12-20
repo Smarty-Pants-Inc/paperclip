@@ -85,6 +85,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -1216,7 +1217,8 @@ export function useTaskDetailInterfaceMode(conversationMode = false) {
 // Only a mobile task chat locks the page unconditionally. Desktop chats
 // (including Classic) lock it while the visual keyboard is open.
 function TaskDocumentViewport({ mobile }: { mobile: boolean }) {
-  useLayoutEffect(() => {
+  // Descendants measure the viewport in their first layout effects.
+  useInsertionEffect(() => {
     const root = document.documentElement;
     root.dataset.taskViewport = mobile ? "mobile" : "keyboard";
     return () => { delete root.dataset.taskViewport; };

@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useInsertionEffect, useState, type ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import { FlyoutAppearanceProvider } from "@/components/ui/flyout";
 import { AvatarInitialProvider } from "@/components/ui/avatar-initials";
@@ -18,7 +18,7 @@ export function DesignSandboxProvider({ children }: { children: ReactNode }) {
     try { return localStorage.getItem(storageKey) !== "off"; } catch { return true; }
   });
   const enabled = available && selected;
-  useLayoutEffect(() => {
+  useInsertionEffect(() => {
     if (!enabled) return;
     // Use the exact Storybook proposal marker, including its document-wide
     // token propagation to portals. Broad propagation is intentional here.
