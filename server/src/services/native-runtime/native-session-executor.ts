@@ -16071,7 +16071,7 @@ async function executePaperclipNativeSessionAttempt(
   let runnerReplacementCaptured = false;
   const observeToolCallForRunnerLoss = (event: PrpEvent) => {
     const payload = record(event.payload);
-    if (event.eventType === "turn.started") { openToolCalls.clear(); return; }
+    if (event.eventType === "turn.started") { if (!runnerReplacementCaptured) openToolCalls.clear(); return; }
     if (event.eventType === "tool.execution.started") {
       const id = typeof payload.executionId === "string" && payload.executionId
         ? payload.executionId : `seq-${event.sourceSeq}`;
@@ -16094,7 +16094,6 @@ async function executePaperclipNativeSessionAttempt(
     }
   };
   const observeRunnerReplacement = () => {
-    if (runnerReplacementCaptured) return;
     runnerReplacementCaptured = true;
     const open = [...openToolCalls.values()];
     if (open.length > 0) runnerReplacementToolCalls = open;
@@ -16103,7 +16102,7 @@ async function executePaperclipNativeSessionAttempt(
     .map(lease => lease.runnerReplacedObserved())
     .find((observed): observed is { exitCode: number | null; signal: string | null } => observed !== null) ?? null;
   const runnerLostEvidenceFor = (observed: { exitCode: number | null; signal: string | null }) => nativeRunnerLostEvidence({
-    toolCalls: runnerReplacementToolCalls ?? [],
+    toolCalls: runnerReplacementToolCalls ?? [...openToolCalls.values()],
     observedAt: new Date().toISOString(),
     exitCode: observed.exitCode,
     signal: observed.signal,
