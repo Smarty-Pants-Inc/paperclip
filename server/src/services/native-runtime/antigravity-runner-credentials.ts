@@ -83,6 +83,7 @@ export async function prepareAntigravityRunnerCredentials(input: {
   const environment = { ...input.environment };
   // Only grant selection below may opt into a persistent login, never an env override.
   delete environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER;
+  delete environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME;
   delete environment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH;
   const apiKey = Boolean(environment.GEMINI_API_KEY?.trim());
   for (const key of Object.keys(environment)) {
@@ -107,6 +108,7 @@ export async function prepareAntigravityRunnerCredentials(input: {
       throw new Error("An agy-managed sign-in cannot be combined with a managed credential.");
     }
     environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER = input.agySignIn.agyOsUser;
+    environment.PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME = input.agySignIn.agyHome;
     if (input.agySignIn.agyPath) environment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH = input.agySignIn.agyPath;
     return { environment, home: null };
   }

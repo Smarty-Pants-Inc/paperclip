@@ -1,5 +1,5 @@
-import { sql, Subquery } from "drizzle-orm";
-import { chatConversations, chatEndpoints, heartbeatRuns } from "@paperclipai/db";
+import { inArray, sql, Subquery, type SQLWrapper } from "drizzle-orm";
+import { chatConversations, chatEndpoints, chatPublications, heartbeatRuns } from "@paperclipai/db";
 import type { ChatRunMilestoneScope } from "./chat-run-milestone-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 
@@ -54,6 +54,25 @@ export function chatRunMilestoneSource(since: Date, scope?: ChatRunMilestoneScop
 
 export type ChatRunMilestoneSourceScope = { companyId: string; issueId?: string };
 
+export const OWNERSHIP_ATTENTION_CODES = [
+  "native_execution_ownership_unverified",
+  "native_adopted_runner_authentication_timeout",
+] as const;
+
+/** The early run filter and the final per-conversation check must agree. */
+export function chatRunMilestoneKey(endpointId: SQLWrapper) {
+  const milestoneFromStatus = sql<string>`case
+    when ${heartbeatRuns.status} = 'queued' then 'queued'
+    when ${heartbeatRuns.status} = 'running'
+      and ${inArray(heartbeatRuns.errorCode, [...OWNERSHIP_ATTENTION_CODES])}
+      then 'waiting_for_input'
+    when ${heartbeatRuns.status} = 'running' then 'working'
+    when ${heartbeatRuns.status} = 'succeeded' then 'completed'
+    else 'failed'
+  end`;
+  return sql<string>`'run:' || ${heartbeatRuns.id}::text || ':' || ${milestoneFromStatus} || ':' || ${endpointId}::text`;
+}
+
 /** Run states that can have a lifecycle milestone. */
 export const CHAT_MILESTONE_RUN_STATUSES = [
   "queued", "running", "succeeded", "interrupted", "failed", "timed_out", "cancelled",
@@ -97,7 +116,8 @@ function contextCommentIdsSql() {
  * The lifecycle milestone sweep's candidate set: the same fence as
  * chatRunMilestoneSource, narrowed to what the sweep's own joins require. A
  * run qualifies when it has a milestone state and its task has an open
- * conversation on an automatic endpoint assigned to the run's agent.
+ * conversation on an automatic endpoint assigned to the run's agent that
+ * still needs this milestone. Skip fully published runs before copying context.
  *
  * The caller's company and task scope is applied inside the fence, so a
  * scoped sweep reads only that scope's runs. The context values the caller
@@ -147,8 +167,9 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             ${heartbeatRuns.nativeIssueId}, ${heartbeatRuns.issueId},
             ${heartbeatRuns.contextSnapshot}, open_chat.issue_id::text as bound_issue_id
           from (
-            select distinct ${chatConversations.companyId} as company_id,
-              ${chatConversations.issueId} as issue_id, ${chatEndpoints.assignedAgentId} as agent_id
+            select ${chatConversations.companyId} as company_id,
+              ${chatConversations.issueId} as issue_id, ${chatEndpoints.assignedAgentId} as agent_id,
+              array_agg(distinct ${chatConversations.endpointId}) as endpoint_ids
             from ${chatConversations}
             inner join ${chatEndpoints}
               on ${chatEndpoints.companyId} = ${chatConversations.companyId}
@@ -158,6 +179,7 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
               and ${chatEndpoints.assignedAgentId} is not null
               ${scope ? sql`and ${chatConversations.companyId} = ${scope.companyId}::uuid` : sql``}
               ${scope?.issueId ? sql`and ${chatConversations.issueId} = ${scope.issueId}::uuid` : sql``}
+            group by ${chatConversations.companyId}, ${chatConversations.issueId}, ${chatEndpoints.assignedAgentId}
           ) open_chat
           inner join ${heartbeatRuns}
             on ${heartbeatRuns.companyId} = open_chat.company_id
@@ -166,6 +188,15 @@ export function chatRunMilestoneSweepSource(since: Date, scope?: ChatRunMileston
             and ${heartbeatRuns.agentId} = open_chat.agent_id
           where ${heartbeatRuns.updatedAt} >= ${since.toISOString()}::timestamptz
             and ${heartbeatRuns.status} in (${sql.join(CHAT_MILESTONE_RUN_STATUSES.map((status) => sql`${status}`), sql`, `)})
+            and exists (
+              select 1 from unnest(open_chat.endpoint_ids) as destination(id)
+              where not exists (
+                select 1 from ${chatPublications}
+                where ${chatPublications.companyId} = ${heartbeatRuns.companyId}
+                  and ${chatPublications.endpointId} = destination.id
+                  and ${chatPublications.idempotencyKey} = ${chatRunMilestoneKey(sql`destination.id`)}
+              )
+            )
           offset 0
         ) bound
         offset 0

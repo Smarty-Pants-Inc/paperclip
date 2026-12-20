@@ -285,6 +285,16 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.createdAt.desc(), table.id.desc())
       .where(sql`${table.status} in ('failed', 'timed_out') or ${table.errorCode} = 'provider_limit_wait'`)
       .concurrently(),
+    // Match registeredIssueRun in run-secret-redaction.ts. Both issue bindings
+    // can contribute values, but most runs have no registry to read.
+    secretRedactionCtxIssueIdx: index("heartbeat_runs_secret_redaction_ctx_issue_idx")
+      .on(table.companyId, sql`(${table.contextSnapshot} ->> 'issueId')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' and ${table.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`)
+      .concurrently(),
+    secretRedactionPaperclipIssueIdx: index("heartbeat_runs_secret_redaction_paperclip_issue_idx")
+      .on(table.companyId, sql`((${table.contextSnapshot} -> 'paperclipIssue') ->> 'id')`)
+      .where(sql`jsonb_typeof(${table.contextSnapshot} -> 'paperclipSecretRedactions') = 'array' and ${table.contextSnapshot} -> 'paperclipSecretRedactions' <> '[]'::jsonb`)
+      .concurrently(),
     companyCtxIssueCreatedIdx: index("heartbeat_runs_company_ctx_issue_created_idx").on(
       table.companyId,
       sql`(${table.contextSnapshot} ->> 'issueId')`,
@@ -388,6 +398,10 @@ export const heartbeatRuns = pgTable(
       .on(table.companyId, table.agentId)
       .where(sql`${table.costAccountingPending} = true`)
       .concurrently(),
+    companyLateReceiptPendingIdx: index("heartbeat_runs_company_late_receipt_pending_idx")
+      .on(table.companyId, table.agentId)
+      .where(sql`(${table.usageJson}->>'accountingLateReceiptPending') = 'true'`)
+      .concurrently(),
     companyRetryOfActiveIdx: index("heartbeat_runs_company_retry_of_active_idx")
       .on(table.companyId, table.retryOfRunId)
       .where(sql`${table.status} IN ('scheduled_retry', 'queued') AND ${table.retryOfRunId} IS NOT NULL`)
@@ -411,6 +425,14 @@ export const heartbeatRuns = pgTable(
         table.agentId,
         table.createdAt.desc().nullsFirst(),
         table.id.desc().nullsFirst(),
+      )
+      .concurrently(),
+    companyIdAgentResponsibleUserIdx: index("heartbeat_runs_company_id_agent_responsible_user_idx")
+      .on(
+        table.agentId,
+        table.companyId,
+        table.id,
+        table.responsibleUserId,
       )
       .concurrently(),
   }),

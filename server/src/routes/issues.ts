@@ -13,6 +13,7 @@ import {
   isCloudSupportSession,
   runsHiddenFromSupportSession,
   supportSessionGoogleDataRestricted,
+  withoutAgentErrorForSupportSession,
   withoutGoogleActiveRunsForSupportSession,
   withoutGoogleActivityDetailsForSupportSession,
   withoutGoalTextForSupportSession,
@@ -60,7 +61,7 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
-import { recordCompletedHandoffRead, recordCompletedHandoffReads } from "../services/chat-completion-delivery.js";
+import { recordCompletedHandoffRead, recordCompletedHandoffReads, recordHandoffCommentRead } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
 import { runRetainsIssueIdentity } from "../services/task-repository-acquisition.js";
@@ -106,6 +107,7 @@ import {
 import { isNativeWorkspaceExportRepairCause } from "@paperclipai/shared";
 import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
+import { cardMayReturnHeldInput, heldInputRestoredForCard } from "../services/steered-wake-release.js";
 import { confirmNativeControllerStopped, NATIVE_CONTROLLER_HOST_UNVERIFIED } from "../services/native-runtime/native-controller-host-recovery.js";
 import { confirmOwnerGone, OWNER_UNPROVABLE_CAUSE } from "../services/recovery/owner-gone-attestation.js";
 import { OWNABLE_KINDS } from "../services/recovery/ownership-registry.js";
@@ -471,6 +473,8 @@ import { authorizeAgentInboxRead, recordAgentInboxRead } from "./agent-inbox-rea
 import {
   authorizationDeniedDetails,
   authorizationService,
+  ownerPrimaryAccess,
+  issueListReadAccess,
   issueReadSqlCondition,
   readInstanceAdmin,
   projectReadSqlCondition,
@@ -2781,6 +2785,18 @@ async function queueResolvedInteractionContinuationWakeup(input: {
 }) {
   if (!input.issue.assigneeAgentId || isClosedIssueStatus(input.issue.status))
     return;
+  // Input a chat turn held on this card came back in the close's own transaction: that restored wake is the agent's one
+  // wake for this close. A failed read wakes as before (two owners at worst, never none).
+  if (cardMayReturnHeldInput(input.interaction)) {
+    const restored = await heldInputRestoredForCard(input.db, { companyId: input.issue.companyId, cardId: input.interaction.id })
+      .catch((err) => {
+        // Bounded and redacted: a database error can quote the values it was given.
+        logger.warn({ error: redactSensitiveText(err instanceof Error ? err.message : String(err)).slice(0, 500), issueId: input.issue.id,
+          interactionId: input.interaction.id }, "could not read whether held input came back");
+        return false;
+      });
+    if (restored) return;
+  }
 
   const reviewPathLost =
     input.issue.status === "in_review" &&
@@ -2820,6 +2836,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
     !reviewPathLost
   )
     return;
+
   if (input.interaction.status === "expired" && !reviewPathLost) return;
   // A normal interaction continuation is itself the durable recovery path.
   // Do not contaminate that wake with the fallback "review path lost"
@@ -3597,6 +3614,7 @@ function safeRefererPath(req: Request): string | null {
 function issueListRequestKey(input: {
   req: Request;
   companyId: string;
+  ownerGeneration: string | null;
   normalizedQuery: Record<string, unknown>;
   route?: string;
 }) {
@@ -3610,6 +3628,7 @@ function issueListRequestKey(input: {
   const key = stableJson({
     actor: actor.key,
     companyId: input.companyId,
+    ownerGeneration: input.ownerGeneration,
     query: normalizedQuery,
     route,
     // Version the cached projection as well as its query/actor scope. The body
@@ -5733,7 +5752,7 @@ export function issueRoutes(
     action: "issue:comment" | "issue:read" | "issue:mutate",
   ) {
     return access.decide({
-      actor: req.actor,
+      actor: req.method === "DELETE" ? { ...req.actor, ignoreOwnerPrimary: true } : req.actor,
       action,
       resource: {
         type: "issue",
@@ -5986,10 +6005,11 @@ export function issueRoutes(
       responsibleUserId: string | null;
       createdByUserId: string | null;
     },
-    privacyActor = req.actor,
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return null;
-    if (!(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, issue))) return null;
+    // Owner primaries may manage explicit grants, not change the task's visibility.
+    if (!await ownerPrimaryAccess(db, req.actor, issue.companyId)
+      && !await assertCanManageIssuePrivacy(req, res, issue)) return null;
     // Management is scoped to this exact task; an ancestor privacy root is
     // inheritance provenance, never authority to mutate its grants.
     return issue;
@@ -9713,8 +9733,8 @@ export function issueRoutes(
     const readerReq: Request = viewAs ? Object.create(req, { actor: { value: viewAs.actor } }) : req;
     const userId = viewAs ? viewAs.userId : req.actor.userId;
     if (!userId) throw new HttpError(401, "A signed-in user is required");
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, readerReq.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, readerReq.actor),
       actorCanReadCompanyScope(readerReq, companyId),
     ]));
     const listFilters: IssueFilters = {
@@ -9734,7 +9754,7 @@ export function issueRoutes(
       if (prepared.kind !== "compact") throw new Error("Expected compact inbox rows");
       return prepared.body;
     };
-    const requestKey = issueListRequestKey({ req, companyId, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
+    const requestKey = issueListRequestKey({ req, companyId, ownerGeneration: generation, normalizedQuery: viewAs ? { view: "mine-snapshot", viewAsUserId: userId } : { view: "mine-snapshot" }, route: viewAs ? "GET /api/agents/me/inboxes/:userId" : "GET /api/companies/:companyId/inbox/mine" });
     const coordinated = await coordinateIssueListGet({
       req, companyId, requestKey, allowTtlCache: false, retireOnCompanyChange: true, diagnostics: opts.issueListDiagnostics,
       compute: async () => {
@@ -10150,8 +10170,8 @@ export function issueRoutes(
       view: viewDimension,
       hasIds: Boolean(issueIds?.length),
     });
-    const [readCondition, canReadCompanyScope] = await timing.time("access", () => Promise.all([
-      issueReadSqlCondition(db, req.actor),
+    const [{ readCondition, generation }, canReadCompanyScope] = await timing.time("access", () => Promise.all([
+      issueListReadAccess(db, req.actor),
       actorCanReadCompanyScope(req, companyId),
     ]));
 
@@ -10216,12 +10236,12 @@ export function issueRoutes(
       updatedBefore: rawUpdatedBefore,
     };
     // readCondition is a Drizzle SQL object with cyclic internal references;
-    // actor identity already scopes the coordinator key, so only serializable
-    // request filters belong in its normalized query.
+    // use its matching owner generation in the response and in-flight key instead.
     const { readCondition: _readCondition, ...requestKeyFilters } = listFilters;
     const requestKey = issueListRequestKey({
       req,
       companyId,
+      ownerGeneration: generation,
       normalizedQuery: {
         ...requestKeyFilters,
         view,
@@ -11473,12 +11493,13 @@ export function issueRoutes(
       const { inspectSourceRunId: runId, inspectSourceActionId: actionId } = selected.data;
       const rows = await db.select().from(issueRecoveryActions).where(and(
         eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
-        sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`,
+        // Stranded actions record the latest execution, not a file source.
+        sql`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'latestRunId') = ${runId}`,
         actionId ? eq(issueRecoveryActions.id, actionId) : undefined,
       )).orderBy(desc(issueRecoveryActions.createdAt)).limit(actionId ? 1 : 20);
       if (actionId && !rows[0]) throw notFound("Recovery source not found.");
       const actions = rows.map((row) => withoutRecoveryTextForSupportSession(req.actor, issueRecoveryActionReadModel(row)));
-      const sourceInspection = actionId ? await inspectWorkspaceSource(db, {
+      const sourceInspection = actionId && rows[0]?.evidence.runId === runId ? await inspectWorkspaceSource(db, {
         companyId: issue.companyId, issueId: issue.id, runId, actionId,
       }) : undefined;
       res.json({ active: actions.find(action => ["active", "escalated"].includes(action.status)) ?? null,
@@ -16399,7 +16420,7 @@ export function issueRoutes(
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
-        && !(await resolveManagedIssueForPrivacy(req, res, existing, privacyActor))) return;
+        && !(await assertCanManageIssuePrivacy({ actor: privacyActor }, res, existing))) return;
       assertActorMayWriteIssueScope(req, req.body.scope, existing.scope);
       // MCP task changes cannot stop a run or implicitly decide a pending review.
       const mcpParticipationChange = req.actor.source === "mcp_oauth" &&
@@ -17406,8 +17427,11 @@ export function issueRoutes(
       });
       const enteringReviewRequested =
         existing.status !== "in_review" && updateFields.status === "in_review";
-      const persistReviewActivityTransactionally =
-        enteringReviewRequested || Boolean(reviewInteractionId);
+      // A dependency block's issue.updated is its release authority. Make it
+      // visible with the block so a later board decision can retire it.
+      const persistTransitionActivityTransactionally =
+        enteringReviewRequested || Boolean(reviewInteractionId) ||
+        (updateFields.status === "blocked" && Array.isArray(updateFields.blockedByIssueIds) && updateFields.blockedByIssueIds.length > 0);
 
       const nextAssigneeAgentId =
         updateFields.assigneeAgentId === undefined
@@ -17899,11 +17923,11 @@ export function issueRoutes(
         }
         return true;
       };
-      const persistReviewTransitionActivity = async (
+      const persistTransitionActivity = async (
         tx: Parameters<typeof svc.update>[2],
         updated: NonNullable<Awaited<ReturnType<typeof svc.update>>>,
       ) => {
-        if (!persistReviewActivityTransactionally) return;
+        if (!persistTransitionActivityTransactionally) return;
         const changes = updated.changes ?? {};
         const previous = Object.fromEntries(
           Object.entries(changes).map(([key, change]) => [key, change.from]),
@@ -18014,7 +18038,7 @@ export function issueRoutes(
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
-        persistReviewActivityTransactionally ||
+        persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
@@ -18097,7 +18121,7 @@ export function issueRoutes(
               );
             }
 
-            await persistReviewTransitionActivity(tx, updated);
+            await persistTransitionActivity(tx, updated);
 
             return updated;
           });
@@ -18371,7 +18395,7 @@ export function issueRoutes(
           activeRecoveryAction: null,
         };
       }
-      if (!persistReviewActivityTransactionally)
+      if (!persistTransitionActivityTransactionally)
         await logActivity(db, {
           companyId: issue.companyId,
           actorType: actor.actorType,
@@ -19728,10 +19752,24 @@ export function issueRoutes(
     return redactForIssue(issue.id, payload);
   }
 
+  async function recordCommentRead(
+    req: Request,
+    task: Pick<IssueRouteSnapshot, "companyId" | "id" | "status" | "statusVersion">,
+    comments: readonly Pick<IssueComment, "deletedAt">[],
+  ) {
+    if (req.actor.type !== "agent" || !req.actor.agentId || !req.actor.runId || !isUuidLike(req.actor.runId)) return;
+    // A page of deleted placeholders carries no report to read.
+    if (!comments.some(comment => !comment.deletedAt)) return;
+    await recordHandoffCommentRead(db, { companyId: task.companyId, agentId: req.actor.agentId, runId: req.actor.runId, task })
+      .catch(error => logger.warn({ err: error, runId: req.actor.runId }, "could not record the completed handoff a run read through comments"));
+  }
+
   router.get("/issues/:id/recent-comments", async (req, res) => {
     const issue = await getAccessibleResource(req, res, getIssueById(req, req.params.id as string), "Issue not found");
     if (!issue || !(await assertIssueReadAllowed(req, res, issue))) return;
-    res.json(await readRecentComments(issue));
+    const recent = await readRecentComments(issue);
+    await recordCommentRead(req, issue, recent.comments);
+    res.json(recent);
   });
 
   router.get("/issues/:id/comments", async (req, res) => {
@@ -19773,13 +19811,13 @@ export function issueRoutes(
       }),
       loadAntigravitySwarmCommentMarkers(db, issue.companyId, issue.id),
     ]);
-    res.json(
-      await runRedactions.redactForIssue(
-        issue.companyId,
-        issue.id,
-        applyAntigravitySwarmMarkers(comments, swarmMarkers),
-      ),
+    const result = await runRedactions.redactForIssue(
+      issue.companyId,
+      issue.id,
+      applyAntigravitySwarmMarkers(comments, swarmMarkers),
     );
+    await recordCommentRead(req, issue, result);
+    res.json(result);
   });
 
   /** Maps a wake-queue queued-comment mutation error onto the same HTTP error the route threw before this mutation moved into the module. */
@@ -21596,11 +21634,9 @@ export function issueRoutes(
       const interaction = await issueThreadInteractionService(db).dismissInteraction(
         issue, req.params.interactionId as string,
         { userId: actor.actorType === "user" ? actor.actorId : null },
-        async (tx) => {
-          await enqueueOwnQuestionDismissalWake(tx, {
-            companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
-          });
-        },
+        async (tx) => enqueueOwnQuestionDismissalWake(tx, {
+          companyId: issue.companyId, issueId: issue.id, interactionId: req.params.interactionId as string,
+        }),
       );
       await logActivity(db, {
         companyId: issue.companyId, actorType: actor.actorType, actorId: actor.actorId,
@@ -21815,7 +21851,9 @@ export function issueRoutes(
       return;
     }
     const [marked] = await withAntigravitySwarmMarkers(db, issue.companyId, issue.id, [comment]);
-    res.json(await runRedactions.redactForIssue(issue.companyId, issue.id, marked));
+    const result = await runRedactions.redactForIssue(issue.companyId, issue.id, marked);
+    await recordCommentRead(req, issue, [result]);
+    res.json(result);
   });
 
   router.delete("/issues/:id/comments/:commentId", async (req, res) => {
@@ -22173,6 +22211,92 @@ export function issueRoutes(
         readCondition,
       }),
     );
+  });
+
+  /**
+   * Read-only early bootstrap for a hard load of `/:companyPrefix/chats/:agentRef`.
+   * Resolves the company by URL prefix, the agent, the user's conversation issue
+   * (if any), and its chat-bootstrap payload in one round trip so the page does
+   * not wait on a serial companies -> agents/session -> chat -> chat-bootstrap
+   * waterfall.
+   */
+  router.get("/companies/by-prefix/:companyPrefix/chats/:agentRef/bootstrap", async (req, res) => {
+    assertAuthenticated(req);
+    assertBoard(req);
+    if (!req.actor.userId) throw new HttpError(401, "A signed-in user is required");
+    if (Object.keys(req.query).length > 0) {
+      res.status(400).json({ error: "The chat bootstrap does not accept query parameters" });
+      return;
+    }
+    const normalizedPrefix = String(req.params.companyPrefix ?? "").trim().toUpperCase();
+    if (!normalizedPrefix || normalizedPrefix.length > 32) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const [company] = await db
+      .select({ id: companies.id })
+      .from(companies)
+      .where(eq(companies.issuePrefix, normalizedPrefix))
+      .limit(1);
+    if (!company || !hasCompanyAccess(req, company.id)) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    assertCompanyAccess(req, company.id);
+    const [canReadCompany, readCondition, agentReadDecision] = await Promise.all([
+      actorCanReadCompanyScope(req, company.id),
+      issueReadSqlCondition(db, effectiveChatActor(req)),
+      access.decide({
+        actor: req.actor,
+        action: "agent:read",
+        resource: { type: "company", companyId: company.id },
+      }),
+    ]);
+    if (!agentReadDecision.allowed) {
+      res.status(404).json({ error: "Agent not found" });
+      return;
+    }
+    const agentRef = String(req.params.agentRef ?? "");
+    const resolved = await getConversationByAgentRefWithReadState(db, {
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      readCondition,
+    });
+    if (resolved.status === "ambiguous") throw conflict("Agent reference is ambiguous");
+    if (resolved.status === "not_found") throw notFound("Agent not found");
+    const { agent: matchedAgent, conversation, readable } = resolved;
+    if (conversation && (!canReadCompany || !readable)) {
+      res.status(404).json({ error: "Issue not found" });
+      return;
+    }
+    const [fullAgent, enrichedIssue] = await Promise.all([
+      agentsSvc.getById(matchedAgent.id),
+      conversation ? svc.getById(conversation.id) : Promise.resolve(null),
+    ]);
+    if (!fullAgent || fullAgent.companyId !== company.id) {
+      throw notFound("Agent not found");
+    }
+    const bootstrapPayload = enrichedIssue ? await readChatBootstrapPayload(req, enrichedIssue) : null;
+    const {
+      harnessVerifiedDigest: _digest,
+      harnessVerifiedAt: _verifiedAt,
+      ...publicAgent
+    } = withoutAgentErrorForSupportSession(req.actor, fullAgent) as Record<string, unknown>;
+    const restrictedAgent = {
+      ...publicAgent,
+      adapterConfig: {},
+      runtimeConfig: {},
+    };
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      companyId: company.id,
+      userId: req.actor.userId,
+      agentRef,
+      agent: restrictedAgent,
+      chat: conversation,
+      bootstrap: conversation && bootstrapPayload ? { ref: conversation.id, ...bootstrapPayload } : null,
+    });
   });
 
   for (const method of ["get", "post"] as const) {

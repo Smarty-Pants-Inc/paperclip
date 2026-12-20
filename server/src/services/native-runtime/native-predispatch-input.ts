@@ -103,8 +103,13 @@ async function settlePassiveInput(tx: Pick<Db, "select" | "selectDistinctOn" | "
   }
 }
 
-function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, run: { companyId: string; agentId: string }) {
-  return tx.select().from(agentWakeupRequests).where(and(
+// Recovery must recognize the same receipts the next opening can take. An
+// intervening failed opening does not transfer an older receipt to its run.
+export function pendingParkedInputCondition(
+  issue: Pick<typeof issues.$inferSelect, "id" | "conversationAgentId" | "conversationSessionGeneration">,
+  run: { companyId: string; agentId: string },
+) {
+  return and(
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
     eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
@@ -116,7 +121,11 @@ function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inf
         and source_run.company_id = ${run.companyId} and source_run.agent_id = ${run.agentId}
         and source_run.status = 'failed'
         and coalesce(source_run.native_issue_id::text, source_run.issue_id::text, source_run.context_snapshot->>'issueId') = ${issue.id})`,
-  )).orderBy(asc(agentWakeupRequests.id));
+  )!;
+}
+
+function pendingParkedReceipts(tx: Pick<Db, "select">, issue: typeof issues.$inferSelect, run: { companyId: string; agentId: string }) {
+  return tx.select().from(agentWakeupRequests).where(pendingParkedInputCondition(issue, run)).orderBy(asc(agentWakeupRequests.id));
 }
 
 export async function takeParkedInputIntoOpening(tx: Pick<Db, "select" | "selectDistinctOn" | "update">, issue: typeof issues.$inferSelect,

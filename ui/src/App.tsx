@@ -1,9 +1,10 @@
+import { TranscriptEntryFocusProvider } from "@/components/task-chat/TranscriptEntryFocus";
 import { AnnouncementVisitProvider } from "./context/AnnouncementVisitContext";
 import { useCoordinatorWorkspaceEnabled } from "./hooks/useCoordinatorWorkspaceEnabled";
 import { AgentChats } from "./pages/AgentChats";
 import { lazy, Suspense, useContext, useEffect, type ReactNode } from "react";
 import type { ToolConnectionCredentialSource } from "@paperclipai/shared";
-import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useParams } from "@/lib/router";
+import { Navigate, Outlet, Route, Routes, useActiveCompanyPrefix, useLocation, useNavigationType, useParams } from "@/lib/router";
 import { Button } from "@/components/ui/button";
 import { useTranslation } from "@/i18n";
 import { Layout } from "./components/Layout";
@@ -23,9 +24,10 @@ import {
 } from "./components/UnprefixedExecutionWorkspaceRedirect";
 import { useHiddenSettings } from "./hooks/useHiddenSettings";
 import { OnboardingWizardVariant } from "./components/OnboardingWizardVariant";
+import { PluginAppShellOverlays } from "./components/PluginAppShellOverlays";
+import { healthApi } from "./api/health";
 import { CloudAccessGate } from "./components/CloudAccessGate";
 import { ConnectionStatusBanner } from "./components/ConnectionStatusBanner";
-import { PageLoadTracker } from "./components/PageLoadTracker";
 import { ShellConfigurationGate } from "./components/ShellConfigurationGate";
 import { PaperclipLoading } from "./components/AnimatedPaperclipIcon";
 import { QueryErrorState } from "./components/QueryView";
@@ -799,8 +801,24 @@ function NoCompaniesStartPage() {
   );
 }
 
+function AppSessionOverlays() {
+  const healthQuery = useQuery({
+    queryKey: queryKeys.health,
+    queryFn: () => healthApi.get(),
+    enabled: false,
+  });
+  return (
+    <PluginAppShellOverlays
+      scope="session"
+      localTrusted={healthQuery.data?.deploymentMode === "local_trusted"}
+    />
+  );
+}
+
 export function App() {
-  const { pathname, search } = useLocation();
+  const { pathname, search, state } = useLocation();
+  const navigationType = useNavigationType();
+  const transcriptKeyboardOpen = navigationType !== "POP" && state?.transcriptKeyboardOpen === true;
   const queryClient = useContext(QueryClientContext);
   const { selectedCompanyId } = useCompany();
   const { enabled: classicStreamlinedUiEnabled, loaded: classicStreamlinedUiLoaded } = useStreamlinedUiEnabled();
@@ -972,9 +990,11 @@ export function App() {
   return (
     <AnnouncementVisitProvider userId={userId}>
       <ConnectionStatusBanner />
-      <PageLoadTracker routes={routeTree} />
-      <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      <TranscriptEntryFocusProvider pathname={pathname} openedWithShortcut={transcriptKeyboardOpen}>
+        <Suspense fallback={<PaperclipLoading />}><Routes>{routeTree}</Routes></Suspense>
+      </TranscriptEntryFocusProvider>
       <OnboardingWizardVariant />
+      {queryClient ? <AppSessionOverlays /> : null}
     </AnnouncementVisitProvider>
   );
 }

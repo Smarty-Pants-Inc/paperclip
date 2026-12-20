@@ -168,7 +168,10 @@ const personCommentSql = (waiting: SQL) => and(waiting,
   sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') not like 'chat-inbound:%'`,
   sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
   sql`jsonb_typeof(${agentWakeupRequests.payload}->'_paperclipWakeContext') = 'object'`,
-  sql`coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null`,
+  // A person's answer to the agent's own question is kept as a message is. Its wake can name no comment: it stays bound to the message its card took
+  // up without presenting it again (question-response-delivery.ts).
+  sql`(coalesce(${agentWakeupRequests.payload}->'_paperclipWakeContext'->>'wakeCommentId', ${agentWakeupRequests.payload}->>'commentId') is not null
+    or coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%')`,
 )!;
 const personSavedCommentSql = personCommentSql(and(eq(agentWakeupRequests.status, "deferred_issue_execution"), personWaitingWakeSql)!);
 /** The same comment while it is still queued, or already saved. */
@@ -204,6 +207,21 @@ export async function savePauseMessages(tx: Db, agentIds: string[]) {
     sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
       and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
       and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
+  // A person's answer to the agent's own question whose own run, queued and never started, this pause's stop cancelled: nothing of it reached
+  // the agent, so its wake waits again, as a person's message still queued at the pause does. Cancelled after this pause began, on a task the
+  // agent is assigned, and its run never started.
+  const answerStoppedBeforeItsRun = and(inArray(agentWakeupRequests.agentId, agentIds), eq(agentWakeupRequests.status, "cancelled"),
+    sql`coalesce(${agentWakeupRequests.idempotencyKey}, '') like 'question-response:%'`, eq(agentWakeupRequests.requestedByActorType, "user"),
+    sql`exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${agentWakeupRequests.companyId} and stopped.id = ${agentWakeupRequests.runId}
+      and stopped.status = 'cancelled' and stopped.started_at is null)`,
+    sql`exists (select 1 from ${agents} where ${agents.id} = ${agentWakeupRequests.agentId} and ${agents.pausedAt} is not null
+      and ${agentWakeupRequests.finishedAt} >= ${agents.pausedAt})`,
+    sql`exists (select 1 from issues saved_issue where saved_issue.company_id = ${agentWakeupRequests.companyId}
+      and saved_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+      and saved_issue.assignee_agent_id = ${agentWakeupRequests.agentId})`);
+  // Waiting again (queued, no run), it is saved below as a person's waiting message is.
+  await tx.update(agentWakeupRequests).set({ status: "queued", runId: null, finishedAt: null, error: null, updatedAt: new Date() })
+    .where(and(answerStoppedBeforeItsRun, or(ordinaryCompanyPauseSql, otherTemporaryPauseSql)));
   const rows = await tx.select({ id: agentWakeupRequests.id, companyId: agentWakeupRequests.companyId })
     .from(agentWakeupRequests).where(or(owedBy(ordinaryCompanyPauseSql), owedBy(otherTemporaryPauseSql)))
     .orderBy(asc(agentWakeupRequests.id)).for("update");

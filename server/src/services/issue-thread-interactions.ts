@@ -197,6 +197,7 @@ import {
 } from "./issues.js";
 import { questionResponseDeliveryValues } from "./question-response-delivery.js";
 import { lockAcceptedChatHandoffSource } from "./chat-completion-delivery.js";
+import { cardMayReturnHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   cancelPendingIssueInteractionChatPublications,
   enqueueIssueInteractionChatPublications,
@@ -7752,7 +7753,8 @@ export function issueThreadInteractionService(
       issue: { id: string; companyId: string },
       interactionId: string,
       actor: InteractionActor,
-      afterDismissed?: (tx: Db) => Promise<void>,
+      /** Runs in the dismissal's transaction; a wake it makes for this chat is returned, and carries any input the turn held on the card. */
+      afterDismissed?: (tx: Db) => Promise<string | null | void>,
     ) => {
       if (!actor.userId || actor.agentId || actor.runId || actor.systemId) {
         throw forbidden("Only a human can dismiss a request");
@@ -7788,7 +7790,11 @@ export function issueThreadInteractionService(
         const [updated] = await tx.update(issueThreadInteractions)
           .set({ dismissedAt: now, dismissedByUserId: actor.userId, updatedAt: now })
           .where(eq(issueThreadInteractions.id, interactionId)).returning();
-        await afterDismissed?.(tx as unknown as Db);
+        const dismissalWakeId = await afterDismissed?.(tx as unknown as Db);
+        // A dismissed card stays pending, so this is its close: input a chat turn held on it comes back once (on the
+        // dismissal's own wake when it made one).
+        if (cardMayReturnHeldInput(updated!)) await restoreHeldOnClosedCards(tx as unknown as Db, { companyId: issue.companyId, cardId: interactionId,
+          mergeIntoWakeId: typeof dismissalWakeId === "string" ? dismissalWakeId : null });
         return hydrateInteraction(updated!);
       });
     },

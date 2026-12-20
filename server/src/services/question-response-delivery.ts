@@ -27,6 +27,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "./activi
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -644,6 +645,13 @@ export function questionResponseDeliveryService(
         .returning()
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
+      // What the card's own turn held on it: carried by the answer's wake, or, with no such wake, given back once.
+      if (input.interaction.sourceRunId) {
+        await settleHeldOnAnswer(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
+          runId: input.interaction.sourceRunId, now: at,
+          wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
+            ? `question-response:${input.interaction.id}` : null });
+      }
       await logActivity(tx as unknown as Db, {
         companyId: input.interaction.companyId,
         actorType: "system",
@@ -672,6 +680,12 @@ export function questionResponseDeliveryService(
       });
       // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
       if (tellsNotSent) {
+        // A plain message cannot resolve a provider's open question. Release the waiting run through the same
+        // durable cancellation path as a withdrawn question, atomically with the refusal. Never invent an answer.
+        const { requestNativeQuestionRunCancellation } = await import("./native-runtime/native-question-bridge.js");
+        await requestNativeQuestionRunCancellation(tx, input.interaction, {
+          kind: "interaction_cancelled", interactionId: input.interaction.id,
+        }, { onlyIfPending: true });
         await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
           issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
       }
@@ -1008,6 +1022,14 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0]?.id ?? null)
       : null;
 
+    // A steered message this card took up (the model read it, then asked) is not fresh input to the answer's run: the
+    // answer stays bound to it (sourceCommentId), as the answer to a card asked during the turn does once its run ends.
+    const freshSourceCommentId = continuationSourceCommentId && interaction.sourceRunId
+      && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
+      && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
+        commentId: continuationSourceCommentId })
+      ? null : continuationSourceCommentId;
+
     const liveRuns = await db
       .select()
       .from(heartbeatRuns)
@@ -1280,6 +1302,10 @@ export function questionResponseDeliveryService(
       ? "steering_external_chat_context_incompatible" : null;
 
     const actor = actorForInteraction(interaction);
+    // Input the card's own turn held on it that the card was not bound to: the answer's run carries it (received, not presented again).
+    const carriedHeld = interaction.sourceRunId
+      ? await heldInputCarriedByAnswer(db, { companyId: interaction.companyId, cardId: interaction.id, runId: interaction.sourceRunId })
+      : [];
     // This is a new, migration-fenced namespace. The partial unique index on
     // agent_wakeup_requests makes the wake transaction itself idempotent, so a
     // reclaimed stale worker cannot create a second continuation run.
@@ -1306,10 +1332,11 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   mutation: "interaction",
@@ -1328,10 +1355,11 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   wakeReason: "issue_commented",

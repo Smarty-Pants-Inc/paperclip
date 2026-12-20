@@ -277,6 +277,7 @@ impl AcpxSidecarTransport {
                 "GEMINI_API_KEY",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_OS_USER",
+                "PAPERCLIP_ACPX_ANTIGRAVITY_OS_HOME",
                 "PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH",
             ],
             _ => {
@@ -362,6 +363,7 @@ impl AcpxSidecarTransport {
                 "AWS_DEFAULT_REGION",
                 "AWS_EC2_METADATA_DISABLED",
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+                "CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT",
                 "ANTHROPIC_MODEL",
                 "ANTHROPIC_DEFAULT_OPUS_MODEL",
                 "ANTHROPIC_DEFAULT_SONNET_MODEL",

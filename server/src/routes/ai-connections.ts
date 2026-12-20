@@ -1,4 +1,5 @@
 import { connectionManagementGuard, connectionRequestActor, connectionRequestContext, connectionRequestUserId, aiLoginUserAction, filterConnectionManagementRows } from "./connection-management-authz.js";
+import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { connectionManagementService } from "../services/connection-management.js";
 import { validateAiApiKey } from "../services/ai-api-key-test.js";
 export { validateAiApiKey } from "../services/ai-api-key-test.js";
@@ -40,6 +41,8 @@ import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-
 import { aiConnectionRouterService } from "../services/ai-connection-router.js";
 import { aiProviderPluginService } from "../services/ai-provider-plugin.js";
 import { aiConnectionService } from "../services/ai-connections.js";
+import { agyAccountStatus, assignedAgyAccount, listAgyAccounts, setAgyCreditsOff } from "../services/agy-login-accounts.js";
+import { agyAssignments } from "../services/agy-sign-in.js";
 import { assertCompanyAiBillingPolicyAllowsConnection } from "../services/ai-billing-policy.js";
 import { validate } from "../middleware/validate.js";
 import { probeCopilotConnection } from "../services/copilot-connection-probe.js";
@@ -57,7 +60,7 @@ export async function canManageAiConnections(db: Db, req: Request, companyId: st
   if (memberships?.some(m => m.companyId === companyId && m.status === "active" && m.membershipRole === "viewer")) return false;
   return (await connectionManagementService(db).capability(req.actor, "connections:configure", {
     type: "connection_management", companyId, purpose: "ai", operation: "manage",
-  }, { mutation: false })).allowed;
+  }, { mutation: false, readContext: connectionRequestContext(req) })).allowed;
 }
 
 export async function assertAiConnectionCreateAccess(
@@ -170,6 +173,38 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   const localLogin = localAiLoginService(db);
   const pools = aiConnectionRouterService(db);
   const pluginProviders = aiProviderPluginService(db, options.pluginWorkerManager);
+
+  async function agyManager(req: Request) {
+    assertBoard(req);
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    const userId = getActorInfo(req).actorId;
+    if (!await service.membership(companyId, userId) || !await canManageAiConnections(db, req, companyId)) {
+      throw forbidden("A connection manager must authorize this Gemini account.");
+    }
+    return { companyId, userId };
+  }
+  router.get("/companies/:companyId/ai-connections/agy", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/agy"), async (req, res) => {
+    const { companyId, userId } = await agyManager(req);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await listAgyAccounts(db, companyId, userId));
+  });
+  router.get("/companies/:companyId/ai-connections/:connectionId/agy/status", managementGuard("connections:read", "GET /companies/:companyId/ai-connections/:connectionId/agy/status"), async (req, res) => {
+    const { companyId, userId } = await agyManager(req);
+    const account = await assignedAgyAccount(db, companyId, userId, req.params.connectionId as string);
+    res.setHeader("Cache-Control", "no-store");
+    res.json(await agyAccountStatus(db, companyId, account));
+  });
+  router.post("/companies/:companyId/ai-connections/:connectionId/agy/credits-off", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/:connectionId/agy/credits-off"), async (req, res) => {
+    const { companyId, userId } = await agyManager(req);
+    const connectionId = req.params.connectionId as string;
+    const account = await assignedAgyAccount(db, companyId, userId, connectionId);
+    const result = await setAgyCreditsOff(db, account, {
+      companyId, ...connectionRequestActor(req), entityType: "tool_connection", entityId: connectionId,
+    });
+    res.setHeader("Cache-Control", "no-store");
+    res.json(result);
+  });
   router.get("/companies/:companyId/ai-connection-pools", managementGuard("connections:read", "GET /companies/:companyId/ai-connection-pools", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertBoardOrAgent(req); assertCompanyAccess(req, companyId);
@@ -251,47 +286,54 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       ?.some(m => m.companyId === companyId && m.membershipRole === "viewer");
     const management = connectionManagementService(db);
     const context = connectionRequestContext(req);
-    const rawAccountsPromise = service.list(
-      companyId, currentUserId, agentId as string | undefined,
-    );
-    const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await Promise.all([
-      rawAccountsPromise.then(rawAccounts =>
-        filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
-      ),
-      rawAccountsPromise
-        .then(rawAccounts => pools.selectable(companyId, currentUserId, rawAccounts))
-        .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
-      req.actor.type === "board"
+    const [accounts, selectablePools, personalDefaultCapability, listedPluginProviders, canManageConnections] = await withFreshAuthorizationReads(async () => {
+      const rawAccountsPromise = service.list(
+        companyId, currentUserId, agentId as string | undefined,
+      );
+      const canManagePromise = canManageAiConnections(db, req, companyId);
+      const personalDefaultPromise = req.actor.type === "board"
         ? viewer
           ? Promise.resolve(false)
-          : management.capability(req.actor, "connections:configure", {
-              type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
-              operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
-            }, { mutation: false, readContext: context }).then(decision => decision.allowed)
-        : Promise.resolve(undefined),
-      pluginProviders.listProviders({
-        companyId,
-        userId: currentUserId,
-        agentId: agentId as string | undefined,
-      }).then(async (providers) => {
-        const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
-        if (withManaged.length === 0) return providers;
-        const allowedManaged = await filterConnectionManagementRows(
-          db,
-          req,
-          "connections:read",
-          withManaged,
-          (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
-        );
-        const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
-        return providers.map((provider) =>
-          provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
-            ? { ...provider, managedConnection: undefined }
-            : provider,
-        );
-      }),
-      canManageAiConnections(db, req, companyId),
-    ]);
+          : canManagePromise.then((canManage) =>
+              canManage
+                ? true
+                : management.capability(req.actor, "connections:configure", {
+                    type: "connection_management", companyId, purpose: "ai", selfServiceUserId: currentUserId,
+                    operation: "PUT /companies/:companyId/ai-connections/default", readOnly: false,
+                  }, { mutation: false, readContext: context }).then(decision => decision.allowed),
+            )
+        : Promise.resolve(undefined);
+      return Promise.all([
+        rawAccountsPromise.then(rawAccounts =>
+          filterConnectionManagementRows(db, req, "connections:read", rawAccounts, account => ({ connectionId: account.id })),
+        ),
+        pools.selectable(companyId, currentUserId, rawAccountsPromise)
+          .then(rows => filterConnectionManagementRows(db, req, "connections:read", rows, pool => ({ connectionId: pool.id }))),
+        personalDefaultPromise,
+        pluginProviders.listProviders({
+          companyId,
+          userId: currentUserId,
+          agentId: agentId as string | undefined,
+        }).then(async (providers) => {
+          const withManaged = providers.filter((provider) => Boolean(provider.managedConnection));
+          if (withManaged.length === 0) return providers;
+          const allowedManaged = await filterConnectionManagementRows(
+            db,
+            req,
+            "connections:read",
+            withManaged,
+            (provider) => ({ connectionId: provider.managedConnection!.connectionId }),
+          );
+          const allowedPluginKeys = new Set(allowedManaged.map((provider) => provider.pluginKey));
+          return providers.map((provider) =>
+            provider.managedConnection && !allowedPluginKeys.has(provider.pluginKey)
+              ? { ...provider, managedConnection: undefined }
+              : provider,
+          );
+        }),
+        canManagePromise,
+      ]);
+    });
     const connections = accounts.map(account => ({
       ...account,
       ...(personalDefaultCapability === undefined ? {} : {
@@ -389,7 +431,13 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
         input,
       );
       if (input.agyOsUser) {
-        const result = await service.save(companyId, userId, input, "", undefined, new Date(), connectionRequestContext(req));
+        // The board selects an assignment; it need not know the host's executable path.
+        if (req.actor.type === "board" && input.agyEnvironmentId && input.agyPath === undefined) {
+          const seat = agyAssignments().find(row => row.companyId === companyId && row.agentId === input.agentIds[0]
+            && row.agyEnvironmentId === input.agyEnvironmentId && row.agyOsUser === input.agyOsUser);
+          if (seat?.agyPath) input.agyPath = seat.agyPath;
+        }
+        const result = await service.save(companyId, userId, createAiConnectionSchema.parse(input), "", undefined, new Date(), connectionRequestContext(req));
         res.status(201).json(result);
         return;
       }
@@ -423,6 +471,8 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
       } else if (input.provider === "github") {
         if (!input.apiKey?.startsWith("github_pat_")) throw unprocessable("Use a personal fine-grained token with Copilot Requests permission.", { code: "COPILOT_AUTH_REQUIRED" });
         await probeCopilotConnection(db, companyId, input.apiKey, input.environmentId, undefined, { pluginWorkerManager: options.pluginWorkerManager });
+      } else if (input.routing?.kind === "boundless") {
+        await validateAiApiKey("boundless", input.apiKey!, undefined, { region: input.routing.region });
       } else if (!input.routing || input.routing.kind === "openrouter") await validateAiApiKey(input.provider, input.apiKey!);
       const result = await service.save(
         companyId,

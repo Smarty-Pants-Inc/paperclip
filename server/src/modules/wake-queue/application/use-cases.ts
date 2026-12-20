@@ -174,6 +174,11 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
+    if (candidate.authorizedRunRetryId === null) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "The selected failed run can no longer be retried on this task.", now: input.now });
+      continue;
+    }
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
@@ -612,6 +617,7 @@ async function promoteDeferredWake(
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
+    authorizedRunRetryId: workingCandidate.authorizedRunRetryId,
     now: input.now,
   });
 
