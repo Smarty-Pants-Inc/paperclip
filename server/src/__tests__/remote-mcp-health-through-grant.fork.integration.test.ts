@@ -174,7 +174,7 @@ async function startRecordingServer() {
     return connection!;
   }
 
-  async function rewireHeaderCredential(app: express.Express, companyId: string, connectionId: string) {
+  async function replaceHeaderKeyWhilePerPersonThenShare(app: express.Express, companyId: string, connectionId: string) {
     const replacementValue = `synthetic-${randomUUID()}`;
     const secret = await request(app).post(`/api/companies/${companyId}/secrets`)
       .send({ name: `Replacement key ${randomUUID().slice(0, 8)}`, value: replacementValue });
@@ -185,8 +185,22 @@ async function startRecordingServer() {
       ? { name: "credentials.replacement", secretId: secret.body.id, placement: "header", key: ref.key, prefix: ref.prefix ?? null }
       : ref);
     expect(credentialRefs.some((ref) => ref.name === "credentials.replacement")).toBe(true);
-    const patched = await request(app).patch(`/api/tool-connections/${connectionId}`).send({ credentialRefs });
-    expect(patched.status).toBe(200);
+    const perPerson = await request(app).patch(`/api/tool-connections/${connectionId}`)
+      .send({ credentialPolicy: "per_user", credentialRefs });
+    expect({ status: perPerson.status, credentialPolicy: perPerson.body.credentialPolicy })
+      .toEqual({ status: 200, credentialPolicy: "per_user" });
+    const shared = await request(app).patch(`/api/tool-connections/${connectionId}`).send({ credentialPolicy: "shared" });
+    expect({ status: shared.status, credentialPolicy: shared.body.credentialPolicy })
+      .toEqual({ status: 200, credentialPolicy: "shared" });
+    const grants = await request(app).get(`/api/tool-connections/${connectionId}/grants`);
+    expect(grants.status).toBe(200);
+    const defaultGrant = (grants.body.grants as Array<{
+      kind: string; isDefault: boolean; status: string; credentialSecretRefs: Array<{ configPath: string }>;
+    }>).find((grant) => grant.kind === "organization" && grant.isDefault);
+    expect({
+      status: defaultGrant?.status,
+      holdsHeaderRef: defaultGrant?.credentialSecretRefs.some((ref) => ref.configPath === "credentials.replacement"),
+    }).toEqual({ status: "active", holdsHeaderRef: false });
     return replacementValue;
   }
 
@@ -245,7 +259,7 @@ async function startRecordingServer() {
       const connection = await connectBearerMcp(app, fixture.company.id, local.mcpUrl, credentialValue, "organization");
       expect(connection.credentialPolicy).toBe("shared");
       const session = await agentSession(app, gateway, fixture, connection.id);
-      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection.id);
+      const replacementValue = await replaceHeaderKeyWhilePerPersonThenShare(app, fixture.company.id, connection.id);
 
       const timeline: Array<string | undefined> = [];
       const firstCall = await agentCall(app, session);
@@ -309,7 +323,7 @@ async function startRecordingServer() {
       expect(connection!.transport).toBe("rest_api");
       expect(local.requests.some((entry) => entry.what === "GET teams"
         && entry.authorization === `Bearer ${credentialValue}`)).toBe(true);
-      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection!.id);
+      const replacementValue = await replaceHeaderKeyWhilePerPersonThenShare(app, fixture.company.id, connection!.id);
 
       const sentBeforeCheck = local.requests.length;
       const checked = await healthCheck(app, connection!.id);
@@ -343,7 +357,7 @@ async function startRecordingServer() {
       const connection = await connectBearerMcp(app, fixture.company.id, local.mcpUrl, credentialValue, "organization");
       expect(connection.credentialPolicy).toBe("shared");
       const session = await agentSession(app, gateway, fixture, connection.id);
-      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connection.id);
+      const replacementValue = await replaceHeaderKeyWhilePerPersonThenShare(app, fixture.company.id, connection.id);
 
       const call = await agentCall(app, session);
       expect({ status: call.status, reasonCode: call.body.reasonCode })
@@ -398,7 +412,7 @@ async function startRecordingServer() {
         });
       expect(connected.status).toBe(201);
       const connectionId = connected.body.connectionId as string;
-      const replacementValue = await rewireHeaderCredential(app, fixture.company.id, connectionId);
+      const replacementValue = await replaceHeaderKeyWhilePerPersonThenShare(app, fixture.company.id, connectionId);
       const checked = await healthCheck(app, connectionId);
       expect({ status: checked.status, code: checked.body.details?.code })
         .toEqual({ status: 422, code: "mcp_remote_missing_secret" });
