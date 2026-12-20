@@ -38,7 +38,9 @@ realProcessIt.each(["reconnect", "unknown", "archived", "different lease", "reas
   // Export only this synthetic turn's events and result. The journal header contains lease credentials.
   const readBack = async () => {
     const state = JSON.parse(await readFile(core.store.path, "utf8")) as typeof core.store.state;
-    return { events: state.committedEvents, results: state.commands.filter(command => command.type === "semantic_tool.result") };
+    return { identity: state.identity, connections: state.connectionCount, pid: handle?.child.pid,
+      providerPid: bundle.evidence().codexPid, events: state.committedEvents,
+      results: state.commands.filter(command => command.type === "semantic_tool.result") };
   };
   let markVerified!: () => void;
   const verified = new Promise<void>(resolve => { markVerified = resolve; });
