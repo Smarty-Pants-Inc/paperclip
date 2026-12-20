@@ -14,7 +14,7 @@ import { restConnectorFor } from "./connectors/rest-registry.js";
 import { createConnectionCredentialValidation } from "./tool-access/connections/credential-validation.js";
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
-import { createConnectionRemoval } from "./tool-access/connections/removal.js";
+import { companySecretHeldBeyondConnection, createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
@@ -36,7 +36,6 @@ import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
 import { alignSharedCredentialRefs, createOrganizationGrantStore, syncActiveDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
-import { findSecretConsumers } from "./connection-secret-consumers.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -4068,16 +4067,15 @@ export function toolAccessService(
           (ref) => ref.configPath === field.configPath,
         );
         // Rotating a company secret in place changes what every holder of it
-        // sends. When another connection, grant or consumer names it, this
-        // connection gets a new secret instead and the shared one is left alone.
-        const namedElsewhere = Boolean(existing && !personalIdentity && (await findSecretConsumers(tx, {
-          companyId, connectionId: connection.id, secretIds: [existing.secretId],
-          removingConnection: true, liveOnly: false,
-        })).has(existing.secretId));
+        // sends. Only a secret this connection owns outright is rotated; for
+        // one made by hand or named elsewhere, this connection gets a new
+        // secret and that one is left alone.
+        const leaveAlone = Boolean(existing && !personalIdentity
+          && await companySecretHeldBeyondConnection(tx, connection, existing.secretId));
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,
-          existingRef: namedElsewhere ? undefined : existing, actor: actorForSecret(actor),
+          existingRef: leaveAlone ? undefined : existing, actor: actorForSecret(actor),
         });
         const nextRef = { secretId: secret.id, versionSelector: "latest" as const,
           configPath: field.configPath, required: field.required ?? true, label: field.label };
