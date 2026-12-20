@@ -110,7 +110,8 @@ import {
 import { findNativeFailedBeforeProviderTurn, NATIVE_FAILED_BEFORE_PROVIDER_TURN_CODE, NativeFailedBeforeProviderTurnError } from "./failed-before-provider-turn.js";
 import { materializeNativeResumeRefusedContinuation } from "./native-provider-capacity-retry.js";
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
-import { crashTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
+import { savedRunCurrent } from "../saved-receipt-authority.js";
+import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
 import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
@@ -17632,7 +17633,8 @@ async function executePaperclipNativeSessionAttempt(
                   });
                   return null;
                 }
-                if (run && !crashTurnStillOwned(task, run)) {
+                if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
+                  if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
                 const [reserved] = await tx.update(heartbeatRuns).set({
@@ -19115,7 +19117,7 @@ async function executePaperclipNativeSessionAttempt(
           terminalRunToReport = updatedRun;
         }
         const stillOwnsTask =
-          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || crashTurnStillOwned(failureTask, updatedRun)) &&
+          (updatedRun.resultJson?.firstTurnDispatchCommitted === true || automaticTurnStillOwned(failureTask, updatedRun)) &&
           failureTask?.assigneeAgentId === input.execution.binding.agentId &&
           ["in_progress", "in_review"].includes(failureTask.status) &&
           (!failureTask.executionRunId ||

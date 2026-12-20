@@ -66,6 +66,8 @@ type FreshIssueRunInput = {
   issue: { id: string; assigneeAgentId: string | null; isConversation: boolean };
   durableReceipt?: DurableWakeAdmissionReceipt;
   durableChatReceiptId?: string;
+  /** Keep the person's original request as the run's only primary receipt. */
+  savedPersonId?: string;
   allowRunCoalescing?: boolean;
   executionWaitRequestId?: string;
   queuedCommentInterruptId?: string;
@@ -145,16 +147,17 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     if (isPromotedDurableChat && !promotedPrimary) return undefined;
 
     const { handoffAgentId, candidates } = await readCandidates();
-    const adopted = candidates.filter((wake) => wake.id === executionWaitRequestId ||
+    const savedId = input.savedPersonId;
+    if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
+    if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake)));
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
-    if (requiredReceiptId && !adoptedWakeIds.includes(requiredReceiptId)) return undefined;
 
-    const primary = promotedPrimary ?? await store.saveReceipt({
-      kind: "insert",
-      seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt,
-    });
+    const primary = promotedPrimary ?? await store.saveReceipt(savedId
+      ? { kind: "promote", wakeId: savedId, agentId, payload }
+      : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
     const adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     let commentIds = [...new Set([...adoptedCommentIds, ...queuedCommentIdsFromRunContext(contextSnapshot)])];

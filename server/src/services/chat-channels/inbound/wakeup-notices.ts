@@ -206,7 +206,9 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
       )
       .where(
         and(
-          eq(chatActions.kind, "inbound_wakeup"),
+          // Literals, not parameters: a prepared statement's generic plan can then prove the partial indexes'
+          // predicates (chat_actions_company_issue_kind_idx, chat_actions_wake_notice_created_idx).
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
           sql`${chatActions.payload}->>'version' = '1'`,
           sql`${chatActions.principalId} is not null`,
           sql`${payloadIssueId} is not null`,
@@ -218,7 +220,7 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
                 sql`${chatActions.payload}->>'issueId' = ${scope.issueId}`,
               )
             : undefined,
-          inArray(chatActions.status, ["processed", "failed"]),
+          sql`${chatActions.status} in ('processed', 'failed')`,
           eq(issues.assigneeAgentId, payloadAgentId),
           sql`(${hasVisibleQueue} or ${issues.status} not in ('backlog', 'done', 'cancelled'))`,
           eq(chatEndpoints.assignedAgentId, payloadAgentId),
@@ -431,7 +433,8 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
           eq(chatActions.companyId, publication.companyId),
           eq(chatActions.endpointId, publication.endpointId),
           eq(chatActions.conversationId, publication.conversationId),
-          eq(chatActions.kind, "inbound_wakeup"),
+          // A literal, so a generic plan can use chat_actions_company_issue_kind_idx.
+          sql`${chatActions.kind} = 'inbound_wakeup'`,
           sql`${chatActions.payload}->>'issueId' = ${publication.issueId}`,
           sql`${chatActions.payload}->>'commentId' = ${publication.commentId}`,
         ),
