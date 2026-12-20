@@ -402,6 +402,8 @@ export async function nativeRunHasNoProviderWork(db: Db,
       where ${nativeRunnerCheckpoints.companyId} = ${heartbeatRuns.companyId} and ${nativeRunnerCheckpoints.runId} = ${heartbeatRuns.id})`,
     result: sql<boolean>`exists (select 1 from ${nativeRunResults}
       where ${nativeRunResults.companyId} = ${heartbeatRuns.companyId} and ${nativeRunResults.runId} = ${heartbeatRuns.id})`,
+    controllerRecord: sql<boolean>`exists (select 1 from ${nativeRunFinalizations}
+      where ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.runId} = ${heartbeatRuns.id})`,
   }).from(heartbeatRuns).leftJoin(nativeRunFinalizations, and(
     eq(nativeRunFinalizations.runId, heartbeatRuns.id), eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
     eq(nativeRunFinalizations.issueId, input.issueId),
@@ -431,8 +433,15 @@ export async function nativeRunHasNoProviderWork(db: Db,
         identity.runId !== runId || checkpoint.cursor !== null || evidence.profile?.nativeControllerRecovery != null ||
         evidence.processPid !== null || evidence.processGroupId !== null || evidence.processStartedAt !== null)) return false;
   }
-  const noProviderWork = (options.allowProcessStartup || (evidence.processPid === null && evidence.processGroupId === null &&
-    evidence.processStartedAt === null && evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart)) &&
+  // A harness-state refusal may have started a process without a turn. It is
+  // only safe to skip when the run row and its controller record prove no
+  // process, lease or start command existed.
+  const strictProcessStartup = Boolean(options.allowProcessStartup) &&
+    (evidence.errorCode === "runner_harness_state_mismatch" || evidence.failureCode === "runner_harness_state_mismatch");
+  const noProviderWork = ((options.allowProcessStartup && !strictProcessStartup) ||
+    (evidence.processPid === null && evidence.processGroupId === null && evidence.processStartedAt === null &&
+      evidence.leaseOwner === null && evidence.controllerPid === null && !evidence.processStart &&
+      (!strictProcessStartup || evidence.controllerRecord))) &&
     (options.allowDispatchHandoff || evidence.dispatchHandedOffAt == null) &&
     record(evidence.profile?.nativeControllerRecovery).schema !== "paperclip.native-controller-recovery.v1" &&
     checkpoint.activeTurnId == null &&
