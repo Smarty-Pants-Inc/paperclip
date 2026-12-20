@@ -8,7 +8,7 @@ import { expect, it } from "vitest";
 import {
   activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, environmentLeases, environments,
   executionWorkspaces, heartbeatRuns, issueApprovals,
-  issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
+  issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations, workspaceOperations,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -26,7 +26,9 @@ import { claimNativeRestartRecoveries } from "../services/native-runtime/native-
 import { remoteTerminationReceipt } from "../services/remote-execution-termination.js";
 import { enqueueWake } from "../services/native-runtime/status-decision-committer.js";
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
-import { createSystemRecovery } from "../services/system-recovery-state.js";
+import { preserveNativeFailedWorkspace } from "../services/native-runtime/native-failed-workspace-recovery.js";
+import { updateSystemRecovery } from "../services/system-recovery.js";
+import { createSystemRecovery, readSystemRecovery } from "../services/system-recovery-state.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
 describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision", () => {
@@ -69,7 +71,39 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     return queuedId;
   }
 
-  async function fixture(errorCode = "controller_lease_lost", ageHours = 0) {
+  async function retainedHold(companyId: string, issueId: string, runId: string, state: "complete" | "exhausted") {
+    const db = h.db, providerLeaseId = randomUUID();
+    const [lease] = await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId, provider: "daytona",
+      providerLeaseId, status: "active", leasePolicy: "ephemeral", metadata: { driver: "sandbox", remoteCwd: "/work" } }).returning();
+    const [run] = await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeWorkspaceSync: {
+      schema: "paperclip.native-workspace-sync/v3", state: "prepared", descriptorSha256: "a".repeat(64), baselineSha256: "b".repeat(64),
+      finalHostSha256: null, workspaceId: randomUUID(), leaseId: lease!.id, providerLeaseId, remoteCwd: "/work", resourceDisposition: "destroy",
+    } } }).where(eq(heartbeatRuns.id, runId)).returning();
+    expect(await preserveNativeFailedWorkspace(db, run!)).toBeTruthy();
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    expect(hold).toMatchObject({ fingerprint: `native-workspace:${runId}`, status: "resolved", outcome: "blocked", returnOwnerAgentId: null });
+    const saved = readSystemRecovery(hold!.evidence)!;
+    const source = { companyId, issueId, runId, actionId: hold!.id };
+    const preservationOperationIds: string[] = [];
+    if (state === "complete") {
+      const [op] = await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId,
+        phase: "workspace_recovery", status: "succeeded", finishedAt: new Date(), metadata: { recoveryActionId: hold!.id, leaseId: lease!.id } }).returning();
+      preservationOperationIds.push(op!.id);
+      await db.insert(workspaceOperations).values({ companyId, issueId, heartbeatRunId: runId, phase: "workspace_finalize",
+        status: "succeeded", finishedAt: new Date(), metadata: { owningService: "workspace_recovery", preservationOperationIds } });
+    }
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+      metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease!, { providerLeaseId, state: "stopped" }) } }).where(eq(environmentLeases.id, lease!.id));
+    expect(await updateSystemRecovery(db, source, saved, { ...saved, state, revision: saved.revision + 1, preservationOperationIds,
+      phase: state === "complete" ? "reconcile_effects" : "preserve_files", attempts: 1,
+      failure: state === "complete" ? null : { code: "source_binding_invalid", retryClass: "service_required", evidenceFingerprint: "changed" },
+    })).toBe(true);
+    if (state === "exhausted") await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+      retainedSourceFallbackCheck: { generationId: saved.generationId, reason: "workspace_authority_changed", nextCheckAt: null },
+    })}::jsonb` }).where(eq(issueRecoveryActions.id, hold!.id));
+  }
+
+  async function fixture(errorCode = "controller_lease_lost", ageHours = 0, files?: "complete" | "exhausted") {
     resetBacklogContinuationPacingForTests(h.db);
     const { companyId, workerId: agentId, reviewerId: sender } = await h.seedCompany("RPL");
     const db = h.db, userId = randomUUID(), runId = randomUUID(), commentId = randomUUID();
@@ -101,7 +135,8 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         contextSnapshot: { issueId }, createdAt: ago(4), startedAt: ago(4), finishedAt: ago(3) });
       const cause = "native_continuation_requires_reconciliation";
       await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", recoveryState: "blocked", failureCode: cause });
-      await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      if (files) await retainedHold(companyId, issueId, runId, files);
+      else await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
         cause, fingerprint: `native-continuation:${runId}`, status: "active", ownerType: "system", returnOwnerAgentId: agentId,
         nextAction: "Preserve the last save", createdAt: ago(3), evidence: { runId, originalFailureCode: errorCode,
           systemRecovery: { ...createSystemRecovery(runId), state: "complete", phase: "reconcile_effects" } } });
@@ -110,7 +145,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     const actionId = action!.id;
     const readAction = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)))[0]!;
     // The save finishes before either input exists. A separate approval prevents immediate continuation.
-    await settleUnrecoverableExecutions(db, errorCode === "superseded" ? new Date() : ago(2));
+    if (!files) await settleUnrecoverableExecutions(db, errorCode === "superseded" ? new Date() : ago(2));
     expect(await readAction()).toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { runId, replay: "blocked" } } });
     await db.update(issues).set({ status: "in_progress", blockedTransitionAt: null, updatedAt: ago(1) }).where(eq(issues.id, issueId));
     expect(await getExecutionBlocker(db, companyId, issueId)).toMatchObject({ recoveryActionId: actionId });
@@ -148,6 +183,45 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === issueId);
     return { ...scope, actionId, agentId, userId, sender, commentId, runId, readAction, heartbeat, intent, peer, wakes, runs, approve, sweep, cards };
   }
+
+  it.each(["complete", "exhausted"] as const)("the retained-file writer leaves the return owner empty: %s", async state => {
+    const f = await fixture("native_session_interrupted", 0, state);
+    expect((await f.readAction()).returnOwnerAgentId).toBeNull();
+    await f.intent();
+    await f.peer();
+    await f.approve();
+    await f.sweep();
+    await f.sweep(true);
+    if (state === "complete") {
+      expect(await f.runs()).toMatchObject([{ status: "succeeded", agentId: f.agentId, retryOfRunId: f.runId,
+        contextSnapshot: { wakeCommentIds: [f.commentId] } }]);
+      expect(await f.cards()).toHaveLength(0);
+    } else {
+      expect(await f.runs()).toHaveLength(0);
+      expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active" } }]);
+    }
+    expect((await f.readAction()).returnOwnerAgentId).toBe(f.agentId);
+  });
+
+  it.each(["AI", "directory", "two workspace"])("a late peer after %s waits has one board decision", async shape => {
+    const f = await fixture("native_restart_recovery_blocked");
+    const [errorCode, kind] = shape === "AI" ? ["ai_connection_busy", "ai_connection_wait"] : shape === "directory"
+      ? ["agent_directory_busy", "agent_directory_wait"] : ["workspace_busy", "workspace_wait"];
+    for (let i = 0; i < (shape === "two workspace" ? 2 : 1); i++) {
+      const at = new Date(Date.now() - (150 - i) * 60_000);
+      await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runtimeMode: "legacy",
+        invocationSource: "automation", status: "cancelled", errorCode, createdAt: at, startedAt: at, finishedAt: new Date(at.getTime() + 500),
+        usageJson: { ledgerScope: { issueId: f.issueId } }, contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" },
+        resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
+          initiator: { type: "system" }, reason: "Waiting for the shared resource", recordedAt: at.toISOString() } } });
+    }
+    await f.peer();
+    await f.approve();
+    await f.sweep();
+    await f.sweep(true);
+    expect((await f.runs()).filter(r => r.status !== "cancelled")).toHaveLength(0);
+    expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active" } }]);
+  });
 
   it("a newer queued wake supersedes a remote retry despite the retained lock; later work still runs once", async () => {
     const f = await fixture("superseded");
@@ -330,6 +404,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   it.each(["configuration_incomplete", "cancelled", "provider_tool_definition_invalid"])("%s: a person-only refusal has one actionable decision after restart", async code => {
     const f = await fixture(code);
     const prior = await f.readAction();
+    if (code !== "configuration_incomplete") await f.intent();
     await f.approve();
     await f.peer();
     await f.sweep();
@@ -360,5 +435,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await f.sweep();
     expect(await f.cards()).toHaveLength(0);
     expect(await getExecutionBlocker(h.db, f.companyId, f.issueId)).toBeNull();
+    expect.soft((await f.readAction()).evidence.replayDisposition).toMatchObject({ automaticRecovery: prior.evidence.automaticRecovery });
+    expect(await f.runs()).toMatchObject([{ status: "succeeded", retryOfRunId: f.runId, contextSnapshot: { wakeCommentIds: [f.commentId] } }]);
   });
 });
