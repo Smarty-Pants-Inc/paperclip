@@ -1125,6 +1125,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           isWorkspaceSyncConflictFailure(adapterResult.errorMessage)),
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
     });
+    let sessionSaveFailure: { error: unknown } | null = null;
     if (finalizedRun) {
       await appendRunEvent(finalizedRun, {
         eventType: "lifecycle",
@@ -1481,7 +1482,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       const conversationSettled = await settleConversationTurn(db, livenessRun, { cardWaitNotice: true });
       // The next run may be admitted as soon as the issue is released: save the
       // task session pointer first so it resumes this run's session, never the old one.
-      if (finalizedRun) await persistSessionState(finalizedRun);
+      // A failed save is raised after the release, where it was raised before.
+      sessionSaveFailure = await persistSessionState(finalizedRun).then(() => null, (error: unknown) => ({ error }));
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: conversationSettled ||
           readNonEmptyString(
@@ -1569,6 +1571,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
 
     if (finalizedRun) {
+      if (sessionSaveFailure) throw sessionSaveFailure.error;
       await forgetSessionsOfDeletedRun(db, finalizedRun);
       await forgetHandoffAfterDeletedRuns(db, finalizedRun);
     }
@@ -2160,6 +2163,70 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         if (broadcastFailedRun) {
           broadcastFailedRun = (await getRun(livenessRun.id).catch(() => null)) ?? livenessRun;
         }
+        // A run may be admitted as soon as the claim is released: save the task session pointer first, so that
+        // run continues this run's session. A failed save is raised after the release and the runtime state
+        // update, where it was raised before.
+        let taskSessionSaved = false;
+        let taskSessionSaveFailure: { error: unknown } | null = null;
+        try {
+          // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
+          // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
+          // run's own wake asked for a fresh session.
+          // A refused crash resume never opened a turn. Re-publishing the pointer
+          // from preparation would undo a concurrent Reset Sessions or a new writer.
+          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
+            nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
+            && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
+            && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
+          // A native run that opened a session keeps that session for the task even when it fails, as completeRun
+          // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
+          // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
+          // refused) saves no pointer: the next run must not try it again.
+          const nativeOpened = (SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
+            || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined)
+            ? null : openedNativeSession(livenessRun, agent);
+          const sessionParams = goalCheckpointSession.current?.params ??
+            previousSessionParams ??
+            (nativeOpened ? { sessionId: nativeOpened.sessionId } : null);
+          if (
+            taskKey && !sessionUntouched &&
+            (goalCheckpointSession.current ||
+              previousSessionParams ||
+              previousSessionDisplayId ||
+              taskSession ||
+              nativeOpened)
+          ) {
+            await upsertTaskSession({
+              companyId: agent.companyId,
+              agentId: agent.id,
+              adapterType: agent.adapterType,
+              taskKey,
+              ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
+                ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
+              // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
+              sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+                sessionParams,
+                configuredModel,
+                // A run that fails may not have told the conversation what it carried: that stays owed.
+                sessionConfigMetadataOwingNotice(sessionConfigMetadata),
+                // Only for this run's own conversation: a session the run did not continue gets no record from it.
+                sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || nativeOpened || sessionConfigMetadata.sharedAudience.continued)
+                  ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
+                    carry: sessionConfigMetadata.sharedAudience }) : null,
+              ),
+              sessionDisplayId:
+                goalCheckpointSession.current?.displayId ??
+                previousSessionDisplayId ??
+                nativeOpened?.displayId ??
+                null,
+              lastRunId: failedRun.id,
+              lastError: message,
+            });
+            taskSessionSaved = true;
+          }
+        } catch (error) {
+          taskSessionSaveFailure = { error };
+        }
         if (nativePreDispatchRetry?.outcome !== "deferred_until_cleanup") await releaseClaim(nativePreDispatchRetry);
 
         await updateRuntimeState(
@@ -2175,66 +2242,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             legacySessionId: runtimeForAdapter.sessionId,
           },
         );
-
-        // A native run that failed only on a controller's lease or hand-over, before any provider turn, ran nothing in
-        // the task's session. The session the task names stays as it is, whatever this attempt prepared, unless the
-        // run's own wake asked for a fresh session.
-        // A refused crash resume never opened a turn. Re-publishing the pointer
-        // from preparation would undo a concurrent Reset Sessions or a new writer.
-        const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
-          nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
-          && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
-          && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
-        // A native run that opened a session keeps that session for the task even when it fails, as completeRun
-        // saves a failed accepted result. A failure that says the session cannot be resumed (owner state cannot be
-        // restored, a provider side effect awaits reconciliation, cleanup is quarantined, or an exact resume was
-        // refused) saves no pointer: the next run must not try it again.
-        const nativeOpened = (SESSION_CANNOT_CONTINUE_CODES.has(livenessRun.errorCode ?? failureErrorCode)
-          || parseObject(livenessRun.resultJson).nativeExactResumeRefusal !== undefined)
-          ? null : openedNativeSession(livenessRun, agent);
-        const sessionParams = goalCheckpointSession.current?.params ??
-          previousSessionParams ??
-          (nativeOpened ? { sessionId: nativeOpened.sessionId } : null);
-        if (
-          taskKey && !sessionUntouched &&
-          (goalCheckpointSession.current ||
-            previousSessionParams ||
-            previousSessionDisplayId ||
-            taskSession ||
-            nativeOpened)
-        ) {
-          await upsertTaskSession({
-            companyId: agent.companyId,
-            agentId: agent.id,
-            adapterType: agent.adapterType,
-            taskKey,
-            ...(nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && taskSession
-              ? { expectedSession: { id: taskSession.id, lastRunId: taskSession.lastRunId } } : {}),
-            // A goal checkpoint's record was taken mid-run; the run's record is taken now, over all of its people.
-            sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
-              sessionParams,
-              configuredModel,
-              // A run that fails may not have told the conversation what it carried: that stays owed.
-              sessionConfigMetadataOwingNotice(sessionConfigMetadata),
-              // Only for this run's own conversation: a session the run did not continue gets no record from it.
-              sessionConfigMetadata.sharedAudience && (goalCheckpointSession.current || nativeOpened || sessionConfigMetadata.sharedAudience.continued)
-                ? await sharedAudienceForSaveOrNone(db, { companyId: agent.companyId, runId: failedRun.id,
-                  carry: sessionConfigMetadata.sharedAudience }) : null,
-            ),
-            sessionDisplayId:
-              goalCheckpointSession.current?.displayId ??
-              previousSessionDisplayId ??
-              nativeOpened?.displayId ??
-              null,
-            lastRunId: failedRun.id,
-            lastError: message,
-          });
-          // Disposition may have locked the task before the failure wrote its session link.
-          // Recheck after the upsert commits, never on the prior run's pointer.
-          if (nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && issueId) {
-            await db.transaction(tx => expediteFreshContinuationChecks(tx as unknown as Db,
-              { companyId: agent.companyId, issueId, runId: failedRun.id }));
-          }
+        if (taskSessionSaveFailure) throw taskSessionSaveFailure.error;
+        // Disposition may have locked the task before the failure wrote its session link.
+        // Recheck after the upsert commits, never on the prior run's pointer.
+        if (taskSessionSaved && nativeTerminalFailureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE && livenessRun.driverKind === "pi_rpc" && issueId) {
+          await db.transaction(tx => expediteFreshContinuationChecks(tx as unknown as Db,
+            { companyId: agent.companyId, issueId, runId: failedRun.id }));
         }
       }
     } finally {
