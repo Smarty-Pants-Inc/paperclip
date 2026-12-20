@@ -448,9 +448,13 @@ replaceConnectionGrantMembers: async (
     ) => {
       await actor?.managementContext?.reauthorize();
       const connection = await getConnectionRow(idOrUid);
+      // Only a connection's own setup, reconnect or sign-in marks a ref as
+      // naming a secret it made; a request's mark is dropped.
+      const credentialSecretRefs = (input.credentialSecretRefs ?? [])
+        .map(({ madeByConnection: _ignored, ...ref }) => ref);
       await assertSecretRefs(
         connection.companyId,
-        input.credentialSecretRefs ?? [],
+        credentialSecretRefs,
       );
       if (input.isDefault) {
         await db
@@ -471,7 +475,7 @@ replaceConnectionGrantMembers: async (
           connectionId: connection.id,
           kind: "organization",
           providerTenant: input.providerTenant,
-          credentialSecretRefs: input.credentialSecretRefs ?? [],
+          credentialSecretRefs,
           status: "active",
           isDefault: input.isDefault ?? false,
           createdByAgentId:

@@ -25,7 +25,7 @@ import { emitChatChannelDisconnectedAfterCommit } from "../../chat-channels/tele
 import { and, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { connectionGrants, connectionTokenIssuances, companySecretBindings, companySecrets, userSecretDefinitions, toolApplications, toolCatalogEntries, toolConnectionInstalls, toolConnections, toolOauthStates, toolGatewaySessions, toolMcpGateways, toolMcpGatewayTokens, toolProfileBindings, toolProfileEntries, toolInvocations, toolProfiles, toolRuntimeSlots } from "@paperclipai/db";
-import type { ToolConnectionRemovalResult, ToolConnectionRemovalSummary, ToolCredentialSecretRef } from "@paperclipai/shared";
+import { connectionCredentialConfigPath, type ToolConnectionRemovalResult, type ToolConnectionRemovalSummary, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { notFound } from "../../../errors.js";
 import { logger } from "../../../middleware/logger.js";
 import { releaseProviderLimitWaits } from "../../heartbeat/provider-limit-wait.js";
@@ -62,7 +62,9 @@ const CONNECTION_OWNED_SECRET_KEY_PREFIX = "tool_app.";
  *
  * A key in that namespace does not prove the connection made the secret: an
  * operator can choose such a key. A reconnect also requires its ref's
- * `madeByConnection` mark before it rotates a secret in place.
+ * `madeByConnection` mark before it rotates a secret in place, and asks
+ * `companySecretHeldBeyondPath`, which also counts this connection's own
+ * other paths and grants.
  */
 export async function companySecretHeldBeyondConnection(
   db: Parameters<typeof findSecretConsumers>[0],
@@ -79,6 +81,44 @@ export async function companySecretHeldBeyondConnection(
     companyId: connection.companyId, connectionId: connection.id, secretIds: [secretId],
     removingConnection: true, liveOnly: false,
   })).has(secretId);
+}
+
+/**
+ * Whether anything but the one ref a reconnect replaces names a company
+ * secret: a ref of this connection at another config path, a grant of this
+ * connection other than the one the reconnect rewrites at that path, or any
+ * holder outside this connection (`companySecretHeldBeyondConnection`).
+ * Rotating such a secret in place would change what that other holder sends.
+ * `rewrittenGrantId` names the grant whose ref at `configPath` the reconnect
+ * replaces; with none, it is the active default organization grant, which a
+ * connection-level reconnect brings into line at that path.
+ */
+export async function companySecretHeldBeyondPath(
+  db: Parameters<typeof findSecretConsumers>[0],
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "credentialRefs" | "credentialSecretRefs">,
+  input: { secretId: string; configPath: string; rewrittenGrantId: string | null },
+): Promise<boolean> {
+  const path = connectionCredentialConfigPath({ name: input.configPath });
+  const atOtherPath = (ref: { secretId: string }, refPath: string) =>
+    ref.secretId === input.secretId && refPath !== path;
+  if (connection.credentialRefs.some((ref) => atOtherPath(ref, connectionCredentialConfigPath(ref)))
+    || connection.credentialSecretRefs.some((ref) => atOtherPath(ref, connectionCredentialConfigPath({ name: ref.configPath }))))
+    return true;
+  const grants = await db.select({
+    id: connectionGrants.id, kind: connectionGrants.kind, isDefault: connectionGrants.isDefault,
+    status: connectionGrants.status, credentialSecretRefs: connectionGrants.credentialSecretRefs,
+  }).from(connectionGrants).where(and(
+    eq(connectionGrants.companyId, connection.companyId),
+    eq(connectionGrants.connectionId, connection.id),
+  ));
+  const rewritten = (grant: (typeof grants)[number]) => input.rewrittenGrantId
+    ? grant.id === input.rewrittenGrantId
+    : grant.kind === "organization" && grant.isDefault && grant.status === "active";
+  if (grants.some((grant) => (grant.credentialSecretRefs ?? []).some((ref) =>
+    ref.secretId === input.secretId
+      && (!rewritten(grant) || connectionCredentialConfigPath({ name: ref.configPath }) !== path))))
+    return true;
+  return companySecretHeldBeyondConnection(db, connection, input.secretId);
 }
 
 /** Token fields a legacy row may have inlined into `config.oauth`. */
@@ -149,12 +189,12 @@ export function createConnectionRemoval(db: Db, { options, secrets, runtimeSuper
    * case fails towards retention.
    *
    * A `tool_app.` key alone does not prove the connection made a company
-   * secret: an operator can choose such a key and name the secret in an edit.
-   * A company secret this connection or its grants name at a credential path
-   * an edit can set (a header, URL or other credential, not the `oauth.` and
-   * `railway.` paths only the sign-in flows write) is owned only when a ref
-   * naming it carries the `madeByConnection` mark that the connection's own
-   * setup or reconnect writes.
+   * secret: an operator can choose such a key and name the secret in an edit,
+   * at any config path, `oauth.` and `railway.` ones included. A company
+   * secret is owned only when a ref of this connection or its grants that
+   * names it carries the `madeByConnection` mark, which only the connection's
+   * own setup, reconnect and sign-in flows write when they create the secret;
+   * no request can set it. A secret without it is retained.
    */
 async function classifyConnectionSecrets(
     connection: typeof toolConnections.$inferSelect,
@@ -191,10 +231,6 @@ async function classifyConnectionSecrets(
 
     const secretRefs = [...connection.credentialSecretRefs, ...grants.flatMap((grant) => grant.credentialSecretRefs ?? [])];
     const markedByConnection = new Set(secretRefs.filter((ref) => ref.madeByConnection === true).map((ref) => ref.secretId));
-    const namedAtEditablePath = new Set([
-      ...connection.credentialRefs.map((ref) => ref.secretId),
-      ...secretRefs.filter((ref) => !/^(oauth|railway)\./.test(ref.configPath)).map((ref) => ref.secretId),
-    ]);
 
     const definitionIds = secretRows.flatMap((row) => row.userSecretDefinitionId ? [row.userSecretDefinitionId] : []);
     const definitions = definitionIds.length ? await db.select().from(userSecretDefinitions)
@@ -215,7 +251,7 @@ async function classifyConnectionSecrets(
         ? dedicatedDefinitions.has(row.userSecretDefinitionId)
         : row.scope === "company" && row.userSecretDefinitionId === null
           && row.key.startsWith(CONNECTION_OWNED_SECRET_KEY_PREFIX)
-          && (!namedAtEditablePath.has(secretId) || markedByConnection.has(secretId));
+          && markedByConnection.has(secretId);
       if (dedicated && !referencedElsewhere.has(secretId)) owned.push(secretId);
       else retained.push(secretId);
     }

@@ -14,7 +14,7 @@ import { restConnectorFor } from "./connectors/rest-registry.js";
 import { createConnectionCredentialValidation } from "./tool-access/connections/credential-validation.js";
 import { createConnectionGrants } from "./tool-access/connections/grants.js";
 import { createConnectionInstalls } from "./tool-access/connections/installs.js";
-import { companySecretHeldBeyondConnection, createConnectionRemoval } from "./tool-access/connections/removal.js";
+import { companySecretHeldBeyondPath, createConnectionRemoval } from "./tool-access/connections/removal.js";
 import { connectionHasOAuthCredential, createFirstSignInDrafts } from "./tool-access/connections/first-sign-in.js";
 import { createGenericMcpProbe } from "./tool-access/connections/probe-mcp.js";
 import { createToolRemoteHttp } from "./tool-access/remote-http.js";
@@ -2500,7 +2500,7 @@ export function toolAccessService(
             : Object.keys(credentialValues).length > 0
               ? "api_key"
               : "none");
-    const credentialSecretRefs: CreateToolConnection["credentialSecretRefs"] =
+    const credentialSecretRefs: ToolCredentialSecretRef[] =
       [];
     const credentialRefs: McpConnectionCredentialRef[] = [];
     const createdSecretIds: string[] = [];
@@ -2692,6 +2692,7 @@ export function toolAccessService(
           configPath: "oauth.client_secret",
           required: false,
           label: "OAuth client secret",
+          madeByConnection: true,
         });
       } else if (input.oauthClient) {
         const retainedOAuth = asRecord(retainedConfig.oauth);
@@ -4091,11 +4092,16 @@ export function toolAccessService(
         );
         // Rotating a company secret in place changes what every holder of it
         // sends. Only a secret this connection's own setup or reconnect wrote,
-        // as its ref's mark records, and that nothing else names, is rotated.
-        // Any other secret is left alone and this connection gets a new one.
+        // as its ref's mark records, and that nothing but the ref being
+        // replaced names, is rotated: not another path of this connection, not
+        // another of its grants, and nothing outside it. Any other secret is
+        // left alone and this connection gets a new one.
         const leaveAlone = Boolean(existing && !personalIdentity
           && (existing.madeByConnection !== true
-            || await companySecretHeldBeyondConnection(tx, connection, existing.secretId)));
+            || await companySecretHeldBeyondPath(tx, current, {
+              secretId: existing.secretId, configPath: field.configPath,
+              rewrittenGrantId: agentGrant?.id ?? null,
+            })));
         const { secret } = await writeConnectionCredential(tx, {
           companyId, connectionName: connection.name, configPath: field.configPath,
           label: field.label, value, ownerUserId: personalIdentity?.subjectUserId,

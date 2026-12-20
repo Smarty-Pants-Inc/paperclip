@@ -8,7 +8,7 @@ import { connectionGrants, toolConnections } from "@paperclipai/db";
 import type { ToolConnection, ToolCredentialSecretRef } from "@paperclipai/shared";
 import { notFound, unprocessable } from "../../../errors.js";
 import { secretService } from "../../secrets.js";
-import { resolveConnectionGrantSecret, writeConnectionCredential } from "../../connection-credentials.js";
+import { madeByConnectionWrite, resolveConnectionGrantSecret, writeConnectionCredential } from "../../connection-credentials.js";
 
 import { configuredOAuthClientForConnection, oauthSecretRef, refusedDeploymentClientError } from "./client-settings.js";
 export function actorForSecret(
@@ -157,18 +157,23 @@ async function syncCredentialBindings(
     const existing = input.existingRefs === undefined
       ? oauthSecretRef(input.connection, input.configPath)
       : input.existingRefs.find((ref) => ref.configPath === input.configPath);
+    // Registration authenticates the OAuth client, never the person invoking tools.
+    const ownerUserId = input.configPath === "oauth.client_secret" ? undefined : input.ownerUserId;
     const write = (client: Db | DbTransaction) => writeConnectionCredential(client, {
       companyId: input.companyId, connectionName: input.connection.name, configPath: input.configPath,
       label: input.label, value: input.value, existingRef: existing ?? undefined, actor: actorForSecret(input.actor),
       preserveOAuthIdentity: input.preserveOAuthIdentity,
-      // Registration authenticates the OAuth client, never the person invoking tools.
-      ownerUserId: input.configPath === "oauth.client_secret" ? undefined : input.ownerUserId,
+      ownerUserId,
       definitionKey: input.ownerUserId ? `tool_oauth.${input.connection.id}.${input.configPath.replace(/[^a-z0-9_:-]+/gi, "_")}` : undefined,
     });
-    const { secret } = context ? await write(context.dbClient) : await db.transaction(write);
+    const { secret, created } = context ? await write(context.dbClient) : await db.transaction(write);
+    // A company secret this sign-in made, or one a marked ref named and it
+    // rotated in place, is the connection's own: removal may delete it.
+    const madeByConnection = !ownerUserId && madeByConnectionWrite(created, existing, secret.id);
     return {
       secretId: secret.id, versionSelector: "latest" as const, configPath: input.configPath,
       required: input.configPath === "oauth.access_token", label: input.label,
+      ...(madeByConnection ? { madeByConnection: true as const } : {}),
     };
   }
 

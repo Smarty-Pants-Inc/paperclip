@@ -39,6 +39,20 @@ export function connectionGrantCredentialRef(
   );
 }
 
+/**
+ * Whether a company secret a connection's own setup, reconnect or sign-in just
+ * wrote is the connection's own, the one test removal trusts: this write
+ * created it, or it rotated in place a secret a ref already marked as the
+ * connection's own. A secret an existing unmarked ref named stays unmarked.
+ */
+export function madeByConnectionWrite(
+  created: boolean,
+  existingRef: Pick<ToolCredentialSecretRef, "secretId" | "madeByConnection"> | null | undefined,
+  secretId: string,
+) {
+  return created || (existingRef?.madeByConnection === true && existingRef.secretId === secretId);
+}
+
 /** Create/replace invocation credentials in the selected identity's vault. */
 export async function writeConnectionCredential(
   db: CredentialDb,
