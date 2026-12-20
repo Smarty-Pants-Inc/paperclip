@@ -916,7 +916,7 @@ it("refuses an unsafe pack target before any command, and a failed delete stops 
       targetPath: path.join(root, "failed"), reuseRoots: [], verifyDirectory: () => {}, stageDirectory: async () => {}, verifyUploaded }))
       .rejects.toThrow("stale provider pack could not be replaced");
     expect(remote.execute).toHaveBeenCalledOnce();
-    expect(remote.execute.mock.calls[0]![0]).toMatchObject({ args: ["-c", `rm -rf -- '${path.join(root, "failed")}'`], timeoutMs: 120_000 });
+    expect(remote.execute.mock.calls[0]![0]).toMatchObject({ args: ["-c", `chmod -R u+w -- '${path.join(root, "failed")}' 2>/dev/null || true; rm -rf -- '${path.join(root, "failed")}'`], timeoutMs: 120_000 });
     expect(remote.syncIn).not.toHaveBeenCalled();
     expect(verifyUploaded).not.toHaveBeenCalled();
   }
