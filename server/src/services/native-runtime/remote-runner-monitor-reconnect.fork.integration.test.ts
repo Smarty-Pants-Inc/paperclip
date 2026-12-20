@@ -21,13 +21,17 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
   child.once("close", (exitCode, signal) => resolve({ exitCode, signal, stdout, stderr, timedOut: false, pid: child.pid ?? null, startedAt: null }));
 });
 
-realProcessIt("completes one tool call on the same live Runner after its connection and monitor reply are lost together", async () => {
+realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as const)(
+  "a live Runner loses its connection and monitor reply at tool return: %s", async scenario => {
   const root = await mkdtemp(join(tmpdir(), "runner-monitor-"));
   const server = createServer();
-  const runnerBinary = defaultCapabilityRunnerdBinary(), runnerInstanceId = "monitor-runner";
+  const runnerBinary = defaultCapabilityRunnerdBinary(), runnerInstanceId = `monitor-${scenario.replace(" ", "-")}`;
+  const failure = "Boat command result_unconfirmed, evidence=unknown (possibly ran)." + (scenario === "archived" ? " Boat box archived." : "");
   let core!: DurablePrpControlPlane;
-  const verified = Promise.withResolvers<void>();
-  let offline = false, sawTail = false, reconnects = 0, launches = 0, tools = 0, lost = 0;
+  let markVerified!: () => void;
+  const verified = new Promise<void>(resolve => { markVerified = resolve; });
+  let offline = false, sawTail = false, reconnects = 0, launches = 0, tools = 0, lost = 0, nextWindow = false;
+  let disconnectedAt = 0;
   server.on("upgrade", (request, socket, head) => {
     if (offline) { socket.destroy(); return; }
     if (lost) reconnects++;
@@ -46,13 +50,16 @@ realProcessIt("completes one tool call on the same live Runner after its connect
       if (kind === "paperclip-runner-launch") launches++;
       const result = await execute(request);
       if (kind === "paperclip-runner-monitor" && result.exitCode === 0) {
-        if (!offline) { verified.resolve(); return result; }
+        if (!offline) { markVerified(); return result; }
         // Stop withholding at the next observation window. The last attempts of the first
         // window have the remaining budget, not the full per-command allowance.
-        if (sawTail && request.timeoutMs === 10_000) { offline = false; return result; }
+        if (sawTail && request.timeoutMs === 10_000) {
+          nextWindow = true;
+          if (scenario === "reconnect") { offline = false; return result; }
+        }
         if (request.timeoutMs! < 10_000) sawTail = true;
         lost++;
-        throw new Error("Boat command result_unconfirmed, evidence=unknown (possibly ran).");
+        throw new Error(failure);
       }
       return result;
     } },
@@ -72,22 +79,41 @@ realProcessIt("completes one tool call on the same live Runner after its connect
     tools++;
     expect(core.activeRunnerConnectionCount()).toBe(1);
     offline = true;
+    disconnectedAt = Date.now();
+    // An unserializable result reaches the real persistence refusal, which drops the connection itself.
+    if (scenario === "persistence failure") return { success: true, invalid: 1n };
     core.disconnectActiveRunner();
     return { success: true, contentItems: [{ type: "inputText", text: JSON.stringify({ ok: true, task: { id: "task-1" } }) }] };
   });
   try {
     await bundle.transport.request("thread/start", { cwd: root, dynamicTools: [{ name: "get_task_context", description: "Read the task.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false } }] });
-    await Promise.race([verified.promise, handle!.completion]);
+    await Promise.race([verified, handle!.completion]);
     const pid = handle!.child.pid, providerPid = bundle.evidence().codexPid;
     expect(pid).toEqual(expect.any(Number));
     expect(providerPid).toEqual(expect.any(Number));
     await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Read this task once." }] });
-    let completed = false;
-    for await (const notice of bundle.transport.notifications()) {
-      if (notice.method === "turn/completed") { completed = true; break; }
+    const terminal = async () => {
+      for await (const notice of bundle.transport.notifications()) {
+        if (notice.method === "turn/completed") return notice;
+      }
+      throw new Error("Runner ended without a terminal");
+    };
+    if (scenario !== "reconnect") {
+      await expect(terminal()).rejects.toThrow(`runner_process_termination_unconfirmed: runnerd process supervision failed: ${failure}`);
+      expect(nextWindow).toBe(scenario === "expiry");
+      if (scenario === "expiry") {
+        const elapsed = Date.now() - disconnectedAt;
+        expect(elapsed).toBeGreaterThanOrEqual(115_000);
+        expect(elapsed).toBeLessThan(125_000);
+      }
+      if (scenario === "persistence failure") expect(core.semanticToolSettlementDiagnostics()).toMatchObject({
+        persistenceFailed: true, failures: [{ stage: "persist_result" }],
+      });
+      expect([launches, tools, handle!.isExitConfirmed?.()]).toEqual([1, 1, false]);
+      return;
     }
-    expect(completed).toBe(true);
+    expect(await terminal()).toMatchObject({ params: { turn: { status: "completed" } } });
     expect(lost).toBeGreaterThan(0);
     expect(reconnects).toBeGreaterThan(0);
     expect(core.activeRunnerConnectionCount()).toBe(1);
@@ -102,4 +128,4 @@ realProcessIt("completes one tool call on the same live Runner after its connect
     await new Promise<void>(resolve => server.close(() => resolve()));
     await rm(root, { recursive: true, force: true });
   }
-}, 100_000);
+}, 170_000);

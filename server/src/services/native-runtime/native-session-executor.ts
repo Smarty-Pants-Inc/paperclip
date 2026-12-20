@@ -21414,6 +21414,7 @@ export async function readRemoteRunnerProviderState(input: {
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
 const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS = 60_000;
 const REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS = 2_000;
+const DISCONNECTED_MONITOR_GRACE_MS = 120_000;
 const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS = 15_000;
 export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
   const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
@@ -22344,7 +22345,10 @@ export function createRemoteRunnerProcessLauncher(input: {
     // The Runner committed its exit result: verify until the process is gone.
     let exitCommitted = false;
     let wakeVerification: (() => void) | null = null;
-    const requestExitVerification = (committed?: boolean) => {
+    let disconnected: { deadline: number; resultsIntact: () => boolean } | undefined;
+    const requestExitVerification = (committed?: boolean, resultsIntact?: () => boolean) => {
+      // Only the loss of an authenticated connection to this handle supplies the result check.
+      if (resultsIntact) disconnected = { deadline: Date.now() + DISCONNECTED_MONITOR_GRACE_MS, resultsIntact };
       verificationRequested = true;
       if (committed === true) exitCommitted = true;
       wakeVerification?.();
@@ -22611,19 +22615,31 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (!relaunch) reserve?.hold();
 
       let supervisionUnknownSince: number | null = null;
-      // A socket close alone is never permission to replace a possibly live PID.
+      let grace: { deadline: number; error: unknown } | undefined;
+      const endGrace = (outcome: "reconnected" | "expired") => {
+        if (!grace) return;
+        logger.info({ runnerInstanceId: input.runnerInstanceId, outcome }, "remote runner monitor grace ended");
+        grace = undefined;
+      };
+      // A socket close alone is never permission to replace a possibly live PID. Charge the
+      // initial probe and all later probes against one deadline, even if the PID still answers.
       while (true) {
+        if (grace) {
+          if (spec.isRunnerConnected?.()) endGrace("reconnected");
+          else if (!disconnected?.resultsIntact() || Date.now() >= grace.deadline) {
+            const { error } = grace;
+            endGrace("expired");
+            throw error;
+          }
+        }
         let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
         verificationRequested = false;
         try {
+          const budget = input.target.transport === "ssh" ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS;
           observed = await readRemoteRunnerRecoveryProbe({
             runner,
             stage: "process_verification",
-            deadline: Date.now() + (
-              input.target.transport === "ssh"
-                ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
-                : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS
-            ),
+            deadline: Math.min(Date.now() + budget, grace?.deadline ?? Infinity),
             ...(input.target.transport === "ssh"
               ? { attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS }
               : {}),
@@ -22644,17 +22660,32 @@ export function createRemoteRunnerProcessLauncher(input: {
             },
           });
         } catch (error) {
-          supervisionUnknownSince ??= Date.now();
-          if (
-            spec.isRunnerConnected?.() !== true ||
-            Date.now() - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS
-          ) throw error;
+          const now = Date.now();
+          supervisionUnknownSince ??= now;
+          if (spec.isRunnerConnected?.() === true) {
+            endGrace("reconnected");
+            if (now - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS) throw error;
+          } else {
+            // Only an unconfirmed read of the same sandbox process qualifies. This is not
+            // evidence of exit and grants no authority to resend a tool or relaunch a Runner.
+            if (input.target.transport !== "sandbox" || exitCommitted || pendingSignal || !disconnected?.resultsIntact() ||
+                !(error instanceof Error) || error.message !== "Boat command result_unconfirmed, evidence=unknown (possibly ran)." ||
+                now >= (grace?.deadline ?? disconnected.deadline)) {
+              endGrace("expired");
+              throw error;
+            }
+            if (!grace) {
+              grace = { deadline: disconnected.deadline, error };
+              logger.info({ runnerInstanceId: input.runnerInstanceId, remainingMs: grace.deadline - now }, "remote runner monitor grace started");
+            }
+          }
           await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
+            setTimeout(resolve, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - now)),
           );
           continue;
         }
         supervisionUnknownSince = null;
+        if (grace && spec.isRunnerConnected?.()) endGrace("reconnected");
         if (observed.exitCode === 0 && !observed.timedOut) {
           // A connected Runner reports its own end, so it is not probed again
           // until its last connection closes, its exit result is committed or
@@ -22667,13 +22698,15 @@ export function createRemoteRunnerProcessLauncher(input: {
                 wakeVerification = null;
                 resolve();
               };
-              const timer = setTimeout(wake, REMOTE_RUNNER_PROCESS_POLL_MS);
+              const timer = setTimeout(wake, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - Date.now()));
               wakeVerification = wake;
             });
             if (spec.isRunnerConnected?.() !== true || exitCommitted || pendingSignal !== null) break;
+            endGrace("reconnected");
           }
           continue;
         }
+        endGrace("expired");
         if (observed.exitCode !== 45) {
           throw new RemoteRunnerRecoveryError({
             stage: "process_verification",

@@ -415,7 +415,7 @@ export interface DurablePrpControlPlaneOptions {
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
   /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
-  onAuthenticatedDisconnect?: () => void;
+  onAuthenticatedDisconnect?: (resultsIntact: () => boolean) => void;
   connectionLeaseTtlMs?: number;
 }
 
@@ -1336,7 +1336,7 @@ export interface RunnerProcessHandle {
   startedAt?: string;
   isExitConfirmed?(): boolean;
   /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
-  requestExitVerification?(exitCommitted?: boolean): void;
+  requestExitVerification?(exitCommitted?: boolean, resultsIntact?: () => boolean): void;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -5109,7 +5109,9 @@ export class DurablePrpControlPlane {
         this.#connections.delete(connection);
         if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
-          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+          // Only a previously authenticated connection can grant this observation window.
+          // Check again at the probe: persistence can fail after the socket closes.
+          try { this.#onAuthenticatedDisconnect?.(() => !this.#semanticResultPersistenceFailed); } catch {}
         }
       },
     });
