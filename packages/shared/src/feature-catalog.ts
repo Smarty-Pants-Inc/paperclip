@@ -28,7 +28,7 @@ type ExperimentalSettings = z.infer<typeof instanceExperimentalSettingsSchema>;
  * (activation timestamps, numeric tuning values) are excluded.
  */
 export type InstanceFeatureKey = {
-  [K in keyof ExperimentalSettings]: ExperimentalSettings[K] extends boolean ? K : never;
+  [K in keyof ExperimentalSettings]-?: ExperimentalSettings[K] extends boolean ? K : never;
 }[keyof ExperimentalSettings];
 
 export interface FeatureCatalogEntry {
