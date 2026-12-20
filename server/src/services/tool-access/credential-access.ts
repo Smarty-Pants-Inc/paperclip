@@ -330,33 +330,6 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
     return headers;
   }
 
-  async function resolveCredentialHeadersHeldByGrant(
-    connection: typeof toolConnections.$inferSelect,
-    actor?: ActorInfo,
-  ): Promise<Record<string, string> | undefined> {
-    if (
-      connection.credentialPolicy !== "shared" || connection.authKind === "oauth" ||
-      connection.credentialSource === "vercel_connect" || isAwsMcpConnection(connection) ||
-      isGitHubAppConnection(connection) || Object.keys(oauthConfig(connection)).length > 0
-    ) return undefined;
-    const headerRefs = connection.credentialRefs.filter((ref) => ref.placement === "header");
-    if (headerRefs.length === 0) return undefined;
-    const headers = await resolveCredentialHeaders(connection, actor);
-    const [grant] = await db.select().from(connectionGrants).where(and(
-      eq(connectionGrants.companyId, connection.companyId),
-      eq(connectionGrants.connectionId, connection.id),
-      eq(connectionGrants.kind, "organization"),
-      eq(connectionGrants.isDefault, true),
-      eq(connectionGrants.status, "active"),
-    )).limit(1);
-    if (grant && headerRefs.some((ref) => !connectionGrantCredentialRef(grant, ref))) {
-      throw unprocessable("A configured credential secret could not be resolved.", {
-        code: "mcp_remote_missing_secret", connectionId: connection.id,
-      });
-    }
-    return headers;
-  }
-
   async function resolvedRemoteEndpoint(
     connection: typeof toolConnections.$inferSelect,
     actor?: ActorInfo,
@@ -399,7 +372,7 @@ export function createConnectionCredentialAccess(db: Db, { secrets, audit, verce
       badRequest(message, { code }),
     ).toString();
   }
-  return { vaultGrantForConnection, resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant, resolvedRemoteEndpoint };
+  return { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint };
 }
 
 export type ConnectionCredentialAccess = ReturnType<typeof createConnectionCredentialAccess>;
