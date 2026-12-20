@@ -68,6 +68,7 @@ export { releaseUnchangedRemoteWorkspaceWriter, releaseUnchangedRemoteWorkspaceW
 type Workspace = Pick<typeof executionWorkspaces.$inferSelect, "id" | "companyId" | "metadata" | "sourceIssueId" | "projectId" | "projectWorkspaceId">;
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const REMOTE_WORKSPACE_REPOSITORY_PREPARATION_CONCURRENCY = 4;
 const SAVE_WORK_SCHEMA = "paperclip.remote-workspace-save-work.v1";
 const SAVE_TIMING_SCHEMA = "paperclip.remote-workspace-save-timing.v1";
 
@@ -736,26 +737,63 @@ export async function prepareRemoteWorkspace(input: {
   if (sourceRepositories.length) {
     await measureRunPhase("workspace.remote.repositories", async () => {
       const resolveGitAuth = await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId);
-      for (const repository of sourceRepositories) {
-        await input.assertOwned?.();
-        // Only repositories already owned by the saved authority may rely on the
-        // archive when their old local origin was intentionally omitted. New source
-        // descriptors still follow normal acquisition and origin verification.
-        const pin = recovering && recoveryPin(recovering, repository);
-        // A new project can be unavailable independently of the recorded sources.
-        // Do not let it prevent the replacement's first verified publication.
-        if (recovering && !pin) {
-          additions.push(repository);
-          continue;
+      const failures: Array<{ index: number; repository: (typeof sourceRepositories)[number]; error: unknown; refuse: boolean }> = [];
+      const additionsByIndex: Array<(typeof sourceRepositories)[number] | undefined> = [];
+      let nextIndex = 0;
+      let stopped = false;
+      const prepareNext = async () => {
+        while (!stopped) {
+          const index = nextIndex++;
+          if (index >= sourceRepositories.length) return;
+          const repository = sourceRepositories[index]!;
+          // Only repositories already owned by the saved authority may rely on the
+          // archive when their old local origin was intentionally omitted. New source
+          // descriptors still follow normal acquisition and origin verification.
+          const pin = recovering && recoveryPin(recovering, repository);
+          try {
+            await input.assertOwned?.();
+          } catch (error) {
+            stopped = true;
+            failures.push({ index, repository, error, refuse: false });
+            return;
+          }
+          // A new project can be unavailable independently of the recorded sources.
+          // Do not let it prevent the replacement's first verified publication.
+          if (recovering && !pin) {
+            additionsByIndex[index] = repository;
+            continue;
+          }
+          try {
+            await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
+              repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
+              restoreBranch: pin?.branch,
+              savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
+              resolveGitAuth });
+          } catch (error) {
+            stopped = true;
+            failures.push({ index, repository, error, refuse: Boolean(recovering && pin) });
+            return;
+          }
         }
-        await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
-          restoreBranch: pin?.branch,
-          savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth }).catch(error => {
-            if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
-            throw error;
-          });
+      };
+      // Clone a few repositories at once, but never let a failure leave another
+      // clone running in a folder the caller already treats as failed.
+      await Promise.allSettled(Array.from({
+        length: Math.min(REMOTE_WORKSPACE_REPOSITORY_PREPARATION_CONCURRENCY, sourceRepositories.length),
+      }, () => prepareNext()));
+      for (const repository of additionsByIndex) if (repository) additions.push(repository);
+      if (failures.length) {
+        failures.sort((left, right) => left.index - right.index);
+        const first = failures[0]!;
+        if (first.refuse && recovering) {
+          return refuseInitialRecovery(input, recovering, initial.epoch, { path: first.repository.relativePath }, first.error);
+        }
+        const detail = ` repository=${first.repository.relativePath} id=${first.repository.id}`;
+        if (first.error instanceof Error) {
+          first.error.message = `${first.error.message}${detail}`;
+          throw first.error;
+        }
+        throw new Error(`remote_workspace_repository_failed${detail}`, { cause: first.error });
       }
     });
   }
