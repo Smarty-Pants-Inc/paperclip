@@ -2,12 +2,14 @@ import { createContext, useCallback, useContext, useMemo, useState, useSyncExter
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
 export { projectPinKey } from "@/lib/navigation-pin-keys";
 
+export type PinUpdate = (current: string[]) => string[];
+
 export const PinnedNavigationContext = createContext<{
   userId: string | null;
   pins?: string[];
   canPin: boolean;
   read: () => string[] | undefined;
-  save: (pins: string[]) => void;
+  save: (update: PinUpdate) => void;
   error: string | null;
 } | null>(null);
 
@@ -48,11 +50,11 @@ export function usePinnedNavigation(userId: string | null | undefined) {
 
   const keys = useMemo(() => new Set(pins), [pins]);
 
-  function save(next: string[]) {
-    if (active) return active.save(next);
+  function save(update: PinUpdate) {
+    if (active) return active.save(update);
     if (!key) return;
     try {
-      localStorage.setItem(key, JSON.stringify(next));
+      localStorage.setItem(key, JSON.stringify(update(parse(read(key)))));
       setFailure(null);
       window.dispatchEvent(new CustomEvent(UPDATED, { detail: key }));
     } catch {
@@ -63,17 +65,20 @@ export function usePinnedNavigation(userId: string | null | undefined) {
   function toggle(to: string) {
     const current = currentPins();
     if (!current) return;
-    save(current.includes(to) ? current.filter(entry => entry !== to) : [...current, to]);
+    // Replay the intended action, not a second toggle if another browser
+    // already made the same change.
+    if (current.includes(to)) save(list => list.filter(entry => entry !== to));
+    else save(list => list.includes(to) ? list : [...list, to]);
   }
 
   function reorder(visibleOrder: string[]) {
-    const current = currentPins();
-    if (!current) return;
-    const currentKeys = new Set(current);
-    const ordered = [...new Set(visibleOrder)].filter(entry => currentKeys.has(entry));
-    const visible = new Set(ordered);
-    let index = 0;
-    save(current.map(entry => visible.has(entry) ? ordered[index++] : entry));
+    save(current => {
+      const currentKeys = new Set(current);
+      const ordered = [...new Set(visibleOrder)].filter(entry => currentKeys.has(entry));
+      const visible = new Set(ordered);
+      let index = 0;
+      return current.map(entry => visible.has(entry) ? ordered[index++] : entry);
+    });
   }
 
   return { pins, keys, toggle, reorder, canPin: active?.canPin ?? !!key, error: store ? store.error : failure?.key === key ? failure.message : null };
