@@ -44,7 +44,7 @@ import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/ref
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
 import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
-import { carriesInput, QUOTA_INPUT_HELD, undeliveredPreProviderInput } from "../../../services/pre-provider-input-carry.js";
+import { carriesInput, QUOTA_INPUT_HELD, saveStoppedPreProviderInputForAuthor, undeliveredPreProviderInput } from "../../../services/pre-provider-input-carry.js";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
 import { agentRunSupersededByFreshContinuation } from "../../../agent-run-cancellation.js";
@@ -929,6 +929,29 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             isNull(issues.executionRunId),
           ),
         );
+
+      // A stopped run's undelivered pre-provider input is the next turn's input. When another person's saved wake
+      // won this release, keep that input as its own saved wake for its author behind the promoted run so it is
+      // not lost with the finishing run and never merges into the other person's promoted run.
+      const [promotedWake] = await tx.select({
+        requestedByActorType: agentWakeupRequests.requestedByActorType,
+        requestedByActorId: agentWakeupRequests.requestedByActorId,
+      }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.id, input.wakeId),
+      )).limit(1);
+      if (promotedWake?.requestedByActorType === "user" && promotedWake.requestedByActorId) {
+        const [stopped] = await tx.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, input.companyId),
+          eq(heartbeatRuns.id, input.finishingRun.id),
+        )).limit(1);
+        if (stopped) {
+          await saveStoppedPreProviderInputForAuthor(tx as unknown as Db, {
+            run: stopped, issueId: input.issue.id,
+            promotedByUserId: promotedWake.requestedByActorId, now: input.now,
+          });
+        }
+      }
 
       return toRunSummary(newRun);
     },

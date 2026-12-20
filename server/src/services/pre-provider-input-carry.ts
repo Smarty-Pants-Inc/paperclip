@@ -1,7 +1,7 @@
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
-import { agents, documentAnnotationCommentReactions, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { agentWakeupRequests, agents, documentAnnotationCommentReactions, heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
 import { isAntigravityAgent, isUuidLike } from "@paperclipai/shared";
-import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFailedBeforeProviderTurnRecord } from "./native-runtime/failed-before-provider-turn.js";
 import { deliveredQueuedCommentIds } from "./queued-comment-delivery.js";
 
@@ -101,4 +101,72 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
     }
   }
   return carried;
+}
+
+/**
+ * At release, when a saved wake from another person is promoted ahead of the stopped run, the person's undelivered
+ * pre-provider input would go with the stopped run and never reach a turn. Keep each such person's input as its own
+ * saved wake for that author behind the promoted run (never merged into it), so it gets exactly one later turn.
+ */
+export async function saveStoppedPreProviderInputForAuthor(tx: Pick<Db, "select" | "insert">, input: {
+  run: StoppedRun; issueId: string; promotedByUserId: string | null; now: Date;
+}): Promise<boolean> {
+  if (!input.promotedByUserId) return false;
+  const carried = await undeliveredPreProviderInput(tx, { run: input.run, issueId: input.issueId });
+  if (!carriesInput(carried)) return false;
+  const commentIds = queuedCommentIdsFromRunContext(carried);
+  const people = commentIds.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId })
+    .from(issueComments).where(and(eq(issueComments.companyId, input.run.companyId), eq(issueComments.issueId, input.issueId),
+      inArray(issueComments.id, commentIds))) : [];
+  const byAuthor = new Map<string, string[]>();
+  for (const id of commentIds) {
+    const author = people.find(row => row.id === id)?.authorUserId;
+    if (!author) continue;
+    const ids = byAuthor.get(author) ?? [];
+    ids.push(id);
+    byAuthor.set(author, ids);
+  }
+  const annotationAuthor = typeof carried.annotationReactionUserId === "string" ? carried.annotationReactionUserId : null;
+  const annotation = typeof carried.annotationCommentId === "string" && annotationAuthor ? carried : null;
+  if (annotation && annotationAuthor && !byAuthor.has(annotationAuthor)) byAuthor.set(annotationAuthor, []);
+  const authors = [...byAuthor.keys()];
+  // The same person's promoted wake is not the other-person case; nothing to split out.
+  if (!authors.length || authors.every(author => author === input.promotedByUserId)) return false;
+  let saved = false;
+  for (const author of authors) {
+    if (author === input.promotedByUserId) continue;
+    const ids = byAuthor.get(author) ?? [];
+    const mine = annotation && annotationAuthor === author ? annotation : null;
+    if (!ids.length && !mine) continue;
+    const context: Record<string, unknown> = {
+      issueId: input.issueId, taskId: input.issueId, wakeReason: "issue_commented",
+      source: mine ? "issue.document_annotation_reaction" : "issue.comment", forceFreshSession: false,
+      ...(mine ? { annotationCommentId: mine.annotationCommentId, annotationThreadId: mine.annotationThreadId,
+        annotationReaction: mine.annotationReaction, annotationReactionUserId: author } : {}),
+    };
+    const basePayload: Record<string, unknown> = {
+      issueId: input.issueId,
+      ...(mine ? { annotationCommentId: mine.annotationCommentId, annotationThreadId: mine.annotationThreadId,
+        annotationReaction: mine.annotationReaction, mutation: "annotation_reaction" } : {}),
+      [DEFERRED_WAKE_CONTEXT_KEY]: context,
+    };
+    const payload = ids.length ? withQueuedCommentIdsInWakePayload(basePayload, ids) : basePayload;
+    await tx.insert(agentWakeupRequests).values({
+      companyId: input.run.companyId,
+      agentId: input.run.agentId,
+      source: mine ? "automation" : "issue",
+      triggerDetail: mine ? "system" : "comment",
+      reason: "issue_commented",
+      payload,
+      status: "deferred_issue_execution",
+      requestedByActorType: "user",
+      requestedByActorId: author,
+      idempotencyKey: `stopped-pre-provider-input:${input.run.id}:${author}:${[...ids,
+        ...(mine ? [String(mine.annotationCommentId)] : [])].join(",")}`,
+      requestedAt: input.now,
+      updatedAt: input.now,
+    });
+    saved = true;
+  }
+  return saved;
 }
