@@ -35,6 +35,7 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
+import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
@@ -407,7 +408,7 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
 
 /** Only the original action can be reconciled. Re-open its decision, not its
  * execution: the old veto remains effective until a person acts. */
-async function handBackReplayDecision(tx: Db, held: typeof issueRecoveryActions.$inferSelect, reason: string, now: Date): Promise<FreshContinuationResult> {
+async function handBackReplayDecision(tx: Db, held: typeof issueRecoveryActions.$inferSelect, agentId: string, reason: string, now: Date): Promise<FreshContinuationResult> {
   const refusal = { kind: "not_applicable" as const, reason: "board_decision_pending" };
   if (held.evidence.replayDisposition) return refusal;
   const cause = reason === "cancelled" ? "The agent's session ended without a result."
@@ -415,11 +416,11 @@ async function handBackReplayDecision(tx: Db, held: typeof issueRecoveryActions.
     : reason === "workspace_authority_changed" ? "The previous workspace no longer matches the task. Its files could not be saved."
     : "The provider rejected the agent's tool settings.";
   await tx.update(issueRecoveryActions).set({ status: "active", ownerType: "board", ownerAgentId: null, ownerUserId: null,
-    resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
+    returnOwnerAgentId: agentId, resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
     nextAction: `${cause} Check the saved work and decide whether to continue the task or keep it on hold.`,
     evidence: { ...held.evidence, replayDisposition: { status: held.status, outcome: held.outcome, ownerType: held.ownerType,
       resolvedAt: held.resolvedAt, resolutionNote: held.resolutionNote, nextAction: held.nextAction,
-      freshContinuationCheck: held.evidence[FRESH_CONTINUATION_CHECK_KEY] },
+      automaticRecovery: held.evidence.automaticRecovery, freshContinuationCheck: held.evidence[FRESH_CONTINUATION_CHECK_KEY] },
       [FRESH_CONTINUATION_CHECK_KEY]: { kind: refusal.kind, reason: refusal.reason, checks: 1, checkedAt: now.getTime(), nextCheckAt: null } },
   }).where(and(eq(issueRecoveryActions.companyId, held.companyId), eq(issueRecoveryActions.id, held.id)));
   await notifyStatusCardIssueChange(tx, held.companyId);
@@ -782,20 +783,29 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // is a hint to reconsider this exact run, never authority to clear another gate.
   const save = held && readSystemRecovery(held.evidence);
   const check = object(held?.evidence.retainedSourceFallbackCheck);
-  const saveRefused = save?.state === "exhausted" && check.generationId === save.generationId
+  let saveRefused = save?.state === "exhausted" && check.generationId === save.generationId
     && check.reason === "workspace_authority_changed" && check.nextCheckAt === null;
   if (held) {
     const veto = object(held.evidence.automaticRecovery);
+    // The retained-file writer deliberately leaves the return owner empty.
+    // Use the locked source's agent only for its exact save on its own task.
+    const retained = run.runtimeMode === "native" && run.nativeIssueId === issue.id && held.kind === "active_run_watchdog"
+      && held.cause === "native_continuation_requires_reconciliation" && held.fingerprint === `native-workspace:${run.id}`
+      && hasRequiredWorkspaceRecovery(held.evidence) && save?.sourceRunId === run.id;
     if (held.evidence.runId !== run.id || veto.runId !== run.id || veto.policy !== "preserve_without_replay_v1"
-      || veto.actionOutcome !== "unknown" || held.returnOwnerAgentId !== run.agentId
+      || veto.actionOutcome !== "unknown" || (held.returnOwnerAgentId !== run.agentId && !(retained && held.returnOwnerAgentId === null))
       || isHumanGate(held) || (!saveRefused && !owned.includes(held))
       || (held.evidence.systemRecovery && (save?.sourceRunId !== run.id || (save.state !== "complete" && !saveRefused)))
       || issue.hiddenAt || issue.conversationAgentId || issue.unblockDescriptor || issue.checkoutRunId || issue.executionRunId
       || !["todo", "in_progress", "blocked"].includes(issue.status)
       || (issue.status === "blocked" && !failureOwnsBlock([held], issue, run))
       || coordinator?.leaseOwner || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now)
-      || adapterExecutionControls.has(run.id) || await hasPendingRunCleanup(tx, companyId, run.id)
-      || (!saveRefused && !await currentReplayWorkspace(tx, issue, run))) return { kind: "person_owned", reason: "execution_reconciliation_required" };
+      || adapterExecutionControls.has(run.id) || await hasPendingRunCleanup(tx, companyId, run.id))
+      return { kind: "person_owned", reason: "execution_reconciliation_required" };
+    if (!saveRefused && !await currentReplayWorkspace(tx, issue, run)) {
+      if (!retained) return { kind: "person_owned", reason: "execution_reconciliation_required" };
+      saveRefused = true;
+    }
     const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
@@ -847,7 +857,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         return { kind: "person_owned", reason: "execution_reconciliation_required" };
       const pending = await personOwnedTaskWait(tx, { companyId, issue, run });
       if (pending) return { kind: "person_owned", reason: pending };
-      return handBackReplayDecision(tx, held, newer ? "later_run_cancelled" : saveRefused ? "workspace_authority_changed" : personOwnedReason!, now);
+      return handBackReplayDecision(tx, held, run.agentId, newer ? "later_run_cancelled" : saveRefused ? "workspace_authority_changed" : personOwnedReason!, now);
     }
   }
   if (decisionOnly) return { kind: "person_owned", reason: "retry_needed" };
