@@ -260,6 +260,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     }
     const materialize = lane === "agent" ? materializeNativeAgentBlockerContinuation : materializeNativeEnvironmentBlockerRetry;
     const retryId = await db.transaction(tx => materialize({ tx: tx as unknown as Db, companyId, agentId, issueId, runId }));
+    if (!retryId) throw new Error("Expected a blocker continuation");
     const retry = await prepareRun(f, { retryId, envChanged: rotate === "envBindings" });
     expect(retry.run.contextSnapshot).not.toHaveProperty("forceFreshSession");
     expect(retry.session.resetTaskSession).toBe(Boolean(rotate));

@@ -9,6 +9,8 @@ import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
+import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
 import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
@@ -377,6 +379,10 @@ export async function markExecutionReconciliation(
           automaticRecovery: undefined,
           executionReconciliation: {
             ...decision,
+            // Only this validated operator decision can authorize its own
+            // successor, not a file settlement on the same run.
+            ...(!options?.workspaceRepairOnly && !options?.controllerContainmentOnly && !deliveryOwner
+              ? { operatorActionId: action.id } : {}),
             actorId,
             recordedAt: new Date().toISOString(),
           },
@@ -641,6 +647,14 @@ export async function deliverReconciledExecutions(
           task.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'
             = ${String(task.conversationSessionGeneration)}` : undefined,
         ));
+        // Revalidate a previously recorded automatic continuation as well.
+        // A separate operator reconciliation has its own authority.
+        if (retried && await refuseCapRetry(db, retried, action.id)) {
+          await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+            continuationDelivery: "invalidated", continuationInvalidatedReason: CAP_START_REFUSED })}::jsonb` }).where(pendingDecision);
+          await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
+          continue;
+        }
         const result = parseObject(retried?.resultJson);
         const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(reply => {
           const ids = parseObject(reply).questionCommentIds;
@@ -1261,7 +1275,8 @@ export async function settleUnrecoverableExecutions(
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
-          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
+          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
+              (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
           }

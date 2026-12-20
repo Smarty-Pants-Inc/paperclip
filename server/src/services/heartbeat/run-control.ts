@@ -831,7 +831,7 @@ const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCa
 
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
-function runCancellationFenceSql(input: {
+export function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
   attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
