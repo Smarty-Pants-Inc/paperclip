@@ -36,6 +36,11 @@ const text = (value: unknown) => typeof value === "string" && value.trim() ? val
  * A run that receives this input must carry `QUOTA_INPUT_HELD`, so the one-person check
  * (`quotaInputHasOtherAuthor`) keeps another person's input out of it even after the setting is cleared.
  */
+/** A Google Antigravity agent with the quota fallback set keeps each run's input to one person. */
+export function keepsInputToOnePerson(agent: { adapterType: string; adapterConfig: unknown; runtimeConfig: unknown }) {
+  return isAntigravityAgent(agent) && object(agent.runtimeConfig).quotaFallbackAgentId != null;
+}
+
 export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input: {
   run: StoppedRun; issueId: string; author?: string | null;
 }): Promise<Record<string, unknown>> {
@@ -52,7 +57,7 @@ export async function undeliveredPreProviderInput(db: Pick<Db, "select">, input:
     const [agent] = await db.select({ adapterType: agents.adapterType, adapterConfig: agents.adapterConfig,
       runtimeConfig: agents.runtimeConfig }).from(agents)
       .where(and(eq(agents.companyId, run.companyId), eq(agents.id, run.agentId)));
-    if (!agent || !isAntigravityAgent(agent) || object(agent.runtimeConfig).quotaFallbackAgentId == null) return {};
+    if (!agent || !keepsInputToOnePerson(agent)) return {};
   }
   // A parked quota wait keeps an earlier recovery's input here (provider-limit-wait.ts undatedQuotaEpisode).
   const recovered = object(wait.recoveredInput);

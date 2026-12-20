@@ -4,7 +4,7 @@ import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
+  agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueComments, issues,
 } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
@@ -44,10 +44,10 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
 
   async function seed(optedIn = true) {
     const companyId = randomUUID(), agentId = randomUUID(), fallbackId = randomUUID();
-    const userA = `user-a-${randomUUID()}`, userB = `user-b-${randomUUID()}`;
+    const userA = `user-a-${randomUUID()}`, userB = `user-b-${randomUUID()}`, userC = `user-c-${randomUUID()}`;
     await db.insert(companies).values({ id: companyId, name: "Recovery", issuePrefix: `V${companyId.replaceAll("-", "").slice(0, 7)}`,
       defaultResponsibleUserId: userA });
-    for (const userId of [userA, userB]) {
+    for (const userId of [userA, userB, userC]) {
       await db.insert(authUsers).values({ id: userId, name: userId, email: `${userId}@example.test`, emailVerified: true,
         createdAt: new Date(), updatedAt: new Date() });
       await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "admin" });
@@ -67,7 +67,7 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     });
     app.use("/api", issueRoutes(db, {} as never));
     app.use(errorHandler);
-    return { companyId, agentId, fallbackId, userA, userB, task: task!, app };
+    return { companyId, agentId, fallbackId, userA, userB, userC, task: task!, app };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
   type Run = typeof heartbeatRuns.$inferSelect;
@@ -88,6 +88,28 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
     .orderBy(asc(heartbeatRuns.createdAt), asc(heartbeatRuns.id));
   const live = async (f: Fixture) => (await runs(f)).filter(run => run.status === "queued");
   const inputOf = (run: Run) => (run.contextSnapshot as { wakeCommentIds?: string[] } | null)?.wakeCommentIds ?? [];
+  /** Every run and every saved wake on an opted-in agent holds at most one person's input. */
+  async function expectOnePersonPerEnvelope(f: Fixture) {
+    const ids = [...new Set([...(await runs(f)).flatMap(inputOf),
+      ...(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))).flatMap(wake => wakeInput(wake))])];
+    const byId = new Map((await db.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments)
+      .where(eq(issueComments.companyId, f.companyId))).map(row => [row.id, row.author]));
+    const mixed: string[] = [];
+    for (const run of await runs(f)) {
+      const people = new Set(inputOf(run).map(id => byId.get(id)));
+      if (people.size > 1) mixed.push(`run ${run.id} ${run.status}: ${[...people].join(",")}`);
+    }
+    for (const wake of await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId))) {
+      const people = new Set(wakeInput(wake).map(id => byId.get(id)));
+      if (people.size > 1) mixed.push(`wake ${wake.id} ${wake.status}: ${[...people].join(",")}`);
+    }
+    expect(ids.length).toBeGreaterThan(0);
+    expect(mixed).toEqual([]);
+  }
+  function wakeInput(wake: typeof agentWakeupRequests.$inferSelect) {
+    const payload = (wake.payload ?? {}) as { commentId?: string; _paperclipWakeContext?: { wakeCommentIds?: string[] } };
+    return [...new Set([...(payload._paperclipWakeContext?.wakeCommentIds ?? []), ...(payload.commentId ? [payload.commentId] : [])])];
+  }
   async function authors(f: Fixture, run: Run) {
     const payload = await buildPaperclipWakePayload({ db, companyId: f.companyId, agentId: f.agentId, runId: run.id,
       contextSnapshot: run.contextSnapshot ?? {}, issueSummary: f.task });
@@ -148,6 +170,23 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
         sql`${agentWakeupRequests.payload}->>'commentId' = ${other}`));
       expect(saved!.status).toBe("deferred_issue_execution");
+    });
+
+    it("gives two other people's saved comments their own turns after the first run ends", async () => {
+      const f = await seed();
+      await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      const fromB = await comment(f, f.userB, "B asks");
+      const fromC = await comment(f, f.userC, "C asks");
+      await finishAndRelease(f, first!);
+      await expectOnePersonPerEnvelope(f);
+      const [second, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      expect(inputOf(second!)).toEqual([fromB]);
+      await finishAndRelease(f, second!);
+      await expectOnePersonPerEnvelope(f);
+      const [third] = await live(f);
+      expect(inputOf(third!)).toEqual([fromC]);
     });
 
     it("does not replay a comment after provider work started", async () => {
@@ -294,6 +333,29 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       const [saved] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
         sql`${agentWakeupRequests.payload}->>'commentId' = ${other}`));
       expect(saved!.status).toBe("deferred_issue_execution");
+    });
+
+    it("keeps two other people's saved comments apart when one of them presses Retry", async () => {
+      const f = await seed();
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      const fromB = await comment(f, f.userB, "B asks");
+      const fromC = await comment(f, f.userC, "C asks");
+      expect(inputOf(first!)).toEqual([asked]);
+      await refusedAtStartup(f, first!);
+      const res = await retry(f, f.userB, first!.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      await expectOnePersonPerEnvelope(f);
+      const [next, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      expect(inputOf(next!)).toEqual([fromB]);
+      // C's comment then gets its own turn, once.
+      await finishAndRelease(f, next!);
+      await expectOnePersonPerEnvelope(f);
+      const [own, ...others] = await live(f);
+      expect(others).toEqual([]);
+      expect(inputOf(own!)).toEqual([fromC]);
+      expect((await runs(f)).filter(run => inputOf(run).includes(fromC)).map(run => run.id)).toEqual([own!.id]);
     });
 
     it("does not carry one person's comment into another person's Retry", async () => {

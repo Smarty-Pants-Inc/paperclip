@@ -84,6 +84,10 @@ type FreshIssueRunInput = {
   /** The run carries this person's input from a run stopped before provider work. It takes no other person's saved
    * comment (that comment keeps its own turn) and is marked as holding input, so later admission keeps it to one person. */
   heldInputAuthorId?: string;
+  /** The agent keeps each run's input to one person (a Google Antigravity agent with the quota fallback set). The run
+   * adopts only saved comments by its own person: the held-input author, else the requesting person, else the author of
+   * the first saved comment. Another person's saved comment stays saved for its own turn. */
+  oneAuthorInput?: boolean;
   /** The new comment that won admission over an interrupted, ordered batch. */
   interruptedFollowupCommentId?: string;
   failedChatRetryReceiptId?: string;
@@ -173,10 +177,15 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    const onlyAuthorId = input.heldInputAuthorId ?? (input.oneAuthorInput
+      ? (receipt.requestedByActorType === "user" ? readNonEmptyString(receipt.requestedByActorId) : null)
+        ?? readNonEmptyString(candidates.find(wake => wake.id !== savedId && isOrdinaryBoardComment(wake) &&
+          wake.requestedByActorType === "user")?.requestedByActorId)
+      : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
-        (!input.heldInputAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === input.heldInputAuthorId)))));
+        (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
