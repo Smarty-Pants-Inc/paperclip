@@ -121,7 +121,11 @@ describe("a manual Pause during a person's Stop", () => {
       }
     }
     // The provider interruption is durable before the owner settles its attempt. The run is still live.
-    await event(4, "turn.interrupted");
+    if (scenario === "explicit then stop item") {
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 4, sourceEventId: "stop-item", eventType: "item.completed",
+        payload: { prpEvent: { runId, turnId: "turn-1", itemId: "turn-1:stopped", payload: { kind: "agentMessage", channel: "final", text: "Stopped." } } } });
+    }
+    await event(scenario === "explicit then stop item" ? 5 : 4, "turn.interrupted");
     setNativeExecutionActive(runId, true);
     try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
     finally { setNativeExecutionActive(runId, false); }
@@ -152,7 +156,7 @@ describe("a manual Pause during a person's Stop", () => {
 
   it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only",
     "explicit answer", "explicit earlier", "explicit marker", "explicit progress", "explicit steer only", "joined", "joined later", "missed",
-    "explicit names steer", "explicit names opening", "explicit names both", "explicit unnamed", "explicit status",
+    "explicit names steer", "explicit names opening", "explicit names both", "explicit unnamed", "explicit status", "explicit then stop item",
     "empty presses", "malformed presses", "bad press time"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
       const both = scenario.endsWith("steer only") || scenario.startsWith("explicit names") || scenario === "explicit unnamed";
