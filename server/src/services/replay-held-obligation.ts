@@ -56,20 +56,24 @@ export function waitingAfterRepair() {
  * delivery went stale: the saved input still needs its own authority. */
 export async function replayWait(tx: Db, task: Task, agentId: string) {
   const a = issueRecoveryActions, w = agentWakeupRequests;
-  // A blocking edit can also wake an already-satisfied prerequisite. The
-  // carrier still owns the input until its stale cancellation hands it back.
-  const inFlight = task.status === "blocked" || task.status === "todo" ? sql`(${w.status} = 'coalesced' and exists (
-    select 1 from heartbeat_runs r where r.company_id = ${task.companyId} and r.id = ${w.runId}
-      and r.agent_id = ${agentId} and r.status in ('queued', 'running', 'scheduled_retry')
-      and r.context_snapshot#>>'{savedPersonDecision,wait,reason}' = 'replay_continuation'))` : sql`false`;
+  // A skipped diagnostic can authorize a turn without giving it any inputs.
+  // Match the run's bound decision directly, even after the edit cleared the
+  // execution lock. A copied decision from another wake grants nothing.
+  const inFlight = task.status === "blocked" || task.status === "todo" ? sql`exists (
+    select 1 from heartbeat_runs r where r.company_id = ${task.companyId} and r.agent_id = ${agentId}
+      and r.context_snapshot->>'issueId' = ${task.id} and r.status in ('queued', 'running', 'scheduled_retry')
+      and r.context_snapshot#>>'{savedPersonDecision,wakeId}' = r.wakeup_request_id::text
+      and r.context_snapshot#>>'{savedPersonDecision,wait,reason}' = 'replay_continuation'
+      and coalesce(r.context_snapshot#>>'{savedPersonDecision,wait,recoveryActionId}',
+        r.context_snapshot->>'recoveryActionId') = ${a.id}::text)` : sql`false::boolean`;
   const [action] = await tx.select({ id: a.id, evidence: a.evidence, repair: sql<boolean>`${waitingAfterRepair()}` })
     .from(a).where(and(eq(a.companyId, task.companyId), eq(a.sourceIssueId, task.id), eq(a.returnOwnerAgentId, agentId),
       eq(a.status, "resolved"), sql`${a.evidence} ?| array['replayDisposition', 'replayTurn']`,
-      or(waitingAfterRepair(), sql`${a.evidence}->>'continuationDelivery' = 'pending'`,
+      or(inFlight, waitingAfterRepair(), sql`${a.evidence}->>'continuationDelivery' = 'pending'`,
         sql`exists (select 1 from ${w} where ${w.companyId} = ${task.companyId} and ${w.agentId} = ${agentId}
-          and ((${w.status} = 'deferred_issue_execution' and ${w.runId} is null) or ${inFlight}) and ${w.payload}->>'issueId' = ${task.id}
+          and ${w.status} = 'deferred_issue_execution' and ${w.runId} is null and ${w.payload}->>'issueId' = ${task.id}
           and ${w.payload} ? 'replayInputOnlyAt' and ${w.payload}#>>'{executionWait,recoveryActionId}' = ${a.id}::text)`)))
-    .orderBy(desc(a.updatedAt), desc(a.id)).limit(1).for("update");
+    .orderBy(desc(inFlight), desc(a.updatedAt), desc(a.id)).limit(1).for("update");
   return action;
 }
 
@@ -102,6 +106,33 @@ export function beforeReplayHandoff(run: Pick<typeof heartbeatRuns.$inferSelect,
   return !run.resultJson?.firstTurnDispatchCommitted && !parseObject(run.usageJson?.budgetDispatch).handedOffAt;
 }
 
+/** A reopening comment is both a move and an instruction. If the move
+ * expires, keep only the author's own message, not the inputs it adopted. */
+export async function parkGrantMessage(tx: Db, input: {
+  companyId: string; issueId: string; agentId: string; actionId: string; wakeId: string;
+  binding: { runId: string } | { carrierId: string };
+}, now: Date) {
+  const w = agentWakeupRequests;
+  const primary = and(eq(w.companyId, input.companyId), eq(w.agentId, input.agentId), eq(w.id, input.wakeId),
+    sql`${w.payload}->>'issueId' = ${input.issueId}`, eq(w.requestedByActorType, "user"),
+    "runId" in input.binding
+      ? and(eq(w.runId, input.binding.runId), inArray(w.status, ["queued", "claimed"]),
+        or(inArray(w.reason, ["issue_commented", "issue_reopened_via_comment"]),
+          and(eq(w.reason, "issue_execution_promoted"), sql`${w.payload} ? 'replayStatus'`)))
+      : and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
+        sql`${w.payload}->>'replayCarrierRunId' = ${input.binding.carrierId}`));
+  const [message] = await tx.select({ id: issueComments.id, payload: w.payload }).from(w).innerJoin(issueComments, and(
+    eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.authorType, "user"),
+    eq(issueComments.authorUserId, w.requestedByActorId), isNull(issueComments.deletedAt),
+    sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
+  if (!message) return false;
+  const { replayStatus: _move, replayCarrierRunId: _carrier, ...payload } = message.payload ?? {};
+  const [saved] = await tx.update(w).set({ status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, updatedAt: now,
+    payload: withQueuedCommentIdsInWakePayload({ ...payload, preDispatchInputOnly: true, replayInputOnlyAt: now.getTime(),
+      executionWait: { reason: "execution_recovery", recoveryActionId: input.actionId } }, [message.id]) }).where(primary).returning({ id: w.id });
+  return Boolean(saved);
+}
+
 /** A newer decision can win after admission but before the provider handoff.
  * Return only the passive inputs of the cancelled turn, never its authority. */
 export async function returnReplayInputs(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string, now: Date) {
@@ -112,19 +143,8 @@ export async function returnReplayInputs(tx: Db, run: typeof heartbeatRuns.$infe
   const passive = { preDispatchInputOnly: true, replayInputOnlyAt: now.getTime(),
     executionWait: { reason: "execution_recovery", recoveryActionId: actionId } };
   const returned = { status: "deferred_issue_execution", runId: null, claimedAt: null, finishedAt: null, updatedAt: now };
-  // The primary's envelope also lists its riders. Give back just the
-  // person's own committed instruction on that receipt, never a Retry,
-  // status change or the system wake that originally authorized the turn.
-  if (run.wakeupRequestId) {
-    const primary = and(scope, eq(w.id, run.wakeupRequestId), eq(w.runId, run.id), inArray(w.status, ["queued", "claimed"]),
-      eq(w.requestedByActorType, "user"), inArray(w.reason, ["issue_commented", "issue_reopened_via_comment"]));
-    const [message] = await tx.select({ id: issueComments.id, payload: w.payload }).from(w).innerJoin(issueComments, and(
-      eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
-      eq(issueComments.authorUserId, w.requestedByActorId), isNull(issueComments.deletedAt),
-      sql`${issueComments.id}::text = ${w.payload}->>'commentId'`)).where(primary);
-    if (message) await tx.update(w).set({ ...returned,
-      payload: withQueuedCommentIdsInWakePayload({ ...message.payload, ...passive }, [message.id]) }).where(primary);
-  }
+  if (run.wakeupRequestId) await parkGrantMessage(tx, { companyId: run.companyId, agentId: run.agentId,
+    issueId, actionId, wakeId: run.wakeupRequestId, binding: { runId: run.id } }, now);
   // Already parked inputs retain their original wait details. Later messages
   // belonged to the ordinary busy queue until this exact run stood down.
   await tx.update(w).set({ ...returned, payload: sql`case when ${w.runId} is null

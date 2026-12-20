@@ -15,6 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
+import { parkGrantMessage } from "../../../services/replay-held-obligation.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
@@ -400,7 +401,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
           let decision: SavedDecision | null = null;
           const carrierId = readNonEmptyString(row.payload?.replayCarrierRunId);
-          if (candidate.wakeReason === "issue_status_changed" && carrierId) {
+          const reopening = candidate.wakeReason === "issue_reopened_via_comment";
+          if ((candidate.wakeReason === "issue_status_changed" || reopening) && carrierId) {
             // A later release can drain the same queue. Check the recorded
             // carrier, never infer authorization from the releasing run.
             const carrier = carrierId === run.id ? run : isUuidLike(carrierId)
@@ -408,10 +410,12 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             const wait = carrier && savedDecision(carrier)?.wait;
             const actionId = wait?.recoveryActionId ?? carrier?.contextSnapshot?.recoveryActionId;
             const move = parseObject(row.payload?.replayStatus);
-            if (!carrier || wait?.reason !== "replay_continuation" || carrier.contextSnapshot?.issueId !== issueId ||
-                typeof actionId !== "string" || row.requestedByActorType !== "user" || row.agentId !== carrier.agentId ||
-                move.status !== "todo" || task.status !== "todo" || move.statusVersion !== task.statusVersion ||
+            const bound = carrier && wait?.reason === "replay_continuation" && carrier.contextSnapshot?.issueId === issueId &&
+              typeof actionId === "string" && row.requestedByActorType === "user" && row.agentId === carrier.agentId;
+            if (!bound || move.status !== "todo" || task.status !== "todo" || move.statusVersion !== task.statusVersion ||
                 move.lastStatusDecisionId !== task.lastStatusDecisionId || parseObject(move.wait).recoveryActionId !== actionId) {
+              if (bound && reopening && await parkGrantMessage(tx, { companyId, issueId, agentId: row.agentId,
+                actionId, wakeId: row.id, binding: { carrierId } }, new Date())) continue;
               await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
                 reason: "A newer decision superseded this move to To do", now: new Date() });
               continue;
@@ -885,7 +889,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           handoffRunId: null, receiptScope: { kind: "all" }, checkExecutionBlocker: true });
         const inputs = candidates.filter(w => takeReplayInput(w, grant, input.contextSnapshot));
         if (inputs.length) {
-          const ids = [...new Set(inputs.flatMap(w => queuedCommentIdsFromWakePayload(w.payload)))];
+          const ids = [...new Set([...inputs.flatMap(w => queuedCommentIdsFromWakePayload(w.payload)),
+            ...queuedCommentIdsFromRunContext(input.contextSnapshot)])];
           const wakeIds = inputs.map(w => w.id);
           Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids, wakeIds));
           adopted = { wakeIds, payload: withQueuedCommentIdsInWakePayload(input.payload, ids, { preserveSource: true }) };

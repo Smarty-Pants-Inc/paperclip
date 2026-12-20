@@ -6835,7 +6835,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
             // Keep inputs and status decisions separate. A status wake can
             // authorize work only while the exact board move is still current.
-            const behindReplay = ((reason === "issue_commented" && wakeCommentId) || reason === "issue_status_changed" ||
+            const boardMove = reason === "issue_status_changed" || reason === "issue_reopened_via_comment";
+            const behindReplay = ((reason === "issue_commented" && wakeCommentId) || boardMove ||
               reason === "issue_children_completed") && !durableRequest && !executionWaitRequestId &&
               holder.agentId === agentId && savedDecision(holder)?.wait?.reason === "replay_continuation" && beforeReplayHandoff(holder);
             const admission = await busyRecovery.admitBusy({
@@ -6870,7 +6871,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               source,
               triggerDetail,
               payload: behindReplay ? { ...payload, replayCarrierRunId: holder.id,
-                ...(reason === "issue_status_changed" ? { replayStatus: replay } : {}) }
+                ...(boardMove ? { replayStatus: replay } : {}) }
                 : source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
                 ? { ...payload, dependencyWait: { runId: activeExecutionRun.id, statusVersion: issue.statusVersion,
                   lastStatusDecisionId: issue.lastStatusDecisionId } } : payload,
