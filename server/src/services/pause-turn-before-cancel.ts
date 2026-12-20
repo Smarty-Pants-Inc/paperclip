@@ -291,7 +291,7 @@ export const manualPauseKeepsComment = sql`heartbeat_runs.status = 'queued'
   and heartbeat_runs.started_at is null and heartbeat_runs.controller_boot_id is null
   and heartbeat_runs.controller_lease_expires_at is null and heartbeat_runs.process_pid is null
   and heartbeat_runs.execution_stage is null
-  and not exists (select 1 from environment_leases l where l.heartbeat_run_id = heartbeat_runs.id)
+  and not exists (select 1 from environment_leases l where l.company_id = heartbeat_runs.company_id and l.heartbeat_run_id = heartbeat_runs.id)
   and exists (select 1 from agent_wakeup_requests w
     join issues task on task.company_id = w.company_id and task.execution_run_id = w.run_id and task.assignee_agent_id = w.agent_id
     join issue_comments message on message.company_id = task.company_id and message.issue_id = task.id

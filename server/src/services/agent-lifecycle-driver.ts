@@ -110,14 +110,18 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
               : sql`(select ${companies.pauseReason} from ${companies} where ${companies.id} = ${agent.companyId})`}))`;
           // A retained run must stay eligible for a later Stop's actual cause. In particular,
           // Raise budget needs to distinguish a budget cancellation from a manual pause.
-          const stamp = manualOnly(agent)
-            ? sql`case when ${manualPauseKeepsComment} then '{"manualPauseKept":true}'::jsonb else ${pauseStop} end`
-            : pauseStop;
+          const result = sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)`;
+          const kept = manualOnly(agent) ? manualPauseKeepsComment : sql`false`;
+          // An ordinary company pause can have left its stamp on this still-queued,
+          // never-started run. Retire only that exact non-stop, never a cancellation.
+          const retained = sql`case when ${result}->'pauseStop' = '{"holds":["company_paused"],"companyPauseReason":null}'::jsonb
+            and not (${result} ?| array['startupCancellation','nativeCancellation','cancellation','personStop','pauseTurnStop','budgetAdmissionStop'])
+            then ${result} - 'pauseStop' else ${result} end`;
           await db.update(heartbeatRuns).set({
-            resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${stamp}`,
+            resultJson: sql`case when ${kept} then (${retained}) || '{"manualPauseKept":true}'::jsonb else ${result} || ${pauseStop} end`,
           }).where(and(eq(heartbeatRuns.companyId, agent.companyId), eq(heartbeatRuns.agentId, agent.id),
             or(inArray(heartbeatRuns.status, [...CANCELLABLE_HEARTBEAT_RUN_STATUSES]), pendingFailedNativeRetryCancellationCondition()),
-            sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'pauseStop')`));
+            or(sql`not (${result} ? 'pauseStop')`, kept)));
         }
         const blocker = await heartbeat.agentInvocationStopBlocker(ids, reason,
           { preservePauseDeferred: agent.lifecycleState === "pausing",
