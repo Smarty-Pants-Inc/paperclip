@@ -13,7 +13,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, closeCheckpointDb, companies, companyMemberships, createDb, environmentLeases,
-  environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
+  environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations,
   projects, projectWorkspaces, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import { buildProjectMentionHref, type Environment, type EnvironmentLease } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
@@ -116,6 +116,7 @@ describe("first save of a new repository workspace", () => {
     database = await startEmbeddedPostgresTestDatabase("initial-save-");
     db = createDb(database.connectionString);
     vi.stubEnv("DATABASE_URL", database.connectionString);
+    vi.stubEnv("PAPERCLIP_HOME", directory);
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
   }, 120_000);
   beforeEach(async () => { source = await origins(await fs.mkdtemp(path.join(directory, "origins-"))); });
@@ -529,7 +530,7 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin",
+    "authorized addition", "authorized tag", "deleted addition", "deleted addition without runtime", "addition moves pin", "addition offline",
     "retry missing", "swept missing", "swept located"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
@@ -537,7 +538,7 @@ describe("first save of a new repository workspace", () => {
     const ownership = await seedContinuation({ companyId, issueId, agentId }, input.runId);
     const nested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source.repositories![0]!.relativePath;
     const missingBranch = scenario === "deleted addition" || scenario === "deleted addition without runtime";
-    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin";
+    const adding = scenario === "authorized addition" || scenario === "authorized tag" || missingBranch || scenario === "addition moves pin" || scenario === "addition offline";
     const provisionCommand = scenario === "provision fast-forward" || scenario === "swept located" ? "git merge --ff-only origin/main"
       : scenario === "nested branch switch" ? `cd '${nested}' && (git diff --quiet HEAD origin/main || git switch -c moved)`
       : adding ? 'for dir in . .paperclip-repositories/*; do printf provisioned >> "$dir/prepared.txt"; done'
@@ -605,6 +606,14 @@ describe("first save of a new repository workspace", () => {
       projectWorkspaceId: input.workspace.projectWorkspaceId };
     let requested = readRemoteWorkspaceAuthority(input.workspace.metadata)!.source;
     if (adding) {
+      if (scenario === "addition offline") {
+        // Only the newly authorized checkout is unreachable. Use a closed loopback port.
+        const listener = net.createServer().listen(0, "127.0.0.1");
+        await once(listener, "listening");
+        source.urls[3] = `git://127.0.0.1:${(listener.address() as net.AddressInfo).port}/private-checkout`;
+        listener.close();
+        await once(listener, "close");
+      }
       if (missingBranch) await git(source.paths[3]!, "branch", "requested");
       if (scenario === "authorized tag") {
         // A newly requested tag can be outside the origin's branches. It is not an original pin.
@@ -635,6 +644,37 @@ describe("first save of a new repository workspace", () => {
       existingWorkspaceId: input.workspace.id, source: requested });
     const beforeRestore = await identitySnapshot(companyId, issueId);
     const recover = () => prepareRemoteWorkspace({ db, storage: input.storage, workspace, runId, lease, target, provisionCommand, runtimeProvisionCommand });
+    if (scenario === "addition offline") {
+      // Let a real local heartbeat execute the recovery during workspace realization.
+      // Its setup catch owns the terminal run, event, and bounded retry writes.
+      const userId = randomUUID();
+      await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+      await db.update(companies).set({ defaultResponsibleUserId: userId }).where(eq(companies.id, companyId));
+      const [env] = await db.select().from(environments).where(eq(environments.driver, "local"));
+      const [agent] = await db.insert(agents).values({ companyId, name: "Local preparation", status: "idle", defaultEnvironmentId: env!.id,
+        adapterType: "process", adapterConfig: { command: "false", cwd: directory } }).returning();
+      const [task] = await db.insert(issues).values({ companyId, assigneeAgentId: agent!.id, responsibleUserId: userId,
+        title: "Check the additional checkout", status: "in_progress" }).returning();
+      const local = environmentRuntimeService(db).getDriver("local")!;
+      const runtime = environmentRuntimeService(db, { drivers: [{ ...local, async realizeWorkspace(request) {
+        await recover();
+        return local.realizeWorkspace!(request);
+      } }] });
+      const heartbeat = heartbeatService(db, { environmentRuntime: runtime });
+      const wake = await heartbeat.wakeup(agent!.id, { source: "on_demand", triggerDetail: "manual", reason: "manual",
+        payload: { issueId: task!.id }, contextSnapshot: { issueId: task!.id, taskId: task!.id } });
+      await heartbeat.drainActiveRunExecutions();
+      const [failed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      const errors = await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId, wake!.id), eq(heartbeatRunEvents.eventType, "error")));
+      expect(failed?.error).toContain("Additional repository pending");
+      expect(errors.map(event => event.message)).toContain(failed!.error);
+      expect(JSON.stringify([failed!.error, failed!.resultJson, errors])).not.toMatch(/private-checkout|\.paperclip-repositories|git:\/\/|fatal:|Connection refused/i);
+      expect.soft(failed?.errorCode).toBe("provider_transport_failed");
+      const retries = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, wake!.id));
+      expect(retries.map(row => row.status)).toEqual(["scheduled_retry"]);
+      return;
+    }
     if (scenario === "addition moves pin") {
       await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
       const originalOnly = await read();
