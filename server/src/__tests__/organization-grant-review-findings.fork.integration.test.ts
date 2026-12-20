@@ -741,4 +741,343 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // Every grant of a connection, as one comparable value.
+  async function allGrants(connectionId: string) {
+    const rows = await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId));
+    return rows
+      .map((grant) => ({ id: grant.id, kind: grant.kind, status: grant.status, isDefault: grant.isDefault, credentialSecretRefs: grant.credentialSecretRefs }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+  }
+
+  // The connection's refs, every grant and the bindings of the named secrets.
+  async function wholeState(connectionId: string, secretIds: string[]) {
+    const row = await connectionRow(db, connectionId);
+    const bindings: Record<string, string[]> = {};
+    for (const secretId of secretIds) bindings[secretId] = await connectionBindings(db, secretId, connectionId);
+    return {
+      credentialRefs: row.credentialRefs,
+      credentialSecretRefs: row.credentialSecretRefs,
+      grants: await allGrants(connectionId),
+      bindings,
+    };
+  }
+
+  // A per_user_with_fallback connection with two header credentials, each a
+  // company secret, and an active default organization grant holding both.
+  async function fallbackConnectionWithTwoHeaders(companyId: string, url: string) {
+    const authorization = synthetic();
+    const extra = synthetic();
+    const first = await createSecretThroughRoute(db, companyId, authorization);
+    const second = await createSecretThroughRoute(db, companyId, extra);
+    const connection = await createConnectionThroughRoute(db, companyId, {
+      config: { url },
+      credentialPolicy: "per_user_with_fallback",
+      credentialRefs: [headerRef(first.id), headerRef(second.id, EXTRA_HEADER_PATH, "X-Extra-Key", null)],
+      credentialSecretRefs: [secretRef(first.id), secretRef(second.id, EXTRA_HEADER_PATH)],
+    });
+    const grant = await defaultOrganizationGrant(db, connection.id);
+    expect(grant.status).toBe("active");
+    expect(grant.credentialSecretRefs.map((ref) => `${ref.configPath}:${ref.secretId}`).sort())
+      .toEqual([`${EXTRA_HEADER_PATH}:${second.id}`, `${HEADER_PATH}:${first.id}`].sort());
+    return { connection, first, second, values: { authorization, extra } };
+  }
+
+  async function companyScopedIds(secretIds: string[]) {
+    const rows = await Promise.all(secretIds.map((secretId) => secretRow(db, secretId)));
+    return rows.filter((row) => row?.scope === "company").map((row) => row!.id);
+  }
+
+  describe("7: a partial reconnect and a fallback edit keep the fallback grant whole", () => {
+    it("(a) per_user_with_fallback: after an edit that leaves the second header's secret ref missing, a reconnect of the first header keeps the second company ref on the fallback grant", async () => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, first, second, values } = await fallbackConnectionWithTwoHeaders(company.id, remote.url);
+        await expectRefreshSendsWith(db, connection.id, remote, values);
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, values);
+
+        const edit = await patchConnection(db, connection.id, { credentialSecretRefs: [secretRef(first.id)] });
+        expect(edit.status, JSON.stringify(edit.body?.error ?? null)).toBeLessThan(500);
+
+        const replacement = synthetic();
+        const reconnected = await reconnectRequest(db, connection.id, { [HEADER_PATH]: replacement });
+
+        const grant = await defaultOrganizationGrant(db, connection.id);
+        expect(grant.status).toBe("active");
+        expect(grant.credentialSecretRefs.filter((ref) => ref.configPath === EXTRA_HEADER_PATH).map((ref) => ref.secretId))
+          .toEqual([second.id]);
+        expect(reconnected.status, JSON.stringify(reconnected.body?.details ?? reconnected.body?.error ?? null)).toBe(200);
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: replacement, extra: values.extra });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: replacement, extra: values.extra });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("(b) per_user_with_fallback: with a personal secret named at the second path, the organization grant never names it, and a refusal changes nothing", async () => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, first, second, values } = await fallbackConnectionWithTwoHeaders(company.id, remote.url);
+        const personal = await createPersonalSecret(db, company.id, synthetic());
+        // The usage route reads company secrets; the personal one has no company binding.
+        const tracked = [first.id, second.id];
+        const beforeEdit = await wholeState(connection.id, tracked);
+
+        const edit = await patchConnection(db, connection.id, {
+          credentialSecretRefs: [secretRef(first.id), secretRef(personal.id, EXTRA_HEADER_PATH)],
+        });
+        expect(edit.status, JSON.stringify(edit.body?.error ?? null)).toBeLessThan(500);
+        if (edit.status >= 400) expect(await wholeState(connection.id, tracked)).toEqual(beforeEdit);
+        expect((await defaultOrganizationGrant(db, connection.id)).credentialSecretRefs.some((ref) => ref.secretId === personal.id))
+          .toBe(false);
+
+        const beforeReconnect = await wholeState(connection.id, tracked);
+        const replacement = synthetic();
+        const reconnected = await reconnectRequest(db, connection.id, { [HEADER_PATH]: replacement });
+        expect(reconnected.status, JSON.stringify(reconnected.body?.error ?? null)).toBeLessThan(500);
+
+        const grant = await defaultOrganizationGrant(db, connection.id);
+        expect(grant.credentialSecretRefs.some((ref) => ref.secretId === personal.id)).toBe(false);
+        const grantIds = grant.credentialSecretRefs.map((ref) => ref.secretId);
+        expect(await companyScopedIds(grantIds)).toEqual(grantIds);
+        if (reconnected.status >= 400) {
+          expect(await wholeState(connection.id, tracked)).toEqual(beforeReconnect);
+        } else {
+          await expectRefreshSendsWith(db, connection.id, remote, { authorization: replacement, extra: values.extra });
+          await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: replacement, extra: values.extra });
+        }
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("8: aliases of one config path or one header", () => {
+    // The readers match a grant's secret ref to a header credentialRef by the
+    // ref's own name or by its config path, so `authorization` and
+    // `credentials.authorization` both name the header credentialRef called
+    // `authorization`.
+    it.each([
+      ["a bare and a qualified credentialSecretRefs path", (first: string, second: string) => ({
+        credentialSecretRefs: [secretRef(second, "authorization"), secretRef(first, HEADER_PATH)],
+      })],
+      ["two header credentialRefs that set one header name", (first: string, second: string) => ({
+        credentialRefs: [headerRef(first, "authorization"), headerRef(second, "headers.authorization", "authorization", "Bearer ")],
+      })],
+    ] as const)("(c) a PATCH naming %s is refused and changes nothing", async (_form, body) => {
+      const company = await createCompany(db);
+      const original = synthetic();
+      const first = await createSecretThroughRoute(db, company.id, original);
+      const second = await createSecretThroughRoute(db, company.id, synthetic());
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id, "authorization")],
+        });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: original });
+        const before = await wholeState(connection.id, [first.id, second.id]);
+
+        const patch = await patchConnection(db, connection.id, body(first.id, second.id));
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(400);
+
+        expect(await wholeState(connection.id, [first.id, second.id])).toEqual(before);
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: original });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: original });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("(c) guard: one bare credentialSecretRefs path for the header credentialRef called authorization moves the catalog refresh and the agent call together", async () => {
+      const company = await createCompany(db);
+      const first = await createSecretThroughRoute(db, company.id, synthetic());
+      const edited = synthetic();
+      const second = await createSecretThroughRoute(db, company.id, edited);
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id, "authorization")],
+        });
+
+        const patch = await patchConnection(db, connection.id, { credentialSecretRefs: [secretRef(second.id, "authorization")] });
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: edited });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: edited });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("9: a refusal names no path from the request", () => {
+    it("(d) the 400 for two refs at one path and the 422 for a personal secret leave a marker in the path out of the whole body", async () => {
+      const company = await createCompany(db);
+      const first = await createSecretThroughRoute(db, company.id, synthetic());
+      const second = await createSecretThroughRoute(db, company.id, synthetic());
+      const personal = await createPersonalSecret(db, company.id, synthetic());
+      const marker = `marker${randomUUID().replace(/-/g, "")}`;
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id)],
+        });
+
+        const duplicate = await patchConnection(db, connection.id, {
+          credentialSecretRefs: [secretRef(first.id, `credentials.${marker}`), secretRef(second.id, `credentials.${marker}`)],
+        });
+        expect(duplicate.status).toBe(400);
+        expect(JSON.stringify(duplicate.body).includes(marker)).toBe(false);
+        expect(duplicate.text.includes(marker)).toBe(false);
+
+        const notCompany = await patchConnection(db, connection.id, {
+          credentialSecretRefs: [secretRef(personal.id, `credentials.${marker}`)],
+        });
+        expect(notCompany.status).toBe(422);
+        expect(JSON.stringify(notCompany.body).includes(marker)).toBe(false);
+        expect(notCompany.text.includes(marker)).toBe(false);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("10: a fallback edit that replaces a header's secret", () => {
+    it.each([
+      ["credentialSecretRefs", (replacement: string, second: string) => ({
+        credentialSecretRefs: [secretRef(replacement), secretRef(second, EXTRA_HEADER_PATH)],
+      })],
+      ["credentialRefs", (replacement: string, second: string) => ({
+        credentialRefs: [headerRef(replacement), headerRef(second, EXTRA_HEADER_PATH, "X-Extra-Key", null)],
+      })],
+    ] as const)("(e) per_user_with_fallback: a %s edit moves the fallback grant at that path and keeps the other path, or is refused and changes nothing", async (_field, body) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, first, second, values } = await fallbackConnectionWithTwoHeaders(company.id, remote.url);
+        const edited = synthetic();
+        const replacement = await createSecretThroughRoute(db, company.id, edited);
+        const tracked = [first.id, second.id, replacement.id];
+        const before = await wholeState(connection.id, tracked);
+
+        const patch = await patchConnection(db, connection.id, body(replacement.id, second.id));
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBeLessThan(500);
+
+        if (patch.status >= 400) {
+          expect(await wholeState(connection.id, tracked)).toEqual(before);
+          await expectRefreshSendsWith(db, connection.id, remote, values);
+          await expectCallSucceedsWith(db, company.id, connection.id, remote, values);
+          return;
+        }
+        const grant = await defaultOrganizationGrant(db, connection.id);
+        expect(grant.status).toBe("active");
+        expect(grant.credentialSecretRefs.map((ref) => `${ref.configPath}:${ref.secretId}`).sort())
+          .toEqual([`${EXTRA_HEADER_PATH}:${second.id}`, `${HEADER_PATH}:${replacement.id}`].sort());
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: edited, extra: values.extra });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: edited, extra: values.extra });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("11: removing a connection deletes only a secret it made", () => {
+    it("(f) a hand-made company secret whose key starts with tool_app. keeps its value and version after the connection that names it is removed", async () => {
+      const company = await createCompany(db);
+      const value = synthetic();
+      const secret = await createSecretThroughRoute(db, company.id, value, `tool_app.${randomUUID()}.hand_made`);
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(secret.id)],
+        });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: value });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: value });
+
+        const removed = await request(toolAccessApp(db)).delete(`/api/tool-connections/${connection.id}`);
+        expect(removed.status, JSON.stringify(removed.body?.error ?? null)).toBe(200);
+
+        const kept = await db.select().from(companySecrets).where(eq(companySecrets.id, secret.id));
+        expect(kept).toHaveLength(1);
+        expect(kept[0]!.status).toBe("active");
+        expect(kept[0]!.latestVersion).toBe(1);
+        expect(await secretService(db).resolveSecretValue(company.id, secret.id, "latest") === value).toBe(true);
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("(f) control: a secret this connection's own reconnect made, named by nothing else, is removed with the connection", async () => {
+      const company = await createCompany(db);
+      const first = await createSecretThroughRoute(db, company.id, synthetic());
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id)],
+        });
+        await reconnect(db, connection.id, { [HEADER_PATH]: synthetic() });
+        const row = await connectionRow(db, connection.id);
+        const made = row.credentialRefs[0]!.secretId;
+        expect(made).not.toBe(first.id);
+        expect(row.credentialSecretRefs.find((ref) => ref.secretId === made)?.madeByConnection).toBe(true);
+
+        const removed = await request(toolAccessApp(db)).delete(`/api/tool-connections/${connection.id}`);
+        expect(removed.status, JSON.stringify(removed.body?.error ?? null)).toBe(200);
+
+        expect(await db.select().from(companySecrets).where(eq(companySecrets.id, made))).toEqual([]);
+        expect(await db.select().from(companySecrets).where(eq(companySecrets.id, first.id))).toHaveLength(1);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("12: a reconnect that read the connection before an edit moved its header", () => {
+    it("(g) writes no ref, grant entry or binding at the old path, and the catalog refresh and the agent call agree", async () => {
+      const company = await createCompany(db);
+      const original = synthetic();
+      const secret = await createSecretThroughRoute(db, company.id, original);
+      const movedPath = "credentials.moved";
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(secret.id)],
+        });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: original });
+
+        // The edit queues on the row first; the reconnect reads the row before
+        // the edit writes it and queues behind the edit.
+        const replacement = synthetic();
+        const [moved, reconnected] = await inLockOrder(connection.id, [
+          () => patchConnection(db, connection.id, { credentialRefs: [headerRef(secret.id, movedPath)] }),
+          () => reconnectRequest(db, connection.id, { [HEADER_PATH]: replacement }),
+        ]);
+        expect(moved!.status, JSON.stringify(moved!.body?.error ?? null)).toBe(200);
+        expect(reconnected!.status, JSON.stringify(reconnected!.body?.error ?? null)).toBeLessThan(500);
+
+        const row = await connectionRow(db, connection.id);
+        expect(row.credentialRefs.some((ref) => ref.name === HEADER_PATH || ref.name === "authorization")).toBe(false);
+        expect(row.credentialSecretRefs.some((ref) => ref.configPath === HEADER_PATH)).toBe(false);
+        const grant = await defaultOrganizationGrant(db, connection.id);
+        expect(grant.credentialSecretRefs.some((ref) => ref.configPath === HEADER_PATH)).toBe(false);
+        const named = [...new Set([secret.id, ...row.credentialRefs.map((ref) => ref.secretId), ...row.credentialSecretRefs.map((ref) => ref.secretId)])];
+        for (const secretId of named)
+          expect((await connectionBindings(db, secretId, connection.id)).some((binding) => binding.startsWith(`${HEADER_PATH}@`))).toBe(false);
+
+        const expected = { authorization: reconnected!.status === 200 ? replacement : original };
+        await expectRefreshSendsWith(db, connection.id, remote, expected);
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, expected);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });
