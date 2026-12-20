@@ -126,7 +126,7 @@ function ReviewRun({ issueId, actionId, runId, repairStatus, onRecorded }: {
             <Label htmlFor={`${id}-repair`}>How did you verify the repaired files?</Label>
             <Textarea id={`${id}-repair`} maxLength={12000} placeholder="Describe the repair in at least 20 characters"
               value={repair} onChange={event => setRepair(event.target.value)} />
-            <p>Recording the repair won’t restart the task.</p>
+            <p>Recording the repair won’t restart the task. Send a new message when you’re ready to continue.</p>
           </>}
         </fieldset>
         {missing && <p id={`${id}-missing`} role="status" className="text-sm text-muted-foreground">{missing}</p>}

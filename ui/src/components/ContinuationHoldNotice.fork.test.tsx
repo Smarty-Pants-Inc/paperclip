@@ -43,6 +43,7 @@ it.each([false, true])("a returned decision opens the board review for an in-pro
     const hint = () => document.getElementById(record!.getAttribute("aria-describedby") ?? "")?.textContent;
     expect(hint()).toContain("Confirm");
     expect(form.textContent).toContain("Keep on hold");
+    expect(form.textContent?.includes("Send a new message")).toBe(repair);
     const fields = form.querySelectorAll("textarea");
     expect(fields).toHaveLength(repair ? 2 : 1);
     await act(async () => {
