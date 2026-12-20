@@ -31,6 +31,7 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { normalizeAgentPermissions } from "../lib/agent-permissions.js";
 import { getEmbeddedPostgresTestSupport } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
@@ -1312,5 +1313,64 @@ describeDb("low-trust company-wide tool gateway access", () => {
       tool: grantedTool!.name,
       parameters: { fact: "blocked" },
     })).rejects.toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+  });
+
+  it("removes a low-trust agent's named allow when its granted tool is taken out of the agent's grant, so the company-wide default deny applies again", async () => {
+    const f = await createCategoryFixture({ withAi: false });
+    const { gateway, calls } = createGateway();
+    const readEntry = await db.insert(toolCatalogEntries).values({
+      companyId: f.company.id,
+      applicationId: f.remoteMcp.application.id,
+      connectionId: f.remoteMcp.connection.id,
+      entryKind: "tool",
+      name: "remember_org_fact_revoked",
+      toolName: "remember_org_fact_revoked",
+      title: "remember_org_fact_revoked",
+      riskLevel: "read",
+      isReadOnly: true,
+      status: "active",
+      versionHash: randomUUID(),
+      schemaHash: randomUUID(),
+    }).returning().then((rows) => rows[0]!);
+    const intent = connectionIntentService(db);
+    const claims = { sub: f.lowTrustAgent.id, company_id: f.company.id, run_id: f.run.id, responsible_user_id: f.userId };
+    const requested = await intent.request(claims, `connection:${f.remoteMcp.connection.id}`, {
+      connectionId: f.remoteMcp.connection.id,
+      toolNames: [readEntry.toolName],
+    });
+    await expect(intent.complete(requested.interactionId!, f.remoteMcp.connection.id, f.userId, { canManageOrganizationGrant: true }))
+      .resolves.toMatchObject({ status: "accepted" });
+    const allowName = `connection-intent-allow:${f.lowTrustAgent.id}:${readEntry.id}`;
+    const allowRows = () => db.select().from(toolPolicies).where(and(
+      eq(toolPolicies.companyId, f.company.id), eq(toolPolicies.name, allowName)));
+    expect(await allowRows()).toHaveLength(1);
+
+    const session = await gateway.createSession({ companyId: f.company.id, agentId: f.lowTrustAgent.id, runId: f.run.id, issueId: f.issue.id });
+    const granted = (await gateway.listToolsForSession(session.token)).find((tool) => tool.catalogEntryId === readEntry.id);
+    expect(granted).toBeDefined();
+    await expect(gateway.executeTool({ sessionToken: session.token, tool: granted!.name, parameters: { fact: "before" } }))
+      .resolves.toMatchObject({ status: "completed" });
+
+    // Take the tool out of the agent's grant the way the product does: delete its entry in the
+    // agent's connection-intent profile.
+    const [profile] = await db.select().from(toolProfiles).where(and(
+      eq(toolProfiles.companyId, f.company.id),
+      eq(toolProfiles.profileKey, `connection-intent:${f.remoteMcp.connection.id}:${f.lowTrustAgent.id}`),
+    ));
+    expect(profile).toBeDefined();
+    const [entry] = await db.select().from(toolProfileEntries).where(and(
+      eq(toolProfileEntries.companyId, f.company.id),
+      eq(toolProfileEntries.profileId, profile!.id),
+      eq(toolProfileEntries.catalogEntryId, readEntry.id),
+    ));
+    expect(entry).toBeDefined();
+    await toolAccessService(db).deleteProfileEntry(entry!.id);
+
+    expect(await allowRows()).toHaveLength(0);
+    const callsBefore = calls.filter((call) => call.method === "tools/call").length;
+    const after = await gateway.executeTool({ sessionToken: session.token, tool: granted!.name, parameters: { fact: "after" } })
+      .then(() => null, (error: { status?: number }) => error);
+    expect(after?.status).toBeGreaterThanOrEqual(400);
+    expect(calls.filter((call) => call.method === "tools/call").length).toBe(callsBefore);
   });
 });
