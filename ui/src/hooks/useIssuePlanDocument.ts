@@ -319,7 +319,11 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
   const shouldDeferWhileMetadataFetching =
     baseEnabled &&
     !planState?.isInvalidated &&
-    (planState?.data == null || isRestoredSavedRead(queryClient, queryKey));
+    // A fresh live null already answers the question. A stale absence still
+    // waits for a pending metadata read before deciding whether to fetch.
+    (planState?.data === undefined ||
+      (planState.data === null && Date.now() - planState.dataUpdatedAt >= PLAN_DOCUMENT_STALE_TIME_MS) ||
+      isRestoredSavedRead(queryClient, queryKey));
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
