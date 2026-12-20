@@ -84,6 +84,7 @@ import { hasUnfinishedBlockers } from "./issue-dependency-wakeups.js";
 import {
   activeBlockerRunStatusCondition,
   blockerAttentionActiveWakeStatusCondition,
+  blockerHoldCondition,
   blockerHoldCoverage,
   blockerHoldFields,
   type BlockerHoldRuns,
@@ -91,6 +92,7 @@ import {
   liveBlockerWakeCondition,
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
+  pendingFileSaveIssueIds,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
@@ -5596,6 +5598,7 @@ async function readIssueBlockerAttentionBatch(
     .map((node) => node.id);
   const explicitWaitingIssueIds = new Set<string>();
   const coveredByHoldIssueIds = new Set<string>();
+  const savingFilesIssueIds = new Set<string>();
 
   const preloaded = options?.preloaded;
   const nodeIdSet = new Set(nodeIds);
@@ -5799,7 +5802,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated") &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5834,7 +5837,7 @@ async function readIssueBlockerAttentionBatch(
                 .where(
                   and(
                     eq(issueRecoveryActions.companyId, companyId),
-                    sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+                    blockerHoldCondition(),
                     inArray(issueRecoveryActions.sourceIssueId, chunk),
                   ),
                 )),
@@ -5972,7 +5975,14 @@ async function readIssueBlockerAttentionBatch(
     const holdRuns = preloaded?.holdRuns ?? await providerHoldRuns(dbOrTx, companyId, recoveryActionRows.flatMap(row =>
       row.providerRunId && CANONICAL_UUID_PATTERN.test(row.providerRunId) ? [row.providerRunId] : [],
     ));
+    // A save covers the task itself, not its dependencies. Do not let it
+    // short-circuit traversal or make an independently blocked path live.
+    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
+      for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
+    }
     for (const row of recoveryActionRows) {
+      if (row.status === "resolved") continue;
       const coverage = blockerHoldCoverage(row, holdRuns);
       if (coverage === "resumed") continue;
       if (coverage === "covered") coveredByHoldIssueIds.add(row.sourceIssueId);
@@ -6139,6 +6149,9 @@ async function readIssueBlockerAttentionBatch(
       };
     }
 
+    if (node.status === "blocked" && savingFilesIssueIds.has(node.id)) {
+      return { covered: true, stalled: false, sampleBlockerIdentifier: nodeSample, sampleStalledBlockerIdentifier: null };
+    }
     if (node.assigneeAgentId) {
       const assignee = agentsById.get(node.assigneeAgentId);
       if (
@@ -6214,7 +6227,10 @@ async function readIssueBlockerAttentionBatch(
     });
     const rootCovered = activeIssueIds.has(root.id) || coveredByHoldIssueIds.has(root.id);
     if (topLevelEdges.length === 0) {
-      if (rootCovered) {
+      // An empty edge list can also mean the graph ran out of budget. Only the
+      // direct probe or a complete expansion proves the save is the only wait.
+      const confirmedBare = bareHeldRoots.has(root.id) || expanded.has(root.id);
+      if (rootCovered || (confirmedBare && savingFilesIssueIds.has(root.id))) {
         attentionMap.set(
           root.id,
           createIssueBlockerAttention({ state: "covered", blockingTreeLive: true }),
