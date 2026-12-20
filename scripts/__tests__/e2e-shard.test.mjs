@@ -241,6 +241,27 @@ test("the serial spec list matches playwright.config.ts SERIAL_SPECS and never m
   }
 });
 
+test("partitioning names any serial spec that has no duration weight", () => {
+  const missingSpec = "tests/e2e/new-serial-spec-without-weight.spec.ts";
+  SERIAL_SPECS.push(path.posix.basename(missingSpec));
+  try {
+    const durations = loadShardDurations(durationsManifest);
+    assert.throws(
+      () => partitionE2eShards([...listE2eSpecs(), missingSpec], TARGET_HOSTED_SHARD_COUNT, durations, {
+        parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP,
+        serialSlowdown: SERIAL_SLOWDOWN_2W,
+      }),
+      (error) => {
+        assert.ok(error.message.includes(missingSpec), `error must name the missing serial spec, got: ${error.message}`);
+        assert.match(error.message, /scripts\/e2e-shard-durations\.json/);
+        return true;
+      },
+    );
+  } finally {
+    SERIAL_SPECS.pop();
+  }
+});
+
 test("playwright.config.ts supports skipping the UI build when PAPERCLIP_E2E_SKIP_UI_BUILD=1 and uses unminified inline builds", () => {
   const config = readFileSync(playwrightConfig, "utf8");
   assert.match(config, /PAPERCLIP_E2E_SKIP_UI_BUILD/);
