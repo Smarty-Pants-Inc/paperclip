@@ -15,7 +15,7 @@ import {
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
 import { LEGACY_CLAUDE_CLI_VERSION_ERROR_MARKER } from "@paperclipai/adapter-claude-local";
 import { isAiAuthenticationFailure } from "./ai-auth-failure.js";
-import { hasRequiredWorkspaceRecovery } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 import { authorizationService } from "./authorization.js";
 import { ENVIRONMENT_PROVIDER_WAIT_KEY, ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON } from "./environment-provider-wait.js";
 import { isRestoreHoldCandidateRecoveryAction, restoreHoldCandidateSql } from "./execution-blocker.js";
@@ -168,7 +168,8 @@ export async function loadLatestInterruptionRuns(
   const stopTable = sql`lateral (select ${stopEvidence} as confirmed offset 0) as selected_stop`;
   const confirmedNativePersonStop = sql<boolean>`selected_stop.confirmed`;
   const needsResultJson = sql`(${heartbeatRuns.id} is not null and (${heartbeatRuns.status} in ('failed', 'cancelled', 'timed_out', 'interrupted', 'scheduled_retry') or ${heartbeatRuns.livenessState} = 'blocked' or ${confirmedNativePersonStop}))`;
-  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${heartbeatRuns.resultJson}) = 'object' then ${heartbeatRuns.resultJson} else null end) as rj(
+  // A save recorded after the run's result was stored is read with it (workspace-restore-recovery-state.ts).
+  const rjTable = sql`jsonb_to_record(case when ${needsResultJson} and jsonb_typeof(${workspaceRestoreResultSql()}) = 'object' then ${workspaceRestoreResultSql()} else null end) as rj(
     "cancellation" jsonb,
     "executionCancellation" jsonb,
     "configurationIncomplete" jsonb,

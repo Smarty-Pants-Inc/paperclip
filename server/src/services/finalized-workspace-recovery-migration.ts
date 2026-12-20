@@ -10,6 +10,7 @@ import { readNativeWorkspaceSyncReference } from "./native-runtime/native-worksp
 import { readSystemRecovery, SystemRecoveryFailure } from "./system-recovery-state.js";
 import { readWorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { inspectWorkspaceRecoverySource, terminalWorkspaceRunStates } from "./workspace-recovery-source.js";
+import { workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 
 type ReadDb = Pick<Db, "select">;
 type Recovery = Pick<typeof issueRecoveryActions.$inferSelect,
@@ -71,7 +72,7 @@ export async function inspectFinalizedWorkspaceRecoveryHold(db: ReadDb, input: {
     if (!system || system.sourceRunId !== run.id || system.state === "running" || !recovery || recovery.runId !== run.id
       || ["queued", "recovering"].includes(recovery.status)
       || action.evidence.workspaceRestoreRecovery != null
-        && !isDeepStrictEqual(action.evidence.workspaceRestoreRecovery, run.resultJson?.workspaceRestoreRecovery)) return null;
+        && !isDeepStrictEqual(action.evidence.workspaceRestoreRecovery, workspaceRestoreResult(run)?.workspaceRestoreRecovery)) return null;
     try {
       const inspected = await inspectWorkspaceRecoverySource(db as Db, {
         companyId: input.companyId, issueId: action.sourceIssueId, runId: run.id, actionId: action.id,
@@ -88,6 +89,6 @@ export async function inspectFinalizedWorkspaceRecoveryHold(db: ReadDb, input: {
     source: reference.workspaceId === input.workspaceId ? source : null,
     fingerprint: createHash("sha256").update(canonical({ action, reference,
       status: run.status, controllerLeaseExpiresAt: run.controllerLeaseExpiresAt?.toISOString() ?? null,
-      completionContractId: run.completionContractId, restoreRecovery: run.resultJson?.workspaceRestoreRecovery,
+      completionContractId: run.completionContractId, restoreRecovery: workspaceRestoreResult(run)?.workspaceRestoreRecovery,
       owner, finalizeReceipt, source })).digest("hex") };
 }

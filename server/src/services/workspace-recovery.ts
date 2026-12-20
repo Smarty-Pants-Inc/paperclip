@@ -28,7 +28,7 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { confirmSandboxRecoveryRestart, hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, prepareStoppedSandboxForRecovery, restoreSandboxStopAfterFailedRestart, settleAbsentSandbox, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
 import { requestSandboxAbsenceProof } from "./sandbox-absence-proof.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
-import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "./workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, workspaceRestoreResult } from "./workspace-restore-recovery-state.js";
 import { TRANSIENT_WORKSPACE_PREPARATION_CODES } from "./failed-preparation-retry.js";
 import { hasVerifiedWorkspaceRepair, readWorkspaceRecovery, type WorkspaceRecovery } from "./workspace-recovery-receipt.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
@@ -178,7 +178,7 @@ export async function requestWorkspaceRecovery(input: Source & { db: Db; idempot
       eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId))).for("update");
     if (!issue || !run || !action || action.evidence.runId !== run.id
       || (run.nativeIssueId ?? run.issueId ?? run.contextSnapshot?.issueId) !== issue.id
-      || !terminal.includes(run.status) || (!hasRequiredWorkspaceRecovery(run.resultJson) && !exportCauses.includes(action.cause))) {
+      || !terminal.includes(run.status) || (!hasRequiredWorkspaceRecovery(workspaceRestoreResult(run)) && !exportCauses.includes(action.cause))) {
       throw conflict("The workspace recovery changed. Refresh the task before retrying.");
     }
     const prior = readWorkspaceRecovery(action.evidence);

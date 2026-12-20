@@ -4,7 +4,7 @@ import { isCancelledNativeStartup } from "../cancelled-native-startup.js";
 import { isPreDispatchReviewWaitVerified } from "../pre-dispatch-review-wait.js";
 import { nativeRunHasNoProviderWork } from "../native-runtime/native-session-resume.js";
 import { lockSourceCoordinator } from "../source-coordinator-lock.js";
-import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { isUuidLike } from "@paperclipai/shared";
 import { and, eq, gt, sql } from "drizzle-orm";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
@@ -47,7 +47,7 @@ export async function verifiedLegacyWorkspaceWait(tx: Db, scope: {
     eq(heartbeatRuns.companyId, scope.companyId), eq(heartbeatRuns.agentId, scope.agentId), eq(heartbeatRuns.id, scope.runId),
     eq(heartbeatRuns.issueId, scope.issueId), eq(recoveryRunVersionColumn, scope.version),
   )).for("update");
-  return Boolean(run && !recordedUserStop(run) && !personStopOutcome(run.resultJson) && !hasRequiredWorkspaceRecovery(run.resultJson)
+  return Boolean(run && !recordedUserStop(run) && !personStopOutcome(run.resultJson) && !hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))
     && await isPreDispatchReviewWaitVerified(tx, run));
 }
 

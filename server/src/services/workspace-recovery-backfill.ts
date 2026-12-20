@@ -2,6 +2,8 @@ import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issues, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { adoptSystemRecovery } from "./system-recovery.js";
 import { awaitingWorkspaceAdoption, terminalWorkspaceRunStates, workspaceExportCauses } from "./workspace-recovery-source.js";
+import { hasLateWorkspaceRestoreRetention, WORKSPACE_RESTORE_RETENTION_KEY, workspaceRestoreResult,
+  workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 
 /** Progress lives on each source, so restarts and additional servers neither
  * restart a global scan nor grant a second policy-adoption budget. */
@@ -30,7 +32,7 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     sql`${issues.id}::text = coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
   )).where(and(inArray(heartbeatRuns.status, terminalWorkspaceRunStates),
     sql`${heartbeatRuns.id} in ${candidates}`,
-    sql`not (coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ? 'systemRecoveryAdoption')`,
+    sql`not (coalesce(${workspaceRestoreResultSql()}, '{}'::jsonb) ? 'systemRecoveryAdoption')`,
   )).orderBy(asc(heartbeatRuns.id)).limit(remaining);
   for (const { run, issue } of missing) await db.transaction(async tx => {
     // Issue, then run. NO KEY UPDATE, not UPDATE: this changes no key column and deletes neither row, and
@@ -41,7 +43,8 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issue.id)).for("no key update");
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.id, run.id))).for("no key update");
-    if (!current || current.resultJson?.systemRecoveryAdoption) return;
+    if (!current || workspaceRestoreResult(current)?.systemRecoveryAdoption) return;
+    const facts = workspaceRestoreResult(current);
     const [existing] = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
@@ -67,8 +70,8 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
       status: active || ["done", "cancelled"].includes(issue.status) ? "resolved" : "active",
       outcome: active ? "blocked" : null,
       nextAction: "Paperclip owns preservation of this historical source.",
-      evidence: { runId: run.id, workspaceRestoreRecovery: current.resultJson?.workspaceRestoreRecovery,
-        workspaceRestoreFailure: current.resultJson?.workspaceRestoreFailure, historicalWorkspaceSource,
+      evidence: { runId: run.id, workspaceRestoreRecovery: facts?.workspaceRestoreRecovery,
+        workspaceRestoreFailure: facts?.workspaceRestoreFailure, historicalWorkspaceSource,
         automaticRecovery: { replay: "blocked" } },
     }).returning())[0];
     if (existing && !existing.evidence.historicalWorkspaceSource) await tx.update(issueRecoveryActions).set({
@@ -76,7 +79,11 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     }).where(eq(issueRecoveryActions.id, action.id));
     await adoptSystemRecovery(tx as unknown as Db, { companyId: run.companyId, issueId: issue.id, runId: run.id, actionId: action.id });
     const adoption = { policyVersion: 1, actionId: action.id };
-    await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+    // A save recorded after the run's result was stored keeps its adoption beside its other facts, not in the result.
+    if (hasLateWorkspaceRestoreRetention(current)) await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(
+      ${heartbeatRuns.runnerProfileJson}, ${`{${WORKSPACE_RESTORE_RETENTION_KEY},systemRecoveryAdoption}`}::text[], ${JSON.stringify(adoption)}::jsonb, true)` })
+      .where(eq(heartbeatRuns.id, run.id));
+    else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
       ${JSON.stringify({ systemRecoveryAdoption: adoption })}::jsonb` })
       .where(eq(heartbeatRuns.id, run.id));
     if (retained.length) await tx.update(environmentLeases).set({

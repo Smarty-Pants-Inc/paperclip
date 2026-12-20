@@ -4,7 +4,7 @@ import type { ExecutionReconciliation } from "@paperclipai/shared";
 import { hasAcknowledgedNativeStopIntent } from "../acknowledged-native-stop.js";
 import { hasRemoteTerminationReceipt } from "../remote-execution-termination.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
-import { hasRequiredWorkspaceRecovery } from "../workspace-restore-recovery-state.js";
+import { hasRequiredWorkspaceRecovery, workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { nativeSha256 } from "./canonical.js";
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 
@@ -21,7 +21,7 @@ export async function reconciledInterveningExecutions(db: Db, source: typeof hea
   for (const run of runs) {
     if (run.companyId !== source.companyId || run.agentId !== source.agentId || run.nativeIssueId !== source.nativeIssueId
       || run.runtimeMode !== "native" || run.status !== "cancelled" || !run.finishedAt
-      || !hasAcknowledgedNativeStopIntent(run) || !hasRequiredWorkspaceRecovery(run.resultJson)
+      || !hasAcknowledgedNativeStopIntent(run) || !hasRequiredWorkspaceRecovery(workspaceRestoreResult(run))
       || run.runnerProfileJson?.nativeWorkspaceFinalizationOwner) return null;
     const [coordinator] = await db.select().from(nativeRunFinalizations).where(and(
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id),
@@ -70,7 +70,7 @@ export async function reconciledInterveningExecutions(db: Db, source: typeof hea
     if (repairs.length !== 1) return null;
     const repair = repairs[0];
     recorded.push({ runId: run.id, recoveryActionId: repair.id, evidenceSha256: nativeSha256({
-      runId: run.id, finishedAt: run.finishedAt.toISOString(), reference, recovery: run.resultJson?.workspaceRestoreRecovery,
+      runId: run.id, finishedAt: run.finishedAt.toISOString(), reference, recovery: workspaceRestoreResult(run)?.workspaceRestoreRecovery,
       reconciliation: repair.evidence.executionReconciliation,
       leases: leases.map(lease => ({ id: lease.id, receipt: lease.metadata?.remoteExecutionTermination })).sort((a, b) => a.id.localeCompare(b.id)),
     }) });

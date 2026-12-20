@@ -89,6 +89,7 @@ import {
   setPreloadedHeartbeatRunRedaction,
   type ProjectedListExtras,
 } from "./run-list-preloaded.js";
+import { workspaceRestoreResultSql, LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 
 export { readPreloadedHeartbeatRunReadDecisions, readPreloadedHeartbeatRunRedactions };
 
@@ -470,11 +471,11 @@ const heartbeatRunSafeResultJsonColumn = sql<Record<string, unknown> | null>`
             'errorMessage', left(${heartbeatRuns.resultJson} #>> '{instructionSave,errorMessage}', 1024),
             'storageWarning', left(${heartbeatRuns.resultJson} #>> '{instructionSave,storageWarning}', 1024)
           )) end,
-        'workspaceRestoreRecovery', case when ${heartbeatRuns.resultJson} #>> '{workspaceRestoreRecovery,schema}' = 'paperclip.workspace-restore-recovery.v1'
+        'workspaceRestoreRecovery', case when ${workspaceRestoreResultSql()} #>> '{workspaceRestoreRecovery,schema}' = ${LEGACY_WORKSPACE_RECOVERY_SCHEMA}
           then jsonb_build_object('schema', 'paperclip.workspace-restore-recovery.v1') end,
-        'workspaceRestoreFailure', case when ${heartbeatRuns.resultJson} ->> 'workspaceRestoreFailure'
+        'workspaceRestoreFailure', case when ${workspaceRestoreResultSql()} ->> 'workspaceRestoreFailure'
           in (${workspaceRestoreFailureCodesSql})
-          then ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure' end,
+          then ${workspaceRestoreResultSql()} -> 'workspaceRestoreFailure' end,
         'cancellation', case when jsonb_typeof(${heartbeatRuns.resultJson} -> 'cancellation') = 'object'
           then jsonb_strip_nulls(jsonb_build_object(
             'source', case when ${heartbeatRuns.resultJson} #>> '{cancellation,source}'
@@ -550,8 +551,8 @@ const heartbeatRunExecutionEvidenceColumn = sql<Record<string, unknown> | null>`
     'startupPreparationSettledAt', ${heartbeatRuns.resultJson} -> 'startupPreparationSettledAt',
     'stopReason', ${heartbeatRuns.resultJson} -> 'stopReason',
     'timeoutSource', ${heartbeatRuns.resultJson} -> 'timeoutSource',
-    'workspaceRestoreFailure', ${heartbeatRuns.resultJson} -> 'workspaceRestoreFailure',
-    'workspaceRestoreRecovery', ${heartbeatRuns.resultJson} -> 'workspaceRestoreRecovery',
+    'workspaceRestoreFailure', ${workspaceRestoreResultSql()} -> 'workspaceRestoreFailure',
+    'workspaceRestoreRecovery', ${workspaceRestoreResultSql()} -> 'workspaceRestoreRecovery',
     'executionRecovery', jsonb_build_object(
       'kind', ${heartbeatRuns.resultJson} #> '{executionRecovery,kind}',
       'providerWorkStarted', ${heartbeatRuns.resultJson} #> '{executionRecovery,providerWorkStarted}'),

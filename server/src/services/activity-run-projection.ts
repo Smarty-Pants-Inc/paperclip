@@ -12,6 +12,7 @@ import { credentialAccessConnectionNameSql } from "./credential-access-visibilit
 import type { ExecutionProjectionRunInput } from "./execution-projection.js";
 import { runNativeAnswerCompletions } from "./heartbeat/run-answer-completions.js";
 import { firstTurnJoinAnsweredSql } from "./queued-comment-delivery.js";
+import { workspaceRestoreResultSql } from "./workspace-restore-recovery-state.js";
 
 export type ActivityRunResultBundle = {
   nativeAnswerCompletions: unknown;
@@ -169,7 +170,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
             'finalizationReasonCode', r."finalizationReasonCode"
           )
         )
-        from (select ${heartbeatRuns.resultJson} as raw offset 0) _raw,
+        from (select ${workspaceRestoreResultSql()} as raw offset 0) _raw,
         lateral jsonb_to_record(
           case when jsonb_typeof(_raw.raw) = 'object' then _raw.raw else '{}'::jsonb end
         ) as r(

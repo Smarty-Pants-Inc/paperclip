@@ -15,6 +15,7 @@ import { legacyExecutionNeedsReconciliationWithEvidence } from "../legacy-execut
 import { readNativeWorkspaceSyncReference } from "./native-workspace-sync.js";
 import { nativeSha256 } from "./canonical.js";
 import { reconciledInterveningExecutions } from "./native-reconstruction-intervening-executions.js";
+import { workspaceRestoreResultSql } from "../workspace-restore-recovery-state.js";
 
 export const NATIVE_WORKSPACE_EXPORT_RECOVERY_CAUSES = [
   "native_workspace_sync_out_unrecoverable",
@@ -90,8 +91,8 @@ export async function validateNativeWorkspaceReconstruction(db: Db, input: {
       'cancelledByActorType', ${heartbeatRuns.resultJson}->'cancelledByActorType',
       'cancelledByUserId', ${heartbeatRuns.resultJson}->'cancelledByUserId',
       'nativeCancellation', ${heartbeatRuns.resultJson}->'nativeCancellation',
-      'workspaceRestoreFailure', ${heartbeatRuns.resultJson}->'workspaceRestoreFailure',
-      'workspaceRestoreRecovery', ${heartbeatRuns.resultJson}->'workspaceRestoreRecovery')`,
+      'workspaceRestoreFailure', ${workspaceRestoreResultSql()}->'workspaceRestoreFailure',
+      'workspaceRestoreRecovery', ${workspaceRestoreResultSql()}->'workspaceRestoreRecovery')`,
   }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId), ne(heartbeatRuns.id, run.id),
     input.successorRunId ? notInArray(heartbeatRuns.id, [input.successorRunId, ...(input.predecessorRunIds ?? [])]) : undefined,
