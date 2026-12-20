@@ -4946,10 +4946,9 @@ fn latest_recoverable_restored_lost_turn_id(snapshot: &Value) -> Option<String> 
     snapshot
         .pointer("/thread/turns")
         .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .rev()
-        .find(|turn| {
+        // Never look past a newer provider verdict for a prior loss.
+        .and_then(|turns| turns.last())
+        .filter(|turn| {
             turn.get("status").and_then(Value::as_str) == Some("failed")
                 && turn.pointer("/error/code").and_then(Value::as_str)
                     == Some("provider_turn_lost_on_restore")

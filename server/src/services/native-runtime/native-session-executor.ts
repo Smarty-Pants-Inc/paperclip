@@ -18776,7 +18776,8 @@ async function executePaperclipNativeSessionAttempt(
       // Only the local Runner monitor's verified exit under our live adoption claim. An exit before
       // authentication, a provider verdict, or a run without its own checkpoint stays terminal.
       const adopted = input.restartRecovery?.kind === "reattach_existing_runner" && input.runnerExecutionTarget?.kind !== "remote"
-        && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "pi_rpc")
+        && (input.execution.provider.kind === "codex" || (input.execution.provider.kind === "pi_rpc"
+          && input.restartRecovery.process.processGroupId === input.restartRecovery.process.pid))
         && recoveryEvidence.recoveryMode === "exact_checkpoint_resume"
         && classifiedSource === "native_provider_terminal_failed" && error instanceof NativeProviderTerminalFailure
         && error.providerCode === "notification_transport_failed"
