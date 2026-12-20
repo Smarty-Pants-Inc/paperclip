@@ -9,7 +9,9 @@ import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
+import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
+import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -1116,10 +1118,28 @@ async function recoveryHoldSettledForRun(tx: Db, input: { companyId: string; iss
   return !unfinished;
 }
 
-/** SQL: this saved wake waited behind the settled hold HOLD_ID of run RUN_ID. Its wait names the hold, or it is the
- * owner's failed-turn retry scheduled by a status decision of that exact run. */
+/** A dependency can finish while the run still owns the task, before its hold exists.
+ * Match the original execution interval, not an arbitrary old hold on this task. */
+function dependencyWaitedOnRun(runId: SQL | string) {
+  return sql`(${agentWakeupRequests.source} = 'automation' and ${agentWakeupRequests.reason} = 'issue_execution_deferred'
+    and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = ${ISSUE_BLOCKERS_RESOLVED_WAKE_REASON}
+    and ${agentWakeupRequests.payload}->'executionWait' is null and ${agentWakeupRequests.runId} is null
+    and exists (select 1 from heartbeat_runs source
+      where source.company_id = ${agentWakeupRequests.companyId} and source.id = ${canonicalExecutionUuid(sql`${runId}::text`)}
+        and source.native_issue_id::text = ${agentWakeupRequests.payload}->>'issueId'
+        and source.agent_id = ${agentWakeupRequests.agentId} and source.runtime_mode = 'native'
+        and source.status in ('failed', 'cancelled', 'interrupted', 'timed_out')
+        and ${agentWakeupRequests.requestedAt} between source.created_at and source.finished_at
+        and coalesce(source.error_code, '') not in ('operator_interrupted', 'agent_paused')
+        and not (coalesce(source.result_json, '{}'::jsonb) ?| array['personStop', 'cancellation', 'startupCancellation',
+          'nativeCancellation', 'executionCancellation', 'cancelledByActorType', 'cancelledByUserId', 'operatorInterrupted'])
+        and not exists (select 1 from person_stop_receipts stop where stop.run_id = source.id)))`;
+}
+
+/** The wait names the hold, the dependency waited behind its run, or a status decision of that run scheduled the retry. */
 export function waitedOnSettledHoldSql(holdId: SQL | string, runId: SQL | string) {
   return sql`(${agentWakeupRequests.payload}->'executionWait'->>'recoveryActionId' = ${holdId}::text
+    or ${dependencyWaitedOnRun(runId)}
     or (${agentWakeupRequests.payload}->'executionWait' is null
       and ${agentWakeupRequests.requestedByActorId} like 'native-status-wake-dispatch:%'
       and exists (select 1 from status_decisions retry_decision
