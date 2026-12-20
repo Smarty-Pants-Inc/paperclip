@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueComments, issues, nativeRunResults, type Db } from "@paperclipai/db";
 import { parseObject } from "../../adapters/utils.js";
 import { isUuidLike } from "@paperclipai/shared";
@@ -16,6 +16,8 @@ import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
+import { findHeartbeatRunCompletionComment, resolveHeartbeatRunResponse } from "../heartbeat-run-summary.js";
+import { readBoundBoardFinal } from "./native-board-response-wait.js";
 import { deferredWorkIntentWait } from "../work-intent-outbox.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
 
@@ -177,9 +179,29 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
   return !boundary || boundary.createdAt > at;
 }
 
+/** The controller cancelling a run may release it before its owner records presentation.
+ * Under the run lock, ask the same resolver whether the stopped turn's final is already
+ * on the task. Never publish a reply or a presentation decision from the handback. */
+async function presentationAtStop(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const recorded = sql`stopped.result_json->'presentationDecision'`;
+  const turnId = parseObject(parseObject(run.resultJson?.personStop).interrupt).turnId;
+  if (run.resultJson?.presentationDecision || !run.nativeSessionId || typeof turnId !== "string") return recorded;
+  const { companyId, agentId, id: runId } = run;
+  const finalAgentMessage = await readBoundBoardFinal(tx, { companyId, agentId, issueId, runId }, run.nativeSessionId, turnId);
+  if (!finalAgentMessage?.sourceEventId) return recorded;
+  const runComments = await tx.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
+    clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+    eq(issueComments.issueId, issueId), eq(issueComments.createdByRunId, runId))).orderBy(desc(issueComments.createdAt), desc(issueComments.id));
+  const existingComment = findHeartbeatRunCompletionComment(runComments, run.resultJson, finalAgentMessage.replyKey);
+  const { decision } = resolveHeartbeatRunResponse({ nativeFinalAnswer: true, resultJson: run.resultJson,
+    existingComment, runComments, finalAgentMessage });
+  return decision.chosenSource === "existing_issue_comment" && decision.sourceEventId === finalAgentMessage.sourceEventId
+    ? sql`${JSON.stringify(decision)}::jsonb` : recorded;
+}
+
 /** Follow the resolver's exact final, not the Stop (a local Stop has no turn id).
  * An acknowledgement alone does not show the provider read the input before posting. */
-function reusedFinalCoversInput() {
+function reusedFinalCoversInput(presentation: SQL) {
   const id = sql`${issueComments.id}::text`;
   const opening = sql`stopped.context_snapshot->>'wakeCommentId' = ${id}`;
   const ack = sql`stopped.result_json->'queuedSteeringAcknowledgements'->(${id})`;
@@ -188,7 +210,7 @@ function reusedFinalCoversInput() {
     from heartbeat_run_events e where e.company_id = stopped.company_id and e.run_id = stopped.id
       and e.agent_id = stopped.agent_id and e.event_type = 'item.completed'
       and e.payload#>>'{prpEvent,payload,kind}' = 'agentMessage' and e.payload#>>'{prpEvent,payload,channel}' = 'final'
-      and e.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}'
+      and e.source_event_id = ${presentation}->>'sourceEventId'
       and e.payload#>>'{prpEvent,sourceEventId}' = e.source_event_id
       and coalesce(e.payload#>>'{prpEvent,itemId}', '') not like '%:stopped'
       and btrim(e.payload#>>'{prpEvent,payload,text}') !~ 'Stopped[.]$'
@@ -208,7 +230,8 @@ function reusedFinalCoversInput() {
 
 /** A cancellation can follow publication. The opening's own published answer, or a final
  * attributed to a steer, still counts. A Stop marker and a progress note do not. */
-function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+async function unansweredAtStop(tx: Db, run: typeof heartbeatRuns.$inferSelect, issueId: string) {
+  const presentation = await presentationAtStop(tx, run, issueId);
   const id = sql`${issueComments.id}::text`;
   const cutoffs = effectivePersonStopPresses(run).filter(press => press.userId).map(press => ({
     user_id: press.userId, pressed_at: Number.isFinite(Date.parse(press.pressedAt)) ? press.pressedAt : null,
@@ -221,7 +244,7 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
     and not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
     and (${covered} or exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
         and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
-        and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}' and reply.author_type = 'agent'
+        and reply.id::text = ${presentation}->>'commentId' and reply.author_type = 'agent'
         -- Explicit reply receipts have already retired exactly the ids they named below.
         -- Reusing that comment cannot also credit a different opening.
         and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'continuousReplies') = 'object'
@@ -232,8 +255,8 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
           then stopped.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
           where receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = reply.id::text)
         and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'
-        and case stopped.result_json#>>'{presentationDecision,chosenSource}'
-          when 'existing_issue_comment' then ${reusedFinalCoversInput()}
+        and case ${presentation}->>'chosenSource'
+          when 'existing_issue_comment' then ${reusedFinalCoversInput(presentation)}
           when 'final_agent_message' then stopped.context_snapshot->>'wakeCommentId' = ${id}
             and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
               and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
@@ -376,7 +399,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
       stopper ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(), isNull(issueComments.sourceTrust),
         issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
-        unansweredAtStop(row.run, issue.id)) : eq(issueComments.authorUserId, person!),
+        await unansweredAtStop(tx as unknown as Db, row.run, issue.id)) : eq(issueComments.authorUserId, person!),
       eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
       isNull(issueComments.createdByRunId), isNull(issueComments.deletedAt), isNull(issueComments.conversationSessionGeneration),
       sql`btrim(${issueComments.body}) <> '/new'`, currentConversationCommentCondition(),
