@@ -25,7 +25,7 @@ import { registerProviderLimitResumeWork, type PrepareChatRetry } from "./native
 import { reconcileTaskChatRetryReceipts } from "./task-retry.js";
 import { registerIssueRecoveryWork } from "./recovery/work.js";
 import { repairLostNativeReviews } from "./recovery/pending-native-review-recovery.js";
-import { registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
+import { registerQueuedRunDispatchWork, registerRunDispatchWork } from "./heartbeat/dispatch-work.js";
 import { processRunDispatch } from "./heartbeat/process-run-dispatch.js";
 import { listUndispatchedQueuedRuns } from "./queued-run-dispatch-liveness.js";
 import { NATIVE_RETAINED_OWNER_WAIT, NATIVE_WARM_OWNER_HANDOVER_UNANSWERED, NativeWarmOwnerHandoverTimeoutError, unansweredWarmOwnerHandoverSeconds } from "./native-runtime/native-controller-recovery.js";
@@ -5392,6 +5392,22 @@ export function heartbeatService(
     return (await agentInvocationStopBlocker(agentIds, reason, options)) === null;
   }
 
+  const dispatchOwner: Parameters<typeof registerRunDispatchWork>[1] = {
+    promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
+    nextScheduledRetryAt,
+    resumeQueuedRunsAfterDrain,
+    localDispatch,
+    resolveQueuedRunAgent: localDispatch ? async (companyId, runId) => {
+      const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+      return run?.agentId;
+    } : undefined,
+    listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
+      { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
+    schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
+  };
+  const dispatchAllowed = (canRun: () => boolean) => () => canRun() && readTaskDrain(new Date()) === null;
+
   return {
     recoverLegacyAccountingReceipt,
     stopInvocationsForAgents,
@@ -5687,21 +5703,11 @@ export function heartbeatService(
         },
         schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
       }, () => canRun() && readTaskDrain(new Date()) === null, options),
-    registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean) =>
-      registerRunDispatchWork(coordinator, {
-        promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
-        nextScheduledRetryAt,
-        resumeQueuedRunsAfterDrain,
-        localDispatch,
-        resolveQueuedRunAgent: localDispatch ? async (companyId, runId) => {
-          const [run] = await db.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
-            .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
-          return run?.agentId;
-        } : undefined,
-        listUndispatchedQueuedRuns: async scope => listUndispatchedQueuedRuns(db,
-          { ...scope, createdAfter: await getWorktreeExecutionCutoff() }),
-        schedulingSuppressed: async () => (await getSchedulingSuppression(true)).suppressed,
-      }, () => canRun() && readTaskDrain(new Date()) === null),
+    registerQueuedRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean) =>
+      registerQueuedRunDispatchWork(coordinator, dispatchOwner, dispatchAllowed(canRun)),
+    registerRunDispatchWork: (coordinator: Parameters<typeof registerRunDispatchWork>[0], canRun: () => boolean,
+      earlyQueue?: ReturnType<typeof registerQueuedRunDispatchWork>) =>
+      registerRunDispatchWork(coordinator, dispatchOwner, dispatchAllowed(canRun), earlyQueue),
     promoteDueScheduledRetries: promoteConfigurationAwareScheduledRetries,
     retryScheduledRetryNow,
 
