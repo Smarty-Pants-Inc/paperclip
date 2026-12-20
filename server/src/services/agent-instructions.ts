@@ -919,7 +919,9 @@ export function agentInstructionsService(db?: Db) {
       await fs.writeFile(absolutePath, content, "utf8");
     }
     if (!normalizedEntries.some(([relativePath]) => relativePath === entryFile)) {
-      await fs.writeFile(resolvePathWithinRoot(rootPath, entryFile), "", "utf8");
+      const absoluteEntryPath = resolvePathWithinRoot(rootPath, entryFile);
+      await fs.mkdir(path.dirname(absoluteEntryPath), { recursive: true });
+      await fs.writeFile(absoluteEntryPath, "", "utf8");
     }
 
     const adapterConfig = applyBundleConfig(asRecord(agent.adapterConfig), {
