@@ -2043,7 +2043,10 @@ describePostgres("heartbeat recovery module ownership", () => {
     };
     try {
       await createHeartbeatRecovery(db, deps).sweepPendingCleanupLeases({ backoffMs: 5 * 60_000 });
-      expect(retriedIds[0]).toBe(freshId);
+      // The sweep runs independent teardowns concurrently, so assert what the
+      // case means: the fresh lease is retried once and no foreign lease is touched.
+      expect(retriedIds.filter((id) => id === freshId)).toEqual([freshId]);
+      expect(retriedIds.filter((id) => id !== freshId && !cappedIds.includes(id))).toEqual([]);
       const [freshRow] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, freshId));
       expect(freshRow?.status).toBe("expired");
       expect(freshRow?.cleanupStatus).toBe("success");
