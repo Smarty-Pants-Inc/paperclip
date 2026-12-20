@@ -68,7 +68,7 @@ type OwnershipOptions = {
   discordGatewayOwnerships: Map<string, DiscordGatewayOwnership>;
   discordGatewayStopTasks: Set<Promise<void>>;
   isShuttingDown: () => boolean;
-  isRuntimeInitializing: (endpointId: string, context: RuntimeContext) => boolean;
+  isRuntimeInitializing: (endpointId: string, context: InboundRuntimeContext) => boolean;
   onStopped?: (endpointId: string) => void;
   readonly discordGatewayLeaseTtlMs?: number;
   readonly discordGatewayLeaseRenewalIntervalMs?: number;
@@ -176,7 +176,7 @@ export function createChatReceiverOwnership(db: Db, options: OwnershipOptions) {
     return attempt;
   }
 
-  function localRuntimeIsCurrent(endpointId: string, context: RuntimeContext): boolean {
+  function localRuntimeIsCurrent(endpointId: string, context: InboundRuntimeContext): boolean {
     return runtime.get(endpointId) === context.endpointRuntime ||
       options.isRuntimeInitializing(endpointId, context);
   }

@@ -1187,6 +1187,7 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
       const initialization: {
         context: RuntimeContext;
         discordGatewayOwned: boolean;
+        endpointRuntime?: ChatEndpointRuntime;
         promise: Promise<ChatEndpointRuntime>;
         version: string;
       } = {
