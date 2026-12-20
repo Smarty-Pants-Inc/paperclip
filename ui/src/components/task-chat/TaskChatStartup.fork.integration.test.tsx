@@ -8,6 +8,7 @@ import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { queryKeys } from "@/lib/queryKeys";
 import { answeredAskUserQuestionsInteraction as answered } from "@/fixtures/issueThreadInteractionFixtures";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { CoordinatorRelativeTime, useCoordinatorRelativeClock } from "../coordinator/CoordinatorRelativeTime";
 import { TaskChatMessageBody } from "./TaskChatBubble";
 import { useTakeoverScrollScrub } from "./useTakeoverScrollScrub";
 
@@ -69,6 +70,40 @@ it("does not recheck plan metadata on unrelated cache events after a confirmed a
     act(() => root.unmount());
     client.clear();
     host.remove();
+  }
+});
+
+it("formats each unchanged timestamp once but follows new values and the shared clock", () => {
+  vi.useFakeTimers();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const recent = new Date(Date.now() - 31_000).toISOString();
+  const older = new Date(Date.now() - 120_000).toISOString();
+  // Start the clock before counting so its initial time sync isn't a parent update.
+  function Clock() {
+    useCoordinatorRelativeClock();
+    return null;
+  }
+  function Thread({ count, first = recent }: { count: number; first?: string }) {
+    return <><Clock />{Array.from({ length: count }, (_, index) =>
+      <CoordinatorRelativeTime key={index} value={index === 0 ? first : recent} />)}</>;
+  }
+  try {
+    act(() => root.render(<Thread count={0} />));
+    const formats = vi.spyOn(Date.prototype, "toLocaleString");
+    for (let turn = 0; turn < 4; turn++) act(() => root.render(<Thread count={52} />));
+    expect(formats).toHaveBeenCalledTimes(52);
+    act(() => root.render(<Thread count={52} first={older} />));
+    expect(host.firstElementChild?.textContent).toBe("2m ago");
+    expect(formats).toHaveBeenCalledTimes(53);
+    expect(host.lastElementChild?.textContent).toBe("Just now");
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(host.lastElementChild?.textContent).toBe("1m ago");
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
   }
 });
 
