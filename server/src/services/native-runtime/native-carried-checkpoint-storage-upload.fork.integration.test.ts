@@ -1,12 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
-import { expect, it, vi } from "vitest";
+import { eq } from "drizzle-orm";
+import { expect, it } from "vitest";
 import {
-  agents,
   authUsers,
-  companies,
   companyMemberships,
   completionContracts,
   environmentLeases,
@@ -16,7 +14,6 @@ import {
   issueRecoveryActions,
   issues,
   nativeRunFinalizations,
-  type Db,
 } from "@paperclipai/db";
 import { canonicalNativeRuntimeContextDigest } from "../../vendor/paperclip-runner/index.js";
 import { attentionService } from "../attention.js";
@@ -32,13 +29,13 @@ import { executePaperclipNativeSession } from "./native-session-executor.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
-const SANDBOX_STORAGE_UPLOAD_ERROR = "Boat signed upload failed: HTTP 403";
+const SANDBOX_STORAGE_UPLOAD_ERROR = "Boat signed upload failed: the transfer was refused";
 
 describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure (fork)", () => {
   const fixture = nativeRestartFixture();
   const { seedRun } = fixture;
 
-  async function seedContinuation(label: string) {
+  async function seedContinuation(label: string, failure = SANDBOX_STORAGE_UPLOAD_ERROR) {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const seeded = await seedRun(label);
     const { db, issueId, runId } = seeded;
@@ -150,9 +147,8 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
         execute: async () => ({ exitCode: 0, stdout: "", stderr: "", timedOut: false, pid: null, startedAt: new Date() }),
       },
     };
-    const attempt = async (leaseOwner?: string) => {
-      const openSession = vi.fn(async () => { throw new Error("replacement provider session must not be opened"); });
-      const error = new Error(SANDBOX_STORAGE_UPLOAD_ERROR);
+    const attempt = async (leaseOwner?: string, message = failure) => {
+      let opens = 0;
       await expect(executePaperclipNativeSession({
         db,
         execution,
@@ -161,11 +157,11 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
         leaseOwner,
         runnerExecutionTarget: target as never,
         backend: {
-          descriptor: async () => { throw error; },
-          openSession,
+          descriptor: async () => { throw new Error(message); },
+          openSession: async () => { opens++; throw new Error("replacement provider session must not be opened"); },
         } as never,
-      })).rejects.toThrow(SANDBOX_STORAGE_UPLOAD_ERROR);
-      expect(openSession).not.toHaveBeenCalled();
+      })).rejects.toThrow(message);
+      expect(opens).toBe(0);
     };
     const finalization = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
     const actions = async () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
@@ -203,7 +199,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
       onError: error => { throw error; },
     });
     expect(claims).toMatchObject([{ runId: f.runId, attempt: 1 }]);
-    await f.attempt(claims[0]!.leaseOwner);
+    await f.attempt(claims[0]!.leaseOwner, "Boat signed upload failed");
     const second = await f.finalization();
     expect(second).toMatchObject({
       phase: "retryable_failure",
@@ -226,7 +222,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
       onError: error => { throw error; },
     });
     expect(claims).toMatchObject([{ runId: f.runId, attempt: 2 }]);
-    await f.attempt(claims[0]!.leaseOwner);
+    await f.attempt(claims[0]!.leaseOwner, "Boat signed upload failed: deadline reached");
     const final = await f.finalization();
     expect(final).toMatchObject({
       phase: "terminal_failure",
@@ -255,6 +251,18 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
     const cards = (await attentionService(f.db).list(f.companyId, { userId, view: "company" })).items
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === f.issueId);
     expect(cards).toMatchObject([{ subject: { id: card!.id } }]);
+  }, 120_000);
+
+  it.each([
+    ["Unrelated signed upload failed", "native_session_interrupted"],
+    ["native_event_replay_conflict: Boat signed upload failed", "native_event_replay_conflict"],
+  ])("does not authorize a retry from incidental upload text: %s", async (message, failureCode) => {
+    const f = await seedContinuation(`STORAGE-${failureCode}`, message);
+    await f.attempt();
+    expect(await f.finalization()).toMatchObject({
+      phase: "terminal_failure", failureCode, nextAttemptAt: null,
+      failureDetail: { recoveryMode: "ambiguous_state" },
+    });
   }, 120_000);
 
   it("keeps the same failure after a provider event of this run in ambiguous_state", async () => {
