@@ -11,6 +11,7 @@ import {
   personStopReceipts,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { createStorageService } from "../storage/service.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -178,10 +179,8 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     const thread = (await board(f).get(`/api/issues/${f.issueId}/comments`).expect(200)).body as (typeof issueComments.$inferSelect)[];
     for (const id of ids) {
       const parked = receipts.filter(w => w.status === "deferred_issue_execution" && !w.runId && queuedCommentIdsFromWakePayload(w.payload).includes(id));
-      const owners = turns.filter(t => (t.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(id)
-        || (t.contextSnapshot?.paperclipWake as { comments?: { id: string }[] })?.comments?.some(c => c.id === id)
-        || (t.status === "queued" && receipts.some(w => w.runId === t.id && w.status === "coalesced"
-          && queuedCommentIdsFromWakePayload(w.payload).includes(id))));
+      const owners = turns.filter(t => t.status === "queued" && ((t.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(id)
+        || receipts.some(w => w.runId === t.id && w.status === "coalesced" && queuedCommentIdsFromWakePayload(w.payload).includes(id))));
       expect(parked.length + owners.length).toBe(1);
       expect(delivered.has(id)).toBe(false);
       const original = thread.find(c => c.id === id)!;
@@ -318,6 +317,81 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
       }
     } finally { resetProcessRunAdmissionForTests(); }
   });
+
+  it.each(["message", "Retry", "file evidence then Continue", "person only"])(
+    "Stop before the first turn preserves each other author's input once: %s", async route => {
+      const files = route === "Retry" || route === "file evidence then Continue";
+      const f = await fixture(files ? "retained files" : "child diagnostic");
+      const path = `/api/issues/${f.issueId}`, api = board(f);
+      if (route !== "file evidence then Continue") await h.db.update(agents).set({ adapterType: "paperclip_runner" }).where(eq(agents.id, f.agentId));
+      if (!files) await h.db.update(heartbeatRuns).set({ processPid: 999999999 }).where(eq(heartbeatRuns.id, f.runId));
+      if (route === "Retry") {
+        const latest = (await f.runs()).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())[0]!;
+        await h.db.update(heartbeatRuns).set({ retryOfRunId: f.runId, resultJson: {
+          stopReason: "execution_reconciliation_required", timeoutSource: "stale_queued_run_gate",
+          executionWait: { issueId: f.issueId, recoveryActionId: f.actionId },
+        } }).where(eq(heartbeatRuns.id, latest.id));
+      }
+      await f.submit();
+      if (route === "message") await f.peer();
+      if (route === "file evidence then Continue") await f.intent();
+      await f.approve();
+      await f.sweep();
+      const peer = (await f.wakes()).find(w => w.payload?.commentId === f.commentId);
+      if (route !== "person only") expect(peer).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      closeProcessRunAdmission();
+      try {
+        let dependency: string | undefined;
+        if (route === "file evidence then Continue") {
+          await api.post(`${path}/recovery-actions/resolve`).send({ actionId: f.actionId, outcome: "restored",
+            sourceIssueStatus: "in_progress", executionReconciliation: { runId: f.runId, providerStopped: true,
+              actionOutcome: "not_performed", outcomeEvidence: "No external writes were submitted.",
+              workspaceRepairEvidence: "Copied the retained files and checked the staged changes." } }).expect(200);
+          expect((await f.readAction()).evidence.continuationDelivery).toBe("not_requested");
+          await api.patch(path).send({ status: "blocked", unblockDescriptor: { owner: "board", action: "Wait for approval" } }).expect(200);
+          dependency = await h.insertIssue({ companyId: f.companyId, identifier: "RPL-8", title: "Check", status: "todo" });
+          await h.db.insert(issueRelations).values({ companyId: f.companyId, issueId: dependency, relatedIssueId: f.issueId, type: "blocks" });
+        }
+        let own: string | undefined;
+        if (route === "Retry") {
+          const task = (await api.get(path).expect(200)).body;
+          await api.post(`${path}/retry`).send({ observedRunId: task.interruption.observedRunId, idempotencyKey: randomUUID() }).expect(202);
+        } else {
+          own = (await api.post(`${path}/comments`).send({ body: "Only if approved." }).expect(201)).body.id;
+          await waitForReal(async () => expect((await f.wakes()).some(w => w.payload?.commentId === own)).toBe(true));
+        }
+        if (dependency) {
+          await h.db.update(issues).set({ status: "done" }).where(eq(issues.id, dependency));
+          await api.patch(path).send({ status: "todo" }).expect(200);
+        }
+        const turns = async () => (await f.runs()).filter(r => r.status === "queued");
+        await waitForReal(async () => expect(await turns()).toHaveLength(1));
+        const [turn] = await turns();
+        if (peer) expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ status: "coalesced", runId: turn!.id });
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => { req.actor = { type: "board", source: "local_implicit", userId: f.userId }; next(); });
+        app.use("/api", agentRoutes(h.db));
+        app.use(errorHandler);
+        await request(app).post(`/api/heartbeat-runs/${turn!.id}/cancel`).send({}).expect(200);
+        await f.sweep(true);
+        await f.sweep();
+        const stopped = (await f.runs()).find(r => r.id === turn!.id)!;
+        expect(stopped.status).toBe("cancelled");
+        expect((stopped.resultJson?.personStop as { returned?: string[] })?.returned ?? []).toEqual(own ? [own] : []);
+        expect(await turns()).toHaveLength(0);
+        if (peer) {
+          expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ runId: null, status: "deferred_issue_execution",
+            requestedByActorType: "agent", requestedByActorId: f.sender });
+          await conserved(f, [f.commentId]);
+          const next = (await api.post(`${path}/comments`).send({ body: "Please continue now." }).expect(201)).body.id;
+          await waitForReal(async () => expect(await turns()).toHaveLength(1));
+          const [fresh] = await turns();
+          expect(fresh!.contextSnapshot?.wakeCommentIds).toEqual([f.commentId, next]);
+          expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ runId: fresh!.id, status: "coalesced" });
+        }
+      } finally { resetProcessRunAdmissionForTests(); }
+    });
 
   // Cross the arrival orders and both sides of the drain. These receipts
   // stay with their own queues; there is no operator turn to adopt them.
