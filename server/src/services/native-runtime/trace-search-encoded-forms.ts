@@ -13,7 +13,7 @@ import { secretOutputForms } from "../agent-identity-redaction.js";
  * MIN_CORE_CHARS characters, so a short core cannot match ordinary text.
  *
  * Percent-encoding has many spellings (encodeURIComponent, form serialization with "+", every byte, either hex case), so
- * the caller reads a field percent-decoded instead of listing spellings: percentDecodedViews.
+ * check decoded views of a field instead of listing individual spellings.
  */
 export const MIN_CORE_CHARS = 8;
 
@@ -51,11 +51,28 @@ export function holdsEncodedValue(text: string, forms: EncodedForms): boolean {
 const PERCENT_RUN = /(?:%[0-9a-fA-F]{2})+/g;
 const decodeRuns = (text: string) => text.replace(PERCENT_RUN, run => Buffer.from(run.replace(/%/g, ""), "hex").toString("utf8"));
 
-/** The field read percent-decoded, as a URL (a "+" kept) and as a form (a "+" read as a space); none if nothing decodes. */
-export function percentDecodedViews(text: string): string[] {
-  const hasRun = /%[0-9a-fA-F]{2}/.test(text);
-  if (!hasRun && !text.includes("+")) return [];
-  const url = hasRun ? decodeRuns(text) : text;
-  const form = decodeRuns(text.replace(/\+/g, " "));
-  return [...new Set([url, form])].filter(view => view !== text);
+const MAX_PERCENT_DEPTH = 4;
+
+/** Check the original and each decoded layer, both as a URL and as a form.
+ * Unfold CR/LF at every layer: a line break can itself be percent-encoded.
+ * Never serve a field that still needs decoding at the depth bound. */
+export function hasUnsafeView(text: string, matches: (view: string) => boolean): boolean {
+  if (!/[\r\n%+]/.test(text)) return matches(text);
+  let layer = new Set([text]);
+  for (let depth = 0; layer.size; depth++) {
+    const next = new Set<string>();
+    for (const value of layer) {
+      const unfolded = value.replace(/[\r\n]/g, "");
+      for (const view of unfolded === value ? [value] : [value, unfolded]) {
+        const form = view.replace(/\+/g, " ");
+        if (matches(view) || (form !== view && matches(form))) return true;
+        if (!/%[0-9a-fA-F]{2}/.test(view)) continue;
+        if (depth === MAX_PERCENT_DEPTH) return true;
+        next.add(decodeRuns(view));
+        if (form !== view) next.add(decodeRuns(form));
+      }
+    }
+    layer = next;
+  }
+  return false;
 }
