@@ -1334,6 +1334,8 @@ export const issueCommentMetadataSchema = z
       direction: z.enum(["inbound", "outbound"]),
       /** Outbound only: where the message stands on this server, kept current by the server. */
       state: z.enum(["not_confirmed", "delivered", "refused", "cancelled", "undelivered"]).optional(),
+      /** Outbound only: the machine code the message ended with (never text from the other server). */
+      reason: z.string().regex(/^[a-z0-9_]{1,64}$/).nullable().optional(),
     }).strict().optional(),
     sourceChannel: z.enum(CHAT_PROVIDERS).optional(),
     kind: z.literal(UNRECOVERED_FILES_NOTICE_KIND).optional(),

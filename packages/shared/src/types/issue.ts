@@ -1364,6 +1364,8 @@ export interface IssueCommentMetadata {
     direction: "inbound" | "outbound";
     /** Outbound only: where the message stands on this server. */
     state?: "not_confirmed" | "delivered" | "refused" | "cancelled" | "undelivered";
+    /** Outbound only: the machine code the message ended with. */
+    reason?: string | null;
   };
   /** Inbound channel attribution; never an authorization input. */
   sourceChannel?: ChatProvider;

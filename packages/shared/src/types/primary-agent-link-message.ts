@@ -31,9 +31,24 @@ export const PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES = {
   needsReissue: "needs_reissue",
   idempotencyConflict: "idempotency_conflict",
   linkRateLimited: "link_rate_limited",
+  messageTooLong: "message_too_long",
+  messageInvalid: "message_invalid",
 } as const;
 export type PrimaryAgentLinkMessageRefusalCode =
   (typeof PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES)[keyof typeof PRIMARY_AGENT_LINK_MESSAGE_REFUSAL_CODES];
+
+/**
+ * What a settlement or an attempt records about the other server's answer: only these codes, never its text. Any
+ * other code it sends is recorded as `peer_code_unrecognized`.
+ */
+export const PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED = "peer_code_unrecognized";
+
+/**
+ * How long, and how many times, a delivered message's wake is asked again when it could not be asked. Then the wake
+ * obligation settles as `wake_expired`, once.
+ */
+export const PRIMARY_AGENT_LINK_WAKE_RETRY_DEADLINE_MS = 24 * 60 * 60 * 1000;
+export const PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS = 12;
 
 /** Messages one half may send or receive in an hour. */
 export const PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR = 120;

@@ -515,6 +515,10 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
         peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now,
         peerRefusal: null, peerRefusalAt: null, updatedAt: now,
       }).where(eq(primaryAgentLinks.id, row.id));
+      // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
+      if (row.peerGeneration !== null && peerGeneration !== row.peerGeneration) {
+        for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
+      }
       await recordPrimaryAgentLinkAudit(tx, {
         companyId: row.companyId, linkId: row.id, event: "peer_confirmed", direction: "outbound",
         userId: row.userId, primaryAgentId: row.primaryAgentId, localGeneration: sentGeneration, peerGeneration, ...SYSTEM_ACTOR,
@@ -606,6 +610,9 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
   if (!evaluation.usable) {
     const refusal = coarseRefusal(evaluation.blocks);
     await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(eq(primaryAgentLinks.id, row.id));
+    if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
+      for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
+    }
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: row.companyId, linkId: row.id, event: "exchange_refused", direction: "inbound", result: "refused",
       reason: evaluation.blocks[0], userId: row.userId, primaryAgentId: row.primaryAgentId,
@@ -617,6 +624,10 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
     peerGeneration: envelope.generation, confirmedGeneration: row.stopGeneration,
     peerConfirmedAt: row.peerConfirmedAt ?? now, peerRefusal: null, peerRefusalAt: null, updatedAt: now,
   }).where(eq(primaryAgentLinks.id, row.id)).returning();
+  // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
+  if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
+    for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
+  }
   await recordPrimaryAgentLinkAudit(tx, {
     companyId: row.companyId, linkId: row.id, event: "peer_confirmed", direction: "inbound",
     userId: row.userId, primaryAgentId: row.primaryAgentId,

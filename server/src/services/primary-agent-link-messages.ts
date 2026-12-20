@@ -20,9 +20,14 @@ import {
   PRIMARY_AGENT_LINK_MESSAGE_WAKE_REASON,
   PRIMARY_AGENT_LINK_MESSAGES_PER_HOUR,
   PRIMARY_AGENT_LINK_ORIGIN_KIND,
+  PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED,
+  PRIMARY_AGENT_LINK_REFUSAL_CODES,
+  PRIMARY_AGENT_LINK_RETRIABLE_EXCHANGE_CODES,
   PRIMARY_AGENT_LINK_RETRY_SCHEDULE_MS,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
   PRIMARY_AGENT_LINK_TERMINAL_EXCHANGE_CODES,
+  PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS,
+  PRIMARY_AGENT_LINK_WAKE_RETRY_DEADLINE_MS,
   agentApiKeyScopeSchema,
   isUuidLike,
   sendPrimaryAgentLinkMessageSchema,
@@ -32,7 +37,7 @@ import {
   type PrimaryAgentLinkMessageState,
   type PrimaryAgentLinkRunningWork,
 } from "@paperclipai/shared";
-import { badRequest, HttpError } from "../errors.js";
+import { HttpError } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { agentRunWritesRevoked } from "../agent-run-cancellation.js";
 import { canActorReadIssuePrivacy, currentPrimaryAgentLinkSender, primaryAgentOwners, type AuthorizationActor } from "./authorization.js";
@@ -295,7 +300,8 @@ function blockedRefusal(evaluation: PrimaryAgentLinkEvaluation) {
 
 type MessageRow = typeof primaryAgentLinkMessages.$inferSelect;
 
-async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow, state: Exclude<PrimaryAgentLinkMessageState, "not_confirmed">, reason: string | null, claimedMessageId?: string | null) {
+async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow, state: Exclude<PrimaryAgentLinkMessageState, "not_confirmed">, rawReason: string | null, claimedMessageId?: string | null) {
+  const reason = settlementReason(rawReason);
   const now = new Date();
   const [settled] = await tx.update(primaryAgentLinkMessages).set({
     state, reason, settledAt: now, nextAttemptAt: null, inFlightAt: null, updatedAt: now,
@@ -304,7 +310,8 @@ async function settleOutbound(tx: Db, row: MessageRow, link: PrimaryAgentLinkRow
   if (row.commentId) {
     // The local copy shows where the message stands.
     await tx.update(issueComments).set({
-      metadata: sql`jsonb_set(${issueComments.metadata}, '{primaryAgentLink,state}', to_jsonb(${state}::text))`,
+      metadata: sql`jsonb_set(jsonb_set(${issueComments.metadata}, '{primaryAgentLink,state}', to_jsonb(${state}::text)),
+        '{primaryAgentLink,reason}', coalesce(to_jsonb(${reason}::text), 'null'::jsonb))`,
     }).where(and(eq(issueComments.id, row.commentId), sql`${issueComments.metadata} ? 'primaryAgentLink'`));
   }
   await recordPrimaryAgentLinkAudit(tx, {
@@ -347,6 +354,23 @@ function retryAt(attempts: number, from: Date) {
 }
 
 const TERMINAL = new Set<string>(PRIMARY_AGENT_LINK_TERMINAL_EXCHANGE_CODES);
+/** The codes a settlement or an attempt may record: the shared exchange codes and this server's own transport codes. */
+const KNOWN_CODES = new Set<string>([
+  ...PRIMARY_AGENT_LINK_TERMINAL_EXCHANGE_CODES, ...PRIMARY_AGENT_LINK_RETRIABLE_EXCHANGE_CODES,
+  ...Object.values(PRIMARY_AGENT_LINK_REFUSAL_CODES), "needs_reissue", "no_public_origin", "server_error", "unreachable",
+]);
+
+/** Only a known code from the other server's answer is kept; anything else (free text, long or multi-line) becomes one fixed code. */
+function peerCode(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  return typeof value === "string" && KNOWN_CODES.has(value) ? value : PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED;
+}
+
+/** A settlement reason is a machine code: this server's own, or a known one from the other server. */
+function settlementReason(value: string | null): string | null {
+  if (value === null) return null;
+  return /^[a-z0-9_]{1,64}$/.test(value) ? value : PRIMARY_AGENT_LINK_PEER_CODE_UNRECOGNIZED;
+}
 
 /**
  * One attempt to hand a waiting message to the other half. It is sent only while its half is usable and the two
@@ -414,7 +438,7 @@ async function attemptDelivery(db: Db, rowId: string, options: { helloFirst?: bo
     }
     answer = { status: 0, json: { code } };
   }
-  const code = typeof answer.json.code === "string" ? answer.json.code : null;
+  const code = peerCode(answer.json.code);
   const delivered = answer.status === 200 && answer.json.result === "delivered";
   const claimed = typeof answer.json.messageId === "string" && isUuidLike(answer.json.messageId) ? answer.json.messageId : null;
   const settled = await db.transaction(async (rawTx) => {
@@ -472,8 +496,15 @@ export async function sendPrimaryAgentLinkMessage(
   value: unknown,
   options: { authorizeNative?: (tx: Db) => Promise<unknown> } = {},
 ): Promise<{ receipt: PrimaryAgentLinkMessageReceipt; created: boolean }> {
+  // Refused before anything is written or sent, and the answer never repeats the text.
+  const rawBody = value && typeof value === "object" ? (value as { body?: unknown }).body : undefined;
+  if (typeof rawBody === "string" && rawBody.trim().length > PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS) {
+    throw refuse(413, CODES.messageTooLong, `A message holds at most ${PRIMARY_AGENT_LINK_MESSAGE_MAX_CHARS} characters.`);
+  }
   const parsed = sendPrimaryAgentLinkMessageSchema.safeParse(value);
-  if (!parsed.success) throw badRequest("A message needs body and idempotencyKey (and optionally inReplyToMessageId)", parsed.error.issues);
+  if (!parsed.success) {
+    throw refuse(400, CODES.messageInvalid, "A message needs body and idempotencyKey only (and optionally inReplyToMessageId).");
+  }
   const input = parsed.data;
   const scope = standardScope(actor);
   if (!isUuidLike(linkId)) throw refuse(404, "not_found", "Link not found.");
@@ -591,6 +622,23 @@ export async function listPrimaryAgentLinksForAgent(db: Db, actor: PrimaryAgentL
 async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
   const wakeup = wakeups.get(db);
   if (row.direction !== "inbound" || row.wakeState !== "pending" || !row.wakeRequestId) return true;
+  if (Date.now() - row.createdAt.getTime() >= PRIMARY_AGENT_LINK_WAKE_RETRY_DEADLINE_MS || row.attempts >= PRIMARY_AGENT_LINK_WAKE_MAX_ATTEMPTS) {
+    // The wake could not be asked for its whole lifetime: it settles once, and is never asked again.
+    await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const [expired] = await tx.update(primaryAgentLinkMessages).set({ wakeState: "skipped", reason: "wake_expired", updatedAt: new Date() })
+        .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending"))).returning();
+      if (!expired) return;
+      const [link] = await tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId));
+      await recordPrimaryAgentLinkAudit(tx, {
+        companyId: row.companyId, linkId: row.linkId, event: "message_attempt", direction: "inbound",
+        userId: link?.userId ?? null, primaryAgentId: link?.primaryAgentId ?? null, messageId: row.messageId,
+        inReplyToMessageId: row.inReplyToMessageId, wakeRequestId: row.wakeRequestId, result: "wake_expired", reason: "wake_expired",
+        localGeneration: row.localGeneration, peerGeneration: row.peerGeneration, ...SYSTEM_ACTOR,
+      });
+    });
+    return true;
+  }
   if (!wakeup) return false;
   const [link] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.linkId));
   const [comment] = row.commentId ? await db.select({ issueId: issueComments.issueId }).from(issueComments).where(eq(issueComments.id, row.commentId)) : [];
@@ -616,7 +664,11 @@ async function requestWake(db: Db, row: MessageRow): Promise<boolean> {
     logger.warn({ linkId: row.linkId, messageId: row.messageId, err: error instanceof Error ? error.name : "Error" }, "primary agent link wake not yet asked");
   }
   const [receipt] = await db.select({ status: agentWakeupRequests.status }).from(agentWakeupRequests).where(eq(agentWakeupRequests.id, row.wakeRequestId));
-  if (!receipt) return false;
+  if (!receipt) {
+    await db.update(primaryAgentLinkMessages).set({ attempts: sql`${primaryAgentLinkMessages.attempts} + 1`, updatedAt: new Date() })
+      .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending")));
+    return false;
+  }
   await db.update(primaryAgentLinkMessages).set({ wakeState: receipt.status === "skipped" ? "skipped" : "requested", updatedAt: new Date() })
     .where(and(eq(primaryAgentLinkMessages.id, row.id), eq(primaryAgentLinkMessages.wakeState, "pending")));
   return true;
