@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
-import { resolveAgentAppearance, type CharacterState } from "@paperclipai/shared";
+import { resolveAgentAppearance, shownCharacterVersion, type CharacterState } from "@paperclipai/shared";
 import { parseCssTimeMs } from "@/components/task-chat/motion-tokens";
 import { cn } from "@/lib/utils";
 import { characterSlot, orgChartCharacterSlots } from "@/lib/agent-character-slot";
@@ -16,7 +16,7 @@ function loadCharacterModules() {
 }
 // A set other than cap-v1 draws with the pack's live module (the fork's stub has none, so its still shows).
 let packModules: Promise<[typeof import("@/lib/character-pack").runtime, typeof import("@/lib/character-pack").library]> | undefined;
-const loadModules = (version: string): NonNullable<typeof packModules> => version === "cap-v1" ? loadCharacterModules()
+const loadModules = (version: string): NonNullable<typeof packModules> => shownCharacterVersion(version) === "cap-v1" ? loadCharacterModules()
   : packModules ??= import("@/lib/character-pack").then(pack => Promise.all([pack.runtime, pack.library])).catch(error => { packModules = undefined; throw error; });
 export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   state?: CharacterState;
