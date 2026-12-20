@@ -8,6 +8,7 @@ import { createSshCommandManagedRuntimeRunner } from "@paperclipai/adapter-utils
 import type { RemoteWorkspaceSource } from "@paperclipai/shared";
 import { JsonRpcCallError, PLUGIN_RPC_ERROR_CODES } from "@paperclipai/plugin-sdk";
 import { findTransientEnvironmentRpcUnavailableError } from "./environment-provider-unavailable-error.js";
+import { isSandboxProviderDiskFullError } from "./native-runtime/native-sandbox-disk-full.js";
 import { findPluginWorkerUnavailableError, PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
 import { captureRemoteWorkspaceDirectory, remoteWorkspaceArchiveError, remoteWorkspaceArchiveScript, remoteWorkspaceCaptureFailureMessage, remoteWorkspaceFailureDetail, remoteWorkspaceGitSettingRefusal } from "./remote-workspace-snapshot-archive.js";
 import { readWorkspaceInventory, readonlyWorkspaceInventoryScript } from "./remote-workspace-readonly-inventory.js";
@@ -193,7 +194,7 @@ export function pendingRepositoryCause(error: unknown): Error | undefined {
       message: "Environment provider temporarily unavailable", data: { httpStatus: status } });
   }
   const reason = isRemoteWorkspaceGitAuthFailedError(error) ? "git=auth_failed"
-    : isRemoteWorkspaceSandboxDiskFullError(error) ? "disk=full"
+    : isRemoteWorkspaceSandboxDiskFullError(error) || isSandboxProviderDiskFullError(error) ? "disk=full"
     : isRemoteWorkspaceGitNetworkFailedError(error) ? "git=network" : null;
   return reason ? new RemoteWorkspaceOperationError(`remote_workspace_repository_failed: stage=acquire ${reason}`) : undefined;
 }
