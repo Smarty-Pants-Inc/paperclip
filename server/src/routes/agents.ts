@@ -2794,14 +2794,23 @@ export function agentRoutes(
     agent: { role: string; adapterType: string; adapterConfig?: unknown },
     input?: { files: Record<string, string>; entryFile?: string },
   ): Promise<{ files: Record<string, string>; entryFile?: string } | undefined> {
-    if (!company.instructionsPrefix?.trim() || !adapterSupportsInstructionsBundle(agent.adapterType)) return input;
+    // Each file the managed bundle will write is checked here, before the agent
+    // row exists: a file the write would refuse after the hire fails the hire.
+    const checked = (bundle?: { files: Record<string, string>; entryFile?: string }) => {
+      for (const [relativePath, content] of Object.entries(bundle?.files ?? {})) {
+        instructionPath(relativePath);
+        instructionBytes(content);
+      }
+      return bundle;
+    };
+    if (!adapterSupportsInstructionsBundle(agent.adapterType)) return input;
     if (hasExplicitInstructionsBundle(asRecord(agent.adapterConfig) ?? {})) return input;
+    if (!company.instructionsPrefix?.trim()) return checked(input);
     const entryFile = input?.entryFile ?? "AGENTS.md";
     const files = input?.files
       ?? await loadDefaultAgentInstructionsBundle(resolveDefaultAgentInstructionsBundleRole(agent.role));
     const entry = withCompanyInstructionsPrefix(files[entryFile] ?? "", company.instructionsPrefix);
-    instructionBytes(entry);
-    return { files: { ...files, [entryFile]: entry }, entryFile };
+    return checked({ files: { ...files, [entryFile]: entry }, entryFile });
   }
 
   async function materializeDefaultInstructionsBundleForNewAgent<T extends {
