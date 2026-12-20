@@ -137,6 +137,7 @@ import {
   createCompanySchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   companyArtifactsQuerySchema,
   companyArtifactsResponseSchema,
   // Decisions
@@ -2432,6 +2433,19 @@ registry.registerPath({
     body: jsonBody(updateCompanyBrandingSchema),
   },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agents-cross-company",
+  tags: ["companies"],
+  summary: "Turn on or off messages between each person's primary agents in this company and in their other companies",
+  description: "On by default. Only a signed-in person who is an active owner of the company, or an instance admin, may change it. Agents, API keys and other members are refused with 403, and the general company update does not change it. Returns the company.",
+  request: {
+    params: z.object({ companyId: z.string() }),
+    body: jsonBody(updateCompanyPrimaryAgentsCrossCompanySchema),
+  },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 registry.registerPath({

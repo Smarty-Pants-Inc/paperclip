@@ -87,11 +87,13 @@ export {
   interactionResolverGovernanceSchema,
   updateCompanySchema,
   updateCompanyBrandingSchema,
+  updateCompanyPrimaryAgentsCrossCompanySchema,
   emergencyStopCompanySchema,
   emergencyResumeCompanySchema,
   type CreateCompany,
   type UpdateCompany,
   type UpdateCompanyBranding,
+  type UpdateCompanyPrimaryAgentsCrossCompany,
   type EmergencyStopCompany,
   type EmergencyResumeCompany,
 } from "./company.js";
