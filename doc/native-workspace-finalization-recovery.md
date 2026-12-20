@@ -61,8 +61,9 @@ detached stderr trimmer can outlive Runner by 15 seconds. After the upload it
 does not wait. Only a
 verified writer can publish under the finalizer lock; publication checks the
 same owner, source, lease and workspace generation before waking waiters. A
-later pass never publishes an upload from an earlier stopped save that did
-not publish; it records the repair instead.
+stopped save runs once. If an earlier attempt did not publish, a later pass
+reuses neither its capture nor its upload, which can predate later writes; it
+records the repair instead.
 
 If the host cannot be checked completely, any other process of those accounts
 is alive, capture fails, or the conversation seal is unverified, the next

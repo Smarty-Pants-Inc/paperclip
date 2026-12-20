@@ -944,6 +944,9 @@ export async function saveRemoteWorkspace(input: {
     if (previous) {
       if (previous.issueId !== issueId) throw new Error("remote_workspace_run_binding_changed");
       if (object(previous.metadata?.retiredSave).schema === RETIRED_SAVE_SCHEMA) throw new Error("remote_workspace_snapshot_retired");
+      // A stopped writer's save runs once per boundary. An earlier one that did not publish was rejected or
+      // abandoned, and its capture or upload can predate later writes: never reuse it.
+      if (input.stoppedWriter && previous.status !== "succeeded") throw new Error("remote_workspace_stopped_save_unpublished");
       const work = readSaveWork(previous.metadata);
       // A retry of a failed save reopens that boundary's operation.
       const reopened = previous.status === "failed" ? { status: "running", finishedAt: null, exitCode: null } : {};
@@ -1020,9 +1023,6 @@ export async function saveRemoteWorkspace(input: {
           savedAt: completed.finishedAt.toISOString(), unchanged: true as const };
       }
     }
-    // A stopped writer's upload is trusted only within the save that checked the files on both sides of it.
-    // An earlier save that uploaded but did not publish was rejected or abandoned: never publish it later.
-    if (input.stoppedWriter && snapshot.status === "uploaded") throw new Error("remote_workspace_stopped_upload_unpublished");
     const existingUpload = snapshot.status === "uploaded" ? await getWorkspaceSnapshot(input.db, { companyId: input.workspace.companyId,
       workspaceId: input.workspace.id, snapshotId: snapshot.id }) : null;
     if (existingUpload) timing.reusedUpload = true;

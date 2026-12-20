@@ -273,7 +273,7 @@ export async function settleStoppedSshWorkspace(db: Db, selected: Pick<Run, "com
       // Never copy command output, connection parameters or host errors into the task.
       const known: Record<string, string> = { ssh_runner_not_stopped: "ssh_runner_not_stopped",
         ssh_writer_not_stopped: "ssh_writer_not_stopped", ssh_workspace_binding_changed: "ssh_workspace_binding_changed",
-        remote_workspace_stopped_upload_unpublished: "upload_unpublished" };
+        remote_workspace_stopped_save_unpublished: "earlier_save_unpublished" };
       const reason = error instanceof Error && Object.hasOwn(known, error.message) ? known[error.message]! : "capture_unverified";
       await recordRepair(db, source, reason);
     }
