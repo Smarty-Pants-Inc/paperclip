@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import {
   companies,
   companyMemberships,
@@ -27,7 +27,7 @@ import { notFound, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
+import { setPrimaryAgentLinkSettingsAfterCommitHook, setPrimaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 import {
   PrimaryAgentLinkTrustError,
   evictPrimaryAgentLinkKeySetCache,
@@ -143,6 +143,11 @@ async function advanceGenerations(tx: Db, linkIds: string[], reason: string, opt
   for (const handler of stopHandlers) await handler(tx, { linkIds, reason });
 }
 
+/** One half by its id, and only within the company it is served for: no read or write reaches it by id alone. */
+function halfIn(companyId: string, linkId: string) {
+  return and(eq(primaryAgentLinks.companyId, companyId), eq(primaryAgentLinks.id, linkId));
+}
+
 type LinkSettings = { enabled: boolean; killSwitchOn: boolean };
 
 /**
@@ -203,7 +208,7 @@ async function currentPrimaryAgentId(db: Db, companyId: string, userId: string):
 async function recordEnd(tx: Db, row: PrimaryAgentLinkRow, reason: PrimaryAgentLinkEndedReason, at: Date) {
   const [updated] = await tx.update(primaryAgentLinks)
     .set({ endedAt: at, endedReason: reason, updatedAt: at })
-    .where(and(eq(primaryAgentLinks.id, row.id), isNull(primaryAgentLinks.endedReason)))
+    .where(and(halfIn(row.companyId, row.id), isNull(primaryAgentLinks.endedReason)))
     .returning();
   if (!updated) return row;
   await advanceGenerations(tx, [row.id], reason);
@@ -215,7 +220,7 @@ async function recordEnd(tx: Db, row: PrimaryAgentLinkRow, reason: PrimaryAgentL
     companyId: row.companyId, ...SYSTEM_ACTOR, action: "primary_agent_link.ended",
     entityType: "primary_agent_link", entityId: row.id, details: { stopKind: reason },
   });
-  const [after] = await tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, row.id));
+  const [after] = await tx.select().from(primaryAgentLinks).where(halfIn(row.companyId, row.id));
   return after ?? updated;
 }
 
@@ -264,11 +269,12 @@ async function evaluateRow(
  */
 export async function evaluatePrimaryAgentLink(
   tx: Db,
+  companyId: string,
   linkId: string,
   options: { lock?: boolean; record?: boolean } = {},
 ): Promise<PrimaryAgentLinkEvaluation | null> {
-  if (!UUID.test(linkId)) return null;
-  const query = tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+  if (!UUID.test(linkId) || !UUID.test(companyId)) return null;
+  const query = tx.select().from(primaryAgentLinks).where(halfIn(companyId, linkId));
   const [row] = options.lock ? await query.for("update") : await query;
   if (!row) return null;
   return evaluateRow(tx, row, { record: options.record ?? options.lock === true });
@@ -444,8 +450,8 @@ export type PrimaryAgentLinkSwitchChange = {
  * Called in the transaction of a change to a live switch: the company setting (`companyId`), or the kill switch
  * or the instance guard (`null`, every company). Advances the generation of every half it touches, stops their
  * waiting work and writes one audit row per company that has halves. Nothing else is written onto a half.
- * Returns the ids of the halves it touched; after the commit, `announcePrimaryAgentLinkStates` says `hello` to
- * the other half of each one that is usable again (no notice goes out while contact is off).
+ * Returns the ids of the halves it touched; after the commit, `announcePrimaryAgentLinksAfterSwitch` says `hello`,
+ * in bounded batches, to the other half of each one that is usable again (no notice goes out while contact is off).
  */
 export async function onPrimaryAgentLinkSwitchChanged(
   tx: Db,
@@ -472,6 +478,15 @@ setPrimaryAgentLinkSettingsSwitchHook(async (tx, change) => {
   await onPrimaryAgentLinkSwitchChanged(tx, null, { kind: change.kind, on: change.on });
 });
 
+// After a real change commits: contact is allowed again when the kill switch turned off or the guard turned on.
+setPrimaryAgentLinkSettingsAfterCommitHook(async (db, change) => {
+  if (change.kind === "kill_switch" ? change.on : !change.on) return;
+  // The change is saved: a failed notice never fails it (the other halves learn at their next call).
+  await announcePrimaryAgentLinksAfterSwitch(db, null).catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link hello after a switch failed");
+  });
+});
+
 // Before the exchange reads a key set or verifies anything: is contact on here for this half's company?
 setPrimaryAgentLinkContactGate(async (db, link) => (await contactOn(db, link.companyId)) ? null : "paused");
 
@@ -482,7 +497,7 @@ async function markReissueNeeded(db: Db, link: PrimaryAgentLinkRow, reason: stri
     const tx = rawTx as unknown as Db;
     const [updated] = await tx.update(primaryAgentLinks)
       .set({ reissueNeededAt: new Date(), reissueReason: reason, updatedAt: new Date() })
-      .where(and(eq(primaryAgentLinks.id, link.id), isNull(primaryAgentLinks.reissueNeededAt)))
+      .where(and(halfIn(link.companyId, link.id), isNull(primaryAgentLinks.reissueNeededAt)))
       .returning();
     if (!updated) return;
     await advanceGenerations(tx, [link.id], "needs_reissue", { clearConfirmation: true });
@@ -507,14 +522,14 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
     assertionRefusals.delete(link.id);
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
-      const [row] = await tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, link.id)).for("update");
+      const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
       if (!row || row.stopGeneration !== sentGeneration) return;
       if (row.peerGeneration !== null && peerGeneration < row.peerGeneration) return;
       const now = new Date();
       await tx.update(primaryAgentLinks).set({
         peerGeneration, confirmedGeneration: sentGeneration, peerConfirmedAt: row.peerConfirmedAt ?? now,
         peerRefusal: null, peerRefusalAt: null, updatedAt: now,
-      }).where(eq(primaryAgentLinks.id, row.id));
+      }).where(halfIn(row.companyId, row.id));
       // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
       if (row.peerGeneration !== null && peerGeneration !== row.peerGeneration) {
         for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
@@ -533,7 +548,7 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
       const now = new Date();
       const refusal: PrimaryAgentLinkPeerRefusal = code === CODES.stopped ? "stopped" : "paused";
       await tx.update(primaryAgentLinks).set({ peerRefusal: refusal, peerRefusalAt: now, confirmedGeneration: null, updatedAt: now })
-        .where(eq(primaryAgentLinks.id, link.id));
+        .where(halfIn(link.companyId, link.id));
       await recordPrimaryAgentLinkAudit(tx, {
         companyId: link.companyId, linkId: link.id, event: "peer_refused", direction: "outbound", reason: code,
         userId: link.userId, primaryAgentId: link.primaryAgentId, localGeneration: sentGeneration, ...SYSTEM_ACTOR,
@@ -573,26 +588,84 @@ async function sendControl(db: Db, link: PrimaryAgentLinkRow, kind: "hello" | "s
  * the current generation and clears the other half's last refusal). Nothing is sent, and no key set is read,
  * while this half is blocked: contact off here, a stored stop, an end, or "needs re-issue".
  */
-export async function announcePrimaryAgentLinkState(db: Db, linkId: string) {
-  const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, linkId, { lock: true }));
+export async function announcePrimaryAgentLinkState(db: Db, companyId: string, linkId: string) {
+  const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, companyId, linkId, { lock: true }));
   if (!evaluation?.usable) return;
   await sendControl(db, evaluation.link, "hello");
 }
 
-export async function announcePrimaryAgentLinkStates(db: Db, linkIds: string[]) {
-  await Promise.allSettled(linkIds.map((linkId) => announcePrimaryAgentLinkState(db, linkId)));
+/** At most this many halves are said `hello` at once after a switch change; later passes carry on with the rest. */
+export const PRIMARY_AGENT_LINK_HELLO_BATCH = 10;
+/** The pause before each later pass's batch. */
+const HELLO_BATCH_PAUSE_MS = 1_000;
+
+/**
+ * One batch: the next halves (by id, after `afterId`) of the company, or of the server, that hold no stored stop,
+ * end or "needs re-issue" and whose generations are not confirmed now. Each one that is usable is said `hello`.
+ * A half already confirmed at its generation is never contacted. Returns the id to continue after, or null.
+ */
+async function announceBatch(db: Db, companyId: string | null, afterId: string | null): Promise<string | null> {
+  const rows = await db.select({ id: primaryAgentLinks.id, companyId: primaryAgentLinks.companyId }).from(primaryAgentLinks)
+    .where(and(
+      companyId ? eq(primaryAgentLinks.companyId, companyId) : undefined,
+      afterId ? gt(primaryAgentLinks.id, afterId) : undefined,
+      isNull(primaryAgentLinks.endedReason), isNull(primaryAgentLinks.personStoppedAt),
+      isNull(primaryAgentLinks.adminStoppedAt), isNull(primaryAgentLinks.reissueNeededAt),
+      or(isNull(primaryAgentLinks.confirmedGeneration), ne(primaryAgentLinks.confirmedGeneration, primaryAgentLinks.stopGeneration)),
+    ))
+    .orderBy(primaryAgentLinks.id)
+    .limit(PRIMARY_AGENT_LINK_HELLO_BATCH);
+  await Promise.allSettled(rows.map((row) => announcePrimaryAgentLinkState(db, row.companyId, row.id)));
+  return rows.length === PRIMARY_AGENT_LINK_HELLO_BATCH ? rows[rows.length - 1]!.id : null;
 }
 
-/** After a switch change commits: `hello` for every half of the company (or the server) that is usable again. */
+const laterPasses = new WeakMap<Db, Map<string, { again: boolean }>>();
+
+function pause(ms: number) {
+  return new Promise<void>((resolve) => { setTimeout(resolve, ms).unref?.(); });
+}
+
+/**
+ * Carries on after the first batch, outside the request: one batch per pause, one pass at a time for each company
+ * (or the server). A pass visits each half at most once; a switch change during a pass asks for one more pass.
+ */
+function continueAnnouncing(db: Db, companyId: string | null, afterId: string) {
+  const scope = companyId ?? "*";
+  let passes = laterPasses.get(db);
+  if (!passes) laterPasses.set(db, passes = new Map());
+  const running = passes.get(scope);
+  if (running) {
+    running.again = true;
+    return;
+  }
+  const state = { again: false };
+  passes.set(scope, state);
+  void (async () => {
+    let cursor: string | null = afterId;
+    for (;;) {
+      await pause(HELLO_BATCH_PAUSE_MS);
+      cursor = await announceBatch(db, companyId, cursor);
+      if (cursor) continue;
+      if (!state.again) break;
+      state.again = false;
+    }
+  })().catch((error) => {
+    logger.warn({ err: error instanceof Error ? error.name : "Error" }, "primary agent link hello pass stopped");
+  }).finally(() => passes!.delete(scope));
+}
+
+/**
+ * After a switch change commits: `hello` for the halves of the company (or the server) that are usable again and
+ * not confirmed now. At most one batch is sent inside the caller's request; later passes carry on with the rest.
+ */
 export async function announcePrimaryAgentLinksAfterSwitch(db: Db, companyId: string | null) {
-  const rows = await db.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
-    .where(companyId ? eq(primaryAgentLinks.companyId, companyId) : undefined);
-  await announcePrimaryAgentLinkStates(db, rows.map((row) => row.id));
+  const next = await announceBatch(db, companyId, null);
+  if (next) continueAnnouncing(db, companyId, next);
 }
 
 /** One stop notice, once, only while contact is on here (with contact off, the other half learns at its next call). */
-async function sendStopNotice(db: Db, linkId: string) {
-  const [row] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+async function sendStopNotice(db: Db, companyId: string, linkId: string) {
+  const [row] = await db.select().from(primaryAgentLinks).where(halfIn(companyId, linkId));
   if (!row || !await contactOn(db, row.companyId)) return;
   await sendControl(db, row, "stop", "stopped");
 }
@@ -600,7 +673,7 @@ async function sendStopNotice(db: Db, linkId: string) {
 // The exchange: what this layer accepts from the other half, after its statement verified.
 registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => db.transaction(async (rawTx) => {
   const tx = rawTx as unknown as Db;
-  const evaluation = await evaluatePrimaryAgentLink(tx, link.id, { lock: true });
+  const evaluation = await evaluatePrimaryAgentLink(tx, link.companyId, link.id, { lock: true });
   if (!evaluation) return { status: 404, json: { error: "No link matches.", code: CODES.noLink } };
   const row = evaluation.link;
   if (row.peerGeneration !== null && envelope.generation < row.peerGeneration) {
@@ -609,7 +682,7 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
   const now = new Date();
   if (!evaluation.usable) {
     const refusal = coarseRefusal(evaluation.blocks);
-    await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(eq(primaryAgentLinks.id, row.id));
+    await tx.update(primaryAgentLinks).set({ peerGeneration: envelope.generation, updatedAt: now }).where(halfIn(row.companyId, row.id));
     if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
       for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
     }
@@ -623,7 +696,7 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
   const [updated] = await tx.update(primaryAgentLinks).set({
     peerGeneration: envelope.generation, confirmedGeneration: row.stopGeneration,
     peerConfirmedAt: row.peerConfirmedAt ?? now, peerRefusal: null, peerRefusalAt: null, updatedAt: now,
-  }).where(eq(primaryAgentLinks.id, row.id)).returning();
+  }).where(halfIn(row.companyId, row.id)).returning();
   // The other half confirmed a new generation: work bound to its old one ends now, not at its next attempt.
   if (row.peerGeneration !== null && envelope.generation !== row.peerGeneration) {
     for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_generation_changed" });
@@ -638,7 +711,7 @@ registerPrimaryAgentLinkExchangeKind("hello", async ({ db, link, envelope }) => 
 
 registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => db.transaction(async (rawTx) => {
   const tx = rawTx as unknown as Db;
-  const [row] = await tx.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, link.id)).for("update");
+  const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
   if (!row) return { status: 404, json: { error: "No link matches.", code: CODES.noLink } };
   if (row.peerGeneration !== null && envelope.generation < row.peerGeneration) {
     return { status: 409, json: { error: "This statement is older than one already seen.", code: CODES.staleGeneration } };
@@ -647,7 +720,7 @@ registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => d
   const now = new Date();
   const [updated] = await tx.update(primaryAgentLinks).set({
     peerRefusal: refusal, peerRefusalAt: now, peerGeneration: envelope.generation, confirmedGeneration: null, updatedAt: now,
-  }).where(eq(primaryAgentLinks.id, row.id)).returning();
+  }).where(halfIn(row.companyId, row.id)).returning();
   for (const handler of stopHandlers) await handler(tx, { linkIds: [row.id], reason: "peer_stopped" });
   await recordPrimaryAgentLinkAudit(tx, {
     companyId: row.companyId, linkId: row.id, event: "peer_refused", direction: "inbound", reason: refusal,
@@ -662,8 +735,8 @@ const CHECKED_AT_SKEW_MS = 60_000;
 
 /** Links of a person's primary agents across companies: make, read, stop, restart and re-issue a half. */
 export function primaryAgentLinkService(db: Db) {
-  async function view(linkId: string): Promise<PrimaryAgentLink | null> {
-    const evaluation = await evaluatePrimaryAgentLink(db, linkId, { record: false });
+  async function view(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {
+    const evaluation = await evaluatePrimaryAgentLink(db, companyId, linkId, { record: false });
     return evaluation ? adminView(evaluation) : null;
   }
 
@@ -762,7 +835,7 @@ export function primaryAgentLinkService(db: Db) {
             endedAt: null, endedReason: null, primaryAgentId: current, checkedAt, localIssuer: issuer,
             peerCompanyLabel: label ?? row.peerCompanyLabel, madeByUserId: madeBy, madeAt: now, peerRefusal: null, peerRefusalAt: null,
             updatedAt: now,
-          }).where(eq(primaryAgentLinks.id, row.id)).returning();
+          }).where(halfIn(row.companyId, row.id)).returning();
           await advanceGenerations(tx, [row.id], "link_remade", { clearConfirmation: true });
           await recordPrimaryAgentLinkAudit(tx, {
             companyId, linkId: row.id, event: "link_remade", userId: input.userId, primaryAgentId: current,
@@ -794,8 +867,8 @@ export function primaryAgentLinkService(db: Db) {
       if ("conflict" in outcome && outcome.conflict) throw new PrimaryAgentLinkConflict(outcome.conflict);
       const result = outcome as { linkId: string; created: boolean; remade: boolean; publications: ActivityPublication[] };
       publishAll(result.publications);
-      if (result.created || result.remade) await announcePrimaryAgentLinkState(db, result.linkId);
-      const link = await view(result.linkId);
+      if (result.created || result.remade) await announcePrimaryAgentLinkState(db, companyId, result.linkId);
+      const link = await view(companyId, result.linkId);
       if (!link) throw notFound("Link not found");
       return { link, created: result.created, remade: result.remade };
     },
@@ -825,8 +898,7 @@ export function primaryAgentLinkService(db: Db) {
     },
 
     async get(companyId: string, linkId: string): Promise<PrimaryAgentLink | null> {
-      const link = await view(linkId);
-      return link && link.companyId === companyId ? link : null;
+      return view(companyId, linkId);
     },
 
     /**
@@ -845,7 +917,7 @@ export function primaryAgentLinkService(db: Db) {
         const [updated] = await tx.update(primaryAgentLinks).set(input.kind === "person"
           ? { personStoppedAt: now, updatedAt: now }
           : { adminStoppedAt: now, adminStoppedByUserId: input.actorUserId, updatedAt: now })
-          .where(eq(primaryAgentLinks.id, row.id)).returning();
+          .where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, [row.id], input.kind === "person" ? "person_stopped" : "admin_stopped");
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_stopped", stopKind: input.kind, userId: row.userId,
@@ -857,9 +929,9 @@ export function primaryAgentLinkService(db: Db) {
       publishAll([result.publication]);
       if (result.changed) {
         if (input.kind === "admin") evictPrimaryAgentLinkKeySetCache({ peerServer: result.row.peerServer, peerCompanyId: result.row.peerCompanyId });
-        await sendStopNotice(db, linkId);
+        await sendStopNotice(db, companyId, linkId);
       }
-      return (await view(linkId))!;
+      return (await view(companyId, linkId))!;
     },
 
     /**
@@ -877,7 +949,7 @@ export function primaryAgentLinkService(db: Db) {
         const [updated] = await tx.update(primaryAgentLinks).set(input.kind === "person"
           ? { personStoppedAt: null, updatedAt: now }
           : { adminStoppedAt: null, adminStoppedByUserId: null, updatedAt: now })
-          .where(eq(primaryAgentLinks.id, row.id)).returning();
+          .where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, [row.id], input.kind === "person" ? "person_restarted" : "admin_restarted");
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_restarted", stopKind: input.kind, userId: row.userId,
@@ -887,8 +959,8 @@ export function primaryAgentLinkService(db: Db) {
         return { publication, changed: true };
       });
       publishAll([result.publication]);
-      if (result.changed) await announcePrimaryAgentLinkState(db, linkId);
-      return (await view(linkId))!;
+      if (result.changed) await announcePrimaryAgentLinkState(db, companyId, linkId);
+      return (await view(companyId, linkId))!;
     },
 
     /**
@@ -933,7 +1005,7 @@ export function primaryAgentLinkService(db: Db) {
           reissueNeededAt: null, reissueReason: null, localIssuer: primaryAgentLinkIssuer(own, companyId),
           peerRefusal: null, peerRefusalAt: null,
           ...(moving ? { peerServer: peerServer!, checkedAt: checkedAt! } : {}), updatedAt: now,
-        }).where(eq(primaryAgentLinks.id, row.id)).returning();
+        }).where(halfIn(row.companyId, row.id)).returning();
         await advanceGenerations(tx, [row.id], moving ? "peer_moved" : "link_reissued", { clearConfirmation: true });
         await recordPrimaryAgentLinkAudit(tx, {
           companyId, linkId: row.id, event: "link_reissued", userId: row.userId, primaryAgentId: row.primaryAgentId,
@@ -947,8 +1019,8 @@ export function primaryAgentLinkService(db: Db) {
       publishAll([done.publication]);
       evictPrimaryAgentLinkKeySetCache({ peerServer: done.previousPeerServer, peerCompanyId: done.peerCompanyId });
       assertionRefusals.delete(linkId);
-      await announcePrimaryAgentLinkState(db, linkId);
-      return (await view(linkId))!;
+      await announcePrimaryAgentLinkState(db, companyId, linkId);
+      return (await view(companyId, linkId))!;
     },
 
     /** The company's link audit, newest first; for instance admins. */

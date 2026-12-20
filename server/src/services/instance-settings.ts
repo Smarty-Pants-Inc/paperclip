@@ -64,7 +64,7 @@ import { getOperatorSettingDefaults } from "./setting-defaults.js";
 import { isCloudStagingExperimentalSetting, isCloudStagingInstance } from "./cloud-instance.js";
 import { forbidden } from "../errors.js";
 import { announceInstanceSettingsChange, readThroughInstanceSettings } from "./instance-settings-cache.js";
-import { primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
+import { primaryAgentLinkSettingsAfterCommitHook, primaryAgentLinkSettingsSwitchHook } from "./primary-agent-link-settings-hook.js";
 
 const DEFAULT_SINGLETON_KEY = "default";
 const instanceGeneralSettingsStorageSchema = instanceGeneralSettingsSchema.strip();
@@ -725,17 +725,26 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
       const linksWereStopped = storedGeneral.primaryAgentLinksStopped === true;
       const linksStopped = nextGeneral.primaryAgentLinksStopped === true;
       const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+      linkSwitch = null;
       if (linksWereStopped !== linksStopped && linkSwitchHook) {
         await linkSwitchHook(runner as Db, { kind: "kill_switch", on: linksStopped });
+        linkSwitch = { kind: "kill_switch", on: linksStopped };
       }
       return settings;
       };
+      // Only a real change of the links' kill switch is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "kill_switch"; on: boolean } | null = null;
       // Execution-policy writes commit with held-turn retirement; the links' kill switch with the links' stop history.
-      return Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
-        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db);
+      const saved = await (Object.hasOwn(patch, "executionMode") || Object.hasOwn(patch, "primaryAgentLinksStopped")
+        ? retryDeadlockedTransactionOnce(() => db.transaction(save)) : save(db));
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
+      return saved;
     },
 
     updateExperimental: async (patch: PatchInstanceExperimentalSettings): Promise<InstanceSettings> => retryDeadlockedTransactionOnce(async () => {
+      // Only a real change of the links' guard is passed on, after the commit; saving its value again is not.
+      let linkSwitch: { kind: "links_enabled"; on: boolean } | null = null;
       for (const [key, enabled] of Object.entries(managedConfig?.features ?? {})) {
         // Retired always-on keys are ignored on read, so an old client's write must not be rejected.
         if (key === "enablePublicMcp" || key === "enableAwsConnector" || key === "enableGitHubReviewBots") continue;
@@ -815,11 +824,11 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         const row = rows[0] ?? current;
         const settings = toInstanceSettings(row, projectExperimental(row.experimental));
         const linkSwitchHook = primaryAgentLinkSettingsSwitchHook();
+        linkSwitch = null;
         if ((currentView.enablePrimaryAgentLinks === true) !== (settings.experimental.enablePrimaryAgentLinks === true)
           && linkSwitchHook) {
-          await linkSwitchHook(tx as unknown as Db, {
-            kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true,
-          });
+          linkSwitch = { kind: "links_enabled", on: settings.experimental.enablePrimaryAgentLinks === true };
+          await linkSwitchHook(tx as unknown as Db, linkSwitch);
         }
         if (Object.hasOwn(patch, "enableManagedSandboxOnly") ||
           currentView.enableManagedSandboxOnly !== settings.experimental.enableManagedSandboxOnly) {
@@ -827,6 +836,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         }
         return rows;
       });
+      const afterCommit = primaryAgentLinkSettingsAfterCommitHook();
+      if (linkSwitch && afterCommit) await afterCommit(db as Db, linkSwitch);
       return toInstanceSettings(updated ?? current);
     }),
 

@@ -17,3 +17,19 @@ export function setPrimaryAgentLinkSettingsSwitchHook(next: PrimaryAgentLinkSett
 export function primaryAgentLinkSettingsSwitchHook(): PrimaryAgentLinkSettingsSwitchHook | null {
   return hook;
 }
+
+/**
+ * Called after that transaction commits, only when a switch really changed (saving the value it already has calls
+ * neither hook), so the links can say `hello` again once contact is allowed.
+ */
+export type PrimaryAgentLinkSettingsAfterCommitHook = (db: Db, change: { kind: "kill_switch" | "links_enabled"; on: boolean }) => Promise<void>;
+
+let afterCommitHook: PrimaryAgentLinkSettingsAfterCommitHook | null = null;
+
+export function setPrimaryAgentLinkSettingsAfterCommitHook(next: PrimaryAgentLinkSettingsAfterCommitHook | null) {
+  afterCommitHook = next;
+}
+
+export function primaryAgentLinkSettingsAfterCommitHook(): PrimaryAgentLinkSettingsAfterCommitHook | null {
+  return afterCommitHook;
+}

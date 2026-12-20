@@ -998,6 +998,8 @@ export function accessService(db: Db) {
                 updatedAt: new Date(),
               })
               .where(eq(companyMemberships.id, existingMembership.id));
+            // Restored access advances the person's link history, as every membership change does; an end stays.
+            await onPrimaryAgentLinkMembershipChanged(tx as unknown as Db, companyId, userId, "active");
           }
           continue;
         }
