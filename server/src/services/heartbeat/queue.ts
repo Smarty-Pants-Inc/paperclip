@@ -2624,6 +2624,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       payload: withQueuedCommentIdsInWakePayload(
                         wake.payload,
                         liveIds,
+                        // The comments are inputs, not the author of the board move.
+                        { preserveSource: wake.reason === "issue_execution_promoted" &&
+                          savedDecision(lockedRun)?.wait?.reason === "replay_continuation" },
                       ),
                       updatedAt: claimedAt,
                     })
@@ -6830,10 +6833,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               return { kind: "deferred" as const };
             }
 
-            // A newer decision may withdraw this carrier before dispatch. Keep
-            // each ordinary follow-up separate so only that cancellation can
-            // park it; a successful release still uses the ordinary drain.
-            const behindReplay = reason === "issue_commented" && wakeCommentId && !durableRequest && !executionWaitRequestId &&
+            // Keep inputs and status decisions separate. A status wake can
+            // authorize work only while the exact board move is still current.
+            const behindReplay = ((reason === "issue_commented" && wakeCommentId) || reason === "issue_status_changed" ||
+              reason === "issue_children_completed") && !durableRequest && !executionWaitRequestId &&
               holder.agentId === agentId && savedDecision(holder)?.wait?.reason === "replay_continuation" && beforeReplayHandoff(holder);
             const admission = await busyRecovery.admitBusy({
               companyId: agent.companyId,
@@ -6866,7 +6869,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: behindReplay ? { ...payload, replayCarrierRunId: holder.id }
+              payload: behindReplay ? { ...payload, replayCarrierRunId: holder.id,
+                ...(reason === "issue_status_changed" ? { replayStatus: replay } : {}) }
                 : source === "automation" && reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON
                 ? { ...payload, dependencyWait: { runId: activeExecutionRun.id, statusVersion: issue.statusVersion,
                   lastStatusDecisionId: issue.lastStatusDecisionId } } : payload,

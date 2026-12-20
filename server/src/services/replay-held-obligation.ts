@@ -58,7 +58,7 @@ export async function replayWait(tx: Db, task: Task, agentId: string) {
   const a = issueRecoveryActions, w = agentWakeupRequests;
   // A blocking edit can also wake an already-satisfied prerequisite. The
   // carrier still owns the input until its stale cancellation hands it back.
-  const inFlight = task.status === "blocked" ? sql`(${w.status} = 'coalesced' and exists (
+  const inFlight = task.status === "blocked" || task.status === "todo" ? sql`(${w.status} = 'coalesced' and exists (
     select 1 from heartbeat_runs r where r.company_id = ${task.companyId} and r.id = ${w.runId}
       and r.agent_id = ${agentId} and r.status in ('queued', 'running', 'scheduled_retry')
       and r.context_snapshot#>>'{savedPersonDecision,wait,reason}' = 'replay_continuation'))` : sql`false`;
@@ -134,7 +134,7 @@ export async function returnReplayInputs(tx: Db, run: typeof heartbeatRuns.$infe
       and(eq(w.runId, run.id), eq(w.status, "coalesced"), sql`${w.payload}#>>'{executionWait,recoveryActionId}' = ${actionId}`,
         sql`${w.payload}->'preDispatchInputOnly' = 'true'::jsonb and ${w.payload} ? 'replayInputOnlyAt'`),
       and(isNull(w.runId), eq(w.status, "deferred_issue_execution"), eq(w.reason, "issue_execution_deferred"),
-        sql`${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented' and ${w.payload}->>'replayCarrierRunId' = ${run.id}`))));
+        sql`${w.payload}->>'replayCarrierRunId' = ${run.id} and not (${w.payload} ? 'replayStatus')`))));
   return null;
 }
 

@@ -93,6 +93,7 @@ import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
+  withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
 import { CHAT_CONVERSATION_ID_KEY, PROVIDER_LIMIT_WAIT_RETRY_REASON, extractWakeCommentIds, readWakeChatConversationId } from "../../run-dispatch/index.js";
@@ -120,7 +121,7 @@ import type {
   WakeQueueHost,
   WakeQueueTransaction,
 } from "../application/ports.js";
-import type { FreshIssueRunStore } from "../application/fresh-issue-run.js";
+import { takeReplayInput, type FreshIssueRunStore } from "../application/fresh-issue-run.js";
 import type { IssueWakeAdmissionOutcome } from "../application/issue-wake-admission.js";
 import type { RunSummary } from "../application/types.js";
 
@@ -395,7 +396,26 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             row.reason === "issue_execution_deferred" && !row.payload?.executionWait;
           const sourceRunId = readNonEmptyString(parseObject(row.payload?.dependencyWait).runId);
           let decision: SavedDecision | null = null;
-          if (dependency && onlyWakeIds) {
+          const carrierId = readNonEmptyString(row.payload?.replayCarrierRunId);
+          if (candidate.wakeReason === "issue_status_changed" && carrierId) {
+            // A later release can drain the same queue. Check the recorded
+            // carrier, never infer authorization from the releasing run.
+            const carrier = carrierId === run.id ? run : isUuidLike(carrierId)
+              ? (await readReleaseRun(tx, { companyId, runId: carrierId })).run : null;
+            const wait = carrier && savedDecision(carrier)?.wait;
+            const actionId = wait?.recoveryActionId ?? carrier?.contextSnapshot?.recoveryActionId;
+            const move = parseObject(row.payload?.replayStatus);
+            if (!carrier || wait?.reason !== "replay_continuation" || carrier.contextSnapshot?.issueId !== issueId ||
+                typeof actionId !== "string" || row.requestedByActorType !== "user" || row.agentId !== carrier.agentId ||
+                move.status !== "todo" || task.status !== "todo" || move.statusVersion !== task.statusVersion ||
+                move.lastStatusDecisionId !== task.lastStatusDecisionId || parseObject(move.wait).recoveryActionId !== actionId) {
+              await this.cancelDeferredWake({ companyId, wakeId: row.id, agentId: row.agentId,
+                reason: "A newer decision superseded this move to To do", now: new Date() });
+              continue;
+            }
+            decision = { kind: "comment", wakeId: row.id, sourceRunId: null, status: task.status, statusVersion: task.statusVersion,
+              lastStatusDecisionId: task.lastStatusDecisionId, wait: { reason: "replay_continuation", recoveryActionId: actionId } };
+          } else if (dependency && onlyWakeIds) {
             decision = { kind: "dependency", sourceRunId: run.id, wakeId: row.id, status: task.status,
               statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
           } else if (dependency && sourceRunId !== run.id &&
@@ -842,6 +862,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       delete input.contextSnapshot.savedPersonDecision;
       const decision = decisions.get(input.wakeId);
       if (decision) input.contextSnapshot[decision.kind === "dependency" ? "settledDependencyDecision" : "savedPersonDecision"] = decision;
+      // A still-current Continue can be waiting behind the very turn it
+      // superseded. Use the same input selection and binding as fresh admission.
+      const grant = decision?.wait?.reason === "replay_continuation" ? decision.wait.recoveryActionId : null;
+      const store = typeof grant === "string" ? createFreshIssueRunStore(tx, input.companyId) : null;
+      let adopted: { wakeIds: string[]; payload: Record<string, unknown> } | undefined;
+      if (store && typeof grant === "string") {
+        const { candidates } = await store.readCommentCandidates({ issueId: input.issue.id, agentId: input.deferredAgent.id,
+          handoffRunId: null, receiptScope: { kind: "all" }, checkExecutionBlocker: true });
+        const inputs = candidates.filter(w => takeReplayInput(w, grant, input.contextSnapshot));
+        if (inputs.length) {
+          const ids = [...new Set(inputs.flatMap(w => queuedCommentIdsFromWakePayload(w.payload)))];
+          const wakeIds = inputs.map(w => w.id);
+          Object.assign(input.contextSnapshot, withQueuedCommentIdsInRunContext(input.contextSnapshot, ids, wakeIds));
+          adopted = { wakeIds, payload: withQueuedCommentIdsInWakePayload(input.payload, ids, { preserveSource: true }) };
+        }
+      }
       const newRun = await tx
         .insert(heartbeatRuns)
         .values({
@@ -875,7 +911,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       // `deferred_issue_execution` inside this same transaction, so no
       // concurrent claimer can still match that guard; this extra `runId is
       // null` guard only protects against writing the link twice.
-      await tx
+      if (adopted && store) await store.bindReceipts({ wakeId: input.wakeId, runId: newRun.id, adopted });
+      else await tx
         .update(agentWakeupRequests)
         .set({ runId: newRun.id, updatedAt: input.now })
         .where(
@@ -1480,6 +1517,8 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             sql`${agentWakeupRequests.payload} ->> 'issueId' = ${issueId}`,
             // A run-detail Retry cannot absorb other requests or change sources.
             sql`${agentWakeupRequests.payload}->>'runDetailRetryOfRunId' is null`,
+            // A later signal must not overwrite a queued input's reason or actor.
+            sql`${agentWakeupRequests.payload}->>'replayCarrierRunId' is null`,
             // A passive handback cannot absorb a newly authorized request:
             // it joins that request's first turn instead of inheriting its start.
             sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -2220,7 +2259,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
 }
 
 export function createFreshIssueRunStore(
-  rawTx: IssueAdmissionDbTransaction,
+  rawTx: IssueAdmissionDbTransaction | Db,
   companyId: string,
 ): FreshIssueRunStore<HeartbeatRunRow> {
   const tx = rawTx as unknown as Db;

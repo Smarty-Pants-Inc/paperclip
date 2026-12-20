@@ -101,6 +101,22 @@ type FreshIssueRunInput = {
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
+/** Both fresh admission and a promoted board Continue take the exact hold's
+ * inputs. A child report contributes results, never its authority or actor. */
+export function takeReplayInput(wake: DeferredCommentCandidate, actionId: string | null | undefined, context: Record<string, unknown>) {
+  const data = parseObject(wake.payload);
+  const wait = parseObject(data.executionWait);
+  if (!actionId || data.preDispatchInputOnly !== true || typeof data.replayInputOnlyAt !== "number" ||
+      wait.reason !== "execution_recovery" || wait.recoveryActionId !== actionId) return false;
+  const signal = parseObject(data[DEFERRED_WAKE_CONTEXT_KEY]);
+  if (signal.wakeReason === "issue_children_completed") {
+    for (const key of ["completedChildIssueId", "childIssueIds", "childIssueSummaries", "childIssueSummaryTruncated"]) {
+      if (signal[key] !== undefined) context[key] = signal[key];
+    }
+  }
+  return true;
+}
+
 function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   const payload = parseObject(wake.payload);
   const context = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -177,8 +193,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       if (wake.id === savedId) return false;
       const data = parseObject(wake.payload);
       if (data.preDispatchInputOnly === true && typeof data.replayInputOnlyAt === "number") {
-        const wait = parseObject(data.executionWait);
-        if (!grant || wait.reason !== "execution_recovery" || wait.recoveryActionId !== grant) return false;
+        if (!takeReplayInput(wake, grant, contextSnapshot)) return false;
         replayComments.push(...queuedCommentIdsFromWakePayload(data));
         return true;
       }
