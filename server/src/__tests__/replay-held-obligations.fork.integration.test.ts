@@ -1,12 +1,21 @@
 import { randomUUID } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import express from "express";
+import request from "supertest";
 import { and, eq, ne, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
-  agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agents, agentWakeupRequests, approvals, authUsers, companies, companyMemberships, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations,
 } from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { createStorageService } from "../storage/service.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { attentionService } from "../services/attention.js";
+import { DELIVERY_QUEUES, subscribeDeliveryWork } from "../services/delivery-work-notifications.js";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
@@ -31,8 +40,13 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       args: ["-e", "console.log('continued')"], cwd: process.cwd() }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, agentId));
     const issueId = await h.insertIssue({ companyId, identifier: "RPL-1", title: "Finish from saved work", status: "in_progress",
       assigneeAgentId: agentId, responsibleUserId: userId, createdAt: ago(5), updatedAt: ago(4) });
+    const cancelled = errorCode === "cancelled" || errorCode === "operator_cancelled";
     await db.insert(heartbeatRuns).values({ id: runId, companyId, issueId, nativeIssueId: issueId, agentId, responsibleUserId: userId,
-      runtimeMode: "native", nativePhase: "terminal_failure", status: "failed", errorCode, invocationSource: "assignment",
+      runtimeMode: "native", nativePhase: "terminal_failure", status: cancelled ? "cancelled" : "failed", errorCode, invocationSource: "assignment",
+      resultJson: errorCode === "operator_cancelled" ? { cancelledByActorType: "user", operatorInterrupted: true } : cancelled ? {
+        cancellation: { source: "unknown", expected: false, initiator: { type: "system" }, reason: "Native session cancelled",
+          recordedAt: ago(3).toISOString() },
+      } : null,
       contextSnapshot: { issueId }, createdAt: ago(4), startedAt: ago(4), finishedAt: ago(3) });
     const cause = "native_continuation_requires_reconciliation";
     await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "terminal_failure", recoveryState: "blocked", failureCode: cause });
@@ -80,7 +94,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     }
     const cards = async () => (await attentionService(db).list(companyId, { userId, view: "all" })).items
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === issueId);
-    return { ...scope, actionId, agentId, sender, commentId, runId, readAction, heartbeat, intent, peer, wakes, runs, approve, sweep, cards };
+    return { ...scope, actionId, agentId, userId, sender, commentId, runId, readAction, heartbeat, intent, peer, wakes, runs, approve, sweep, cards };
   }
 
   it.each(["intent", "peer"] as const)("%s first: after a restart one turn receives the peer's exact message", async first => {
@@ -103,9 +117,26 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect(await f.cards()).toHaveLength(0);
   });
 
-  it("two admission refusals are not delivery; a skipped diagnostic is not input", async () => {
+  it.each(["intent", "skip", "peer"])("the %s write notifies the disposition owner after commit", async kind => {
+    const f = await fixture();
+    let notifications = 0;
+    const stop = subscribeDeliveryWork(h.db, DELIVERY_QUEUES.executionDisposition, () => { notifications++; });
+    try {
+      if (kind === "skip") await f.heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system",
+        reason: "issue_continuation_needed", requestedByActorType: "system", payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId } });
+      else if (kind === "intent") await f.intent();
+      else await f.peer();
+    } finally { stop(); }
+    expect(notifications).toBe(1);
+    expect(await f.runs()).toHaveLength(0);
+  });
+
+  it.each(["before", "after"])("a diagnostic skipped %s two admission refusals isn't replayed as input", async order => {
     const f = await fixture();
     const { companyId, agentId, issueId } = f;
+    const attempt = () => f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+      requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId } });
+    if (order === "before") await attempt();
     const gate = createPostgresRunDispatchAdapter(h.db);
     for (let n = 0; n < 2; n++) {
       const [attempt] = await h.db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "automation",
@@ -113,8 +144,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       expect(await gate.cancelStaleQueuedRun({ companyId, runId: attempt!.id, expectedStatus: "queued", now: new Date() }))
         .toMatchObject({ outcome: "cancelled", errorCode: "execution_reconciliation_required" });
     }
-    await f.heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
-      requestedByActorType: "system", payload: { issueId }, contextSnapshot: { issueId } });
+    if (order === "after") await attempt();
     const [diagnostic] = await f.wakes();
     expect(diagnostic).toMatchObject({ status: "skipped", reason: "execution_reconciliation_required" });
     await f.approve();
@@ -127,8 +157,6 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
   it.each(["approval", "stop", "later work", "new owner", "board", "closed", "dependency", "cleanup", "other hold", "wrong source", "new epoch", "no proof"])("does not bypass %s", async guard => {
     const f = await fixture(guard === "stop" ? "operator_cancelled" : undefined);
     await f.peer();
-    if (guard === "stop") await h.db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { cancelledByActorType: "user",
-      operatorInterrupted: true } }).where(eq(heartbeatRuns.id, f.runId));
     if (guard === "later work") await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
       status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: f.issueId } });
     if (guard === "new owner") await h.db.update(issues).set({ assigneeAgentId: f.sender }).where(eq(issues.id, f.issueId));
@@ -181,9 +209,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
 
   it.each(["configuration_incomplete", "cancelled", "provider_tool_definition_invalid"])("%s: a person-only refusal has one actionable decision after restart", async code => {
     const f = await fixture(code);
-    if (code === "cancelled") await h.db.update(heartbeatRuns).set({ status: "cancelled", resultJson: { cancellation: {
-      source: "unknown", expected: false, initiator: { type: "system" }, reason: "Native session cancelled", recordedAt: new Date().toISOString(),
-    } } }).where(eq(heartbeatRuns.id, f.runId));
+    const prior = await f.readAction();
     await f.approve();
     await f.peer();
     await f.sweep();
@@ -191,5 +217,28 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect(await f.runs()).toHaveLength(0);
     expect(await f.cards()).toMatchObject([{ subject: { status: "active", metadata: { ownerType: "board" } },
       decisionVerbs: [{ id: "open_recovery" }] }]);
+    if (code === "configuration_incomplete") return; // Its existing configuration decision wins.
+    await settleUnrecoverableExecutions(h.db, new Date(Date.now() + 2 * 3_600_000));
+    const handoff = await f.readAction();
+    expect(handoff).toMatchObject({ status: "active", ownerType: "board", nextAction: expect.stringContaining("continue the task or keep it on hold"),
+      evidence: { automaticRecovery: prior.evidence.automaticRecovery, freshContinuationCheck: { nextCheckAt: null },
+        replayDisposition: { outcome: "blocked", resolvedAt: prior.resolvedAt!.toISOString(), resolutionNote: prior.resolutionNote } } });
+    expect(await h.db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "issue.execution_recovery_handed_off"), sql`${activityLog.details}->>'reason' = ${code}`))).toHaveLength(1);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: f.userId, companyIds: [f.companyId], isInstanceAdmin: false,
+        memberships: [{ companyId: f.companyId, membershipRole: "owner", status: "active" }] };
+      next();
+    });
+    app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), f.companyId)))));
+    app.use(errorHandler);
+    await request(app).post(`/api/issues/${f.issueId}/recovery-actions/resolve`).send({ actionId: f.actionId,
+      outcome: "restored", sourceIssueStatus: "todo", executionReconciliation: { runId: f.runId, providerStopped: true,
+        actionOutcome: "not_performed", outcomeEvidence: "The original provider stopped before submitting the action." } }).expect(200);
+    await f.sweep();
+    expect(await f.cards()).toHaveLength(0);
+    expect(await getExecutionBlocker(h.db, f.companyId, f.issueId)).toBeNull();
   });
 });
