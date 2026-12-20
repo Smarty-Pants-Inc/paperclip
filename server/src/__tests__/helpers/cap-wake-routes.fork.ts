@@ -57,6 +57,12 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     expect(reply.status, JSON.stringify(reply.body)).toBe(202);
     return reply.body.id as string;
   };
+  const boardRetry = async (issueId: string, observedRunId: string, idempotencyKey: string) => {
+    const response = await client().post(`/api/issues/${issueId}/retry`).send({ observedRunId, idempotencyKey });
+    expect(response.status, JSON.stringify(response.body)).toBe(202);
+    expect(response.body).toMatchObject({ accepted: true, requestId: expect.any(String) });
+    return response.body.requestId as string;
+  };
   const boardInput = async (issueId: string, method: string) => {
     const body = `Continue with the ${method} request.`;
     if (method === "POST") return post(issueId, body);
@@ -165,5 +171,5 @@ export function capWakeRoutes(db: Db, companyId: string, agentId: string, userId
     expect(receipt).toMatchObject({ idempotencyKey: expect.stringMatching(mail ? /^email:/ : /^chat-inbound:/) });
     return { commentId, receipt: receipt! };
   }
-  return { heartbeat, boardRace, boardInput, agentComment, relay, channel, wakeByKey, close: async () => chat?.shutdown() };
+  return { heartbeat, boardRace, boardInput, boardRetry, agentComment, relay, channel, wakeByKey, close: async () => chat?.shutdown() };
 }

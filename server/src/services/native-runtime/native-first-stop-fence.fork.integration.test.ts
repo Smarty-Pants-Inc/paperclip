@@ -4,12 +4,12 @@ import { join } from "node:path";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
-import { authUsers, companyMemberships, completionContracts, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
+import { agentWakeupRequests, approvals, authUsers, companyMemberships, completionContracts, heartbeatRuns, issueAccessGrants, issues, issueThreadInteractions,
   nativeRunFinalizations, nativeRunResults, statusDecisions, workAssessments } from "@paperclipai/db";
 import { heartbeatService } from "../heartbeat.js";
 import { issueService } from "../issues.js";
 import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE as CAP } from "./native-tool-call-limit.js";
+import { issueApprovalService } from "../issue-approvals.js";
 import { INTERACTION_DELIVERY_DENIED } from "../agent-interaction-delivery.js";
 import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { canonicalNativeRuntimeContextDigest, createNativeSessionBackend, createRunnerdCodexTransport } from "../../vendor/paperclip-runner/index.js";
@@ -20,12 +20,14 @@ import { closeIdleWarmNativeSessionsForRestart, executePaperclipNativeSession } 
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
 
+const CAP = "pi_tool_call_limit_reached";
+
 // Exercise the last turn reservation, AFTER session publication. The companion
 // blocked-notification test proves this intermediate state with the board Stop.
 describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () => {
   const environment = nativeRestartFixture();
   realProcessIt.each(["ordinary", "Stop", "permitted", "trigger revoked", "co-blocker revoked",
-    "cap quiet", "cap question", "cap block", "cap done"])("checks authority after opening: %s", async scenario => {
+    "cap quiet", "cap question", "cap block", "cap done", "cap approval", "cap child"])("checks authority after opening: %s", async scenario => {
     const cap = scenario.startsWith("cap ");
     const stopped = scenario === "Stop" || (cap && scenario !== "cap quiet"), denied = scenario.endsWith("revoked");
     const notice = scenario === "permitted" || denied;
@@ -114,6 +116,15 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
             expect(revoked).toHaveLength(1);
             expect(await savedStallNoticeDenied(db, admitted!)).toBe(true);
           }
+          if (scenario === "cap approval") {
+            const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+              requestedByAgentId: agentId, payload: { title: "Continue?" } }).returning();
+            await issueApprovalService(db).link(issueId, approval!.id, { agentId });
+          }
+          if (scenario === "cap child") await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation",
+            triggerDetail: "system", reason: "issue_children_completed", status: "claimed", claimedAt: new Date(),
+            requestedByActorType: "system", requestedByActorId: "native-status-committer", payload: { issueId,
+              _paperclipWakeContext: { issueId, wakeReason: "issue_children_completed", nativeChildCompletionDecisionId: randomUUID() } } });
           if (scenario === "cap question") await db.insert(issueThreadInteractions).values({ companyId, issueId, sourceRunId: source,
             createdByAgentId: agentId, kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only",
             title: "Choose format", payload: { version: 1, questions: [{ id: "format", prompt: "Which format?",
@@ -140,7 +151,7 @@ describeEmbeddedPostgres("first-turn admission during a warm Codex launch", () =
         const [current] = await db.select().from(issues).where(eq(issues.id, issueId));
         if (scenario === "cap done") expect(current!.status).toBe("done");
         if (scenario === "cap block") expect(current!.unblockDescriptor?.action).toBe("Wait for approval.");
-        if (scenario === "cap question") {
+        if (["cap question", "cap approval", "cap child"].includes(scenario)) {
           expect(current).toMatchObject({ status: "blocked", executionRunId: runId, checkoutRunId: runId,
             unblockDescriptor: { owner: "board", action: "Continue the work." } });
           await heartbeatService(db).cancelRun(runId, "Recovered durable native run cancellation", {

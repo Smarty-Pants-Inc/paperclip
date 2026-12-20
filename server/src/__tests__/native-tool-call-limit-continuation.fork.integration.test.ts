@@ -6,7 +6,7 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
+import { agentWakeupRequests, agents, approvals, authUsers, companies, companyMemberships, completionContracts, createDb, environmentLeases, heartbeatRuns,
   issueComments, issues, issueThreadInteractions, statusDecisions } from "@paperclipai/db";
 import { filterZombieCoalesceTarget, heartbeatService } from "../services/heartbeat.js";
 import { createHeartbeatRunPreparation, mergeCoalescedContextSnapshot, type WakeupOptions } from "../services/heartbeat/run-preparation.js";
@@ -18,6 +18,8 @@ import { questionResponseDeliveryService } from "../services/question-response-d
 import { deliveredQueuedCommentIds } from "../services/queued-comment-delivery.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { issueService } from "../services/issues.js";
+import { issueApprovalService } from "../services/issue-approvals.js";
+import { parkConfigurationSupersession, requeueConfigurationSupersession } from "../services/heartbeat/configuration-supersession.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { enqueueOwnQuestionDismissalWake } from "../services/native-runtime/own-question-wait.js";
 import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
@@ -478,13 +480,15 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
 
   // Finish the actual admitted wake through the native port and release drain,
   // without a provider. No delivery of a deferred comment is simulated here.
-  async function finishAdmitted(issueId: string, worker: string, runId: string, duringTurn: () => Promise<void> | "cap") {
+  async function finishAdmitted(issueId: string, worker: string, runId: string, duringTurn: () => Promise<void> | "cap", dismissed = false) {
     const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
     const sessionId = randomUUID(), runnerInstanceId = randomUUID();
     await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), runtimeMode: "native", driverKind: "pi_rpc",
       nativeIssueId: issueId, nativeSessionId: sessionId, runnerInstanceId, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256 }).where(eq(heartbeatRuns.id, runId));
-    await issueService(db).checkout(issueId, worker, ["todo", "blocked", "in_progress"], runId);
+    // A dismissal wake is execution-only: it never checks out in_review.
+    if (dismissed) await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
+    else await issueService(db).checkout(issueId, worker, ["todo", "blocked", "in_progress"], runId);
     const identity = { companyId, issueId, agentId: worker, runId, sessionId };
     const port = new PaperclipControlPlanePort(db, { ...identity, completionContractId: contract!.id,
       completionContractSha256: contract!.canonicalSha256, sourceInstanceId: runnerInstanceId, controlPlaneSourceInstanceId: "cap-done" });
@@ -502,15 +506,23 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
     if (again) await event("provider.notice.recorded", { schema: "paperclip.provider.notice.v1", noticeId: "codex-warning",
       severity: "warning", category: CAP, scope: "turn", recoverable: true, userActionable: true, summary: "Tool-call limit reached." });
     const result: PrpStructuredRunResult = again ? { ...CONTROL_PLANE_CONFORMANCE_RESULT, reportedWorkDisposition: "blocked",
-      blocker: capBlocker, completionClaim: { contractRevision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
+      blocker: dismissed ? externalBlocker : capBlocker, completionClaim: { contractRevision: CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim.contractRevision,
         objectiveSatisfied: false, criteria: [{ criterionId: "objective", status: "not_satisfied", evidenceRefs: [] }],
         remainingWork: [{ description: "Finish the checklist", blocksCompletion: true }] }, evidence: [], verification: [] }
       : CONTROL_PLANE_CONFORMANCE_RESULT;
+    if (dismissed) {
+      const report: PrpStructuredRunResult = { ...result, reportedWorkDisposition: "yielded",
+        continuation: { kind: "response_wake", idempotencyKey: `${runId}:wait`, summary: "Wait for a response." } };
+      delete report.blocker;
+      await expect(nativeCompletionFeedback(db, runId, report)).rejects.toThrow(PRP_RESPONSE_WAKE_WITHOUT_WAIT_REFUSAL);
+      await event("harness.diagnostic", { code: "completion_wait_refused", tool: "paperclip_finish" });
+    }
     await port.completeRun({ result, terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, reportedWorkDisposition: result.reportedWorkDisposition },
       turnId: `turn-${runId}`, callerResultId: `${runId}:result` });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
     await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId))).toMatchObject([again ? { reasonCode: CAP } : { toStatus: "done" }]);
+    expect(await db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId)))
+      .toMatchObject([dismissed ? { toStatus: "blocked" } : again ? { reasonCode: CAP } : { toStatus: "done" }]);
     await release(runId);
   }
 
@@ -547,19 +559,145 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
       ? { status: "cancelled", startedAt: null } : { status: "succeeded" });
   });
 
-  it.each(["normal", "early Retry", "reusable lease"])("quiet cap continues once: %s", async order => {
+  it("keeps the original board action when a dismissal wake hits the cap in review", async () => {
+    const question = randomUUID(), worker = randomUUID();
+    await db.insert(agents).values({ id: worker, companyId, name: "Question owner", status: "active",
+      adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "test-model" },
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    const { issueId, runId, issue } = await capRun({ notice: "none", plainReply: true, claimPolicy: true, beforeFinalize: async (task, source) => {
+      await db.insert(issueThreadInteractions).values({ id: question, companyId, issueId: task, sourceRunId: source, createdByAgentId: worker,
+        kind: "ask_user_questions", status: "pending", effectiveResolverPolicy: "human_only", title: "Choose format",
+        createdAt: new Date("2026-01-01T12:00:00Z"), payload: { version: 1, supersedeOnUserComment: false,
+          questions: [{ id: "format", prompt: "Which format?", selectionMode: "single", required: true,
+            options: [{ id: "text", label: "Text" }] }] } });
+      await db.insert(issueComments).values({ companyId, issueId: task, authorType: "user", authorUserId: userId,
+        body: "Check the release notes.", createdAt: new Date("2026-01-01T12:01:00Z") });
+    } }, worker);
+    expect(issue.status).toBe("in_review");
+    await release(runId);
+    const free = await occupy(worker);
+    await issueThreadInteractionService(db).dismissInteraction({ companyId, id: issueId }, question, { userId }, async tx => {
+      await enqueueOwnQuestionDismissalWake(tx, { companyId, issueId, interactionId: question });
+    });
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, `issue_question_dismissed:${question}`));
+    await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId, requestId: wake!.id });
+    const [dismissal] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
+    expect(dismissal?.contextSnapshot?.wakeReason).toBe("issue_question_dismissed");
+    await free();
+    await finishAdmitted(issueId, worker, dismissal!.id, () => "cap", true);
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, dismissal!.id))).toHaveLength(0);
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+  });
+
+  it.each(["claimed child", "queued child", "pending approval", "revision approval", "cleared approval"])("fresh admission respects %s", async order => {
+    const task = await pendingCap(order);
+    const { issueId, runId, cap, worker, due, routes, runs, processWorker } = task;
+    await release(runId);
+    const report = randomUUID(), decision = randomUUID();
+    if (order.endsWith("child")) {
+      const child = randomUUID();
+      await db.insert(issues).values({ id: child, companyId, parentId: issueId, status: "done", title: "Child" });
+      await db.insert(agentWakeupRequests).values({ id: report, companyId, agentId: worker, source: "automation", triggerDetail: "system",
+        reason: "issue_children_completed", status: order.startsWith("claimed") ? "claimed" : "queued", claimedAt: new Date(),
+        requestedByActorType: "system", requestedByActorId: "native-status-committer", payload: { issueId, completedChildIssueId: child,
+          _paperclipWakeContext: { issueId, wakeReason: "issue_children_completed", nativeChildCompletionDecisionId: decision,
+            completedChildIssueId: child, childIssueSummaries: [{ id: child, summary: "Child complete." }] } } });
+      if (order.startsWith("claimed")) expect(await routes.heartbeat.dispatchPendingNativeStatusWakeups({ companyId, requestId: report }))
+        .toMatchObject({ deferred: 1 });
+    } else {
+      const [approval] = await db.insert(approvals).values({ companyId, type: "request_board_approval", requestedByAgentId: worker,
+        status: order.startsWith("revision") ? "revision_requested" : "pending", payload: { title: "Proceed?" } }).returning();
+      await issueApprovalService(db).link(issueId, approval!.id, { userId });
+      if (order === "cleared approval") {
+        await db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
+        expect(await due()).toMatchObject({ outcome: "promoted" });
+        return;
+      }
+    }
+    if (cap) expect(await due()).toMatchObject({ outcome: "gate_suppressed" });
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+    if (order.endsWith("child")) {
+      await db.update(agentWakeupRequests).set({ claimedAt: new Date(Date.now() - 61_000) }).where(eq(agentWakeupRequests.id, report));
+      await processWorker();
+      await routes.heartbeat.dispatchPendingNativeStatusWakeups({ companyId, requestId: report });
+      await routes.heartbeat.drainActiveRunExecutions();
+      expect((await runs()).filter(r => r.contextSnapshot?.nativeChildCompletionDecisionId === decision)).toMatchObject([{
+        status: "succeeded", contextSnapshot: { childIssueSummaries: [{ summary: "Child complete." }] } }]);
+    }
+  });
+
+  it.each(["scheduled", "queued", "workspace"])("a person owns Retry before start: %s", async order => {
+    const { issueId, runId, cap, worker, due, routes, wakes, runs, processWorker } = await pendingCap(order);
+    await release(runId);
+    const free = await occupy(worker);
+    if (order === "queued" && cap) expect(await due()).toMatchObject({ outcome: "promoted" });
+    const key = randomUUID();
+    const request = await routes.boardRetry(issueId, cap?.id ?? runId, key);
+    expect(await routes.boardRetry(issueId, cap?.id ?? runId, key)).toBe(request);
+    const click = (await wakes()).find(w => w.id === request)!;
+    expect(click).toMatchObject({ requestedByActorType: "user", requestedByActorId: userId, reason: "task_retry" });
+    if (cap) expect.soft((await runs()).find(r => r.id === cap.id)).toMatchObject({ status: "cancelled", startedAt: null });
+    const queued = (await runs()).find(r => r.id === click.runId)!;
+    expect.soft(queued).toMatchObject({ status: "queued", contextSnapshot: { taskRetryRequestId: request } });
+    let consumer = queued.id;
+    if (order === "workspace") {
+      const now = new Date();
+      await db.update(issues).set({ executionRunId: consumer }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: "workspace_busy",
+        contextSnapshot: { ...queued.contextSnapshot, workspaceBusyDeferredWhileAssignee: true },
+        resultJson: { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false }, cancellation: {
+          source: "control_plane", expected: true, initiator: { type: "system" }, reason: "Workspace in use", recordedAt: now.toISOString() } } })
+        .where(eq(heartbeatRuns.id, consumer));
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, queued.wakeupRequestId!));
+      const retry = await routes.heartbeat.scheduleBoundedRetry(consumer, { now, retryReason: "workspace_busy",
+        wakeReason: "workspace_busy_retry", delayMs: 60_000, maxAttempts: 2 });
+      expect(retry.outcome).toBe("scheduled");
+      if (retry.outcome !== "scheduled") throw new Error("The saved click lost its workspace retry");
+      consumer = retry.run.id;
+      expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: consumer,
+        now: retry.run.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+    }
+    await processWorker();
+    await free();
+    await routes.heartbeat.resumeQueuedRunsForAgent(companyId, worker);
+    await routes.heartbeat.drainActiveRunExecutions();
+    expect((await runs()).filter(r => r.id !== runId && r.status === "succeeded" && r.contextSnapshot?.wakeReason !== "issue_disposition_repair"))
+      .toMatchObject([{ id: consumer, stdoutExcerpt: expect.stringContaining("received") }]);
+  });
+
+  it.each(["configuration", "controller loss"])('a cap cannot escape through %s re-preparation', async order => {
+    const { issueId, runId, cap, due, routes, runs } = await pendingCap(order);
+    await release(runId);
+    if (cap) {
+      expect(await due()).toMatchObject({ outcome: "promoted" });
+      await db.update(issues).set({ executionRunId: cap.id, checkoutRunId: cap.id }).where(eq(issues.id, issueId));
+      const [current] = await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date(), executionStage: "preparing",
+        runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } } }).where(eq(heartbeatRuns.id, cap.id)).returning();
+      if (order === "configuration") {
+        expect(await parkConfigurationSupersession(db, current!)).toBe("parked");
+        await requeueConfigurationSupersession(db, current!);
+      } else {
+        await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), errorCode: "process_lost",
+          resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } }).where(eq(heartbeatRuns.id, cap.id));
+        await db.update(agentWakeupRequests).set({ status: "failed", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, cap.wakeupRequestId!));
+        const retry = await routes.heartbeat.scheduleBoundedRetry(cap.id, { now: new Date() });
+        expect.soft(retry.outcome).toBe("not_scheduled");
+      }
+      expect.soft((await runs()).filter(r => ["scheduled_retry", "queued", "running"].includes(r.status))).toHaveLength(0);
+    }
+    expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
+      unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
+  });
+
+  it.each(["normal", "reusable lease"])("quiet cap continues once: %s", async order => {
     const { worker, runId, issueId, routes, cap, due, runs } = await pendingCap(order);
     await release(runId);
     if (order === "reusable lease") await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: runId,
       leasePolicy: "reuse_by_environment", status: "retained", cleanupStatus: "success", provider: "sandbox" });
     const free = await occupy(worker);
-    if (order === "early Retry") {
-      const retry = await requestTaskRetry({ db, companyId, issueId, actorId: userId, actorSource: "session",
-        idempotencyKey: randomUUID(), observedRunId: cap.id });
-      expect(retry).toMatchObject({ accepted: true, scheduledRetryRunId: cap.id });
-      await routes.heartbeat.retryScheduledRetryNow({ issueId, actor: { actorType: "user", actorId: userId } });
-      await routes.heartbeat.resumeTaskRetry(companyId, retry.requestId!);
-    } else expect(await due()).toMatchObject({ outcome: "promoted" });
+    expect(await due()).toMatchObject({ outcome: "promoted" });
     expect(await due()).toMatchObject({ outcome: "not_promoted" });
     expect((await runs()).find(row => row.id === cap.id)?.status).toBe("queued");
     await free();
