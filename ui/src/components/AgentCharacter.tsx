@@ -16,7 +16,7 @@ function loadCharacterModules() {
 }
 // A set other than cap-v1 draws with the pack's live module (the fork's stub has none, so its still shows).
 let packModules: Promise<[typeof import("@/lib/character-pack").runtime, typeof import("@/lib/character-pack").library]> | undefined;
-const loadModules = (version: string): NonNullable<typeof packModules> => shownCharacterVersion(version) === "cap-v1" ? loadCharacterModules()
+const loadModules = (version: string): NonNullable<typeof packModules> => version === "cap-v1" ? loadCharacterModules()
   : packModules ??= import("@/lib/character-pack").then(pack => Promise.all([pack.runtime, pack.library])).catch(error => { packModules = undefined; throw error; });
 export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   state?: CharacterState;
@@ -30,7 +30,7 @@ export interface AgentCharacterProps extends Omit<AgentAvatarProps, "pose"> {
   animationGroup?: "hero" | "org-chart";
 }
 export function AgentCharacter({ agent, appearance, size = 256, state = "idle", muted = false, motion = "auto", transitionStates = false, trackingRegion, trackingScope = "region", followCursor = true, followRotation = true, animationGroup = "hero", className, label, name }: AgentCharacterProps) {
-  const identity = useMemo(() => resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id), [appearance, agent?.appearance, agent?.id]);
+  const identity = useMemo(() => { const stored = resolveAgentAppearance(appearance ?? agent?.appearance, agent?.id); return { ...stored, characterVersion: shownCharacterVersion(stored.characterVersion) }; }, [appearance, agent?.appearance, agent?.id]);
   const root = useRef<HTMLSpanElement>(null), host = useRef<HTMLSpanElement>(null), player = useRef<Player | null>(null);
   const slotId = useRef(Symbol("agent-character"));
   const slots = animationGroup === "org-chart" ? orgChartCharacterSlots : characterSlot;
