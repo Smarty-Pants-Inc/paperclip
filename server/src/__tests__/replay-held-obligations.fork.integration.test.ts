@@ -203,7 +203,8 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     expect((await f.readAction()).returnOwnerAgentId).toBe(f.agentId);
   });
 
-  it.each(["AI", "directory", "two workspace"])("a late peer after %s waits has one board decision", async shape => {
+  it.each([["AI", true], ["directory", true], ["two workspace", true], ["AI", false], ["directory", false], ["two workspace", false]] as const)(
+    "a late peer after %s waits (typed pre-provider proof: %s)", async (shape, typed) => {
     const f = await fixture("native_restart_recovery_blocked");
     const [errorCode, kind] = shape === "AI" ? ["ai_connection_busy", "ai_connection_wait"] : shape === "directory"
       ? ["agent_directory_busy", "agent_directory_wait"] : ["workspace_busy", "workspace_wait"];
@@ -212,15 +213,21 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
       await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runtimeMode: "legacy",
         invocationSource: "automation", status: "cancelled", errorCode, createdAt: at, startedAt: at, finishedAt: new Date(at.getTime() + 500),
         usageJson: { ledgerScope: { issueId: f.issueId } }, contextSnapshot: { issueId: f.issueId, wakeReason: "issue_commented" },
-        resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
+        resultJson: { ...(typed ? { executionRecovery: { kind, providerWorkStarted: false } } : {}), cancellation: { source: "control_plane", expected: true,
           initiator: { type: "system" }, reason: "Waiting for the shared resource", recordedAt: at.toISOString() } } });
     }
     await f.peer();
     await f.approve();
     await f.sweep();
     await f.sweep(true);
-    expect((await f.runs()).filter(r => r.status !== "cancelled")).toHaveLength(0);
-    expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active" } }]);
+    const started = (await f.runs()).filter(r => r.status !== "cancelled");
+    if (typed) {
+      expect(started).toMatchObject([{ status: "succeeded", retryOfRunId: f.runId, contextSnapshot: { wakeCommentIds: [f.commentId] } }]);
+      expect(await f.cards()).toHaveLength(0);
+    } else {
+      expect(started).toHaveLength(0);
+      expect(await f.cards()).toMatchObject([{ subject: { id: f.actionId, status: "active" } }]);
+    }
   });
 
   it("a newer queued wake supersedes a remote retry despite the retained lock; later work still runs once", async () => {
@@ -257,7 +264,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
         status: "cancelled", errorCode: busy ? "workspace_busy" : "cancelled", createdAt: at(155), startedAt: at(154), finishedAt: at(153),
         usageJson: shape === "workspace_busy" || shape === "busy missing legacy proof" ? null : { ledgerScope: { issueId } },
         resultJson: shape === "unverified" ? null : {
-          ...(busy && !shape.endsWith("proof") ? { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } } : {}),
+          ...(["workspace_busy", "busy with usage"].includes(shape) ? { executionRecovery: { kind: "workspace_wait", providerWorkStarted: false } } : {}),
           ...(shape === "later Stop" ? { cancelledByActorType: "user", cancelledByUserId: f.userId } : {}),
           cancellation: { source: busy ? "control_plane" : "unknown", expected: busy, initiator: { type: "system" },
             reason: busy ? "Workspace busy" : "Native session cancelled", recordedAt: at(153).toISOString() },
@@ -277,7 +284,7 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     await f.sweep();
     await f.sweep();
     const started = (await f.runs()).filter(r => r.status !== "cancelled");
-    if (shape === "workspace_busy") {
+    if (shape === "workspace_busy" || shape === "busy with usage") {
       expect(started.map(r => r.status)).toEqual(["succeeded"]);
       expect(started[0]).toMatchObject({ retryOfRunId: runId, contextSnapshot: { wakeCommentIds: [f.commentId] } });
     } else {
