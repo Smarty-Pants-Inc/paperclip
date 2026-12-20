@@ -35,7 +35,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
   const fixture = nativeRestartFixture();
   const { seedRun } = fixture;
 
-  async function seedContinuation(label: string, failure = SANDBOX_STORAGE_UPLOAD_ERROR) {
+  async function seedContinuation(label: string, failure = SANDBOX_STORAGE_UPLOAD_ERROR, transport = "sandbox") {
     const { companyId, agentId, runtimeRoot } = fixture.current;
     const seeded = await seedRun(label);
     const { db, issueId, runId } = seeded;
@@ -139,7 +139,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
     }).where(eq(heartbeatRuns.id, runId));
     const target = {
       kind: "remote",
-      transport: "sandbox",
+      transport,
       environmentId,
       leaseId,
       remoteCwd,
@@ -165,7 +165,7 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
     };
     const finalization = async () => (await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]!;
     const actions = async () => db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    return { db, companyId, agentId, runtimeRoot, issueId, runId, execution, seeded, attempt, finalization, actions, providerSessionId };
+    return { db, companyId, agentId, issueId, runId, seeded, attempt, finalization, actions, providerSessionId };
   }
 
   it("retries a sandbox storage upload failure before provider work on a carried checkpoint and ends attempt 3 at a visible card", async () => {
@@ -265,6 +265,15 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
     });
   }, 120_000);
 
+  it("does not infer a sandbox upload failure on another transport", async () => {
+    const f = await seedContinuation("STORAGE-SSH", SANDBOX_STORAGE_UPLOAD_ERROR, "ssh");
+    await f.attempt();
+    expect(await f.finalization()).toMatchObject({
+      phase: "terminal_failure", nextAttemptAt: null,
+      failureDetail: { recoveryMode: "ambiguous_state" },
+    });
+  }, 120_000);
+
   it("keeps the same failure after a provider event of this run in ambiguous_state", async () => {
     const f = await seedContinuation("STORAGE-UPLOAD-CONTROL");
     await f.db.insert(heartbeatRunEvents).values({
@@ -289,7 +298,6 @@ describeEmbeddedPostgres("carried-checkpoint continuation storage upload failure
       },
     });
     const hold = (await f.actions()).find(row => row.cause === final.failureCode);
-    expect(hold).toMatchObject({ status: "active", wakePolicy: null });
-    expect(hold?.ownerType).not.toBe("agent");
+    expect(hold).toMatchObject({ status: "active", wakePolicy: null, ownerType: "system" });
   }, 120_000);
 });
