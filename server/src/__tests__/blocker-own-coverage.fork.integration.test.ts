@@ -153,9 +153,8 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     expect(await cards(companyId)).toEqual([]);
   });
 
-  it.each(["scheduled", "running", "none", "active terminal", "exhausted", "complete", "awaiting evidence", "not adopted", "different run"])(
-    "reads a blocked task while its saved files are being recovered: %s", async (phase) => {
-      const { companyId, workerId } = await seedCompany();
+  async function fileRecovery(phase: string) {
+      const { companyId, workerId, reviewerId } = await seedCompany();
       const userId = "decision-owner";
       await h.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId,
         status: "active", membershipRole: "admin" });
@@ -206,6 +205,12 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       app.use("/api", issueRoutes(h.db, createStorageService(createLocalDiskStorageProvider(join(tmpdir(), companyId)))), attentionRoutes(h.db));
       app.use(errorHandler);
       const api = `/api/companies/${companyId}`;
+      return { companyId, reviewerId, userId, issueId, runId, app, api };
+  }
+
+  it.each(["scheduled", "running", "none", "active terminal", "exhausted", "complete", "awaiting evidence", "not adopted", "different run"])(
+    "reads a blocked task while its saved files are being recovered: %s", async (phase) => {
+      const { issueId, app, api } = await fileRecovery(phase);
       const detail = (await request(app).get(`/api/issues/${issueId}`).expect(200)).body;
       const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
       const covered = ["scheduled", "running", "active terminal"].includes(phase);
@@ -218,6 +223,43 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
       expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
       expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(covered ? 0 : 1);
     });
+
+  it.each(["scheduled", "running"])("keeps a cancelled dependency visible during a %s save, including with a deferred Retry", async phase => {
+    const { issueId, companyId, reviewerId, runId, userId, app, api } = await fileRecovery(phase);
+    // A second blocked task reaches the same save through a dependency edge.
+    const parentId = await h.insertIssue({ companyId, identifier: "ATN-3", title: "Waiting on recovery", status: "blocked" });
+    await h.db.insert(issueRelations).values({ companyId, issueId, relatedIssueId: parentId, type: "blocks" });
+    expect((await coverage(companyId, issueId))?.state).toBe("covered");
+    expect((await coverage(companyId, parentId))?.state).toBe("covered");
+    const dependencyId = await blockOnDependency(companyId, issueId, reviewerId);
+    await issueService(h.db).update(dependencyId, { status: "cancelled" });
+    const checkDependency = async () => {
+      for (const id of [issueId, parentId]) {
+        const detail = (await request(app).get(`/api/issues/${id}`).expect(200)).body;
+        expect.soft(detail.blockerAttention).toMatchObject({ state: "needs_attention", blockingTreeLive: false,
+          attentionBlockerCount: 1, terminalBlockerIssueId: dependencyId });
+      }
+      const [summary] = (await request(app).get(`${api}/issues/summaries`).query({ ids: issueId }).expect(200)).body;
+      expect.soft(summary.blockerAttention).toMatchObject({ state: "needs_attention", attentionBlockerCount: 1 });
+      const mine = (await request(app).get(`${api}/attention?view=mine&all=true`).expect(200)).body;
+      expect.soft(mine.items).toMatchObject([{ sourceKind: "blocker_attention", subject: { id: dependencyId } }]);
+      expect.soft((await request(app).get(`${api}/attention?view=company&all=true`).expect(200)).body.items).toEqual([]);
+      expect.soft((await request(app).get(`${api}/attention/summary`).expect(200)).body.totalCount).toBe(1);
+    };
+    await checkDependency();
+    const receipt = await requestTaskRetry({ db: h.db, companyId, issueId, actorId: userId, actorSource: "session",
+      observedRunId: runId, idempotencyKey: randomUUID() });
+    expect(receipt.accepted).toBe(true);
+    const [wake] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null, payload: { issueId, taskRetry: { sourceRunId: runId } } });
+    const [hold] = await h.db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+    const state = readSystemRecovery(hold!.evidence)!;
+    expect(state).toMatchObject({ state: phase, intentId: receipt.requestId });
+    await checkDependency();
+    const spent = failSystemRecovery(state, new SystemRecoveryFailure("source_unavailable", "use_alternative_strategy"));
+    expect(await updateSystemRecovery(h.db, { companyId, issueId, runId, actionId: hold!.id }, state, spent)).toBe(true);
+    await checkDependency();
+  });
 
   it.each(["active", "escalated", "none"])("routes an assigned channel task with a stranded hold: %s", async (status) => {
     const { companyId, workerId } = await seedCompany();
