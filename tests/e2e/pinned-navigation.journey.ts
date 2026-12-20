@@ -5,10 +5,10 @@ async function json(response: APIResponse | Response) {
   return response.json();
 }
 
-async function workspace(request: APIRequestContext, name: string) {
+async function workspace(request: APIRequestContext, name: string, coordinatorWorkspaceEnabled = true) {
   const { id, issuePrefix } = await json(await request.post("/api/companies", { data: { name } }));
   const root = `/api/companies/${id}`;
-  await json(await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: true } }));
+  await json(await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled } }));
   return { id, root, url: `/${issuePrefix}/issues`, prefs: `${root}/sidebar-preferences/me` };
 }
 
@@ -64,6 +64,33 @@ test("a failed pin read leaves the main pages usable but not editable", async ({
   await expect(page.getByRole("dialog", { name: "New task", exact: true })).toBeVisible();
   expect(writes).toEqual([]);
   expect((await json(await request.get(prefs))).pinnedNavigation).toBeNull();
+});
+
+test("a failed first read on a warm reload shows the cached pins read-only", async ({ page, request }) => {
+  const { id, url, prefs } = await workspace(request, "Warm read failure");
+  const cached = ["/projects", "/search"];
+  await json(await request.put(prefs, { data: { expectedUserId: "local-board", expectedPinnedNavigation: null, pinnedNavigation: cached } }));
+  const sidebar = page.locator("aside.coordinator-sidebar");
+  const links = sidebar.locator(".design-sidebar-pinned-row a");
+  await page.goto(url);
+  await expect(links).toHaveText(["Projects", "Search"]);
+  await expect(sidebar.getByRole("button", { name: "Reorder pinned Projects" })).toBeVisible();
+  const cacheKey = `paperclip.coordinator.pins:${id}:local-board`;
+  await expect.poll(() => page.evaluate(key => localStorage.getItem(key), cacheKey)).toBe(JSON.stringify(cached));
+  const writes: string[] = [];
+  await page.route(`**${prefs}`, route => {
+    if (route.request().method() === "GET") return route.abort("blockedbyclient");
+    writes.push(route.request().method());
+    return route.continue();
+  });
+  await page.reload();
+  await expect(sidebar.getByRole("alert")).toContainText("Couldn’t load pinned items");
+  await expect(links).toHaveText(["Projects", "Search"]);
+  await expect(sidebar.locator('button[aria-label^="Reorder pinned "], button[aria-label^="Unpin "]')).toHaveCount(0);
+  await sidebar.getByRole("button", { name: "More workspace pages" }).click();
+  await expect(page.getByRole("button", { name: "Pin Tasks", exact: true })).toBeDisabled();
+  await page.keyboard.press("Escape");
+  expect(writes).toEqual([]);
 });
 
 test("a failed cross-tab refetch keeps the last saved order visible and read-only", async ({ page, request }) => {
@@ -193,5 +220,27 @@ test("first sign-in imports only my pins, one company at a time; server order wi
     );
   } finally {
     await fresh.close();
+  }
+});
+
+test("Classic navigation never imports legacy browser pins on first load", async ({ page, request }) => {
+  const original = await json(await request.get("/api/workspace-preferences/me"));
+  const { root, url, prefs } = await workspace(request, "Classic navigation", false);
+  try {
+    await page.goto("/api/health");
+    await page.evaluate(() => localStorage.setItem("paperclip.coordinator.pinned-nav.v1:local-board", JSON.stringify(["/search", "/projects"])));
+    const writes: string[] = [];
+    await page.route(`**${prefs}`, route => {
+      const method = route.request().method();
+      if (method !== "GET") writes.push(method);
+      return route.continue();
+    });
+    await page.goto(url);
+    await expect(page.getByRole("navigation").getByRole("button", { name: "New Task", exact: true })).toBeVisible();
+    await page.waitForLoadState("networkidle");
+    expect(writes).toEqual([]);
+    expect((await json(await request.get(prefs))).pinnedNavigation).toBeNull();
+  } finally {
+    await request.put(`${root}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled: original.coordinatorWorkspaceEnabled } });
   }
 });

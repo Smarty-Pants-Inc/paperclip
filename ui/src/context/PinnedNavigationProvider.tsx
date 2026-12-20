@@ -4,6 +4,7 @@ import { ApiError } from "@/api/client";
 import { useAccountIdentity } from "@/api/companies-query";
 import { sidebarPreferencesApi } from "@/api/sidebarPreferences";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
+import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { PinnedNavigationContext, type PinUpdate } from "@/hooks/usePinnedNavigation";
 import { legacyPinKey } from "@/lib/navigation-pin-keys";
 import { retryTransientOnly } from "@/lib/query-client";
@@ -51,16 +52,20 @@ async function loadPins(userId: string, companyId: string) {
 export function PinnedNavigationProvider({ children }: { children: ReactNode }) {
   const { selectedCompanyId: companyId, companies } = useCompany();
   const { userId, current } = useAccountIdentity();
+  const coordinatorWorkspace = useCoordinatorWorkspaceEnabled();
   const client = useQueryClient();
   const queryKey = useMemo(() => queryKeys.sidebarPreferences.pins(companyId, userId), [companyId, userId]);
   const cacheKey = `paperclip.coordinator.pins:${companyId}:${userId}`;
   const enabled = Boolean(current && companyId && userId && companies.some(company => company.id === companyId));
+  // Sidebar pins belong to the coordinator sidebar. Classic navigation keeps
+  // its own browser-local behavior and must not read or import server pins.
+  const queryEnabled = enabled && coordinatorWorkspace.loaded && coordinatorWorkspace.enabled;
   // The query cache also contains optimistic edits. Only server answers may
   // supply the comparison value, including null for an unsaved default list.
   const confirmed = useRef(new Map<string, string[] | null>());
   const query = useQuery({
     queryKey,
-    enabled,
+    enabled: queryEnabled,
     queryFn: async ({ signal }) => {
       const saved = await loadPins(userId!, companyId!);
       if (!signal.aborted) confirmed.current.set(cacheKey, saved);
@@ -71,7 +76,10 @@ export function PinnedNavigationProvider({ children }: { children: ReactNode }) 
     placeholderData: () => enabled ? cachedPins(cacheKey) : undefined,
   });
   // A failed refresh keeps the last list visible, but only a successful read allows edits.
-  const pins = query.data ?? (query.error ? defaults : undefined);
+  // The server read can fail before the cache returns as data, so fall back to
+  // the last successful list for this account and company before defaults.
+  const cached = enabled ? cachedPins(cacheKey) : undefined;
+  const pins = query.data ?? (query.error ? cached ?? defaults : undefined);
   const canPin = enabled && query.isSuccess && !query.isPlaceholderData;
   useEffect(() => {
     if (canPin && query.data && !client.isMutating({ mutationKey: queryKey })) cachePins(cacheKey, query.data);
