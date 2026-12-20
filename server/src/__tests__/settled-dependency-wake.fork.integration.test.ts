@@ -2,6 +2,10 @@ import { and, eq, ne, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { agentWakeupRequests, environmentLeases, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getExecutionBlocker } from "../services/execution-blocker.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
+import { settleCompletedTurnCleanupHolds } from "../services/native-runtime/completed-turn-cleanup-hold-settlement.js";
+import { stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { buildIssueBlockersResolvedWakeIdempotencyKey } from "../services/issue-dependency-wakeups.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
@@ -13,14 +17,14 @@ describe("a dependency wake saved behind a native recovery hold", () => {
   beforeAll(() => closeProcessRunAdmission());
   afterAll(() => resetProcessRunAdmissionForTests());
 
-  async function seed(options: { missing?: boolean; active?: "scheduled" | "complete"; person?: boolean } = {}) {
+  async function seed(options: { missing?: boolean; active?: "scheduled" | "complete"; person?: boolean; stop?: boolean; blocked?: boolean } = {}) {
     const { companyId, issue, source, agent, actorId } = await ctx.fixture();
     const { db } = ctx;
     const issueId = issue.id, runId = source.id, agentId = agent.id;
     const startedAt = new Date(Date.now() - 60_000);
     await db.update(heartbeatRuns).set({ status: "queued", errorCode: null, resultJson: null,
       createdAt: startedAt, finishedAt: null }).where(eq(heartbeatRuns.id, runId));
-    await db.update(issues).set({ status: "in_progress", executionRunId: runId }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ status: options.blocked ? "blocked" : "in_progress", executionRunId: runId }).where(eq(issues.id, issueId));
     const [blocker] = await db.insert(issues).values({ companyId, title: "Completed dependency", status: "done", completedAt: new Date() }).returning();
     await db.insert(issueRelations).values({ companyId, issueId: blocker.id, relatedIssueId: issueId, type: "blocks" });
     if (!options.person) {
@@ -29,6 +33,16 @@ describe("a dependency wake saved behind a native recovery hold", () => {
         allowRunCoalescing: false, requestedByActorType: "system", payload: { issueId, resolvedBlockerIssueId: blocker.id },
         idempotencyKey: buildIssueBlockersResolvedWakeIdempotencyKey({ dependentIssueId: issueId, resolvedBlockerIssueId: blocker.id }),
         contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_blockers_resolved", resolvedBlockerIssueId: blocker.id } });
+    }
+    if (options.stop) {
+      const [queued] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      // Simulate the queue claim winning the race with the board Stop. The actual Stop
+      // writer must fence the starting run before it fails and leaves its hold.
+      await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, startedAt })
+        .where(eq(heartbeatRuns.id, runId));
+      await stopQueuedRun(db, queued, { pressedAt: new Date().toISOString(), userId: actorId });
+      const [stopped] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      expect(stopped.resultJson?.personStop).toBeDefined();
     }
     await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
     // Use the receipt's PostgreSQL clock, not the harness's simulated timer.
@@ -62,11 +76,11 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     const runs = () => db.select({ wake: heartbeatRuns.wakeupRequestId, status: heartbeatRuns.status, context: heartbeatRuns.contextSnapshot })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId)));
     const receipt = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))[0];
-    return { companyId, issueId, runId, wake, hold, runs, pass, receipt };
+    return { companyId, issueId, runId, agentId, actorId, wake, hold, runs, pass, receipt };
   }
 
-  it.each(["terminal failure", "missing finalization"])("promotes once after a resolved hold: %s", async scenario => {
-    const f = await seed({ missing: scenario === "missing finalization" });
+  it.each(["terminal failure", "missing finalization", "dependency only"])("promotes once after a resolved hold: %s", async scenario => {
+    const f = await seed({ missing: scenario === "missing finalization", blocked: scenario === "dependency only" });
     expect(await getExecutionBlocker(ctx.db, f.companyId, f.issueId)).toBeNull();
     await Promise.all([f.pass(), f.pass()]);
     await f.pass();
@@ -82,17 +96,81 @@ describe("a dependency wake saved behind a native recovery hold", () => {
     expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
   });
 
-  it.each(["Stop", "different run", "earlier receipt", "unfinished", "cleanup"])("keeps a wake parked: %s", async reason => {
-    const f = await seed();
-    if (reason === "Stop") await ctx.db.update(heartbeatRuns).set({ resultJson: { personStop: { userId: "board" } } }).where(eq(heartbeatRuns.id, f.runId));
-    if (reason === "different run") await ctx.db.update(issueRecoveryActions).set({ evidence: { runId: f.wake.id } }).where(eq(issueRecoveryActions.id, f.hold.id));
+  it.each(["Stop", "different run", "ambiguous history", "earlier receipt", "unfinished", "cleanup"])("keeps a wake parked: %s", async reason => {
+    const f = await seed({ stop: reason === "Stop" });
+    if (reason === "different run" || reason === "ambiguous history") {
+      const [other] = await ctx.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+        contextSnapshot: { issueId: f.issueId }, runtimeMode: "native", nativeIssueId: f.issueId, status: "failed",
+        createdAt: new Date(f.wake.requestedAt.getTime() - (reason === "ambiguous history" ? 120_000 : 30_000)),
+        finishedAt: sql`clock_timestamp()` }).returning();
+      await ctx.db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: other.id, phase: "terminal_failure" });
+      if (reason === "ambiguous history") await ctx.db.update(agentWakeupRequests)
+        .set({ payload: sql`${agentWakeupRequests.payload} - 'dependencyWait'` }).where(eq(agentWakeupRequests.id, f.wake.id));
+      else await ctx.db.update(issueRecoveryActions).set({ evidence: { runId: other.id } }).where(eq(issueRecoveryActions.id, f.hold.id));
+    }
     if (reason === "earlier receipt") await ctx.db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - 120_000) }).where(eq(agentWakeupRequests.id, f.wake.id));
     if (reason === "unfinished") await ctx.db.update(nativeRunFinalizations).set({ phase: "retryable_failure" }).where(eq(nativeRunFinalizations.runId, f.runId));
     if (reason === "cleanup") await ctx.db.insert(environmentLeases).values({ companyId: f.companyId, issueId: f.issueId,
       heartbeatRunId: f.runId, provider: "local", status: "active" });
+    const before = await f.runs();
+    await f.pass();
+    expect(await f.runs()).toEqual(before);
+    expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+  });
+
+  it("releases older unstamped input with one possible source", async () => {
+    const f = await seed();
+    await ctx.db.update(agentWakeupRequests).set({ payload: sql`${agentWakeupRequests.payload} - 'dependencyWait'` })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    await f.pass();
+    expect(await f.runs()).toMatchObject([{ wake: f.wake.id, status: "queued" }]);
+  });
+
+  const descriptor = { owner: "board" as const, action: "Wait for board sign-off" };
+  it("does not undo a board block that cleanup settlement deliberately kept", async () => {
+    const f = await seed();
+    const { db } = ctx;
+    const { companyId, issueId, runId } = f;
+    await db.update(heartbeatRuns).set({ errorCode: "native_session_cleanup_quarantined", runnerProfileJson: {
+      sessionCheckpoint: { identity: { runId }, activeTurnId: null, terminal: { turnTerminalState: "completed" } },
+    } }).where(eq(heartbeatRuns.id, runId));
+    const [blocked] = await db.update(issues).set({ status: "blocked", blockedTransitionAt: new Date() }).where(eq(issues.id, issueId)).returning();
+    await db.update(issueRecoveryActions).set({ cause: "native_session_cleanup_quarantined", outcome: "blocked", ownerType: "board",
+      evidence: { runId, nativeFailureBlock: { runId, statusVersion: blocked.statusVersion },
+        automaticRecovery: { runId, policy: "preserve_without_replay_v1", replay: "blocked", actionOutcome: "unknown" } },
+    }).where(eq(issueRecoveryActions.id, f.hold.id));
+    await issueService(db).update(issueId, { status: "blocked", unblockDescriptor: descriptor, actorUserId: f.actorId });
+    await settleCompletedTurnCleanupHolds(db, { companyId, issueId, runId, recordId: runId, owner: { kind: "none" }, updatedAt: null },
+      { now: new Date(), proof: { verdict: "gone", reason: "controller_stopped" } });
+    const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.hold.id));
+    expect(hold.evidence.completedTurnCleanupSettlement).toMatchObject({ blockedStatus: "not_owned" });
     await f.pass();
     expect(await f.runs()).toEqual([]);
-    expect(await f.receipt()).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+  });
+
+  it.each(["before claim", "before checkout", "before dispatch", "unchanged"])("checks the task decision: %s", async point => {
+    const f = await seed({ blocked: true });
+    await f.pass();
+    expect(await f.runs()).toHaveLength(1);
+    const block = () => issueService(ctx.db).update(f.issueId, { status: "blocked", unblockDescriptor: descriptor, actorUserId: f.actorId });
+    if (point === "before claim") await block();
+    const heartbeat = heartbeatService(ctx.db, {
+      beforeRunAttempt: async () => { if (point === "before checkout") await block(); },
+      beforeResolvedInteractionContinuationDispatchCheck: async () => { if (point === "before dispatch") await block(); },
+    });
+    resetProcessRunAdmissionForTests();
+    try {
+      await heartbeat.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+      await heartbeat.drainActiveRunExecutions();
+    } finally { closeProcessRunAdmission(); }
+    const [task] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    const turns = (await f.runs()).filter(r => r.wake === f.wake.id);
+    if (point === "unchanged") expect(turns.map(r => r.status)).toEqual(["succeeded"]);
+    else {
+      expect.soft(task).toMatchObject({ status: "blocked", unblockDescriptor: descriptor });
+      expect(turns.map(r => r.status)).toEqual(["cancelled"]);
+    }
   });
 
   it.each(["done", "cancelled"])("does not start a task closed as %s", async status => {
