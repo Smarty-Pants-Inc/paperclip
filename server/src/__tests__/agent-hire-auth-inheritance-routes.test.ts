@@ -518,10 +518,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const childSecret = await createCompanySecret(companyId, "ant-child-key");
     // The parent holds the fixed Claude OAuth binding, which is normally
     // inheritable, but the child already supplies its own Claude credential.
-    // The parent also holds the child's key: an agent key binds only a secret its own agent holds.
     const parent = await seedParentAgent(companyId, "claude_local", {
       CLAUDE_CODE_OAUTH_TOKEN: { ...FIXED_CLAUDE_OAUTH_BINDING },
-      CHILD_KEY_HELD_BY_PARENT: secretRef(childSecret.id),
     });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {
@@ -1178,10 +1176,8 @@ describeEmbeddedPostgres("hired agent provider credential inheritance", () => {
     const companyId = await seedCompany();
     const parentSecret = await createCompanySecret(companyId, "parent-google-genai-key");
     const childSecret = await createCompanySecret(companyId, "child-gemini-key");
-    // The parent also holds the child's key: an agent key binds only a secret its own agent holds.
     const parent = await seedParentAgent(companyId, "opencode_local", {
       GOOGLE_GENERATIVE_AI_API_KEY: secretRef(parentSecret.id),
-      CHILD_KEY_HELD_BY_PARENT: secretRef(childSecret.id),
     });
 
     const res = await hire(agentActor(companyId, parent.id), companyId, {

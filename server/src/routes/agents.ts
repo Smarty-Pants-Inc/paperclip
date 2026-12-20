@@ -3095,9 +3095,13 @@ export function agentRoutes(
     const before = new Set(collectSecretRefs(previousAdapterConfig).map((ref) => key(ref.secretId)));
     const added = collectSecretRefs(nextAdapterConfig).filter((ref) => !before.has(key(ref.secretId)));
     if (added.length === 0) return;
-    const caller = req.actor.agentId ? await svc.getById(req.actor.agentId) : null;
+    // The caller is read within the target's company only.
+    const [caller] = req.actor.agentId
+      ? await db.select({ id: agentsTable.id, adapterConfig: agentsTable.adapterConfig }).from(agentsTable)
+        .where(and(eq(agentsTable.id, req.actor.agentId), eq(agentsTable.companyId, companyId)))
+      : [];
     const held = new Set<string>();
-    if (caller && caller.companyId === companyId) {
+    if (caller) {
       for (const ref of collectSecretRefs(caller.adapterConfig)) held.add(key(ref.secretId));
       if (added.some((ref) => !held.has(key(ref.secretId)))) {
         const rows = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(

@@ -79,7 +79,7 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
   }
 
   async function targetState(companyId: string, targetId: string) {
-    const [row] = await db.select().from(agents).where(eq(agents.id, targetId));
+    const [row] = await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.id, targetId)));
     const bindings = await db.select({ secretId: companySecretBindings.secretId }).from(companySecretBindings).where(and(
       eq(companySecretBindings.companyId, companyId),
       eq(companySecretBindings.targetType, "agent"),
@@ -92,7 +92,7 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
     const { companyId, writerSecret, target, asCaller } = await seed();
     const res = await request(asCaller).patch(`/api/agents/${target.id}`)
       .send({ adapterConfig: { env: { ANTHROPIC_API_KEY: ref(writerSecret.id) } } });
-    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.status).toBe(403);
     expect(res.body.error).toContain("env.ANTHROPIC_API_KEY");
     expect(res.body.error).toContain("/api/agents/me/secret-proposals");
     expect(await targetState(companyId, target.id)).toEqual({ env: {}, boundSecretIds: [] });
@@ -102,7 +102,7 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
     const { companyId, ownSecret, target, asCaller } = await seed();
     const res = await request(asCaller).patch(`/api/agents/${target.id}`)
       .send({ adapterConfig: { env: { ANTHROPIC_API_KEY: ref(ownSecret.id) } } });
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.status).toBe(200);
     expect((await targetState(companyId, target.id)).boundSecretIds).toEqual([ownSecret.id]);
   });
 
@@ -111,9 +111,9 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
     const asBoard = app({ type: "board", userId: "local-board", source: "local_implicit", isInstanceAdmin: true });
     const bound = await request(asBoard).patch(`/api/agents/${target.id}`)
       .send({ adapterConfig: { env: { ANTHROPIC_API_KEY: ref(writerSecret.id) } } });
-    expect(bound.status, JSON.stringify(bound.body)).toBe(200);
+    expect(bound.status).toBe(200);
     const res = await request(asCaller).patch(`/api/agents/${target.id}`).send({ adapterConfig: { model: "claude-sonnet-4-5" } });
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.status).toBe(200);
     expect((await targetState(companyId, target.id)).boundSecretIds).toEqual([writerSecret.id]);
   });
 
@@ -123,7 +123,7 @@ describeEmbeddedPostgres("agent key binding a company secret", () => {
       name: "Hire With Writer Key", role: "engineer", adapterType: "claude_local",
       adapterConfig: { env: { ANTHROPIC_API_KEY: ref(writerSecret.id) } },
     });
-    expect(res.status, JSON.stringify(res.body)).toBe(403);
+    expect(res.status).toBe(403);
     expect(await db.select().from(agents).where(and(eq(agents.companyId, companyId), eq(agents.name, "Hire With Writer Key")))).toEqual([]);
   });
 });
