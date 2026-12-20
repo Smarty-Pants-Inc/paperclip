@@ -810,15 +810,30 @@ export async function readInstanceAdmin(db: Db | DbTransaction, userId: string):
     .then((rows) => rows.length > 0);
 }
 
-/** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
-export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
-  return db.select({ userId: userCompanyPreferences.userId, name: authUsers.name })
+async function primaryAgentOwnersWithStatuses(db: Db | DbTransaction, companyId: string, agentId: string, statuses: string[]) {
+  const rows = await db.select({
+    userId: userCompanyPreferences.userId,
+    name: authUsers.name,
+    status: companyMemberships.status,
+  })
     .from(userCompanyPreferences)
     .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
-      eq(companyMemberships.status, "active")))
+      inArray(companyMemberships.status, statuses)))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+  // Only an active member's name may appear in a refusal; inactive owners keep their id for protection.
+  return rows.map(({ userId, name, status }) => ({ userId, name: status === "active" ? name : null }));
+}
+
+/** The active company members whose primary agent this is (`user_company_preferences.primary_agent_id`). */
+export async function primaryAgentOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active"]);
+}
+
+/** The members whose membership is active, suspended or pending and whose primary agent this is. A suspended or pending owner still owns their main agent for protection; an archived owner does not. */
+export async function primaryAgentProtectionOwners(db: Db | DbTransaction, companyId: string, agentId: string) {
+  return primaryAgentOwnersWithStatuses(db, companyId, agentId, ["active", "suspended", "pending"]);
 }
 
 /**
@@ -1082,7 +1097,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const person = primaryAgentRulePerson(input.actor);
     if (input.actor.type === "agent" && !person) return null;
     if (await exemptFromPrimaryAgentRule(input.actor)) return null;
-    const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
+    const owners = await primaryAgentProtectionOwners(db, input.companyId, input.agentId);
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
     return deny({
       action: input.action,
@@ -1137,7 +1152,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const person = primaryAgentRulePerson(actor);
     if (person === conversationUserId || (actor.type === "agent" && !person)) return null;
     if (await exemptFromPrimaryAgentRule(actor)) return null;
-    const owner = (await primaryAgentOwners(db, companyId, conversationAgentId)).find((row) => row.userId === conversationUserId);
+    const owner = (await primaryAgentProtectionOwners(db, companyId, conversationAgentId)).find((row) => row.userId === conversationUserId);
     if (!owner) return null;
     return deny({
       action: "issue:mutate",
