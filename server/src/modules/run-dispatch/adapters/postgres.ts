@@ -1558,6 +1558,15 @@ export function createPostgresRunDispatchAdapter(
     const cancelLockedRun = async (tx: Db, run: HeartbeatRun, publications: ActivityPublication[]) => {
       if (run.status !== input.expectedStatus) return { outcome: "lost_race" as const };
       const { issueId, facts, decision, executionBlocker } = await decideCurrentRunStaleness(tx, run, input.now, publications);
+      // A retained lease may enter cleanup after promotion. Do not strand
+      // the continuation at the predecessor check or create a cleanup retry.
+      if (issueId && run.status === "queued" && beforeCapTurn(run)) {
+        const result = await capStart(tx, run, decision.stale ? "refusal" : "check", publications);
+        if (result === "restored" || (!decision.stale && result === "superseded")) {
+          return cancelStaleRunInTx(tx, run, issueId, { stale: true, reason: CAP_START_MESSAGE, details: {},
+            errorCode: result === "restored" ? CAP_START_REFUSED : "issue_execution_lock_changed" }, "queued", input.now);
+        }
+      }
       if (!decision.stale || !issueId) {
         if (input.expectedStatus === "queued" && facts?.isInteractionWake) {
           const existingProfile = parseObject(run.runnerProfileJson);
