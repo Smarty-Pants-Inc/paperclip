@@ -6,6 +6,7 @@ import { HTTP_LOG_REDACT_PATHS, redactCredentialHeaders } from "./http-log-redac
 import {
   isPrivateWebhookHttpRequest,
   isSecretSensitiveHttpRequest,
+  secretSensitiveRouteFamily,
   isPrivateAgentCommentaryHttpRequest,
   isPrivateAgentObservabilityHttpRequest,
   isPrivateMuseHttpRequest,
@@ -260,6 +261,9 @@ export function createHttpLogger(baseLogger: Logger) {
       return `${req.method} ${stripSecretBearingUrlParts(req.url ?? "")} ${res.statusCode} — ${errMsg}`;
     },
     customErrorObject(req, _res, _err, value) {
+      if (secretSensitiveRouteFamily(req.method, requestClassificationUrl(req)) === "gateway_ai_login") {
+        return { ...value, err: { type: "Error", message: "Gateway sign-in request failed" } };
+      }
       if (isPrivateAgentObservabilityHttpRequest(requestClassificationUrl(req))) {
         return { ...value, err: { type: "Error", message: "Agent observability request failed" } };
       }
@@ -310,10 +314,15 @@ export function createHttpLogger(baseLogger: Logger) {
         }
         const toolCall = isPrivateToolCallHttpRequest(requestClassificationUrl(req));
         if (ctx) {
+          const routeFamily = secretSensitiveRouteFamily(
+            req.method,
+            requestClassificationUrl(req),
+          );
           const secretSensitiveRoute = isSecretSensitiveHttpRequest(
             req.method,
             requestClassificationUrl(req),
           );
+          const gatewaySecretRoute = routeFamily === "gateway_ai_login";
           return {
             // Provider SDK and validation errors sometimes echo the supplied
             // credential in their prose. Keep only a non-sensitive type marker
@@ -321,14 +330,18 @@ export function createHttpLogger(baseLogger: Logger) {
             errorContext: secretSensitiveRoute
               ? { name: "Error" }
               : redactSensitive(ctx.error),
-            reqBody: toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
+            reqBody: gatewaySecretRoute
+              ? "[REDACTED]"
+              : toolCall ? "[REDACTED]" : redactSensitive(ctx.reqBody),
             reqParams: redactSensitive(ctx.reqParams),
             ...(toolCall && (req as any).route?.path ? { routePath: (req as any).route.path } : {}),
           };
         }
         const props: Record<string, unknown> = {};
         const { body, params } = req as any;
-        if (toolCall) {
+        if (secretSensitiveRouteFamily(req.method, requestClassificationUrl(req)) === "gateway_ai_login") {
+          props.reqBody = "[REDACTED]";
+        } else if (toolCall) {
           props.reqBody = "[REDACTED]";
         } else if (body && typeof body === "object" && Object.keys(body).length > 0) {
           props.reqBody = redactSensitive(body);

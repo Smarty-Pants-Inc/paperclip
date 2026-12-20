@@ -165,7 +165,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         const [slot] = await db.select().from(toolRuntimeSlots).where(eq(toolRuntimeSlots.id, uuid(req.params.slotId ?? req.params.id)));
         bindCompany(slot); connectionId = slot.connectionId; resource.issueId = slot.issueId;
       }
-      if (purpose === "ai" && req.params.sessionId && (req.actor.type === "agent" || operation.includes("/local/attempts/"))) {
+      if (purpose === "ai" && req.params.sessionId && !operation.includes("/gateway/attempts/") && (req.actor.type === "agent" || operation.includes("/local/attempts/"))) {
         const [session] = await db.select().from(adapterAuthSessions).where(or(eq(adapterAuthSessions.publicSessionId, String(req.params.sessionId)), ...(isUuidLike(String(req.params.sessionId)) ? [eq(adapterAuthSessions.id, String(req.params.sessionId))] : [])));
         if (!session || session.startedByUserId !== userId) throw notFound("Sign-in attempt not found");
         bindCompany(session); resource.selfServiceUserId = session.startedByUserId;
@@ -393,7 +393,7 @@ export function connectionManagementGuard(db: Db, purpose: "tool" | "chat" | "ai
         if (selected.targetType === "project" && text(selected.targetId)) extraResources.push({ ...resource, projectId: String(selected.targetId) });
         if (text(selected.projectId)) extraResources.push({ ...resource, projectId: String(selected.projectId) });
       }
-      if (!connectionId && options.personal && (body.ownership === "personal" || body.grantKind === "user" || req.method === "GET")) resource.selfServiceUserId = userId;
+      if (!connectionId && options.personal && (body.ownership === "personal" || body.grantKind === "user" || req.method === "GET" || operation.includes("/gateway/attempts"))) resource.selfServiceUserId = userId;
       for (const targetId of targets) uuid(targetId);
       // A Paperclip support session never reads, changes or calls the
       // workspace owner's Google Workspace connections.
