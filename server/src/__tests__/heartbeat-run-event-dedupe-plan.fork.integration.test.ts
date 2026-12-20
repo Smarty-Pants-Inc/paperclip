@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -40,14 +41,16 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
   let otherWriter: ReturnType<typeof createDb>;
   let measuredPid = 0;
   let eventIndexes = new Set<string>();
-  const companyId = "40000000-0000-4000-8000-000000000001";
-  const agentId = "40000000-0000-4000-8000-000000000002";
-  const run = (ordinal: number) => `40000000-0000-4000-8000-${String(ordinal).padStart(12, "0")}`;
+  // This invocation's own ids, on its own new database (dropped at the end; nothing is deleted).
+  const companyId = randomUUID();
+  const agentId = randomUUID();
+  const runPrefix = randomUUID().slice(0, 24);
+  const run = (ordinal: number) => `${runPrefix}${String(ordinal).padStart(12, "0")}`;
   // Each case has its own run, so any case runs alone.
   const runs = {
     control: run(10), gap: run(11), replay: run(12), resend: run(13), twoWriters: run(14), lateFirst: run(15),
     concurrentAutocommit: run(16), concurrentInTransaction: run(17), ownerLost: run(18), interior: run(19),
-    genericControl: run(20), genericGap: run(21), reusedGap: run(22), reusedProgressGap: run(23),
+    genericControl: run(20), genericGap: run(21), reusedGap: run(22), reusedProgressGap: run(23), lostMidStream: run(24),
   };
   const withoutFirst = [runs.gap, runs.replay, runs.resend, runs.twoWriters, runs.lateFirst, runs.concurrentAutocommit,
     runs.concurrentInTransaction, runs.ownerLost, runs.genericGap, runs.reusedGap, runs.reusedProgressGap];
@@ -205,7 +208,9 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       select encode(sha256(convert_to('{"sourceSeq":12345}', 'UTF8')), 'hex') as hash`))[0]!.hash);
     // A control streamed 1..50000 in order and keeps its cursor. The other runs miss source sequence 1
     // (an attached successor starts above it) or one interior sequence, and have no cursor.
-    for (const id of [runs.control, runs.genericControl]) await seed(id, `select generate_series(1, ${RUN_EVENTS})`, RUN_EVENTS);
+    for (const id of [runs.control, runs.genericControl, runs.lostMidStream]) {
+      await seed(id, `select generate_series(1, ${RUN_EVENTS})`, RUN_EVENTS);
+    }
     for (const id of withoutFirst) await seed(id, `select generate_series(2, ${RUN_EVENTS + 1})`, null);
     await seed(runs.interior, `select s from generate_series(1, ${RUN_EVENTS}) s where s <> ${RUN_EVENTS / 2}`, null);
     // Production holds many short runs beside the long ones. With these runs alone, every run_id would
@@ -232,17 +237,10 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
       mkdirSync(out, { recursive: true });
       writeFileSync(join(out, "dedupe-plan.json"), `${JSON.stringify(report, null, 2)}\n`);
     }
-    try {
-      await db?.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, companyId));
-      await db?.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.companyId, companyId));
-      await db?.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-      await db?.delete(issues).where(eq(issues.companyId, companyId));
-    } finally {
-      await measured?.$client.end({ timeout: 1 });
-      await otherWriter?.$client.end({ timeout: 1 });
-      await db?.$client.end({ timeout: 1 });
-      await temporary?.cleanup();
-    }
+    await measured?.$client.end({ timeout: 1 });
+    await otherWriter?.$client.end({ timeout: 1 });
+    await db?.$client.end({ timeout: 1 });
+    await temporary?.cleanup();
   });
 
   it("control: a run that streamed 1..50000 in order appends the next 20 in one statement", async () => {
@@ -332,14 +330,15 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     expectBoundedReads(both.plans);
   });
 
-  it("late sequence 1 recounts once, stores the cursor, and the stream continues in one statement", async () => {
+  it("late sequence 1 reads the stored events once, stores the cursor, and the stream continues in one statement", async () => {
     const late = await measure("late-first", connection => appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, [1])));
     expect(receipts(late.result!)).toEqual([["committed", RUN_EVENTS + 1, 1, RUN_EVENTS + 1]]);
     expect((await readRun(runs.lateFirst)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 });
     const continued = await measure("after-late-first", connection =>
       appendHeartbeatRunEventBatch(connection, batchOf(runs.lateFirst, range(RUN_EVENTS + 2, BATCH))));
     expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 2, BATCH));
-    expect(late.summary.recounts).toBe(1);
+    // Sequence 1 joins it to the stored events: the append that stores it reads them once.
+    expect(late.plans.filter(plan => lockedAppend(plan) && plan.eventReads >= EVENT_READ_BUDGET).length).toBeLessThanOrEqual(1);
     expect(continued.sent).toHaveLength(1);
     expectBoundedReads(continued.plans);
   });
@@ -389,15 +388,47 @@ describeEmbeddedPostgres("the event dedupe lookups of a batch append on a run wi
     expectBoundedReads(refused.plans);
   });
 
-  it("an interior gap keeps its exact receipts", async () => {
-    // 1..24999 and 25001..50000 are stored. The highest contiguous sequence is 24999 until 25000 arrives.
-    // Its source holds sequence 1, so it still recounts: recorded, not bounded.
+  it("an interior gap is read once, then each later event reads only its own neighbours", async () => {
+    // 1..24999 and 25001..50000 are stored, from a server that kept no cursor across a gap. The highest
+    // contiguous sequence is 24999 until 25000 arrives. The first append may read the source once to find
+    // that; every later one may not.
     const appended = await measure("interior-gap", connection =>
       appendHeartbeatRunEventBatch(connection, batchOf(runs.interior, range(RUN_EVENTS + 1, BATCH))));
     expect(receipts(appended.result!)).toEqual(range(RUN_EVENTS + 1, BATCH)
       .map((sourceSeq, index) => ["committed", RUN_EVENTS + index, sourceSeq, RUN_EVENTS / 2 - 1]));
-    const filled = await appendHeartbeatRunEventBatch(measured, batchOf(runs.interior, [RUN_EVENTS / 2]));
-    expect(filled[0]!.highestContiguousSourceSeq).toBe(RUN_EVENTS + BATCH);
+    const later = await measure("interior-gap-later", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.interior, range(RUN_EVENTS + 1 + BATCH, BATCH))));
+    expect(receipts(later.result!).map(receipt => receipt[3])).toEqual(range(0, BATCH).map(() => RUN_EVENTS / 2 - 1));
+    const filled = await measure("interior-gap-filled", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.interior, [RUN_EVENTS / 2])));
+    expect(filled.result![0]!.highestContiguousSourceSeq).toBe(RUN_EVENTS + 2 * BATCH);
+    const continued = await measure("interior-gap-continued", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.interior, range(RUN_EVENTS + 1 + 2 * BATCH, BATCH))));
+    expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 1 + 2 * BATCH, BATCH));
+    expect(appended.plans.filter(plan => plan.eventReads >= EVENT_READ_BUDGET).length).toBeLessThanOrEqual(1);
+    expectBoundedReads(later.plans);
+    expect(continued.sent).toHaveLength(1);
+    expectBoundedReads(continued.plans);
+  });
+
+  it("a stream that loses one event keeps its acknowledgement below the gap without reading the run's events", async () => {
+    // The run streamed 1..50000 in order and keeps its cursor. Event 50001 is lost; the stream goes on.
+    const appended = await measure("lost-mid-stream", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.lostMidStream, range(RUN_EVENTS + 2, BATCH))));
+    expect(receipts(appended.result!)).toEqual(range(RUN_EVENTS + 2, BATCH)
+      .map((sourceSeq, index) => ["committed", RUN_EVENTS + 1 + index, sourceSeq, RUN_EVENTS]));
+    const resent = await measure("lost-mid-stream-resent", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.lostMidStream, [RUN_EVENTS + 1])));
+    expect(receipts(resent.result!)).toEqual([["committed", RUN_EVENTS + 1 + BATCH, RUN_EVENTS + 1, RUN_EVENTS + 1 + BATCH]]);
+    expect((await readRun(runs.lostMidStream)).nativeSourceCursors).toEqual({ [SOURCE]: RUN_EVENTS + 1 + BATCH });
+    const continued = await measure("lost-mid-stream-continued", connection =>
+      appendHeartbeatRunEventBatch(connection, batchOf(runs.lostMidStream, range(RUN_EVENTS + 2 + BATCH, BATCH))));
+    expect(receipts(continued.result!).map(receipt => receipt[3])).toEqual(range(RUN_EVENTS + 2 + BATCH, BATCH));
+    expect(continued.sent).toHaveLength(1);
+    expect(appended.summary.recounts + resent.summary.recounts).toBe(0);
+    expectBoundedReads(appended.plans);
+    expectBoundedReads(resent.plans);
+    expectBoundedReads(continued.plans);
   });
 
   it("keeps the exact receipts of out-of-order batches on short runs", async () => {

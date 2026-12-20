@@ -6,7 +6,7 @@ import { projectGitAuthorizationService } from "../../../services/project-git-au
 import { notifyStrandedAgentStatus } from "../../../services/live-run-recovery-notifications.js";
 import { retireStoppedNativeStatusRetry } from "../../../services/native-runtime/native-status-retry-supersession.js";
 import { handedBackDecision } from "../../../services/native-runtime/refused-waiter-handback.js";
-import { savedReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
+import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../services/native-runtime/handed-back-input-authority.js";
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
@@ -613,7 +613,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
       if (activePauseHold) return "pause_hold";
       const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
       if (!task) return "task_missing";
-      return await savedReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
+      return await handedBackReceiptCurrent(tx, task, agentId, decision) ? null : "not_current";
     },
 
     async getPauseHoldFacts({ companyId, issueId, wakeAgentId, deferredContextSeed, requestedByActorType, requestedByActorId }) {
@@ -815,11 +815,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async claimDeferredWakeForPromotion({ companyId, wakeId, now }) {
+      // A comment still waiting at Stop has no provider handback receipt. Bind this promotion
+      // to the releasing run, not a guessed predecessor or a caller-supplied context field.
+      const stop = parseObject(run.resultJson?.personStop);
+      const afterStop = run.runtimeMode === "native" && typeof stop.requestedAt === "string" && typeof stop.userId === "string";
       const claimed = await tx
         .update(agentWakeupRequests)
         .set({
           status: "queued",
           reason: "issue_execution_promoted",
+          payload: sql`case when ${afterStop} and ${agentWakeupRequests.requestedByActorType} = 'user'
+            and ${agentWakeupRequests.requestedByActorId} <> ${afterStop ? stop.userId : null}::text
+            then ${agentWakeupRequests.payload} || jsonb_build_object('promotedAfterPersonStopRunId', ${run.id}::text)
+            when ${agentWakeupRequests.payload} ? 'promotedAfterPersonStopRunId'
+            then ${agentWakeupRequests.payload} - 'promotedAfterPersonStopRunId' else ${agentWakeupRequests.payload} end`,
           claimedAt: null,
           finishedAt: null,
           error: null,
@@ -1357,6 +1366,13 @@ async function recordNativeTerminalRecoveryIfNeeded(tx: Db, run: ReleaseRun, iss
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
           sql`${issueRecoveryActions.evidence}->'automaticRecovery'->>'runId' = ${run.id}`,
         ),
+        // Ours (fork): this run's own system-owned save of its files, not yet continued, is not this incident.
+        // A run that failed before provider work can record that save before this release, so whichever lands
+        // first, the run still gets its continuation (and the save is folded into it, as when the release lands first).
+        sql`not (${issueRecoveryActions.fingerprint} = ${`native-workspace:${run.id}`}
+          and ${issueRecoveryActions.status} = 'resolved' and ${issueRecoveryActions.evidence} ? 'systemRecovery'
+          and ${issueRecoveryActions.evidence}->'freshContinuation' is null
+          and ${issueRecoveryActions.evidence}->'coalescedIntoRecoveryActionId' is null)`,
       ),
     )
     .limit(1);
