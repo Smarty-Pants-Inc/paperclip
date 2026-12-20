@@ -7,6 +7,8 @@ async function json(response: APIResponse) {
 
 test("For you does not show a zero blocked-task count for a blocked task that blocks nothing", async ({ page, request }) => {
   const company = await json(await request.post("/api/companies", { data: { name: "For you zero count check" } }));
+  // The workspace choice belongs to the person, not the company: restore it so later specs keep their workspace.
+  const { coordinatorWorkspaceEnabled } = await json(await request.get("/api/workspace-preferences/me"));
   try {
     // The classic For you row renders the server's whyNow line directly, so this
     // is the real browser surface where a zero-count blocker string appears.
@@ -28,6 +30,8 @@ test("For you does not show a zero blocked-task count for a blocked task that bl
     await expect(row.getByText(/Blocks 0 tasks/)).toHaveCount(0);
     await expect(row.getByText("Needs human attention.", { exact: true })).toBeVisible();
   } finally {
-    await request.delete(`/api/companies/${company.id}`);
+    await request.put(`/api/companies/${company.id}/workspace-preferences/me`, { data: { coordinatorWorkspaceEnabled } })
+      .catch(() => undefined);
+    await request.delete(`/api/companies/${company.id}`).catch(() => undefined);
   }
 });
