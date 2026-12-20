@@ -84,12 +84,13 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId),
       sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' is distinct from 'issue_disposition_repair'`));
     const approve = () => db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
-    async function sweep() {
+    async function sweep(drainFirst = false) {
       const worker = heartbeatService(db);
       await worker.checkAssignedWorkInvariant(scope);
       await continueHeldExecutions(db);
+      if (drainFirst) await worker.resumeDeferredExecutionReceipts({ companyId });
       await deliverReconciledExecutions(db, worker.wakeup);
-      await worker.resumeDeferredExecutionReceipts({ companyId });
+      if (!drainFirst) await worker.resumeDeferredExecutionReceipts({ companyId });
       await worker.drainActiveRunExecutions();
     }
     const cards = async () => (await attentionService(db).list(companyId, { userId, view: "all" })).items
@@ -97,18 +98,20 @@ describeAttentionEmbeddedPostgres("new work behind a settled no-replay decision"
     return { ...scope, actionId, agentId, userId, sender, commentId, runId, readAction, heartbeat, intent, peer, wakes, runs, approve, sweep, cards };
   }
 
-  it.each(["intent", "peer"] as const)("%s first: after a restart one turn receives the peer's exact message", async first => {
-    const f = await fixture();
+  it.each([["intent", false], ["peer", false], ["intent", true], ["peer", true]] as const)(
+    "%s first, drain first %s: after a restart one turn receives the peer's exact message", async (first, drainFirst) => {
+    const f = await fixture("native_continuation_requires_reconciliation");
     await f[first]();
     await f[first === "intent" ? "peer" : "intent"]();
     const saved = (await f.wakes()).filter(w => w.status === "deferred_issue_execution");
     expect(saved.map(w => w.reason).sort()).toEqual(["issue_blockers_resolved", "issue_commented"]);
     const peer = saved.find(w => w.reason === "issue_commented")!;
     await f.approve();
-    await f.sweep();
+    await f.sweep(drainFirst);
     await f.sweep();
     const turns = await f.runs();
     expect(turns.map(r => r.status)).toEqual(["succeeded"]);
+    expect(turns[0]).toMatchObject({ retryOfRunId: f.runId, contextSnapshot: { forceFreshSession: true, previousRunId: f.runId } });
     expect((await f.wakes()).find(w => w.id === peer.id)).toMatchObject({ requestedByActorType: "agent", requestedByActorId: f.sender, runId: turns[0]!.id });
     expect(await deliveredQueuedCommentIds(h.db, { companyId: f.companyId, issueId: f.issueId, agentId: f.agentId,
       commentIds: [f.commentId] })).toEqual(new Set([f.commentId]));
