@@ -29,6 +29,7 @@ import { createIsolatedTestHome } from "./helpers/isolated-test-home.js";
 import { environmentService, toEnvironmentLease } from "../services/environments.js";
 import { selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
+import { claimNativeRestartRecoveries } from "../services/native-runtime/native-restart-recovery.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { issueService } from "../services/issues.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
@@ -98,6 +99,77 @@ describe("a stranded task waiting for a shared workspace", () => {
     const actions = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     return { issue, actions, selected, holderId, retryId, checkAt };
   }
+
+  it("keeps the board's promoted Retry now when a check is saved before a slot opens", async () => {
+    const f = await seed("retry");
+    const slot = await occupyAgent(f);
+    await heartbeatService(db).reconcileStrandedAssignedIssues({ ...f, skipRelatedRecovery: true });
+    const [retry] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.retryId));
+    expect(retry.status).toBe("scheduled_retry");
+    const promoted = await request(app).post(`/api/issues/${f.issueId}/scheduled-retry/retry-now`).send({}).expect(200);
+    expect(promoted.body).toMatchObject({ outcome: "promoted", scheduledRetry: { runId: retry.id } });
+    await saveBoardCheck(f);
+    const starts: string[] = [];
+    const worker = recordStarts(starts);
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, slot));
+    await worker.resumeQueuedRunsForAgent(f.companyId, f.agentId);
+    await worker.drainActiveRunExecutions();
+    // The scheduler scans all due checks in this test database.
+    await db.update(issues).set({ status: "done" }).where(eq(issues.id, f.issueId));
+    expect(starts).toEqual([retry.id]);
+  });
+
+  it("executes the queued retry that absorbs Check now before the monitor is consumed", async () => {
+    const { f, retry } = await queuedWorkspace(false, undefined, "assignee");
+    await db.update(issues).set({ executionRunId: retry.id, executionAgentNameKey: "worker" }).where(eq(issues.id, f.issueId));
+    await saveBoardCheck(f);
+    const starts: string[] = [];
+    const worker = recordStarts(starts);
+    expect(await worker.triggerIssueMonitor(f.issueId, { actorType: "user", actorId: "board" })).toMatchObject({ outcome: "triggered" });
+    await worker.drainActiveRunExecutions();
+    expect(await db.select({ at: issues.monitorNextCheckAt }).from(issues).where(eq(issues.id, f.issueId))).toEqual([{ at: null }]);
+    expect(await db.select({ status: agentWakeupRequests.status, runId: agentWakeupRequests.runId }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, f.companyId), sql`${agentWakeupRequests.idempotencyKey} like 'issue-monitor:%'`)))
+      .toEqual([{ status: "coalesced", runId: retry.id }]);
+    expect(starts).toEqual([retry.id]);
+  });
+
+  function recordStarts(starts: string[]) {
+    return heartbeatService(db, { beforeRunAttempt: async id => {
+      starts.push(id);
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, id));
+    } });
+  }
+
+  it("keeps a saved check deliverable across restart after the native lease release", async () => {
+    const { f, gate, run, input } = await selectedWorkspace(false, undefined, "assignee");
+    const budget = await reserveRunBudget(db, f.companyId, run.id, null);
+    await saveBoardCheck(f);
+    const dispatch = await gate.dispatchResolvedInteractionIfCurrent({ ...input, expectedStatus: "running", enforceContinuationOwnership: false,
+      reservationId: budget.id, dispatch: async () => {} });
+    if (dispatch.dispatched) {
+      await dispatch.resultPromise;
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, run.id));
+      await db.update(nativeRunFinalizations).set({ phase: "committed" }).where(eq(nativeRunFinalizations.runId, run.id));
+    }
+    await heartbeatService(db).releaseEnvironmentLeasesForRun({ ...f, runId: run.id, status: dispatch.dispatched ? "succeeded" : "cancelled" });
+    expect(await db.select({ released: environmentLeases.releasedAt }).from(environmentLeases)
+      .where(eq(environmentLeases.heartbeatRunId, run.id))).toMatchObject([{ released: expect.any(Date) }]);
+    // The previous controller never wrote startupPreparationSettledAt.
+    const restarted = createDb(temporary.connectionString);
+    try {
+      expect(await claimNativeRestartRecoveries({ db: restarted, restartKind: "hard", runIds: [run.id] })).toEqual([]);
+      const worker = nativeEnvironmentSettlementWork(restarted, async () => { throw new Error("Lease already released"); });
+      for (const entry of await worker.load({ ...f, runId: run.id })) await worker.check(entry);
+      await occupyAgent(f);
+      const heartbeat = heartbeatService(restarted);
+      const [task] = await restarted.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(task.monitorNextCheckAt).toBeTruthy();
+      expect.soft((await heartbeat.tickIssueMonitors(task.monitorNextCheckAt!)).triggered).toBe(1);
+      expect(await restarted.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.issueId, f.issueId), eq(heartbeatRuns.status, "queued")))).toHaveLength(1);
+    } finally { await restarted.$client.end(); }
+  });
 
   it.each(["scheduled", "Check now", "late cleanup", "claimed", "turn started", "untagged", "cleanup pending"] as const)(
     "delivers a saved check after native workspace selection: %s", async scenario => {
