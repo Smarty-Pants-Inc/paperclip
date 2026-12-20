@@ -112,12 +112,16 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
   return async function admitFreshIssueRun(input: FreshIssueRunInput): Promise<Run | undefined> {
     const { receipt, durableReceipt, durableChatReceiptId, executionWaitRequestId, issue, contextSnapshot } = input;
     const { agentId, source, triggerDetail, reason, payload } = receipt;
-    // Check the very predecessor we will insert, under the admission lock,
-    // before saving a primary receipt or adopting any independent input.
+    // The assigned-work sweep names its source without inserting a retry
+    // link. Check it under the admission lock before saving or adopting
+    // receipts. A person's input can name a previous run independently.
     const retryOfRunId = input.reconciledSourceRunId || input.retryOfRunId;
-    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === retryOfRunId;
-    if (retryOfRunId && !explicitRetry &&
-        await store.refuseAutomaticSuccessor(issue.id, retryOfRunId, input.reconciledActionId)) return undefined;
+    const automaticSource = source === "automation" && triggerDetail === "system" && receipt.requestedByActorType === "system"
+      ? readNonEmptyString(contextSnapshot.replacesStalledRunId) ?? readNonEmptyString(contextSnapshot.previousRunId) : null;
+    const predecessor = retryOfRunId ?? (isUuidLike(automaticSource) ? automaticSource : null);
+    const explicitRetry = !input.reconciledSourceRunId && input.authorizedRetryRunId === predecessor;
+    if (predecessor && !explicitRetry &&
+        await store.refuseAutomaticSuccessor(issue.id, predecessor, input.reconciledActionId)) return undefined;
 
     // Only a verified reassignment can bring a previous executor's saved comments.
     const interruptedRunId = readNonEmptyString(contextSnapshot.interruptedRunId);

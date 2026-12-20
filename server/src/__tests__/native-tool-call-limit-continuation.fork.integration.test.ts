@@ -972,33 +972,52 @@ describe("the Pi driver's per-run tool-call cap continues the task on the same s
         status: "blocked", unblockDescriptor: { owner: "board", action: externalBlocker.unblockAction } }]);
     });
 
-  it.each(["unreserved", "reserved", "ordinary"])("stalled queued sweep respects the cap reservation: %s", async order => {
+  async function passOverAndSweep(worker: string, issueId: string, queuedId: string) {
+    // The oldest queued run was passed over by five non-person starts after aging.
+    const ago = (ms: number) => new Date(Date.now() - ms);
+    await db.update(heartbeatRuns).set({ createdAt: ago(6_000_000) }).where(eq(heartbeatRuns.id, queuedId));
+    await db.insert(heartbeatRuns).values(Array.from({ length: 5 }, () => ({ companyId, agentId: worker, status: "succeeded",
+      createdAt: ago(40_000), startedAt: ago(30_000), finishedAt: ago(20_000), contextSnapshot: {} })));
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    const check = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
+    expect(check?.verdict).toMatchObject({ kind: "violation", reason: "queued_run_stalled", runId: queuedId });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queuedId))).toMatchObject([{ status: "cancelled" }]);
+    return check?.outcome;
+  }
+
+  it("stalled queued sweep replaces an ordinary assignment", async () => {
+    const worker = randomUUID(), issueId = randomUUID();
+    await db.insert(agents).values({ id: worker, companyId, name: "Ordinary worker", status: "active", adapterType: "process" });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Update the changelog", status: "in_progress",
+      createdByAgentId: agentId, assigneeAgentId: worker, responsibleUserId: userId });
+    const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
+    const queued = await heartbeat.wakeup(worker, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      requestedByActorType: "agent", requestedByActorId: agentId, payload: { issueId }, contextSnapshot: { issueId, taskId: issueId } });
+    expect(queued).toMatchObject({ status: "queued", retryOfRunId: null });
+    expect(await passOverAndSweep(worker, issueId, queued!.id)).toBe("replaced_stalled_run");
+    expect(await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued"))))
+      .toMatchObject([{ contextSnapshot: { previousRunId: queued!.id, replacesStalledRunId: queued!.id } }]);
+  });
+
+  it.each(["unreserved", "reserved"])("stalled queued sweep respects the cap reservation: %s", async order => {
     const { worker, issueId, runId, cap, due, runs, wakes } = await pendingCap(`stalled ${order}`);
     await release(runId);
     if (cap) {
       expect(await due()).toMatchObject({ outcome: "promoted" });
-      // Oldest agent-origin task, passed over by five non-person runs after aging.
-      const ago = (ms: number) => new Date(Date.now() - ms);
-      await db.update(issues).set({ createdByUserId: null, createdByAgentId: worker }).where(eq(issues.id, issueId));
-      await db.update(heartbeatRuns).set({ createdAt: ago(7_300_000), finishedAt: ago(7_200_000) }).where(eq(heartbeatRuns.id, runId));
-      await db.update(heartbeatRuns).set({ createdAt: ago(6_000_000),
-        ...(order === "ordinary" ? { retryOfRunId: null, scheduledRetryReason: null, contextSnapshot: { issueId, wakeReason: "issue_assigned" } }
-          : order === "reserved" ? { resultJson: { firstTurnDispatchCommitted: true } } : {}) }).where(eq(heartbeatRuns.id, cap.id));
-      await db.insert(heartbeatRuns).values(Array.from({ length: 5 }, () => ({ companyId, agentId: worker, status: "succeeded",
-        createdAt: ago(40_000), startedAt: ago(30_000), finishedAt: ago(20_000), contextSnapshot: {} })));
-      const heartbeat = heartbeatService(db, { runStartHandover: { isYielding: () => true, refreshIfStale: () => null } });
-      const check = await heartbeat.checkAssignedWorkInvariant({ companyId, issueId });
-      expect(check?.verdict).toMatchObject({ kind: "violation", reason: "queued_run_stalled", runId: cap.id });
-      const all = await runs();
-      expect(all.find(r => r.id === cap.id)?.status).toBe("cancelled");
-      const replacements = all.filter(r => r.id !== runId && r.id !== cap.id);
-      if (order !== "unreserved") {
-        expect(check?.outcome).toBe("replaced_stalled_run");
+      await db.update(issues).set({ createdByUserId: null, createdByAgentId: agentId }).where(eq(issues.id, issueId));
+      await db.update(heartbeatRuns).set({ createdAt: new Date(Date.now() - 7_300_000), finishedAt: new Date(Date.now() - 7_200_000) })
+        .where(eq(heartbeatRuns.id, runId));
+      if (order === "reserved") await db.update(heartbeatRuns).set({ resultJson: { firstTurnDispatchCommitted: true } })
+        .where(eq(heartbeatRuns.id, cap.id));
+      const outcome = await passOverAndSweep(worker, issueId, cap.id);
+      const replacements = (await runs()).filter(r => r.id !== runId && r.id !== cap.id);
+      if (order === "reserved") {
+        expect(outcome).toBe("replaced_stalled_run");
         expect(replacements).toMatchObject([{ status: "queued", contextSnapshot: { previousRunId: cap.id, replacesStalledRunId: cap.id } }]);
         return;
       }
       expect.soft(replacements.map(r => r.status)).toEqual([]);
-      expect.soft(check?.outcome).toBe("enqueue_refused");
+      expect.soft(outcome).toBe("enqueue_refused");
     }
     expect.soft((await wakes()).filter(w => w.runId !== runId && w.runId !== cap?.id).map(w => w.reason)).toEqual([]);
     expect(await db.select().from(issues).where(eq(issues.id, issueId))).toMatchObject([{ status: "blocked",
