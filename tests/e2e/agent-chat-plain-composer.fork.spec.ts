@@ -1,0 +1,189 @@
+import { expect, test } from "@playwright/test";
+import { idle, json, send, setup } from "./agent-chat.shared";
+
+// Fork-only: how a message from the plain chat composer is stored and drawn (this fork's plain composer; a
+// marked message shows as typed, an agent reply and an unmarked row stay Markdown). Real server, real browser.
+test.use({ trace: "retain-on-failure" });
+test.setTimeout(120_000);
+
+test("a plain composer message shows as typed to the sender and another viewer, an agent reply keeps its Markdown, and the task comment route marks only plain", async ({ page, request, browser }, testInfo) => {
+  const f = await setup(request);
+  const typed = "2**8 + 3**2";
+  const viewerContext = await browser.newContext({ baseURL: testInfo.project.use.baseURL });
+  const viewer = await viewerContext.newPage();
+  const screens = [page, viewer];
+  const humanBubble = (screen: typeof page) => screen.getByTestId("task-chat-human-bubble").last();
+  const agentBold = (screen: typeof page) => screen.getByTestId("task-chat-agent-bubble").last().locator("strong");
+  const expectShown = () => Promise.all(screens.map(async (screen) => {
+    await expect(humanBubble(screen)).toHaveText(typed, { timeout: 45_000 });
+    await expect(humanBubble(screen).locator("strong")).toHaveCount(0);
+    await expect(agentBold(screen)).toHaveText("8 + 3", { timeout: 45_000 });
+  }));
+  try {
+    await Promise.all(screens.map(async (screen) => {
+      await screen.goto(f.route);
+      await expect(screen.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    }));
+    const input = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"],textarea').first();
+    await input.click();
+    await input.evaluate((element, text) => {
+      const data = new DataTransfer();
+      data.setData("text/plain", text);
+      element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, typed);
+    await expect(input).toHaveText(typed);
+    await page.getByTestId("task-chat-composer-send").last().click();
+    // Live: the sender's and the other viewer's bubbles, before any reload.
+    await expectShown();
+    const chat = await idle(request, f.chatPath, 1);
+    const comments = await json(await request.get(`/api/issues/${chat.id}/comments`));
+    const sent = comments.find((c: any) => c.authorUserId);
+    expect(sent.body).toBe(typed);
+    expect(sent.metadata?.bodyFormat).toBe("plain");
+    expect(comments.find((c: any) => c.authorAgentId).metadata?.bodyFormat).toBeUndefined();
+    // After a reload of both screens.
+    await Promise.all(screens.map((screen) => screen.reload()));
+    await expectShown();
+    // A message stored without the marker (every row before this change) is still read as Markdown.
+    await json(await request.post(`/api/issues/${chat.id}/comments`, { data: { body: typed, clientRequestId: crypto.randomUUID() } }));
+    await idle(request, f.chatPath, 2);
+    await Promise.all(screens.map(async (screen) => {
+      await screen.reload();
+      await expect(humanBubble(screen)).toHaveText("28 + 32", { timeout: 45_000 });
+      await expect(humanBubble(screen).locator("strong")).toHaveText("8 + 3");
+    }));
+    // The task comment route (same company): `html` is refused, `plain` stores the marker, no flag stores none.
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: { title: "Plain comment" } }));
+    const path = "dir C:\\Users\\me\\*.txt";
+    const patch = (commentBodyFormat?: string) => request.patch(`/api/issues/${task.id}`, { data: {
+      comment: path, literalComment: true, commentClientRequestId: crypto.randomUUID(), ...(commentBodyFormat ? { commentBodyFormat } : {}),
+    } });
+    expect((await patch("html")).status()).toBe(400);
+    await json(await patch());
+    await json(await patch("plain"));
+    const taskComments = (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === path);
+    expect(taskComments.map((c: any) => c.metadata?.bodyFormat ?? null).sort()).toEqual([null, "plain"]);
+  } finally { await viewerContext.close(); await f.restore(); }
+});
+
+test("pasting image syntax and restoring the unsent draft load only local images", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Unsent draft", status: "todo", assigneeUserId: null,
+    } }));
+    const requests: string[] = [];
+    await page.context().route(/^https?:\/\/example\.test\//, route => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    const input = page.getByTestId("task-chat-composer-input").last().locator('[contenteditable="true"]').first();
+    await input.click();
+    const remote = String.raw`![screen\].png](https://example.test/a.png)`;
+    const draft = `${remote}\n![local](/favicon-32x32.png)`;
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: new URL(page.url()).origin });
+    await page.evaluate(text => navigator.clipboard.writeText(text), draft);
+    await input.press("ControlOrMeta+v");
+    await expect.poll(() => page.evaluate(key => localStorage.getItem(key), `paperclip:issue-comment-draft:${task.id}`)).toBe(draft);
+    const checkDraft = async () => {
+      await expect(input.locator('img[src="/favicon-32x32.png"]')).toBeVisible();
+      expect.soft(await input.textContent()).toContain(remote);
+      expect.soft(requests).toEqual([]);
+    };
+    await checkDraft();
+    await page.reload();
+    await checkDraft();
+  } finally { await f.restore(); }
+});
+
+test("delivered plain messages keep remote images literal and preserve document links for both viewers", async ({ page, request, browser }, testInfo) => {
+  const f = await setup(request);
+  const viewer = await browser.newPage({ baseURL: testInfo.project.use.baseURL });
+  const screens = [page, viewer];
+  const remote = "![x](https://example.test/a.png)";
+  const href = "/PAP/issues/PAP-1271#document-output";
+  const requests: string[] = [];
+  try {
+    // An unassigned task uses the plain chat composer without an agent echoing the image as Markdown.
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Saved document", status: "todo", assigneeUserId: null,
+    } }));
+    await Promise.all(screens.map(async (screen, index) => {
+      await screen.context().route(/^https?:\/\/example\.test\//, route => {
+        requests.push(`${index ? "viewer" : "sender"}: ${route.request().url()}`);
+        return route.abort();
+      });
+      await screen.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+      await expect(screen.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    }));
+    const uuidHref = `/issues/${task.id}#document-output`;
+    await send(page, `${remote}\n[Saved document](${href})\n[Task output](${uuidHref})\n![local](/favicon-32x32.png)`);
+    const check = () => Promise.all(screens.map(async screen => {
+      const message = screen.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
+      const link = message.getByRole("link", { name: "Saved document" });
+      await expect(link).toBeVisible({ timeout: 30_000 });
+      await expect.poll(() => message.locator('img[alt="local"]').evaluate((image: HTMLImageElement) => image.naturalWidth)).toBeGreaterThan(0);
+      expect.soft(await link.getAttribute("href")).toBe(href);
+      await expect(message.getByRole("link", { name: "Task output" })).toHaveAttribute("href", uuidHref);
+      expect.soft(await message.textContent()).toContain(remote);
+      expect.soft(requests).toEqual([]);
+    }));
+    await check();
+    await Promise.all(screens.map(screen => screen.reload()));
+    await check();
+  } finally { await viewer.close(); await f.restore(); }
+});
+
+test("a queued plain message keeps external images literal and shows its screenshot below the text", async ({ page, request }, testInfo) => {
+  const f = await setup(request);
+  try {
+    // Keep the task running so the next comment waits in the real queue.
+    await json(await request.patch(`/api/agents/${f.agent.id}`, { data: {
+      adapterConfig: { command: process.execPath, args: ["-e", "setInterval(() => console.log('Working'), 250)"], graceSec: 1 },
+      replaceAdapterConfig: true,
+    } }));
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Queued screenshot", status: "todo", assigneeAgentId: f.agent.id,
+    } }));
+    const requests: string[] = [];
+    await page.context().route(/^https?:\/\/example\.test\//, route => {
+      requests.push(route.request().url());
+      return route.abort();
+    });
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    await expect(page.getByTestId("task-chat-composer-stop").last()).toBeVisible({ timeout: 30_000 });
+    const screenshot = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
+      multipart: { file: { name: "screen].png", mimeType: "image/png", buffer: await page.screenshot() } },
+    }));
+    const literal = "![x](https://example.test/a.png)\n![y](http://example.test/b.png)\n![z](//example.test/c.png)";
+    const note = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
+      multipart: { file: { name: "note.txt", mimeType: "text/plain", buffer: Buffer.from("Screenshot notes") } },
+    }));
+    // The unclosed fence covers the example, not the upload block appended by the composer.
+    const code = "```text\n![example](/favicon-16x16.png)";
+    const fileLink = `[note.txt](${note.contentPath})`;
+    const body = `${literal}\n![local](/favicon-32x32.png)\n${code}\n\n![screen\\].png](${screenshot.contentPath})\n${fileLink}`;
+    const comment = await json(await request.post(`/api/issues/${task.id}/comments`, { data: {
+      body, bodyFormat: "plain", attachmentIds: [screenshot.id, note.id], clientRequestId: crypto.randomUUID(),
+    } }));
+    const row = page.getByTestId(`task-chat-queued-message-${comment.id}`);
+    const text = row.locator('[data-body-format="plain"]');
+    await expect(text).toBeVisible({ timeout: 30_000 });
+    const image = row.getByRole("img", { name: "screen].png" });
+    for (const name of ["screen].png", "local"]) {
+      await expect.poll(() => row.getByRole("img", { name }).evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(0);
+    }
+    expect.soft(requests).toEqual([]);
+    expect(await text.textContent()).toBe(`${literal}\n\n${code}\n\n${fileLink}`);
+    await expect(row.getByRole("img", { name: "example" })).toHaveCount(0);
+    for (const width of [1280, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await expect(image).toBeInViewport({ ratio: 1 });
+      const bounds = await text.boundingBox();
+      expect((await image.boundingBox())!.y).toBeGreaterThanOrEqual(bounds!.y + bounds!.height);
+      await row.screenshot({ path: testInfo.outputPath(`queued-${width}.png`) });
+    }
+    expect(requests).toEqual([]);
+  } finally { await f.restore(); }
+});
