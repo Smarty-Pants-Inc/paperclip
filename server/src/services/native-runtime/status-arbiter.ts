@@ -35,6 +35,7 @@ export const NATIVE_STATUS_ARBITER_POLICY_VERSION = "phase6-v14";
 
 /** The automatic continuation after a failed turn is used once per chain. */
 export const NATIVE_RUN_FAILED_RETRY_CAUSE = "native_run_failed";
+export const PROVIDER_POLICY_REFUSAL = "provider_policy_refusal";
 export const NATIVE_RESPONSE_WAKE_WAITING_REASON = "response_wake_waiting_for_input";
 /** The continuation key of a server-settled "ended without an accepted finish" result; never a model's report. */
 export const NATIVE_FINISH_REFUSED_KEY_PREFIX = "native-finish-refused:";
@@ -305,6 +306,7 @@ export function arbitrateNativeStatus(input: {
   executionReviewStageStarts?: boolean;
   /** Re-derived from the committed runner terminal and pinned execution identity. */
   providerModelRejected?: boolean;
+  providerPolicyRefused?: boolean;
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   toolReceiptLimitStopped?: boolean;
@@ -398,6 +400,19 @@ export function arbitrateNativeStatus(input: {
     reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null,
     effects: [{ kind: "release_checkout" }],
   };
+  if (input.providerPolicyRefused && input.terminalState === "failed") {
+    // Never repeat the refused prompt or replace an existing block.
+    const action = "The provider refused the task's text. Change the text or the model, then start a fresh session.";
+    const preserve = input.priorIssueStatus === "blocked" || input.priorIssueStatus === "backlog";
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: preserve ? "preserve" : "blocked",
+      toStatus: preserve ? input.priorIssueStatus : "blocked",
+      reasonCode: PROVIDER_POLICY_REFUSAL,
+      unblockDescriptor: preserve ? null : { owner: "board", action },
+      effects: preserve ? [{ kind: "release_checkout" }] : [{ kind: "bind_blocker", owner: "board", action }],
+    };
+  }
   if (input.providerModelRejected && input.terminalState === "failed" &&
       input.nativeReviewOutcome !== "stale" && input.nativeReviewOutcome !== "resolved") {
     if (input.nativeReviewOutcome === "pending") {

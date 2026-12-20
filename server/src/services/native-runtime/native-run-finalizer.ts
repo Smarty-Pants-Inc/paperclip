@@ -79,6 +79,7 @@ import { classifyNativeEvidence } from "./evidence-classifier.js";
 import type { PrpIgnoredAttentionRequest, PrpTerminalState } from "@paperclipai/paperclip-runner";
 import {
   arbitrateNativeStatus,
+  PROVIDER_POLICY_REFUSAL,
   NATIVE_RESPONSE_WAKE_WAITING_REASON,
   NATIVE_STATUS_ARBITER_POLICY_VERSION,
   nativeFinishRefusedContinuationKey,
@@ -2115,6 +2116,12 @@ export async function finalizeNativeRun(input: {
       throw new Error("native_plan_wait_authority_lost");
     }
     const { providerFailure, turnFailure, providerExplanation } = unwrapSettled(failureEvidenceSettled);
+    // A plain invalid request is not a policy refusal. Use only the typed
+    // failure from the committed runner event for this result's turn.
+    const policyRefusal = !reviewContext && !isConversation(authoritativeIssue) && run.driverKind === "pi_rpc" &&
+      providerExplanation?.provider === "pi_rpc" && providerExplanation.phase === "turn" &&
+      providerExplanation.providerCode === PROVIDER_POLICY_REFUSAL && providerExplanation.category === "invalid_request" &&
+      providerExplanation.retryability === "requires_action";
     const ownsProviderFailureDecision =
       (!authoritativeIssue.executionRunId || authoritativeIssue.executionRunId === run.id) &&
       (reviewContext ? nativeReview?.interaction.status === "pending"
@@ -2210,7 +2217,8 @@ export async function finalizeNativeRun(input: {
       hasPendingChildCompletion,
       providerModelRejected: providerFailure?.errorCode === "native_provider_model_rejected" && ownsProviderFailureDecision,
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
-      providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
+      providerPolicyRefused: policyRefusal,
+      providerFailureSuperseded: (providerFailure?.errorCode === "native_provider_overloaded" || policyRefusal) && !ownsProviderFailureDecision,
       toolReceiptLimitStopped,
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
@@ -2469,6 +2477,7 @@ export async function finalizeNativeRun(input: {
           ? { agentId: run.agentId, reviewContext }
           : undefined,
         requireProviderFailureOwner: decision.reasonCode?.startsWith("native_provider_overloaded")
+          || decision.reasonCode === PROVIDER_POLICY_REFUSAL
           || decision.reasonCode === "native_run_failed_continuation_exhausted"
           || decision.reasonCode === NATIVE_TOOL_RECEIPT_LIMIT_CODE
           || capDecision(decision.reasonCode) || decision.reasonCode === CAP_START_REFUSED
