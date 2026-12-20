@@ -149,7 +149,7 @@ export type ExecutionPhase =
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
   | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish"
   | "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint"
-  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock";
+  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock" | "checkpoint.row_lock";
 
 // recordRunId: the run whose preparation log receives nested measureRunPhase
 // steps. A traced step opens its own scope, so it carries its preparation

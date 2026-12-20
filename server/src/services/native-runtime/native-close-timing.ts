@@ -21,3 +21,12 @@ export async function measureNativeCloseWait<T>(
     try { logger.debug({ phase, ms, outcome, ...details }, "Native session close wait"); } catch { /* timing must never change the close */ }
   }
 }
+
+/** Time a checkpoint row-lock wait under the close phase only while a close is in progress. */
+export async function measureNativeCheckpointRowLockWait<T>(
+  closeInProgress: boolean,
+  details: NativeCloseWaitDetails,
+  work: () => Promise<T>,
+): Promise<T> {
+  return measureNativeCloseWait(closeInProgress ? "warm_close.checkpoint.row_lock" : "checkpoint.row_lock", details, work);
+}
