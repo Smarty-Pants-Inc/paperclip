@@ -6759,7 +6759,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           ) : null;
                         }}
                         contentKey={`${autoFollowContentKey}:${historyRevealed}:${Boolean(blockedChatNotice)}`}
-                        followKey={localStatusSend?.clientRequestId}
+                        // An explicit reopen, unlike a card switch, follows the bottom if the reader was near it.
+                        followKey={composerTakeover?.openRequests || localStatusSend?.clientRequestId}
                         className={isMobile ? undefined : "pt-3"}
                       />
                       </RunFileCardsContext.Provider>

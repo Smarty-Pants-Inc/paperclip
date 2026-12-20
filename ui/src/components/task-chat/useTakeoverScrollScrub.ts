@@ -560,11 +560,12 @@ export function useTakeoverScrollScrub({
       firstMeasure = false;
       // A replacement briefly has only the collapsed dock's padding. Restore
       // the resting spacer before deciding whether the new card stays folded.
+      const wasPinned = restore && distanceToBottom() <= 48;
       if (restore) lastScrollTop = scroller.scrollTop;
       measureResting();
       if (!restore) return;
-      const distance = distanceToBottom();
-      if (distance > 48) syncFromScroll(0, true, distance);
+      if (wasPinned) scroller.scrollTop = scroller.scrollHeight;
+      else syncFromScroll(0, true);
     };
     const resizeObserver = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measureDock);
     resizeObserver?.observe(dock);
