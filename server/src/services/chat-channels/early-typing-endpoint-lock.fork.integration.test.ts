@@ -27,8 +27,6 @@ import { TypedEventStream, type LiveEvent } from "@photon-ai/advanced-imessage";
 const photonEvent = (...args: Parameters<typeof livePhotonEvent>) =>
   livePhotonEvent(...args) as Extract<LiveEvent, { message: unknown }>;
 
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
 describe("Photon early typing guard and wake receipt authorization", () => {
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
   let db: Db;
@@ -57,7 +55,10 @@ describe("Photon early typing guard and wake receipt authorization", () => {
     await database?.cleanup();
   });
 
-  async function setup(typingGuardHoldMs: number) {
+  // overlap: the typing guard's transaction stays open until the wake's
+  // receipt authorization has finished (succeeded or failed). Without it, the
+  // guard finishes before the authorization starts (the control).
+  async function setup(overlap: boolean) {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const userId = randomUUID();
@@ -144,7 +145,9 @@ describe("Photon early typing guard and wake receipt authorization", () => {
       const locked = new Promise<void>((resolve) => { releaseLocked = resolve; });
       let releaseDone!: () => void;
       const done = new Promise<void>((resolve) => { releaseDone = resolve; });
-      return { mayStart, releaseStart, locked, releaseLocked, done, releaseDone };
+      let releaseAuthorized!: () => void;
+      const authorized = new Promise<void>((resolve) => { releaseAuthorized = resolve; });
+      return { mayStart, releaseStart, locked, releaseLocked, done, releaseDone, authorized, releaseAuthorized };
     })();
     const wakeup = vi.fn(async (assignedAgentId: string, opts: { durableChatRequest?: { id: string; companyId: string; idempotencyKey: string; requestedAt: Date; authorize: (tx: Db) => Promise<void> }; source?: string; triggerDetail?: string; reason?: string; payload?: Record<string, unknown>; requestedByActorType?: string; requestedByActorId?: string; contextSnapshot?: Record<string, unknown> }) => {
       const request = opts.durableChatRequest;
@@ -155,9 +158,14 @@ describe("Photon early typing guard and wake receipt authorization", () => {
           // durable receipt. Start the lagging typing guard inside that window
           // so the overlap is deterministic rather than a timing accident.
           firstGuard.releaseStart();
-          if (typingGuardHoldMs > 0) await firstGuard.locked;
+          if (overlap) await firstGuard.locked;
           else await firstGuard.done;
-          await request.authorize(tx as unknown as Db);
+          try {
+            await request.authorize(tx as unknown as Db);
+          } finally {
+            // Success or 55P03 alike: only now may the typing guard commit.
+            firstGuard.releaseAuthorized();
+          }
           await tx.insert(agentWakeupRequests).values({
             id: request.id,
             companyId: request.companyId,
@@ -229,12 +237,13 @@ describe("Photon early typing guard and wake receipt authorization", () => {
         const result = await work(tx as never);
         if (inGuard && guardArmed && !heldFirstGuardTx) {
           heldFirstGuardTx = true;
-          if (typingGuardHoldMs > 0) {
-            // The endpoint row lock is held until this callback returns.
-            // Signal the wake transaction to authorize its receipt now, then
-            // keep the typing guard's transaction open for the configured lag.
+          if (overlap) {
+            // Any lock the guard took is held until this callback returns.
+            // Let the wake transaction authorize its receipt now, and keep the
+            // typing guard's transaction open until that authorization has
+            // finished, whatever it returned.
             firstGuard.releaseLocked();
-            await wait(typingGuardHoldMs);
+            await firstGuard.authorized;
           }
         }
         return result;
@@ -259,8 +268,9 @@ describe("Photon early typing guard and wake receipt authorization", () => {
   }
 
   it("admits the wake on its first pass when the Photon typing guard holds the endpoint row across receipt authorization", async () => {
-    const holdMs = Number(process.env.R4C1_TYPING_HOLD_MS ?? "150");
-    const t = await setup(holdMs);
+    const mode = process.env.R4C1_TYPING_OVERLAP ?? "1";
+    if (mode !== "0" && mode !== "1") throw new Error(`R4C1_TYPING_OVERLAP must be 0 (control) or 1 (overlap), got ${mode}`);
+    const t = await setup(mode === "1");
     try {
       await t.deliver(photonEvent(1));
       expect(await t.service.listConversations(t.endpoint.id)).toHaveLength(0);
