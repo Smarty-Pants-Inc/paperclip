@@ -1,0 +1,517 @@
+// test-budget:allow-standalone-db: two assembled servers, each with its own embedded database and its own 127.0.0.1 listener, talking real HTTP
+import { createHash, randomUUID } from "node:crypto";
+import { createServer, type Server as HttpServer } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  agentApiKeys, agents, authUsers, boardApiKeys, companies, companyMemberships, createDb, instanceUserRoles,
+  userCompanyPreferences, type Db,
+} from "@paperclipai/db";
+import { createApp } from "../app.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+// Two servers in one box, made-up people only. Server one holds the companies Acorn and Aspen, server two holds
+// Bluebird. Ada and Cy are members of Acorn and of Bluebird, each with a primary agent in both; Ben is in Acorn
+// only and is never linked. Every step goes through the servers' own HTTP routes and is read back through them.
+
+const SESSION_HEADER = "x-test-session-user";
+const EXCHANGE = "/api/primary-agent-link-exchange";
+const support = await getEmbeddedPostgresTestSupport();
+
+type Started = {
+  name: string;
+  port: number;
+  base: string;
+  db: Db;
+  http: HttpServer;
+  shutdown: () => Promise<void>;
+  cleanup: () => Promise<void>;
+};
+
+type Answer = { status: number; body: any };
+
+(support.supported ? describe : describe.skip)("links between a person's primary agents on two servers", () => {
+  let home: string;
+  let one: Started;
+  let two: Started;
+  const ids = {
+    acorn: randomUUID(), aspen: randomUUID(), bluebird: randomUUID(),
+    admin1: randomUUID(), olivia: randomUUID(), ada: randomUUID(), cy: randomUUID(), ben: randomUUID(),
+    finn: randomUUID(), dee: randomUUID(), eve: randomUUID(), outsider: randomUUID(),
+    admin2: randomUUID(), ada2: randomUUID(), cy2: randomUUID(), bob: randomUUID(),
+  };
+  const agentIds = {
+    adaAcorn: randomUUID(), adaAspen: randomUUID(), cyAcorn: randomUUID(), cyAcornNext: randomUUID(),
+    benAcorn: randomUUID(), oliviaAcorn: randomUUID(), sharedAcorn: randomUUID(), workerForAda: randomUUID(),
+    adaBluebird: randomUUID(), cyBluebird: randomUUID(),
+  };
+  const tokens: Record<string, string> = {};
+  const checked = "2026-12-01T00:00:00.000Z";
+  const later = "2026-12-10T00:00:00.000Z";
+
+  async function startServer(name: string): Promise<Started> {
+    const database = await startEmbeddedPostgresTestDatabase(`primary-agent-links-${name}-`);
+    const db = createDb(database.connectionString);
+    const http = createServer();
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const app = await createApp(db, {
+      uiMode: "none", serverPort: address.port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      managedPluginAutoInstall: [], authPublicBaseUrl: base,
+      storageService: createStorageService(createLocalDiskStorageProvider(join(home, `storage-${name}`))),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId
+          ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: "Made-up person", email: `${userId}@example.test` } }
+          : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    return {
+      name, port: address.port, base, db, http,
+      shutdown: async () => { await app.locals.paperclipShutdown?.(); },
+      cleanup: async () => {
+        await db.$client.end({ timeout: 5 });
+        await database.cleanup();
+      },
+    };
+  }
+
+  async function person(db: Db, id: string) {
+    await db.insert(authUsers).values({ id, name: "Made-up person", email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+  }
+  async function member(db: Db, companyId: string, userId: string, role: "owner" | "operator" = "operator") {
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: role, status: "active" });
+  }
+  async function agent(db: Db, companyId: string, id: string, name: string, role: "ceo" | "engineer" = "engineer") {
+    await db.insert(agents).values({ id, companyId, name, role, adapterType: "process", status: "idle" });
+  }
+  async function primary(db: Db, companyId: string, userId: string, agentId: string) {
+    await db.insert(userCompanyPreferences).values({ companyId, userId, primaryAgentId: agentId, primaryAgentInitialized: true });
+  }
+  async function agentKey(db: Db, companyId: string, agentId: string, responsibleUserId: string) {
+    const token = `agent-${randomUUID()}`;
+    await db.insert(agentApiKeys).values({ companyId, agentId, name: "Made-up key", responsibleUserId, keyHash: createHash("sha256").update(token).digest("hex") });
+    return token;
+  }
+
+  const asSession = (userId: string) => ({ [SESSION_HEADER]: userId });
+  const asBearer = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  async function call(server: Started, method: string, path: string, headers: Record<string, string> = {}, body?: unknown): Promise<Answer> {
+    const res = await fetch(`${server.base}${path}`, {
+      method,
+      headers: { "content-type": "application/json", origin: server.base, ...headers },
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const text = await res.text();
+    let parsed: unknown = text;
+    try { parsed = text ? JSON.parse(text) : null; } catch { parsed = text; }
+    return { status: res.status, body: parsed };
+  }
+
+  const links = (companyId: string) => `/api/companies/${companyId}/primary-agent-links`;
+  const make = (server: Started, admin: string, companyId: string, body: unknown) => call(server, "POST", links(companyId), asSession(admin), body);
+  async function halfOf(server: Started, admin: string, companyId: string, userId: string) {
+    const res = await call(server, "GET", `${links(companyId)}?userId=${userId}`, asSession(admin));
+    expect(res.status).toBe(200);
+    return res.body.links[0] ?? null;
+  }
+  const brief = (link: any) => link && ({ state: link.state, stoppedBy: link.stoppedBy, peerRefusal: link.peerRefusal, pairConfirmed: link.pairConfirmed });
+  const adaLink = (server: "one" | "two") => server === "one"
+    ? { userId: ids.ada, peer: { server: two.base, companyId: ids.bluebird, userId: ids.ada2, companyName: "Bluebird" }, checkedAt: checked }
+    : { userId: ids.ada2, peer: { server: one.base, companyId: ids.acorn, userId: ids.ada, companyName: "Acorn" }, checkedAt: checked };
+  const cyLink = (server: "one" | "two", checkedAt = checked) => server === "one"
+    ? { userId: ids.cy, peer: { server: two.base, companyId: ids.bluebird, userId: ids.cy2, companyName: "Bluebird" }, checkedAt }
+    : { userId: ids.cy2, peer: { server: one.base, companyId: ids.acorn, userId: ids.cy, companyName: "Acorn" }, checkedAt };
+  const setGeneral = (server: Started, admin: string, body: unknown) => call(server, "PATCH", "/api/instance/settings/general", asSession(admin), body);
+  const setGuard = (server: Started, admin: string, on: boolean) =>
+    call(server, "PATCH", "/api/instance/settings/experimental", asSession(admin), { enablePrimaryAgentLinks: on });
+
+  beforeAll(async () => {
+    home = await mkdtemp(join(tmpdir(), "paperclip-primary-agent-links-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "");
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY_FILE", join(home, "master.key"));
+    vi.stubEnv("PAPERCLIP_PUBLIC_URL", "");
+    vi.stubEnv("PAPERCLIP_AUTH_PUBLIC_BASE_URL", "");
+    vi.stubEnv("PAPERCLIP_API_URL", "");
+    // An isolated TEST box: both servers listen on 127.0.0.1 over http.
+    vi.stubEnv("PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK", "true");
+    one = await startServer("one");
+    two = await startServer("two");
+
+    const a = one.db;
+    for (const id of [ids.admin1, ids.olivia, ids.ada, ids.cy, ids.ben, ids.finn, ids.dee, ids.eve, ids.outsider]) await person(a, id);
+    await a.insert(instanceUserRoles).values({ userId: ids.admin1, role: "instance_admin" });
+    await a.insert(companies).values([
+      { id: ids.acorn, name: "Acorn", issuePrefix: `AC${ids.acorn.slice(0, 4).toUpperCase()}` },
+      { id: ids.aspen, name: "Aspen", issuePrefix: `AS${ids.aspen.slice(0, 4).toUpperCase()}` },
+    ]);
+    await member(a, ids.acorn, ids.olivia, "owner");
+    // The instance admin also belongs to Acorn, as the routes that set a person's primary agent and archive a member ask.
+    await member(a, ids.acorn, ids.admin1, "owner");
+    await member(a, ids.aspen, ids.olivia, "owner");
+    for (const id of [ids.ada, ids.cy, ids.ben, ids.finn, ids.dee, ids.eve]) await member(a, ids.acorn, id);
+    await member(a, ids.aspen, ids.ada);
+    await agent(a, ids.acorn, agentIds.adaAcorn, "Ada's agent");
+    await agent(a, ids.aspen, agentIds.adaAspen, "Ada's agent in Aspen");
+    await agent(a, ids.acorn, agentIds.cyAcorn, "Cy's agent");
+    await agent(a, ids.acorn, agentIds.cyAcornNext, "Cy's next agent");
+    await agent(a, ids.acorn, agentIds.benAcorn, "Ben's agent");
+    await agent(a, ids.acorn, agentIds.oliviaAcorn, "Olivia's agent", "ceo");
+    await agent(a, ids.acorn, agentIds.sharedAcorn, "Shared agent");
+    await agent(a, ids.acorn, agentIds.workerForAda, "Worker for Ada");
+    await primary(a, ids.acorn, ids.ada, agentIds.adaAcorn);
+    await primary(a, ids.aspen, ids.ada, agentIds.adaAspen);
+    await primary(a, ids.acorn, ids.cy, agentIds.cyAcorn);
+    await primary(a, ids.acorn, ids.ben, agentIds.benAcorn);
+    await primary(a, ids.acorn, ids.olivia, agentIds.oliviaAcorn);
+    await primary(a, ids.acorn, ids.dee, agentIds.sharedAcorn);
+    await primary(a, ids.acorn, ids.eve, agentIds.sharedAcorn);
+    tokens.adaPrimary = await agentKey(a, ids.acorn, agentIds.adaAcorn, ids.ada);
+    tokens.workerForAda = await agentKey(a, ids.acorn, agentIds.workerForAda, ids.ada);
+    tokens.ownerPrimary = await agentKey(a, ids.acorn, agentIds.oliviaAcorn, ids.olivia);
+    tokens.adaBoard = `board-${randomUUID()}`;
+    await a.insert(boardApiKeys).values({ userId: ids.ada, name: "Ada's key", keyHash: createHash("sha256").update(tokens.adaBoard).digest("hex") });
+
+    const b = two.db;
+    for (const id of [ids.admin2, ids.ada2, ids.cy2, ids.bob]) await person(b, id);
+    await b.insert(instanceUserRoles).values({ userId: ids.admin2, role: "instance_admin" });
+    await b.insert(companies).values({ id: ids.bluebird, name: "Bluebird", issuePrefix: `BB${ids.bluebird.slice(0, 4).toUpperCase()}` });
+    await member(b, ids.bluebird, ids.bob, "owner");
+    await member(b, ids.bluebird, ids.ada2);
+    await member(b, ids.bluebird, ids.cy2);
+    await agent(b, ids.bluebird, agentIds.adaBluebird, "Ada's agent in Bluebird");
+    await agent(b, ids.bluebird, agentIds.cyBluebird, "Cy's agent in Bluebird");
+    await primary(b, ids.bluebird, ids.ada2, agentIds.adaBluebird);
+    await primary(b, ids.bluebird, ids.cy2, agentIds.cyBluebird);
+  }, 300_000);
+
+  afterAll(async () => {
+    for (const server of [one, two]) {
+      if (!server) continue;
+      await server.shutdown();
+      server.http.closeAllConnections();
+      await new Promise<void>((resolve) => server.http.close(() => resolve()));
+    }
+    for (const server of [one, two]) await server?.cleanup();
+    vi.unstubAllEnvs();
+    if (home) await rm(home, { recursive: true, force: true });
+  }, 120_000);
+
+  it("is off until an instance admin turns the guard on: no link can be made before", async () => {
+    const before = await make(one, ids.admin1, ids.acorn, adaLink("one"));
+    expect({ status: before.status, code: before.body?.code }).toEqual({ status: 422, code: "links_disabled" });
+    const turnedOn = [await setGuard(one, ids.admin1, true), await setGuard(two, ids.admin2, true)];
+    expect(turnedOn.map((res) => [res.status, res.body?.enablePrimaryAgentLinks])).toEqual([[200, true], [200, true]]);
+  }, 60_000);
+
+  it("only an instance admin turns the guard on: an owner who is not one is refused", async () => {
+    const res = await setGuard(one, ids.olivia, true);
+    expect(res.status).toBe(403);
+  }, 60_000);
+
+  it("R1 on both servers links Ada's two primary agents, and both halves show their generations confirmed", async () => {
+    const first = await make(one, ids.admin1, ids.acorn, adaLink("one"));
+    expect({ status: first.status, created: first.body?.created, state: first.body?.link?.state })
+      .toEqual({ status: 201, created: true, state: "waiting_for_peer" });
+    const second = await make(two, ids.admin2, ids.bluebird, adaLink("two"));
+    expect({ status: second.status, created: second.body?.created, state: second.body?.link?.state })
+      .toEqual({ status: 201, created: true, state: "open" });
+    const onOne = await halfOf(one, ids.admin1, ids.acorn, ids.ada);
+    const onTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.ada2);
+    expect([brief(onOne), brief(onTwo)]).toEqual([
+      { state: "open", stoppedBy: null, peerRefusal: null, pairConfirmed: true },
+      { state: "open", stoppedBy: null, peerRefusal: null, pairConfirmed: true },
+    ]);
+    expect(onOne.peerConfirmedAt).toEqual(expect.any(String));
+    expect(onOne.peer).toEqual({ server: two.base, companyId: ids.bluebird, userId: ids.ada2 });
+    expect(onOne.primaryAgentId).toBe(agentIds.adaAcorn);
+    expect(onOne.madeBy).toBe(ids.admin1);
+    // The admin's list leaves out the label given for the other company.
+    expect(JSON.stringify(onOne)).not.toContain("Bluebird");
+  }, 120_000);
+
+  it("R2: making the same link again returns the same half and changes nothing", async () => {
+    const again = await make(one, ids.admin1, ids.acorn, adaLink("one"));
+    const onOne = await halfOf(one, ids.admin1, ids.acorn, ids.ada);
+    expect({ status: again.status, created: again.body?.created, remade: again.body?.remade, id: again.body?.link?.id })
+      .toEqual({ status: 200, created: false, remade: false, id: onOne.id });
+    const audit = await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${onOne.id}`, asSession(ids.admin1));
+    expect(audit.body.events.filter((event: any) => event.event === "link_made")).toHaveLength(1);
+  }, 60_000);
+
+  it("R4: each refusal of a make has its own code", async () => {
+    const refusals: Array<[string, Started, string, string, unknown]> = [
+      ["self_link", one, ids.admin1, ids.acorn, { userId: ids.ada, peer: { server: one.base, companyId: ids.acorn, userId: ids.ada }, checkedAt: checked }],
+      ["invalid_peer_server", one, ids.admin1, ids.acorn, { userId: ids.ada, peer: { server: "http://example.test", companyId: ids.aspen, userId: ids.ada }, checkedAt: checked }],
+      ["invalid_peer_server", one, ids.admin1, ids.acorn, { userId: ids.ada, peer: { server: "https://10.0.0.7", companyId: ids.aspen, userId: ids.ada }, checkedAt: checked }],
+      ["checked_at_in_future", one, ids.admin1, ids.acorn, { userId: ids.ben, peer: { server: two.base, companyId: ids.bluebird, userId: randomUUID() }, checkedAt: "2999-01-01T00:00:00.000Z" }],
+      ["member_inactive", one, ids.admin1, ids.acorn, { userId: ids.outsider, peer: { server: two.base, companyId: ids.bluebird, userId: randomUUID() }, checkedAt: checked }],
+      ["no_primary_agent", one, ids.admin1, ids.acorn, { userId: ids.finn, peer: { server: two.base, companyId: ids.bluebird, userId: randomUUID() }, checkedAt: checked }],
+    ];
+    const seen: Array<[string, number, unknown]> = [];
+    for (const [code, server, admin, companyId, body] of refusals) {
+      const res = await make(server, admin, companyId, body);
+      seen.push([code, res.status, res.body?.code]);
+    }
+    expect(seen).toEqual(refusals.map(([code]) => [code, 422, code]));
+    // The same person and other company under another remote login, or another person for a taken remote login.
+    const otherLogin = await make(one, ids.admin1, ids.acorn, { ...adaLink("one"), peer: { ...adaLink("one").peer, userId: randomUUID() } });
+    const takenLogin = await make(one, ids.admin1, ids.acorn, { ...adaLink("one"), userId: ids.ben });
+    expect([otherLogin.status, otherLogin.body?.code, takenLogin.status, takenLogin.body?.code]).toEqual([409, "peer_conflict", 409, "peer_conflict"]);
+    expect(otherLogin.body?.link?.userId).toBe(ids.ada);
+    // A company whose setting is off, and a server whose kill switch is on, make no new link.
+    expect((await call(one, "PUT", `/api/companies/${ids.aspen}/primary-agents-cross-company`, asSession(ids.olivia), { enabled: false })).status).toBe(200);
+    const settingOff = await make(one, ids.admin1, ids.aspen, { userId: ids.ada, peer: { server: one.base, companyId: ids.acorn, userId: ids.ada }, checkedAt: checked });
+    expect((await call(one, "PUT", `/api/companies/${ids.aspen}/primary-agents-cross-company`, asSession(ids.olivia), { enabled: true })).status).toBe(200);
+    expect((await setGeneral(two, ids.admin2, { primaryAgentLinksStopped: true })).status).toBe(200);
+    const killed = await make(two, ids.admin2, ids.bluebird, cyLink("two"));
+    expect((await setGeneral(two, ids.admin2, { primaryAgentLinksStopped: false })).status).toBe(200);
+    expect([settingOff.status, settingOff.body?.code, killed.status, killed.body?.code])
+      .toEqual([422, "company_setting_off", 422, "kill_switch_on"]);
+  }, 120_000);
+
+  it("only an instance admin reaches the admin routes: owners, agents and the person's own keys are refused", async () => {
+    const callers: Array<[string, Record<string, string>]> = [
+      ["owner who is not an instance admin", asSession(ids.olivia)],
+      ["the person herself", asSession(ids.ada)],
+      ["the person's primary agent", asBearer(tokens.adaPrimary)],
+      ["a worker acting for the person", asBearer(tokens.workerForAda)],
+      ["the owner's primary agent", asBearer(tokens.ownerPrimary)],
+      ["the person's board key", asBearer(tokens.adaBoard)],
+    ];
+    const seen: Array<[string, number, number]> = [];
+    for (const [name, headers] of callers) {
+      const list = await call(one, "GET", links(ids.acorn), headers);
+      const created = await call(one, "POST", links(ids.acorn), headers, cyLink("one"));
+      seen.push([name, list.status, created.status]);
+    }
+    expect(seen).toEqual(callers.map(([name]) => [name, 403, 403]));
+    expect(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).toBeNull();
+  }, 60_000);
+
+  it("R6 and R7: a second linked person, the list, the audit, and the unlinked third with no half", async () => {
+    expect((await make(one, ids.admin1, ids.acorn, cyLink("one"))).status).toBe(201);
+    expect((await make(two, ids.admin2, ids.bluebird, cyLink("two"))).status).toBe(201);
+    const all = await call(one, "GET", links(ids.acorn), asSession(ids.admin1));
+    expect(all.body.links.map((link: any) => [link.userId, link.state, link.madeBy]).sort()).toEqual([
+      [ids.ada, "open", ids.admin1], [ids.cy, "open", ids.admin1],
+    ].sort());
+    expect((await call(one, "GET", `${links(ids.acorn)}?userId=${ids.ben}`, asSession(ids.admin1))).body.links).toEqual([]);
+    const benOwn = await call(one, "GET", `${links(ids.acorn)}/me`, asSession(ids.ben));
+    expect({ status: benOwn.status, links: benOwn.body?.links }).toEqual({ status: 200, links: [] });
+    const audit = await call(one, "GET", `${links(ids.acorn)}/audit`, asSession(ids.admin1));
+    const made = audit.body.events.filter((event: any) => event.event === "link_made");
+    expect(made.map((event: any) => [event.userId, event.actorType, event.actorId]).sort()).toEqual([
+      [ids.ada, "user", ids.admin1], [ids.cy, "user", ids.admin1],
+    ].sort());
+    // The audit holds ids and results, never a statement or a key.
+    expect(JSON.stringify(audit.body)).not.toMatch(/eyJ|BEGIN|private/i);
+    // Link activity is the person's own: not in another member's company feed.
+    const benFeed = await call(one, "GET", `/api/companies/${ids.acorn}/activity`, asSession(ids.ben));
+    expect(benFeed.status).toBe(200);
+    expect((benFeed.body as any[]).filter((row) => row.entityType === "primary_agent_link")).toEqual([]);
+  }, 120_000);
+
+  it("the person's Stop shows on the other half after one call, R3 returns it stopped, and only she restarts it", async () => {
+    const own = await call(one, "GET", `${links(ids.acorn)}/me`, asSession(ids.ada));
+    expect(own.body.links.map((link: any) => [link.peerCompanyLabel, link.state, link.canStop, link.canRestart]))
+      .toEqual([["Bluebird", "open", true, false]]);
+    const linkId = own.body.links[0].id as string;
+    const stopped = await call(one, "POST", `${links(ids.acorn)}/me/${linkId}/stop`, asSession(ids.ada), {});
+    expect(stopped.body.links.map((link: any) => [link.state, link.stoppedBy, link.canRestart])).toEqual([["stopped", "person", true]]);
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.ada2))).toEqual({ state: "stopped", stoppedBy: null, peerRefusal: "stopped", pairConfirmed: false });
+    // R3: making it again returns it as it is, stopped by the person, and does not clear the stop.
+    const remake = await make(one, ids.admin1, ids.acorn, { ...adaLink("one"), checkedAt: later });
+    expect({ status: remake.status, remade: remake.body?.remade, state: remake.body?.link?.state, stoppedBy: remake.body?.link?.stoppedBy })
+      .toEqual({ status: 200, remade: false, state: "stopped", stoppedBy: "person" });
+    // An admin's restart clears only an admin's stop.
+    await call(one, "POST", `${links(ids.acorn)}/${linkId}/admin-restart`, asSession(ids.admin1), {});
+    expect((await halfOf(one, ids.admin1, ids.acorn, ids.ada)).stoppedBy).toBe("person");
+    const refusedRestarts: Array<[string, Record<string, string>, number]> = [
+      ["another linked person", asSession(ids.cy), 404],
+      ["the unlinked third", asSession(ids.ben), 404],
+      ["the owner", asSession(ids.olivia), 404],
+      ["the person's primary agent", asBearer(tokens.adaPrimary), 403],
+      ["a worker acting for the person", asBearer(tokens.workerForAda), 403],
+      ["the owner's primary agent", asBearer(tokens.ownerPrimary), 403],
+      ["the person's board key", asBearer(tokens.adaBoard), 403],
+    ];
+    const seen: Array<[string, number]> = [];
+    for (const [name, headers] of refusedRestarts) {
+      seen.push([name, (await call(one, "POST", `${links(ids.acorn)}/me/${linkId}/restart`, headers, {})).status]);
+    }
+    expect(seen).toEqual(refusedRestarts.map(([name, , status]) => [name, status]));
+    expect((await halfOf(one, ids.admin1, ids.acorn, ids.ada)).stoppedBy).toBe("person");
+    const restarted = await call(one, "POST", `${links(ids.acorn)}/me/${linkId}/restart`, asSession(ids.ada), {});
+    expect(restarted.body.links.map((link: any) => link.state)).toEqual(["open"]);
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.ada2))).toEqual({ state: "open", stoppedBy: null, peerRefusal: null, pairConfirmed: true });
+  }, 120_000);
+
+  it("an instance admin's stop of one link shows on the other half, and the person cannot restart it", async () => {
+    const cyHalf = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    const stopped = await call(one, "POST", `${links(ids.acorn)}/${cyHalf.id}/admin-stop`, asSession(ids.admin1), {});
+    expect({ status: stopped.status, state: stopped.body?.state, stoppedBy: stopped.body?.stoppedBy }).toEqual({ status: 200, state: "stopped", stoppedBy: "admin" });
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.peerRefusal).toBe("stopped");
+    const own = await call(one, "POST", `${links(ids.acorn)}/me/${cyHalf.id}/restart`, asSession(ids.cy), {});
+    expect(own.body.links.map((link: any) => [link.state, link.stoppedBy, link.canRestart])).toEqual([["stopped", "admin", false]]);
+    await call(one, "POST", `${links(ids.acorn)}/${cyHalf.id}/admin-restart`, asSession(ids.admin1), {});
+    expect([brief(await halfOf(one, ids.admin1, ids.acorn, ids.cy))?.state, brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.state])
+      .toEqual(["open", "open"]);
+  }, 120_000);
+
+  it("the kill switch pauses every link of its server, sends nothing while on, and turning it off restores exactly those it paused", async () => {
+    const ada = await halfOf(one, ids.admin1, ids.acorn, ids.ada);
+    await call(one, "POST", `${links(ids.acorn)}/me/${ada.id}/stop`, asSession(ids.ada), {});
+    const cyBefore = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    expect((await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: true })).body?.primaryAgentLinksStopped).toBe(true);
+    const cyPaused = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    expect([cyPaused.state, cyPaused.blocks, cyPaused.stopGeneration > cyBefore.stopGeneration]).toEqual(["paused", ["kill_switch_on"], true]);
+    // No notice left server one; server two learns at its next call, which server one refuses as paused.
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.state).toBe("open");
+    const cyTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    await call(two, "POST", `${links(ids.bluebird)}/${cyTwo.id}/reissue`, asSession(ids.admin2), {});
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.peerRefusal).toBe("paused");
+    const off = await setGeneral(one, ids.admin1, { primaryAgentLinksStopped: false });
+    expect(off.body?.primaryAgentLinksStopped ?? false).toBe(false);
+    expect([(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).state, (await halfOf(two, ids.admin2, ids.bluebird, ids.cy2)).state]).toEqual(["open", "open"]);
+    // Ada's own Stop is still there: the switch never wrote onto her half.
+    expect(brief(await halfOf(one, ids.admin1, ids.acorn, ids.ada))).toMatchObject({ state: "stopped", stoppedBy: "person" });
+    await call(one, "POST", `${links(ids.acorn)}/me/${ada.id}/restart`, asSession(ids.ada), {});
+  }, 120_000);
+
+  it("the company setting Off pauses its links on both sides after one call, and On restores them", async () => {
+    expect((await call(one, "PUT", `/api/companies/${ids.acorn}/primary-agents-cross-company`, asSession(ids.olivia), { enabled: false })).status).toBe(200);
+    const cy = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    expect([cy.state, cy.blocks]).toEqual(["paused", ["company_setting_off"]]);
+    const cyTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    await call(two, "POST", `${links(ids.bluebird)}/${cyTwo.id}/reissue`, asSession(ids.admin2), {});
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.peerRefusal).toBe("paused");
+    expect((await call(one, "PUT", `/api/companies/${ids.acorn}/primary-agents-cross-company`, asSession(ids.olivia), { enabled: true })).status).toBe(200);
+    expect([(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).state, (await halfOf(two, ids.admin2, ids.bluebird, ids.cy2)).state]).toEqual(["open", "open"]);
+    const audit = await call(one, "GET", `${links(ids.acorn)}/audit`, asSession(ids.admin1));
+    expect(audit.body.events.filter((event: any) => event.event === "company_setting_changed").map((event: any) => [event.reason, event.actorId]))
+      .toEqual([["on", ids.olivia], ["off", ids.olivia]]);
+  }, 120_000);
+
+  it("the guard turned off pauses every link and refuses every make; turned on, the links resume", async () => {
+    expect((await setGuard(two, ids.admin2, false)).status).toBe(200);
+    const cyTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    expect([cyTwo.state, cyTwo.blocks]).toEqual(["paused", ["links_disabled"]]);
+    const refused = await make(two, ids.admin2, ids.bluebird, { ...cyLink("two"), userId: ids.bob });
+    expect(refused.body?.code).toBe("links_disabled");
+    // Its key set is not served either, so server one's next call is refused before any statement is read.
+    expect((await fetch(`${two.base}/oidc/companies/${ids.bluebird}/primary-agent-links/jwks.json`)).status).toBe(404);
+    const cyOne = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    await call(one, "POST", `${links(ids.acorn)}/${cyOne.id}/reissue`, asSession(ids.admin1), {});
+    expect(brief(await halfOf(one, ids.admin1, ids.acorn, ids.cy))?.peerRefusal).toBe("paused");
+    expect((await setGuard(two, ids.admin2, true)).status).toBe(200);
+    expect([(await halfOf(one, ids.admin1, ids.acorn, ids.cy)).state, (await halfOf(two, ids.admin2, ids.bluebird, ids.cy2)).state]).toEqual(["open", "open"]);
+  }, 120_000);
+
+  it("a short Off and On whose notice was missed still leaves the other half holding the old generation until its next call", async () => {
+    const before = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    one.http.closeAllConnections();
+    await new Promise<void>((resolve) => one.http.close(() => resolve()));
+    try {
+      await setGeneral(two, ids.admin2, { primaryAgentLinksStopped: true });
+      await setGeneral(two, ids.admin2, { primaryAgentLinksStopped: false });
+    } finally {
+      await new Promise<void>((resolve) => one.http.listen(one.port, "127.0.0.1", resolve));
+    }
+    const twoAfter = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    const oneStale = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    expect(twoAfter.stopGeneration).toBe(before.stopGeneration + 2);
+    expect([twoAfter.state, twoAfter.pairConfirmed]).toEqual(["waiting_for_peer", false]);
+    expect(oneStale.peerGeneration).toBe(before.stopGeneration);
+    await call(one, "POST", `${links(ids.acorn)}/${oneStale.id}/reissue`, asSession(ids.admin1), {});
+    const oneFresh = await halfOf(one, ids.admin1, ids.acorn, ids.cy);
+    const twoFresh = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    expect([oneFresh.peerGeneration, oneFresh.state, twoFresh.state, twoFresh.peerGeneration])
+      .toEqual([twoAfter.stopGeneration, "open", "open", oneFresh.stopGeneration]);
+  }, 120_000);
+
+  it("a replaced primary agent ends the link on both sides; R1 remakes it only with a later checkedAt", async () => {
+    const replaced = await call(one, "PUT", `/api/companies/${ids.acorn}/primary-agents/${ids.cy}`, asSession(ids.admin1), { primaryAgentId: agentIds.cyAcornNext });
+    expect({ status: replaced.status, error: replaced.body?.error }).toEqual({ status: 200, error: undefined });
+    expect(brief(await halfOf(one, ids.admin1, ids.acorn, ids.cy))).toMatchObject({ state: "stopped", stoppedBy: "primary_agent_replaced" });
+    const cyTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    await call(two, "POST", `${links(ids.bluebird)}/${cyTwo.id}/reissue`, asSession(ids.admin2), {});
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.peerRefusal).toBe("stopped");
+    const same = await make(one, ids.admin1, ids.acorn, cyLink("one"));
+    expect([same.status, same.body?.remade, same.body?.link?.stoppedBy]).toEqual([200, false, "primary_agent_replaced"]);
+    // A checked line dated after the end itself.
+    const remade = await make(one, ids.admin1, ids.acorn, cyLink("one", new Date().toISOString()));
+    expect([remade.status, remade.body?.remade, remade.body?.link?.primaryAgentId, remade.body?.link?.state])
+      .toEqual([200, true, agentIds.cyAcornNext, "open"]);
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))).toEqual({ state: "open", stoppedBy: null, peerRefusal: null, pairConfirmed: true });
+  }, 120_000);
+
+  it("two companies on one server link the same way, and one side's Stop shows on the other", async () => {
+    const inAcorn = await make(one, ids.admin1, ids.acorn, { userId: ids.ada, peer: { server: one.base, companyId: ids.aspen, userId: ids.ada, companyName: "Aspen" }, checkedAt: checked });
+    const inAspen = await make(one, ids.admin1, ids.aspen, { userId: ids.ada, peer: { server: one.base, companyId: ids.acorn, userId: ids.ada, companyName: "Acorn" }, checkedAt: checked });
+    expect([inAcorn.status, inAspen.status, inAspen.body?.link?.state]).toEqual([201, 201, "open"]);
+    await call(one, "POST", `${links(ids.aspen)}/me/${inAspen.body.link.id}/stop`, asSession(ids.ada), {});
+    const acornSide = (await call(one, "GET", `${links(ids.acorn)}?userId=${ids.ada}`, asSession(ids.admin1))).body.links
+      .find((link: any) => link.peer.companyId === ids.aspen);
+    expect(brief(acornSide)).toEqual({ state: "stopped", stoppedBy: null, peerRefusal: "stopped", pairConfirmed: false });
+  }, 120_000);
+
+  it("a person sharing a primary agent with a linked person sees and stops nothing of that link", async () => {
+    const deeLink = await make(one, ids.admin1, ids.acorn, { userId: ids.dee, peer: { server: two.base, companyId: ids.bluebird, userId: randomUUID() }, checkedAt: checked });
+    expect([deeLink.status, deeLink.body?.link?.state]).toEqual([201, "waiting_for_peer"]);
+    const eveOwn = await call(one, "GET", `${links(ids.acorn)}/me`, asSession(ids.eve));
+    expect(eveOwn.body.links).toEqual([]);
+    const eveStop = await call(one, "POST", `${links(ids.acorn)}/me/${deeLink.body.link.id}/stop`, asSession(ids.eve), {});
+    expect(eveStop.status).toBe(404);
+    expect((await call(one, "GET", `${links(ids.acorn)}/me`, asSession(ids.dee))).body.links.map((link: any) => link.canStop)).toEqual([true]);
+  }, 60_000);
+
+  it("an archived membership ends the person's link, seen on the other half after one call", async () => {
+    const [membership] = await one.db.select({ id: companyMemberships.id }).from(companyMemberships)
+      .where(and(eq(companyMemberships.companyId, ids.acorn), eq(companyMemberships.principalId, ids.cy)));
+    const archived = await call(one, "POST", `/api/companies/${ids.acorn}/members/${membership!.id}/archive`, asSession(ids.admin1), {});
+    expect({ status: archived.status, error: archived.body?.error }).toEqual({ status: 200, error: undefined });
+    expect(brief(await halfOf(one, ids.admin1, ids.acorn, ids.cy))).toMatchObject({ state: "stopped", stoppedBy: "membership_ended" });
+    const cyTwo = await halfOf(two, ids.admin2, ids.bluebird, ids.cy2);
+    await call(two, "POST", `${links(ids.bluebird)}/${cyTwo.id}/reissue`, asSession(ids.admin2), {});
+    expect(brief(await halfOf(two, ids.admin2, ids.bluebird, ids.cy2))?.peerRefusal).toBe("stopped");
+  }, 120_000);
+
+  it("the exchange refuses what it cannot verify, and the link key set is not the connection key set", async () => {
+    const noStatement = await fetch(`${one.base}${EXCHANGE}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "hello", generation: 0 }) });
+    const forged = await fetch(`${one.base}${EXCHANGE}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": "eyJhbGciOiJub25lIn0.e30.x" },
+      body: JSON.stringify({ kind: "hello", generation: 0 }),
+    });
+    const tooLarge = await fetch(`${one.base}${EXCHANGE}`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": "x.y.z" },
+      body: JSON.stringify({ kind: "message", generation: 0, body: "a".repeat(140 * 1024) }),
+    });
+    const codeOf = async (res: Response) => { try { return (await res.json()).code; } catch { return null; } };
+    expect([
+      [noStatement.status, await codeOf(noStatement)],
+      [forged.status, await codeOf(forged)],
+      [tooLarge.status, await codeOf(tooLarge)],
+    ]).toEqual([[401, "assertion_invalid"], [401, "assertion_invalid"], [413, "body_too_large"]]);
+    const linkKeys = await fetch(`${one.base}/oidc/companies/${ids.acorn}/primary-agent-links/jwks.json`);
+    const connectionKeys = await fetch(`${one.base}/oidc/companies/${ids.acorn}/jwks.json`);
+    expect([linkKeys.status, connectionKeys.status]).toEqual([200, 404]);
+    const linkKeyBody = linkKeys.status === 200 ? await linkKeys.json() : { keys: [] };
+    expect(linkKeyBody.keys.map((key: any) => key.kty)).toEqual(["EC"]);
+  }, 60_000);
+});
