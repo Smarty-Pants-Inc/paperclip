@@ -35,7 +35,7 @@ describe("a manual Pause during a person's Stop", () => {
     await temporary?.cleanup();
   });
 
-  async function stopped(extra: "queued" | "returned" | "steer" | "own" | "none" = "none") {
+  async function stopped(extra: "queued" | "returned" | "steer" | "both" | "own" | "none" = "none") {
     const companyId = randomUUID(), issueId = randomUUID(), agentId = randomUUID(), runId = randomUUID();
     const owner = randomUUID(), member = randomUUID(), boot = randomUUID();
     const startedAt = new Date(Date.now() - 10_000);
@@ -74,16 +74,22 @@ describe("a manual Pause during a person's Stop", () => {
     const mine = await message(owner), other = await message(member);
     if (extra === "queued") { await wake(mine, owner); await wake(other, member); }
     const readRun = async () => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
-    if (extra === "steer") {
+    if (extra === "steer" || extra === "both") {
       const steered = await wake(other, member);
       await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() }).where(eq(agentWakeupRequests.id, steered.id));
       await db.update(heartbeatRuns).set({ resultJson: { queuedSteeringAcknowledgements: {
         [other]: { queueId: steered.id, turnId: "turn-1", status: "acknowledged", acknowledgedAt: new Date().toISOString() } } } }).where(eq(heartbeatRuns.id, runId));
     }
+    if (extra === "both") {
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 2, sourceEventId: "other-entered",
+        eventType: "item.started", payload: { prpEvent: { turnId: "turn-1", itemId: `turn-1:input:${other}`, payload: { kind: "userMessage" } } } });
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, seq: 3, sourceEventId: "only-other", eventType: "item.completed",
+        payload: { prpEvent: { turnId: "turn-1", payload: { kind: "agentMessage", channel: "final", answers: [other] } } } });
+    }
     const admitted = await admitPersonStop(db, await readRun(), { userId: owner, pressedAt: new Date().toISOString(), requestId: null });
     if (admitted.kind !== "turn") throw new Error(`Stop was not admitted: ${admitted.kind}`);
     // The provider interruption is durable before the owner settles its attempt. The run is still live.
-    await event(2, "turn.interrupted");
+    await event(4, "turn.interrupted");
     setNativeExecutionActive(runId, true);
     try { await deliverOwnedPersonStops(db, [runId], boot, new AbortController().signal); }
     finally { setNativeExecutionActive(runId, false); }
@@ -104,19 +110,20 @@ describe("a manual Pause during a person's Stop", () => {
     expect(result).toEqual({ pending: "run_not_terminal" });
   }, 60_000);
 
-  it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed"] as const)(
+  it.each(["opening", "steer", "answered", "receipt", "own", "deleted", "reassigned", "budget", "closed", "archive", "hidden", "stopped marker", "steer only"] as const)(
     "if a manual Pause already cancelled the run, Resume sends only the other person's unanswered input: %s", async scenario => {
-      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : "none");
+      const f = await stopped(scenario === "steer" || scenario === "own" ? scenario : scenario === "steer only" ? "both" : "none");
       const lifecycle = createAgentLifecycle(db);
       await lifecycle.pauseAgent(f.agentId);
       const work = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
       try {
-        const [reply] = scenario === "answered" || scenario === "receipt" ? await db.insert(issueComments).values({
-          companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId, body: "Here is the answer." }).returning() : [];
+        const [reply] = ["answered", "receipt", "stopped marker", "steer only"].includes(scenario) ? await db.insert(issueComments).values({
+          companyId: f.companyId, issueId: f.issueId, authorType: "agent", authorAgentId: f.agentId, createdByRunId: f.runId,
+          body: scenario === "stopped marker" ? "Stopped." : "Here is the answer." }).returning() : [];
         // Enter the release hook with the terminal record of a cancellation that beat the turn's end.
-        const terminal = { pauseStop: { holds: [scenario === "budget" ? "budget" : "manual"], companyPauseReason: null },
+        const terminal = { pauseStop: { holds: [scenario === "budget" ? "budget" : scenario === "archive" ? "company_archived" : "manual"], companyPauseReason: null },
           cancellation: { source: "control_plane", initiator: { type: "system" }, expected: true, reason: AGENT_LIFECYCLE_STOP_REASON },
-          ...(scenario === "answered" ? { presentationDecision: { chosenSource: "final_agent_message", commentId: reply!.id } } : {}),
+          ...(reply && scenario !== "receipt" ? { presentationDecision: { chosenSource: "final_agent_message", commentId: reply.id, ...(scenario === "steer only" ? { sourceEventId: "only-other" } : {}) } } : {}),
           ...(scenario === "receipt" ? { continuousReplies: { first: { questionCommentIds: [f.opening], commentId: reply!.id } } } : {}) };
         await db.update(heartbeatRuns).set({ status: "cancelled", errorCode: "cancelled", finishedAt: new Date(),
           resultJson: sql`${heartbeatRuns.resultJson} || ${JSON.stringify(terminal)}::jsonb` }).where(eq(heartbeatRuns.id, f.runId));
@@ -127,6 +134,7 @@ describe("a manual Pause during a person's Stop", () => {
         await db.insert(environmentLeases).values({ ...lease, environmentId: environment!.id, issueId: f.issueId,
           leasePolicy: "reuse_by_environment", status: "released", releasedAt: new Date(), cleanupStatus: "success",
           metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" }) } });
+        if (scenario === "hidden") await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, f.issueId));
         if (scenario === "deleted") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, f.opening));
         if (scenario === "reassigned") await db.update(issues).set({ assigneeAgentId: null }).where(eq(issues.id, f.issueId));
         if (scenario === "closed") await db.update(issues).set({ status: "cancelled" }).where(eq(issues.id, f.issueId));
@@ -137,7 +145,7 @@ describe("a manual Pause during a person's Stop", () => {
         await work.process(f.agentId);
         const state = async () => (await db.select().from(agents).where(eq(agents.id, f.agentId)))[0]!.lifecycleState;
         expect(await state()).toBe("paused");
-        const owed = scenario === "opening" || scenario === "steer";
+        const owed = ["opening", "steer", "stopped marker", "steer only"].includes(scenario);
         const saved = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.status, "deferred_issue_execution")));
         expect.soft(saved).toMatchObject(owed ? [{ requestedByActorType: "user", requestedByActorId: f.member,
@@ -152,12 +160,13 @@ describe("a manual Pause during a person's Stop", () => {
         }
         const next = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.id} <> ${f.runId}`));
         expect(next).toMatchObject(owed ? [{ responsibleUserId: f.member,
-          contextSnapshot: { wakeCommentIds: [scenario === "opening" ? f.opening : f.other] } }] : []);
+          contextSnapshot: { wakeCommentIds: [scenario === "steer" ? f.other : f.opening] } }] : []);
       } finally { await work.stop(); }
     });
 
-  it.each(["route", "worker"])("keeps the promoted member's run and session with admission closed, %s first", async first => {
-    const f = await stopped("returned");
+  it.each([["returned", "route"], ["returned", "worker"], ["queued", "route"], ["queued", "worker"]] as const)(
+    "keeps the promoted member's %s message and session with admission closed, %s first", async (extra, first) => {
+    const f = await stopped(extra);
     const heartbeat = heartbeatService(db);
     const session = randomUUID();
     await db.insert(agentTaskSessions).values({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
