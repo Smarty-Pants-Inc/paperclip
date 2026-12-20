@@ -167,7 +167,8 @@ describe("an explicit continuation carrying saved comments after the board re-bl
         "the task stays blocked with its descriptor").toEqual({ status: "blocked", unblockDescriptor: descriptor });
       expect(savedRunStarts, "the saved comments are not delivered to a started run").toHaveLength(0);
       expect(completedOrClaimedSavedWakes, "the saved comments stay deferred").toHaveLength(0);
-      expect(waitingSavedWakes.length, "a saved comment wake remains waiting").toBeGreaterThan(0);
+      expect(waitingSavedWakes.map(wake => queuedCommentIdsFromWakePayload(wake.payload)),
+        "one waiting request keeps both saved comments in order").toEqual([ids]);
     } else {
       expect(continuationRuns, `the continuation runs exactly once: ${JSON.stringify({
         runs: afterRuns.map(r => [r.id, r.status, r.errorCode, r.startedAt, r.contextSnapshot?.wakeReason]),
