@@ -32,6 +32,8 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
   const verified = new Promise<void>(resolve => { markVerified = resolve; });
   let offline = false, sawTail = false, reconnects = 0, launches = 0, tools = 0, lost = 0, nextWindow = false;
   let disconnectedAt = 0;
+  let releaseLateRead!: () => void;
+  const lateRead = new Promise<void>(resolve => { releaseLateRead = resolve; });
   server.on("upgrade", (request, socket, head) => {
     if (offline) { socket.destroy(); return; }
     if (lost) reconnects++;
@@ -56,6 +58,9 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
         if (sawTail && request.timeoutMs === 10_000) {
           nextWindow = true;
           if (scenario === "reconnect") { offline = false; return result; }
+          // An add-on may still be inspecting its command history after the requested
+          // timeout. A late successful read must neither extend grace nor restart work.
+          if (scenario === "expiry") { await lateRead; return result; }
         }
         if (request.timeoutMs! < 10_000) sawTail = true;
         lost++;
@@ -100,7 +105,14 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
       throw new Error("Runner ended without a terminal");
     };
     if (scenario !== "reconnect") {
-      await expect(terminal()).rejects.toThrow(`runner_process_termination_unconfirmed: runnerd process supervision failed: ${failure}`);
+      let guard: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await expect(Promise.race([terminal(), new Promise<never>((_, reject) => {
+          guard = setTimeout(() => reject(new Error("Monitor still waiting past its deadline")), 125_000);
+        })])).rejects.toThrow(`runner_process_termination_unconfirmed: runnerd process supervision failed: ${failure}`);
+      } finally {
+        clearTimeout(guard);
+      }
       expect(nextWindow).toBe(scenario === "expiry");
       if (scenario === "expiry") {
         const elapsed = Date.now() - disconnectedAt;
@@ -121,6 +133,7 @@ realProcessIt.each(["reconnect", "archived", "persistence failure", "expiry"] as
     expect([launches, tools, handle!.child.pid, bundle.evidence().codexPid]).toEqual([1, 1, pid, providerPid]);
     expect((await readFile(join(root, "calls.log"), "utf8")).split("\n").filter(line => line.startsWith("tool-response:"))).toHaveLength(1);
   } finally {
+    releaseLateRead();
     offline = false;
     await bundle.transport.close().catch(() => undefined);
     if (handle && !handle.isExitConfirmed?.()) handle.child.kill("SIGKILL");
