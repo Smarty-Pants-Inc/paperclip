@@ -437,6 +437,62 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       expect(inputOf(next!)).toEqual([]);
     });
 
+    it("keeps a stopped person's comment in exactly one run when they press Retry before their saved turn runs", async () => {
+      const f = await seed();
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      const later = await comment(f, f.userB, "B asks");
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: false, category: "quota_exhausted",
+        episodeRunId: first!.id });
+      // B's saved comment wins the release; A's stopped comment is saved as A's own wake behind it.
+      expect((await release(f, first!.id)).outcome?.kind).toBe("promoted");
+      const savedForA = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+        .filter(wake => wake.status === "deferred_issue_execution" && wakeInput(wake).includes(asked));
+      expect(savedForA.map(wake => wake.requestedByActorId)).toEqual([f.userA]);
+      // Before that saved turn runs, A presses Retry on the stopped run, and again on the run the board now shows.
+      const res = await retry(f, f.userA, first!.id);
+      const shown = (res.body as { observedRunId?: string }).observedRunId;
+      const again = shown && shown !== first!.id ? await retry(f, f.userA, shown) : null;
+      const retryStatus = [res.status, (res.body as { accepted?: boolean }).accepted,
+        again?.status ?? null, (again?.body as { accepted?: boolean } | undefined)?.accepted ?? null];
+      // Let every queued turn finish so each saved wake gets its turn.
+      for (let turn = 0; turn < 6; turn++) {
+        const next = (await live(f))[0];
+        if (!next) break;
+        await finishAndRelease(f, next);
+      }
+      await expectOnePersonPerEnvelope(f);
+      const laterRuns = (await runs(f)).filter(run => run.id !== first!.id);
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId));
+      const rowSummary = JSON.stringify({ retryStatus, runs: laterRuns.map(run => ({ id: run.id, status: run.status, input: inputOf(run) })),
+        wakes: wakes.map(wake => ({ id: wake.id, status: wake.status, by: wake.requestedByActorId, input: wakeInput(wake) })) });
+      // A's comment is held in exactly one place: one later run, and no saved wake still waiting with it.
+      expect(laterRuns.filter(run => inputOf(run).includes(asked)).map(run => run.id), rowSummary).toHaveLength(1);
+      expect(wakes.filter(wake => wake.status === "deferred_issue_execution" && wakeInput(wake).includes(asked)), rowSummary).toEqual([]);
+      expect(laterRuns.filter(run => inputOf(run).includes(later)).map(run => run.id), rowSummary).toHaveLength(1);
+    });
+
+    it("saves the stopped person's comment once when two releases of the stopped run race", async () => {
+      const f = await seed();
+      const asked = await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      await comment(f, f.userB, "B asks");
+      await comment(f, f.userC, "C asks");
+      await stopBeforeProviderWork(first!, false, { grantId: randomUUID(), resetReported: false, category: "quota_exhausted",
+        episodeRunId: first!.id });
+      // Two releases of the same stopped run at once, with two other people's saved comments that either could promote.
+      const outcomes = await Promise.all([release(f, first!.id), release(f, first!.id)]);
+      const saved = (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, f.companyId)))
+        .filter(wake => (wake.idempotencyKey ?? "").startsWith("stopped-pre-provider-input:"));
+      const summary = JSON.stringify({ outcomes: outcomes.map(o => o.outcome?.kind), saved: saved.map(wake => ({ id: wake.id, input: wakeInput(wake) })) });
+      expect(outcomes.filter(o => o.outcome?.kind === "promoted"), summary).toHaveLength(1);
+      expect(saved.map(wake => wakeInput(wake)), summary).toEqual([[asked]]);
+      expect(await live(f), summary).toHaveLength(1);
+      await expectOnePersonPerEnvelope(f);
+    });
+
     it("does not replay a comment when the refused run has no before-turn proof", async () => {
       const f = await seed();
       await comment(f, f.userA, "A asks");
