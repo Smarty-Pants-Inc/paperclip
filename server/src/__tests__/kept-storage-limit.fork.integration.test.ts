@@ -1365,8 +1365,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
       expect(failure).toBeNull();
       const result = await backup;
       const archive = gunzipSync(await readFile(result!.backupFile)).toString("utf8");
-      expect(archive).toContain(`COPY "public"."verification" (`);
-      expect(archive).toContain(`${verificationId}\tkept-storage-large-row\t${large}\t`);
+      // The row is in verification's own COPY section, which ends at its terminator line.
+      const start = archive.indexOf(`COPY "public"."verification" (`);
+      expect(start).toBeGreaterThanOrEqual(0);
+      const section = archive.slice(start, archive.indexOf("\n\\.\n", start));
+      expect(section).toContain(`\n${verificationId}\tkept-storage-large-row\t${large}\t`);
       // The backup went on past the row: its last statement is the COMMIT written after every table and sequence.
       const statements = archive.split(/\n-- paperclip statement breakpoint [0-9a-f-]+\n/).map((part) => part.trim()).filter(Boolean);
       expect(statements.at(-1)).toBe("COMMIT;");
