@@ -12852,6 +12852,7 @@ export async function nativeProviderRecoveryEvidence(input: {
   db: Db;
   runId: string;
   sourceFailureCode: ReturnType<typeof nativeSessionFailureSourceCode>;
+  sandboxUploadFailedBeforeTurn?: boolean;
   bootstrap?: {
     binding: { companyId: string; issueId: string; runId: string };
     identity: DurableRecoveryIdentity;
@@ -12959,15 +12960,14 @@ export async function nativeProviderRecoveryEvidence(input: {
     && !checkpointExists && !providerEventsExist && !!run?.nativeIssueId && !!run.nativeSessionId && !!run.runnerInstanceId
     && await nativeRunnerNeverAuthenticated(input.db, { companyId: run.companyId, issueId: run.nativeIssueId, runId: run.id },
       { runId: run.id, normalizedSessionId: run.nativeSessionId, runnerInstanceId: run.runnerInstanceId }));
-  // A closed runtime API listener means this server stopped serving (a
-  // graceful drain) before the attempt could reach its remote runner. A
-  // follow-up may still carry its settled predecessor's provider session,
+  // A closed runtime API listener or a failed upload to the sandbox can
+  // interrupt startup. A follow-up may carry its predecessor's provider session,
   // rebound at admission with no cursor, turn, result or request of its own.
   // With no runner checkpoint and no provider event for this run, that
   // carried session is not this run's provider work: retry its startup on the
   // same run instead of holding the task for a manual Retry.
   const carriedAdmissionCheckpointOnly = checkpointExists && !providerEventsExist
-    && input.sourceFailureCode === "local_runtime_api_listener_unavailable"
+    && (input.sourceFailureCode === "local_runtime_api_listener_unavailable" || input.sandboxUploadFailedBeforeTurn)
     && controllerCheckpointAbsent && !!run
     && checkpointRecord.cursor == null && checkpointRecord.activeTurnId == null
     && checkpointRecord.semanticResult == null && checkpointRecord.terminal == null
@@ -18766,11 +18766,20 @@ async function executePaperclipNativeSessionAttempt(
               transientIngressFailure: sourceFailureCode === "runner_ingress_acquisition_failed" && error instanceof NativeRunnerIngressAcquisitionError
                 && (error.failure.httpStatus === 429 || error.failure.httpStatus >= 500),
             } : undefined;
+      // Only the sandbox's signed transfer diagnostic qualifies. Preserve the
+      // original failure and its owner if the checkpoint or events show work.
+      const sandboxUploadFailedBeforeTurn = sourceFailureCode === "native_session_interrupted"
+        && turnStartedAtMs === null && input.runnerExecutionTarget?.kind === "remote"
+        && input.runnerExecutionTarget.transport === "sandbox" && error instanceof Error
+        && (error.message === "Boat signed upload failed"
+          || error.message === "Boat signed upload failed: the transfer was refused"
+          || error.message === "Boat signed upload failed: deadline reached");
       const recoveryEvidence = await nativeProviderRecoveryEvidence({
         db: input.db,
         runId: input.execution.binding.runId,
         executionTargetKind: input.runnerExecutionTarget?.kind ?? "local",
         sourceFailureCode,
+        sandboxUploadFailedBeforeTurn,
         bootstrap,
       });
       const adoptedRunnerUnanswered = input.runnerExecutionTarget?.kind === "remote"
@@ -18827,7 +18836,9 @@ async function executePaperclipNativeSessionAttempt(
         failureCode === "native_session_retry_exhausted";
       const startupExhaustedAction = sourceFailureCode === "runner_ingress_acquisition_failed"
         ? `Paperclip could not acquire the computer's connection endpoint after ${attempt} attempts. Automatic retries are stopped. Inspect the computer provider's service status before retrying.`
-        : null;
+        : sandboxUploadFailedBeforeTurn
+          ? `The sandbox storage upload failed before provider work began. Automatic retries stopped after ${attempt} attempts. Check sandbox storage, then retry the task.`
+          : null;
       const startupRetry =
         recoveryEvidence.recoveryMode === "bootstrap_retry" &&
         (plannedPhase === "retryable_failure" || startupRetryExhausted)
