@@ -1436,6 +1436,7 @@ export function rebindNativeSessionCheckpoint(input: {
       move.sourceRunId !== input.previousRun.id || move.workspaceId !== current.binding.executionWorkspaceId ||
       move.normalizedSessionId !== normalizedSessionId || move.providerSessionId !== rawCheckpoint.providerSessionId ||
       move.old.workingDirectory !== savedRoot || move.next.workingDirectory !== assignedRoot ||
+      current.provider.kind !== "codex" || rawCheckpoint.driverKind !== "codex_app_server" || rawCheckpoint.providerIdentity != null ||
       input.executionTargetKind !== "remote")) unprovenWorkspaceMove();
   if (!move && input.executionTargetKind === "remote" && typeof savedRoot === "string" && savedRoot.startsWith("/") &&
       typeof assignedRoot === "string" && assignedRoot.startsWith("/") && savedRoot !== assignedRoot) unprovenWorkspaceMove();
@@ -1450,7 +1451,6 @@ export function rebindNativeSessionCheckpoint(input: {
   if (move) {
     rebound.workingDirectory = move.next.workingDirectory;
     if (move.next.harnessStateDirectory) rebound.harnessStateDirectory = move.next.harnessStateDirectory;
-    if (rebound.providerIdentity && move.next.workspaceDigest) rebound.providerIdentity.workspaceDigest = move.next.workspaceDigest;
   }
   return {
     ...rebound,

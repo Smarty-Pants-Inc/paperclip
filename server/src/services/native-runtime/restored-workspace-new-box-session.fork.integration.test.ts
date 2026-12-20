@@ -4,8 +4,9 @@
 // checkpoint bound to the old Runner root; the new allocation restores the same files under a new
 // root. On the base the builder refuses the checkpoint and rotates to a fresh session id (RED).
 import { createHash, randomUUID } from "node:crypto";
-import { buildNativeHarnessBackupManifest, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
+import { buildNativeHarnessBackupManifest, prepareNativeWorkspaceRebind, scopedRunnerdStateRoot, verifyNativeHarnessBackupStreamed } from "./native-session-executor.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fs from "node:fs/promises";
@@ -218,7 +219,7 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     expect(built.normalizedSessionId).toBe(sessionId);
     expect(built.checkpoint).toMatchObject({ workingDirectory: expectedRoot, providerSessionId: sessionId, providerRecoveryPolicy: "same_session_only" });
     const move = workspaceRebind!, runnerInstanceId = randomUUID(), bootId = randomUUID();
-    const scopeDigest = createHash("sha256").update(sessionId).digest("hex");
+    const scopeDigest = path.basename(scopedRunnerdStateRoot(previousExecution));
     const backupRoot = path.join(root, "failover-backups"), current = path.join(backupRoot, "current");
     const hashes = async (base: string) => Promise.all(["runner/pi-sessions/control/session.jsonl", "runner/run-log/1", "runner/run-log/2"]
       .map(async file => createHash("sha256").update(await fs.readFile(path.join(base, file))).digest("hex")));
@@ -249,10 +250,83 @@ suite("a saved workspace restored onto a new box keeps its prior native session 
     const restoredRoot = path.join(root, "cache-loss", "failover-backups");
     const restore = (dir: string) => restoreDurableNativeHarnessBackup({ db, storage, companyId: ids.company, scopeDigest, backupRoot: dir });
     expect(await restore(restoredRoot)).toBe(true);
+    const rebind = (dir: string, proof = move) => prepareNativeWorkspaceRebind({ db, root: path.dirname(dir), execution: built.execution, runnerInstanceId, move: proof });
+    await expect(rebind(restoredRoot, { ...move, manifestDigest: "0".repeat(64) })).rejects.toMatchObject({ code: "native_checkpoint_resume_refused" });
+    expect(await fs.readdir(restoredRoot)).toEqual(["current"]);
+    expect(await fs.readFile(path.join(restoredRoot, "current/manifest.json"))).toEqual(original);
+    await fs.mkdir(path.join(restoredRoot, "previous"));
+    await fs.writeFile(path.join(restoredRoot, "previous/kept"), "prior");
+    await rebind(restoredRoot);
     const selectedBackup = await verifyNativeHarnessBackupStreamed({ root: path.dirname(restoredRoot), execution: built.execution, runnerInstanceId });
     expect(await hashes(path.join(restoredRoot, "current"))).toEqual(trace);
     expect(selectedBackup, "the stored backup still binds the old execution cwd").not.toBeNull();
     expect(await fs.readFile(path.join(restoredRoot, "previous/manifest.json"))).toEqual(original);
+    const receipt = `current/runner/workspace-rebindings/${currentRunId}.json`;
+    const firstReceipt = await fs.readFile(path.join(restoredRoot, receipt));
+    expect(JSON.parse(firstReceipt.toString())).toMatchObject({ old: { workingDirectory: first.remoteRoot }, next: { workingDirectory: expectedRoot },
+      runId: currentRunId, sourceRunId: ids.run, manifestDigest: move.manifestDigest, archive: `rebind-history/${currentRunId}` });
+    expect(await fs.readFile(path.join(restoredRoot, `rebind-history/${currentRunId}/kept`), "utf8")).toBe("prior");
+    const reboundState = JSON.parse(await fs.readFile(path.join(restoredRoot, "current/runner/codex-provider-state.json"), "utf8"));
+    expect(reboundState).toEqual({ ...state, config: { ...state.config, cwd: expectedRoot } });
+    // An ordinary restore sees the exact local derivative of the durable row. Nothing rotates.
+    const inode = (await fs.stat(path.join(restoredRoot, receipt))).ino;
+    expect(await restore(restoredRoot)).toBe(true);
+    await rebind(restoredRoot);
+    expect((await fs.stat(path.join(restoredRoot, receipt))).ino).toBe(inode);
+    // Empty controller: restore the untouched archive, then replay the recorded move exactly once.
+    const lost = path.join(root, "new-controller", "failover-backups");
+    expect(await restore(lost)).toBe(true);
+    expect(await fs.readFile(path.join(lost, "current/manifest.json"))).toEqual(original);
+    const [readBack] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, currentRunId));
+    await rebind(lost, readBack!.runnerProfileJson!.workspaceRebind as typeof move);
+    expect(await fs.readFile(path.join(lost, receipt))).toEqual(firstReceipt);
+    expect(await hashes(path.join(lost, "current"))).toEqual(trace);
+    // The next ordinary capture starts with the staged files, not a reconstructed receipt.
+    const capture = path.join(root, "next-save", "pending");
+    await fs.cp(path.join(lost, "current"), capture, { recursive: true });
+    await fs.writeFile(path.join(capture, "runner/runner-state.json"), JSON.stringify({ ...runner, runId: currentRunId }));
+    const normal = buildNativeHarnessBackupManifest({ backupRoot: capture, execution: built.execution, runnerInstanceId,
+      providerSessionIdentity: manifest.providerSessionIdentity, sourceProviderLeaseId: move.restored.providerLeaseId });
+    await fs.writeFile(path.join(capture, "manifest.json"), JSON.stringify(normal));
+    await db.insert(nativeRunFinalizations).values({ companyId: ids.company, issueId: ids.issue, runId: currentRunId,
+      phase: "observed", controllerBootId: bootId, controllerGeneration: 1, leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) });
+    const nextOwner = await nativeHarnessBackupOwner(db, { companyId: ids.company, issueId: ids.issue, runId: currentRunId, bootId });
+    await persistNativeHarnessBackup({ db, storage, owner: nextOwner, scopeDigest, root: capture });
+    await publishNativeHarnessBackup({ db, companyId: ids.company, scopeDigest, backupRoot: path.dirname(capture), pendingRoot: capture });
+    expect(await fs.readFile(path.join(path.dirname(capture), receipt))).toEqual(firstReceipt);
+    const again = path.join(root, "second-move", "failover-backups");
+    expect(await restore(again)).toBe(true);
+    expect(await fs.readFile(path.join(again, receipt))).toEqual(firstReceipt);
+    await fs.writeFile(path.join(expectedRoot, "notes.txt"), "step 2\n");
+    await saveRemoteWorkspace({ db, storage, workspace: await workspace(reserved.id), runId: currentRunId,
+      lease: await lease(secondLeaseId), target: secondBox, assertOwned: async () => undefined });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date(),
+      runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ nativeExecutionInput: built.execution })}::jsonb` })
+      .where(eq(heartbeatRuns.id, currentRunId));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date() }).where(eq(environmentLeases.id, secondLeaseId));
+    const runId = randomUUID(), leaseId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId: ids.company, agentId: ids.agent, issueId: ids.issue,
+      nativeIssueId: ids.issue, runtimeMode: "native", status: "running", runnerInstanceId, nativeSessionId: sessionId });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId: ids.company, environmentId: ids.environment,
+      heartbeatRunId: runId, issueId: ids.issue, provider: "daytona", providerLeaseId: `allocation-${leaseId}`, status: "active" });
+    const third = await target("box-third", leaseId);
+    const nextWorkspace = await reserveRemoteWorkspace({ db, storage, companyId: ids.company, issueId: ids.issue, runId,
+      agentId: ids.agent, environmentId: ids.environment, projectId: null, projectWorkspaceId: null,
+      existingWorkspaceId: reserved.id, source: { kind: "empty" } });
+    await prepareRemoteWorkspace({ db, storage, workspace: nextWorkspace, runId, lease: await lease(leaseId), target: third });
+    const [second] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, currentRunId));
+    const nextMove = await readNativeWorkspaceRebind(db, { previousRun: second!, companyId: ids.company,
+      agentId: ids.agent, issueId: ids.issue, runId, remoteCwd: third.remoteCwd, leaseId });
+    const nextExecution = execution(provider, { runId, sessionId, workspaceId: reserved.id, cwd: third.remoteCwd,
+      companyId: ids.company, agentId: ids.agent, issueId: ids.issue });
+    await db.update(heartbeatRuns).set({ runnerProfileJson: sql`runner_profile_json || ${JSON.stringify({ workspaceRebind: nextMove })}::jsonb` })
+      .where(eq(heartbeatRuns.id, runId));
+    await prepareNativeWorkspaceRebind({ db, root: path.dirname(again), execution: nextExecution, runnerInstanceId, move: nextMove! });
+    expect(await fs.readFile(path.join(again, receipt))).toEqual(firstReceipt);
+    const secondReceipt = JSON.parse(await fs.readFile(path.join(again, `current/runner/workspace-rebindings/${runId}.json`), "utf8"));
+    expect(secondReceipt).toMatchObject({ old: { workingDirectory: expectedRoot }, next: { workingDirectory: third.remoteCwd } });
+    expect(await hashes(path.join(again, "current"))).toEqual(trace);
+    expect(await fs.readFile(path.join(again, "previous/manifest.json"), "utf8")).toBe(JSON.stringify(normal));
     const op = workspaceRebind!.saveOperationId;
     for (const value of [sql`jsonb_set(metadata, '{manifestDigest}', to_jsonb(repeat('0',64)))`, sql`metadata - 'manifestDigest'`]) {
       await db.update(workspaceOperations).set({ metadata: value }).where(eq(workspaceOperations.id, op));

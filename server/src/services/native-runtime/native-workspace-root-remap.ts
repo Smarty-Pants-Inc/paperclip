@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
@@ -15,18 +14,13 @@ const record = (value: unknown): Record<string, unknown> => value && typeof valu
 const root = (value: unknown): value is string => typeof value === "string" && value.startsWith("/") && !value.endsWith("/")
   && !value.includes("\0") && posix.normalize(value) === value;
 const sha = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
-const pathDigest = (path: string) => `sha256:${createHash("sha256").update(path).digest("hex")}`;
 
 /** Only declared checkpoint paths move. A goal, lineage entry or tool argument that looks like a path is data. */
-function paths(checkpoint: Record<string, unknown>, from: string, to: string) {
+function paths(checkpoint: Record<string, unknown>, from: string, to: string, manifestDigest: string) {
   const harness = checkpoint.harnessStateDirectory;
   if (harness !== undefined && (!root(harness) || !(harness === from || harness.startsWith(`${from}/`)))) unprovenWorkspaceMove();
-  const identity = record(checkpoint.providerIdentity);
-  if ((checkpoint.driverKind === "acpx_runtime" || checkpoint.providerIdentity != null) &&
-      (identity.kind !== "acpx" || identity.workspaceDigest !== pathDigest(from))) unprovenWorkspaceMove();
-  const at = (cwd: string) => ({ workingDirectory: cwd,
-    ...(typeof harness === "string" ? { harnessStateDirectory: cwd + harness.slice(from.length) } : {}),
-    ...(identity.kind === "acpx" ? { workspaceDigest: pathDigest(cwd) } : {}) });
+  const at = (cwd: string) => ({ workingDirectory: cwd, manifestDigest,
+    ...(typeof harness === "string" ? { harnessStateDirectory: cwd + harness.slice(from.length) } : {}) });
   return { old: at(from), next: at(to) };
 }
 
@@ -39,16 +33,21 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
   remoteCwd: string; leaseId: string | null | undefined;
 }) {
   const { previousRun, companyId, agentId, issueId, runId, remoteCwd } = input;
-  const checkpoint = record(record(previousRun?.runnerProfileJson).sessionCheckpoint);
+  const profile = record(previousRun?.runnerProfileJson);
+  const checkpoint = record(profile.sessionCheckpoint);
+  const provider = record(record(profile.nativeExecutionInput).provider).kind;
   const from = checkpoint.workingDirectory;
   if (!previousRun || typeof from !== "string" || !from.startsWith("/") || !remoteCwd.startsWith("/") || from === remoteCwd) return null;
   // Pi RPC resolves the cwd from its history header, regardless of the spawn directory.
   // Keep the conversation intact until the provider can continue in the assigned cwd.
-  if (checkpoint.driverKind === "pi_rpc" || record(record(record(previousRun.runnerProfileJson).nativeExecutionInput).provider).kind === "pi_rpc") {
+  if (checkpoint.driverKind === "pi_rpc" || provider === "pi_rpc") {
     throw new NativeCheckpointResumeRefusedError("pi_workspace_root_changed",
       "pi_workspace_root_changed: the workspace moved. The saved conversation was kept and was not restarted.");
   }
-  if (!root(from) || !root(remoteCwd) || !input.leaseId) unprovenWorkspaceMove();
+  // In particular, an ACPX record key binds the old workspace path and digest.
+  // Its provider home is not Runner metadata and cannot be rebound here.
+  if (provider !== "codex" || checkpoint.driverKind !== "codex_app_server" || checkpoint.providerIdentity != null ||
+      !root(from) || !root(remoteCwd) || !input.leaseId) unprovenWorkspaceMove();
   const rows = await db.execute<{
     reference: unknown; operation: Record<string, unknown>; workspace: string; digest: string;
     sha: string; snapshot: string; run: string; environment: string; op: string;
@@ -87,7 +86,7 @@ export async function readNativeWorkspaceRebind(db: Db, input: {
   return { schema: "paperclip.workspace-rebind.v1" as const, companyId, issueId, agentId, runId, sourceRunId: previousRun.id,
     workspaceId: source.workspace, snapshotId: source.snapshot, snapshotSha256: source.sha, manifestDigest: source.digest,
     normalizedSessionId: String(record(checkpoint.identity).sessionId), providerSessionId: checkpoint.providerSessionId,
-    saveOperationId: source.op, restoreOperationId: target.op, saved, restored, ...paths(checkpoint, from, remoteCwd) };
+    saveOperationId: source.op, restoreOperationId: target.op, saved, restored, ...paths(checkpoint, from, remoteCwd, source.digest) };
 }
 
 export type NativeWorkspaceRebind = NonNullable<Awaited<ReturnType<typeof readNativeWorkspaceRebind>>>;
