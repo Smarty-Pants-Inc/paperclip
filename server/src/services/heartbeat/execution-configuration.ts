@@ -512,7 +512,20 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
     managedAiOpeningMask(),
     (value) => identityRedactor.redact(value),
   ];
-  const githubReviewOpeningReads = typeof context.issueId === "string" &&
+  // A run that re-enters with its persisted native input (restart recovery, reattachment to a live runner) already
+  // submitted its turn with the opening it was admitted with. It reads nothing again and keeps that opening exactly as
+  // its run record saved it (absence included), so the record and the submitted turn agree. The task-context step has
+  // rebuilt the wake by now, so the admitted opening is read from the saved record, which this run has not yet rewritten.
+  const admittedGitHubReviewOpening = persistedNativeExecutionInput != null || input.task.adoptingLiveRunner === true
+    ? db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id))
+      .then(([saved]) => {
+        const savedWake = parseObject(parseObject(saved?.contextSnapshot).paperclipWake);
+        return Object.hasOwn(savedWake, "githubReviewOpening") ? { githubReviewOpening: savedWake.githubReviewOpening } : {};
+      })
+    : null;
+  // Awaited where the wake is assembled; a failure the run never reaches is not left unhandled.
+  admittedGitHubReviewOpening?.catch(() => undefined);
+  const githubReviewOpeningReads = !admittedGitHubReviewOpening && typeof context.issueId === "string" &&
     parseObject(context.paperclipWake).externalChatProvider === "github"
     ? time("configuration_github_review_opening", async () => {
         // The values this run resolved are registered before the first read (the heartbeat registers them again after
@@ -584,11 +597,14 @@ export async function prepareHeartbeatExecutionConfiguration(db: Db, input: Hear
   const connectorDelivery = await time("configuration_connector_delivery", () => prepareConnectorSkillDelivery(connectorSkillConfig, agent.adapterType));
   // Always replace this runtime-only field; caller wake data cannot supply skills.
   // App context is server-owned too: a caller's wake data cannot supply it.
+  // Server-owned: a caller's wake data cannot supply the opening either.
+  const wakeWithoutOpening = { ...parseObject(context.paperclipWake) };
+  delete wakeWithoutOpening.githubReviewOpening;
   context.paperclipWake = {
-    ...parseObject(context.paperclipWake),
+    ...wakeWithoutOpening,
     connectorSkillInstructions: connectorDelivery.instructions,
     mcpAppContext: await mcpAppContextPreparation,
-    githubReviewOpening: await githubReviewOpeningSection(),
+    ...(admittedGitHubReviewOpening ? await admittedGitHubReviewOpening : { githubReviewOpening: await githubReviewOpeningSection() }),
   };
   let runtimeConfig = await prepareConnectionInstructionDelivery({
     resolve: async () => preparedInstructions.value.snapshot,

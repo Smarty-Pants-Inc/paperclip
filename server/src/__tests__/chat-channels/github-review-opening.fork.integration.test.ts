@@ -20,6 +20,7 @@ import { companySkillService } from "../../services/company-skills.js";
 import { environmentService } from "../../services/environments.js";
 import { instanceSettingsService } from "../../services/instance-settings.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { type TestDb, describeEmbeddedPostgres } from "./providers.js";
 import { createChatChannelHarness } from "./harness.js";
 import { createGitHubHarness } from "./github-harness.js";
@@ -123,16 +124,22 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
   }
 
   /** The run's real configuration step, as the heartbeat runs it before dispatch; returns the wake it leaves. */
-  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>, options: { env?: Record<string, unknown>; aiBinding?: unknown } = {}) {
-    const { companyId, agentId, issueId, runId } = f.session;
-    await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
+  async function prepareRun(f: Awaited<ReturnType<typeof reviewRun>>,
+    options: { env?: Record<string, unknown>; aiBinding?: unknown; recoveredRunId?: string } = {}) {
+    const { companyId, agentId, issueId } = f.session;
+    // A recovered run re-enters configuration as itself: its agent as it ran, its saved context and its persisted input.
+    const runId = options.recoveredRunId ?? f.session.runId;
+    if (!options.recoveredRunId) await initializeRunIdentity(db, { companyId, runId, issueId, responsibleUserId: "owner-user",
       messageIds: ["41801"], cause: "chat_message" }).catch(() => undefined);
-    const [agent] = await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
-      // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
-      ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
-      ...(options.env ? { env: options.env } : {}) } })
-      .where(eq(agents.id, agentId)).returning();
+    const [agent] = options.recoveredRunId ? await db.select().from(agents).where(eq(agents.id, agentId))
+      : await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic",
+        // A preconfigured home uses the host's own sign-in; a managed AI connection needs a run home.
+        ...(options.aiBinding ? {} : { homeMode: "preconfigured" }),
+        ...(options.env ? { env: options.env } : {}) } })
+        .where(eq(agents.id, agentId)).returning();
     const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const persistedNativeExecutionInput = options.recoveredRunId
+      ? parseNativeExecutionInput((run.runnerProfileJson as Record<string, unknown>).nativeExecutionInput) : null;
     // A GitHub chat run is admitted checked out by the harness (as chat admission marks it).
     const context: Record<string, unknown> = { ...(run.contextSnapshot as Record<string, unknown>), paperclipHarnessCheckedOut: true };
     // The wake as the heartbeat's task-context step builds it before configuration (task-context.ts).
@@ -150,7 +157,7 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       policy: { trustPreset: { kind: "standard", preset: "standard", boundary: null, sourcePresets: {} },
         useIsolatedTaskDirectory: false, explicitTaskDirectory: false, requestedExecutionWorkspaceMode: "shared_workspace" },
       environment: { selectedEnvironmentId: (await environmentService(db).ensureLocalEnvironment(companyId)).id, selectedEnvironmentForConfig: null,
-        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput: null },
+        environmentSelectionSnapshot: null, resolvedInstanceSettings: await instanceSettingsService(db).get(), persistedNativeExecutionInput },
       services: { secretsSvc: secretService(db), companySkills: companySkillService(db),
         appendRunEvent: async (source, event) => { await appendHeartbeatRunEvent(db, { companyId: source.companyId,
           agentId: source.agentId, runId: source.id, ...event }); }, finalizeAiConnectionBusyDeferral: vi.fn() },
@@ -615,6 +622,49 @@ describeEmbeddedPostgres("chat channels: a GitHub review's first prompt carries 
       expect(data.pullRequest).toMatchObject({ number: 418, head: { sha: HEAD } });
       expect(data.comments.rows.at(-1)).toMatchObject({ body: QUOTED });
       expect((await readCalls(run.id)).filter((call) => call.status === "succeeded")).toHaveLength(3);
+    }, 60_000);
+    it.each([
+      ["with the opening it was admitted with", null],
+      ["with no opening, a rule having refused the read tool when it was admitted", "block"],
+    ] as const)("on restart recovery of a native run %s: no read again, and the saved opening stays as the submitted turn has it", async (_label, rule) => {
+      const comments = [commentJson(1), commentJson(2, QUOTED)];
+      const f = await reviewRun({ comments });
+      const [policy] = rule ? await db.insert(toolPolicies).values({ companyId: f.session.companyId, name: "Review read rule", policyType: rule,
+        priority: 0, selectors: { catalogEntryId: (await readTool(f)).catalogEntryId! } }).returning() : [];
+      await db.update(agents).set({ adapterConfig: { provider: "acpx", acpxAgent: "pi", model: "synthetic" },
+        runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, f.session.agentId));
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.session.runId));
+      vi.stubEnv("PAPERCLIP_API_URL", "http://127.0.0.1:3100");
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      const heartbeat = heartbeatService(db);
+      const context = structuredClone(f.run.contextSnapshot as Record<string, unknown>);
+      const wake = await heartbeat.wakeup(f.session.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: context, contextSnapshot: context, requestedByActorType: "user", requestedByActorId: "owner-user" });
+      expect(wake).not.toBeNull();
+      await heartbeat.drainActiveRunExecutions();
+      // The admitted run: its saved wake and the turn input stored for the runner.
+      const [admitted] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, wake!.id));
+      const input = (admitted.runnerProfileJson as Record<string, unknown>).nativeExecutionInput as { task: { prompt: string } };
+      expect(typeof input?.task?.prompt).toBe("string");
+      const saved = (admitted.contextSnapshot as Record<string, unknown>).paperclipWake as Record<string, unknown>;
+      if (rule) expect(saved.githubReviewOpening ?? null).toBeNull();
+      else expect(input.task.prompt).toContain(saved.githubReviewOpening as string);
+      const callsBefore = await readCalls(admitted.id);
+      const requestsBefore = f.requests.length;
+      // Between admission and recovery GitHub's answer changes and the rule is gone: a new read would differ.
+      comments.push(commentJson(3, "A comment written after the run was admitted."));
+      if (policy) await db.delete(toolPolicies).where(eq(toolPolicies.id, policy.id));
+      // Restart recovery claims the run (running again, as its claim leaves it) and re-enters its configuration with
+      // its persisted native input.
+      await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, error: null, errorCode: null })
+        .where(eq(heartbeatRuns.id, admitted.id));
+      const recovered = await prepareRun(f, { recoveredRunId: admitted.id });
+      expect(Object.hasOwn(recovered.wake, "githubReviewOpening")).toBe(Object.hasOwn(saved, "githubReviewOpening"));
+      expect(recovered.wake.githubReviewOpening).toEqual(saved.githubReviewOpening);
+      if (!rule) expect(input.task.prompt).toContain(recovered.opening!);
+      // Nothing was read again: no new gateway call and no GitHub request.
+      expect(await readCalls(admitted.id)).toEqual(callsBefore);
+      expect(f.requests).toHaveLength(requestsBefore);
     }, 60_000);
   });
 });
