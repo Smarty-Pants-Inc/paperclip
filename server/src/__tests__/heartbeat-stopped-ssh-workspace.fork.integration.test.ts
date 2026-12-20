@@ -30,8 +30,9 @@ async function startHost(root: string) {
   const prefix = isolated ? [] : ["bwrap", "--die-with-parent", "--unshare-pid", "--ro-bind", "/", "/", "--dev", "/dev",
     "--proc", "/proc", "--bind", root, root, "--"];
   if (!isolated) execFileSync("bwrap", [...prefix.slice(1), "true"], { stdio: "inherit" });
+  // The SSH host's /tmp is read-only. Give snapshot capture private scratch outside the task directory.
   const args = [...prefix, "/usr/sbin/sshd", "-o", "PermitUserRC=no", "-o",
-    `SetEnv=HOME=${home} PATH=${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`];
+    `SetEnv=HOME=${home} TMPDIR=${home} PATH=${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`];
   await writeFile(join(root, "sshd"), `#!/bin/sh\nexec ${args.map(shellQuote).join(" ")} "$@"\n`, { mode: 0o700 });
   const path = process.env.PATH;
   try {
@@ -103,7 +104,13 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } } });
           controller = await startMaintenanceServer(databaseUrl, { ...common, serverRole: "controller" });
           await comment("Write one line.");
-          await expect.poll(runs, { timeout: 60_000 }).toMatchObject([{ accepted: true, workspace: "prepared" }]);
+          try {
+            await expect.poll(runs, { timeout: 60_000 }).toMatchObject([{ accepted: true, workspace: "prepared" }]);
+          } catch (error) {
+            console.error("SSH first turn not accepted", (await runs()).map(({ status, error_code, workspace }) =>
+              ({ status, errorCode: error_code, workspace })));
+            throw error;
+          }
           const [first] = await runs();
           expect(first!.cwd.startsWith(`${root}/`)).toBe(true);
           const note = randomUUID();
