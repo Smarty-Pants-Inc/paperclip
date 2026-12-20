@@ -12,7 +12,7 @@ import { and, eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
-import { agents, agentTaskSessions, agentWakeupRequests, closeCheckpointDb, companies, createDb, environmentLeases,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, closeCheckpointDb, companies, companyMemberships, createDb, environmentLeases,
   environments, executionWorkspaceSnapshots, executionWorkspaces, heartbeatRuns, issueComments, issues, nativeRunFinalizations,
   projects, projectWorkspaces, runIdentityContexts, workspaceOperations } from "@paperclipai/db";
 import { buildProjectMentionHref, type Environment, type EnvironmentLease } from "@paperclipai/shared";
@@ -23,6 +23,9 @@ import { createStorageService } from "../storage/service.js";
 import { managedProjectCheckoutName } from "./managed-project-checkout-name.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { toExecutionWorkspace } from "./execution-workspaces.js";
+import { heartbeatService } from "./heartbeat.js";
+import { assignedWorkSweep } from "./recovery/assigned-work-sweep.js";
+import { deliverReconciledExecutions } from "./execution-recovery-resolution.js";
 import { readFreshWorkspaceReadiness, verifyRetryWorkspace } from "./fresh-workspace-continuation.js";
 import { remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { requestTaskRetry } from "./task-retry.js";
@@ -526,7 +529,7 @@ describe("first save of a new repository workspace", () => {
   }, 120_000);
 
   it.each(["detached", "missing", "configured branches", "provision fast-forward", "nested branch switch",
-    "authorized addition", "authorized tag", "deleted addition", "retry missing"] as const)(
+    "authorized addition", "authorized tag", "deleted addition", "retry missing", "swept missing"] as const)(
     "recovers the exact source after loss or refuses visibly: %s", async scenario => {
     const configured = scenario !== "detached" && scenario !== "missing";
     const { input, companyId, issueId, agentId, environmentId, read, uploading, release } = await fresh(true, configured);
@@ -570,7 +573,7 @@ describe("first save of a new repository workspace", () => {
       expect(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
     }
     for (const repo of source.paths) {
-      if (scenario === "missing" || scenario === "retry missing") {
+      if (scenario.endsWith("missing")) {
         // Fresh unrelated history at the same URL. The listener remains live and can still clone main.
         await fs.rename(repo, `${repo}-old`);
         await fs.mkdir(repo);
@@ -702,7 +705,7 @@ describe("first save of a new repository workspace", () => {
       const refusal = await restore.then(() => "unexpectedly published another source", (error: Error) => error.message);
       expect.soft(refusal).toMatch(/remote_workspace_initial_source_unavailable/);
       expect.soft(readRemoteWorkspaceAuthority((await read()).metadata)?.snapshotId).toBeNull();
-      if (scenario === "missing" || scenario === "retry missing") {
+      if (scenario.endsWith("missing")) {
         await expect(recover()).rejects.toThrow("remote_workspace_initial_source_unavailable");
       } else {
         await expect(saveRemoteWorkspace({ db, storage: input.storage, workspace: await read(), runId, lease, target,
@@ -734,28 +737,56 @@ describe("first save of a new repository workspace", () => {
       }
       expect(body).not.toMatch(/:\/\/|@/);
     }
-    if (scenario === "retry missing") {
+    if (scenario === "retry missing" || scenario === "swept missing") {
       // Preparation failed before the replacement could record a remoteWorkspace profile.
-      await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), executionStage: "preparing" })
-        .where(eq(heartbeatRuns.id, runId));
-      await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
-        executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
-          { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
-      const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
-        idempotencyKey: randomUUID() });
-      expect(receipt.accepted).toBe(true);
-      const [retry] = await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId,
-        nativeIssueId: issueId, runtimeMode: "native", status: "running",
-        contextSnapshot: { issueId, previousRunId: runId, taskRetryRequestId: receipt.requestId } }).returning();
-      await db.update(agentWakeupRequests).set({ status: "coalesced", runId: retry!.id })
-        .where(eq(agentWakeupRequests.id, receipt.requestId!));
+      const [failed] = await db.update(heartbeatRuns).set({ status: "failed", finishedAt: new Date(), startedAt: new Date(),
+        executionStage: "preparing", errorCode: "setup_failed", nativePhase: "terminal_failure",
+        resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+        contextSnapshot: { issueId, previousRunId: input.runId, wakeReason: "issue_continuation_needed" } })
+        .where(eq(heartbeatRuns.id, runId)).returning();
+      expect(failed!.runnerProfileJson?.remoteWorkspace).toBeUndefined();
+      const [retry] = await (async () => {
+        if (scenario === "swept missing") {
+          const userId = ownership.issue!.responsible!;
+          await db.insert(authUsers).values({ id: userId, name: "Board", email: `${userId}@example.test`,
+            emailVerified: true, createdAt: new Date(), updatedAt: new Date() });
+          await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user",
+            status: "active", membershipRole: "member" });
+          // The provider has not confirmed cleanup. The automatic sweep must not detach the recipe.
+          await db.update(environmentLeases).set({ status: "pending_cleanup", cleanupStatus: "failed",
+            executionWorkspaceId: workspace.id }).where(eq(environmentLeases.id, lease.id));
+          await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+          await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+          const heartbeat = heartbeatService(db);
+          const sweep = assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup, now: () => new Date(Date.now() + 20 * 60_000) });
+          expect(await sweep.checkIssue({ companyId, issueId })).toMatchObject({ outcome: "repaired" });
+          // Hold the agent's one slot so delivery through the real wake path cannot dispatch a model.
+          const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+          await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+          await deliverReconciledExecutions(db, heartbeat.wakeup);
+          return db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.retryOfRunId, runId)).returning();
+        }
+        await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success",
+          executionWorkspaceId: workspace.id, metadata: { remoteExecutionTermination: remoteTerminationReceipt(lease,
+            { providerLeaseId: lease.providerLeaseId!, state: "stopped" }) } }).where(eq(environmentLeases.id, lease.id));
+        const receipt = await requestTaskRetry({ db, companyId, issueId, actorId: "board", observedRunId: runId,
+          idempotencyKey: randomUUID() });
+        expect(receipt.accepted).toBe(true);
+        const rows = await db.insert(heartbeatRuns).values({ id: randomUUID(), companyId, agentId,
+          nativeIssueId: issueId, runtimeMode: "native", status: "running",
+          contextSnapshot: { issueId, previousRunId: runId, taskRetryRequestId: receipt.requestId } }).returning();
+        await db.update(agentWakeupRequests).set({ status: "coalesced", runId: rows[0]!.id })
+          .where(eq(agentWakeupRequests.id, receipt.requestId!));
+        return rows;
+      })();
+      expect(retry).toBeDefined();
       const readiness = await readFreshWorkspaceReadiness(db, retry!);
-      expect(readiness).not.toBeNull();
-      const selected = await verifyRetryWorkspace(db, undefined, retry!, issueId, null, readiness!);
-      const fresh = selected.mode === "fresh_isolated_workspace";
+      if (scenario === "retry missing") expect(readiness).not.toBeNull();
+      const selected = readiness && await verifyRetryWorkspace(db, undefined, retry!, issueId, null, readiness);
+      const fresh = selected?.mode === "fresh_isolated_workspace";
       const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
-      const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId: retry!.id, responsibleUserId: null,
-        existingWorkspace: fresh ? null : toExecutionWorkspace(await read()), branchMode: "create", branchName: "task-branch" });
+      const resolved = await resolveRemoteWorkspaceSource(db, { ...binding, runId: retry!.id, responsibleUserId: retry!.responsibleUserId,
+        existingWorkspace: fresh || !task?.executionWorkspaceId ? null : toExecutionWorkspace(await read()), branchMode: "create", branchName: "task-branch" });
       if (resolved.authority !== "remote") throw new Error("Expected remote retry");
       const [retryLease] = await db.insert(environmentLeases).values({ companyId, environmentId, heartbeatRunId: retry!.id,
         issueId, provider: "boat", providerLeaseId: `test-${retry!.id}`, status: "active" }).returning();
@@ -763,14 +794,14 @@ describe("first save of a new repository workspace", () => {
       const nextTarget = sandbox(await fs.mkdtemp(path.join(directory, "retry-")), nextLease);
       const retryPrepare = async () => {
         const reserved = await reserveRemoteWorkspace({ db, storage: input.storage, ...binding, environmentId, runId: retry!.id,
-          existingWorkspaceId: fresh ? null : workspace.id, source: resolved.source,
+          existingWorkspaceId: fresh ? null : task!.executionWorkspaceId, source: resolved.source,
           ...(fresh ? { fresh: { attemptId: selected.retryIntentId, previousWorkspaceId: task!.executionWorkspaceId,
             expectedBindingRevision: task!.workspaceBindingRevision }, recoverySourceRunIds: [runId] } : {}) });
         return prepareRemoteWorkspace({ db, storage: input.storage, workspace: reserved, runId: retry!.id,
           lease: nextLease, target: nextTarget, provisionCommand });
       };
       const outcome = await retryPrepare().then(async value => ({ heads: await heads(value.remoteRoot), original: before,
-        published: value.reference.snapshotId, strategy: selected.mode }), (error: Error) => error.message);
+        published: value.reference.snapshotId, strategy: selected?.mode, binding: task!.executionWorkspaceId }), (error: Error) => error.message);
       expect(outcome).toEqual("remote_workspace_initial_source_unavailable");
       expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.executionWorkspaceId).toBe(workspace.id);
       // Once the same origins contain the original objects again, Retry must actually recover them.
