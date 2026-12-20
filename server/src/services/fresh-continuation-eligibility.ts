@@ -137,7 +137,8 @@ export function recentInterruptionSourceSql(now: Date) {
   return sql`(${recent} or ${personAsked} or (${lateReplayWait()} and exists (
     select 1 from ${heartbeatRuns} refused where refused.company_id = ${issueRecoveryActions.companyId}
       and refused.id = ${sourceRunKey(heldRunIdSql())} and refused.runtime_mode = 'native'
-      and refused.error_code in ('cancelled', 'provider_tool_definition_invalid'))))`;
+      and (refused.error_code in ('cancelled', 'provider_tool_definition_invalid')
+        or ${issueRecoveryActions.evidence}#>>'{retainedSourceFallbackCheck,reason}' = 'workspace_authority_changed'))))`;
 }
 
 export async function runsAwaitingSystemContinuation(db: Db, companyId: string, issueIds: string[], runIds: string[],
@@ -193,7 +194,7 @@ export function gitStateRetryHoldSql() {
       and retry.payload#>>'{taskRetry,sourceRunId}' = ${issueRecoveryActions.evidence}->>'runId')`)!;
 }
 
-export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
+export function heldExecutionWhere(options: { includeActive?: boolean; checkLateRefusals?: boolean } = {}) {
   return and(
       or(inArray(issueRecoveryActions.cause, [...EXECUTION_RECONCILIATION_CAUSES]), gitStateRetryHoldSql()),
       sql`${issueRecoveryActions.evidence}->'executionReconciliation' is null`,
@@ -220,6 +221,9 @@ export function heldExecutionWhere(options: { includeActive?: boolean } = {}) {
         and not exists (select 1 from ${heartbeatRuns} newer where newer.company_id = source.company_id and newer.id <> source.id
           and (newer.native_issue_id = ${issues.id} or newer.issue_id = ${issues.id} or newer.context_snapshot->>'issueId' = ${issues.id}::text)
           and not ${endedBeforeStartingWorkSql("newer")}
+          ${options.checkLateRefusals ? sql`and not coalesce((newer.status = 'cancelled' and newer.finished_at is not null
+            and newer.started_at is not null and newer.error_code in ('workspace_busy', 'cancelled')
+            and ${lateReplayWait()}), false)` : sql``}
           and (newer.status in ('queued', 'running', 'scheduled_retry') or (newer.created_at, newer.id) > (source.created_at, source.id))))`,
   )!;
 }

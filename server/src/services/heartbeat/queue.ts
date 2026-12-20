@@ -5311,7 +5311,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // gate (daily limit, slots, pause, budget), a skip or a crash can
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
-              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
+              admissionHoldId: executionBlocker?.recoveryActionId }) : null;
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
               // Retry, which continues from the last saved state. A person's

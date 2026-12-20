@@ -154,6 +154,8 @@ type Input = {
   companyId: string;
   runId: string;
   trigger: FreshContinuationTrigger;
+  /** Current blocker seen by locked automatic admission, before it writes a wait. */
+  admissionHoldId?: string | null;
   now?: Date;
   /**
    * `record`: record one durable continuation that the execution-continuation
@@ -408,7 +410,10 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
 async function handBackReplayDecision(tx: Db, held: typeof issueRecoveryActions.$inferSelect, reason: string, now: Date): Promise<FreshContinuationResult> {
   const refusal = { kind: "not_applicable" as const, reason: "board_decision_pending" };
   if (held.evidence.replayDisposition) return refusal;
-  const cause = reason === "cancelled" ? "The agent’s session ended without a result." : "The provider rejected the agent’s tool settings.";
+  const cause = reason === "cancelled" ? "The agent's session ended without a result."
+    : reason === "later_run_cancelled" ? "A later attempt started and then stopped. Its work may not be complete."
+    : reason === "workspace_authority_changed" ? "The previous workspace no longer matches the task. Its files could not be saved."
+    : "The provider rejected the agent's tool settings.";
   await tx.update(issueRecoveryActions).set({ status: "active", ownerType: "board", ownerAgentId: null, ownerUserId: null,
     resolvedAt: null, outcome: null, resolutionNote: null, updatedAt: now,
     nextAction: `${cause} Check the saved work and decide whether to continue the task or keep it on hold.`,
@@ -612,6 +617,10 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     eq(issueRecoveryActions.sourceIssueId, issue.id),
     or(sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`, sql`${issueRecoveryActions.evidence}->>'sourceRunId' = ${run.id}`)))
     .orderBy(asc(issueRecoveryActions.createdAt), asc(issueRecoveryActions.id)).for("update");
+  // A second system wake can arrive immediately after handoff (including
+  // the wake from the very same sweep). Only the board may clear this veto.
+  if (holds.some(hold => hold.evidence.replayDisposition && blocksExecution(hold)))
+    return { kind: "person_owned", reason: "board_decision_pending" };
   // A sibling can settle the files, not override the board's decision about the session.
   const crash = holds.find(hold => hold.kind === "active_run_watchdog" && hold.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE
     && hold.evidence.runId === run.id && blocksExecution(hold));
@@ -625,6 +634,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // task. Workspace restore/repair holds stay with workspace recovery, and
   // resolved history is never rewritten.
   const ownedHolds = holds.filter(hold => isOwnedReconciliationHold(hold, run));
+  const vetoes = holds.filter(hold => hold.status === "resolved" && hold.outcome === "blocked" && blocksExecution(hold));
+  const incoming = vetoes.find(hold => hold.id === input.admissionHoldId);
+  const [late] = !incoming && vetoes.length
+    ? await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+      .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
+      .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, vetoes.map(h => h.id)), lateReplayWait())).limit(1)
+    : [];
+  const held = incoming ?? vetoes.find(h => h.id === late?.id);
 
   const [refused] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
@@ -692,13 +709,14 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // (a) Something already follows this run: a newer run of the task, a linked
   // replacement, or an operator's continuation.
-  const [newer] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const [newer, another] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.id} <> ${run.id}`,
     or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
-    sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+    or(sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
+      held ? sql`${heartbeatRuns.startedAt} is not null and ${heartbeatRuns.usageJson} is not null` : undefined),
     or(inArray(heartbeatRuns.status, LIVE_RUN_STATUSES),
-      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(1);
+      sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${run.createdAt.toISOString()}::timestamptz, ${run.id}::uuid)`))).limit(held ? 2 : 1);
   // A successor the run recorded (e.g. a refused resume's fresh session) only
   // follows it while that successor can still run: one the execution gate
   // cancelled before it started never continued the task.
@@ -716,7 +734,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     && ((recordedSuccessor.status === "cancelled" && !recordedSuccessor.startedAt
       && recordedSuccessor.errorCode === "execution_reconciliation_required")
       || isPreDispatchResourceWait(recordedSuccessor)));
-  if (newer || recordedSuccessorFollows
+  if (another || (newer && !held) || recordedSuccessorFollows
     || holds.some(hold => hold.evidence.executionReconciliation && ["pending", "delivered", "delegated"]
       .includes(String(hold.evidence.continuationDelivery)))) return { kind: "successor_exists" };
 
@@ -757,24 +775,22 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
 
   // Resolution ended the file repair, not the no-replay obligation. A later wake
   // is a hint to reconsider this exact run, never authority to clear another gate.
-  const [late] = owned.some(hold => hold.status === "resolved" && hold.outcome === "blocked")
-    ? await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
-      .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId), eq(issues.id, issueRecoveryActions.sourceIssueId)))
-      .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, owned.map(h => h.id)), lateReplayWait())).limit(1)
-    : [];
-  const held = late && owned.find(h => h.id === late.id);
+  const save = held && readSystemRecovery(held.evidence);
+  const check = object(held?.evidence.retainedSourceFallbackCheck);
+  const saveRefused = save?.state === "exhausted" && check.generationId === save.generationId
+    && check.reason === "workspace_authority_changed" && check.nextCheckAt === null;
   if (held) {
     const veto = object(held.evidence.automaticRecovery);
-    const save = readSystemRecovery(held.evidence);
     if (held.evidence.runId !== run.id || veto.runId !== run.id || veto.policy !== "preserve_without_replay_v1"
       || veto.actionOutcome !== "unknown" || held.returnOwnerAgentId !== run.agentId
-      || (held.evidence.systemRecovery && (save?.sourceRunId !== run.id || save.state !== "complete"))
+      || isHumanGate(held) || (!saveRefused && !owned.includes(held))
+      || (held.evidence.systemRecovery && (save?.sourceRunId !== run.id || (save.state !== "complete" && !saveRefused)))
       || issue.hiddenAt || issue.conversationAgentId || issue.unblockDescriptor || issue.checkoutRunId || issue.executionRunId
       || !["todo", "in_progress", "blocked"].includes(issue.status)
       || (issue.status === "blocked" && !failureOwnsBlock([held], issue, run))
       || coordinator?.leaseOwner || (run.controllerLeaseExpiresAt && run.controllerLeaseExpiresAt > now)
       || adapterExecutionControls.has(run.id) || await hasPendingRunCleanup(tx, companyId, run.id)
-      || !await currentReplayWorkspace(tx, issue, run)) return { kind: "person_owned", reason: "execution_reconciliation_required" };
+      || (!saveRefused && !await currentReplayWorkspace(tx, issue, run))) return { kind: "person_owned", reason: "execution_reconciliation_required" };
     const [other] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
@@ -802,17 +818,30 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // (b) Causes that are the person's.
   // A company pause whose saved work is preserved continues despite its stop code; a person's Stop never does.
   const personOwnedReason = sourceRunPersonOwnedReason(run, { skipFailureCode: preservedAfterCompanyPause });
-  if (held && !companyPause) {
+  if (held && (!companyPause || newer || saveRefused)) {
     // Reuse the reader that distinguishes an unsolicited cancellation from
     // Stop, including a Stop whose final cancellation says 'unknown'.
     const { hasRequestedStopMark, isUnrequestedNativeCancellation } = await import("./explicit-native-continuation.js");
     if (hasRequestedStopMark(run)) return { kind: "person_owned", reason: "stopped_on_request" };
-    if (personOwnedReason && run.runtimeMode === "native" && coordinator?.phase === "terminal_failure"
-      && (personOwnedReason === "provider_tool_definition_invalid" || (personOwnedReason === "cancelled"
-        && isUnrequestedNativeCancellation(run, coordinator)))) {
+    // A started attempt without the pre-provider proof, or one with usage,
+    // may have done work. Only a confirmed system cancellation with cleanup
+    // finished permits offering the decision, never an automatic start.
+    if (newer) {
+      const [attempt] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.id, newer.id), eq(heartbeatRuns.agentId, run.agentId), eq(heartbeatRuns.status, "cancelled"),
+        inArray(heartbeatRuns.errorCode, ["workspace_busy", "cancelled"]))).for("update", { skipLocked: true });
+      const cancellation = readRunCancellation(attempt?.resultJson);
+      if (!attempt?.startedAt || !attempt.finishedAt || hasRequestedStopMark(attempt)
+        || cancellation?.initiator.type !== "system" || (attempt.controllerLeaseExpiresAt && attempt.controllerLeaseExpiresAt > now)
+        || adapterExecutionControls.has(attempt.id) || await hasPendingRunCleanup(tx, companyId, attempt.id)) return { kind: "successor_exists" };
+    }
+    if (newer || saveRefused || personOwnedReason === "provider_tool_definition_invalid" || (personOwnedReason === "cancelled"
+      && coordinator && isUnrequestedNativeCancellation(run, coordinator))) {
+      if (run.runtimeMode !== "native" || coordinator?.phase !== "terminal_failure")
+        return { kind: "person_owned", reason: "execution_reconciliation_required" };
       const pending = await personOwnedTaskWait(tx, { companyId, issue, run });
       if (pending) return { kind: "person_owned", reason: pending };
-      return handBackReplayDecision(tx, held, personOwnedReason, now);
+      return handBackReplayDecision(tx, held, newer ? "later_run_cancelled" : saveRefused ? "workspace_authority_changed" : personOwnedReason!, now);
     }
   }
   if (personOwnedReason) return { kind: "person_owned", reason: personOwnedReason };
@@ -1248,7 +1277,7 @@ export function heldExecutionsAwaitingFreshContinuation(db: Db, now: Date, limit
     runId: sql<string>`coalesce(${issueRecoveryActions.evidence}->>'runId', ${issueRecoveryActions.evidence}->>'sourceRunId')` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere(), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
+    .where(and(heldExecutionWhere({ checkLateRefusals: true }), freshContinuationCheckDue(now), recentInterruptionSourceSql(now)))
     // Newest interruption first: the most recent work is the work someone is waiting for.
     .orderBy(desc(sql`(select source.finished_at from ${heartbeatRuns} source where source.company_id = ${issueRecoveryActions.companyId}
       and source.id = ${sourceRunKey(heldRunIdSql())})`),
@@ -1286,7 +1315,7 @@ export async function nextFreshContinuationCheckAt(db: Db, now = new Date()): Pr
   const [held] = await db.select({ at: sql<string | null>`min((${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint)` })
     .from(issueRecoveryActions).innerJoin(issues, and(eq(issues.id, issueRecoveryActions.sourceIssueId),
       eq(issues.companyId, issueRecoveryActions.companyId)))
-    .where(and(heldExecutionWhere({ includeActive: true }),
+    .where(and(heldExecutionWhere({ includeActive: true, checkLateRefusals: true }),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuationCheck,nextCheckAt}' is not null`,
       // A record the backlog pass leaves alone schedules nothing; active holds
       // stay with the disposition pass, which rechecks them when due.
