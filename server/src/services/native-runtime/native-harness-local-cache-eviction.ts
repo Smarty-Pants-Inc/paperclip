@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync } from "node:fs";
-import { chmod, lstat, readFile, readdir, rename, rm } from "node:fs/promises";
+import { constants, lstatSync } from "node:fs";
+import { chmod, lstat, mkdir, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import {
@@ -21,6 +21,11 @@ const SCOPE_PATTERN = /^[0-9a-f]{64}$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_CONTROL_PLANE_STATE_BYTES = 4 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 1024 * 1024;
+const MAX_PI_SESSION_BYTES = 64 * 1024 * 1024;
+const PI_HEADER_SCAN_BYTES = 65_536;
+const PI_HEADER_ID_PATTERN = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const FAILOVER_BACKUP_SLOTS = ["current", "previous", "warm"] as const;
+const NON_PI_PROVIDER_HOMES = ["codex-home", "opencode", "acpx", "cursor-cloud"] as const;
 const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "interrupted", "timed_out"]);
 const SETTLED_FINALIZATION_PHASES = new Set(["committed", "terminal_failure"]);
 const LIVE_LEASE_STATUSES = new Set(["active", "retained", "pending_cleanup"]);
@@ -31,6 +36,13 @@ export type NativeHarnessLocalCacheIdentity = {
   environmentLeaseId: string | null;
 };
 
+export type NativeHarnessCustodyProofLocalPiFile = {
+  path: string;
+  bytes: number;
+  sha256: string;
+  headerId: string;
+};
+
 export type NativeHarnessCustodyProofInput = {
   companyId: string;
   scopeDigest: string;
@@ -39,6 +51,7 @@ export type NativeHarnessCustodyProofInput = {
   manifestSha256: string;
   identity: NativeHarnessLocalCacheIdentity;
   manifest: Record<string, unknown>;
+  localPiFile: NativeHarnessCustodyProofLocalPiFile;
 };
 
 /**
@@ -151,6 +164,126 @@ async function cleanupActivationPresent(root: string): Promise<boolean> {
     if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return false;
     return true;
   }
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ENOENT";
+  }
+}
+
+async function quarantinedScopeCopyPresent(base: string, scopeDigest: string): Promise<boolean> {
+  const quarantine = join(base, "quarantine");
+  let names: string[];
+  try {
+    const stat = await lstat(quarantine);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
+    names = await readdir(quarantine);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code !== "ENOENT";
+  }
+  return names.some(name => name === scopeDigest || name.startsWith(`${scopeDigest}.`));
+}
+
+async function scopeRefusalReason(root: string, base: string, scopeDigest: string): Promise<string | null> {
+  if (await pathExists(join(root, "continuity-breaks"))) return "continuity_breaks_present";
+  if (await pathExists(join(root, "quarantine")) || await quarantinedScopeCopyPresent(base, scopeDigest)) {
+    return "quarantine_present";
+  }
+  for (const home of NON_PI_PROVIDER_HOMES) {
+    if (await pathExists(join(root, home))) return "non_pi_provider_home_present";
+  }
+  return null;
+}
+
+async function readLocalPiFile(
+  currentRoot: string,
+  normalizedSessionId: string,
+): Promise<NativeHarnessCustodyProofLocalPiFile | null> {
+  try {
+    const relative = join("runner", "pi-sessions",
+      createHash("sha256").update(normalizedSessionId).digest("hex"), "session.jsonl");
+    const path = resolve(currentRoot, relative);
+    const realRoot = await realpath(currentRoot);
+    if (await realpath(path) !== resolve(realRoot, relative)) return null;
+    const stat = await lstat(path);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.size <= 0 || stat.size > MAX_PI_SESSION_BYTES) return null;
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const bytes = await handle.readFile();
+      const after = await handle.stat();
+      if (bytes.byteLength !== stat.size || after.size !== stat.size
+        || bytes.byteLength > MAX_PI_SESSION_BYTES) return null;
+      const newline = bytes.subarray(0, Math.min(bytes.byteLength, PI_HEADER_SCAN_BYTES)).indexOf(10);
+      if (newline < 0) return null;
+      let header: { type?: unknown; id?: unknown } | null;
+      try {
+        header = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, newline)));
+      } catch {
+        return null;
+      }
+      if (!header || typeof header !== "object" || header.type !== "session"
+        || typeof header.id !== "string" || !PI_HEADER_ID_PATTERN.test(header.id)) return null;
+      return {
+        path,
+        bytes: bytes.byteLength,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+        headerId: header.id,
+      };
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    return null;
+  }
+}
+
+type FailoverSlot = { slot: typeof FAILOVER_BACKUP_SLOTS[number]; path: string; bytes: number };
+
+async function presentFailoverSlots(root: string): Promise<
+  { ok: true; slots: FailoverSlot[] } | { ok: false; reason: string }
+> {
+  const slots: FailoverSlot[] = [];
+  for (const slot of FAILOVER_BACKUP_SLOTS) {
+    const path = join(root, "failover-backups", slot);
+    let stat;
+    try {
+      stat = await lstat(path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      return { ok: false, reason: "local_cache_slot_invalid" };
+    }
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return { ok: false, reason: "local_cache_slot_invalid" };
+    slots.push({ slot, path, bytes: await allocatedBytes(path) });
+  }
+  return { ok: true, slots };
+}
+
+async function removeFailoverSlots(
+  base: string,
+  scopeDigest: string,
+  slots: readonly FailoverSlot[],
+): Promise<void> {
+  const trashRoot = resolve(base, `.evicting-${scopeDigest}-${randomUUID()}`);
+  if (dirname(trashRoot) !== base) throw new Error("native_harness_local_cache_eviction_target_invalid");
+  await mkdir(trashRoot, { recursive: true });
+  const moved: FailoverSlot[] = [];
+  try {
+    for (const slot of slots) {
+      await rename(slot.path, join(trashRoot, slot.slot));
+      moved.push(slot);
+    }
+  } catch (error) {
+    for (const slot of moved.reverse()) {
+      await rename(join(trashRoot, slot.slot), slot.path).catch(() => undefined);
+    }
+    await rm(trashRoot, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
+  await removeLocalCacheTree(trashRoot);
 }
 
 async function allocatedBytes(target: string): Promise<number> {
@@ -295,11 +428,14 @@ function result(scopeDigest: string, root: string | null, reason: string, bytesF
 }
 
 /**
- * Local-cache-only disposition. Removes the whole local server copy for one
- * session scope only when the run and leases have settled, a verified CURRENT
- * remote harness matches the local manifest, no newer private warm copy exists,
- * and the custody proof says every trace byte is sealed in the history store.
- * Database pointers, checkpoints, remote objects and custody records are kept.
+ * Local-cache-only disposition. Removes only failover-backups/{current,previous,warm}
+ * for one session scope, and only when the run and leases have settled, a
+ * verified CURRENT remote harness matches the local manifest, no newer private
+ * warm copy exists, and the custody proof says every trace byte is sealed in the
+ * history store. Refuses the whole scope, removing nothing, when continuity
+ * breaks, quarantine copies or a non-Pi provider home are present. The scope
+ * root, control-plane, database pointers, checkpoints, remote objects and
+ * custody records are kept.
  */
 export async function evictNativeHarnessLocalCache(
   input: EvictNativeHarnessLocalCacheInput,
@@ -319,6 +455,8 @@ export async function evictNativeHarnessLocalCache(
     if (!isRealDirectorySync(root)) return result(scopeDigest, root, "no_local_copy");
     if (await cleanupActivationPresent(root)) return result(scopeDigest, root, "cleanup_active");
     if (isBusy(scopeDigest)) return result(scopeDigest, root, "session_active");
+    const refusal = await scopeRefusalReason(root, base, scopeDigest);
+    if (refusal) return result(scopeDigest, root, refusal);
 
     const local = await readLocalIdentity(root);
     if (!local) return result(scopeDigest, root, "identity_unknown");
@@ -348,6 +486,8 @@ export async function evictNativeHarnessLocalCache(
         Date.parse(String(localCurrent.manifest.completedAt)));
       if (!redundant.ok) return result(scopeDigest, root, redundant.reason);
     }
+    const localPiFile = await readLocalPiFile(currentRoot, local.identity.normalizedSessionId);
+    if (!localPiFile) return result(scopeDigest, root, "local_pi_file_invalid");
 
     let verified = false;
     try {
@@ -376,6 +516,7 @@ export async function evictNativeHarnessLocalCache(
         manifestSha256: row.manifestSha256,
         identity: local.identity,
         manifest: localCurrent.manifest,
+        localPiFile,
       }) === true;
     } catch {
       sealed = false;
@@ -388,6 +529,8 @@ export async function evictNativeHarnessLocalCache(
     if (!isRealDirectorySync(root)) return result(scopeDigest, root, "no_local_copy");
     if (await cleanupActivationPresent(root)) return result(scopeDigest, root, "cleanup_active");
     if (isBusy(scopeDigest)) return result(scopeDigest, root, "session_active");
+    const recheckedRefusal = await scopeRefusalReason(root, base, scopeDigest);
+    if (recheckedRefusal) return result(scopeDigest, root, recheckedRefusal);
     const recheckedIdentity = await readLocalIdentity(root);
     if (!recheckedIdentity
       || recheckedIdentity.identity.runId !== local.identity.runId
@@ -400,6 +543,20 @@ export async function evictNativeHarnessLocalCache(
     if (!recheckedManifest || recheckedManifest.sha256 !== row.manifestSha256) {
       return result(scopeDigest, root, "local_manifest_changed");
     }
+    const recheckedLocalPiFile = await readLocalPiFile(currentRoot, local.identity.normalizedSessionId);
+    if (!recheckedLocalPiFile
+      || recheckedLocalPiFile.path !== localPiFile.path
+      || recheckedLocalPiFile.bytes !== localPiFile.bytes
+      || recheckedLocalPiFile.sha256 !== localPiFile.sha256
+      || recheckedLocalPiFile.headerId !== localPiFile.headerId) {
+      return result(scopeDigest, root, "local_pi_file_changed");
+    }
+    const recheckedWarm = await lstat(join(root, "failover-backups", "warm")).catch(missingPath);
+    if (recheckedWarm) {
+      const redundant = await warmCopyRedundancy(root, local.identity, local.runnerInstanceId,
+        Date.parse(String(localCurrent.manifest.completedAt)));
+      if (!redundant.ok) return result(scopeDigest, root, redundant.reason);
+    }
     const recheckedSettled = await checkSettledState(db, companyId, scopeDigest, local.identity);
     if (!recheckedSettled.ok) return result(scopeDigest, root, recheckedSettled.reason);
     const recheckedRow = await readCurrentBackupRow(db, companyId, scopeDigest);
@@ -408,11 +565,10 @@ export async function evictNativeHarnessLocalCache(
       return result(scopeDigest, root, "remote_current_changed");
     }
 
-    const bytesFreed = await allocatedBytes(root);
-    const trash = resolve(base, `.evicting-${scopeDigest}-${randomUUID()}`);
-    if (dirname(trash) !== base) throw new Error("native_harness_local_cache_eviction_target_invalid");
-    await rename(root, trash);
-    await removeLocalCacheTree(trash);
+    const slots = await presentFailoverSlots(root);
+    if (!slots.ok) return result(scopeDigest, root, slots.reason);
+    const bytesFreed = slots.slots.reduce((sum, slot) => sum + slot.bytes, 0);
+    await removeFailoverSlots(base, scopeDigest, slots.slots);
     return { evicted: true, reason: "evicted", scopeDigest, root, bytesFreed };
   });
 }
