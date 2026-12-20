@@ -323,18 +323,40 @@ export function useIssuePlanDocument(issueId: string | null | undefined) {
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      if (!shouldDeferWhileMetadataFetching) return () => {};
-      // A mounted null can go stale without a render. Follow only the metadata
-      // reads that can change the wait, including reads under an issue alias.
+      if (!shouldDeferWhileMetadataFetching || !canonicalIssueId) return () => {};
+      // A mounted null can go stale without a render. Follow only this issue's
+      // metadata reads, including reads under any of its known aliases.
+      const ownRefs = new Set(Array.from(collectIssueRefs(queryClient, canonicalIssueId), refKey));
+      const isOwnRef = (ref: string): boolean => {
+        const normalized = refKey(ref);
+        if (ownRefs.has(normalized)) return true;
+        const alias = getAliasMap(queryClient).get(ref);
+        if (!alias) return false;
+        if (!ownRefs.has(refKey(alias))) return false;
+        ownRefs.add(normalized);
+        return true;
+      };
       return queryClient.getQueryCache().subscribe(event => {
         if (event.type !== "updated" && event.type !== "removed") return;
-        const [scope, kind, , view] = event.query.queryKey;
-        if (scope !== "issues") return;
-        if ((kind === "documents" && (!view || view === "list")) ||
-            (kind === "detail" && (!view || view === "core"))) onStoreChange();
+        const [scope, kind, ref, view] = event.query.queryKey;
+        if (scope !== "issues" || typeof ref !== "string") return;
+        if (!((kind === "documents" && (!view || view === "list")) ||
+              (kind === "detail" && (!view || view === "core")))) return;
+        let isOwn = isOwnRef(ref);
+        if (kind === "detail") {
+          const parsed = readIssueRefs(event.query.state.data);
+          if (parsed &&
+              ((parsed.id !== undefined && (isOwn || ownRefs.has(refKey(parsed.id)))) ||
+               (parsed.identifier !== undefined && (isOwn || ownRefs.has(refKey(parsed.identifier)))))) {
+            if (parsed.id !== undefined) ownRefs.add(refKey(parsed.id));
+            if (parsed.identifier !== undefined) ownRefs.add(refKey(parsed.identifier));
+            isOwn = true;
+          }
+        }
+        if (isOwn) onStoreChange();
       });
     },
-    [queryClient, shouldDeferWhileMetadataFetching],
+    [queryClient, shouldDeferWhileMetadataFetching, canonicalIssueId],
   );
   const isWaitingForMetadata = useSyncExternalStore(
     subscribe,

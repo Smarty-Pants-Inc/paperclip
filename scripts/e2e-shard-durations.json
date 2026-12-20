@@ -81,6 +81,7 @@
     "tests/e2e/text-attachment-tabs.spec.ts": 26950,
     "tests/e2e/unikraft-connector.spec.ts": 6750,
     "tests/e2e/docked-card-replacement.fork.spec.ts": 34400,
+    "tests/e2e/plan-reader-unrelated.fork.spec.ts": 5278,
     "tests/e2e/plan-reader.fork.spec.ts": 2600
   }
 }
