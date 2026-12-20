@@ -12431,12 +12431,14 @@ export function nativeRemoteStartupRejectionCode<Code extends string>(
   remoteTarget: boolean,
   previousStartupSignature?: string | null,
 ): Code | typeof NATIVE_PROVIDER_STARTUP_REJECTED | "native_provider_usage_limit" | "native_provider_model_rejected" {
-  if (!remoteTarget || sourceFailureCode !== "provider_session_open_rejected") return sourceFailureCode;
+  if (sourceFailureCode !== "provider_session_open_rejected") return sourceFailureCode;
   const failure = providerFailureFromError(error);
   if (failure?.phase !== "startup") return sourceFailureCode;
-  if (failure.category === "model_unavailable" && failure.retryability === "requires_action") {
+  // Pi refuses the selected model at set_model on local sessions too.
+  if ((remoteTarget || failure.provider === "pi_rpc") && failure.category === "model_unavailable" && failure.retryability === "requires_action") {
     return "native_provider_model_rejected";
   }
+  if (!remoteTarget) return sourceFailureCode;
   if (nativeRunnerExitConfirmed(error) && !nativeRepeatedStartupFailure(error, previousStartupSignature)) return sourceFailureCode;
   return failure.category === "rate_limit" || failure.category === "quota_exhausted"
     ? "native_provider_usage_limit" : NATIVE_PROVIDER_STARTUP_REJECTED;
