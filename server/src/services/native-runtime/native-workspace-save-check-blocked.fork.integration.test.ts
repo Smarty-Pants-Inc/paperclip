@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { agents, companies, createDb, executionWorkspaces, heartbeatRunEvents, heartbeatRuns } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -74,8 +74,8 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
         schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null, source: { kind: "empty" },
         location: { environmentId: randomUUID(), leaseId, providerLeaseId: "blocked-save-check-lease", remoteCwd: workspace },
         writerRunId: runId, dirty: true } } });
-    const finish = (input: { blocked: boolean; remoteTarget?: { leaseId: string } | null }) => finishWorkspaceSaveCheck({
-      db: db as never, binding: { companyId, agentId, executionWorkspaceId: workspaceId }, runId, pluginTask: null,
+    const finish = (input: { blocked: boolean; remoteTarget?: { leaseId: string } | null; via?: typeof db }) => finishWorkspaceSaveCheck({
+      db: (input.via ?? db) as never, binding: { companyId, agentId, executionWorkspaceId: workspaceId }, runId, pluginTask: null,
       remoteTarget: input.remoteTarget === undefined ? { leaseId } : input.remoteTarget, runner,
       result: { reportedWorkDisposition: input.blocked ? "blocked" : null } })
       .then(() => "went through", (error: Error) => `handed back: ${error.message}`);
@@ -106,6 +106,27 @@ describeEmbeddedPostgres("the finish's workspace save check on a blocked report"
     const second = await box.finish({ blocked: true });
     expect({ first: repair.test(first), second, outcomes: await box.outcomes() }, first).toEqual({
       first: true, second: "went through", outcomes: ["refused:unsupported_git_setting:promisor_remote_without_url", "passed"] });
+  }, 60_000);
+
+  // The hand-back's mark is the run's own record. When the database cannot answer whether the refusal was already
+  // handed back, that is unknown: the blocked report must go through (the save after the turn still holds the task),
+  // never fail the finish report.
+  it("RED: a blocked report goes through when its hand-back mark cannot be read", async () => {
+    const box = await seed();
+    // The finish's own connections wait at most 300 ms for a lock.
+    const address = new URL(temporary!.connectionString);
+    address.searchParams.set("lock_timeout", "300");
+    const via = createDb(address.toString(), { maxConnections: 2 });
+    try {
+      // Another session holds the run events table, so the mark's read fails with a real lock time-out.
+      const result = await db.transaction(async tx => {
+        await tx.execute(sql`lock table ${heartbeatRunEvents} in access exclusive mode`);
+        return box.finish({ blocked: true, via });
+      });
+      expect(result).toBe("went through");
+    } finally {
+      await via.$client.end({ timeout: 1 });
+    }
   }, 60_000);
 
   it("a finish that is not blocked still hands the refusal back every time", async () => {
