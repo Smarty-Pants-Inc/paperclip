@@ -11,6 +11,7 @@ import { acceptedFirstTurnCommentIdsSql, deliveredQueuedCommentIds, readAndCited
 import { hasNativePreDispatchFailureRecord } from "../heartbeat/run-failure-cause.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { lockQueuedStopWakes } from "../person-stop-before-turn.js";
+import { effectivePersonStopPresses } from "./native-person-stop-delivery.js";
 import { isManualOnlyPauseStop } from "../governance-pause-stop.js";
 import { directHumanCommentCondition } from "../issue-participation.js";
 import { steeredReplyCoversSql } from "../steered-reply-coverage.js";
@@ -179,12 +180,16 @@ async function chatSessionBeganAfter(tx: Pick<Db, "select">, issue: typeof issue
  * attributed to a steer, still counts. A Stop marker and a progress note do not. */
 function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: string) {
   const id = sql`${issueComments.id}::text`;
+  const cutoffs = effectivePersonStopPresses(run).flatMap(press => press.userId && Number.isFinite(Date.parse(press.pressedAt))
+    ? [{ user_id: press.userId, pressed_at: press.pressedAt }] : []);
   const covered = steeredReplyCoversSql({ companyId: sql`${run.companyId}::uuid`, issueId: sql`${issueId}::uuid`,
     runId: sql`${run.id}::uuid`, agentId: sql`${run.agentId}::uuid`, commentId: id,
     ackAt: sql`(stopped.result_json->'queuedSteeringAcknowledgements'->(${id})->>'acknowledgedAt')::timestamptz` });
-  return sql`not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
+  return sql`not exists (select 1 from jsonb_to_recordset(${JSON.stringify(cutoffs)}::jsonb) press(user_id text, pressed_at timestamptz)
+    where press.user_id = ${issueComments.authorUserId} and ${issueComments.createdAt} <= press.pressed_at)
+    and not exists (select 1 from heartbeat_runs stopped where stopped.company_id = ${run.companyId} and stopped.id = ${run.id}
     and (${covered} or (stopped.context_snapshot->>'wakeCommentId' = ${id}
-      and stopped.result_json#>>'{presentationDecision,chosenSource}' = 'final_agent_message'
+      and stopped.result_json#>>'{presentationDecision,chosenSource}' in ('final_agent_message', 'existing_issue_comment')
       -- A final explicitly attributed only to a later message cannot retire the opening.
       and not exists (select 1 from heartbeat_run_events final where final.company_id = stopped.company_id and final.run_id = stopped.id
         and final.source_event_id = stopped.result_json#>>'{presentationDecision,sourceEventId}' and final.event_type = 'item.completed'
@@ -192,7 +197,16 @@ function unansweredAtStop(run: typeof heartbeatRuns.$inferSelect, issueId: strin
         and final.payload#>'{prpEvent,payload,answers}' <> '[]'::jsonb and not (final.payload#>'{prpEvent,payload,answers}' ? ${id}))
       and exists (select 1 from issue_comments reply where reply.company_id = stopped.company_id and reply.issue_id = ${issueId}
         and reply.created_by_run_id = stopped.id and reply.author_agent_id = stopped.agent_id and reply.deleted_at is null
-        and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}'
+        and reply.id::text = stopped.result_json#>>'{presentationDecision,commentId}' and reply.author_type = 'agent'
+        -- Explicit reply receipts have already retired exactly the ids they named below.
+        -- Reusing that comment cannot also credit a different opening.
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'continuousReplies') = 'object'
+          then stopped.result_json->'continuousReplies' else '{}'::jsonb end) receipt
+          where receipt.value->>'commentId' = reply.id::text and jsonb_typeof(receipt.value->'questionCommentIds') = 'array'
+            and receipt.value->'questionCommentIds' <> '[]'::jsonb)
+        and not exists (select 1 from jsonb_each(case when jsonb_typeof(stopped.result_json->'semanticToolReceipts') = 'object'
+          then stopped.result_json->'semanticToolReceipts' else '{}'::jsonb end) receipt
+          where receipt.value->>'operationId' = 'report_progress' and receipt.value#>>'{result,commentId}' = reply.id::text)
         and btrim(reply.body) <> '' and btrim(reply.body) !~ 'Stopped[.]$'))))`;
 }
 
@@ -316,7 +330,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     if (!ids.length || (!person && !stopper)) return;
     const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId }).from(issueComments).where(and(
       eq(issueComments.companyId, scope.companyId), eq(issueComments.issueId, issue.id), inArray(issueComments.id, ids),
-      stopper ? and(ne(issueComments.authorUserId, stopper), directHumanCommentCondition(), isNull(issueComments.sourceTrust),
+      stopper ? and(sql`nullif(trim(${issueComments.authorUserId}), '') is not null`, directHumanCommentCondition(), isNull(issueComments.sourceTrust),
         issue.conversationUserId ? eq(issueComments.authorUserId, issue.conversationUserId) : undefined,
         unansweredAtStop(row.run, issue.id)) : eq(issueComments.authorUserId, person!),
       eq(issueComments.authorType, "user"), isNull(issueComments.authorAgentId),
