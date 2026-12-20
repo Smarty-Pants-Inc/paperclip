@@ -26,9 +26,11 @@ use crate::durable::{
     PROVIDER_ATTACH_REFUSED, PROVIDER_SIDE_EFFECT_PENDING, PROVIDER_STATE_INCOMPATIBLE,
 };
 use crate::provider_bridge::{
-    authorized_tool_catalog_digest, semantic_value_digest, AuthorizedToolSet, DurableReplayFilter,
-    PendingToolCall, ProviderBridgeError, ProviderToolBridge, ToolResult, EXPIRED_RESULT_CODE,
-    MAX_PENDING_CALLS, RESULT_STORE_DIRECTORY, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
+    authorized_tool_catalog_digest, result_store_acknowledgement_from_payload,
+    semantic_value_digest, AuthorizedToolSet, DurableReplayFilter, PendingToolCall,
+    ProviderBridgeError, ProviderToolBridge, ToolResult, EXPIRED_RESULT_CODE, MAX_PENDING_CALLS,
+    RESULT_STORE_DIRECTORY, RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES,
+    RESULT_STORE_UNACKNOWLEDGED_WARNING_CODE, TOOL_SET_SCHEMA, UNDELIVERABLE_RESULT_CODE,
 };
 use crate::provider_events::{
     codex_context_usage, normalize_codex_descendant_notification_in, normalize_codex_notification,
@@ -1536,6 +1538,8 @@ struct CodexProviderState {
     codex_subagents: std::collections::BTreeMap<String, CodexSubagentMetadata>,
     #[serde(default)]
     settled_provider_turn_filter: DurableReplayFilter,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    result_store_unacknowledged_warning_emitted: bool,
     #[serde(default)]
     receipt_limit_diagnostic_emitted: bool,
     #[serde(default)]
@@ -1645,6 +1649,7 @@ impl CodexProviderState {
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
+            result_store_unacknowledged_warning_emitted: false,
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
             receipt_limit_interrupt_accepted: false,
@@ -1759,6 +1764,31 @@ impl CodexProviderState {
         let outcome = terminal_events(self, &event_type, None);
         self.extend_terminal_events(with_terminal_outcome(normalized, outcome))?;
         self.cursor_cloud_terminal_receipt = Some(receipt);
+        Ok(())
+    }
+
+    /// Warn once with the count and total bytes when unacknowledged result
+    /// bodies pass the retention warning bound. The bodies remain on disk.
+    fn warn_if_unacknowledged_result_store_is_large(&mut self) -> Result<(), DurableRunnerError> {
+        let (count, bytes) = self.tool_bridge.unacknowledged_result_store();
+        if bytes > RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES {
+            if !self.result_store_unacknowledged_warning_emitted {
+                self.push_event(NormalizedProviderEvent {
+                    event_type: "harness.diagnostic".to_owned(),
+                    priority: EventPriority::P0,
+                    payload: json!({
+                        "code": RESULT_STORE_UNACKNOWLEDGED_WARNING_CODE,
+                        "severity": "warning",
+                        "count": count,
+                        "bytes": bytes,
+                        "limitBytes": RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES,
+                    }),
+                })?;
+                self.result_store_unacknowledged_warning_emitted = true;
+            }
+        } else if self.result_store_unacknowledged_warning_emitted {
+            self.result_store_unacknowledged_warning_emitted = false;
+        }
         Ok(())
     }
 
@@ -4746,16 +4776,18 @@ impl CodexCommandExecutor {
                 "cannot start a new Codex turn until terminal events are acknowledged",
             ));
         }
-        self.state
-            .as_mut()
-            .expect("Codex state remains available before turn receipt preparation")
-            .tool_bridge
-            .prepare_turn()
-            .map_err(|error| {
+        {
+            let state = self
+                .state
+                .as_mut()
+                .expect("Codex state remains available before turn receipt preparation");
+            state.tool_bridge.prepare_turn().map_err(|error| {
                 DurableRunnerError::invalid(format!(
                     "Codex semantic tool receipts could not prepare the next turn: {error}"
                 ))
             })?;
+            state.warn_if_unacknowledged_result_store_is_large()?;
+        }
         self.rollover_provider_identity_epochs_if_needed()?;
         let text = if compact {
             ""
@@ -5704,6 +5736,7 @@ impl CodexCommandExecutor {
         let result: ToolResult = serde_json::from_value(payload.clone()).map_err(|error| {
             DurableRunnerError::invalid(format!("semantic tool result is invalid: {error}"))
         })?;
+        let result_store_acknowledgement = result_store_acknowledgement_from_payload(payload);
         let identity = self.event_identity()?;
         let was_completed = self
             .state
@@ -5767,7 +5800,20 @@ impl CodexCommandExecutor {
                 }
             }
         };
+        let mut result_store_acknowledged = false;
+        if let Some(acknowledgement) = result_store_acknowledgement {
+            if undeliverable.is_none() {
+                result_store_acknowledged = next_state
+                    .tool_bridge
+                    .acknowledge_result_store_body(&result.call_id, acknowledgement);
+            }
+        }
         if was_completed {
+            if result_store_acknowledged {
+                next_state.warn_if_unacknowledged_result_store_is_large()?;
+                self.persist_state(&next_state)?;
+                self.state = Some(next_state);
+            }
             return Ok(CommandExecution {
                 result: json!({ "status": "duplicate", "callId": result.call_id }),
                 events: vec![(
@@ -5795,6 +5841,7 @@ impl CodexCommandExecutor {
             admit_terminal_tool_authority(&mut next_state, &operation_id, &input, result.is_error)?;
         }
         next_state.push_event(semantic_result_event(&identity, &result))?;
+        next_state.warn_if_unacknowledged_result_store_is_large()?;
         self.persist_state(&next_state)?;
         self.state = Some(next_state);
         let diagnostics = undeliverable
@@ -9586,6 +9633,7 @@ done
             descendant_child_turn_owners: std::collections::BTreeMap::new(),
             codex_subagents: std::collections::BTreeMap::new(),
             settled_provider_turn_filter: DurableReplayFilter::default(),
+            result_store_unacknowledged_warning_emitted: false,
             receipt_limit_diagnostic_emitted: false,
             receipt_limit_interrupt_pending: false,
             receipt_limit_interrupt_accepted: false,
