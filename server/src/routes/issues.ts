@@ -133,7 +133,7 @@ import {
 } from "../services/execution-recovery-resolution.js";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { Router, type Request, type Response } from "express";
+import { Router, type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
 import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
@@ -569,6 +569,21 @@ const updateIssueRouteSchema = updateIssueSchema.extend({
   attachmentIds: commentAttachmentIdsSchema.optional(),
   interrupt: z.boolean().optional(),
 });
+function rejectResponsibleUserChangeOnExistingIssue(
+  req: Request,
+  _res: Response,
+  next: NextFunction,
+) {
+  const body = req.body;
+  if (
+    body !== null &&
+    typeof body === "object" &&
+    Object.prototype.hasOwnProperty.call(body, "responsibleUserId")
+  ) {
+    throw unprocessable("Responsible person cannot be changed on an existing task");
+  }
+  next();
+}
 function queuedCommentDiscardDenial(issue: { identifier?: string | null }, comment: { authorAgentId: string | null }) {
   const identifier = issue.identifier ?? null;
   const prefix = identifier && /^[A-Z][A-Z0-9]*-\d+$/.test(identifier) ? identifier.split("-")[0] : null;
@@ -16472,6 +16487,7 @@ export function issueRoutes(
 
   router.patch(
     "/issues/:id",
+    rejectResponsibleUserChangeOnExistingIssue,
     (req, _res, next) => {
       if (req.body?.expectedStatusVersion !== undefined && (
         req.body.status !== "todo" ||
