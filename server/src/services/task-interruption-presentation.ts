@@ -1,4 +1,3 @@
-import { NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -440,9 +439,6 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     run.agentId === issue.assigneeAgentId &&
     noBlockingWaitForAcceptedCard,
   );
-  if (run.status === "cancelled" && run.errorCode === NATIVE_TOOL_CALL_LIMIT_CLEANUP_TIMEOUT &&
-      issue.status === "blocked" && run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
-    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
       ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;

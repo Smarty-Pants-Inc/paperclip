@@ -97,7 +97,6 @@ import { deferRunStartPluginEvent, takeDeferredRunStart } from "./run-lifecycle.
 import { canRetryStoppedRun } from "../cancelled-native-startup.js";
 import { getExecutionBlocker, hasPendingRunCleanup } from "../execution-blocker.js";
 import { quotaInputHasOtherAuthor } from "../native-runtime/first-turn-queued-input.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE } from "../native-runtime/native-tool-call-limit.js";
 import { nativeManualAdmissionHoldsExecution, nativePendingResumeHoldsExecution } from "../native-runtime/native-runner-ownership.js";
 import { taskChatRetrySourceCleanupPending } from "../chat-channels/task-retry-authority.js";
 import { githubBoardRetryOrigin } from "../chat-channels/github/task-retry-authorization.js";
@@ -6107,19 +6106,6 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // post-commit reply hook cannot see the holder. Make that exact
             // retry due in the transaction that saves the deferred input.
             const holder = activeExecutionRun;
-            // A cap successor can be cancelled before its first turn. Keep each
-            // arrival off both that run and unrelated deferred receipts.
-            let capRunId = holder.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE ? holder.id : null;
-            // Finalization can commit the successor before the source projects
-            // its terminal status. Running still wins the holder lookup then.
-            if (!capRunId && holder.status === "running" && holder.runtimeMode === "native" && holder.driverKind === "pi_rpc") {
-              const [cap] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
-                eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.retryOfRunId, holder.id),
-                inArray(heartbeatRuns.status, ["scheduled_retry", "queued"]), eq(heartbeatRuns.agentId, holder.agentId),
-                eq(heartbeatRuns.issueId, issue.id), eq(heartbeatRuns.scheduledRetryReason, NATIVE_TOOL_CALL_LIMIT_CODE),
-              )).limit(1);
-              capRunId = cap?.id ?? null;
-            }
             const recheckDeferredQuota = async () => {
               if (holder.status !== "scheduled_retry" || holder.scheduledRetryReason !== PROVIDER_LIMIT_WAIT_RETRY_REASON ||
                   holder.resultJson?.quotaInputHeld !== true || holder.agentId !== agentId || issue.assigneeAgentId !== agentId ||
@@ -6156,7 +6142,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 wakeupRequestId: activeExecutionRun.wakeupRequestId,
               },
               // The waiting run takes no new input: the wake is saved, never merged into it.
-              allowRunCoalescing: capRunId || isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
+              allowRunCoalescing: isConversation(issue) || pendingResumeHold || holder.otherQuotaAuthor ||
                 (exactResume && (opts.failedRunId || maintenance || enrichedContextSnapshot.forceFreshSession === true)) ? false : opts.allowRunCoalescing,
               durableReceipt: receiptRequest
                 ? {
@@ -6173,7 +6159,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: enrichedContextSnapshot,
               source,
               triggerDetail,
-              payload: capRunId || payload?.deferredBehindCapRunId ? { ...payload, deferredBehindCapRunId: capRunId } : payload,
+              payload,
               requestedByActorType: opts.requestedByActorType ?? null,
               requestedByActorId: opts.requestedByActorId ?? null,
               idempotencyKey: opts.idempotencyKey ?? null,
@@ -6714,8 +6700,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
     // A reviewed chat run attests one conversation, so never fold another
     // conversation's reply into it; that reply queues its own run instead.
     const coalescedTargetRun = rawCoalescedTarget &&
-      (rawCoalescedTarget.contextSnapshot?.livenessContinuationReason === NATIVE_TOOL_CALL_LIMIT_CODE ||
-        hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
+      (hasRetainedExternalChatRetry(rawCoalescedTarget.contextSnapshot) ||
         wakeChatConversationsConflict(rawCoalescedTarget.contextSnapshot, enrichedContextSnapshot))
       ? null
       : filterZombieCoalesceTarget(rawCoalescedTarget, liveRunExecutions);

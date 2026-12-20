@@ -1,83 +1,15 @@
 import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { activityLog, agentWakeupRequests, chatCompletionDeliveries, heartbeatRunEvents, heartbeatRuns, issueComments, issues,
   issueThreadInteractions, type Db } from "@paperclipai/db";
-import { isUuidLike } from "@paperclipai/shared";
-import { NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-runtime/native-tool-call-limit.js";
 import { ANTIGRAVITY_SWARM_REQUESTED_ACTION } from "./antigravity-swarm-refusal.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js";
-import { agentDirectoryPreparationWaitPredicate, preDispatchResourceWaitSql } from "./pre-dispatch-execution-evidence.js";
+import { agentDirectoryPreparationWaitPredicate } from "./pre-dispatch-execution-evidence.js";
 
 /** The wake reason an inbound chat message records (see chat inbound wakeups). */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_REASON = "External chat message received";
 /** The mutation an inbound chat message wake records. */
 export const EXTERNAL_CHAT_MESSAGE_WAKE_MUTATION = "chat_message_received";
-
-// Contention before provider work only, not quota or account fallback.
-const capWaitReasons = ["workspace_busy", "ai_connection_busy", "agent_directory_busy"];
-
-/** A cap can delay an independently admitted message until after Done. Verify
- * its original receipt at release, then the exact promoted binding at dispatch.
- * This permits reading the message, not reopening the task. */
-export async function isCapDeferredMessage(db: Db, input: {
-  companyId: string; issueId: string; agentId: string; commentId: string;
-} & ({ wakeId: string } | { runId: string })): Promise<boolean> {
-  const { companyId, issueId, agentId, commentId } = input;
-  if (!isUuidLike(commentId)) return false;
-  const w = agentWakeupRequests;
-  const [receipt] = await db.select({ capId: sql<string>`${w.payload}->>'deferredBehindCapRunId'` })
-    .from(w).innerJoin(issueComments, and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-      eq(issueComments.id, commentId), isNull(issueComments.deletedAt)))
-    .where(and(eq(w.companyId, companyId), eq(w.agentId, agentId),
-      eq(w.reason, "wakeId" in input ? "issue_execution_deferred" : "issue_execution_promoted"),
-      sql`${w.payload}->>'issueId' = ${issueId} and ${w.payload}->>'commentId' = ${commentId}`,
-      "wakeId" in input ? and(eq(w.id, input.wakeId), eq(w.status, "deferred_issue_execution"), isNull(w.runId))
-        : and(eq(w.runId, input.runId), sql`${w.id} = (select wakeup_request_id from heartbeat_runs
-            where id = ${input.runId} and company_id = ${companyId} and agent_id = ${agentId} and issue_id = ${issueId})`),
-      sql`((${w.requestedByActorType} = 'agent' and ${w.requestedByActorId} = ${issueComments.authorAgentId}::text
-          and ${issueComments.authorAgentId} <> ${agentId} and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'issue_commented')
-        or (${w.requestedByActorType} = 'system' and ${w.requestedByActorId} = 'agentmail' and ${issueComments.authorType} = 'system'
-          and ${w.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'email_received'))`));
-  if (!receipt?.capId || !isUuidLike(receipt.capId)) return false;
-  // A resource wait replaces the holder and its reason, not the decision
-  // that scheduled it. Follow only pre-provider replacements in this scope.
-  // UNION visits each predecessor at most once, even on malformed history.
-  const [cap] = await db.execute(sql`with recursive lineage(id, retry_of_run_id) as (
-    select id, retry_of_run_id from heartbeat_runs
-      where company_id = ${companyId} and issue_id = ${issueId} and agent_id = ${agentId} and id = ${receipt.capId}
-    union
-    select r.id, r.retry_of_run_id from lineage child join heartbeat_runs r on r.id = child.retry_of_run_id
-      where r.company_id = ${companyId} and r.issue_id = ${issueId} and r.agent_id = ${agentId}
-        and ${inArray(sql`r.error_code`, capWaitReasons)} and ${preDispatchResourceWaitSql("r")}
-        and not (r.result_json ? 'personStop')
-  ) select d.id from lineage s
-    join native_run_finalizations f on f.run_id = s.retry_of_run_id and f.company_id = ${companyId} and f.issue_id = ${issueId}
-    join status_decisions d on d.id = f.decision_id and d.company_id = f.company_id and d.issue_id = f.issue_id
-    join status_decision_effects e on e.decision_id = d.id and e.company_id = d.company_id and e.issue_id = d.issue_id
-    where f.phase = 'committed' and d.application_state = 'applied' and d.reason_code = ${NATIVE_TOOL_CALL_LIMIT_CODE}
-      and e.effect_kind = 'schedule_retry' and e.target_type = 'heartbeat_run' and e.target_id = s.id::text limit 1`);
-  return Boolean(cap) && !(await deliveredQueuedCommentIds(db, { companyId, issueId, agentId, commentIds: [commentId] })).has(commentId);
-}
-
-/** A delivery can wait for a resource both before scheduling (the cancelled
- * source owns the receipt) and at promotion (its sole successor owns it).
- * Only that exact, unread message can continue on a completed task. */
-export async function capDeliveryWaitReceipt(db: Db, input: {
-  companyId: string; issueId: string; agentId: string; runId: string; commentId: unknown; retryReason: string | null;
-}): Promise<string | null> {
-  const { companyId, issueId, agentId, runId, commentId, retryReason } = input;
-  if (!retryReason || !capWaitReasons.includes(retryReason) || typeof commentId !== "string") return null;
-  const [wait] = await db.execute<{ id: string }>(sql`select a.wakeup_request_id as id from heartbeat_runs a
-    join issues i on i.id = a.issue_id and i.company_id = a.company_id and i.assignee_agent_id = a.agent_id
-    join heartbeat_runs r on r.id = case when a.status = 'cancelled' then a.id
-      when a.status = 'scheduled_retry' and a.scheduled_retry_reason = ${retryReason} then a.retry_of_run_id end
-    where a.company_id = ${companyId} and a.issue_id = ${issueId} and a.agent_id = ${agentId} and a.id = ${runId}
-      and i.status = 'done' and i.execution_run_id = a.id and (i.checkout_run_id is null or i.checkout_run_id = a.id)
-      and r.company_id = a.company_id and r.issue_id = a.issue_id and r.agent_id = a.agent_id
-      and r.wakeup_request_id = a.wakeup_request_id and r.error_code = ${retryReason} and ${preDispatchResourceWaitSql("r")}
-      and not (r.result_json ? 'personStop')`);
-  return wait && await isCapDeferredMessage(db, { companyId, issueId, agentId, runId, commentId }) ? wait.id : null;
-}
 
 /** Validate the whole saved queue, preserving order and original authors.
  * Call again under the task lock before adopting IDs into a new run.

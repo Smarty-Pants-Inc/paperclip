@@ -1,6 +1,5 @@
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { removalRetryPayload } from "../last-blocker-removal.fork.js";
-import { capDeliveryWaitReceipt } from "../queued-comment-delivery.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
 import { AGENT_DIRECTORY_BUSY_ERROR_CODE, AGENT_DIRECTORY_BUSY_MAX_DEFERRALS, AGENT_DIRECTORY_BUSY_RETRY_REASON, AGENT_DIRECTORY_BUSY_RETRY_WAKE_REASON, agentDirectoryBusyRetryDelayMs, type AgentDirectoryPreparationDeferral } from "./agent-directory-busy.js";
@@ -1299,14 +1298,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
         await notifyIssueAttentionRetentionWork(tx, { companyId: run.companyId, runId: run.id });
         await notifyScheduledRetryDispatch(tx, { companyId: run.companyId, runId: run.id });
-        // The issue and predecessor are locked and duplicate requests have
-        // already returned the existing child. Transfer the original input
-        // instead of replacing its authority with a system wake.
-        const capWakeId = issueId && run.status === "cancelled" ? await capDeliveryWaitReceipt(tx as unknown as Db, {
-          companyId: run.companyId, agentId: run.agentId, issueId, runId: run.id,
-          commentId: contextSnapshot.wakeCommentId, retryReason,
-        }) : null;
-        const wakeupRequest = capWakeId ? { id: capWakeId } : await tx
+        const wakeupRequest = await tx
           .insert(agentWakeupRequests)
           .values({
             companyId: run.companyId,
@@ -1387,17 +1379,13 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
           .returning()
           .then((rows) => rows[0]);
 
-        if (capWakeId) {
-          const [bound] = await tx.update(agentWakeupRequests).set({ runId: scheduledRun.id, updatedAt: now,
-            status: "queued", claimedAt: null, finishedAt: null, error: null,
-          }).where(and(eq(agentWakeupRequests.id, capWakeId), eq(agentWakeupRequests.runId, run.id),
-            eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-            inArray(agentWakeupRequests.status, ["cancelled", "claimed"]))).returning({ id: agentWakeupRequests.id });
-          if (!bound) throw new Error("Cap delivery wake binding changed during scheduling");
-        } else {
-          await tx.update(agentWakeupRequests).set({ runId: scheduledRun.id, updatedAt: now })
-            .where(eq(agentWakeupRequests.id, wakeupRequest.id));
-        }
+        await tx
+          .update(agentWakeupRequests)
+          .set({
+            runId: scheduledRun.id,
+            updatedAt: now,
+          })
+          .where(eq(agentWakeupRequests.id, wakeupRequest.id));
 
         let detachWorkspaceFromIssue = false;
         if (issueId && shouldQuarantineWorkspaceForRetry) {

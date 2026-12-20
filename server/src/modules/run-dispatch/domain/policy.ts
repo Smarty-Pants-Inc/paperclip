@@ -63,7 +63,6 @@ export type ScheduledRetryGateErrorCode =
   | "issue_paused"
   | "issue_dependencies_blocked"
   | "issue_disposition_repair_superseded"
-  | "pi_tool_call_limit_cleanup_timeout"
   | "issue_waiting_for_response";
 
 export type GateDecision =
@@ -107,8 +106,6 @@ export type ScheduledRetryFacts = {
   /** A conversation retry must wait for unresolved questions and approvals. */
   pendingResponse?: "interaction" | "approval" | null;
   continuesNoWorkRunOnBlockedTask?: boolean;
-  /** Exact pending cap-deferred input, verified against the resource wait and issue lock. */
-  capDeliveryWait?: boolean;
 };
 
 export type QueuedRunStalenessErrorCode =
@@ -401,7 +398,6 @@ export function decideScheduledRetryGate(
   const statusOutcome = decideIssueStatus({
     status: facts.issueStatus,
     requiresInProgress,
-    terminalBypass: facts.issueStatus === "done" && facts.capDeliveryWait === true,
   });
   if (statusOutcome === "terminal") {
     return {
