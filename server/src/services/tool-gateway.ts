@@ -23,6 +23,7 @@ import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, 
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { writeApprovalChange } from "./approval-work-notifications.js";
+import { agentPermissionsAreLowTrust } from "./trust-preset-resolver.js";
 import { toolReviewProjectionService } from "./tool-review-projection.js";
 import { toolReviewInterruptionService } from "./tool-review-interruption.js";
 import { bindVerifiedToolApprovalArguments, claimToolTestApproval, releaseToolApproval, persistToolTestOutcome, startToolInvocation, type ToolApprovalClaim } from "./tool-approval-execution.js";
@@ -1597,7 +1598,7 @@ interface ToolDiscoveryScope {
   companyId: string;
   agentId: string;
   runId: string;
-  agentChecked: Map<string, Promise<void>>;
+  agentChecked: Map<string, Promise<boolean>>;
   runContext: Map<string, Promise<{ issueId: string | null; projectId: string | null }>>;
   capturedIdentity: Map<string, Promise<{ identityContextId?: string; responsibleUserId?: string | null } | null>>;
   guestBotConnection: Map<string, Promise<string | null>>;
@@ -2725,12 +2726,13 @@ export function createToolGatewayService(
     companyId: string,
     agentId: string,
     runId?: string | null,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const scope = matchingToolDiscoveryScope(db, { companyId, agentId, runId });
     return cachedInToolDiscoveryScope(scope, scope?.agentChecked ?? null, `${companyId}\0${agentId}`, async () => {
       const [agent] = await db
         .select({
           companyId: agents.companyId,
+          permissions: agents.permissions,
         })
         .from(agents)
         .where(eq(agents.id, agentId))
@@ -2743,6 +2745,7 @@ export function createToolGatewayService(
           "agent_not_found",
         );
       }
+      return agentPermissionsAreLowTrust(companyId, agent.permissions);
     });
   }
 
@@ -4491,7 +4494,7 @@ export function createToolGatewayService(
     mode: string;
     run: { responsibleUserId: string | null; invocationSource: string | null };
     verifiedRows: {
-      agent: { companyId: string; agentId: string };
+      agent: { companyId: string; agentId: string; lowTrust: boolean };
       run: {
         id: string;
         companyId: string;
@@ -4918,7 +4921,7 @@ export function createToolGatewayService(
     if (!session.identityContextId) session.responsibleUserId = run.responsibleUserId;
     if (agentResult.status === "rejected") throw agentResult.reason;
     const verifiedRows: VerifiedRunToolBinding["verifiedRows"] = {
-      agent: { companyId: binding.companyId, agentId: binding.agentId },
+      agent: { companyId: binding.companyId, agentId: binding.agentId, lowTrust: agentResult.value },
       run: {
         id: binding.runId,
         companyId: binding.companyId,
@@ -5087,10 +5090,13 @@ export function createToolGatewayService(
     prewarmedDecisionCache?: ToolAccessDecisionCache,
   ): Promise<ToolGatewayDescriptor[]> {
     signal?.throwIfAborted();
-    const [, connectionTools, agentTools] = await Promise.all([
-      session.agentId && !agentVerified
+    // The agent's trust classification decides the low-trust default deny, so it is read even when the
+    // caller already verified the agent (the read is cached per discovery scope).
+    void agentVerified;
+    const [agentLowTrust, connectionTools, agentTools] = await Promise.all([
+      session.agentId
         ? measureRunPhase("connectors.discovery.agent", () => assertAgentInCompany(session.companyId, session.agentId!, session.runId))
-        : Promise.resolve(),
+        : Promise.resolve(false),
       preloadedConnectionTools ?? connectionToolsForContext(session),
       connectionsOnly ? [] : toolsForAgent(session.companyId, session.agentId, session.runId),
     ]);
@@ -5112,7 +5118,7 @@ export function createToolGatewayService(
           ...verified,
           ...seedRows,
           // assertAgentInCompany above verified this agent is in the company.
-          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId } } : {}),
+          ...(session.agentId ? { agent: { companyId: session.companyId, agentId: session.agentId, lowTrust: agentLowTrust } } : {}),
         });
       }
       const decisions = await measureRunPhase("connectors.discovery.policy", () => decideToolsForListing(
@@ -7820,8 +7826,7 @@ export function createToolGatewayService(
       );
     const settings = rows.some(row => getAppDefinitionForApplicationKey(row.applicationKey)?.experimentalFeatureKey)
       ? await instanceSettingsService(db).getExperimental() : undefined;
-    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings))
-      .map(row => row.connection);
+    return rows.filter(row => !settings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(row.applicationKey), settings));
   }
 
   async function callRemoteConnectionProtocol(input: {
@@ -8243,7 +8248,26 @@ export function createToolGatewayService(
       callerHeaders: input.callerHeaders,
     });
     await assertGatewayTokenAction(session, input.method);
-    const connections = await fullyAssignedMcpConnections(session);
+    const assignedConnections = await fullyAssignedMcpConnections(session);
+    const connections = session.agentId
+      ? (await Promise.all(assignedConnections.map(async ({ connection, applicationKey }) =>
+          (await basePolicyService.lowTrustConnectionContextAllowed({
+            companyId: session.companyId,
+            agentId: session.agentId,
+            connectionId: connection.id,
+            applicationId: connection.applicationId,
+            applicationKey,
+            providerType: connection.transport === "local_stdio" ? "mcp_local_stdio" : "mcp_remote_http",
+            connectionTransport: connection.transport,
+            heartbeatRunId: session.runId,
+            issueId: session.issueId,
+            projectId: session.projectId,
+            gatewayId: session.gatewayId ?? null,
+          }))
+            ? connection
+            : null,
+        ))).filter((connection): connection is NonNullable<typeof connection> => connection !== null)
+      : assignedConnections.map(({ connection }) => connection);
     if (input.method === "resources/list") {
       const resources = [] as Array<Record<string, unknown>>;
       for (const connection of connections) {
@@ -11713,8 +11737,8 @@ export function createToolGatewayService(
       gatewayTokenAllowedActions: normalizeGatewayTokenActions(
         row.token.allowedActions,
       ),
-      actorType: runId || responsibleUserId ? "agent" : "system",
-      actorId: runId ? agentId : responsibleUserId ? row.token.createdByAgentId : row.token.id,
+      actorType: agentId ? "agent" : "system",
+      actorId: runId ? agentId : responsibleUserId ? row.token.createdByAgentId : agentId ?? row.token.id,
       responsibleUserId,
       createdAt: row.token.createdAt,
       expiresAt:
