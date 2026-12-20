@@ -273,7 +273,8 @@ export interface HeartbeatRuntimeSelectionInput {
     agentIdentity: { keyId: string } | undefined;
     issueAssigneeOverrides: { adapterConfig: Record<string, unknown> | null } | null;
     resolvedConfig: Record<string, unknown>;
-    managedAiRuntime: Awaited<ReturnType<typeof prepareManagedAiRuntime>> | undefined;
+    // Selection receives an acquired runtime. Only configuration can accept a prefetch.
+    managedAiRuntime: Omit<Awaited<ReturnType<typeof prepareManagedAiRuntime>>, "isCurrentForHandoff"> | undefined;
     codeModeEnabled?: boolean;
     preparedInstructionsPromise?: Promise<Pick<HeartbeatRuntimeSelectionInput["config"], "runtimeConfig" | "instructionCopy">>;
   };
@@ -1354,7 +1355,9 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // never answered by archiving the session and opening a replacement.
       const keptSessionBlockerContinuation = context.forceFreshSession !== true
         && (context.livenessContinuationReason === "native_environment_blocker"
-          || context.livenessContinuationReason === "native_agent_blocker_continuation");
+          || context.livenessContinuationReason === "native_agent_blocker_continuation"
+          // Fork: the Pi driver's tool-call cap continuation keeps its task session too (native-tool-call-limit.ts).
+          || context.livenessContinuationReason === "pi_tool_call_limit_reached");
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
@@ -1479,19 +1482,24 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
     const selectNative = () => measureRunTransaction(db, "runtime_selection", async (tx) => {
       ownershipHeld = false;
       const lockedRun = await measureRunPhase("runtime_selection.row_lock", async () => {
-        // Take the task lock before the run lock, in the same order as checkout.
-        await tx
-          .select({ id: issues.id })
-          .from(issues)
-          .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
-          .for("key share");
-        return tx
-          .select()
-          .from(heartbeatRuns)
-          .where(eq(heartbeatRuns.id, run.id))
-          .for("update")
-          .limit(1)
-          .then((rows) => rows[0] ?? null);
+        // Pipeline both row locks on the same transaction connection while
+        // preserving strict lock acquisition order (issues -> heartbeat_runs).
+        // Keep both Drizzle queries lazy (no chained .then()) so Promise.all
+        // dispatches the issue lock strictly before the run lock.
+        const [, rows] = await Promise.all([
+          tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)))
+            .for("key share"),
+          tx
+            .select()
+            .from(heartbeatRuns)
+            .where(eq(heartbeatRuns.id, run.id))
+            .for("update")
+            .limit(1),
+        ]);
+        return rows[0] ?? null;
       });
       if (!lockedRun) throw new Error("native_runtime_run_missing");
       // Cancellation and runtime selection serialize on this row. A

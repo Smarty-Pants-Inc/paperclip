@@ -18,7 +18,12 @@ export function isPrpCompletionWaitRefusal(message: string): boolean {
 export const PRP_COMPLETION_TOOL_DESCRIPTION =
   "Report completed work (done), work requiring review (needs_review), or an explicit wait (yielded with response_wake for a response, monitor after set_task_monitor confirms a schedule on this task, or omit continuation to use this run's authorized published-review wait or saved repository-preparation continuation). Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome; do not claim completion while gated. Explain any required approval with its supplied link and action, then write the final response and end the turn without further tool calls.";
 export const PRP_BLOCK_TOOL_DESCRIPTION =
-  "Report work that cannot continue because of a concrete blocker. Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation to resume through the saved workspace continuation. Identify the blocker, its owner, and the action needed to unblock it; use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and any required action in the final response, and end the turn without further tool calls.";
+  "Report a concrete blocker: if nothing else covers the task, a person gets an Inbox card. " +
+  "An open dependency can resolve it first. If you own a task_wide block as agent, Paperclip can continue once. " +
+  "With current_track, external and system blocks go to the board after any automatic recovery. If no person is on the ownership chain, the company's decision owner gets the card. " +
+  "Blocking pauses automatic monitors until the task resumes. For your own later check, confirm the schedule with set_task_monitor, then use paperclip_finish with yielded and continuation.kind monitor. " +
+  "Routine repository preparation is not a blocker: use paperclip_finish with yielded and omit continuation. " +
+  "Identify the blocker, its owner, and the action needed to unblock it. Use the current completion contract and supporting evidence. If rejected, correct the report and retry. After acceptance, read the returned outcome, explain the blocker and required action in the final response, and end the turn without further tool calls.";
 const PRP_STOP_REPORTING_INSTRUCTION =
   "a turn's first accepted report is final, so this report was not recorded. Do not call paperclip_finish or paperclip_block again in this turn. ";
 export const PRP_RESULT_ALREADY_ACCEPTED_MESSAGE =
@@ -291,7 +296,10 @@ export const PRP_BLOCK_RESULT_OUTPUT_SCHEMA = {
           additionalProperties: false,
           required: ["kind", "name"],
           properties: {
-            kind: { enum: ["agent", "user", "system", "external"] },
+            kind: {
+              enum: ["agent", "user", "system", "external"],
+              description: "Any kind can put a card in a person's Inbox. Use user when a person must act. Use agent for your own work, not to reassign it. Your task_wide block can get one automatic continuation. Unresolved external and system blocks go to the board.",
+            },
             name: { type: "string", minLength: 1 },
           },
         },

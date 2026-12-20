@@ -2038,6 +2038,24 @@ function createSandboxEnvironmentDriver(
         storedParsed.driver === "sandbox" && !isBuiltinSandboxProvider(storedParsed.config.provider)
           ? storedParsed.config.provider
           : null;
+      const filterUnprotectedReusableCandidates = async (candidates: EnvironmentLease[]): Promise<EnvironmentLease[]> => {
+        if (candidates.length === 0) return [];
+        const checked = await measureRunPhase("environment.acquire.guards", () => Promise.all(
+          candidates.map(async (lease) => {
+            const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
+              measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
+              measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
+              input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
+                ? measureRunPhase("environment.acquire.guard_never_launched", () => nativeSandboxNeverLaunched(db, {
+                    companyId: input.companyId, issueId: input.issueId!, currentRunId: input.heartbeatRunId!, lease,
+                  }))
+                : false,
+            ]);
+            return exportPending || shutdownProtected || neverLaunched ? null : lease;
+          }),
+        ));
+        return checked.filter((lease): lease is EnvironmentLease => lease !== null);
+      };
       const prefetchReusableLeaseInputs =
         storedParsed.driver === "sandbox" &&
         storedParsed.config.reuseLease &&
@@ -2202,34 +2220,14 @@ function createSandboxEnvironmentDriver(
                   ).then(() => measureRunPhase("environment.acquire.candidates", () =>
                     listReusableSandboxLeaseCandidates(db, { ...reusableScope, environmentsSvc }))),
             ]);
-            return passOverLeaseId === null ? candidates : candidates.filter((lease) => lease.id !== passOverLeaseId);
+            return filterUnprotectedReusableCandidates(passOverLeaseId === null ? candidates : candidates.filter(lease => lease.id !== passOverLeaseId));
           })(),
         ]);
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
-        const rawCandidates = candidatesResult.value;
-        const protectionChecks =
-          rawCandidates.length > 0
-            ? await measureRunPhase("environment.acquire.guards", () => Promise.all(
-                rawCandidates.map(async (lease) => {
-                  // Protected allocations must stay out of both selection and obsolete cleanup.
-                  const [exportPending, shutdownProtected, neverLaunched] = await Promise.all([
-                    measureRunPhase("environment.acquire.guard_export_pending", () => nativeWorkspaceExportPendingForResource(db, lease, input.heartbeatRunId)),
-                    measureRunPhase("environment.acquire.guard_legacy_shutdown", () => legacyShutdownWorkspaceResourceProtected(db, lease)),
-                    input.adapterType === "paperclip_runner" && input.issueId !== null && input.heartbeatRunId !== null
-                      ? measureRunPhase("environment.acquire.guard_never_launched", () => nativeSandboxNeverLaunched(db, { companyId: input.companyId, issueId: input.issueId!,
-                        currentRunId: input.heartbeatRunId!, lease }))
-                      : false,
-                  ]);
-                  return exportPending || shutdownProtected || neverLaunched ? null : lease;
-                }),
-              ))
-            : [];
         return {
           leaseFingerprint: fingerprintResult.value,
-          reusableCandidateLeases: protectionChecks.filter(
-            (lease): lease is EnvironmentLease => lease !== null,
-          ),
+          reusableCandidateLeases: candidatesResult.value,
         };
       };
       let pinnedSnapshotId = null as string | null; // assigned inside the step below

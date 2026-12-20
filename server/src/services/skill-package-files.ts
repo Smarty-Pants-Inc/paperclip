@@ -104,10 +104,14 @@ export async function writeSkillPackageArchive(filename: string, files: CompanyS
   try {
     for (const file of [...files].sort((a, b) => a.path.localeCompare(b.path))) {
       signal?.throwIfAborted();
-      await new Promise<void>((resolve, reject) => archive.entry({
-        name: `files/${assertSkillSnapshotPath(file.path)}`, type: "file", mode: file.executable ? 0o555 : 0o444,
-        mtime: new Date(0), uid: 0, gid: 0,
-      }, skillFileBytes(file), error => error ? reject(error) : resolve()));
+      await new Promise<void>((resolve, reject) => {
+        const entry = archive.entry({
+          name: `files/${assertSkillSnapshotPath(file.path)}`, type: "file", mode: file.executable ? 0o555 : 0o444,
+          mtime: new Date(0), uid: 0, gid: 0,
+        }, skillFileBytes(file), error => error ? reject(error) : resolve());
+        // An abort destroys the archive and errors the open entry; with no listener that error is uncaught.
+        entry.on("error", reject);
+      });
     }
     archive.finalize();
     await writing;

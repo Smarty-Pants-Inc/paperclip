@@ -2,7 +2,7 @@ import type { PaperclipQuestionSet, PaperclipQuestionResponse } from "@paperclip
 import { hasTextConstraints } from "@/lib/question-card";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
-import { useContext, useRef, useState } from "react";
+import { memo, useCallback, useContext, useRef, useState } from "react";
 import { MarkdownBody } from "@/components/MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
@@ -16,11 +16,11 @@ export function QuestionAnswerValue({ choices, written, plain = false, onAccent 
   const openGallery = useContext(IssueGalleryContext);
   const [image, setImage] = useState<GalleryMediaItem | null>(null);
   const trigger = useRef<HTMLImageElement | null>(null);
-  const handleImageClick = (src: string, element: HTMLImageElement) => {
+  const handleImageClick = useCallback((src: string, element: HTMLImageElement) => {
     if (openGallery?.(src)) return;
     trigger.current = element;
     setImage({ id: src, contentPath: src, contentType: "image/*", originalFilename: element.alt || "Screenshot" });
-  };
+  }, [openGallery]);
   if (!choices.length && !written) return <>No answer</>;
   return <>
     {choices.length > 0 && (
@@ -47,7 +47,7 @@ export function QuestionAnswerValue({ choices, written, plain = false, onAccent 
   </>;
 }
 
-export function QuestionResponseSummary({
+export const QuestionResponseSummary = memo(function QuestionResponseSummary({
   questionSet,
   response,
   onAccent = false,
@@ -91,4 +91,4 @@ export function QuestionResponseSummary({
       })}
     </dl>
   );
-}
+});

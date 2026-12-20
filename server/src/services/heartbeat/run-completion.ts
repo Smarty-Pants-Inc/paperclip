@@ -10,6 +10,7 @@ import { INTERRUPTED_PREPARATION_RETRY_REASON } from "../execution-recovery-atte
 import { PREDECESSOR_RETIREMENT_FALLBACK_KEY, readPredecessorRetirementFallback, type PredecessorRetirementFallback } from "../native-runtime/predecessor-retirement.js";
 import { isNativeRetirementRetryCandidate } from "../explicit-native-continuation.js";
 import { releaseUnchangedFallbackWorkspace } from "./predecessor-retirement-fallback.js";
+import { endUnstartedNativeCoordinator } from "../native-runtime/native-failed-workspace-recovery.js";
 import { hasNativeExecutionStartEvidence } from "../native-runtime/native-restart-recovery.js";
 import { isRemoteRecoveryLeaseMismatchError, NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { isSandboxProviderDiskFullError, NATIVE_SANDBOX_DISK_FULL } from "../native-runtime/native-sandbox-disk-full.js";
@@ -267,45 +268,84 @@ async function withAcceptedNativeResult(
   return result && typeof result === "object" ? { ...resultJson, nativeResult: result } : resultJson;
 }
 
-function findSecretProviderAccessDenied(error: unknown): boolean {
+function mapErrorInCauseChain<T>(
+  error: unknown,
+  map: (value: unknown) => T | null | undefined,
+): T | null {
   for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
-    if (isSecretProviderClientError(cause) && cause.code === "access_denied") return true;
+    const matched = map(cause);
+    if (matched !== null && matched !== undefined) return matched;
   }
-  return false;
+  return null;
+}
+
+function findSecretProviderAccessDenied(error: unknown): boolean {
+  return Boolean(
+    mapErrorInCauseChain(error, (cause) =>
+      isSecretProviderClientError(cause) && cause.code === "access_denied" ? true : null,
+    ),
+  );
+}
+
+function findGitConnectionFailure(error: unknown) {
+  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
   if (isRemoteWorkspaceGitAuthFailedError(error)) {
     return "github_auth_required";
   }
-  for (let cause = error, depth = 0; cause && depth < 4; cause = (cause as { cause?: unknown }).cause, depth += 1) {
-    const failure = readGitConnectionFailure(cause);
-    if (failure?.provider === "git" && failure.reason === "authentication_failed") {
-      return "github_auth_required";
-    }
-  }
-  return null;
+  const failure = findGitConnectionFailure(error);
+  return failure?.provider === "git" && failure.reason === "authentication_failed"
+    ? "github_auth_required"
+    : null;
+}
+
+function findProjectAccessDeniedError(error: unknown): ProjectAccessDeniedError | null {
+  return mapErrorInCauseChain(error, (value) =>
+    value instanceof ProjectAccessDeniedError ? value : null,
+  );
+}
+
+function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return mapErrorInCauseChain(error, (value) =>
+    value instanceof ConfigurationIncompleteFailure ? value : null,
+  );
+}
+
+function findWorkspaceValidationFailure(error: unknown) {
+  return mapErrorInCauseChain(error, (value) =>
+    isWorkspaceValidationFailure(value) ? value : null,
+  );
 }
 
 function nonRetryablePreflightFailureCode(error: unknown): string | null {
   if (error instanceof NativeProviderStateIncompatibleError) return error.code;
-  if (error instanceof ProjectAccessDeniedError) return PROJECT_ACCESS_DENIED;
+  if (findProjectAccessDeniedError(error)) return PROJECT_ACCESS_DENIED;
   if (findSecretProviderAccessDenied(error)) return "permission_denied";
   const gitAuthCode = findGitAuthenticationFailureCode(error);
   if (gitAuthCode) return gitAuthCode;
-  if (error instanceof PaperclipRunnerProviderProfileError && error.code === ANTIGRAVITY_SWARM_UNAVAILABLE) return ANTIGRAVITY_SWARM_UNAVAILABLE;
-  if (error instanceof ChatControlRecoveryUnresolvedError)
-    return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
-  if (
-    error instanceof HttpError &&
-    error.status === 409 &&
-    parseObject(error.details).code === "chat_failed_run_retry_not_authorized"
-  ) {
-    return "chat_failed_run_retry_not_authorized";
-  }
-  if (!(error instanceof HttpError) || (error.status !== 422 && error.status !== 403)) return null;
-  const code = readNonEmptyString(parseObject(error.details).code);
-  return code && NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code) ? code : null;
+  return mapErrorInCauseChain(error, (cause) => {
+    if (cause instanceof PaperclipRunnerProviderProfileError && cause.code === ANTIGRAVITY_SWARM_UNAVAILABLE) {
+      return ANTIGRAVITY_SWARM_UNAVAILABLE;
+    }
+    if (cause instanceof ChatControlRecoveryUnresolvedError) {
+      return CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE;
+    }
+    if (!(cause instanceof HttpError)) return null;
+    const code = readNonEmptyString(parseObject(cause.details).code);
+    if (cause.status === 409 && code === "chat_failed_run_retry_not_authorized") {
+      return "chat_failed_run_retry_not_authorized";
+    }
+    if (
+      (cause.status === 403 || cause.status === 409 || cause.status === 422) &&
+      code &&
+      NON_RETRYABLE_PREFLIGHT_FAILURE_CODES.has(code)
+    ) {
+      return code;
+    }
+    return null;
+  });
 }
 
 export const MAX_TURN_CONTINUATION_WAKE_REASON = "max_turns_continuation_retry";
@@ -428,12 +468,6 @@ function mergeAdapterRecoveryMetadata(input: {
         }
       : {}),
   };
-}
-
-function isConfigurationIncompleteFailure(
-  error: unknown,
-): error is ConfigurationIncompleteFailure {
-  return error instanceof ConfigurationIncompleteFailure;
 }
 
 type DotConfigurationIncompleteReason =
@@ -1694,7 +1728,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       logger.warn({ err: error, runId: run.id }, "could not prove the failed run left its workspace unchanged");
       return false;
     });
-    if (!released) return { outcome: "workspace_preservation_required" as const };
+    if (!released) {
+      // The files stay held, and the caller records their save. Nothing ran under this run's
+      // coordinator either way: end it, or its spent claim leaves that save busy for good.
+      // The error is not logged: its text can carry statement values. The durable preservation work retries.
+      if (run.runtimeMode === "native") await endUnstartedNativeCoordinator(db, run).catch(() => {
+        logger.warn({ runId: run.id }, "could not close the native coordinator of a run that did no provider work");
+      });
+      return { outcome: "workspace_preservation_required" as const };
+    }
     try {
       // Recorded only once the workspace is settled: it makes the run eligible for retry.
       if (!readPredecessorRetirementFallback(run.resultJson)) {
@@ -1757,14 +1799,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const accountingContention = isAccountingContentionError(err);
     const thrownMessage = accountingContention ? ACCOUNTING_CONTENTION_MESSAGE : withoutSqlStatementText(
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
-    const workspaceValidationFailure = isWorkspaceValidationFailure(err)
-      ? err
-      : null;
-    const configurationIncompleteFailure = isConfigurationIncompleteFailure(
-      err,
-    )
-      ? err
-      : dotConfigIncompleteFailure(err, run);
+    const workspaceValidationFailure = findWorkspaceValidationFailure(err);
+    const configurationIncompleteFailure =
+      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(
         (await getRun(run.id).catch(() => null))?.errorCode,
@@ -2241,15 +2278,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // A missing secret/env binding is a known pre-dispatch configuration gap,
     // not an opaque setup crash. Surface it with its own errorCode so the
     // recovery path routes it to a human owner instead of looping retries.
-    const workspaceValidationSetupFailure = isWorkspaceValidationFailure(
+    const workspaceValidationSetupFailure = findWorkspaceValidationFailure(
       outerErr,
-    )
-      ? outerErr
-      : null;
+    );
     const configurationIncompleteSetupFailure =
-      isConfigurationIncompleteFailure(outerErr)
-        ? outerErr
-        : dotConfigIncompleteFailure(outerErr, run);
+      findConfigurationIncompleteFailure(outerErr) ??
+      dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,
     )
@@ -2398,6 +2432,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const workspaceStorageRetry = WORKSPACE_STORAGE_RETRY_CODES.has(setupFailureErrorCode);
     const repositoryCatalogRetry = setupFailureErrorCode === REPOSITORY_CATALOG_UNAVAILABLE_CODE;
     const projectAuthCheckRetry = setupFailureErrorCode === projectAuthCheckUnavailable?.code;
+    const pluginTaskCleanupRetry = setupFailureErrorCode === pluginRunnerTaskCleanupPending?.code;
     // A Runner host that is still updating is reported only when no runner_revision_wait owns it.
     const runnerRevisionRetry = setupFailureErrorCode === RUNNER_REVISION_MISMATCH_CODE;
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
@@ -2416,12 +2451,15 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     // The structured failure payload drives the recovery notice and next
     // action, so it is persisted even when the agent lookup failed and the
     // agent-scoped stop metadata cannot be merged in.
+    const projectAccessDenied = findProjectAccessDeniedError(outerErr);
     const setupFailureDetails =
-      (outerErr instanceof ProjectAccessDeniedError
+      (projectAccessDenied
         ? {
             projectAccessDenied: {
-              projectId: outerErr.projectId,
-              ...(outerErr.reason === "private_project" ? { reason: outerErr.reason } : {}),
+              projectId: projectAccessDenied.projectId,
+              ...(projectAccessDenied.reason === "private_project"
+                ? { reason: projectAccessDenied.reason }
+                : {}),
             },
           }
         : null) ??
@@ -2446,7 +2484,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             sandboxProviderPluginNotReadySetupFailure,
           )
         : null);
-    const connectionFailure = readGitConnectionFailure(outerErr);
+    const connectionFailure = findGitConnectionFailure(outerErr);
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
@@ -2506,6 +2544,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(workspaceStorageRetry ? { workspaceStorageRetry: "pending" as const } : {}),
       ...(repositoryCatalogRetry ? { repositoryCatalogRetry: "pending" as const } : {}),
       ...(projectAuthCheckRetry ? { projectAuthCheckRetry: "pending" as const } : {}),
+      ...(pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: "pending" as const } : {}),
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
     }, { setupFailure: true, deferLiveStatusBroadcast: true,
       ...(input.onlyWhileNativeLeaseLapsed ? { onlyWhileNativeLeaseLapsed: true as const } : {}) }).catch(() => ({ run: null, updated: false as const }));
@@ -2660,7 +2699,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     }
     // This path owned the failed-status write, which deferred the report.
     const deferredReportRun = (reviewedChatBindingNotReady || sandboxResumeOutage || workspaceStorageRetry || repositoryCatalogRetry
-      || runnerRevisionRetry || projectAuthCheckRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
+      || runnerRevisionRetry || projectAuthCheckRetry || pluginTaskCleanupRetry) && setupFailureWrite.updated ? failedRun ?? setupFailureWrite.run : null;
     if (deferredReportRun) {
       const retryDecision = setupRetryScheduled ? "scheduled" as const : "not_scheduled" as const;
       void reportRunFailure(db, deferredReportRun, { error: outerErr, phase: "setup", secretValues: readFailureReportSecrets(),
@@ -2669,6 +2708,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             : repositoryCatalogRetry ? { repositoryCatalogRetry: retryDecision }
               : runnerRevisionRetry ? { runnerRevisionRetry: retryDecision }
                 : projectAuthCheckRetry ? { projectAuthCheckRetry: retryDecision }
+                : pluginTaskCleanupRetry ? { pluginTaskCleanupRetry: retryDecision }
                 : { sandboxResumeRetry: retryDecision }) });
     }
     // Ensure the agent is not left stuck in "running" if the setup-failure

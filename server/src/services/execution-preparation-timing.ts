@@ -47,7 +47,8 @@ type PreparationPhase = "environment_selection" | "execution_configuration" | "s
   | "instruction_copy_check" | "retire_released_controller" | "startup_context_fallback"
   | "usage_delivery" | "instruction_rehydrate" | "review_run" | "runner_env"
   | "plugin_task_owner" | "plugin_task_credentials" | "plugin_task_credential_handoff"
-  | "plugin_task_resume_lookup"
+  | "plugin_task_resume_lookup" | "plugin_task_resumed_reset"
+  | "warm_app_catalog" | "startup_reuse_emit"
   | "warm_predecessor_retire" | "warm_predecessor_close" | "warm_predecessor_instruction_collection";
 
 export type ExecutionPhase =
@@ -146,7 +147,9 @@ export type ExecutionPhase =
   | "execution.usage_startup" | "execution.mcp_handoff" | "execution.secret_store" | "execution.dispatch_admission" | "execution.budget_reservation" | "execution.dispatch_gate"
   | "completion.run" | "completion.output" | "completion.terminal_write" | "completion.cost" | "completion.liveness" | "completion.summary"
   | "response.transaction" | "response.transaction.entry" | "response.transaction.commit" | "response.transaction.rollback" | "response.row_lock" | "response.write"
-  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish";
+  | "response.resolve" | "response.authorize" | "response.add_comment" | "response.activity" | "response.publish"
+  | "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint"
+  | "warm_close.checkpoint.sync_out" | "warm_close.checkpoint.row_lock";
 
 // recordRunId: the run whose preparation log receives nested measureRunPhase
 // steps. A traced step opens its own scope, so it carries its preparation

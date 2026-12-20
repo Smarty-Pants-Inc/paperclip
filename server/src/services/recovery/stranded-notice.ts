@@ -545,7 +545,13 @@ export function buildConfigurationIncompleteRecoveryNoticeSeed(
   };
 }
 
-export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRecoveryNoticeSeed {
+export function buildExecutionReviewParticipantRecoveryNoticeSeed(workspaceWait = false): StrandedRecoveryNoticeSeed {
+  if (workspaceWait) return {
+    title: "Shared workspace unavailable",
+    body: "The review could not start because the shared workspace was busy and automatic retries ran out.",
+    nextAction: "Free the shared workspace or choose a separate workspace for this task. Then press Retry.",
+    tone: "danger",
+  };
   return {
     body:
       "The reviewer for this task did not finish the review, even after Paperclip asked again. " +
