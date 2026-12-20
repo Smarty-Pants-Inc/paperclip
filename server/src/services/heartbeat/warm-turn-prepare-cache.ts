@@ -247,7 +247,7 @@ export class WarmTurnPrepareCache {
       storedSkillVersions?: Record<string, string | null> | null;
       savedShadowedSkills?: ReadonlyArray<{ key: string; shadowedBy: string }>;
     },
-  ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState } | null {
+  ): { entryVersion: number; resolvedConfig: Record<string, unknown>; observabilityCache: WarmTurnObservabilityCacheState; hasEmptySecretManifest: boolean } | null {
     const entry = this.entries.get(formatWarmTurnPrepareCacheKey(key));
     if (!entry) return null;
     if (this.now() - entry.cachedAtMs > this.ttlMs) return null;
@@ -266,6 +266,7 @@ export class WarmTurnPrepareCache {
       entryVersion: entry.entryVersion,
       resolvedConfig: structuredClone(entry.snapshot.resolvedConfig),
       observabilityCache: entry.snapshot.observabilityCache,
+      hasEmptySecretManifest: entry.snapshot.secretManifest.length === 0,
     };
   }
 

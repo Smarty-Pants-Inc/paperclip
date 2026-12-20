@@ -349,7 +349,8 @@ async function prepareHeartbeatExecutionConfigurationInner(
     warmCache.invalidate(warmCacheKey);
   }
   const reusablePrefetch =
-    !aiBinding && warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest
+    warmEligible && warmCacheKey && input.prefetchedWarm && input.prefetchedWarm.inputDigest === warmInputDigest &&
+    input.prefetchedWarm.matchesScope(db, warmCache, warmCacheKey, agent.adapterType)
       ? input.prefetchedWarm
       : null;
   if (input.prefetchedWarm && !reusablePrefetch) {
@@ -402,6 +403,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       lookup: candidate,
       lookupStartedAtMs,
       lookupEndedAtMs,
+      aiRuntimePromise: prefetchedAiPromise,
       observabilityPromise: prefetchedObsPromise,
     } = await speculation.consume();
     let lookup = candidate;
@@ -438,7 +440,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
         : Promise.resolve(null));
       if (aiBinding) {
         try {
-          managedAiRuntime = await time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
+          managedAiRuntime = await (prefetchedAiPromise ?? time("configuration_ai_runtime", () => prepareManagedAiRuntime(db, {
             companyId: agent.companyId,
             agentId: agent.id,
             responsibleUserId,
@@ -446,8 +448,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
             binding: aiBinding,
             pluginWorkerManager: input.services.pluginWorkerManager,
             config: { ...cached.resolvedConfig },
-          }));
+          })));
           onManagedAiRuntimeAcquired(managedAiRuntime);
+          if (prefetchedAiPromise) speculation.transferAiRuntimeOwnership();
         } catch (error) {
           if (isAiConnectionBusy(error) && !persistedNativeExecutionInput) {
             const authorizedNonAssigneeWake =

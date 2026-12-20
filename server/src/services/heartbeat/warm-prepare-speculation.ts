@@ -33,6 +33,7 @@ type EnvironmentSelection = Awaited<ReturnType<typeof selectHeartbeatEnvironment
 
 export interface WarmPrepareSpeculation {
   readonly inputDigest: string;
+  readonly matchesScope: (db: Db, cache: WarmTurnPrepareCache, key: WarmTurnPrepareCacheKey, adapterType: string) => boolean;
   readonly lookupStartedAtMs: number;
   readonly consume: () => Promise<{
     lookup: WarmTurnPrepareCacheLookupResult;
@@ -92,7 +93,8 @@ export function startWarmPrepareSpeculation(params: {
   const prepareAi = params.prepareAiRuntime ?? prepareManagedAiRuntime;
   let aiRuntimeSettledPromise: Promise<PromiseSettledResult<ManagedAiRuntime>> | null = null;
   let aiRuntimePromise: Promise<ManagedAiRuntime> | null = null;
-  if (peeked && params.aiBinding) {
+  // A secret-bearing snapshot may be used only after checking its live versions and bindings.
+  if (peeked?.hasEmptySecretManifest && params.aiBinding) {
     const aiBinding = params.aiBinding;
     const rawAiPromise = params.time("configuration_ai_runtime", () =>
       prepareAi(params.db, {
@@ -157,6 +159,9 @@ export function startWarmPrepareSpeculation(params: {
 
   return {
     inputDigest: params.inputDigest,
+    matchesScope: (db, cache, key, adapterType) => !disposed && !ownershipTransferred &&
+      db === params.db && cache === params.warmCache && adapterType === params.adapterType &&
+      key.companyId === params.companyId && key.agentId === params.agentId && key.issueId === params.issueId,
     lookupStartedAtMs,
     transferAiRuntimeOwnership,
     dispose,

@@ -3430,8 +3430,8 @@ export function heartbeatService(
       let prefetchedWarm: WarmPrepareSpeculation | null = null;
       const selectWorkspaceWithWarmPrefetch = async () => {
         const selection = await selectWorkspace();
-        // A managed runtime must not consume a cached environment before the secret manifest check.
-        if (!aiBinding && issueRef?.workMode !== "skill_test") {
+        // Speculation itself excludes managed runtime acquisition for secret-bearing snapshots.
+        if (issueRef?.workMode !== "skill_test") {
           const effectiveRequestedMode = selection.detachedCrossStorageReview
             ? "isolated_workspace"
             : requestedExecutionWorkspaceMode;
