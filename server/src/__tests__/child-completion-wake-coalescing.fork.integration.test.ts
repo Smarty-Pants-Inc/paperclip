@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as realTimeout } from "node:timers";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   agents,
@@ -384,6 +384,26 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
       expect(prompt).toContain("Child 19 report.");
     }
   }, 120_000);
+
+  it("includes the finishing child's report when the first batch already exceeds the limit", async () => {
+    const f = await seedCompany("Oversized first batch");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "ALL-1", issueNumber: 1, title: "Parent" });
+    const ids = await Promise.all(Array.from({ length: 21 }, (_, index) => createChild(f, parent.parentId, {
+      identifier: `ALL-${index + 2}`, issueNumber: index + 2, title: `Child ${index + 1}`, report: `Report ${index + 1}.`,
+    })));
+    await ctx.db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, f.companyId),
+      eq(issues.parentId, parent.parentId), inArray(issues.id, ids.slice(0, 20))));
+    await patchIssue(f, ids[20]!, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, ids[20]!);
+    const run = await readRun(parent.runId);
+    expect(childSnapshot(run).childIssueIds).toEqual(ids);
+    const prompt = renderPaperclipWakePrompt(await buildPaperclipWakePayload({
+      db: ctx.db, companyId: f.companyId, agentId: f.agentId, runId: parent.runId, contextSnapshot: run.contextSnapshot!,
+    }));
+    expect(prompt).toContain("Report 21.");
+    expect(prompt).toContain(ids[19]);
+    expect(prompt.match(/Report \d+\./g)).toHaveLength(20);
+  }, 60_000);
 
   it("control: one child completing alone keeps its single id and summary", async () => {
     const f = await seedCompany("One child");
