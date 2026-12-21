@@ -242,7 +242,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
-  const storedFingerprintDiffers = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  const differsFromPrimary = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
+  // A change of writer alone is not a change of settings. In particular a
+  // failed run can republish an older checkpoint with its own skill versions.
+  // On an exact match, authorize against the run that owns the checkpoint.
+  const priorRouting = differsFromPrimary && primary !== sessionConfigMetadataInput && storedConfig?.version === sessionConfigMetadata.version
+    ? await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput) : null;
+  const storedFingerprintDiffers = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
@@ -326,12 +332,13 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // The previous writer hashed the full catalog but already omitted Pi turn
   // settings. Keep that exact input and its skill/connection replays above.
   // Only the current writer and its replays can omit the catalog.
-  if (storedFingerprintDiffers && primary !== sessionConfigMetadataInput) {
+  if (priorRouting) {
     compatibleInputs.push(sessionConfigMetadataInput, ...compatibleInputs.map(currentRouting));
   }
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
+    compatibleCandidateInputs.map(candidate => candidate === sessionConfigMetadataInput && priorRouting
+      ? priorRouting : buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
