@@ -381,6 +381,11 @@ async function acceptStatementOnce(
   const seen = primaryAgentLinkSeenStatements;
   const forHalf = and(eq(seen.companyId, link.companyId), eq(seen.linkId, link.id));
   const now = new Date();
+  // Current again now that the half is held. A copy that verified in time but waited here past its window would
+  // find its own key already swept: every earlier sweep ran at an earlier time, so a current statement's key is kept.
+  if (Math.floor(now.getTime() / 1000) > claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS) {
+    return refusal(401, "assertion_invalid", "The signed statement was refused.");
+  }
   await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, now)));
   const held = await tx.select().from(seen).where(forHalf);
   // The half stays bound to the same remote company and person across an address change.
