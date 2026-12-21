@@ -90,6 +90,7 @@ test("saved chat stays concealed past the history deadline until the browser ses
     await accept(member.request, join.inviteUrl);
     const { members } = await (await page.request.get(`${origin}/api/${scope}/members`)).json();
     const membership = members.find((row: { user?: { email: string } }) => row.user?.email === email);
+    const memberUserId = (await (await member.request.get(`${origin}/api/auth/get-session`)).json()).session.userId as string;
     const chat = await post(member.request, `${scope}/chats/${agent.id}`, {});
     const text = `Saved message ${randomUUID()}`;
     await post(member.request, `issues/${chat.id}/comments`, { body: text, clientRequestId: randomUUID() });
@@ -225,6 +226,44 @@ test("saved chat stays concealed past the history deadline until the browser ses
       } finally {
         prefix.open();
         rest.open();
+        await context.close();
+      }
+    });
+
+    await test.step("saved draft waits for session verification", async () => {
+      const draft = `Saved draft ${randomUUID()}`;
+      const draftKey = `paperclip:agent-chat-draft:${company.id}:${memberUserId}:${agent.id}`;
+      const context = await browser.newContext({ storageState, serviceWorkers: "block" });
+      await context.addInitScript(({ appOrigin, key, value, owner }) => {
+        try {
+          if (window.location.origin === appOrigin) {
+            sessionStorage.setItem("paperclip:browser-data-owner", owner);
+            sessionStorage.setItem(key, value);
+          }
+        } catch { /* storage unavailable */ }
+      }, { appOrigin: origin, key: draftKey, value: draft, owner: memberUserId });
+      const tab = await context.newPage();
+      const sessionGate = gate();
+      try {
+        await tab.route("**/api/**", async route => {
+          const pathname = new URL(route.request().url()).pathname;
+          if (pathname === "/api/auth/get-session") await sessionGate.pending;
+          await route.continue();
+        });
+        await tab.goto(url, { waitUntil: "domcontentloaded" });
+        const input = tab.getByTestId("task-chat-composer-input");
+        const dock = tab.getByTestId("task-chat-composer-dock");
+        await expect(input).toBeVisible();
+        expect(await input.innerText()).not.toContain(draft);
+        await expect(input.locator('[contenteditable="true"]')).toHaveCount(0);
+        await expect(dock).toHaveAttribute("inert", "");
+        receipt("saved draft held", { inert: await dock.getAttribute("inert"), editable: await input.locator('[contenteditable="true"]').count(), exposed: (await input.innerText()).includes(draft) });
+        sessionGate.open();
+        await expect(input.locator('[contenteditable="true"]')).toContainText(draft);
+        await expect(dock).not.toHaveAttribute("inert", "");
+        receipt("saved draft revealed", { inert: await dock.getAttribute("inert"), editable: await input.locator('[contenteditable="true"]').count() });
+      } finally {
+        sessionGate.open();
         await context.close();
       }
     });
