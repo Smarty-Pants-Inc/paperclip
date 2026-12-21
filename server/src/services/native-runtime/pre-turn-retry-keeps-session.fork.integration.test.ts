@@ -305,6 +305,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["resume", "pinned wait"], ["reset", "pinned wait"], ["replaced", "pinned wait"],
     ["resume", "newer send"], ["reset", "newer send"], ["replaced", "newer send"],
     ["replaced", "callback lost"], ["replaced", "callback lost on wait"], ["replaced", "other actor"],
+    ["replaced", "callback lost on legacy wait"], ["replaced", "callback lost then withdrawn"],
+    ["replaced", "callback lost then discarded"], ["replaced", "reset command"],
     ["replaced", "task Retry"], ["resume", "task Retry"], ["replaced", "handed-back task Retry"],
   ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
@@ -411,7 +413,21 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       }
       // The owner's new message after the notice continues each waiting message
       // once in order, on a new thread, not the unverified one.
+      if (carrier === "reset command") {
+        const command = await issueService(db).addComment(issueId, "/new", { userId: t.owner }, { clientRequestId: randomUUID() });
+        await deliverConversationComments(db, task!, heartbeat.wakeup);
+        const reset = await t.drain();
+        expect(await t.opens()).toEqual(["thread/start:-"]);
+        expect(await readFile(t.turns, "utf8")).toBe("turn\n");
+        expect(reset.at(-1)?.resultJson?.conversationReset).toBe(true);
+        const [boundary] = await db.select().from(issues).where(eq(issues.id, issueId));
+        expect(boundary?.conversationBoundaryCommentId).toBe(command.id);
+        return;
+      }
       if (carrier.startsWith("callback lost")) {
+        // A pre-upgrade hand-back still has the old hold's wait reason.
+        if (carrier === "callback lost on legacy wait") await writeDeferredExecutionWait(db, { companyId, requestId: waiting.id }, {
+          reason: "execution_recovery", recoveryActionId: old!.id, message: "Waiting for the earlier run." });
         // Fail the new run's INSERT, not receipt admission. The wake has
         // committed before the post-commit callback tries to dispatch it.
         await db.execute(sql.raw(`create or replace function reject_new_run() returns trigger language plpgsql as $$ begin
@@ -424,7 +440,15 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
             eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${comment.id}`)));
           expect(signal).toMatchObject({ status: "deferred_issue_execution", runId: null });
           expect(await t.runs()).toHaveLength(2);
+          if (carrier === "callback lost then withdrawn") await db.update(issueComments).set({ deletedAt: new Date() }).where(eq(issueComments.id, comment.id));
+          if (carrier === "callback lost then discarded") await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+            .where(eq(agentWakeupRequests.id, signal!.id));
         } finally { await db.execute(sql`drop trigger reject_new_run on heartbeat_runs`); }
+        if (carrier.includes("then")) {
+          expect(await t.drain()).toHaveLength(2);
+          expect(await t.opens()).toEqual(["thread/start:-"]);
+          return;
+        }
       } else await next(t, failed!.id, "comment");
       const after = (await t.drain()).slice(2);
       const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, issueId),
