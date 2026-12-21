@@ -1,4 +1,4 @@
-// Fork-only suite: a person's approvals:decide grant lets their agent approve or reject a
+// Fork: fork-only suite: a person's approvals:decide grant lets their agent approve or reject a
 // board approval AS that person. Real routes and a real database: PATCH /api/agents/:id/permission-grants
 // stores the grant, POST /api/approvals/:id/approve and /reject decide it, and the stored decision and
 // activity row name the person and the agent. The controls hold on the base and after the fix.
