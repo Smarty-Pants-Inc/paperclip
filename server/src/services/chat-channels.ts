@@ -52,6 +52,7 @@ import { createGitHubWebhookScope, githubWebhookCanRecoverRevokedInstallation } 
 import { createGitHubWebhookAuthentication, retryableGitHubWebhookResponse } from "./chat-channels/github/webhook-authentication.js";
 import { createSlackWebhookCallbacks } from "./chat-channels/slack/webhook-callbacks.js";
 import { createGitHubWebhookEvents } from "./chat-channels/github/webhook-events.js";
+import { githubReviewSweep } from "./chat-channels/github/review-sweep.js";
 import { createSlackTaskStartResolution } from "./chat-channels/slack/task-start-resolution.js";
 import { createSlackBoardMessages } from "./chat-channels/slack/board-messages.js";
 import { PROVIDER_LABELS, CAPABILITIES } from "./chat-channels/provider-catalog.js";
@@ -1067,7 +1068,13 @@ export function chatChannelService(db: Db, options: ChatChannelServiceOptions) {
     normalizedLifecycleWithRuntimeFence, MAX_ERROR_TEXT,
   });
 
-  const { handleGitHubWebhookEvent } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  const { handleGitHubWebhookEvent, startGitHubAutomaticReview } = createGitHubWebhookEvents(db, { processMessage, recordLifecycleDelivery: (...args) => recordLifecycleDelivery(...args), githubAutomaticMessages, githubIssueMessages, fetchImpl, runtimeCallbackEndpoint });
+  // The review sweep starts a missed review on the path a pull_request delivery takes.
+  const githubReviewSweeper = githubReviewSweep(db, { fetchImpl, start: async (endpoint, event) => {
+    const endpointRuntime = await runtimeFor(endpoint);
+    const runtimeContext = runtimeContexts.get(endpointRuntime as object);
+    return runtimeContext ? startGitHubAutomaticReview(endpoint, event, endpointRuntime, runtimeContext) : false;
+  } });
 
   const { authenticateGitHubWebhook } = createGitHubWebhookAuthentication(db, { endpointRecord, runtimeContextForRecord, withCredentialMutationLease, resolveCredentials, reconcileGitHubWebhookRepository, stageGitHubWebhookIngress, processGitHubWebhookIngress, githubIngressAcceptedResponse, scheduleMessageProcessing, backgroundMessageTasks, redactError, get githubWebhookAuthenticationBarrier() { return options.githubWebhookAuthenticationBarrier; }, get deferWebhookProcessing() { return options.deferWebhookProcessing; } });
   const { inspectSlackWebhookScope, recordSlackWebhookCallback } = createSlackWebhookCallbacks(db, { resolveCredentials, runtimeCallbackEndpoint, getWebhookPublicBaseUrl, scheduleMessageProcessing, slackRegistration: { notifyVerified: (endpointId) => slackRegistration.notifyVerified(endpointId) } });
@@ -3927,6 +3934,8 @@ return {
     registerInteractionContinuationWork,
     registerGitHubReviewCheckWork: githubReviewCheckService(db, fetchImpl).registerCheckWork,
     registerGitHubReleaseWork: githubReleaseService(db, fetchImpl).register,
+    registerGitHubReviewSweepWork: githubReviewSweeper.register,
+    processGitHubReviewSweep: (now?: number) => githubReviewSweeper.tick(now),
     registerGitHubTerminalResponseWork: githubResponseCommentService(db, fetchImpl).registerTerminalResponseWork,
     registerGitHubAcknowledgementWork: githubResponseCommentService(db, fetchImpl).registerAcknowledgementWork,
     registerTerminalConfirmationWork,

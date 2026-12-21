@@ -3,6 +3,7 @@ import { providerEffectPayload } from "./provider-effects.js";
 
 import { slackSlashTaskRecoveryPayload } from "./slack/task-start.js";
 import { githubRecoveryActivity } from "./github/activity.js";
+import { GITHUB_REVIEW_SWEEP_KIND, GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS } from "./github/review-sweep.js";
 
 import {
   and,
@@ -179,6 +180,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
       slackSessionActions,
       githubRecoveries,
       githubRecoveryScans,
+      githubReviewSweeps,
     ] = await Promise.all([
       db
         .select()
@@ -271,6 +273,18 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
         .orderBy(desc(sql`date_trunc('milliseconds', ${chatActions.updatedAt})`), desc(chatActions.id))
         .limit(limit),
       githubRecoveryActivity(db, endpointId, page?.before),
+      db
+        .select()
+        .from(chatActions)
+        .where(
+          and(
+            eq(chatActions.endpointId, endpointId),
+            before(chatActions.createdAt, chatActions.id),
+            eq(chatActions.kind, GITHUB_REVIEW_SWEEP_KIND),
+          ),
+        )
+        .orderBy(desc(sql`date_trunc('milliseconds', ${chatActions.createdAt})`), desc(chatActions.id))
+        .limit(limit),
     ]);
     // A provider effect can be on another page. Replay safety must still
     // consider every unresolved effect associated with these deliveries.
@@ -363,6 +377,7 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
       const visible = (row: { id: string; conversationId: string | null }) => !row.conversationId || visibleConversations.has(row.conversationId);
       visibleIds = new Set(activityRows.filter(visible).map(row => row.id));
       githubRecoveryScans.forEach(row => visibleIds!.add(row.id));
+      githubReviewSweeps.forEach(row => visibleIds!.add(row.id));
     }
     const rows = [
       ...deliveries.map((row) => {
@@ -581,6 +596,21 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
         resolutionActions: [],
       })),
       ...githubRecoveryScans,
+      ...githubReviewSweeps.map((row) => {
+        const payload = row.payload as { repository?: unknown; pullNumber?: unknown; headSha?: unknown; attempt?: unknown; reason?: unknown };
+        const target = `${String(payload.repository)}#${String(payload.pullNumber)} at ${String(payload.headSha).slice(0, 12)}`;
+        return {
+          id: row.id,
+          kind: "repair" as const,
+          status: row.result?.started === true ? "started" : row.result ? "not_started" : "pending",
+          summary: "Paperclip Review started again by the review sweep",
+          detail: `${payload.reason === "run_ended" ? `The review of ${target} ended with no assessment, and nothing was running it again.`
+            : `No review had started for ${target}.`} The review sweep started it again on the path a pushed commit takes (attempt ${String(payload.attempt)} of ${GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS}).${row.result?.started === false ? " It did not start: admission refused it or the connection was not ready." : ""}`,
+          createdAt: row.createdAt.toISOString(),
+          replayable: false,
+          resolutionActions: [],
+        };
+      }),
     ]
       .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
     return {
