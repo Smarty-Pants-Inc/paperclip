@@ -461,6 +461,7 @@ type CheckpointHeader = {
   runnerVersion: string;
   runnerDigest: string;
   hasRunAttachTemplatePart?: true;
+  // Fork: the completed warm-transition command is its own checkpoint part, so a header-only save stays small.
   hasCompletedWarmTransitionCommandPart?: true;
   state: Omit<StoredCoreState, "commands" | "committedEvents" | "ackedSourceSeq" | "replayDeliveries" | "stagedRunAttachment" | "runAttachTemplate" | "completedWarmTransition">
     & {
@@ -675,6 +676,7 @@ function materializeSnapshotRecords(snapshot: IncrementalCheckpointSnapshot, wri
   if (snapshot.runAttachTemplateJson !== undefined) {
     records.set("run-attach-template", snapshot.runAttachTemplateJson);
   }
+  // Fork: the command part is written beside the header, not inside it.
   if (snapshot.completedWarmTransitionCommandJson !== undefined) {
     records.set("completed-warm-transition-command", snapshot.completedWarmTransitionCommandJson);
   }
@@ -867,6 +869,7 @@ function serializeCheckpointHeader(
         ? cachedAttachTemplate.json
         : JSON.stringify(runAttachTemplate))
     : undefined;
+  // Fork: keep only the receipt in the header; the command goes to its own part.
   const completedCommand = completedWarmTransition?.command;
   const hasCompletedCommandPart = completedCommand !== undefined;
   const completedWarmTransitionCommandJson = hasCompletedCommandPart
