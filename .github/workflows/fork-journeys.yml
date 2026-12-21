@@ -171,9 +171,12 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 2
     steps:
-      - name: Every journey shard passed or was not due
+      # Passes only when every journey job passed. 'skipped' passes only on a pull request whose CI is not due yet
+      # (the same rule as pr.yml's CI job); a failed or cancelled shard fails this job.
+      - name: Every journey job passed
         env:
           RESULT: ${{ needs.journeys.result }}
+          EVENT: ${{ github.event_name }}
         run: |
-          echo "journeys: $RESULT"
-          [[ "$RESULT" == "success" || "$RESULT" == "skipped" ]]
+          echo "journeys: $RESULT ($EVENT)"
+          [[ "$RESULT" == "success" || ( "$RESULT" == "skipped" && "$EVENT" == "pull_request" ) ]]
