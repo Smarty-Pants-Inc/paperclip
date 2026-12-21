@@ -5,8 +5,8 @@ import { agentObservabilityService, unavailableAgentObservability, type Resolved
 import { agentObservabilityLaunch } from "../agent-observability-launch.js";
 import { withSkillActor } from "../skill-access.js";
 import type { AuthorizationActor } from "../authorization.js";
-import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, assertRuntimeSecretManifestCurrent, configurationChangedBeforeLaunch,
-  executionEnvironmentConfigurationFingerprint, runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
+import { readExecutionConfigurationRows, assertExecutionConfigurationCurrent, assertRuntimeSecretManifestCurrent,
+  runtimeSecretManifestIsCurrent, type PlainLaunchSources } from "./execution-configuration-fence.js";
 import { eq, sql } from "drizzle-orm";
 import { heartbeatRuns, projects, type Db, type agents } from "@paperclipai/db";
 import type { AiConnectionBinding } from "@paperclipai/shared";
@@ -199,14 +199,9 @@ async function prepareHeartbeatExecutionConfigurationInner(
       issue: input.task.issueLaunchConfiguration ?? null,
       liveRoutine: routineEnvContext.liveRoutineId ? { id: routineEnvContext.liveRoutineId, env: routineEnvContext.env } : null },
   }) : null;
-  if (configurationRows?.environment && selectedEnvironmentForConfig) {
-    // Selection already used driver/config to choose transport and workspace.
-    // Do not silently substitute a newer transport into that preparation.
-    if (executionEnvironmentConfigurationFingerprint({ ...selectedEnvironmentForConfig, env: configurationRows.environment.env }) !== configurationRows.environmentFingerprint) {
-      throw configurationChangedBeforeLaunch(supersessions);
-    }
-    selectedEnvironmentForConfig.envVars = configurationRows.environment.env as typeof selectedEnvironmentForConfig.envVars;
-  }
+  // Fork: selection already read the environment this start pins: driver, config and
+  // env vars all remain that snapshot. A settings edit that commits after this
+  // read applies to later starts; do not substitute its values into this one.
   if (configurationRows?.project && taskProjectContext) taskProjectContext.env = configurationRows.project.env;
   // Launch-time identity is immutable even when accepted steering later changes
   // the run's responsibleUserId. Publish it before resolving user-secret values.
