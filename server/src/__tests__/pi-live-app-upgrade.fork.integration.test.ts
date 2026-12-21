@@ -104,7 +104,11 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     const turn = async (bundle: ReturnType<typeof open>) => {
       const events = bundle.transport.notifications()[Symbol.asyncIterator]();
       await bundle.transport.request("turn/start", { input: [{ type: "text", text: "Check this task" }] });
-      for (;;) if ((await events.next()).value?.method === "turn/completed") return;
+      for (;;) {
+        const event = await events.next();
+        if (event.done) throw new Error("Runner closed before turn/completed");
+        if (event.value.method === "turn/completed") return;
+      }
     };
     const before = { ...prior, instructions: current.instructions };
     expect(canonicalNativeRuntimeContextDigest(before)).toBe(prior.aggregateDigest);
