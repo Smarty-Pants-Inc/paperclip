@@ -8,6 +8,7 @@ import type {
   IssueThreadInteractionKind,
   IssueThreadInteractionStatus,
 } from "../constants.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export interface DocumentTextPosition {
   sourceStart: number;
@@ -102,6 +103,7 @@ export interface DocumentAnnotationComment {
   authorUserId: string | null;
   createdByRunId: string | null;
   issueCommentId?: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
   reactions?: DocumentAnnotationCommentReactionSummary[];
   createdAt: Date;
   updatedAt: Date;

@@ -28,6 +28,7 @@ import {
   type DocumentAnnotationCommentReactionName,
   type DocumentAnnotationCommentReactionSummary,
   type DocumentAnnotationThread,
+  type SourceTrustMetadata,
   CreateDocumentAnnotationComment,
   CreateDocumentAnnotationThread,
   UpdateDocumentAnnotationThread,
@@ -52,6 +53,10 @@ type ListThreadOptions = {
   status?: "open" | "resolved" | "all";
   includeComments?: boolean;
   viewer?: ReactionViewer;
+};
+
+type WriteTrustOptions = {
+  sourceTrust?: SourceTrustMetadata | null;
 };
 
 export type DocumentAnnotationReactionTarget =
@@ -135,6 +140,7 @@ const commentSelect = {
   authorUserId: documentAnnotationComments.authorUserId,
   createdByRunId: documentAnnotationComments.createdByRunId,
   issueCommentId: documentAnnotationComments.issueCommentId,
+  sourceTrust: documentAnnotationComments.sourceTrust,
   createdAt: documentAnnotationComments.createdAt,
   updatedAt: documentAnnotationComments.updatedAt,
 };
@@ -518,6 +524,7 @@ export function documentAnnotationService(db: Db) {
       key: string,
       input: CreateDocumentAnnotationThread,
       actor: ActorInput,
+      options?: WriteTrustOptions,
     ) => db.transaction(async (tx) => {
       await tx.execute(sql`
         select ${documents.id}
@@ -594,6 +601,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          sourceTrust: options?.sourceTrust ?? null,
           createdAt: now,
           updatedAt: now,
         })
@@ -786,6 +794,7 @@ export function documentAnnotationService(db: Db) {
       threadId: string,
       input: CreateDocumentAnnotationComment,
       actor: ActorInput,
+      options?: WriteTrustOptions,
     ) => db.transaction(async (tx) => {
       const thread = await getThreadForIssue(issueId, key, threadId, tx);
       if (!thread) throw notFound("Annotation thread not found");
@@ -806,6 +815,7 @@ export function documentAnnotationService(db: Db) {
           authorUserId: actor.userId ?? null,
           createdByRunId: actor.runId ?? null,
           issueCommentId: linkedIssueComment?.id ?? null,
+          sourceTrust: options?.sourceTrust ?? null,
           createdAt: now,
           updatedAt: now,
         })

@@ -959,6 +959,7 @@ const issueCommentTargetSelection = {
   status: issues.status,
   scope: issues.scope,
   conversationAgentId: issues.conversationAgentId,
+  executionPolicy: issues.executionPolicy,
   kvLabels: issues.kvLabels,
 };
 

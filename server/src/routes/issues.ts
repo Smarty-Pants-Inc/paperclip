@@ -459,6 +459,7 @@ import {
   buildSourceTrustReader,
   isLowTrustQuarantined,
   LOW_TRUST_ATTACHMENT_QUARANTINED_CODE,
+  redactComment,
   redactQuarantinedBodyForHigherTrust,
   resolveActorSourceTrustForIssue,
   sanitizeQuarantinedCommentForHigherTrust,
@@ -5074,6 +5075,45 @@ export function issueRoutes(
   function annotationReactionViewer(req: Request) {
     const actor = getActorInfo(req);
     return { actorType: actor.actorType, actorId: actor.actorId };
+  }
+
+  async function redactAnnotationThreadsForRequest<
+    T extends {
+      id: string;
+      comments?: Array<{
+        body: string;
+        sourceTrust?: SourceTrustMetadata | null;
+      }>;
+    },
+  >(
+    req: Request,
+    issue: SourceTrustIssueContext,
+    threads: T[],
+  ): Promise<T[]> {
+    const hasQuarantined = threads.some((thread) =>
+      (thread.comments ?? []).some((comment) =>
+        isLowTrustQuarantined(comment.sourceTrust),
+      ),
+    );
+    if (!hasQuarantined) return threads;
+    const reader = await sourceTrustReaderForRequest(req, issue);
+    if (reader.allowsRaw) return threads;
+    return threads.map((thread) => ({
+      ...thread,
+      comments: thread.comments?.map((comment) => redactComment(comment)),
+    })) as T[];
+  }
+
+  async function redactAnnotationCommentForRequest<
+    T extends { body: string; sourceTrust?: SourceTrustMetadata | null },
+  >(
+    req: Request,
+    issue: SourceTrustIssueContext,
+    comment: T,
+  ): Promise<T> {
+    if (!isLowTrustQuarantined(comment.sourceTrust)) return comment;
+    const reader = await sourceTrustReaderForRequest(req, issue);
+    return reader.allowsRaw ? comment : redactComment(comment);
   }
 
   async function canonicalizePaperclipArtifactMetadata(input: {
@@ -12119,7 +12159,12 @@ export function issueRoutes(
           viewer: annotationReactionViewer(req),
         },
       );
-    res.json({ ...doc, annotations });
+    const safeAnnotations = await redactAnnotationThreadsForRequest(
+      req,
+      issue,
+      annotations,
+    );
+    res.json({ ...doc, annotations: safeAnnotations });
   });
 
   router.get("/issues/:id/documents/:key/annotations", async (req, res) => {
@@ -12157,7 +12202,12 @@ export function issueRoutes(
         viewer: annotationReactionViewer(req),
       },
     );
-    res.json(threads);
+    const safeThreads = await redactAnnotationThreadsForRequest(
+      req,
+      issue,
+      threads,
+    );
+    res.json(safeThreads);
   });
 
   router.post(
@@ -12192,6 +12242,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
+      const sourceTrust = await sourceTrustForActorWrite(issue, actor);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const thread = await documentAnnotationsSvc.createThread(
@@ -12199,6 +12250,7 @@ export function issueRoutes(
         keyParsed.data,
         req.body,
         annotationActor,
+        { sourceTrust },
       );
       const firstComment = thread.comments[0];
       if (firstComment)
@@ -12242,7 +12294,12 @@ export function issueRoutes(
         },
       });
 
-      res.status(201).json(thread);
+      const [responseThread] = await redactAnnotationThreadsForRequest(
+        req,
+        issue,
+        [thread],
+      );
+      res.status(201).json(responseThread ?? thread);
     },
   );
 
@@ -12280,7 +12337,12 @@ export function issueRoutes(
         res.status(404).json({ error: "Annotation thread not found" });
         return;
       }
-      res.json(thread);
+      const [safeThread] = await redactAnnotationThreadsForRequest(
+        req,
+        issue,
+        [thread],
+      );
+      res.json(safeThread ?? thread);
     },
   );
 
@@ -12311,6 +12373,7 @@ export function issueRoutes(
       }
 
       const { actor, annotationActor } = annotationActorInput(req);
+      const sourceTrust = await sourceTrustForActorWrite(issue, actor);
       const referenceSummaryBefore =
         await issueReferencesSvc.listIssueReferenceSummary(issue.id);
       const comment = await documentAnnotationsSvc.addComment(
@@ -12319,6 +12382,7 @@ export function issueRoutes(
         req.params.threadId as string,
         req.body,
         annotationActor,
+        { sourceTrust },
       );
       await issueReferencesSvc.syncAnnotationComment(comment.id);
       const referenceSummaryAfter =
@@ -12358,7 +12422,12 @@ export function issueRoutes(
         },
       });
 
-      res.status(201).json(comment);
+      const responseComment = await redactAnnotationCommentForRequest(
+        req,
+        issue,
+        comment,
+      );
+      res.status(201).json(responseComment);
     },
   );
 
@@ -12536,7 +12605,12 @@ export function issueRoutes(
       });
     }
 
-    res.json(result.comment);
+    const responseComment = await redactAnnotationCommentForRequest(
+      req,
+      issue,
+      result.comment,
+    );
+    res.json(responseComment);
   }
 
   router.put(

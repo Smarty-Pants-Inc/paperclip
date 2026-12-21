@@ -47,7 +47,13 @@ import {
   type ThreadDetailView,
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, unprocessable } from "../errors.js";
+import { getActorInfo } from "./authz.js";
 import { authorizationService } from "../services/authorization.js";
+import {
+  buildSourceTrustReader,
+  isLowTrustQuarantined,
+  redactComment,
+} from "../services/source-trust.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import {
   addChannelMember,
@@ -1650,11 +1656,26 @@ export function headlessChannelsSchemasRoutes(
           getLatestCompanyEventCursor(db, targetIssue.companyId),
         ]);
 
+      const hasQuarantinedComment = commentRows.some((comment) =>
+        isLowTrustQuarantined(comment.sourceTrust),
+      );
+      const commentReader = hasQuarantinedComment
+        ? await buildSourceTrustReader({
+            db,
+            issue: targetIssue,
+            actor: getActorInfo(req),
+          })
+        : null;
+      const readableCommentRows =
+        commentReader && !commentReader.allowsRaw
+          ? commentRows.map((comment) => redactComment(comment))
+          : commentRows;
+
       const identifier = issueView.identifier;
       const detail: ThreadDetailView = {
         kind: "thread",
         issue: issueView,
-        comments: commentRows.map((c) =>
+        comments: readableCommentRows.map((c) =>
           serializeCommentView(c, identifier, issueView.cursor),
         ),
         interactions: interactionRows.map((i) =>
