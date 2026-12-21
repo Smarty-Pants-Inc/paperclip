@@ -272,7 +272,7 @@ rl.on('line', line => {
       GEMINI_HOME: home,
       AGY_ACP_FORCE_FILE_STORAGE: "1",
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
       BROWSER: "/usr/bin/true",
     });
     expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);

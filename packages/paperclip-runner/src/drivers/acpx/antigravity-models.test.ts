@@ -84,7 +84,7 @@ describe("Antigravity prompt-free account model discovery", () => {
     expect(requests.map((value: { method: string }) => value.method)).toEqual(["initialize", "session/new"]);
     expect(setup.spawn.mock.calls[0]![1]).toMatchObject({
       detached: true,
-      env: { GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true", BROWSER: "/usr/bin/true" },
+      env: { GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1", BROWSER: "/usr/bin/true" },
     });
     expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);
     expect(children[0]!.exitCode).toBe(0); expect(setup.close).toHaveBeenCalledOnce(); expect(fetch).not.toHaveBeenCalled();
