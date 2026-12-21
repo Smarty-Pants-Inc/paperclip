@@ -18988,13 +18988,12 @@ async function executePaperclipNativeSessionAttempt(
           remoteRunnerRecovery.reason === "process_not_running";
         const [exitedRun] = exited ? await tx.select().from(heartbeatRuns).where(boundFailureRun) : [];
         const capExit = exitedRun && beforeCapTurn(exitedRun);
-        // A typed Antigravity account refusal is the run's providerFailure even
-        // when an earlier attempt stored an untyped one: it names the account
-        // fix that ended the run. Two untyped failures keep the first, and an
-        // earlier typed failure is not overwritten by a later untyped one.
-        const replaceEarlierProviderFailure = isAntigravityAccountRefusalFailure(providerFailure)
-          && readProviderFailure(record(runBeforeWrite?.resultJson)?.providerFailure)?.category === "unknown";
         const phase = capExit ? "terminal_failure" : plannedPhase;
+        // providerFailure keeps the first attempt's failure. A typed Antigravity
+        // account refusal that ends the run is stored beside it, so the account
+        // repair readers find the fix even after an earlier untyped failure.
+        const accountRefusal = phase === "terminal_failure" && isAntigravityAccountRefusalFailure(providerFailure)
+          ? providerFailure : null;
         const nextAttemptAt = capExit ? null : plannedRetryAt;
         const recoveryProjection = nativeSessionRecoveryProjection({
           phase, failureCode, recoveryMode: recoveryEvidence.recoveryMode,
@@ -19032,11 +19031,13 @@ async function executePaperclipNativeSessionAttempt(
                 ...(pluginTaskError ? { pluginTaskError } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
-              || ${providerFailure ? sql`jsonb_build_object('providerFailure', ${
-                replaceEarlierProviderFailure
-                  ? sql`${JSON.stringify(providerFailure)}::jsonb`
-                  : sql`coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb)`
-              })` : sql`'{}'::jsonb`}
+              || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${accountRefusal
+                ? sql`jsonb_build_object('providerAccountRefusal', ${JSON.stringify({
+                  failure: accountRefusal,
+                  observedAt: now.toISOString(),
+                })}::jsonb)`
+                : sql`'{}'::jsonb`}
               || ${receivedProviderFailure ? sql`jsonb_build_object('receivedProviderFailure', coalesce(${heartbeatRuns.resultJson}->'receivedProviderFailure', ${JSON.stringify(outputRedactor.redact(receivedProviderFailure))}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
