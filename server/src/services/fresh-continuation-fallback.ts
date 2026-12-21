@@ -1,8 +1,8 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
-  issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
+  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRunEvents, heartbeatRuns,
+  issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
   EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
@@ -205,14 +205,50 @@ export function failedAtRunnerStageUpload(run: { errorCode: string | null; error
   return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
 }
 
+// Fork: the sandbox provider's generic API refusal. Every provider API call uses this text, so the words alone never
+// prove the Runner stage; a failed stage span in the run's event log with no Runner launch does.
+const GENERIC_BOAT_API_REFUSAL = /^Boat API call failed \(\d{3}\)(?: \([^()]+\)){0,2}\.$/;
+const RUNNER_STAGE_SPANS = ["runner.artifact.stage", "runner.runtime.stage"];
+const RUNNER_SPAN_EVENT_TYPE = "run.performance.span";
+const RUNNER_SPAN_SCHEMA = "paperclip.run-performance-span.v1";
+
+/** Fork: the run's LATEST stage span failed, and no Runner process was dispatched or launched: the failure was in the
+ * stage. A stage that failed and was then retried successfully is not the run's last stage, and a dispatch can start a
+ * detached Runner before its launch is recorded, so either one refuses the proof. */
+async function runnerStageFailedBeforeLaunch(tx: Pick<Db, "select">, runId: string): Promise<boolean> {
+  const spanRows = (names: string[]) => and(
+    eq(heartbeatRunEvents.runId, runId),
+    eq(heartbeatRunEvents.eventType, RUNNER_SPAN_EVENT_TYPE),
+    sql`${heartbeatRunEvents.payload} ->> 'schema' = ${RUNNER_SPAN_SCHEMA}`,
+    or(...names.map(name => sql`${heartbeatRunEvents.payload} ->> 'span' = ${name}`)),
+  );
+  const [latestStage] = await tx.select({ outcome: sql<string | null>`${heartbeatRunEvents.payload} ->> 'outcome'` })
+    .from(heartbeatRunEvents).where(spanRows(RUNNER_STAGE_SPANS))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (latestStage?.outcome !== "failed") return false;
+  const [runnerStarted] = await tx.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+    .where(spanRows(["runner.process.dispatch", "runner.process.launch"])).limit(1);
+  return !runnerStarted;
+}
+
+/** Fork: a generic Boat API refusal counts as a stage failure only when the run proves the stage failed before launch. */
+async function genericBoatApiRefusalAtRunnerStage(tx: Pick<Db, "select">,
+  run: { id: string; errorCode: string | null; error?: string | null }): Promise<boolean> {
+  return run.errorCode === "native_session_interrupted" && GENERIC_BOAT_API_REFUSAL.test(run.error ?? "")
+    && await runnerStageFailedBeforeLaunch(tx, run.id);
+}
+
 /**
  * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
- * or (Fork) at the Runner stage upload (`failedAtRunnerStageUpload`), before any provider turn: no turn of the task's
- * session ran in it, so nothing in that session can be replayed.
+ * or (Fork) at the Runner stage upload (`failedAtRunnerStageUpload`, or the generic provider refusal with a failed
+ * stage span before any launch), before any provider turn: no turn of the task's session ran in it, so nothing in that
+ * session can be replayed.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
+  if (run.runtimeMode !== "native") return false;
+  const runnerStageRefusal = failedAtRunnerStageUpload(run) || await genericBoatApiRefusalAtRunnerStage(tx, run);
+  if (!(failedOnlyOnControllerLease(run) || runnerStageRefusal)) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
 
