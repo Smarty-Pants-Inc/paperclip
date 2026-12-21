@@ -25,8 +25,10 @@ import {
   sweepNativeRunnerCheckpointsKeepNewest,
   type NativeCheckpointArchive,
   type NativeCheckpointKeepSweepMode,
+  type NativeCheckpointKeepSweepWalkTotals,
 } from "./native-runner-checkpoint-keep-sweep.js";
 import { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
+import { logger } from "../../middleware/logger.js";
 import { createLocalEncryptedCipher } from "../../secrets/local-encrypted-provider.js";
 import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
 import { createStorageService } from "../../storage/service.js";
@@ -405,23 +407,44 @@ type StoredRow = { part: string; material: string };
     expect(result.kept).toMatchObject({ session_has_live_run: 2, task_session_last_run: 1 });
   });
 
-  it("walks the backlog after start in pages of the given size, then schedules nothing", async () => {
+  it("walks the backlog after start in pages of the given size, logs one line of totals, then schedules nothing", async () => {
     const task = await newTask();
     const sessionId = randomUUID();
     const start = Date.now() - 10 * HOUR;
     const runs: Run[] = [];
     for (let index = 0; index < 6; index += 1) runs.push(await addRun(task, sessionId, new Date(start + index * HOUR)));
-    const before = await snapshot(runs.slice(4));
+    const before = await snapshot(runs);
+    const oldest = runs.slice(0, 4);
+    const oldestRows = oldest.reduce((sum, run) => sum + before[run.runId]!.length, 0);
+    const oldestBytes = await storedBytes(oldest.map(run => run.runId));
     const { root, storage } = localStore();
-    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+    const info = vi.spyOn(logger, "info");
+    const walk = async (mode: NativeCheckpointKeepSweepMode) => {
+      info.mockClear();
+      const finished = () => info.mock.calls.filter(([, message]) => String(message).startsWith("native checkpoint keep sweep finished"));
+      const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: error => { throw error; } });
+      try {
+        registerNativeCheckpointKeepSweepWork(coordinator, db, { mode, storage: () => storage, maxRuns: 1, pageDelayMs: 10 });
+        await vi.waitFor(() => expect(finished()).toHaveLength(1), { timeout: 15_000, interval: 25 });
+        await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull(), { timeout: 5_000, interval: 25 });
+      } finally { await coordinator.stop(); }
+      expect(finished()).toHaveLength(1);
+      return finished()[0]![0] as unknown as NativeCheckpointKeepSweepWalkTotals;
+    };
+
     try {
-      registerNativeCheckpointKeepSweepWork(coordinator, db, { mode: "on", storage: () => storage, maxRuns: 1, pageDelayMs: 10 });
-      await vi.waitFor(async () => {
-        for (const run of runs.slice(0, 4)) expect(await rows(run.runId)).toEqual([]);
-      }, { timeout: 15_000, interval: 25 });
-      await vi.waitFor(() => expect(coordinator.nextWakeAt()).toBeNull(), { timeout: 5_000, interval: 25 });
-      expect(await snapshot(runs.slice(4))).toEqual(before);
-      expect(Object.keys(archives(root, runs[0]!)).sort()).toEqual(runs.slice(0, 4).map(run => run.runId).sort());
-    } finally { await coordinator.stop(); }
+      const dry = await walk("dry");
+      expect(dry).toMatchObject({ mode: "dry", complete: true, failedPages: 0, eligibleRuns: 4, eligibleRows: oldestRows,
+        eligibleBytes: oldestBytes, exportedRuns: 0, deletedRuns: 0, notDeleted: {} });
+      expect(dry.pages).toBeGreaterThanOrEqual(4);
+      expect(await snapshot(runs)).toEqual(before);
+
+      const on = await walk("on");
+      expect(on).toMatchObject({ mode: "on", complete: true, exportedRuns: 4, deletedRuns: 4, deletedRows: oldestRows,
+        deletedBytes: oldestBytes, notDeleted: {} });
+    } finally { info.mockRestore(); }
+    for (const run of oldest) expect(await rows(run.runId)).toEqual([]);
+    expect(await snapshot(runs.slice(4))).toEqual(Object.fromEntries(runs.slice(4).map(run => [run.runId, before[run.runId]!])));
+    expect(Object.keys(archives(root, runs[0]!)).sort()).toEqual(oldest.map(run => run.runId).sort());
   });
 });

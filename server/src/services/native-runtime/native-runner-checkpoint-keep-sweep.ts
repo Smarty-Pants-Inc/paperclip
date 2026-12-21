@@ -507,9 +507,40 @@ export async function sweepNativeRunnerCheckpointsKeepNewest(
   return result;
 }
 
+export type NativeCheckpointKeepSweepWalkTotals = Omit<NativeCheckpointKeepSweepResult, "nextCursor" | "compaction"> & {
+  pages: number;
+  failedPages: number;
+  /** False when the walk stopped after failed pages, before the end of the backlog. */
+  complete: boolean;
+  compaction: Pick<NativeRunnerCheckpointCompactionResult,
+    "inspectedRuns" | "compactedRuns" | "skippedRuns" | "failedRuns" | "beforeBytes" | "afterBytes">;
+};
+
+function emptyWalkTotals(mode: NativeCheckpointKeepSweepMode): NativeCheckpointKeepSweepWalkTotals {
+  return {
+    mode, pages: 0, failedPages: 0, complete: false, inspectedRuns: 0, eligibleRuns: 0, eligibleRows: 0, eligibleBytes: 0,
+    exportedRuns: 0, exportedBytes: 0, deletedRuns: 0, deletedRows: 0, deletedBytes: 0, kept: {}, notDeleted: {},
+    compaction: { inspectedRuns: 0, compactedRuns: 0, skippedRuns: 0, failedRuns: 0, beforeBytes: 0, afterBytes: 0 },
+  };
+}
+
+function addPage(totals: NativeCheckpointKeepSweepWalkTotals, page: NativeCheckpointKeepSweepResult) {
+  totals.pages += 1;
+  for (const key of ["inspectedRuns", "eligibleRuns", "eligibleRows", "eligibleBytes", "exportedRuns", "exportedBytes",
+    "deletedRuns", "deletedRows", "deletedBytes"] as const) totals[key] += page[key];
+  for (const [reason, runs] of Object.entries(page.kept)) totals.kept[reason] = (totals.kept[reason] ?? 0) + runs;
+  for (const [reason, runs] of Object.entries(page.notDeleted)) totals.notDeleted[reason] = (totals.notDeleted[reason] ?? 0) + runs;
+  if (page.compaction) {
+    for (const key of ["inspectedRuns", "compactedRuns", "skippedRuns", "failedRuns", "beforeBytes", "afterBytes"] as const) {
+      totals.compaction[key] += page.compaction[key];
+    }
+  }
+}
+
 /**
  * Walks the backlog once after each server start, one bounded page per coordinator turn, the cadence of the startup
- * checkpoint expiration. A run kept or not verified this time is looked at again on the next start.
+ * checkpoint expiration. A run kept or not verified this time is looked at again on the next start. Each page logs
+ * its own counts; when the walk ends, one line logs the totals of every page.
  */
 export function registerNativeCheckpointKeepSweepWork(
   coordinator: ReturnType<typeof createDeliveryWorkCoordinator>,
@@ -524,6 +555,12 @@ export function registerNativeCheckpointKeepSweepWork(
   let compactionCursor: string | undefined;
   let sweepWalked = false;
   let failedPasses = 0;
+  const totals = emptyWalkTotals(options.mode);
+  const finish = (complete: boolean) => {
+    totals.complete = complete;
+    logger.info(totals, options.mode === "dry"
+      ? "native checkpoint keep sweep finished, dry run: nothing changed" : "native checkpoint keep sweep finished");
+  };
   return coordinator.register(DELIVERY_QUEUES.nativeCheckpointKeepSweep, {
     retryMs: options.pageDelayMs ?? 1000,
     pausePassiveMaintenance: true,
@@ -539,6 +576,7 @@ export function registerNativeCheckpointKeepSweepWork(
         sweepWalked ||= cursor === undefined;
         compactionCursor = result.compaction?.nextCursor ?? undefined;
         pending = cursor !== undefined || compactionCursor !== undefined;
+        addPage(totals, result);
         logger.info({
           ...result,
           compaction: result.compaction && {
@@ -546,9 +584,12 @@ export function registerNativeCheckpointKeepSweepWork(
             failedRuns: result.compaction.failedRuns, beforeBytes: result.compaction.beforeBytes, afterBytes: result.compaction.afterBytes,
           },
         }, options.mode === "dry" ? "native checkpoint keep sweep, dry run: nothing changed" : "native checkpoint keep sweep");
+        if (!pending) finish(true);
       } catch (err) {
+        totals.failedPages += 1;
         pending = ++failedPasses < 3;
         logger.warn({ err, failedPasses }, "native checkpoint keep sweep pass failed");
+        if (!pending) finish(false);
       }
     },
     hasPending: async () => pending,
