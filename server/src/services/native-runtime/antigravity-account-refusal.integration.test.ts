@@ -1,12 +1,16 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issueRecoveryActions, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
-import { isAiAuthenticationActionRequired } from "../ai-auth-failure.js";
+import { isAiAuthenticationActionRequired, isProviderAccessActionRequired, providerAccessFailureSql } from "../ai-auth-failure.js";
 import { heartbeatService } from "../heartbeat.js";
+import { strandedHoldRunColumns } from "../recovery/assigned-work-sweep.js";
+import { recoveryRunResultColumn } from "../recovery/run-result-read.js";
+import { strandedRunCauseIsTemporary } from "../recovery/stranded-hold-continuation.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
 
 // An Antigravity launch that refuses for an account setting (credits not off
 // or sign-in required) fails the same way every time. It must fail once and
@@ -182,15 +186,37 @@ describe("Google Antigravity account refusal at session.open", () => {
   }, 120_000);
 
   // providerFailure keeps the first attempt's failure, as for any retried run. A typed account refusal that then ends
-  // the run is stored beside it, and the account repair reads that.
+  // the run is stored beside it, and the board and recovery read that.
   const typedSignIn = typedFailure("AGY_SIGN_IN_REQUIRED", "authentication", "Google Antigravity sign-in is required on this host.");
-  const storedRefusal = {
+  const storedRefusal = (code: string, category: string, reason: RegExp) => ({
     failure: { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
-      category: "authentication", retryability: "requires_action", providerCode: "AGY_SIGN_IN_REQUIRED",
-      message: expect.stringMatching(/sign-in is required/) },
+      category, retryability: "requires_action", providerCode: code, message: expect.stringMatching(reason) },
     observedAt: expect.any(String),
-  };
-  it("keeps an earlier untyped failure and stores the typed sign-in refusal beside it", async () => {
+  });
+
+  /**
+   * What reads the run after it ends: the board's task presentation (as the issue routes return it), the recovery
+   * projection with its JS access decision, the stranded-hold projection with its JS decisions, and the SQL access
+   * decision of the continuation queries.
+   */
+  async function readers(issueId: string, runId: string) {
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const board = await taskInterruptionPresentation(db, issue as never);
+    const [projected] = await db.select({ errorCode: heartbeatRuns.errorCode, resultJson: recoveryRunResultColumn })
+      .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [stranded] = await db.select(strandedHoldRunColumns).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    const [decided] = await db.execute(sql`select ${providerAccessFailureSql("hr")} as "accessRefused" from heartbeat_runs hr where hr.id = ${runId}`);
+    return {
+      board: { responsibility: board?.responsibility, state: board?.state, userAction: board?.userAction ?? null, canRetry: board?.canRetry },
+      recoveryAccessRefused: isProviderAccessActionRequired(projected!),
+      strandedAccessRefused: isProviderAccessActionRequired({ errorCode: stranded!.errorCode,
+        resultJson: { providerFailure: stranded!.providerFailure, providerAccountRefusal: stranded!.providerAccountRefusal } }),
+      strandedContinuesAutomatically: strandedRunCauseIsTemporary(stranded! as never),
+      sqlAccessRefused: (decided as { accessRefused: boolean }).accessRefused,
+    };
+  }
+
+  it("keeps an earlier untyped failure and stores the typed sign-in refusal beside it, so the board offers Reconnect", async () => {
     const { issueId } = await newAgentAndIssue("typed-after-untyped");
     const result = await runToRest(issueId, open => open === 1
       ? refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in status check gave no answer.")
@@ -201,26 +227,44 @@ describe("Google Antigravity account refusal at session.open", () => {
     expect(run.errorCode).toBe("native_provider_startup_rejected");
     expect(resultJson?.providerFailure).toMatchObject({ provider: "antigravity", phase: "startup", category: "unknown",
       message: expect.stringMatching(/gave no answer/) });
-    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal);
+    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal("AGY_SIGN_IN_REQUIRED", "authentication", /sign-in is required/));
     expect(resultJson?.receivedProviderFailure).toEqual(typedSignIn);
     expect(isAiAuthenticationActionRequired(run)).toBe(true);
+    expect(await readers(issueId, run.id)).toEqual({
+      // Reconnect is the action; Retry would meet the same refusal until the account is fixed.
+      board: { responsibility: "user", state: "waiting_for_user", userAction: "reconnect", canRetry: false },
+      recoveryAccessRefused: true, strandedAccessRefused: true, strandedContinuesAutomatically: false, sqlAccessRefused: true,
+    });
   }, 120_000);
 
-  it("keeps an earlier Antigravity RPC timeout unchanged when a typed sign-in refusal ends the run", async () => {
-    const { issueId } = await newAgentAndIssue("typed-after-rpc-timeout");
+  it.each([
+    { code: "AGY_SIGN_IN_REQUIRED", category: "authentication", text: "Antigravity sign-in is required on this host.",
+      reason: /sign-in is required/, sent: typedSignIn },
+    { code: "AGY_CREDITS_NOT_OFF", category: "permission",
+      text: "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.",
+      reason: /useG1Credits.*useAiCredits/, sent: undefined },
+  ])("keeps an earlier Antigravity RPC timeout unchanged when $code ends the run, and every reader sees the refusal", async ({ code, category, text, reason, sent }) => {
     // What the Runner sends for an ACP request that got no answer: an untyped startup failure.
     const timeout = { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
       category: "unknown", message: "Antigravity did not answer session/new in time.", retryability: "unknown" };
-    const result = await runToRest(issueId, open => open === 1
+    const refused = await newAgentAndIssue(`refused-first-${code}`);
+    const refusedFirst = await runToRest(refused.issueId, () => refusalError(code, text, { sent }));
+    const timedOut = await newAgentAndIssue(`timeout-then-${code}`);
+    const result = await runToRest(timedOut.issueId, open => open === 1
       ? refusalError("ANTIGRAVITY_RPC_TIMEOUT", "Antigravity did not answer session/new in time.", { sent: timeout })
-      : refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.", { sent: typedSignIn }));
+      : refusalError(code, text, { sent }));
     const run = result.runs[0]!;
     const resultJson = run.resultJson as Record<string, unknown> | null;
     expect(result.opens).toBe(2);
     expect(resultJson?.providerFailure).toEqual(timeout);
-    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal);
-    expect(isAiAuthenticationActionRequired(run)).toBe(true);
-  }, 120_000);
+    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal(code, category, reason));
+    // The board and the recovery decisions are the ones for a run refused at its first attempt.
+    const expected = await readers(refused.issueId, refusedFirst.runs[0]!.id);
+    expect(expected).toMatchObject({ recoveryAccessRefused: true, strandedAccessRefused: true,
+      strandedContinuesAutomatically: false, sqlAccessRefused: true });
+    if (code === "AGY_SIGN_IN_REQUIRED") expect(expected.board.userAction).toBe("reconnect");
+    expect(await readers(timedOut.issueId, run.id)).toEqual(expected);
+  }, 180_000);
 
   it("retries an older Runner's sign-in refusal that has no typed evidence, as a timeout may have caused it", async () => {
     // An older Runner named every failed sign-in check AGY_SIGN_IN_REQUIRED, a
