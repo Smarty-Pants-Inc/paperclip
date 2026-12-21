@@ -780,6 +780,27 @@ pub(crate) fn read_bounded_line<R: BufRead>(
     reader: &mut R,
     max_bytes: usize,
 ) -> io::Result<BoundedLine> {
+    match read_bounded_frame(reader, max_bytes)? {
+        BoundedFrame::Line(line) => Ok(BoundedLine::Line(line)),
+        BoundedFrame::Unterminated(bytes) => String::from_utf8(bytes)
+            .map(BoundedLine::Line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+        BoundedFrame::TooLong => Ok(BoundedLine::TooLong),
+        BoundedFrame::Eof => Ok(BoundedLine::Eof),
+    }
+}
+
+/// Ours: [`read_bounded_line`] that keeps a last line which ended at EOF
+/// without a newline apart (as its raw bytes), so a caller can tell a complete
+/// frame from a write its producer never finished.
+enum BoundedFrame {
+    Line(String),
+    Unterminated(Vec<u8>),
+    TooLong,
+    Eof,
+}
+
+fn read_bounded_frame<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<BoundedFrame> {
     let max_bytes = max_bytes.max(1);
     let mut bytes = Vec::with_capacity(max_bytes.min(8 * 1024));
     let mut too_long = false;
@@ -788,14 +809,12 @@ pub(crate) fn read_bounded_line<R: BufRead>(
         let buffer = reader.fill_buf()?;
         if buffer.is_empty() {
             if too_long {
-                return Ok(BoundedLine::TooLong);
+                return Ok(BoundedFrame::TooLong);
             }
             if bytes.is_empty() {
-                return Ok(BoundedLine::Eof);
+                return Ok(BoundedFrame::Eof);
             }
-            return String::from_utf8(bytes)
-                .map(BoundedLine::Line)
-                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
+            return Ok(BoundedFrame::Unterminated(bytes));
         }
 
         let newline = buffer.iter().position(|byte| *byte == b'\n');
@@ -814,13 +833,13 @@ pub(crate) fn read_bounded_line<R: BufRead>(
 
         if newline.is_some() {
             if too_long {
-                return Ok(BoundedLine::TooLong);
+                return Ok(BoundedFrame::TooLong);
             }
             if bytes.last() == Some(&b'\r') {
                 bytes.pop();
             }
             return String::from_utf8(bytes)
-                .map(BoundedLine::Line)
+                .map(BoundedFrame::Line)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error));
         }
     }
@@ -864,26 +883,72 @@ fn notify_output(mut wake: &UnixStream) {
     }
 }
 
+/// Ours: a typed record that the process's stdout ended (EOF) in the middle of
+/// a line: its final line had no newline. The line itself is still delivered
+/// exactly as before; this only tells a consumer that it was unterminated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StdoutFragment {
+    pub(crate) bytes: usize,
+    pub(crate) valid_utf8: bool,
+}
+
+/// Ours: the reader's record of the unterminated final stdout line, bound to
+/// that exact queued item by its ordinal among the stdout items (lines and
+/// read errors) the reader sent, counting from 1.
+type StdoutFragmentSlot = Arc<std::sync::Mutex<Option<(u64, StdoutFragment)>>>;
+
 fn forward_bounded_output<R: io::Read + Send + 'static>(
     reader: R,
     sender: SyncSender<ProcessOutput>,
+    fragment: Option<StdoutFragmentSlot>,
     #[cfg(unix)] wake: Arc<UnixStream>,
     stdout: bool,
     max_line_bytes: usize,
 ) {
     thread::spawn(move || {
         let mut reader = BufReader::new(reader);
+        let mut sent_stdout_items: u64 = 0;
         loop {
-            let output = match read_bounded_line(&mut reader, max_line_bytes) {
-                Ok(BoundedLine::Line(line)) if stdout => ProcessOutput::Stdout(line),
-                Ok(BoundedLine::Line(line)) => ProcessOutput::Stderr(line),
-                Ok(BoundedLine::TooLong) if stdout => ProcessOutput::StdoutError(format!(
+            let output = match read_bounded_frame(&mut reader, max_line_bytes) {
+                Ok(BoundedFrame::Line(line)) if stdout => ProcessOutput::Stdout(line),
+                Ok(BoundedFrame::Line(line)) => ProcessOutput::Stderr(line),
+                // Ours: a final line that ended at EOF without a newline is
+                // delivered exactly as before (a line, or a read error if it is
+                // not UTF-8); only its typed record is new.
+                Ok(BoundedFrame::Unterminated(bytes)) => {
+                    let length = bytes.len();
+                    let decoded = String::from_utf8(bytes);
+                    if let Some(fragment) = fragment.as_ref() {
+                        if let Ok(mut slot) = fragment.lock() {
+                            *slot = Some((
+                                sent_stdout_items + 1,
+                                StdoutFragment {
+                                    bytes: length,
+                                    valid_utf8: decoded.is_ok(),
+                                },
+                            ));
+                        }
+                    }
+                    match decoded {
+                        Ok(line) if stdout => ProcessOutput::Stdout(line),
+                        Ok(line) => ProcessOutput::Stderr(line),
+                        Err(error) if stdout => ProcessOutput::StdoutError(format!(
+                            "failed to read harness stdout: {}",
+                            io::Error::new(io::ErrorKind::InvalidData, error)
+                        )),
+                        Err(error) => ProcessOutput::Stderr(format!(
+                            "[failed to read harness stderr: {}]",
+                            io::Error::new(io::ErrorKind::InvalidData, error)
+                        )),
+                    }
+                }
+                Ok(BoundedFrame::TooLong) if stdout => ProcessOutput::StdoutError(format!(
                     "harness stdout frame exceeded {max_line_bytes} bytes"
                 )),
-                Ok(BoundedLine::TooLong) => ProcessOutput::Stderr(format!(
+                Ok(BoundedFrame::TooLong) => ProcessOutput::Stderr(format!(
                     "[harness stderr frame exceeded {max_line_bytes} bytes]"
                 )),
-                Ok(BoundedLine::Eof) => break,
+                Ok(BoundedFrame::Eof) => break,
                 Err(error) if stdout => {
                     ProcessOutput::StdoutError(format!("failed to read harness stdout: {error}"))
                 }
@@ -892,8 +957,15 @@ fn forward_bounded_output<R: io::Read + Send + 'static>(
                 }
             };
             let terminal_output = matches!(&output, ProcessOutput::StdoutError(_));
+            let stdout_item = matches!(
+                &output,
+                ProcessOutput::Stdout(_) | ProcessOutput::StdoutError(_)
+            );
             if sender.send(output).is_err() {
                 return;
+            }
+            if stdout_item {
+                sent_stdout_items += 1;
             }
             // Notify only after enqueueing. A full nonblocking wake socket is
             // already readable; it must never backpressure the output reader.
@@ -990,6 +1062,11 @@ pub struct SupervisedProcess {
     output_ready: UnixStream,
     stdout_closed: Cell<bool>,
     stdout_failed: Cell<bool>,
+    /// Ours: set by the stdout reader when the final stdout line ended at EOF.
+    stdout_fragment: StdoutFragmentSlot,
+    /// Ours: how many stdout items (lines and read errors) were received,
+    /// so the fragment record applies only to the item it was made for.
+    received_stdout_items: Cell<u64>,
     /// Diagnostic only: the provider's most recent stderr lines (bounded).
     recent_stderr: RefCell<VecDeque<String>>,
     process_group_id: u32,
@@ -1224,9 +1301,11 @@ impl SupervisedProcess {
             .take()
             .ok_or_else(|| LocalRunnerError::invalid("supervised process stderr was not piped"))?;
         let (sender, output) = mpsc::sync_channel(PROCESS_OUTPUT_QUEUE_CAPACITY);
+        let stdout_fragment = Arc::new(std::sync::Mutex::new(None));
         forward_bounded_output(
             stdout,
             sender.clone(),
+            Some(stdout_fragment.clone()),
             #[cfg(unix)]
             wake.clone(),
             true,
@@ -1235,6 +1314,7 @@ impl SupervisedProcess {
         forward_bounded_output(
             stderr,
             sender,
+            None,
             #[cfg(unix)]
             wake,
             false,
@@ -1250,6 +1330,8 @@ impl SupervisedProcess {
             output_ready,
             stdout_closed: Cell::new(false),
             stdout_failed: Cell::new(false),
+            stdout_fragment,
+            received_stdout_items: Cell::new(0),
             recent_stderr: RefCell::new(VecDeque::new()),
             process_group_id,
             shutdown_grace,
@@ -1331,7 +1413,14 @@ impl SupervisedProcess {
     fn observe_output(&self, output: &ProcessOutput) {
         match output {
             ProcessOutput::StdoutClosed => self.stdout_closed.set(true),
-            ProcessOutput::StdoutError(_) => self.stdout_failed.set(true),
+            ProcessOutput::StdoutError(_) => {
+                self.stdout_failed.set(true);
+                self.received_stdout_items
+                    .set(self.received_stdout_items.get() + 1);
+            }
+            ProcessOutput::Stdout(_) => self
+                .received_stdout_items
+                .set(self.received_stdout_items.get() + 1),
             _ => {}
         }
     }
@@ -1362,6 +1451,19 @@ impl SupervisedProcess {
     }
 
     /// Diagnostic only: the most recent stderr lines seen while reading stdout.
+    /// Ours: the typed record of a final stdout line that ended at EOF without
+    /// a newline, only when that line (or its read error) is the stdout item
+    /// most recently received. An earlier line never matches it.
+    pub(crate) fn stdout_fragment(&self) -> Option<StdoutFragment> {
+        let received = self.received_stdout_items.get();
+        self.stdout_fragment
+            .lock()
+            .ok()
+            .and_then(|slot| *slot)
+            .filter(|(ordinal, _)| *ordinal == received)
+            .map(|(_, fragment)| fragment)
+    }
+
     pub(crate) fn recent_stderr(&self) -> Vec<String> {
         self.recent_stderr.borrow().iter().cloned().collect()
     }
