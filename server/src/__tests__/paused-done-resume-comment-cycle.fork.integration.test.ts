@@ -21,7 +21,9 @@ import { issueRoutes } from "../routes/issues.js";
 import { agentRoutes } from "../routes/agents.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
-import { registerServerAdapter, unregisterServerAdapter } from "../adapters/index.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
+import { completingBackend } from "./helpers/completing-native-backend.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -36,26 +38,29 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
   beforeAll(async () => {
     database = await startEmbeddedPostgresTestDatabase("paused-done-resume-cycle-");
     db = createDb(database.connectionString);
-    heartbeat = heartbeatService(db);
-    lifecycleWorker = configureAgentLifecycle(db, {
-      requiredPluginIds: async () => [],
-      runPlugin: async () => "complete",
-      runHost: async () => "complete",
-    });
-    registerServerAdapter({
-      type: "codex_local",
-      supportsLocalAgentJwt: false,
-      execute: async (input) => {
-        dispatchedRunIds.push(input.runId);
-        return { exitCode: 0, signal: null, timedOut: false, resultJson: {} };
+    await instanceSettingsService(db).updateExperimental({ enableNativeRunner: true });
+    const completing = completingBackend(db, { finishesTask: true });
+    heartbeat = heartbeatService(db, {
+      nativeSessionBackendFactory: (execution, context) => {
+        const backend = completing(execution, context);
+        return {
+          ...backend,
+          openSession: async (input) => {
+            dispatchedRunIds.push(execution.binding.runId);
+            return backend.openSession(input);
+          },
+          ...(backend.recoverSession
+            ? {
+                recoverSession: async (snapshot, options) => {
+                  dispatchedRunIds.push(execution.binding.runId);
+                  return backend.recoverSession!(snapshot, options);
+                },
+              }
+            : {}),
+        };
       },
-      testEnvironment: async () => ({
-        adapterType: "codex_local",
-        status: "pass",
-        checks: [],
-        testedAt: new Date().toISOString(),
-      }),
     });
+    lifecycleWorker = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
     app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
@@ -74,7 +79,6 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
   afterAll(async () => {
     await heartbeat?.drainActiveRunExecutions();
     await lifecycleWorker?.stop();
-    unregisterServerAdapter("codex_local");
     await db?.$client.end({ timeout: 5 });
     await database?.cleanup();
   });
@@ -127,8 +131,8 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
       status: "idle",
       lifecycleState: "ready",
       lifecycleHolds: [],
-      adapterType: "codex_local",
-      adapterConfig: {},
+      adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex" },
       runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } },
       permissions: {},
     });
@@ -160,11 +164,11 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
       finishedAt,
       resultJson: { stopReason: "completed" },
     });
-    return { companyId, agentId, issueId };
+    return { companyId, agentId, issueId, seededRunId: runId };
   }
 
   it("keeps the task waiting while paused, then runs it once when the agent resumes", async () => {
-    const { companyId, agentId, issueId } = await seedDoneTaskWithSucceededRun();
+    const { companyId, agentId, issueId, seededRunId } = await seedDoneTaskWithSucceededRun();
 
     const pause = await request(app).post(`/api/agents/${agentId}/pause`).send({});
     expect(pause.status, JSON.stringify(pause.body)).toBe(200);
@@ -206,6 +210,12 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
       resumeIntent: true,
       executionWait: { reason: "agent.not_invokable", trigger: "pause_lifted" },
     });
+    expect(dispatchedRunIds, "no run is dispatched before the agent resumes").toEqual([]);
+    const runsBeforeResume = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, companyId),
+      eq(heartbeatRuns.agentId, agentId),
+    ));
+    expect(runsBeforeResume.map((run) => run.id)).toEqual([seededRunId]);
 
     const resume = await request(app).post(`/api/agents/${agentId}/resume`).send({});
     expect(resume.status, JSON.stringify(resume.body)).toBe(200);
@@ -217,15 +227,33 @@ describe.skipIf(!support.supported)("a paused agent's reopened done task across 
     await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: deferred[0]!.id });
     await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
     await heartbeat.drainActiveRunExecutions();
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    await heartbeat.drainActiveRunExecutions();
 
     const runs = await db.select().from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, agentId),
     ));
-    const reopenedRuns = runs.filter((run) =>
-      (run.contextSnapshot as Record<string, unknown> | null)?.source === "issue.comment.reopen");
-    expect(reopenedRuns, "the resumed comment starts exactly one run").toHaveLength(1);
-    expect(reopenedRuns[0]).toMatchObject({ status: "succeeded" });
-    expect(dispatchedRunIds.filter((id) => id === reopenedRuns[0]!.id)).toHaveLength(1);
+    const newRuns = runs.filter((run) => run.id !== seededRunId);
+    expect(newRuns, "the resumed comment starts exactly one new task run").toHaveLength(1);
+    expect(newRuns[0]).toMatchObject({ status: "succeeded", runtimeMode: "native" });
+    expect(newRuns[0]?.contextSnapshot).toMatchObject({
+      source: "issue.comment.reopen",
+      wakeReason: "issue_reopened_via_comment",
+      resumeIntent: true,
+    });
+    expect(dispatchedRunIds, "the task has exactly one total dispatch").toEqual([newRuns[0]!.id]);
+    expect(dispatchedRunIds.filter((id) => id === newRuns[0]!.id)).toHaveLength(1);
+
+    const [finishedIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(finishedIssue?.status, "the resumed run records a durable done disposition").toBe("done");
+    const repairRuns = runs.filter((run) =>
+      (run.contextSnapshot as Record<string, unknown> | null)?.source === "issue.deliberate_wait_disposition_repair");
+    expect(repairRuns, "no disposition-repair run follows the durable disposition").toEqual([]);
+    const recoveryActions = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      eq(issueRecoveryActions.sourceIssueId, issueId),
+    ));
+    expect(recoveryActions).toEqual([]);
   }, 120_000);
 });
