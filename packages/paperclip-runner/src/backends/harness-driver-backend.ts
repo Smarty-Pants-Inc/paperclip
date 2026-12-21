@@ -231,6 +231,7 @@ function completedSemanticTurn(
   const terminalTurns = snapshot.terminalTurns ?? [];
   for (let index = terminalTurns.length - 1; index >= 0; index -= 1) {
     const terminal = terminalTurns[index]!;
+    if (snapshot.activeSemanticTurnId && snapshot.activeSemanticTurnId === snapshot.activeTurnId && terminal.turnId !== snapshot.activeTurnId) continue;
     try {
       const value: unknown = JSON.parse(terminal.fingerprint);
       const record = plainRecord(value);
@@ -951,6 +952,8 @@ class HarnessNativeSession implements NativeSession {
         : (snapshot.semanticResult?.result ?? null),
       ...(this.#explicitlyCancelled || snapshot.semanticResult?.sourceSeq === undefined
         ? {} : { semanticResultSourceSeq: snapshot.semanticResult.sourceSeq }),
+      ...(!this.#explicitlyCancelled && snapshot.activeTurnId && snapshot.semanticResult?.turnId === snapshot.activeTurnId
+        ? { activeSemanticTurnId: snapshot.activeTurnId } : {}),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted
