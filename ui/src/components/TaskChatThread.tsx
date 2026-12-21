@@ -1026,6 +1026,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     liveRuns,
     activeRun,
     onAttachImage,
+    // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
     onDiscardAttachment,
     imageUploadHandler,
     mentions,
@@ -7109,6 +7110,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           resendHeld={props.composerInactive}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
+                          // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
                           onDiscardAttachment={onDiscardAttachment}
                           mentions={mentions}
                           enableReassign={enableReassign}

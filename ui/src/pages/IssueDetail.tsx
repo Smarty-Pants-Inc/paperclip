@@ -1567,6 +1567,7 @@ type IssueDetailChatTabProps = {
   onPlainAdd: TaskChatThreadProps["onAdd"];
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
+  // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
   onDiscardAttachment?: (attachmentId: string) => void | Promise<void>;
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   onRemoveCommentFromCache: (commentId: string) => Promise<void>;
@@ -1729,6 +1730,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onPlainAdd,
   onImageUpload,
   onAttachImage,
+  // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
   onDiscardAttachment,
   onInterruptQueued,
   onRemoveCommentFromCache,
@@ -3438,6 +3440,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onAdd={classicTaskInterfaceEnabled ? onAdd : onPlainAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
+            // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
             onDiscardAttachment={onDiscardAttachment}
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
@@ -7253,6 +7256,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onSuccess: (result) => {
       setAttachmentError(null);
+      // Fork: refresh Artifacts under the task id and its identifier after an upload (draft attachments).
       const refs = new Set(issueCacheRefs);
       if (result.issueId) refs.add(result.issueId);
       for (const ref of refs) {
@@ -7302,6 +7306,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issuesApi.deleteAttachment(attachmentId),
     onSuccess: () => {
       setAttachmentError(null);
+      // Fork: refresh Artifacts under the task id and its identifier after a delete (draft attachments).
       for (const ref of issueCacheRefs) {
         queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
       }
@@ -8454,6 +8459,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     [uploadAttachment],
   );
+  // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
   const handleCommentDiscardAttachment = useCallback(
     (attachmentId: string) => {
       deleteAttachment.mutate(attachmentId);
@@ -10522,6 +10528,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onPlainAdd={handlePlainChatAdd}
                   onImageUpload={handleCommentImageUpload}
                   onAttachImage={handleCommentAttachImage}
+                  // Fork: removing an unsent file deletes the upload this composer made (draft attachments).
                   onDiscardAttachment={handleCommentDiscardAttachment}
                   onInterruptQueued={handleInterruptQueuedRun}
                   onRemoveCommentFromCache={removeCommentFromCache}
