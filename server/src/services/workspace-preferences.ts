@@ -1,20 +1,29 @@
-import { eq, sql } from "drizzle-orm";
-import { userWorkspacePreferences, type Db } from "@paperclipai/db";
+import { eq, inArray, sql } from "drizzle-orm";
+import { agents, userWorkspacePreferences, type Db } from "@paperclipai/db";
 import type { UpdateWorkspacePreference, WorkspacePreference } from "@paperclipai/shared";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
-export function workspacePreferenceService(db: Db) {
+export function workspacePreferenceService(db: Db, scope: readonly string[] | "local_implicit" = []) {
   async function get(userId: string): Promise<WorkspacePreference> {
-    const row = await db.query.userWorkspacePreferences.findFirst({
-      where: eq(userWorkspacePreferences.userId, userId),
-    });
+    // The row belongs to the person, but each choice names an agent. Project only
+    // the caller's current companies, including on the read back after a save.
+    const { classicWorkspaceEnabled, timeZone, updatedAt, reasoningDisplay } = userWorkspacePreferences;
+    const [row] = await db.select({
+      classicWorkspaceEnabled, timeZone, updatedAt,
+      reasoningDisplay: scope === "local_implicit" ? reasoningDisplay : sql<WorkspacePreference["reasoningDisplay"] | null>`(
+        select jsonb_object_agg(choice.key, choice.value)
+        from jsonb_each(${reasoningDisplay}) as choice
+        join ${agents} on ${agents.id} = choice.key::uuid
+        where ${inArray(agents.companyId, [...scope])}
+      )`,
+    }).from(userWorkspacePreferences).where(eq(userWorkspacePreferences.userId, userId));
     return {
       userId,
       coordinatorWorkspaceEnabled: !(row?.classicWorkspaceEnabled ?? false),
       timeZone: row?.timeZone ?? null,
-      // Left out until the person makes a first choice, so a preference without one reads as before.
-      ...(row && Object.keys(row.reasoningDisplay).length > 0 ? { reasoningDisplay: row.reasoningDisplay } : {}),
+      // Omit the field when there are no visible choices.
+      ...(row?.reasoningDisplay && Object.keys(row.reasoningDisplay).length > 0 ? { reasoningDisplay: row.reasoningDisplay } : {}),
       updatedAt: row?.updatedAt.toISOString() ?? null,
     };
   }
@@ -45,7 +54,7 @@ export function workspacePreferenceService(db: Db) {
           companyId, actorType: "user", actorId: userId,
           action: "workspace_preferences.updated", entityType: "user_preference", entityId: userId,
         });
-        return { preference: await workspacePreferenceService(txDb).get(userId), publication };
+        return { preference: await workspacePreferenceService(txDb, scope).get(userId), publication };
       });
       // Persistence and its audit are already committed. A live-event failure
       // must not report that the saved personal preference was rolled back.

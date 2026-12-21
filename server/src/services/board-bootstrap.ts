@@ -19,7 +19,7 @@ export async function loadBoardBootstrap(db: Db, principal: {
           companyIds: accessibleIds,
         })
       : boardAuthService(db).resolveBoardAccess(principal.userId),
-    workspacePreferenceService(db).get(principal.userId),
+    workspacePreferenceService(db, accessibleIds).get(principal.userId),
   ]);
   const accessible = new Set(accessibleIds);
   return {

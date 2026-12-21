@@ -140,7 +140,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
   await expect.poll(async () => (await api<{ bootstrapStatus: string }>(page, "/api/health")).bootstrapStatus).toBe("ready");
   await api(page, "/api/instance/settings/experimental", "PATCH", { enableAgentChat: true, enableClassicTaskInterface: false, enableNativeRunner: true });
   const company = await api<{ id: string; issuePrefix: string }>(page, "/api/companies", "POST", { name: "Reasoning journey" });
-  const agent = (name: string) => api<{ id: string }>(page, `/api/companies/${company.id}/agents`, "POST", {
+  const agent = (name: string, companyId = company.id) => api<{ id: string }>(page, `/api/companies/${companyId}/agents`, "POST", {
     name, role: "general", adapterType: "paperclip_runner",
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
@@ -344,7 +344,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await expect(await openChat(page, second.id)).toHaveValue("inline");
     });
 
-    await test.step("another account never sees it", async () => {
+    const member = await test.step("another account never sees it", async () => {
       const other = await browserAt(browser, info);
       contexts.push(other);
       const tab = await other.newPage();
@@ -352,6 +352,66 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       const preference = await api<{ userId: string; reasoningDisplay?: Record<string, string> }>(tab, "/api/workspace-preferences/me");
       expect(preference.userId).not.toBe(userId);
       expect(preference.reasoningDisplay ?? {}).toEqual({});
+      return tab;
+    });
+
+    await test.step("a scoped key and a suspended membership limit which choices the same person sees", async () => {
+      const a = company.id;
+      const { id: b } = await api<{ id: string }>(page, "/api/companies", "POST", { name: "Other workspace" });
+      await agent("Primary", b);
+      const shared = await agent("Shared", b);
+      for (const id of [a, b]) {
+        const { inviteUrl } = await api<{ inviteUrl: string }>(page, `/api/companies/${id}/invites`, "POST", {
+          allowedJoinTypes: "human", humanRole: "operator",
+        });
+        const invite = new URL(inviteUrl, page.url()).pathname.split("/").at(-1);
+        await api(member, `/api/invites/${invite}/accept`, "POST", { requestType: "human" });
+      }
+
+      type Preference = { reasoningDisplay?: Record<string, string> };
+      const read = "/api/workspace-preferences/me";
+      const save = (id: string) => `/api/companies/${id}/workspace-preferences/me`;
+      const choice = (agentId: string, display: string) => ({ reasoningDisplay: { agentId, display } });
+      const sessionChoices = async (label: string, expected: Record<string, string>) => {
+        const preference = await api<Preference>(member, read);
+        const { boardBootstrap } = await api<{ boardBootstrap: { workspacePreference: Preference } }>(member, "/api/auth/get-session");
+        soft(preference.reasoningDisplay, `${label}: GET`).toEqual(expected);
+        soft(boardBootstrap.workspacePreference.reasoningDisplay, `${label}: bootstrap`).toEqual(expected);
+      };
+      await api(member, save(a), "PUT", choice(second.id, "inline"));
+      await api(member, save(b), "PUT", choice(shared.id, "folded"));
+      await sessionChoices("both memberships", { [second.id]: "inline", [shared.id]: "folded" });
+
+      // Keep the throwaway key out of Playwright's network trace. Use it without the session cookie.
+      const { origin } = new URL(member.url());
+      const cookies = await member.context().cookies(origin);
+      const created = await fetch(`${origin}/api/board-api-keys`, {
+        method: "POST",
+        headers: { Origin: origin, "Content-Type": "application/json", Cookie: cookies.map(c => `${c.name}=${c.value}`).join("; ") },
+        body: JSON.stringify({ name: "One workspace", companyId: a }),
+      });
+      expect(created.status).toBe(201);
+      const key = await created.json();
+      expect(key.companyId).toBe(a);
+      const headers = { Authorization: `Bearer ${key.token}`, "Content-Type": "application/json", Origin: origin };
+      const scoped = await fetch(origin + read, { headers });
+      expect(scoped.status).toBe(200);
+      soft((await scoped.json()).reasoningDisplay, "scoped key: GET").toEqual({ [second.id]: "inline" });
+      const saved = await fetch(origin + save(a), { method: "PUT", headers, body: JSON.stringify(choice(second.id, "folded")) });
+      expect(saved.status).toBe(200);
+      const onlyA = { [second.id]: "folded" };
+      soft((await saved.json()).reasoningDisplay, "scoped key: PUT").toEqual(onlyA);
+
+      const { members } = await api<{ members: { id: string; user: { email: string } | null }[] }>(page, `/api/companies/${b}/members`);
+      const membership = members.find(row => row.user?.email === OTHER.email);
+      if (!membership) throw new Error("Missing membership in the second company");
+      const path = `/api/companies/${b}/members/${membership.id}`;
+      await api(page, path, "PATCH", { status: "suspended" });
+      await sessionChoices("suspended membership", onlyA);
+      const updated = await api<Preference>(member, save(a), "PUT", { timeZone: "UTC" });
+      soft(updated.reasoningDisplay, "suspended membership: PUT").toEqual(onlyA);
+      await api(page, path, "PATCH", { status: "active" });
+      await sessionChoices("restored membership", { ...onlyA, [shared.id]: "folded" });
     });
   } finally {
     for (const context of contexts) await context.close();

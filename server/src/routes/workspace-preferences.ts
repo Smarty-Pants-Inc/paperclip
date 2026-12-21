@@ -9,7 +9,8 @@ import { assertBoard, hasCompanyAccess } from "./authz.js";
 
 export function workspacePreferenceRoutes(db: Db) {
   const router = Router();
-  const svc = workspacePreferenceService(db);
+  const preferencesFor = (actor: Express.Request["actor"]) =>
+    workspacePreferenceService(db, actor.source === "local_implicit" ? "local_implicit" : actor.companyIds);
   const paths = ["/workspace-preferences/me", "/companies/:companyId/workspace-preferences/me"];
   router.use(paths, (req, res, next) => {
     assertBoard(req);
@@ -18,7 +19,7 @@ export function workspacePreferenceRoutes(db: Db) {
     next();
   });
   router.get("/workspace-preferences/me", async (req, res) => {
-    res.json(await svc.get(req.actor.userId!));
+    res.json(await preferencesFor(req.actor).get(req.actor.userId!));
   });
   router.put("/companies/:companyId/workspace-preferences/me", validate(updateWorkspacePreferenceSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -34,7 +35,7 @@ export function workspacePreferenceRoutes(db: Db) {
     if (reasoningDisplay && !await db.query.agents.findFirst({
       where: and(eq(agents.id, reasoningDisplay.agentId), eq(agents.companyId, companyId)), columns: { id: true },
     })) throw notFound("Agent not found");
-    res.json(await svc.set(companyId, req.actor.userId!, {
+    res.json(await preferencesFor(req.actor).set(companyId, req.actor.userId!, {
       coordinatorWorkspaceEnabled: req.body.coordinatorWorkspaceEnabled,
       timeZone: req.body.timeZone,
       reasoningDisplay,
