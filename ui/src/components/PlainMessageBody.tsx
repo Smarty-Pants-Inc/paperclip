@@ -1,9 +1,10 @@
-import { Fragment, type ReactNode } from "react";
+import { Fragment, useMemo, type ReactNode } from "react";
 import { cn } from "../lib/utils";
+import { useOptionalCompany } from "../context/CompanyContext";
 import { imageSyntax, mentionSyntax, parsePlainMentionHref, plainTextLines, plainTextLinks } from "../lib/plain-text-syntax";
-import { parseIssueReferenceFromHref } from "../lib/issue-reference";
+import { parseIssueReferenceFromHref, splitIssueReferencesInText } from "../lib/issue-reference";
 import { localImageUrl, safeNavigableUrl } from "../lib/safe-url";
-import { MentionChipLink } from "./MarkdownBody";
+import { MarkdownIssueLink, MentionChipLink } from "./MarkdownBody";
 import { SidebarDocumentLink } from "./SidebarDocumentLink";
 import { splitPlainMessage } from "./task-chat/task-chat-attachments";
 
@@ -23,6 +24,23 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
   renderThumbnails?: (images: { url: string; name: string }[]) => ReactNode;
   onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
+  const company = useOptionalCompany();
+  const companies = company?.companies;
+  const knownPrefixesKey = companies?.length
+    ? companies.map((prefix) => prefix.issuePrefix).join("\0")
+    : "";
+  const knownPrefixSet = useMemo(
+    () => (knownPrefixesKey
+      ? new Set(knownPrefixesKey.split("\0").map((prefix) => prefix.toUpperCase()))
+      : undefined),
+    [knownPrefixesKey],
+  );
+  const renderText = (value: string, keyPrefix: string) => plainTextLinks(value).map((part, partIndex) => {
+    const key = `${keyPrefix}-${partIndex}`;
+    return part.url && safeNavigableUrl(part.url)
+      ? <a key={key} href={part.url} target="_blank" rel="noopener noreferrer">{part.text}</a>
+      : <Fragment key={key}>{part.text}</Fragment>;
+  });
   // Uploads are appended after the user's text, even when it ends inside an unfinished code fence.
   const preview = renderThumbnails ? splitPlainMessage(text, { keepFileLinks: true }) : null;
   let lines = plainTextLines(preview?.text ?? text);
@@ -91,9 +109,11 @@ export function PlainMessageBody({ children: text, className, renderThumbnails, 
                 />
               );
             }
-            return plainTextLinks(segment.text).map((part, partIndex) => part.url && safeNavigableUrl(part.url)
-              ? <a key={`${index}-${partIndex}`} href={part.url} target="_blank" rel="noopener noreferrer">{part.text}</a>
-              : <Fragment key={`${index}-${partIndex}`}>{part.text}</Fragment>);
+            const parts = splitIssueReferencesInText(segment.text, knownPrefixSet);
+            if (!parts) return renderText(segment.text, `${index}`);
+            return parts.flatMap((part, partIndex) => part.kind === "issue"
+              ? [<MarkdownIssueLink key={`${index}-${partIndex}`} issuePathId={part.issuePathId} href={part.href}>{part.value}</MarkdownIssueLink>]
+              : renderText(part.value, `${index}-${partIndex}`));
           })}
         </Fragment>
       ))}

@@ -190,10 +190,13 @@ test("a queued plain message keeps external images literal and shows its screens
 
 test("a plain message document link opens the plan in the sidebar", async ({ page, request }) => {
   const f = await setup(request);
-  await page.route("**/api/workspace-preferences/me", route => route.fulfill({ json: {
-    userId: "local-board", coordinatorWorkspaceEnabled: true, updatedAt: null,
-  }}));
+  const preferenceUrl = `/api/companies/${f.company.id}/workspace-preferences/me`;
+  const originalPreference = await json(await request.get("/api/workspace-preferences/me"));
+  const mustEnableCoordinator = originalPreference.coordinatorWorkspaceEnabled !== true;
   try {
+    if (mustEnableCoordinator) {
+      await json(await request.put(preferenceUrl, { data: { coordinatorWorkspaceEnabled: true } }));
+    }
     const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
       title: "Plain link to plan", status: "todo", assigneeUserId: null,
     } }));
@@ -214,5 +217,44 @@ test("a plain message document link opens the plan in the sidebar", async ({ pag
     await expect(plan).toBeVisible();
     await expect(plan).toContainText("Open the plan from chat.");
     await expect(page.locator('[role="tab"][data-side-panel-tab-target="document:plan"]')).toHaveAttribute("aria-selected", "true");
+  } finally {
+    if (mustEnableCoordinator) {
+      await json(await request.put(preferenceUrl, { data: { coordinatorWorkspaceEnabled: originalPreference.coordinatorWorkspaceEnabled } }));
+    }
+    await f.restore();
+  }
+});
+
+test("a plain message links task references in every supported form to their tasks", async ({ page, request }, testInfo) => {
+  const f = await setup(request);
+  try {
+    const host = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "Task reference host", status: "todo", assigneeUserId: null,
+    } }));
+    const referenced = [];
+    for (const title of ["Bare reference", "Path reference", "Scheme reference"]) {
+      referenced.push(await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+        title, status: "todo", assigneeUserId: null,
+      } })));
+    }
+    await page.goto(`/${f.company.issuePrefix}/issues/${host.identifier}`);
+    await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    const tokens = [
+      referenced[0].identifier,
+      `/issues/${referenced[1].identifier}`,
+      `issue://${referenced[2].identifier}`,
+    ];
+    const body = `See ${tokens[0]}, ${tokens[1]} and ${tokens[2]}.`;
+    await send(page, body);
+    const message = page.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
+    await expect(message).toBeVisible({ timeout: 30_000 });
+    for (const [index, ref] of referenced.entries()) {
+      const link = message.locator(`a[href="/${f.company.issuePrefix}/issues/${ref.identifier}"]`);
+      await expect(link).toHaveCount(1);
+      expect(await link.textContent()).toBe(tokens[index]);
+    }
+    await expect(message.locator("a")).toHaveCount(3);
+    await expect(message).toHaveText(body);
+    await message.screenshot({ path: testInfo.outputPath("plain-task-references.png") });
   } finally { await f.restore(); }
 });

@@ -199,7 +199,7 @@ interface MarkdownBodyProps {
   replayContent?: "customer" | "work";
 }
 
-function MarkdownIssueLink({
+export function MarkdownIssueLink({
   issuePathId,
   href,
   children,
