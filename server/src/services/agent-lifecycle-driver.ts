@@ -37,6 +37,10 @@ export function createLifecycleDriver(db: Db, manager: PluginWorkerManager): Lif
       await heartbeat.resumeQueuedRunsForAgent(agent.companyId, agent.id);
       // A Pause that stopped a live turn owes that work one restart now (agent-pause-resume.ts).
       await heartbeat.resumeAgentPauseTurnStops(agent.companyId, agent.id);
+      // A cleared guard pause releases each parked completion report once.
+      await (await import("./chat-completion-delivery.js"))
+        .releaseParkedChatCompletionReportsForAgent(db, { companyId: agent.companyId, agentId: agent.id })
+        .catch(err => logger.warn({ err, agentId: agent.id }, "parked chat completion report release deferred to its deadline"));
     },
     async requiredPluginIds(agent) {
       const selected = agent.lifecycleRequiredPluginIds;
