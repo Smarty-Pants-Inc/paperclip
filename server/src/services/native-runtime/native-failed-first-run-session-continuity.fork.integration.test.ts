@@ -12,8 +12,6 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
 import { aiConnectionService } from "../ai-connections.js";
-import { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
-import { managedAiTaskSessionCompatible } from "../managed-ai-session-personal-use.js";
 
 const SCHEMA_VERSION = 1;
 
@@ -27,8 +25,8 @@ describeEmbeddedPostgres("failed first native run session continuity", () => {
   const fixture = nativeRestartFixture();
 
   /**
-   * `organizationGrant`: a Codex agent runs on an organization OpenAI key (a Pi agent cannot use one). `readAsPerson`: the first run reads
-   * as its person when its turn starts. The fake app server makes no Paperclip MCP call, so a trigger writes the row the native read path
+   * `organizationGrant`: a Codex agent runs on an organization OpenAI key (a Pi agent cannot use one). `readAsPerson`: the task's first
+   * run, and only it, reads as its person when its turn starts. The fake app server makes no Paperclip MCP call, so a trigger writes the row the native read path
    * writes before such a read (recordPersonScopedRead: person_scoped_reads, first source `get_task_context`).
    */
   async function firstRun(firstTurn: "fail" | "crash" | "stale", resumeFault: "ok" | "exit" = "ok",
@@ -142,7 +140,9 @@ child.on('exit', code => process.exit(code ?? 0));
       const name = `first_run_person_read_${issueId.replaceAll("-", "")}`;
       await db.execute(sql.raw(`
         create or replace function ${name}() returns trigger language plpgsql as $$ begin
-          insert into person_scoped_reads (company_id, run_id, first_source) values (new.company_id, new.run_id, 'get_task_context')
+          insert into person_scoped_reads (company_id, run_id, first_source)
+            select new.company_id, new.run_id, 'get_task_context' where not exists (select 1 from person_scoped_reads read
+              join heartbeat_runs run on run.id = read.run_id where run.agent_id = new.agent_id)
             on conflict do nothing;
           return new; end $$;
         create trigger ${name} after insert on heartbeat_run_events for each row
@@ -198,7 +198,14 @@ child.on('exit', code => process.exit(code ?? 0));
       .where(eq(nativeRunFinalizations.runId, runId)))[0] ?? null;
     await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
       contextSnapshot: { issueId, taskId: issueId } });
-    return { db, heartbeat, companyId, agentId, issueId, owner, nextPerson, aiConnection, model, drain, runs, pointer, probes, coordinator,
+    /** The task is handed to the other person, and that person's wake runs on the same organization key. */
+    async function wakeAsNextPerson() {
+      await db.update(issues).set({ responsibleUserId: nextPerson, status: "in_progress", completedAt: null }).where(eq(issues.id, issueId));
+      await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "manual", payload: { issueId },
+        contextSnapshot: { issueId, taskId: issueId } });
+      return drain();
+    }
+    return { db, heartbeat, companyId, agentId, issueId, owner, nextPerson, drain, runs, pointer, probes, coordinator, wakeAsNextPerson,
 
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -283,32 +290,39 @@ child.on('exit', code => process.exit(code ?? 0));
     expect((await t.pointer())?.sessionParamsJson?.sessionId ?? null).toBeNull();
   }, 120_000);
 
-  realProcessIt.each([
-    ["continues", false],
-    ["does not continue", true],
-  ] as const)("on an organization AI grant, another person %s a failed first run's conversation (read as its person: %s)",
-    async (_outcome, readAsPerson) => {
+  realProcessIt.each([false, true])(
+    "on an organization AI key, a failed first run publishes its conversation's audience record (read as its person: %s)", async readAsPerson => {
       const t = await firstRun("fail", "ok", { readAsPerson });
       const [first, retry] = await t.drain();
       expect(first).toMatchObject({ status: "failed", errorCode: "adapter_failed", responsibleUserId: t.owner });
-      // The accepted failed result's publication carries the conversation's audience record: who it was for, and whether it read as them.
-      const decided = (await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved");
-      expect(decided).toMatchObject({ session_id: first!.nativeSessionId, fingerprint: true,
+      // When the status decision schedules the retry, the row names the session with who it was for, and whether it read as them.
+      expect((await t.probes()).find(probe => probe.moment === "decision:run_failed_partial_evidence_preserved")).toMatchObject({
+        session_id: first!.nativeSessionId, fingerprint: true,
         audience: { runId: first!.id, persons: [t.owner], historyKnown: true, personScopedReads: readAsPerson } });
-      // Another person's run on the same organization key decides on that row (session-preparation.ts).
-      const next = await prepareManagedAiRuntime(t.db, { companyId: t.companyId, agentId: t.agentId, responsibleUserId: t.nextPerson,
-        adapterType: "paperclip_runner", binding: t.aiConnection as never, config: { provider: "codex", model: t.model } });
-      try {
-        const decision = await managedAiTaskSessionCompatible(t.db, { companyId: t.companyId, responsibleUserId: t.nextPerson,
-          sessionParams: decided!.params, lastRunId: first!.id, managedAiRuntime: next, portableTask: false, readsCounted: true,
-          agentId: t.agentId, nativeSessionId: first!.nativeSessionId });
-        expect(decision.compatible).toBe(!readAsPerson);
-      } finally {
-        await next.cleanup();
-      }
       // The task's own status retry, for the same person, continues the conversation.
       expect(retry).toMatchObject({ status: "succeeded", responsibleUserId: t.owner, nativeSessionId: first!.nativeSessionId });
       expect(retry!.contextSnapshot).toHaveProperty("nativeStatusRetry");
       expect(await t.opens()).toEqual(["thread/start:-", "fail", "thread/resume:codex-thread-1"]);
+    }, 120_000);
+
+  realProcessIt.each([
+    ["continues", false],
+    ["starts a fresh conversation instead of continuing", true],
+  ] as const)("on an organization AI key, another person's next run %s a failed first run's conversation (read as its person: %s)",
+    async (_outcome, readAsPerson) => {
+      const t = await firstRun("fail", "ok", { readAsPerson });
+      const [first] = await t.drain();
+      const runs = await t.wakeAsNextPerson();
+      const next = runs.at(-1)!;
+      // That run is the other person's, through the product's own wake, claim and session preparation.
+      expect(runs).toHaveLength(3);
+      expect(next).toMatchObject({ status: "succeeded", responsibleUserId: t.nextPerson });
+      if (readAsPerson) {
+        expect(next.nativeSessionId).not.toBe(first!.nativeSessionId);
+        expect((await t.opens()).at(-1)).toBe("thread/start:-");
+      } else {
+        expect(next.nativeSessionId).toBe(first!.nativeSessionId);
+        expect((await t.opens()).at(-1)).toBe("thread/resume:codex-thread-1");
+      }
     }, 120_000);
 });
