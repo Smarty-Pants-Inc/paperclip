@@ -189,6 +189,11 @@ describeEmbeddedPostgres("idle warm holder whose close cannot finish", () => {
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 6_000, interval: 100 });
       expect(closeAttempts()).toBeGreaterThan(attemptsBeforeRequest);
       await vi.waitFor(async () => expect(await waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+      // The release is recorded as closed for the peer, and marked unverified: the Runner was not proven stopped.
+      const [released] = await owner.fixture.db.select({ failureDetail: nativeRunFinalizations.failureDetail })
+        .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.fixture.runId));
+      expect((released?.failureDetail as { warmSessionClosed?: Record<string, unknown> } | null)?.warmSessionClosed)
+        .toMatchObject({ controllerBootId: ownerBootId, processUnverified: true, reason: "process_verification_unavailable" });
     } finally {
       await owner.release();
     }
@@ -216,6 +221,12 @@ describeEmbeddedPostgres("idle warm holder whose close cannot finish", () => {
       // session, so the peer stops waiting. On the base this request is a silent no-op.
       await vi.waitFor(() => expect(readNativeSessionIdleWork()).toBe("none"), { timeout: 6_000, interval: 100 });
       await vi.waitFor(async () => expect(await waitFromOtherController()).toBeNull(), { timeout: 5_000, interval: 100 });
+      // A close that ran and succeeded is recorded as closed with no unverified marker.
+      const [closed] = await owner.fixture.db.select({ failureDetail: nativeRunFinalizations.failureDetail })
+        .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.fixture.runId));
+      const record = (closed?.failureDetail as { warmSessionClosed?: Record<string, unknown> } | null)?.warmSessionClosed;
+      expect(record?.controllerBootId).toBe(ownerBootId);
+      expect(record?.processUnverified).toBeUndefined();
     } finally {
       await owner.release();
     }

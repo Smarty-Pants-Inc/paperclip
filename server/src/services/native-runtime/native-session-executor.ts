@@ -1676,10 +1676,10 @@ function isDifferentSandboxTarget(entry: WarmNativeSession, target?: AdapterExec
  * session on another controller resumes it once it reads this: this process is still alive, so its liveness alone
  * would keep that run waiting until the bound. Written after every proven close (idle, hand-over, retirement).
  */
-async function recordProvenWarmOwnerClose(entry: WarmNativeSession) {
+async function recordProvenWarmOwnerClose(entry: WarmNativeSession, unverified?: { reason: "process_verification_unavailable" }) {
   if (!entry.sandboxLeaseDb) return;
   await recordWarmSessionOwnerClosed(entry.sandboxLeaseDb, { companyId: entry.companyId, runId: entry.runId,
-    controllerBootId: currentControllerBootId() }).catch(error => {
+    controllerBootId: currentControllerBootId(), ...(unverified ? { unverified } : {}) }).catch(error => {
     logger.warn({ ...boundedErrorFields(error), runId: entry.runId }, "could not record that the warm native session closed");
   });
 }
@@ -12165,9 +12165,10 @@ function armWarmNativeSessionIdleTimer(
             if (probeUnavailable && handoverRequested) {
               logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
                 providerLeaseId: current.providerLeaseId ?? null, closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
-              "warm native session process probe stayed unavailable; released its owner to the waiting peer");
+              "warm native session process probe stayed unavailable; released unverified to the waiting peer");
               forgetWarmNativeSession(sessionId, current);
-              await recordProvenWarmOwnerClose(current);
+              // Fork: recorded as closed for the waiting peer, marked unverified: the Runner was not proven stopped.
+              await recordProvenWarmOwnerClose(current, { reason: "process_verification_unavailable" });
               return;
             }
             // The close cannot be attempted again, so the backoff could do nothing more. Base's bounded retries (and the

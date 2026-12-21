@@ -185,8 +185,11 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
  * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
  * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
  */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date;
+  unverified?: { reason: "process_verification_unavailable" } }) {
+  // Fork: a holder that released the session without proving its Runner stopped says so; readers still see it closed.
+  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString(),
+    ...(input.unverified ? { processUnverified: true, reason: input.unverified.reason } : {}) };
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
