@@ -14,10 +14,25 @@ export type BlockedRootProbeRow = {
 
 export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
 
+/** A fresh continuation that has not yet reached its next check is the
+ * system's own pending work for that same source run. A passed check or a
+ * fallback that gave up belongs to the board. */
+function freshContinuationPending(nowMs = Date.now()) {
+  const { evidence } = issueRecoveryActions;
+  return sql<boolean>`(${evidence}#>>'{freshContinuationCheck,kind}' = 'exact_recovery_pending'
+    and case when coalesce(${evidence}#>>'{freshContinuationCheck,nextCheckAt}', '') ~ '^[0-9]+$'
+      then (${evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint else 0 end > ${nowMs}::bigint
+    and coalesce(${evidence}#>>'{freshContinuationCheck,sourceRunId}', ${evidence}->>'runId') = ${evidence}->>'runId')`;
+}
+
 /** A resolved no-replay decision can still owe a file save. Only the system's
  * current adoption of that same source covers the task, not the historical
- * decision itself or an exhausted generation returned to the board. */
-function savingFiles() {
+ * decision itself or an exhausted generation returned to the board. A save
+ * awaiting stop proof is still the system's own active recovery until its
+ * deadline; the sweep applies the start bound. An exhausted save whose fresh
+ * continuation still has a pending check stays with the system until it gives
+ * up or hands off. */
+function savingFiles(nowMs = Date.now()) {
   const { status, outcome, ownerType, evidence } = issueRecoveryActions;
   return sql<boolean>`(${status} = 'resolved' and ${outcome} = 'blocked' and ${ownerType} = 'system'
     and ${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
@@ -27,7 +42,11 @@ function savingFiles() {
     and ${evidence}#>>'{automaticRecovery,runId}' = ${evidence}->>'runId'
     and ${evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
     and ${evidence}#>>'{systemRecovery,sourceRunId}' = ${evidence}->>'runId'
-    and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
+    and (${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running')
+      or (${evidence}#>>'{systemRecovery,state}' = 'awaiting_evidence'
+        and case when jsonb_typeof(${evidence}#>'{systemRecovery,deadlineAt}') = 'number'
+          then (${evidence}#>>'{systemRecovery,deadlineAt}')::bigint else 0 end > ${nowMs}::bigint)
+      or (${evidence}#>>'{systemRecovery,state}' = 'exhausted' and ${freshContinuationPending(nowMs)})))`;
 }
 
 export function blockerHoldCondition() {
@@ -41,21 +60,24 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
   const { savedWorkRecoveryPending } = await import("./recovery/assigned-work-invariant.js");
   const { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } = await import("./workspace-recovery-source.js");
   const { evidence } = issueRecoveryActions;
+  const now = new Date();
+  const nowMs = now.getTime();
   const rows = await db.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id,
     runId: heartbeatRuns.id, sourceFinishedAt: heartbeatRuns.finishedAt,
-    state: sql<"scheduled" | "running">`${evidence}#>>'{systemRecovery,state}'`,
+    state: sql<"scheduled" | "running" | "awaiting_evidence">`${evidence}#>>'{systemRecovery,state}'`,
     nextAttemptAt: sql<unknown>`${evidence}#>'{systemRecovery,nextAttemptAt}'`,
     activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
+    freshContinuationPending: freshContinuationPending(nowMs),
   }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
     eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
     // The old run can still owe files after reassignment, but it cannot do the new owner's work.
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId),
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
-      savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  const now = new Date();
+      savingFiles(nowMs), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
   const epoch = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
-  return rows.filter(row => savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
+  return rows.filter(row => row.freshContinuationPending
+      || savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
     .map(row => row.issueId);
 }
 
