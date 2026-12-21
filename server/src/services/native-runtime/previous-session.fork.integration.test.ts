@@ -11,6 +11,7 @@ import { createHeartbeatRunState, getAdapterSessionCodec } from "../heartbeat/ru
 import { prepareHeartbeatSession } from "../heartbeat/session-preparation.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
+import { buildNativeHarnessBackupManifest } from "./native-session-executor.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 const tool = "read_previous_session";
@@ -19,7 +20,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 describeEmbeddedPostgres("fresh native conversation: previous session", () => {
   const environment = nativeRestartFixture();
 
-  async function task(options: { backup?: boolean; unavailable?: boolean; malformed?: boolean; other?: "task" | "agent" | "generation" | "person" } = {}) {
+  async function task(options: { backup?: boolean; codex?: boolean; unavailable?: boolean; malformed?: boolean; other?: "task" | "agent" | "generation" | "person" } = {}) {
     const { companyId, agentId, runtimeRoot, successor } = environment.current;
     const { db, issueId, runId, native } = await environment.seedRun(randomUUID());
     const storage = createStorageService(createLocalDiskStorageProvider(join(runtimeRoot, "objects")));
@@ -29,8 +30,28 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     await db.update(heartbeatRuns).set({ scopeKind: "issue", issueId, nativeSessionId: normalizedSessionId,
       runnerInstanceId: native.runnerInstanceId, createdAt: earlier, startedAt: earlier,
       contextSnapshot: { issueId, conversationSessionGeneration: 0 },
+      // Runtime selection records the driver that ran the turn on the run row.
+      driverKind: options.codex ? "codex_app_server" : "pi_rpc",
       runnerProfileJson: { sessionCheckpoint: { providerSessionId } },
       responsibleUserId: options.other === "person" ? randomUUID() : null }).where(eq(heartbeatRuns.id, runId));
+    if (options.codex) {
+      // A valid Codex conversation, sealed by the same manifest builder and writer as a production turn.
+      await db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, controllerGeneration: 1,
+        leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
+      const owner = await nativeHarnessBackupOwner(db, { companyId, issueId, runId, bootId: successor.bootId });
+      const root = join(runtimeRoot, randomUUID());
+      await mkdir(join(root, "codex-home", "sessions"), { recursive: true });
+      await mkdir(join(root, "runner"));
+      await writeFile(join(root, "codex-home", "sessions", "rollout.jsonl"), `${JSON.stringify({ type: "session_meta", payload: { id: providerSessionId } })}\n`);
+      await writeFile(join(root, "runner", "runner-state.json"), JSON.stringify({ runId, lifecycle: "suspended" }));
+      const execution = { provider: { kind: "codex" }, binding: { companyId, issueId, runId, agentId, executionWorkspaceId: randomUUID() },
+        workspace: { cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+        session: { normalizedSessionId, driverKind: "codex_app_server", protocolVersion: 1,
+          lifecyclePolicy: { mode: "per_turn", idleTimeoutMs: null } } } as never;
+      await writeFile(join(root, "manifest.json"), JSON.stringify(buildNativeHarnessBackupManifest({ backupRoot: root, execution,
+        runnerInstanceId: native.runnerInstanceId, providerSessionIdentity: { providerSessionId }, sourceProviderLeaseId: randomUUID() })));
+      await persistNativeHarnessBackup({ db, storage, root, owner, scopeDigest: sha(randomUUID()) });
+    }
     if (options.backup) {
       await db.update(nativeRunFinalizations).set({ controllerBootId: successor.bootId, controllerGeneration: 1,
         leaseOwner: "writer", leaseExpiresAt: new Date(Date.now() + 120_000) }).where(eq(nativeRunFinalizations.runId, runId));
@@ -125,6 +146,22 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
       expect(await t.read()).toMatchObject({ outcome: "failed", code, message: expect.stringMatching(why) });
     });
 
+  it("explains a valid backup from an unsupported provider without the Pi reader or an integrity failure", async () => {
+    const t = await task({ codex: true });
+    const [sealed] = await t.db.select().from(nativeHarnessBackups).where(eq(nativeHarnessBackups.runId, t.runId));
+    expect(sealed).toMatchObject({ status: "current" });
+    const handoff = await t.firstInput();
+    expect(handoff).toContain(t.runId);
+    expect(handoff).toMatch(/previous session exists but cannot be opened because its saved format is not supported/i);
+    expect(handoff).not.toContain(tool);
+    expect(handoff).not.toMatch(/verification/i);
+    const refusal = await t.read();
+    expect(refusal).toEqual({ outcome: "failed", code: "unsupported_format", message: expect.stringMatching(/saved format is not supported/i) });
+    expect(JSON.stringify(refusal)).not.toMatch(/verification/i);
+    const audit = await t.db.select().from(activityLog).where(eq(activityLog.entityId, t.runId));
+    expect(audit.filter(row => row.action === "previous_session.redacted_viewed")).toHaveLength(0);
+  });
+
   it("distinguishes unavailable storage from an integrity failure", async () => {
     const t = await task({ backup: true, unavailable: true });
     expect(await t.read()).toEqual({ outcome: "failed", code: "storage_unavailable", message: expect.stringMatching(/storage.*unavailable/i) });
@@ -139,7 +176,7 @@ describeEmbeddedPostgres("fresh native conversation: previous session", () => {
     const t = await task({ backup: true });
     const { companyId, issueId, agentId } = t;
     const common = { agentId, issueId, companyId, runtimeMode: "native", scopeKind: "issue" as const, nativeIssueId: issueId,
-      status: "succeeded", contextSnapshot: { issueId, conversationSessionGeneration: 0 } };
+      driverKind: "pi_rpc", status: "succeeded", contextSnapshot: { issueId, conversationSessionGeneration: 0 } };
     const [old, resumed, empty] = await t.db.insert(heartbeatRuns).values([
       { ...common, nativeSessionId: randomUUID(), sessionIdAfter: randomUUID(), createdAt: new Date(Date.now() - 120_000) },
       { ...common, nativeSessionId: t.normalizedSessionId, createdAt: new Date(Date.now() - 30_000) },
