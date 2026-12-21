@@ -9,11 +9,12 @@ import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
 import { hasNewerIssueRun } from "./native-run-ownership.js";
 import { nativeRunHasStopRequest } from "./native-tool-receipt-limit.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE } from "./native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, isRunLimitContinuationCode } from "./native-tool-call-limit.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
+/** A continuation of a run stopped by a per-run limit (tool calls, or writes to other tasks) that has not reserved its first turn. */
 export function beforeCapTurn(run: Run) {
-  return run.scheduledRetryReason === NATIVE_TOOL_CALL_LIMIT_CODE && Boolean(run.retryOfRunId) &&
+  return isRunLimitContinuationCode(run.scheduledRetryReason) && Boolean(run.retryOfRunId) &&
     run.contextSnapshot?.livenessContinuationSourceRunId === run.retryOfRunId && run.resultJson?.firstTurnDispatchCommitted !== true;
 }
 
@@ -22,8 +23,8 @@ export function beforeCapTurn(run: Run) {
  * or reverse a later task decision. Only the original owner can restore its wait. */
 export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "contention" | "refusal",
   publications?: ActivityPublication[]) {
-  const source = run.retryOfRunId, issueId = run.issueId;
-  if (!beforeCapTurn(run) || !source || !issueId) return "ordinary";
+  const source = run.retryOfRunId, issueId = run.issueId, limitCode = run.scheduledRetryReason;
+  if (!beforeCapTurn(run) || !source || !issueId || !limitCode) return "ordinary";
   if (run.resultJson?.startupCancellation || run.resultJson?.personStop || run.resultJson?.personStopHeld ||
       nativeRunHasStopRequest(run.resultJson)) return "stopping";
   const [prior] = await tx.select({ status: heartbeatRuns.status, executionState: issues.executionState,
@@ -39,7 +40,7 @@ export async function capStart(tx: Db, run: Run, cause: "check" | "input" | "con
       eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
       eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.issueId, issueId),
       eq(nativeRunFinalizations.phase, "committed"), eq(statusDecisions.applicationState, "applied"),
-      eq(statusDecisions.reasonCode, NATIVE_TOOL_CALL_LIMIT_CODE), eq(workAssessments.priorStatusVersion, issues.statusVersion),
+      eq(statusDecisions.reasonCode, limitCode), eq(workAssessments.priorStatusVersion, issues.statusVersion),
       sql`${workAssessments.priorDecisionId} is not distinct from ${issues.lastStatusDecisionId}`,
       eq(issues.status, "in_progress"), eq(issues.assigneeAgentId, run.agentId), eq(issues.companyId, run.companyId)));
   const ownsTask = prior && [prior.executionRunId, prior.checkoutRunId].every(id => !id || id === run.id || id === source);
@@ -150,7 +151,7 @@ async function operatorAuthorized(tx: Db, run: Run, actionId: string) {
  * authority to a replacement, regardless of the scheduler's retry reason. */
 export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "companyId" | "issueId" | "scheduledRetryReason">,
   reconciliationActionId?: string | null) {
-  if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
+  if (!isRunLimitContinuationCode(candidate.scheduledRetryReason) || !candidate.issueId) return false;
   const issueId = candidate.issueId;
   return db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");

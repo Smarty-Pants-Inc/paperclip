@@ -4,7 +4,8 @@ import type { NativeEvidenceAssessment } from "./evidence-classifier.js";
 import type { IssueUnblockDescriptor } from "@paperclipai/shared";
 import { NATIVE_MODEL_REJECTION_MESSAGE, NATIVE_PROVIDER_CAPACITY_MAX_RETRIES, NATIVE_PROVIDER_OVERLOADED_CODE, NATIVE_PROVIDER_OVERLOADED_MESSAGE } from "./native-provider-failure.js";
 import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, NATIVE_TOOL_RECEIPT_LIMIT_MAX_CONTINUATIONS } from "./native-tool-receipt-limit.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+import { CROSS_ISSUE_CAP_EXHAUSTED_ACTION, CROSS_ISSUE_CAP_EXHAUSTED_CODE, CROSS_ISSUE_CAP_MAX_CONTINUATIONS, CROSS_ISSUE_CAP_REACHED_CODE,
+  NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS } from "./native-tool-call-limit.js";
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_ACTION, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE,
   NATIVE_ENVIRONMENT_BLOCKER_MAX_RETRIES } from "./native-environment-blocker.js";
@@ -316,6 +317,10 @@ export function arbitrateNativeStatus(input: {
   toolCallLimitContinuationCount?: number;
   /** Fork: the reported blocker's reason is one only a person can resolve (credential, permission, policy, budget). */
   toolCallLimitBlockerNeedsPerson?: boolean;
+  /** Fork: the server refused this run a write for the per-run limit on writes to other tasks. */
+  crossIssueCapReached?: boolean;
+  /** Fork: consecutive continuations at that limit this run already is (0 for a first run). */
+  crossIssueCapContinuationCount?: number;
   /** The current owner's blocked report names a system-owned environment or tool outage. */
   environmentBlocker?: boolean;
   agentBlockerRecoverable?: boolean;
@@ -485,8 +490,19 @@ export function arbitrateNativeStatus(input: {
     : input.assessment.reportedDisposition === "yielded" ? !input.assessment.continuation
       : input.terminalState !== "succeeded" && input.assessment.reportedDisposition !== "done"
         && input.assessment.reportedDisposition !== "needs_review");
+  // Fork: a run refused for the per-run limit on writes to other tasks continues by the same rules, with its own
+  // code, count and plain reason. The tool-call cap's verified notice decides first when a run reached both.
+  const runLimit = input.toolCallLimitStopped
+    ? { code: NATIVE_TOOL_CALL_LIMIT_CODE, continuations: input.toolCallLimitContinuationCount ?? 0,
+      max: NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, exhaustedCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
+      exhaustedAction: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }
+    : input.crossIssueCapReached
+      ? { code: CROSS_ISSUE_CAP_REACHED_CODE, continuations: input.crossIssueCapContinuationCount ?? 0,
+        max: CROSS_ISSUE_CAP_MAX_CONTINUATIONS, exhaustedCode: CROSS_ISSUE_CAP_EXHAUSTED_CODE,
+        exhaustedAction: CROSS_ISSUE_CAP_EXHAUSTED_ACTION }
+      : null;
   // A report that asks a person for an actionable review keeps that request: the review card is made below, never a retry.
-  if (input.toolCallLimitStopped && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
+  if (runLimit && toolCallLimitUnfinished && input.assessment.attentionRequests.length === 0
     && !input.nativeReviewOutcome && !input.governanceGate &&
       !input.hasUnresolvedIssueBlockers && !input.hasActivePauseHold && !input.isConversation &&
       input.priorIssueStatus === "in_progress") {
@@ -499,13 +515,13 @@ export function arbitrateNativeStatus(input: {
         unblockDescriptor: null, effects: [{ kind: "release_checkout" }],
       };
     }
-    if ((input.toolCallLimitContinuationCount ?? 0) < NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS) {
+    if (runLimit.continuations < runLimit.max) {
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: "preserve", toStatus: input.priorIssueStatus,
-        reasonCode: NATIVE_TOOL_CALL_LIMIT_CODE, unblockDescriptor: null,
+        reasonCode: runLimit.code, unblockDescriptor: null,
         effects: [
-          { kind: "schedule_retry", cause: NATIVE_TOOL_CALL_LIMIT_CODE, summary: "Continue the task on the same session.", agentId: input.agentId },
+          { kind: "schedule_retry", cause: runLimit.code, summary: "Continue the task on the same session.", agentId: input.agentId },
           ...(input.terminalState === "cancelled" ? [{ kind: "release_run_resources" as const }] : []),
         ],
       };
@@ -513,9 +529,9 @@ export function arbitrateNativeStatus(input: {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
       statusAction: "blocked", toStatus: "blocked",
-      reasonCode: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE,
-      unblockDescriptor: { owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION },
-      effects: [{ kind: "bind_blocker", owner: "board", action: NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_ACTION }],
+      reasonCode: runLimit.exhaustedCode,
+      unblockDescriptor: { owner: "board", action: runLimit.exhaustedAction },
+      effects: [{ kind: "bind_blocker", owner: "board", action: runLimit.exhaustedAction }],
     };
   }
   if (input.nativeReviewOutcome) {

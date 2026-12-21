@@ -12,7 +12,8 @@ import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_HINT, NATIV
   NATIVE_ENVIRONMENT_BLOCKER_RETRY_DELAY_MS } from "./native-environment-blocker.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_CONTINUATION_DELAY_MS, NATIVE_AGENT_BLOCKER_HINT,
   NATIVE_AGENT_BLOCKER_MAX_CONTINUATIONS, NATIVE_AGENT_BLOCKER_MESSAGE } from "./native-agent-blocker.js";
-import { NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
+import { CROSS_ISSUE_CAP_CONTINUATION_DELAY_MS, CROSS_ISSUE_CAP_HINT, CROSS_ISSUE_CAP_MAX_CONTINUATIONS, CROSS_ISSUE_CAP_MESSAGE,
+  CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_CONTINUATION_DELAY_MS, NATIVE_TOOL_CALL_LIMIT_HINT,
   NATIVE_TOOL_CALL_LIMIT_MAX_CONTINUATIONS, NATIVE_TOOL_CALL_LIMIT_MESSAGE } from "./native-tool-call-limit.js";
 import { NativeStatusRaceError } from "./status-decision-committer.js";
 import { freshSessionRetryContext } from "./fresh-session-retry-context.js";
@@ -88,6 +89,25 @@ export async function materializeNativeToolCallLimitContinuation(input: NativeRe
       livenessContinuationSourceRunId: run.id,
       livenessContinuationReason: NATIVE_TOOL_CALL_LIMIT_CODE,
       livenessContinuationInstruction: NATIVE_TOOL_CALL_LIMIT_HINT,
+    }),
+  });
+}
+
+/** Fork: the per-run limit on writes to other tasks. The task continues as for the tool-call cap, with its own count. */
+export async function materializeCrossIssueCapContinuation(input: NativeRetryTarget) {
+  return materializeNativeFreshSessionRetry(input, {
+    reason: CROSS_ISSUE_CAP_REACHED_CODE,
+    maxRetries: CROSS_ISSUE_CAP_MAX_CONTINUATIONS,
+    delayMs: () => CROSS_ISSUE_CAP_CONTINUATION_DELAY_MS,
+    message: CROSS_ISSUE_CAP_MESSAGE,
+    idempotencyPrefix: "cross-issue-cap",
+    exhaustedError: "cross_issue_cap_continuation_exhausted",
+    refuseStopped: true,
+    keepTaskSession: true,
+    context: run => ({
+      livenessContinuationSourceRunId: run.id,
+      livenessContinuationReason: CROSS_ISSUE_CAP_REACHED_CODE,
+      livenessContinuationInstruction: CROSS_ISSUE_CAP_HINT,
     }),
   });
 }

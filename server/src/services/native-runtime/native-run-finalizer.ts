@@ -44,7 +44,9 @@ import { NATIVE_TOOL_RECEIPT_LIMIT_CODE, cancelStoppedRunContinuation, nativeRun
 import { NATIVE_ENVIRONMENT_BLOCKER_CODE, NATIVE_ENVIRONMENT_BLOCKER_EXHAUSTED_CODE, isNativeEnvironmentBlocker } from "./native-environment-blocker.js";
 import { hasQueuedChatRequest } from "./first-turn-queued-input.js";
 import { NATIVE_AGENT_BLOCKER_CONTINUATION_CODE, NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
-import { CAP_START_MESSAGE, CAP_START_REFUSED, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
+import { CAP_START_MESSAGE, CAP_START_REFUSED, CROSS_ISSUE_CAP_REACHED_CODE, NATIVE_TOOL_CALL_LIMIT_CODE, NATIVE_TOOL_CALL_LIMIT_NOTICE,
+  isRunLimitDecisionCode } from "./native-tool-call-limit.js";
+import { runReachedCrossIssueInfluenceCap } from "../cross-issue-influence-limit.js";
 import { explainFailedRun, explainNativeTurnFailure, NATIVE_RUN_FAILED_UNEXPLAINED } from "./native-run-failure-explanation.js";
 import { NATIVE_SANDBOX_DISK_FULL_TURN_MESSAGE } from "./native-sandbox-disk-full.js";
 import { dismissAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
@@ -2189,6 +2191,10 @@ export async function finalizeNativeRun(input: {
     const toolReceiptLimitStopped = unwrapSettled(toolReceiptLimitStoppedSettled);
     const capSequence = ownsProviderFailureDecision && !reviewContext && !stopRequested
       ? await verifiedTurnSignalSequence(input.db, run, resultRow.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE) : null;
+    // Fork: the server refused this run a write for the per-run limit on writes to other tasks. Its task continues
+    // by the tool-call cap's rules; a person's Stop, a review run or a lost owner never continues.
+    const crossIssueCapReached = capSequence === null && ownsProviderFailureDecision && !reviewContext && !stopRequested
+      && await runReachedCrossIssueInfluenceCap(input.db, { companyId: run.companyId, runId: run.id });
     const externalWaitRefusedAfterCap = capSequence !== null && assessment.blocker?.ownerKind === "external" &&
       await verifiedTurnSignalSequence(input.db, run, resultRow.turnId,
         { eventType: "harness.diagnostic", field: "code", value: "completion_wait_refused" }, capSequence) !== null;
@@ -2215,6 +2221,8 @@ export async function finalizeNativeRun(input: {
       toolCallLimitStopped: capSequence !== null,
       externalWaitRefusedAfterCap,
       toolCallLimitContinuationCount: executionRetryAttemptCount(run, NATIVE_TOOL_CALL_LIMIT_CODE),
+      crossIssueCapReached,
+      crossIssueCapContinuationCount: executionRetryAttemptCount(run, CROSS_ISSUE_CAP_REACHED_CODE),
       // A reason only a person can resolve (credential, permission, policy, budget) is never continued: the same
       // rule as the environment-blocker lane, read from the Runner's own list.
       toolCallLimitBlockerNeedsPerson: typeof (result.blocker as { reasonCode?: unknown } | null | undefined)?.reasonCode === "string"
@@ -2226,7 +2234,7 @@ export async function finalizeNativeRun(input: {
         && result.reportedWorkDisposition === "blocked",
       // The earlier lookup covers successful blocked reports. A cap can also
       // end in a plain reply, yield or failure with older chat context.
-      hasQueuedChatRequest: queuedChatRequest || (capSequence !== null &&
+      hasQueuedChatRequest: queuedChatRequest || ((capSequence !== null || crossIssueCapReached) &&
         !(terminalState === "succeeded" && result.reportedWorkDisposition === "blocked") &&
         await hasQueuedChatRequest(input.db, childCompletionRecipient)),
       failureRetryCount: executionFailureRetryCount(run),
@@ -2282,7 +2290,7 @@ export async function finalizeNativeRun(input: {
     }
     // A later comment can make a pending question historical for governance,
     // but its answer still needs the review wait, even at cap exhaustion.
-    const capDecision = (reason: string | null) => reason === NATIVE_TOOL_CALL_LIMIT_CODE || reason === NATIVE_TOOL_CALL_LIMIT_EXHAUSTED_CODE;
+    const capDecision = (reason: string | null) => isRunLimitDecisionCode(reason);
     const capReport = capDecision(proposedDecision.reasonCode);
     const providerReply = (proposedDecision.statusAction === "done" || (capReport && result.reportedWorkDisposition === "done"))
       && reportsOnlyProviderMessage(result);

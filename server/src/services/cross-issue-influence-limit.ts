@@ -313,6 +313,24 @@ export async function observeCrossIssueInfluence(
   });
 }
 
+/**
+ * Whether the server refused this run a write for the cap. When such a run
+ * ends with its task unfinished, Paperclip continues the task in a new run,
+ * which starts with a new count (native-tool-call-limit.ts).
+ */
+export async function runReachedCrossIssueInfluenceCap(db: Db, input: { companyId: string; runId: string }) {
+  const [refused] = await db
+    .select({ id: activityLog.id })
+    .from(activityLog)
+    .where(and(
+      eq(activityLog.companyId, input.companyId),
+      eq(activityLog.runId, input.runId),
+      eq(activityLog.action, CROSS_ISSUE_INFLUENCE_REJECTED_ACTIVITY),
+    ))
+    .limit(1);
+  return Boolean(refused);
+}
+
 export function crossIssueInfluenceLimitError(
   decision: CrossIssueInfluenceDecision,
   context: { actorLabel?: string | null; assigneeLabel?: string | null; issueIdentifier?: string | null } = {},
