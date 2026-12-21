@@ -6,6 +6,10 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
   executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { subscribeDatabaseWork } from "@paperclipai/db/work-signals";
+import { runningProcesses } from "../adapters/index.js";
+import { environmentService } from "../services/environments.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { agentRoutes } from "../routes/agents.js";
@@ -198,6 +202,97 @@ const support = await getEmbeddedPostgresTestSupport();
     await heartbeat!.drainActiveRunExecutions();
     await recoveryService(db, { enqueueWakeup: heartbeat!.wakeup }).reconcileActiveRecoveryActions({ companyId });
     expect(await counts()).toEqual([1, 1, 0, 0]);
+    expect(errors).toEqual([]);
+  }, 60_000);
+
+  it.each(["timed_out", "cancelled"])("keeps the delay after a %s stall turn, even on cleanup and agent recovery", async outcome => {
+    const f = await baseFixture();
+    const { companyId, agentId, waiterId, blockerId, actionId } = f;
+    await db.update(agents).set({ adapterConfig: { command: process.execPath, args: ["-e",
+      "require('node:net').createServer().listen(0,'127.0.0.1')"], timeoutSec: outcome === "timed_out" ? 1 : 20, graceSec: 1 } })
+      .where(eq(agents.id, agentId));
+    heartbeat = heartbeatService(db);
+    const initial = await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).reconcileActiveRecoveryActions({ companyId });
+    expect(initial.blockerStallWakes).toBe(1);
+    const [first] = await stalledWakes(companyId, waiterId);
+    const runId = first!.runId!;
+    if (outcome === "cancelled") {
+      await vi.waitFor(() => expect(runningProcesses.has(runId)).toBe(true), { timeout: 10_000 });
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.actor = { type: "board", userId: f.userId, companyIds: [companyId], isInstanceAdmin: true, source: "local_implicit" };
+        next();
+      });
+      app.use("/api", agentRoutes(db)); app.use(errorHandler);
+      await request(app).post(`/api/heartbeat-runs/${runId}/cancel`).send({}).expect(200);
+    }
+    await heartbeat.drainActiveRunExecutions();
+    expect(await stalledWakes(companyId, waiterId)).toMatchObject([{ status: outcome, runId }]);
+    await db.update(agents).set({ adapterConfig: { command: "true" } }).where(eq(agents.id, agentId));
+    const workspaceId = randomUUID(), environmentId = randomUUID(), leaseId = randomUUID();
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: waiterId,
+      mode: "isolated_workspace", strategyType: "git_worktree", name: "Waiter workspace", providerType: "cloud_sandbox" });
+    await db.update(issues).set({ executionWorkspaceId: workspaceId }).where(eq(issues.id, waiterId));
+    await db.insert(environments).values({ id: environmentId, name: `sandbox-${leaseId}`, driver: "sandbox" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId: waiterId, executionWorkspaceId: workspaceId,
+      environmentId, heartbeatRunId: runId, status: "active", leasePolicy: "ephemeral", provider: "daytona" });
+    // This second task really did miss a start. It proves that the gate was
+    // handled, rather than merely checking for silence before the pass ran.
+    const witness = randomUUID();
+    await db.insert(issues).values({ id: witness, companyId, title: "Missed", status: "blocked", assigneeAgentId: agentId, responsibleUserId: f.userId });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: witness, type: "blocks" });
+    await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", status: "skipped",
+      reason: "agent.not_invokable", payload: { issueId: witness }, finishedAt: new Date(),
+      idempotencyKey: issueBlockerStalledWakeKey({ waiterIssueId: witness, stalledIssueId: blockerId, recoveryActionId: actionId }) });
+    await startWorker();
+    expect(await stalledWakes(companyId, waiterId)).toHaveLength(1);
+    await environmentService(db).releaseLease(leaseId);
+    await db.transaction(tx => notifyAgentRecovery(tx, { companyId, agentId }));
+    await vi.waitFor(async () => expect(await stalledWakes(companyId, witness)).toHaveLength(1), { timeout: 5_000 });
+    await recovery!.stop(); await heartbeat.drainActiveRunExecutions();
+    const attempts = await db.select({ reason: agentWakeupRequests.reason, status: agentWakeupRequests.status, runId: agentWakeupRequests.runId })
+      .from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+        eq(agentWakeupRequests.idempotencyKey, first!.idempotencyKey!)));
+    expect(attempts).toEqual([{ reason: "issue_blocker_stalled", status: outcome, runId }]);
+    expect(errors).toEqual([]);
+  }, 60_000);
+
+  it("does not send lease metadata updates to recovery", async () => {
+    const { companyId, waiterId, agentId } = await baseFixture();
+    const environmentId = randomUUID(), leaseId = randomUUID(), runId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId: waiterId, status: "running", invocationSource: "assignment" });
+    await db.insert(environments).values({ id: environmentId, name: `metadata-${leaseId}`, driver: "sandbox" });
+    await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId: waiterId,
+      environmentId, heartbeatRunId: runId, status: "active", leasePolicy: "ephemeral", provider: "daytona" });
+    const notified: string[] = [];
+    const stop = [DELIVERY_QUEUES.activeRecoveryActions, DELIVERY_QUEUES.queuedRunDispatch].map(queue =>
+      subscribeDatabaseWork(db, queue, event => { if (event === "settled") notified.push(queue); }));
+    try {
+      await environmentService(db).updateLeaseMetadata(leaseId, { remoteCwd: "/workspace" });
+      expect(notified).toContain(DELIVERY_QUEUES.queuedRunDispatch);
+      expect(notified).not.toContain(DELIVERY_QUEUES.activeRecoveryActions);
+    } finally { for (const unsubscribe of stop) unsubscribe(); }
+  });
+
+  it("does not sweep unrelated waiters when one agent becomes eligible", async () => {
+    const { coordinator: work } = await startWorker();
+    const { companyId, agentId, waiterId, blockerId, userId } = await baseFixture();
+    const other = randomUUID(), unrelated = randomUUID();
+    await db.insert(agents).values({ id: other, companyId, name: "Other agent", status: "paused", role: "engineer",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.insert(issues).values({ id: unrelated, companyId, title: "Other task", status: "blocked", assigneeAgentId: other, responsibleUserId: userId });
+    await db.insert(issueRelations).values({ companyId, issueId: blockerId, relatedIssueId: unrelated, type: "blocks" });
+    await db.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+    await db.transaction(tx => notifyCompanyRecovery(tx, companyId));
+    await expectDeadline(work, 10);
+    await db.transaction(async tx => {
+      await notifyAgentRecovery(tx, { companyId, agentId });
+      await tx.update(agents).set({ status: "idle" }).where(eq(agents.companyId, companyId));
+    });
+    await vi.waitFor(async () => expect(await stalledWakes(companyId, waiterId)).toHaveLength(1), { timeout: 5_000 });
+    await recovery!.stop();
+    expect(await stalledWakes(companyId, unrelated)).toEqual([]);
     expect(errors).toEqual([]);
   }, 60_000);
 
