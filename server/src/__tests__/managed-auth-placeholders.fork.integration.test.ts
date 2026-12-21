@@ -98,7 +98,7 @@ describe.skipIf(!support.supported)("a managed AI session across releases that b
         // and hashed every supplied key. Run that step once for those references,
         // then give the unchanged category builder the already-normalized input.
         const reference = writer !== "current";
-        const runtimeConfig = reference ? managedAiSessionFingerprintConfig(configForTurn, managed.home) : configForTurn;
+        const runtimeConfig: Record<string, unknown> = reference ? managedAiSessionFingerprintConfig(configForTurn, managed.home) : configForTurn;
         if (writer === "expanded") {
           // The expanded list-free writer omitted even an empty hint list.
           const { models: _models, ...routing } = runtimeConfig.managedAiRouting as Record<string, unknown>;
