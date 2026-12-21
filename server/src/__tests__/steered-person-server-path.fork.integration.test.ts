@@ -24,6 +24,9 @@ const STEER_MARKER = "ready (steered in)";
 const terminal = ["succeeded", "failed", "cancelled", "timed_out"];
 
 let server: ChildProcess | null = null;
+/** Settles when the server process exits, recorded at spawn so an exit before teardown is not missed. */
+let serverExited: Promise<void> = Promise.resolve();
+let serverHasExited = false;
 let work = "";
 let base = "";
 
@@ -139,6 +142,8 @@ describe("a person whose own accepted comment joined a conversation continues it
     const logFile = openSync(path.join(work, "server.log"), "a");
     server = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
       { cwd: repoRoot, detached: true, stdio: ["ignore", logFile, logFile], env });
+    const started = server;
+    serverExited = new Promise(resolve => started.once("exit", () => { serverHasExited = true; resolve(); }));
     await until("the server's health route", async () => (await fetch(`${base}/api/health`)).ok, 300_000);
 
     await sam.req("POST", "/api/auth/sign-up/email", { name: "Sam Example", email: "sam@example.test", password: "sam-made-up-password" });
@@ -168,13 +173,26 @@ describe("a person whose own accepted comment joined a conversation continues it
   }, 600_000);
 
   afterAll(async () => {
-    if (server?.pid) {
-      const exited = new Promise(resolve => server!.once("exit", resolve));
-      try { process.kill(-server.pid, "SIGTERM"); } catch { /* already gone */ }
-      await exited;
+    const signal = (name: NodeJS.Signals) => { try { process.kill(-server!.pid!, name); } catch { /* the group is gone */ } };
+    /** Whether the server exited within `ms`: the recorded exit, or the bound. */
+    const exitedWithin = (ms: number) => new Promise<boolean>(resolve => {
+      const bound = setTimeout(() => resolve(serverHasExited), ms);
+      void serverExited.then(() => { clearTimeout(bound); resolve(true); });
+    });
+    try {
+      if (server?.pid && !serverHasExited) {
+        signal("SIGTERM");
+        if (!await exitedWithin(60_000)) {
+          signal("SIGKILL");
+          await exitedWithin(30_000);
+        }
+      }
+    } finally {
+      // The runner leaves some of its directories read-only; make them writable so the whole folder can go.
+      if (work) {
+        try { execFileSync("chmod", ["-R", "u+rwX", work]); } finally { rmSync(work, { recursive: true, force: true }); }
+      }
     }
-    // The runner leaves some of its directories read-only; make them writable so the whole folder can go.
-    if (work) { execFileSync("chmod", ["-R", "u+rwX", work]); rmSync(work, { recursive: true, force: true }); }
   }, 120_000);
 
   const runsOf = async (taskId: string) => (await sam.req<Array<{ runId: string; status: string }>>("GET", `/api/issues/${taskId}/runs`));
