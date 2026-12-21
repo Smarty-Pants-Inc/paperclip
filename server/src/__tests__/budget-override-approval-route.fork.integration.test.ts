@@ -118,56 +118,38 @@ describe("budget override approvals through the generic approval routes", () => 
     }>).filter((item) => item.sourceId === sourceId);
   }
 
-  it("approving a budget-override approval raises the limit and settles the incident, or is refused and points to the resolve route", async () => {
+  it("approving a budget-override approval through the generic route is refused and points to the resolve route", async () => {
     const f = await hardStopFixture();
     const response = await f.app
       .post(`/api/approvals/${f.approval.id}/approve`)
       .send({ decisionNote: "Raise the limit" });
     const state = await approvalState(f.approval.id, f.incident.id, f.policy.id);
 
-    if (response.status === 200) {
-      expect.soft(state.incident?.status, "the incident is resolved").toBe("resolved");
-      expect.soft(state.approval?.status, "the approval is approved").toBe("approved");
-      expect.soft(state.policy?.amount, "the limit is raised above observed spend").toBeGreaterThan(OBSERVED_CENTS);
-      expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history reports the raise").toEqual([
-        expect.objectContaining({ action: { outcome: "limit_raised", detail: null } }),
-      ]);
-    } else {
-      expect(response.status, JSON.stringify(response.body)).toBe(409);
-      expect(String(response.body.error ?? ""), "the refusal names the budget incident resolve route").toMatch(
-        new RegExp(`/companies/${f.companyId}/budget-incidents/${f.incident.id}/resolve`),
-      );
-      expect.soft(state.incident?.status, "the incident stays open").toBe("open");
-      expect.soft(state.approval?.status, "the approval stays pending").toBe("pending");
-      expect.soft(state.policy?.amount, "the limit stays unchanged").toBe(LIMIT_CENTS);
-      expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history does not claim the limit was raised").toEqual([]);
-    }
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(String(response.body.error ?? ""), "the refusal names the budget incident resolve route").toMatch(
+      new RegExp(`/companies/${f.companyId}/budget-incidents/${f.incident.id}/resolve`),
+    );
+    expect.soft(state.incident?.status, "the incident stays open").toBe("open");
+    expect.soft(state.approval?.status, "the approval stays pending").toBe("pending");
+    expect.soft(state.policy?.amount, "the limit stays unchanged").toBe(LIMIT_CENTS);
+    expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history does not claim the limit was raised").toEqual([]);
   });
 
-  it("rejecting a budget-override approval dismisses the incident and keeps it paused, or is refused and points to the resolve route", async () => {
+  it("rejecting a budget-override approval through the generic route is refused and points to the resolve route", async () => {
     const f = await hardStopFixture();
     const response = await f.app
       .post(`/api/approvals/${f.approval.id}/reject`)
       .send({ decisionNote: "Keep paused" });
     const state = await approvalState(f.approval.id, f.incident.id, f.policy.id);
 
-    if (response.status === 200) {
-      expect.soft(state.incident?.status, "the incident is dismissed").toBe("dismissed");
-      expect.soft(state.approval?.status, "the approval is rejected").toBe("rejected");
-      expect.soft(state.policy?.amount, "the limit stays unchanged").toBe(LIMIT_CENTS);
-      expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history reports kept paused").toEqual([
-        expect.objectContaining({ action: { outcome: "kept_paused", detail: null } }),
-      ]);
-    } else {
-      expect(response.status, JSON.stringify(response.body)).toBe(409);
-      expect(String(response.body.error ?? ""), "the refusal names the budget incident resolve route").toMatch(
-        new RegExp(`/companies/${f.companyId}/budget-incidents/${f.incident.id}/resolve`),
-      );
-      expect.soft(state.incident?.status, "the incident stays open").toBe("open");
-      expect.soft(state.approval?.status, "the approval stays pending").toBe("pending");
-      expect.soft(state.policy?.amount, "the limit stays unchanged").toBe(LIMIT_CENTS);
-      expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history does not claim it was kept paused").toEqual([]);
-    }
+    expect(response.status, JSON.stringify(response.body)).toBe(409);
+    expect(String(response.body.error ?? ""), "the refusal names the budget incident resolve route").toMatch(
+      new RegExp(`/companies/${f.companyId}/budget-incidents/${f.incident.id}/resolve`),
+    );
+    expect.soft(state.incident?.status, "the incident stays open").toBe("open");
+    expect.soft(state.approval?.status, "the approval stays pending").toBe("pending");
+    expect.soft(state.policy?.amount, "the limit stays unchanged").toBe(LIMIT_CENTS);
+    expect.soft(await historyFor(f.app, f.companyId, f.approval.id), "history does not claim it was kept paused").toEqual([]);
   });
 
   it("control: the resolve route still raises the limit and settles the incident", async () => {
