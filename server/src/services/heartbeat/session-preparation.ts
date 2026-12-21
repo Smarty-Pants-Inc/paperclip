@@ -1,7 +1,7 @@
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isNativeSessionId } from "../native-runtime/index.js";
-import { and, desc, eq } from "drizzle-orm";
-import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
+import { and, asc, desc, eq } from "drizzle-orm";
+import { agentConfigRevisions, heartbeatRuns, projectWorkspaces, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import { addUnavailableConnectionNotice, connectionInstructionsWithUnavailableNotice, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission } from "../connection-instructions.js";
 import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, previousConnectionSelection } from "./connection-availability.fork.js";
@@ -45,10 +45,10 @@ export interface HeartbeatSessionPreparationInput {
   agent: typeof agents.$inferSelect;
   task: {
     context: Record<string, unknown>;
-    issueRef: Pick<typeof issues.$inferSelect, "id"> | null;
+    issueRef: (Pick<typeof issues.$inferSelect, "id"> & { projectId?: string | null }) | null;
     issueContext: Pick<typeof issues.$inferSelect, "updatedAt"> | null;
-    taskProjectContext: Pick<typeof projects.$inferSelect, "env"> | null;
-    workspaceProjectContext: Pick<typeof projects.$inferSelect, "updatedAt"> | null;
+    taskProjectContext: (Pick<typeof projects.$inferSelect, "env"> & { id?: string }) | null;
+    workspaceProjectContext: (Pick<typeof projects.$inferSelect, "updatedAt"> & { id?: string }) | null;
     wakeCommentId: string | null;
     acceptedPlanContinuationWake: boolean;
     acceptedPlanWakeRoutingDecision: unknown;
@@ -121,6 +121,15 @@ async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRun
     if (key && to && from && from !== to) changes.push({ key, from, to });
   }
   return changes.length > 0 ? changes : null;
+}
+
+/** Fork: the project's primary workspace id, the value migration 0553 folds the removed policy field into. */
+async function readProjectPrimaryWorkspaceId(db: Db, companyId: string, projectId: string | null): Promise<string | null> {
+  if (!projectId) return null;
+  const [workspace] = await db.select({ id: projectWorkspaces.id }).from(projectWorkspaces)
+    .where(and(eq(projectWorkspaces.companyId, companyId), eq(projectWorkspaces.projectId, projectId), eq(projectWorkspaces.isPrimary, true)))
+    .orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)).limit(1);
+  return readNonEmptyString(workspace?.id);
 }
 
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
@@ -292,6 +301,29 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (skillVersionChanges) {
     const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
+  }
+  // Fork: a session saved while its project workspace policy still hashed defaultProjectWorkspaceId
+  // (0553 folded it into is_primary and removed the key). Only when the stored fingerprint differs,
+  // compare the same inputs with the project's primary workspace id as that field. The primary
+  // fingerprint is still built and saved as today, so the next run matches directly.
+  const projectPolicyProjectId = workspaceProjectContext?.id ?? taskProjectContext?.id ?? issueRef?.projectId ?? null;
+  const projectPrimaryWorkspaceId = storedFingerprintDiffers && projectExecutionWorkspacePolicy && projectPolicyProjectId
+    ? await readProjectPrimaryWorkspaceId(db, agent.companyId, projectPolicyProjectId)
+    : null;
+  if (projectPrimaryWorkspaceId && projectExecutionWorkspacePolicy) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => {
+      const workspaceConfig = parseObjectValue(candidate.workspaceConfig);
+      return {
+        ...candidate,
+        workspaceConfig: {
+          ...workspaceConfig,
+          projectPolicy: {
+            ...parseObjectValue(workspaceConfig.projectPolicy),
+            defaultProjectWorkspaceId: projectPrimaryWorkspaceId,
+          },
+        },
+      };
+    }));
   }
   // A Pi session saved while its Runner lifecycle keys were still hashed in the environment
   // category: the same inputs with those keys put back (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).
