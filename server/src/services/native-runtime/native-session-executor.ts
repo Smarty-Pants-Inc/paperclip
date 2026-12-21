@@ -4378,6 +4378,40 @@ function runnerdAuthorityLifecycle(
   }
 }
 
+// Fork: a verified backup whose suspended Runner state names a terminal predecessor of the
+// same session scope is the authority a re-prepared run's new epoch starts from. Only the
+// predecessor's run, lease, turn and item identity differ; session and Runner identity, the
+// backup manifest and the terminal run row in this scope all still have to match.
+async function verifiedBackupNamesSuspendedPriorRun(input: {
+  db: Db;
+  backupRoot: string;
+  identity: RunnerdDurableIdentity;
+  execution: NativeExecutionInput;
+}): Promise<boolean> {
+  try {
+    const state = record(JSON.parse(readBoundedNativeFile(resolve(input.backupRoot, "runner", "runner-state.json"),
+      NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+    if (state.schema !== RUNNERD_STATE_SCHEMA || state.lifecycle !== "suspended"
+      || state.normalizedSessionId !== input.identity.normalizedSessionId
+      || state.runnerInstanceId !== input.identity.runnerInstanceId
+      || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return false;
+    const [prior] = await input.db.select({ status: heartbeatRuns.status, runnerProfileJson: heartbeatRuns.runnerProfileJson })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, state.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+        eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
+        eq(heartbeatRuns.runnerInstanceId, input.identity.runnerInstanceId))).limit(1);
+    if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return false;
+    const persisted = record(prior.runnerProfileJson).nativeExecutionInput;
+    if (persisted === undefined) return false;
+    const priorExecution = parseNativeExecutionInput(persisted);
+    return priorExecution.binding.runId === state.runId
+      && nativeSessionKey(priorExecution) === state.normalizedSessionId
+      && nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution);
+  } catch { return false; }
+}
+
 async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   db: Db;
   root: string;
@@ -4399,6 +4433,9 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     backup.root,
     input.identity,
   );
+  // Fork: accept the intact predecessor save as suspended authority for this new authority epoch.
+  if (backupLifecycle === "indeterminate"
+    && await verifiedBackupNamesSuspendedPriorRun({ db: input.db, backupRoot: backup.root, identity: input.identity, execution: input.execution })) return "suspended";
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
