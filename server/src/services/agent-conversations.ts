@@ -924,6 +924,10 @@ export function conversationNativeDecision(input: {
     input.terminalState !== "succeeded" ||
     input.workspaceFinalizeStatus !== "succeeded" ||
     input.hasGovernanceGate ||
+    // Fork: finishing the chat must not preserve the export block. The
+    // committer rechecks the monitor and its restoration proof under lock.
+    (input.priorStatus === "blocked" && input.decision.reasonCode === "scheduled_monitor_preserved" &&
+      input.decision.statusAction !== "preserve") ||
     input.decision.statusAction === "blocked" ||
     input.decision.effects.some(
       (effect) =>
