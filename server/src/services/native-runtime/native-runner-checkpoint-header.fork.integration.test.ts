@@ -632,7 +632,7 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       expect(baselineHeaderBytes).toBeGreaterThan(250_000);
       expect(baselineHeaderBytes).toBeLessThan(330_000);
       expect(baselineCompleted).toBeGreaterThan(250_000);
-      expect(baseline.records.has("run-attach-template")).toBe(true);
+      expect(baseline!.records.has("run-attach-template")).toBe(true);
       currentHeaderJson = baselineHeaderJson;
       previousHeaderJson = baselineHeaderJson;
 
