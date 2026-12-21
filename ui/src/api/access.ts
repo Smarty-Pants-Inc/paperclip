@@ -22,10 +22,12 @@ type InviteSummary = {
   invitedByUserName?: string | null;
   joinRequestStatus?: JoinRequest["status"] | null;
   joinRequestType?: JoinRequest["requestType"] | null;
+  /** The agent that accepting makes this person's primary agent, when the invite names one. */
+  primaryAgent?: { id: string; name: string } | null;
 };
 
 type AcceptInviteInput =
-  | { requestType: "human" }
+  | { requestType: "human"; confirmPrimaryAgentId?: string | null }
   | {
     requestType: "agent";
     agentName: string;

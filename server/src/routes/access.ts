@@ -114,6 +114,7 @@ import {
   assertInviteMayNamePrimaryAgent,
   bindInvitedPrimaryAgent,
   invitePrimaryAgent,
+  invitePrimaryAgentDisclosure,
   invitePrimaryAgentMessage,
 } from "../services/invite-primary-agent.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
@@ -3665,6 +3666,8 @@ export function accessRoutes(
       invitedByUserName: inviterName,
       joinRequestStatus: inviteJoinRequest?.status ?? null,
       joinRequestType: inviteJoinRequest?.requestType ?? null,
+      // Told before acceptance: the agent that accepting makes this person's primary agent.
+      primaryAgent: await invitePrimaryAgentDisclosure(db, invite),
     });
   });
 
@@ -3946,6 +3949,18 @@ export function accessRoutes(
         actorHasActiveUserMembership(req, companyId)
       ) {
         throw conflict("You already belong to this company");
+      }
+      // An invite that names the person's primary agent is accepted only with that agent confirmed, so the person was
+      // told before anything is written. A missing or different confirmation changes nothing.
+      if (requestType === "human" && invitePrimaryAgent(invite)) {
+        const confirmed = (req.body.confirmPrimaryAgentId as string | null | undefined) ?? null;
+        if (confirmed?.toLowerCase() !== invite.primaryAgentId?.toLowerCase()) {
+          const primaryAgent = await invitePrimaryAgentDisclosure(db, invite);
+          throw conflict(
+            `Accepting this invite makes ${primaryAgent?.name ?? "the named agent"} your primary agent. Confirm it to accept.`,
+            { code: "primary_agent_confirmation_required", primaryAgent },
+          );
+        }
       }
       if (requestType === "agent" && !req.body.agentName) {
         if (

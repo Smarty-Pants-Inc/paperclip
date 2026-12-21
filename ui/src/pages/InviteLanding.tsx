@@ -307,6 +307,9 @@ export function InviteLandingPage() {
   const requestedHumanRole = formatHumanRole(invite?.humanRole);
   const inviteJoinRequestStatus = invite?.joinRequestStatus ?? null;
   const inviteJoinRequestType = invite?.joinRequestType ?? null;
+  // Fork: an invite may name the agent that accepting makes this person's primary agent. The page says so before the
+  // person accepts, never accepts it on its own, and sends the agent it showed as the person's confirmation.
+  const namedPrimaryAgent = invite?.primaryAgent ?? null;
   const canCompleteAcceptedHumanInvite =
     inviteJoinRequestType === "human" &&
     (inviteJoinRequestStatus === "pending_approval" || inviteJoinRequestStatus === "approved");
@@ -327,6 +330,7 @@ export function InviteLandingPage() {
     (!inviteJoinRequestStatus || canCompleteAcceptedHumanInvite) &&
     !isCheckingExistingMembership &&
     !isCurrentMember &&
+    !namedPrimaryAgent &&
     !result &&
     error === null;
   const sessionLabel =
@@ -349,7 +353,10 @@ export function InviteLandingPage() {
         throw new Error("This account already belongs to the organization.");
       }
       if (invite.inviteType === "bootstrap_ceo" || invite.allowedJoinTypes !== "agent") {
-        return accessApi.acceptInvite(token, { requestType: "human" });
+        return accessApi.acceptInvite(token, {
+          requestType: "human",
+          ...(namedPrimaryAgent ? { confirmPrimaryAgentId: namedPrimaryAgent.id } : {}),
+        });
       }
       if (!selectedAdapterType) throw new Error("No adapters are available for this invite.");
       return accessApi.acceptInvite(token, {
@@ -610,6 +617,16 @@ export function InviteLandingPage() {
               </div>
             </div>
 
+            {namedPrimaryAgent ? (
+              <div className={uiStyle("border border-zinc-800 p-4", "border border-border p-4")} data-testid="invite-primary-agent">
+                <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-zinc-500", "text-muted-foreground")}`}>Your main agent</div>
+                <p className={uiStyle("mt-2 text-sm leading-6 text-zinc-100", "mt-2 text-sm leading-6 text-foreground")}>
+                  When you accept, {namedPrimaryAgent.name} becomes your main agent in {companyDisplayName}, and you follow it.
+                  After that, only an instance admin can change it.
+                </p>
+              </div>
+            ) : null}
+
             {inviteMessage ? (
               <div className={uiStyle("border border-amber-500/40 bg-amber-500/10 p-4", "border border-warning/30 bg-warning-surface p-4")}>
                 <div className={`text-xs uppercase tracking-(--tracking-caps) ${uiStyle("text-amber-200/80", "text-warning")}`}>Message from inviter</div>
@@ -844,7 +861,7 @@ export function InviteLandingPage() {
                       ? `This account already belongs to ${companyDisplayName}.`
                       : `This will ${
                           invite.inviteType === "bootstrap_ceo" ? "finish setting up Paperclip" : `grant or complete your access to ${companyDisplayName}`
-                        }.`}
+                        }${namedPrimaryAgent ? ` and make ${namedPrimaryAgent.name} your main agent there` : ""}.`}
                   </p>
                 </div>
                 {error ? <p className={uiStyle("text-xs text-red-400", "text-xs text-destructive")}>{error}</p> : null}

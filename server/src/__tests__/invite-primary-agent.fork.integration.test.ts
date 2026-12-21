@@ -68,8 +68,12 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     (await db.insert(agents).values({ companyId, name, adapterType: "process", createdByUserId: ADMIN, ...extra }).returning())[0]!;
   const invite = (identity: Express.Request["actor"], companyId: string, body: Record<string, unknown>) =>
     request(app(identity)).post(`/api/companies/${companyId}/invites`).send({ allowedJoinTypes: "human", humanRole: "operator", ...body });
-  const accept = (userId: string, token: string) =>
-    request(app(newcomer(userId))).post(`/api/invites/${token}/accept`).send({ requestType: "human" });
+  /** The person accepts, confirming the agent the invite page showed them (as the page does), when there is one. */
+  const accept = (userId: string, token: string, confirmPrimaryAgentId?: string) =>
+    request(app(newcomer(userId))).post(`/api/invites/${token}/accept`)
+      .send({ requestType: "human", ...(confirmPrimaryAgentId ? { confirmPrimaryAgentId } : {}) });
+  /** The invite page's own read, as the token holder sees it before accepting. */
+  const summary = (userId: string, token: string) => request(app(newcomer(userId))).get(`/api/invites/${token}`);
   const me = async (userId: string, companyId: string) =>
     (await request(app(signedIn(userId, [companyId]))).get(`/api/companies/${companyId}/primary-agent/me`)).body as
       { primaryAgentId: string | null; initialized: boolean };
@@ -92,7 +96,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const made = await invite(admin(c), c, { primaryAgentId: named.id });
     expect(made.status, shown(made)).toBe(201);
 
-    const accepted = await accept(ada, made.body.token);
+    const accepted = await accept(ada, made.body.token, named.id);
     expect(accepted.status, shown(accepted)).toBe(202);
     expect(await member(c, ada)).toBe("active");
     // The person sees it as their own, as after their own hire: nobody else took a step.
@@ -107,6 +111,35 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const [created] = await activity(c, "invite.created");
     expect(created!.details).toMatchObject({ namesPrimaryAgent: true });
     expect(JSON.stringify(created)).not.toContain(named.id);
+  });
+
+  it("tells the person which agent before they accept, and accepts only with that agent confirmed", async () => {
+    const c = await company(["owner-o"]);
+    const [ivy, jon] = [await newPerson("ivy"), await newPerson("jon")];
+    const named = await hire(c, "Ivy's assistant");
+    const made = await invite(admin(c), c, { primaryAgentId: named.id });
+    expect(made.status, shown(made)).toBe(201);
+    // The invite page's read names the agent; a plain invite names none.
+    const told = await summary(ivy, made.body.token);
+    expect(told.status, shown(told)).toBe(200);
+    expect(told.body.primaryAgent).toEqual({ id: named.id, name: "Ivy's assistant" });
+    const plain = await invite(signedIn("owner-o", [c]), c, {});
+    expect((await summary(jon, plain.body.token)).body.primaryAgent).toBeNull();
+    // Without the confirmation, or with another agent, nothing is written: no membership, no binding, the invite stays open.
+    for (const confirm of [undefined, randomUUID()]) {
+      const refused = await accept(ivy, made.body.token, confirm);
+      expect(refused.status, shown(refused)).toBe(409);
+      expect(refused.body.details).toMatchObject({ code: "primary_agent_confirmation_required", primaryAgent: { id: named.id, name: "Ivy's assistant" } });
+    }
+    expect(await member(c, ivy)).toBeNull();
+    expect((await db.select().from(invites).where(eq(invites.id, made.body.id)))[0]!.acceptedAt).toBeNull();
+    // Confirmed, it binds; a plain invite needs no confirmation.
+    const accepted = await accept(ivy, made.body.token, named.id);
+    expect(accepted.status, shown(accepted)).toBe(202);
+    expect(await me(ivy, c)).toMatchObject({ primaryAgentId: named.id, initialized: true });
+    const joined = await accept(jon, plain.body.token);
+    expect(joined.status, shown(joined)).toBe(202);
+    expect(joined.body.primaryAgent).toBeUndefined();
   });
 
   it("refuses an invite naming an agent of another company, and creates no invite", async () => {
@@ -205,6 +238,16 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     // The plugin's invite holds nothing either: an instance admin may still name that agent.
     const byAdmin = await invite(admin(c), c, { primaryAgentId: named.id });
     expect(byAdmin.status, shown(byAdmin)).toBe(201);
+    // A plugin that reads the company's invites is not told which agent an invite names, or who named it.
+    const reader = buildHostServices(db, `plugin-${randomUUID().slice(0, 8)}`, "invite-binds-read", createPluginEventBus());
+    try {
+      const listed = await reader.access.listInvites({ companyId: c } as never) as unknown as { invites: Array<Record<string, unknown>> };
+      const record = listed.invites.find(row => row.id === byAdmin.body.id);
+      expect(record, "the admin's invite is listed").toBeTruthy();
+      expect(Object.keys(record!).filter(key => key.startsWith("primaryAgent"))).toEqual([]);
+      // (The plugin's own invite still carries what the plugin itself wrote into its defaults; nothing reads it.)
+      expect(JSON.stringify(record).includes(named.id), "the admin's invite names no agent to a plugin").toBe(false);
+    } finally { reader.dispose(); }
   });
 
   it("binds nothing when the person who named the agent is no longer an instance admin when the invite is accepted", async () => {
@@ -219,7 +262,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     // The other instance admin takes the role away before Hal accepts.
     const demoted = await request(app(admin(c))).post(`/api/admin/users/${second}/demote-instance-admin`).send({});
     expect(demoted.status, shown(demoted)).toBe(200);
-    const accepted = await accept(hal, made.body.token);
+    const accepted = await accept(hal, made.body.token, named.id);
     expect(accepted.status, shown(accepted)).toBe(202);
     expect(accepted.body.primaryAgent).toMatchObject({ bound: false, code: "primary_agent_namer_not_admin" });
     expect(await me(hal, c)).toMatchObject({ primaryAgentId: null });
@@ -236,7 +279,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const forCal = await hire(c, "A new assistant for Cal");
     const made = await invite(admin(c), c, { primaryAgentId: forCal.id });
     expect(made.status, shown(made)).toBe(201);
-    const accepted = await accept(cal, made.body.token);
+    const accepted = await accept(cal, made.body.token, forCal.id);
     expect(accepted.status, shown(accepted)).toBe(202);
     expect(accepted.body.primaryAgent).toMatchObject({ bound: false, agentId: null, code: "person_has_primary_agent" });
     expect(await member(c, cal)).toBe("active");
@@ -258,12 +301,12 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const set = await request(app(admin(c))).put(`/api/companies/${c}/primary-agents/owner-o`).send({ primaryAgentId: forDee.id });
     expect(set.status, shown(set)).toBe(200);
     await db.update(agents).set({ status: "terminated" }).where(eq(agents.id, forEve.id));
-    const deeAccepted = await accept(dee, toDee.body.token);
+    const deeAccepted = await accept(dee, toDee.body.token, forDee.id);
     expect(deeAccepted.status, shown(deeAccepted)).toBe(202);
     expect(deeAccepted.body.primaryAgent).toMatchObject({ bound: false, code: "primary_agent_taken" });
     expect(await me(dee, c)).toMatchObject({ primaryAgentId: null, initialized: false });
     expect(await me("owner-o", c)).toMatchObject({ primaryAgentId: forDee.id });
-    const eveAccepted = await accept(eve, toEve.body.token);
+    const eveAccepted = await accept(eve, toEve.body.token, forEve.id);
     expect(eveAccepted.body.primaryAgent).toMatchObject({ bound: false, code: "primary_agent_unavailable" });
     expect(await me(eve, c)).toMatchObject({ primaryAgentId: null });
     expect(await member(c, dee)).toBe("active");

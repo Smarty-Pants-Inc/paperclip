@@ -55,6 +55,20 @@ export function invitePrimaryAgent(invite: {
   return { agentId: invite.primaryAgentId, namedByUserId: invite.primaryAgentNamedByUserId };
 }
 
+/**
+ * What the invited person is told before they accept: the agent that accepting makes their primary agent, by id and
+ * name. Only the invite's token holder reads it (the invite summary and the accept refusal). Null when the invite names none.
+ */
+export async function invitePrimaryAgentDisclosure(db: Db, invite: {
+  companyId: string | null; allowedJoinTypes: string; primaryAgentId: string | null; primaryAgentNamedByUserId: string | null;
+}): Promise<{ id: string; name: string } | null> {
+  const named = invitePrimaryAgent(invite);
+  if (!named || !invite.companyId) return null;
+  const [agent] = await db.select({ id: agents.id, name: agents.name }).from(agents)
+    .where(and(eq(agents.companyId, invite.companyId), eq(agents.id, named.agentId))).limit(1);
+  return agent ?? null;
+}
+
 /** An instance admin now, read from this server's own records (the local board counts as one). */
 async function isInstanceAdminNow(db: Db, userId: string | null): Promise<boolean> {
   if (!userId) return false;

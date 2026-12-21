@@ -5,7 +5,7 @@ import { test, expect, type Browser, type BrowserContext, type Page } from "@pla
 // A person's agent becomes their primary agent at their first sign-in, with no one else's click.
 // Two made-up people on a throwaway authenticated server: Ann signs up first and claims the instance (so she is its
 // instance admin), makes a TEST company, hires "Bea's assistant" and invites Bea with an invite that names it. Bea opens
-// the invite link, creates her account on the invite page, and lands in the company with that agent as her own.
+// the invite link, is told which agent becomes hers, creates her account, accepts, and lands with that agent as her own.
 // Each person's browser is filmed.
 
 const VIDEO_DIR = path.resolve("test-results/invite-binds-primary/videos");
@@ -72,13 +72,20 @@ test("a person's agent, named in their invite, is their primary agent when they 
       allowedJoinTypes: "human", humanRole: "operator", primaryAgentId: beaAgent.id,
     });
 
-    // Bea opens her invite link and creates her account on the invite page; the page accepts the invite for her.
+    // Bea opens her invite link. Before anything else, the page tells her which agent becomes her main agent.
     await b.page.goto(invite.invitePath);
     await expect(b.page.getByRole("heading", { name: "Create your account" })).toBeVisible({ timeout: 45_000 });
+    const told = b.page.getByTestId("invite-primary-agent");
+    await expect(told).toContainText("When you accept, Bea's assistant becomes your main agent");
+    // She creates her account on the invite page. The page does not accept for her: it waits for her own click.
     await b.page.getByLabel("Name").fill(bea.name);
     await b.page.getByLabel("Email").fill(bea.email);
     await b.page.getByLabel("Password").fill(bea.password);
     await b.page.getByRole("button", { name: "Create account and continue" }).click();
+    await expect(b.page.getByRole("heading", { name: "Accept organization invite" })).toBeVisible({ timeout: 45_000 });
+    await expect(told).toContainText("Bea's assistant");
+    await expect(b.page.getByText("and make Bea's assistant your main agent there")).toBeVisible();
+    await b.page.getByRole("button", { name: "Accept invite" }).click();
     await expect(b.page).not.toHaveURL(/\/invite\//, { timeout: 45_000 });
 
     // Her agent is hers: the server says so, and her sidebar shows it as her own, not as another person's.

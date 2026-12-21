@@ -33,6 +33,8 @@ export type CreateOpenClawInvitePrompt = z.infer<
 
 export const acceptInviteSchema = z.object({
   requestType: z.enum(JOIN_REQUEST_TYPES),
+  /** A human invite that names the person's primary agent is accepted only with this set to that agent's id. */
+  confirmPrimaryAgentId: z.string().uuid().optional().nullable(),
   agentName: z.string().min(1).max(120).optional(),
   adapterType: optionalAgentAdapterTypeSchema,
   capabilities: z.string().max(4000).optional().nullable(),
