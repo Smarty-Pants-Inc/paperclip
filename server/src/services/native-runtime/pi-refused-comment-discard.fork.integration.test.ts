@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { eq } from "drizzle-orm";
+import { issueRecoveryActions, type Db } from "@paperclipai/db";
 import request from "supertest";
 import { expect } from "vitest";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
@@ -16,7 +18,7 @@ describeEmbeddedPostgres("discarding refused messages on a Pi task", () => {
   realProcessIt.each([1, 2])("offers Retry only after all %i unsafe entries are gone and delivers the other message once", async count => {
     const t = await task();
     const { db, companyId, issueId, owner } = t;
-    const app = routeApp(db, { type: "board", source: "session", userId: owner, companyIds: [companyId],
+    const app = routeApp(db, { type: "board", source: "session", userId: owner, isInstanceAdmin: false, companyIds: [companyId],
       memberships: [{ companyId, membershipRole: "owner", status: "active" }] }, issueRoutes);
     const path = `/api/issues/${issueId}`;
     const value = randomUUID();
@@ -36,13 +38,26 @@ describeEmbeddedPostgres("discarding refused messages on a Pi task", () => {
     }
     const [, failed] = await t.drain();
     expect(failed).toMatchObject({ errorCode: "setup_failed", error: "provider_input_id_holds_registered_value" });
-    expect(await t.holds()).toContainEqual(expect.objectContaining({ status: "active", ownerType: "board" }));
+    const [hold] = await t.holds();
+    expect(hold).toMatchObject({ status: "active", ownerType: "board" });
+    // The normal stranded action is not a reconciliation blocker. Exercise
+    // that alternative read on the same run without changing its actual hold.
+    async function checkBlocker(canRetry: boolean) {
+      const rollback = new Error("end blocker read");
+      await expect(db.transaction(async tx => {
+        await tx.update(issueRecoveryActions).set({ cause: "legacy_execution_requires_reconciliation",
+          evidence: { runId: failed!.id } }).where(eq(issueRecoveryActions.id, hold!.id));
+        const blocker = await getExecutionBlocker(tx as unknown as Db, companyId, issueId);
+        expect(blocker?.canRetry).toBe(canRetry);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
     const good = ids[count];
     const queue = async () => (await request(app).get(`${path}/queued-comments`).expect(200)).body;
     for (const bad of ids.slice(0, count)) {
       const page = await request(app).get(path).expect(200);
       expect(page.body.interruption?.canRetry).toBe(false);
-      expect((await getExecutionBlocker(db, companyId, issueId))?.canRetry ?? false).toBe(false);
+      await checkBlocker(false);
       const { queueId, revision, entries } = await queue();
       expect(entries).toContainEqual(expect.objectContaining({ comment: expect.objectContaining({ id: bad }) }));
       await request(app).delete(`${path}/queued-comments/${bad}`).send({ queueId, revision }).expect(200);
@@ -50,8 +65,7 @@ describeEmbeddedPostgres("discarding refused messages on a Pi task", () => {
     expect((await queue()).entries).toMatchObject([{ comment: { id: good } }]);
     const page = await request(app).get(path).expect(200);
     expect.soft(page.body.interruption?.canRetry).toBe(true);
-    // A stranded task hold isn't an execution reconciliation fence.
-    expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    await checkBlocker(true);
     // Discard can retire a prior wake's origin, never a new explicit reference to a missing message.
     await expect(buildExecutionContinuation({ db, companyId, issueId, agentId: t.agentId, summary: null,
       exposeLowTrustRaw: false, context: { previousRunId: failed!.id, wakeCommentIds: [ids[0]] },
@@ -67,7 +81,8 @@ describeEmbeddedPostgres("discarding refused messages on a Pi task", () => {
     const runs = await t.drain();
     expect(runs.map(run => run.status)).toEqual(["succeeded", "failed", "succeeded"]);
     expect(runs[2]!.contextSnapshot).toMatchObject({ wakeCommentIds: [good],
-      parkedInputTaken: { runId: runs[2]!.id, commentIds: [good] } });
+      parkedInputTaken: { runId: runs[2]!.id, commentIds: [good] },
+      parkedInputOpening: { runId: runs[2]!.id, commentIds: [good] } });
     expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
   }, 90_000);
 });

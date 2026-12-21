@@ -1,6 +1,6 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
-import { refusedWakeField } from "../provider-input-redaction.js";
+import { REFUSED_COMMENT_ACTION, refusedWakeField } from "../provider-input-redaction.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -42,7 +42,7 @@ export function refusedWakeNextAction(run: Parameters<typeof refusedWakeField>[0
   const field = refusedWakeField(run);
   if (!field) return null;
   return field.startsWith("paperclipWake.comments[")
-    ? `Paperclip could not send the message because ${field} contains a secret value. Change the reference and send the message again.`
+    ? `Paperclip could not send the message because ${field} contains a secret value. ${REFUSED_COMMENT_ACTION}`
     : `The task field ${field} matches a registered secret. Change the source of the conflicting value. Editing the message alone will not help.`;
 }
 

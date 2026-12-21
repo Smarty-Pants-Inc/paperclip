@@ -165,7 +165,7 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     expect(storedDiagnostics.includes(f.secretValue)).toBe(false);
   }, 120_000);
 
-  it.each([0, 1])("identifies only the refused comment in a two-author batch, position %i", async bad => {
+  it.each([[0, false], [1, false], [1, true]] as const)("identifies only the refused comment in a two-author batch, position %i, recovery writes first: %s", async (bad, recoveryFirst) => {
     const f = await fixture();
     const other = randomUUID();
     await ctx.db.insert(authUsers).values({ id: other, name: "Second", email: `${other}@example.test`, createdAt: new Date(), updatedAt: new Date() });
@@ -184,13 +184,21 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     } finally {
       resetProcessRunAdmissionForTests();
     }
+    if (recoveryFirst) {
+      // On this task reject the first writer's warning. Only recovery can insert
+      // a warning with the hold and source run, using the same message key.
+      await ctx.db.execute(sql`alter table issue_comments add constraint require_recovery_receipt check (
+        issue_id <> ${sql.raw(`'${f.issueId}'`)} or author_type <> 'system' or presentation->>'title' <> 'Message not sent'
+        or metadata->>'sourceRunId' is not null)`);
+    }
     const hb = heartbeatService(ctx.db);
     await hb.resumeQueuedRuns();
     await expect.poll(async () => (await f.runs()).map(run => run.status), { timeout: 15_000 }).toEqual(["failed"]);
     await hb.drainActiveRunExecutions();
     const comments = await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId));
     expect(comments.filter(row => ids.includes(row.id)).map(row => row.authorUserId).sort()).toEqual([f.userId, other].sort());
-    const notices = comments.filter(row => row.clientRequestId?.startsWith("unmaskable-comment:"));
+    const notices = comments.filter(row => row.presentation?.title === "Message not sent");
+    if (recoveryFirst) expect(notices[0]?.metadata?.sourceRunId).toBe((await f.runs())[0]?.id);
     expect(notices).toMatchObject([{ clientRequestId: `unmaskable-comment:${ids[bad]}`,
       body: expect.stringContaining(FIELD_PATH.replace("comments[0]", `comments[${bad}]`)) }]);
   }, 30_000);

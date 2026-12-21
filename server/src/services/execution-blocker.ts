@@ -1,5 +1,6 @@
 import { isPreDispatchReviewWait } from "./pre-dispatch-review-wait.js";
 import { refusedWakeField } from "./provider-input-redaction.js";
+import { clearedCommentRefusals } from "./refused-comment-retry.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { preDispatchExecutionWaitRecoveryActionPredicate } from "./pre-dispatch-execution-wait.js";
 import { effectiveReconciliationHoldPredicate } from "./pre-dispatch-execution-evidence.js";
@@ -492,8 +493,9 @@ async function listExecutionOwnershipBlockers(
 async function canRetryStoppedRunIds(db: Db, companyId: string, runs: readonly BlockerRun[]): Promise<Set<string>> {
   const retryable = new Set<string>();
   const cancelledCandidates: BlockerRun[] = [];
+  const cleared = await clearedCommentRefusals(db, companyId, runs);
   for (const run of runs) {
-    if (run.errorCode === "native_session_cleanup_quarantined" || refusedWakeField(run)) continue;
+    if (run.errorCode === "native_session_cleanup_quarantined" || (refusedWakeField(run) && !cleared.has(run.id))) continue;
     if (["failed", "timed_out"].includes(run.status) || canContinueCancelledRun(run)) { retryable.add(run.id); continue; }
     if (run.status === "cancelled" && run.finishedAt && !run.processPid && !run.processGroupId && !run.processStartedAt && !run.sessionIdAfter) {
       cancelledCandidates.push(run);

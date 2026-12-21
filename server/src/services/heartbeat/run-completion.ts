@@ -2490,7 +2490,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       && outerErr instanceof RefusedWakeInput ? outerErr : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
-      ...(refusedInput ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: refusedInput.fieldPath } } : {}),
+      ...(refusedInput ? { providerInputRefusal: { code: PROVIDER_INPUT_ID_HOLDS_VALUE, fieldPath: refusedInput.fieldPath,
+        ...(refusedInput.commentId ? { commentId: refusedInput.commentId } : {}) } } : {}),
       ...(nativePromptCauseFromError(outerErr) ? { nativeTurnPromptRefusalCause: nativePromptCauseFromError(outerErr) } : {}),
       ...(nonRetryablePreflightCode === PI_MODEL_PROVIDER_REQUIRED && outerErr instanceof HttpError
         ? { modelSelection: { model: parseObject(outerErr.details).model, retryability: "requires_action" } } : {}),

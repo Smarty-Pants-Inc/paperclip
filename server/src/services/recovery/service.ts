@@ -174,6 +174,7 @@ import { issueRunColumns, originalWorkspaceWaiter, readWorkspaceWait, staleWorks
   verifiedLegacyWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
+import { refusedCommentKey, refusedWakeCommentId } from "../provider-input-redaction.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
@@ -5036,7 +5037,14 @@ export function recoveryService(
     if (shouldPostEscalationComment) {
       const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
 
-      const hasEscalationComment = await tx
+      // Run completion may have already told the author. Use that receipt, not the
+      // action id (a rebuilt action gets a new id), under the same task lock.
+      const commentId = refusedWakeCommentId(input.latestRun);
+      const receiptKey = commentId ? refusedCommentKey(commentId) : null;
+      const hasEscalationComment = receiptKey ? (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+        eq(issueComments.companyId, input.issue.companyId), eq(issueComments.issueId, input.issue.id),
+        eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, receiptKey),
+      )).limit(1)).length > 0 : await tx
         .select({
           id: issueComments.id,
           body: issueComments.body,
@@ -5085,6 +5093,7 @@ export function recoveryService(
             {},
             {
               authorType: "system",
+              ...(receiptKey ? { clientRequestId: receiptKey } : {}),
               presentation: escalationNotice.presentation,
               metadata: escalationNotice.metadata,
             },

@@ -1,5 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
@@ -207,6 +207,15 @@ export function refusedWakeField(run: { errorCode?: string | null; resultJson?: 
   return COMMENT_FIELD.test(refusal.fieldPath) || TASK_FIELD.test(refusal.fieldPath) ? refusal.fieldPath : null;
 }
 
+export function refusedWakeCommentId(run: Parameters<typeof refusedWakeField>[0]): string | null {
+  if (!refusedWakeField(run)?.startsWith("paperclipWake.comments[")) return null;
+  const id = (run?.resultJson as { providerInputRefusal?: { commentId?: unknown } })?.providerInputRefusal?.commentId;
+  return typeof id === "string" && MINTED_ID.test(id) ? id : null;
+}
+
+export const refusedCommentKey = (commentId: string) => `unmaskable-comment:${commentId}`;
+export const REFUSED_COMMENT_ACTION = "If the message is queued, discard it first. Change the reference before sending a replacement.";
+
 function refusedField(values: string[], path: string | null, commentId?: string) {
   if (path && TASK_FIELD.test(path) && !dataHoldsRegisteredValue(path, values)) return new RefusedWakeInput(null, path);
   if (path && commentId && MINTED_ID.test(commentId) && !holdsRegisteredValue(commentId, values)) {
@@ -354,6 +363,8 @@ export async function writeRefusedCommentNotice(db: Db, companyId: string, issue
   if (!commentId) return; // A task field has no offending author. Its hold explains the action.
   const publications: ActivityPublication[] = [];
   await db.transaction(async tx => {
+    // Recovery uses the same issue lock and receipt key if it gets here first.
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
     const [comment] = await tx.select({ userId: issueComments.authorUserId }).from(issueComments).where(and(
       eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId),
       eq(issueComments.authorType, "user"), sql`${issueComments.deletedAt} is null`,
@@ -374,14 +385,15 @@ async function writeUnmaskableNotice(tx: Db, input: UnmaskableAnswer | {
   companyId: string; issueId: string; reason: string; commentId: string; fieldPath: string;
 }, publications: ActivityPublication[]) {
   const comment = "commentId" in input;
-  const key = comment ? `unmaskable-comment:${input.commentId}` : `unmaskable-answer:${input.interactionId}`;
+  const key = comment ? refusedCommentKey(input.commentId) : `unmaskable-answer:${input.interactionId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
+    comment ? eq(issueComments.authorType, "system") : undefined,
   )).limit(1);
   if (existing) return;
   const { issueService } = await import("./issues.js");
   const body = comment
-    ? `Your message was not sent to the agent. The field ${input.fieldPath} contains a secret value that Paperclip cannot hide. Change the reference and send the message again.`
+    ? `Your message was not sent to the agent. The field ${input.fieldPath} contains a secret value that Paperclip cannot hide. ${REFUSED_COMMENT_ACTION}`
     : input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."

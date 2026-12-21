@@ -23,6 +23,7 @@ import { isProviderQuotaActionRequired } from "./provider-quota-reset.js";
 import { conversationOwedInputs } from "./conversation-owed-input.js";
 import { classifiedRunFailure, describeUnavailableCompanySecret } from "./recovery/stranded-notice.js";
 import { refusedWakeField } from "./provider-input-redaction.js";
+import { clearedCommentRefusals } from "./refused-comment-retry.js";
 import { failedRunStage, previousSessionUnconfirmed } from "./run-failure-stage.js";
 import { taskAttemptCondition } from "./task-retry-eligibility.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
@@ -210,6 +211,7 @@ type ProjectionState = {
   /** A model-refused run's own handed messages (its receipts, as Retry admission reads them) are still unanswered and
    * no saved wake carries them: a later message queued behind it does not change that. */
   modelRetryOwed?: boolean;
+  refusedCommentCleared?: boolean;
   /** Latest failed attempt in this input's current session, even if a later
    * successful resource-only attempt still left the person unanswered. */
   failureRun?: Pick<ProjectionRun, "id" | "errorCode" | "failedStage" | "previousSessionUnconfirmed"> | null;
@@ -377,7 +379,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
       responsibility: "user", state: "waiting_for_user", canRetry: false,
       retryRefusal: { code: "task_retry_saved_files_restored", message: GIT_STATE_RESTORED_TEXT } };
   if (presentation && presentation.state !== "resolved" && input.run?.status === "failed"
-    && input.run.agentId === issue.assigneeAgentId && refusedWakeField(input.run)) {
+    && input.run.agentId === issue.assigneeAgentId && !input.refusedCommentCleared && refusedWakeField(input.run)) {
     presentation = { ...presentation, canRetry: false, failure: classifiedRunFailure(input.run) };
   }
   if (input.question && !["done", "cancelled"].includes(issue.status) && !["running", "queued"].includes(input.run?.status ?? "")
@@ -399,7 +401,7 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     const failed = input.failureRun === undefined ? (input.run?.status === "failed"
       && (!owed || (input.run.createdAt ?? input.run.finishedAt ?? new Date(0)) >= owed.createdAt) ? input.run : undefined)
       : input.failureRun;
-    if (failed) presentation = { ...presentation, failure: classifiedRunFailure(failed),
+    if (failed && !(input.refusedCommentCleared && failed.id === input.run?.id)) presentation = { ...presentation, failure: classifiedRunFailure(failed),
       ...(failed.errorCode === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND ? { canRetry: false } : {}) };
   }
   // A board hold refuses Retry by code (task-retry): never offer it, and say why in the 409's words.
@@ -1290,6 +1292,7 @@ export async function taskInterruptionPresentations(
   // A null agent rules out a conversation. Sparse projections still need the lookup.
   const conversationCandidates = selected.filter(issue => issue.conversationAgentId !== null);
   const owedInputs = await conversationOwedInputs(db, companyId, conversationCandidates.map(issue => issue.id));
+  const clearedRefusals = await clearedCommentRefusals(db, companyId, runs);
   const modelRetryOwed = await modelRefusedRunsStillOwed(db, companyId,
     conversationCandidates.flatMap(issue => { const run = runMap.get(issue.id);
       // Upstream's consolidated loader left-joins the run row, so agentId is typed nullable;
@@ -1348,6 +1351,7 @@ export async function taskInterruptionPresentations(
       retryWait: retryWaitMap.get(issue.id) };
     const projectionInput: ProjectionState = { ...facts,
       owedInput: owedInputs.get(issue.id), modelRetryOwed: modelRetryOwed.has(issue.id), failureRun: owedInputs.has(issue.id) ? failureRunMap.get(issue.id) ?? null : undefined,
+      refusedCommentCleared: facts.run && clearedRefusals.has(facts.run.id),
       claudeCodeRetryBlock: claudeVersionBlocks.get(issue.id),
       freshContinuation: freshContinuationFor(issue.id, facts.run?.id),
       automaticDispositionAt: automaticDispositionAt.get(issue.id),
