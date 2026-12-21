@@ -34,6 +34,12 @@ export const primaryAgentLinkAuditQuerySchema = z.object({
 }).strict();
 export type PrimaryAgentLinkAuditQuery = z.infer<typeof primaryAgentLinkAuditQuerySchema>;
 
+/**
+ * A rotation of the company's link signing keys: `begin` publishes a next key (and says hello to the company's halves
+ * with it named), `complete` makes it sign once it has been published 24 hours, `emergency` replaces every key at once.
+ */
+export const primaryAgentLinkKeyRotationSchema = z.object({ step: z.enum(["begin", "complete", "emergency"]) }).strict();
+
 /** Admin stop and restart take no fields. */
 export const primaryAgentLinkEmptyBodySchema = z.object({}).strict();
 

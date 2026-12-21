@@ -117,8 +117,9 @@ planned rotation publishes the next key 24 hours before it signs, so receivers s
 no gap. Every statement lists the sender's active and next keys by thumbprint
 (`link_keys`), signed by the active key, so a receiver that trusts the active key
 also trusts the next one from the first statement it verifies in those 24 hours.
-When a planned rotation publishes its next key, every usable half of that
-company says `hello` at once, so even a quiet link learns the next key before it
+When a planned rotation publishes its next key (`key-rotation` with `begin`,
+by an instance admin), every usable half of that company says `hello` at once,
+before the call answers, so even a quiet link learns the next key before it
 signs; acts then continue across the rotation with no admin. A key with no such
 signed path (an emergency rotation, or a key id that later names another key)
 is not trusted for acts: the act is refused `401 acts_need_reissue`, the half
@@ -178,6 +179,7 @@ board. Agents and assistant connections are refused with
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop` | `{}` | `200` link |
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart` | `{}` | `200` link (clears only an admin's stop) |
 | POST | `/api/companies/{companyId}/primary-agent-links/{linkId}/reissue` | `{ peer?: { server }, checkedAt? }` | `200` link |
+| POST | `/api/companies/{companyId}/primary-agent-links/key-rotation` | `{ step: "begin" \| "complete" \| "emergency" }` | `200 { step, keyId }`; `409 workload_identity_rotation_not_ready` for a `complete` within 24 hours of `begin` |
 
 A make for a half that exists changes nothing and returns it in any state. It
 remakes the half only after a recorded end (`membership_ended`,

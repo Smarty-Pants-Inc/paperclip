@@ -23,6 +23,7 @@ import {
   makePrimaryAgentLinkSchema,
   primaryAgentLinkEmptyBodySchema,
   primaryAgentLinkExchangeEnvelopeSchema,
+  primaryAgentLinkKeyRotationSchema,
   reissuePrimaryAgentLinkSchema,
 } from "@paperclipai/shared";
 import { MUSE_ASSET_VERSION, museStopBoundarySchema, museDetectorCleanupAttestationSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
@@ -1757,6 +1758,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-stop",
   "POST /api/companies/{companyId}/primary-agent-links/{linkId}/admin-restart",
   "POST /api/companies/{companyId}/primary-agent-links/{linkId}/reissue",
+  "POST /api/companies/{companyId}/primary-agent-links/key-rotation",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -2535,6 +2537,14 @@ registry.registerPath({
   description: `${primaryAgentLinkAdminNote} Clears "needs re-issue", re-binds the half to this server's current address and says hello. A new address for the other server needs a checkedAt later than the half's (422 checked_at_required) and passes the same checks as a make; it keeps every stop and drops the old confirmation and all waiting work. 409 peer_conflict, 422 invalid_peer_server, links_disabled.`,
   request: { params: primaryAgentLinkItemParams, body: jsonBody(reissuePrimaryAgentLinkSchema) },
   responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/companies/{companyId}/primary-agent-links/key-rotation", tags: ["primary-agent-links"],
+  summary: "Rotate this company's link signing keys",
+  description: `${primaryAgentLinkAdminNote} begin publishes a next key and says hello at once to every usable half of the company, signed with the active key and naming the next one, so the other halves trust it for acts before it signs; complete makes the next key sign once it has been published for 24 hours (409 workload_identity_rotation_not_ready before); emergency replaces every key at once, and the other halves then need an instance admin's re-issue before acts verify again. Messages are not affected.`,
+  request: { params: primaryAgentLinkParams, body: jsonBody(primaryAgentLinkKeyRotationSchema) },
+  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict },
 });
 
 registry.registerPath({

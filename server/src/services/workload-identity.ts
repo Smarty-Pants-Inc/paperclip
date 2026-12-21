@@ -224,7 +224,8 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
     // A new link key was published: the company's links say hello at once, signed with the key their other halves
     // already trust and listing the new one, so even a quiet link learns it before it signs.
     if (purpose === "primary_agent_link" && step === "begin" && result.created !== false && linkKeyPublishedHook) {
-      void linkKeyPublishedHook(db, companyId).catch(() => undefined);
+      // The rotation is saved: a failed hello never fails it (a half that missed it needs a re-issue for acts).
+      await linkKeyPublishedHook(db, companyId).catch(() => undefined);
     }
     return result;
   }
