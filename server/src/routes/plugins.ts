@@ -1409,23 +1409,23 @@ export function pluginRoutes(
   }
 
   /**
-   * A worker action or data call that failed because Core refused one of its host calls for this person (the
-   * primary-agent rule): answer 403, not a worker fault, and log the failure content-free (status, route and a type
+   * A worker action or data call that failed because Core refused one of its host calls for this person by
+   * policy: answer 403, not a worker fault, and log the failure content-free (status, route and a type
    * marker; no request body, parameters text or refusal wording). Returns whether it answered.
    */
   function respondToHostCallRefusal(req: Request, res: Response, err: unknown): boolean {
-    if (readHostCallPolicyRefusal(err) !== "primary_agent_owner") return false;
+    const refusal = readHostCallPolicyRefusal(err);
+    if (!refusal) return false;
     (res as any).__errorContext = {
-      error: { name: "PluginHostCallRefused", message: "primary_agent_owner" },
+      error: { name: "PluginHostCallRefused", message: refusal },
       method: req.method,
       url: req.originalUrl,
       reqBody: "[REDACTED]",
       reqParams: req.params,
     };
-    const body: PluginBridgeErrorResponse = {
-      code: "ACCESS_DENIED",
-      message: "Only the owner of that primary agent or an instance admin can do this.",
-    };
+    const body: PluginBridgeErrorResponse = refusal === "settings_operator_managed"
+      ? { code: refusal, message: "This action is disabled by the hosting operator." }
+      : { code: "ACCESS_DENIED", message: "Only the owner of that primary agent or an instance admin can do this." };
     res.status(403).json(body);
     return true;
   }

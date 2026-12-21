@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer as createHttpServer } from "node:http";
 import { createServer as createNetServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,7 +9,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, companyMemberships, createDb, instanceUserRoles, issues, projects } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, companyMemberships, createDb, instanceUserRoles, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 // An operator who sets `tasks.privacy` in PAPERCLIP_HIDDEN_SETTINGS turns new private work off: no request may start a
@@ -17,7 +17,7 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 // that already stands, its readers and "Make public" do not change, and a server without the key behaves as before.
 // The real server runs as its own process in authenticated mode, first without the key, then restarted on the same
 // database with it. Made-up people sign up and act only through its HTTP API. The database is changed only to seed
-// what no route of a fresh server grants (the first instance admin, two members, one agent) and is read only to count
+// what no route of a fresh server grants (the first instance admin, two members, two agents) and is read only to count
 // what a refused request must not have made.
 const support = await getEmbeddedPostgresTestSupport();
 const serverRoot = fileURLToPath(new URL("../..", import.meta.url));
@@ -138,6 +138,7 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
   // Made while the key was not set, and read again once it is.
   const standing: Record<string, any> = {};
   const sink = errandSink();
+  const privateProjectRequest = { name: "Private project", visibility: "private", idempotencyKey: randomUUID() };
   /** A person starts the agent's run by hand; the run asks for a private task for that person. */
   const errand = async (who: keyof typeof people) => {
     const answer = sink.next();
@@ -153,7 +154,7 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
   const as = (who: keyof typeof people) => (method: string, path: string, body?: unknown) => server.api(people[who].cookie, method, path, body);
   const expectRefused = (result: { status: number; body: Record<string, any> }) => {
     expect(result.status, JSON.stringify(result.body)).toBe(REFUSED.status);
-    expect(JSON.stringify(result.body)).toContain(REFUSED.code);
+    expect(result.body.code).toBe(REFUSED.code);
   };
 
   beforeAll(async () => {
@@ -192,7 +193,7 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     const ada = as("ada");
     const openProject = await ada("POST", `/companies/${companyId}/projects`, { name: "Open project" });
     expect(openProject.status, JSON.stringify(openProject.body)).toBe(201);
-    const privateProject = await ada("POST", `/companies/${companyId}/projects`, { name: "Private project", visibility: "private" });
+    const privateProject = await ada("POST", `/companies/${companyId}/projects`, privateProjectRequest);
     expect(privateProject.status, JSON.stringify(privateProject.body)).toBe(201);
     expect(privateProject.body.visibility).toBe("private");
     const privateTask = await ada("POST", `/companies/${companyId}/issues`,
@@ -351,6 +352,155 @@ describe.skipIf(!support.supported)("the operator's tasks.privacy key, on the ru
     expectRefused(await ada("PATCH", `/issues/${inChannel!.id}`, { visibility: "private" }));
     const read = await ada("GET", `/issues/${inChannel!.id}`);
     expect(read.body).toMatchObject({ visibility: "private", projectId: null });
+  });
+
+  it("refuses the whole accepted plan before claiming it or creating or waking the first child", async () => {
+    const ada = as("ada");
+    const source = await ada("POST", `/companies/${companyId}/issues`, { title: "Plan a release", projectId: standing.openProjectId });
+    expect(source.status, JSON.stringify(source.body)).toBe(201);
+    const path = `/issues/${source.body.id}`;
+    const plan = await ada("PUT", `${path}/documents/plan`, { format: "markdown", body: "Build and publish." });
+    expect(plan.status, JSON.stringify(plan.body)).toBe(201);
+    const revisionId = plan.body.latestRevisionId;
+    const card = await ada("POST", `${path}/interactions`, {
+      kind: "request_confirmation",
+      payload: { version: 1, prompt: "Accept this plan?", target: {
+        type: "issue_document", issueId: source.body.id, key: "plan", documentId: plan.body.id, revisionId,
+      } },
+    });
+    expect(card.status, JSON.stringify(card.body)).toBe(201);
+    const accepted = await ada("POST", `${path}/interactions/${card.body.id}/accept`, {});
+    expect(accepted.status, JSON.stringify(accepted.body)).toBe(200);
+
+    const endpoint = `${path}/accepted-plan-decompositions`;
+    const submit = (visibility: string) => ada("POST", endpoint, {
+      acceptedPlanRevisionId: revisionId,
+      children: [
+        { title: "Build release", status: "todo", assigneeAgentId: standing.agentId },
+        { title: "Publish release", status: "backlog", visibility },
+      ],
+    });
+    const wakes = () => db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, standing.agentId)));
+    const before = await wakes();
+    expectRefused(await submit("private"));
+    const claims = await ada("GET", endpoint);
+    expect(claims.status).toBe(200);
+    expect.soft(claims.body).toHaveLength(0);
+    expect.soft(await count("Build release")).toBe(0);
+    expect.soft(await count("Publish release")).toBe(0);
+    expect.soft(await wakes()).toHaveLength(before.length);
+    const corrected = await submit("open");
+    expect(corrected.status, JSON.stringify(corrected.body)).toBe(200);
+    expect(corrected.body.newlyCreatedChildIssueIds).toHaveLength(2);
+  });
+
+  it("leaves no channel, creation log or task after refusing a private post to a new channel", async () => {
+    const ada = as("ada");
+    for (const endpoint of [`/companies/${companyId}/issues`, `/issues/${standing.openTaskId}/children`]) {
+      const channel = endpoint.endsWith("children") ? "release-children" : "release";
+      const title = `Post to ${channel}`;
+      expectRefused(await ada("POST", endpoint, { title, channel, visibility: "private" }));
+      expect(await count(title)).toBe(0);
+      const channels = await ada("GET", `/companies/${companyId}/channels`);
+      expect(channels.status).toBe(200);
+      expect.soft(JSON.stringify(channels.body)).not.toContain(`"path":"${channel}"`);
+      const logs = await db.select({ id: activityLog.id }).from(activityLog).where(and(
+        eq(activityLog.companyId, companyId), eq(activityLog.action, "channel.created"),
+        sql`${activityLog.details}->>'path' = ${channel}`,
+      ));
+      expect.soft(logs).toHaveLength(0);
+    }
+    // A nested channel and its task can still be created together when both inherit privacy.
+    const inherited = await ada("POST", `/companies/${companyId}/issues`, {
+      title: "Private release note", channel: "standing-private/release", visibility: "private",
+    });
+    expect(inherited.status, JSON.stringify(inherited.body)).toBe(201);
+    expect(inherited.body.visibility).toBe("private");
+    expect(inherited.body.channelId).toBeTruthy();
+  });
+
+  it("refuses a repeated private mark before interrupting a running agent or writing a comment", async () => {
+    const ada = as("ada");
+    // Hold the process agent's HTTP request open until the board has checked its run.
+    const gate = createHttpServer();
+    await new Promise<void>(resolve => gate.listen(0, "127.0.0.1", resolve));
+    let release: (() => void) | undefined;
+    const arrived = new Promise<string>(resolve => gate.once("request", (req, res) => {
+      release = () => res.writeHead(204).end();
+      resolve(req.url!.slice(1));
+    }));
+    try {
+      const config = await ada("PATCH", `/companies/${companyId}`, { requireBoardApprovalForNewAgents: false });
+      expect(config.status, JSON.stringify(config.body)).toBe(200);
+      const agent = await ada("POST", `/companies/${companyId}/agents`, {
+        name: "Respond to release", role: "general", adapterType: "process",
+        adapterConfig: { command: process.execPath, args: ["-e",
+          `fetch("http://127.0.0.1:${(gate.address() as AddressInfo).port}/" + process.env.PAPERCLIP_RUN_ID)`] },
+      });
+      expect(agent.status, JSON.stringify(agent.body)).toBe(201);
+      const task = await ada("POST", `/companies/${companyId}/issues`, {
+        title: "Release question", channel: "standing-private", status: "todo", assigneeAgentId: agent.body.id,
+      });
+      expect(task.status, JSON.stringify(task.body)).toBe(201);
+      expect(task.body).toMatchObject({ visibility: "private", projectId: null });
+      const runPath = `/heartbeat-runs/${await arrived}`;
+      expect((await ada("GET", runPath)).body.status).toBe("running");
+      const path = `/issues/${task.body.id}`;
+      const comment = "Please change the release notes.";
+      expectRefused(await ada("PATCH", path, { visibility: "private", interrupt: true, comment }));
+      expect((await ada("GET", runPath)).body.status).toBe("running");
+      expect((await ada("GET", path)).body).toMatchObject({ visibility: "private", projectId: null });
+      const comments = await ada("GET", `${path}/comments`);
+      expect(comments.status).toBe(200);
+      expect(JSON.stringify(comments.body)).not.toContain(comment);
+    } finally {
+      release?.();
+      gate.close();
+    }
+  });
+
+  it("refuses a real plugin worker's issues.update without making the task or its child private", async () => {
+    const ada = as("ada");
+    const root = join(home, "visibility-plugin");
+    await mkdir(root);
+    const name = "example.visibility";
+    await writeFile(join(root, "package.json"), JSON.stringify({
+      name, version: "1.0.0", type: "module", paperclipPlugin: { manifest: "./manifest.js", worker: "./worker.js" },
+    }));
+    const manifest = {
+      id: name, apiVersion: 1, version: "1.0.0", displayName: "Visibility", description: "Change task visibility",
+      author: "Example", categories: ["automation"], capabilities: ["issues.update"], entrypoints: { worker: "./worker.js" },
+    };
+    await writeFile(join(root, "manifest.js"), `export default ${JSON.stringify(manifest)};`);
+    const sdk = new URL("../../node_modules/@paperclipai/plugin-sdk/dist/index.js", import.meta.url);
+    await writeFile(join(root, "worker.js"), `
+      import { definePlugin, runWorker } from ${JSON.stringify(sdk.href)};
+      runWorker(definePlugin({ async setup(ctx) {
+        ctx.actions.register("mark-private", ({ issueId, companyId }) =>
+          ctx.issues.update(issueId, { visibility: "private" }, companyId));
+      } }), import.meta.url);
+    `);
+    const installed = await ada("POST", "/plugins/install", { packageName: root, isLocalPath: true });
+    expect(installed.status, JSON.stringify(installed.body)).toBe(200);
+    expect(installed.body.status).toBe("ready");
+    const task = await ada("POST", `/companies/${companyId}/issues`, { title: "Plugin task" });
+    expect(task.status).toBe(201);
+    const child = await ada("POST", `/issues/${task.body.id}/children`, { title: "Plugin child" });
+    expect(child.status).toBe(201);
+    const action = await ada("POST", `/plugins/${name}/actions/mark-private`, { companyId, params: { issueId: task.body.id } });
+    expect.soft((await ada("GET", `/issues/${task.body.id}`)).body.visibility).toBe("open");
+    expect.soft((await ada("GET", `/issues/${child.body.id}`)).body.visibility).toBe("open");
+    expectRefused(action);
+  });
+
+  it("recovers the receipt of a private project committed before the key was set", async () => {
+    const replay = await as("ada")("POST", `/companies/${companyId}/projects`, privateProjectRequest);
+    expect(replay.status, JSON.stringify(replay.body)).toBe(200);
+    expect(replay.body).toMatchObject({ id: standing.privateProjectId, visibility: "private" });
+    const endpoint = `/companies/${companyId}/projects`;
+    expect((await as("ada")("POST", endpoint, { ...privateProjectRequest, name: "Different" })).status).toBe(409);
+    expectRefused(await as("ada")("POST", endpoint, { ...privateProjectRequest, idempotencyKey: randomUUID() }));
   });
 
   it("keeps 'Make public' and the child rule", async () => {

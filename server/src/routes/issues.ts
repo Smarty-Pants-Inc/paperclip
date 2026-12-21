@@ -15005,6 +15005,7 @@ export function issueRoutes(
       assertActorMayWriteIssueScope(req, createBody.scope);
       const resolveStructuredCreateFields = () => resolveStructuredIssueCreateFields(db, req, companyId, {
         rawChannel,
+        visibility: createBody.visibility,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -15478,6 +15479,7 @@ export function issueRoutes(
         patch: structuredChildPatch,
       } = await resolveStructuredIssueCreateFields(db, req, parent.companyId, {
         rawChannel: rawChildChannel,
+        visibility: createBody.visibility,
         kvLabels: createBody.kvLabels,
         resultSchemaRef: createBody.resultSchemaRef,
         schemaBlocks: createBody.schemaBlocks,
@@ -16525,7 +16527,11 @@ export function issueRoutes(
           return;
         }
       }
-      if (req.body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("task");
+      // A repeated private mark can still start a personal project. Refuse before interrupting any run.
+      const needsPersonalPrivateProject = req.body.visibility === "private" && !existing.projectId && req.body.projectId === undefined;
+      if (req.body.visibility === "private" && (existing.visibility !== "private" || needsPersonalPrivateProject)) {
+        assertNewPrivateRootAllowed("task");
+      }
       const privacyActor = req.body.visibility === "private"
         ? await privateRequestActor(db, req.actor, existing.companyId, "task") : req.actor;
       if (req.body.visibility !== undefined
@@ -17551,9 +17557,7 @@ export function issueRoutes(
           ? existing.assigneeUserId
           : (updateFields.assigneeUserId as string | null);
       let expectedPersonalProjectResponsibleUserId: string | undefined;
-      if (req.body.visibility === "private" && !existing.projectId && updateFields.projectId === undefined) {
-        // This write would start a personal private project, even for a task that is already private.
-        assertNewPrivateRootAllowed("task");
+      if (needsPersonalPrivateProject) {
         const claimedResponsibleUserId = resolveResponsibleUserIdForAssignmentUpdate({
           previousAssigneeAgentId: existing.assigneeAgentId,
           previousAssigneeUserId: existing.assigneeUserId,

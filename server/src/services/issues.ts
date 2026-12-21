@@ -367,7 +367,7 @@ import {
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
-import { assertNewPrivateRootAllowed } from "./new-private-root.js";
+import { assertNewPrivateRootAllowed, newPrivateRootsDisabled } from "./new-private-root.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   listIssueReviewAttentionMap,
@@ -2190,6 +2190,21 @@ type IssueUserContextInput = {
 };
 type ProjectGoalReader = Pick<Db, "select">;
 type DbReader = Pick<Db, "select">;
+
+async function hasPrivateContainer(
+  db: DbReader, companyId: string, { projectId, channelId }: { projectId?: string | null; channelId?: string | null },
+): Promise<boolean> {
+  if (projectId) {
+    const [project] = await db.select({ visibility: projects.visibility }).from(projects)
+      .where(and(eq(projects.id, projectId), eq(projects.companyId, companyId)));
+    if (project?.visibility === "private") return true;
+  }
+  if (!channelId) return false;
+  const [channel] = await db.select({ visibility: channels.visibility }).from(channels)
+    .where(and(eq(channels.id, channelId), eq(channels.companyId, companyId)));
+  return channel?.visibility === "private";
+}
+
 /**
  * A new or moved parent edge must point at an issue in the same company. The
  * foreign key alone checks only existence, so a parent deleted or moved after
@@ -2249,6 +2264,8 @@ type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" |
   assertCanCreateIssue?: (tx: DbTransaction) => Promise<void>;
   /** Route check for a new task only: runs in the transaction once the idempotency lookup finds no stored task, before any insert. */
   assertNewIssueAllowed?: () => Promise<void>;
+  /** Only materialize a missing named channel inside the task's transaction. */
+  materializeChannel?: (tx: DbTransaction) => Promise<string>;
   onDeduplicated?: (reason: "idempotency_key" | "recent_open_title") => void;
 };
 type IssueChildCreateInput = IssueCreateInput & {
@@ -11747,9 +11764,10 @@ export function issueService(db: Db) {
         });
 
       const initialClaim = await db.transaction(async (tx) => {
-        await tx.execute(
-          sql`select ${issues.id} from ${issues} where ${issues.id} = ${sourceIssue.id} for update`,
-        );
+        const [parent] = await tx.select({
+          visibility: issues.visibility, projectId: issues.projectId, channelId: issues.channelId,
+        }).from(issues).where(and(eq(issues.id, sourceIssue.id), eq(issues.companyId, sourceIssue.companyId))).for("update");
+        if (!parent) throw notFound("Source issue not found");
 
         const belongsToPlanDocument = await tx
           .select({ revisionId: documentRevisions.id })
@@ -11806,6 +11824,16 @@ export function issueService(db: Db) {
         if (!existing) {
           // An existing claim with the same request resumes or replays below without it, as a keyed replay does.
           await data.assertNewClaimAllowed?.();
+          // Each child commits separately. Check the whole set before reserving the revision, using
+          // createChild's project fallback and the requested parent even when placement flattens it.
+          if (newPrivateRootsDisabled() && data.children.some(child => child.visibility === "private") &&
+              parent.visibility !== "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, parent)) {
+            for (const child of data.children) {
+              if (child.visibility === "private" && !await hasPrivateContainer(tx, sourceIssue.companyId, {
+                projectId: child.projectId ?? parent.projectId, channelId: child.channelId,
+              })) assertNewPrivateRootAllowed("task");
+            }
+          }
           const [created] = await tx
             .insert(issuePlanDecompositions)
             .values({
@@ -12123,6 +12151,7 @@ export function issueService(db: Db) {
         assertCanReuseIssue,
         assertCanCreateIssue,
         assertNewIssueAllowed,
+        materializeChannel,
         onDeduplicated,
         parentDepthPolicy = "flatten",
         expectedParentId,
@@ -12679,13 +12708,7 @@ export function issueService(db: Db) {
           const [source] = await tx.select().from(issues)
             .where(and(eq(issues.id, privacyParentIssueId), eq(issues.companyId, companyId)));
           if (!source) privacyParentIssueId = null;
-          else if (
-            source.visibility === "private" ||
-            (source.projectId && await tx.select({ id: projects.id }).from(projects)
-              .where(and(eq(projects.id, source.projectId), eq(projects.visibility, "private"))).limit(1).then(rows => rows.length > 0)) ||
-            (source.channelId && await tx.select({ id: channels.id }).from(channels)
-              .where(and(eq(channels.id, source.channelId), eq(channels.companyId, companyId), eq(channels.visibility, "private"))).limit(1).then(rows => rows.length > 0))
-          ) {
+          else if (source.visibility === "private" || await hasPrivateContainer(tx, companyId, source)) {
             visibility = "private";
             privacyRootIssueId = source.privacyRootIssueId ?? source.id;
             inheritedPrivateSubtree = true;
@@ -12714,6 +12737,7 @@ export function issueService(db: Db) {
           }
         }
 
+        if (materializeChannel) issueData.channelId = await materializeChannel(tx);
         let inPrivateChannel = false;
         if (issueData.channelId) {
           const selectedChannel = await tx
@@ -13678,6 +13702,10 @@ export function issueService(db: Db) {
           .for("update")
           .then((rows: Array<typeof issues.$inferSelect>) => rows[0] ?? null);
         if (!receiptExisting) return null;
+        // Plugin host updates do not pass through the HTTP route. Decide against the locked row.
+        if (issueData.visibility === "private" && receiptExisting.visibility !== "private") {
+          assertNewPrivateRootAllowed("task");
+        }
         // A descriptor-only PATCH may have validated while a release was
         // uncommitted. Its action belongs only on a still-blocked task.
         if (issueData.unblockDescriptor && (issueData.status ?? receiptExisting.status) !== "blocked") {

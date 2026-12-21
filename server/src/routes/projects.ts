@@ -464,8 +464,8 @@ export function projectRoutes(db: Db) {
   router.post("/companies/:companyId/projects", validate(createProjectSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    // Check before creation, principal grants, or idempotent receipt replay.
-    if (req.body.visibility === "private") assertNewPrivateRootAllowed("project");
+    // Only keyed requests can recover an earlier successful write.
+    if (req.body.visibility === "private" && !req.body.idempotencyKey) assertNewPrivateRootAllowed("project");
     const privacyActor = req.body.visibility === "private"
       ? await privateRequestActor(db, req.actor, companyId, "project") : null;
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
@@ -550,6 +550,7 @@ export function projectRoutes(db: Db) {
         }
       }
       if (receiptOnly) return null;
+      if (receiptKey && projectData.visibility === "private") assertNewPrivateRootAllowed("project");
       if (runContext && !museActor) await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
       const environment = {
