@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
-import { agentTaskSessions, agentWakeupRequests, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
+import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -21,6 +21,8 @@ import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../f
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import { requestTaskRetry } from "../task-retry.js";
+import { deliverConversationComments } from "../agent-conversations.js";
+import { issueService } from "../issues.js";
 import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
 import { verifiedTurnSignalSequence } from "./native-tool-receipt-limit.js";
 import { NATIVE_TOOL_CALL_LIMIT_NOTICE } from "./native-tool-call-limit.js";
@@ -248,9 +250,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     }
   }, 60_000);
 
-  async function saveCommentBeforeRelease(t: Task, id: string) {
+  async function saveCommentBeforeRelease(t: Task, id: string, remote = true) {
     const { db, companyId, issueId, agentId, owner, heartbeat } = t;
-    await remoteWriter(t, id);
+    if (remote) await remoteWriter(t, id);
     // The message arrives while the earlier run still owns execution. Release
     // then leaves its receipt for the normal stranded-queue promotion pass.
     await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, id));
@@ -302,9 +304,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["resume", "resolved wait"], ["reset", "resolved wait"], ["replaced", "resolved wait"],
     ["resume", "pinned wait"], ["reset", "pinned wait"], ["replaced", "pinned wait"],
     ["resume", "newer send"], ["reset", "newer send"], ["replaced", "newer send"],
+    ["replaced", "callback lost"], ["replaced", "callback lost on wait"], ["replaced", "other actor"],
+    ["replaced", "task Retry"], ["resume", "task Retry"], ["replaced", "handed-back task Retry"],
   ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
-    const t = await open("chat");
+    const t = await open("chat", carrier.endsWith("task Retry"));
     const { db, issueId, companyId, agentId, heartbeat } = t;
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
@@ -312,9 +316,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     };
     const [, failed] = await t.wake();
     expect(failed?.resultJson?.failureCause).toBe("native_predecessor_retirement_unproven");
-    const waiting = await saveCommentBeforeRelease(t, failed!.id);
-    const decision = await ensureFreshContinuation(db, { companyId, runId: failed!.id, trigger: "recovery_refused",
-      now: new Date(Date.now() + 20 * 60_000) });
+    const waiting = await saveCommentBeforeRelease(t, failed!.id, !carrier.endsWith("task Retry"));
+    const decision = await ensureFreshContinuation(db, { companyId, runId: failed!.id, trigger: "recovery_refused" });
     expect(decision).toMatchObject({ kind: "continued", delivery: "saved_input" });
     if (decision.kind !== "continued") return;
     const [old] = carrier === "pinned wait"
@@ -327,6 +330,38 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
     if (mode !== "resume") expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
     if (mode === "replaced") await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    if (carrier.endsWith("task Retry")) {
+      if (carrier === "handed-back task Retry") {
+        expect(await t.drain()).toHaveLength(2);
+        const [handback] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
+        expect(handback?.evidence.continuationDelivery).toBe("exhausted");
+      }
+      const request = () => requestTaskRetry({ db, companyId, issueId, actorId: t.owner, actorSource: "local_implicit",
+        observedRunId: failed!.id, idempotencyKey: randomUUID() });
+      if (carrier === "handed-back task Retry") {
+        await expect(request()).rejects.toMatchObject({ status: 409, details: { code: "saved_session_unverified" } });
+        expect(await t.drain()).toHaveLength(2);
+        expect(await t.opens()).toEqual(["thread/start:-"]);
+        return;
+      }
+      const retry = await request();
+      expect(retry.accepted, JSON.stringify(retry)).toBe(true);
+      await heartbeat.resumeTaskRetry(companyId, retry.requestId!);
+      const attempts = await t.drain();
+      if (mode === "resume") {
+        expect(attempts.at(-1)?.status).toBe("succeeded");
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      } else {
+        expect.soft(await t.opens()).toEqual(["thread/start:-"]);
+        expect.soft(await readFile(t.turns, "utf8")).toBe("turn\n");
+        const [pending] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
+        expect(pending).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        const [refused] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, retry.requestId!));
+        expect(refused).toMatchObject({ status: "failed", runId: null, error: "saved_session_unverified" });
+        expect(attempts).toHaveLength(2);
+      }
+      return;
+    }
     // A resolved wait can be returned once when admission itself reopens the task.
     // The next sweep must see the original writer, not a newly created pointer.
     if (resolvedWait) await t.drain();
@@ -357,9 +392,41 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
         eq(issueComments.authorType, "system"), eq(issueComments.body, action!.nextAction)));
       expect(notices).toHaveLength(1);
+      if (carrier === "other actor") {
+        const other = randomUUID();
+        await db.insert(authUsers).values({ id: other, name: "Another member", email: `${other}@example.test`,
+          createdAt: new Date(), updatedAt: new Date() });
+        await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: other,
+          membershipRole: "operator", status: "active" });
+        await expect(requestTaskRetry({ db, companyId, issueId, actorId: other, actorSource: "session",
+          observedRunId: failed!.id, idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 403 });
+        const [wrong] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: other,
+          body: "Continue the check." }).returning();
+        await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: other, payload: { issueId, commentId: wrong!.id },
+          contextSnapshot: { issueId, taskKey: issueId, commentId: wrong!.id, wakeCommentId: wrong!.id, source: "issue.comment" } });
+        expect(await t.drain()).toHaveLength(2);
+        expect(await t.opens()).toEqual(["thread/start:-"]);
+        return;
+      }
       // The owner's new message after the notice continues each waiting message
       // once in order, on a new thread, not the unverified one.
-      const after = (await next(t, failed!.id, "comment")).slice(2);
+      if (carrier.startsWith("callback lost")) {
+        // Fail the new run's INSERT, not receipt admission. The wake has
+        // committed before the post-commit callback tries to dispatch it.
+        await db.execute(sql.raw(`create or replace function reject_new_run() returns trigger language plpgsql as $$ begin
+          raise exception 'controller left after receipt commit'; end $$;
+          create trigger reject_new_run before insert on heartbeat_runs for each row execute function reject_new_run()`));
+        try {
+          const comment = await issueService(db).addComment(issueId, "Continue after the update.", { userId: t.owner }, { clientRequestId: randomUUID() });
+          await deliverConversationComments(db, task!, heartbeat.wakeup);
+          const [signal] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${comment.id}`)));
+          expect(signal).toMatchObject({ status: "deferred_issue_execution", runId: null });
+          expect(await t.runs()).toHaveLength(2);
+        } finally { await db.execute(sql`drop trigger reject_new_run on heartbeat_runs`); }
+      } else await next(t, failed!.id, "comment");
+      const after = (await t.drain()).slice(2);
       const comments = await db.select({ id: issueComments.id }).from(issueComments).where(and(eq(issueComments.issueId, issueId),
         eq(issueComments.authorUserId, t.owner))).orderBy(asc(issueComments.createdAt));
       expect(comments.length).toBe(carrier === "newer send" ? 3 : 2);
@@ -369,6 +436,20 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       expect(await t.opens()).toEqual(["thread/start:-", "thread/start:-", ...comments.slice(1).map(() => t.resume)]);
       expect(await readFile(t.turns, "utf8")).toBe("turn\n".repeat(comments.length + 1));
     }
+  }, 60_000);
+
+  realProcessIt("a real /new command resets instead of resuming after a failed start", async () => {
+    const t = await open("chat");
+    await neverAttached(t);
+    const [task] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    const command = await issueService(t.db).addComment(t.issueId, "/new", { userId: t.owner }, { clientRequestId: randomUUID() });
+    await deliverConversationComments(t.db, task!, t.heartbeat.wakeup);
+    const after = await t.drain();
+    expect(after.at(-1)?.resultJson?.conversationReset).toBe(true);
+    const [reset] = await t.db.select().from(issues).where(eq(issues.id, t.issueId));
+    expect(reset).toMatchObject({ conversationBoundaryCommentId: command.id, conversationSessionGeneration: task!.conversationSessionGeneration + 1 });
+    expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toHaveLength(0);
+    expect(await t.opens()).toEqual(["thread/start:-"]);
   }, 60_000);
 
   realProcessIt("run-detail Retry adopts a queued pre-turn recovery without resetting the conversation", async () => {
