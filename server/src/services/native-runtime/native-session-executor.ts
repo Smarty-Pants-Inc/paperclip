@@ -389,6 +389,7 @@ import { dispatchVerifiedIdleTurn, hasWorkSinceIdleSave, idleTurnCheck, type Idl
 import { savedPiHistory } from "./native-harness-session-export.js";
 import { redactRunnerApiPayloads } from "./runner-api-log-redaction.js";
 import { appendHeartbeatRunEvent, RunEventOwnerLostError } from "../heartbeat-run-events.js";
+import { selectPiRestore } from "./pi-selected-restore.fork.js";
 import { createNativeCredentialUpdateOwner, appendNativeCredentialUpdate } from "./native-credential-updates.js";
 import { canonicalNativeJson, nativeSha256 } from "./canonical.js";
 import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
@@ -18062,7 +18063,7 @@ async function executePaperclipNativeSessionAttempt(
                 endedAtMs: atMs,
                 outcome: "failed",
                 attributes: {
-                  reason: continuity.reason,
+                  reason: continuity.reasonCode ?? continuity.reason,
                   previousDriverSessionId: continuity.previousDriverSessionId,
                   previousProviderSessionId:
                     continuity.previousProviderSessionId ?? "unavailable",
@@ -27409,6 +27410,7 @@ async function createRunnerdBackendWithinSessionClaim(
     }
   };
   let replacementBackend: ManagedRunnerdBackend | null = null;
+  let piRestore: Awaited<ReturnType<typeof selectPiRestore>> = null;
   const standardWarmAttachState: WarmAttachReusableState = {
     assignedMcpKey,
     assignedMcpTokenDigest,
@@ -27658,6 +27660,7 @@ async function createRunnerdBackendWithinSessionClaim(
         "provider failed to start on resume; sandbox stop requested (stop_and_retain)");
       return { providerLeaseId, sandboxStop: "stop_and_retain" as const };
     },
+    confirmRestoredSession: async snapshot => piRestore ? piRestore.confirm(snapshot) : false,
     openReplacementSession: async (sessionInput, previous) => {
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError();
@@ -27688,6 +27691,12 @@ async function createRunnerdBackendWithinSessionClaim(
       }
       if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
         throw new NativeControllerDetachedForRestartError();
+      }
+      if (input.execution.provider.kind === "pi_rpc" && !input.restartRecovery && !input.remoteWarmRecovery &&
+          remoteCommandRunner && remoteStateDirectory && sandboxLeaseAcquisition?.providerLeaseId &&
+          (sandboxLeaseAcquisition.outcome === "created" || sandboxLeaseAcquisition.outcome === "replacement")) {
+        piRestore = await selectPiRestore(input.db, { runner: remoteCommandRunner, stateDirectory: remoteStateDirectory,
+          providerLeaseId: sandboxLeaseAcquisition.providerLeaseId }, previous);
       }
       await measureNativeRunnerSpan(
         input.trace,
@@ -27726,6 +27735,7 @@ async function createRunnerdBackendWithinSessionClaim(
           runnerPublicUrl: input.runnerPublicUrl, runnerCaBundlePath: input.runnerCaBundlePath,
           runId: input.execution.binding.runId, prepareRemote: prepareRemoteRunner });
       }
+      await piRestore?.stage();
       cursorCloudRuntime?.register();
       try {
         const session = await backend.openSession(sessionInput);

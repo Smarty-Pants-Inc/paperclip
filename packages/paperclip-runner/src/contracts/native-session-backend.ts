@@ -357,7 +357,9 @@ export interface NativeSessionBackend {
   readonly preparedTaskConstraints?: readonly string[];
   descriptor(): Promise<NativeSessionBackendDescriptor>;
   openSession(input: OpenNativeSessionInput): Promise<NativeSession>;
-  /** Open a fresh provider session after an explicitly governed continuity break. */
+  /** Confirm a replacement Runner reopened the selected provider conversation before first submission. */
+  confirmRestoredSession?(opened: PersistedNativeSession): Promise<boolean>;
+  /** Open a replacement only after policy permits a continuity break. */
   openReplacementSession?(
     input: OpenNativeSessionInput,
     previous: PersistedNativeSession,

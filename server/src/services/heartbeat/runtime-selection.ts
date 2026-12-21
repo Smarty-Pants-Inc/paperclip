@@ -1641,6 +1641,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
                       nativeExecution!.provider.kind,
                       { codeModeEnabled: input.config.codeModeEnabled === true, liveApps: usesLiveApps(nativeExecution!) },
                     ),
+              // Nomination only. A replacement may request this exact checkpoint's archived Pi transcript.
+              ...(!lockedProfile.nativeExecutionInput && !lockedProfile.sessionCheckpoint && nativeResumeCheckpoint &&
+                nativeExecution?.provider.kind === "pi_rpc" && previousNativeRun && taskResumeSessionId &&
+                taskResumeSessionId === nativeSessionId && previousNativeRun.nativeSessionId === nativeSessionId
+                ? { piResumeSourceRunId: previousNativeRun.id } : {}),
               ...(lockedProfile.sessionCheckpoint != null
                 ? { sessionCheckpoint: lockedProfile.sessionCheckpoint }
                 : nativeResumeCheckpoint
