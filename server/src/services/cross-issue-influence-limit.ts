@@ -1,7 +1,8 @@
 import { and, count, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { activityLog, heartbeatRuns } from "@paperclipai/db";
-import { isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
+// Fork: coordinator cap reads the agent's person-granted permission inside the locked run transaction.
+import { activityLog, agents, heartbeatRuns } from "@paperclipai/db";
+import { hasCanCoordinateAcrossTasksPermission, isUuidLike, issueWriteDenialResponse } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 
@@ -18,6 +19,18 @@ export function resolveCrossIssueInfluenceLimit(env: NodeJS.ProcessEnv = process
   if (!raw || !/^\d+$/.test(raw)) return CROSS_ISSUE_INFLUENCE_LIMIT;
   const value = Number(raw);
   return Number.isSafeInteger(value) && value > 0 ? value : CROSS_ISSUE_INFLUENCE_LIMIT;
+}
+// Fork: named coordinators get a higher finite cap (default 200); a bad operator value falls back to 200, never off.
+export const CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT = 200;
+export const CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT";
+export const CROSS_ISSUE_INFLUENCE_THRESHOLD_ACTIVITY = "issue.cross_issue_influence_threshold_passed";
+export const CROSS_ISSUE_INFLUENCE_THRESHOLDS = [20, 100, 1000] as const;
+
+export function resolveCrossIssueInfluenceCoordinatorLimit(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env[CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT_ENV]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value > 0 ? value : CROSS_ISSUE_INFLUENCE_COORDINATOR_LIMIT;
 }
 export const CROSS_ISSUE_INFLUENCE_ENFORCE_AT = new Date("2026-08-11T00:00:00.000Z");
 
@@ -146,6 +159,20 @@ export async function observeCrossIssueInfluence(
       return null;
     }
 
+    // Fork: the agent row is read under the existing run lock so a grant or revocation applies on the next write.
+    const [agent] = await tx
+      .select({ permissions: agents.permissions })
+      .from(agents)
+      .where(and(
+        eq(agents.id, input.agentId),
+        eq(agents.companyId, input.companyId),
+      ))
+      .for("share");
+    const coordinator = hasCanCoordinateAcrossTasksPermission(agent?.permissions);
+    const limit = coordinator
+      ? resolveCrossIssueInfluenceCoordinatorLimit()
+      : resolveCrossIssueInfluenceLimit();
+
     const priorCount = await tx
       .select({ count: count() })
       .from(activityLog)
@@ -155,7 +182,7 @@ export async function observeCrossIssueInfluence(
         eq(activityLog.action, CROSS_ISSUE_INFLUENCE_ACTIVITY),
       ))
       .then((rows) => Number(rows[0]?.count ?? 0));
-    const decision = evaluateCrossIssueInfluenceLimit({ priorCount, now: input.now });
+    const decision = evaluateCrossIssueInfluenceLimit({ priorCount, now: input.now, limit });
 
     await tx.insert(activityLog).values({
       companyId: input.companyId,
@@ -181,6 +208,35 @@ export async function observeCrossIssueInfluence(
         allowed: decision.allowed,
       },
     });
+
+    // Fork: the first write at 20, 100 or 1000 records one threshold receipt for every run (coordinator or not).
+    const threshold = CROSS_ISSUE_INFLUENCE_THRESHOLDS.find((value) => decision.count === value);
+    if (threshold !== undefined) {
+      await tx.insert(activityLog).values({
+        companyId: input.companyId,
+        actorType: "agent",
+        actorId: input.agentId,
+        agentId: input.agentId,
+        runId: input.runId,
+        responsibleUserId: input.responsibleUserId ?? run.responsibleUserId ?? null,
+        action: CROSS_ISSUE_INFLUENCE_THRESHOLD_ACTIVITY,
+        entityType: "issue",
+        entityId: input.targetIssueId,
+        details: {
+          kind: input.kind,
+          sourceIssueId,
+          targetIssueId: input.targetIssueId,
+          targetIssueIdentifier: input.targetIssueIdentifier ?? null,
+          threshold,
+          count: decision.count,
+          cap: decision.cap,
+          mode: decision.mode,
+          enforceAt: decision.enforceAt,
+          allowed: decision.allowed,
+          coordinator,
+        },
+      });
+    }
 
     const logContext = {
       event: "cross_issue_influence_cap",
