@@ -8,6 +8,9 @@ import { createDb, agents, agentTaskSessions, authUsers, channels, companies, co
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
+import { canAccessChannel, type HeadlessActorContext } from "../services/headless-common.js";
+import { ensureChannel } from "../services/headless-channel-write-helpers.js";
+import { issueService } from "../services/issues.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
@@ -231,6 +234,47 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
       expect({ marked: first.record.personScopedReads, resumes: second.taskResumeSessionId === first.sessionId })
         .toEqual({ marked: !open, resumes: open });
     }, 60_000);
+
+  it.each(["unchanged", "board", "another channel", "still attached"])("the first member's channel path after a move: %s", async destination => {
+    fixture = await companyFixture("move");
+    const { companyId, agentId, issueId, alice, bob } = fixture;
+    const actor: HeadlessActorContext = { companyId, companyName: "Shared", companyPrefix: "SW", agentIdentityPolicy: "strict_agent_keys",
+      principalType: "user", userId: alice, agentId: null, agentName: null, agentRole: null, actorProfile: null, scopes: null,
+      isInstanceAdmin: false, responsibleUserId: alice };
+    const channel = (path: string, visibility: "open" | "private") => db.transaction(tx =>
+      ensureChannel(tx, companyId, actor, { path, visibility }, { allowUpdateExisting: true }));
+    const original = await channel("former-room", "open");
+    const svc = issueService(db);
+    await svc.update(issueId, { channelId: original.id, scope: "channel", actorUserId: alice, companyGuard: companyId });
+    const binding = await shared();
+    const a = await prepareRuntime(fixture, alice, binding);
+    runtimes.push(a);
+    const b = await prepareRuntime(fixture, bob, binding);
+    runtimes.push(b);
+    const first = await publishFirstAutomationRun(fixture, a, binding, runState());
+    expect(first.result).toMatchObject({ activeTask: { channelId: original.id, channelPath: "former-room" } });
+    expect(first.record.personScopedReads).toBe(false);
+    await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    if (destination !== "unchanged") {
+      if (destination !== "still attached") {
+        const next = destination === "board" ? null : await channel("current-room", "open");
+        await svc.update(issueId, { channelId: next?.id ?? null, scope: next ? "channel" : "board", actorUserId: alice, companyGuard: companyId });
+      }
+      const hidden = await channel(original.path, "private");
+      expect(await canAccessChannel(db, hidden, { ...actor, userId: bob, responsibleUserId: bob })).toBe(false);
+      expect(await canAccessChannel(db, hidden, { ...actor, principalType: "agent", agentId, userId: bob, responsibleUserId: bob })).toBe(false);
+    }
+    const visible = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
+      await issueReadSqlCondition(db, { type: "board", userId: bob })));
+    expect(visible).toHaveLength(destination === "still attached" ? 0 : 1);
+    const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding,
+      taskSession: first.saved, runState: runState() });
+    expect(second.taskResumeSessionId).toBe(destination === "unchanged" ? first.sessionId : null);
+    // The original writer alone can still resume their own turn.
+    const own = await prepareSecondOnDemandRun(fixture, { responsibleUserId: alice, runtime: a, binding,
+      taskSession: first.saved, runState: runState() });
+    expect(own.taskResumeSessionId).toBe(first.sessionId);
+  }, 60_000);
 
   afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
 
