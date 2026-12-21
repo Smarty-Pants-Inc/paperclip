@@ -1,7 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  activityLog, agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -332,19 +332,26 @@ async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: type
         [SETTLED_INTO_OWN_CARD_KEY]: record },
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
-  // A Blocked status that only this failure set is released: the task waits on its card as it did before the cut,
-  // and the answer wakes the agent. A block the agent or a person set before the run ended stays.
-  const releaseBlock = issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run)
-    && issue.blockedTransitionAt !== null && run.finishedAt !== null
-    && issue.blockedTransitionAt.getTime() >= run.finishedAt.getTime() - 1_000;
-  if (releaseBlock) await tx.update(issues).set({ status: "in_progress", unblockDescriptor: null, blockedTransitionAt: null,
+  // A Blocked status that only this failure set goes back to the status the failure recorded before it: the task
+  // waits on its question as it did before the cut, and the answer wakes the agent. A block that the agent or a person
+  // set before the failure (the failure's own record says the task was already Blocked), or one with no such record, stays.
+  const [failureBlock] = issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run)
+    ? await tx.select({ details: activityLog.details }).from(activityLog).where(and(eq(activityLog.companyId, companyId),
+      eq(activityLog.entityType, "issue"), eq(activityLog.entityId, issue.id), eq(activityLog.runId, run.id),
+      eq(activityLog.action, "issue.updated"), eq(activityLog.actorId, "execution-recovery"),
+      sql`${activityLog.details}->>'status' = 'blocked'`)).orderBy(desc(activityLog.createdAt)).limit(1)
+    : [];
+  const previousStatus = failureBlock ? object(failureBlock.details).previousStatus : null;
+  const restoredStatus = previousStatus === "todo" || previousStatus === "in_progress" ? previousStatus : null;
+  const releaseBlock = restoredStatus !== null;
+  if (restoredStatus) await tx.update(issues).set({ status: restoredStatus, unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
     entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
     details: { reason: "settled_into_own_card", interactionId: card.id, recoveryActionIds: owned.map(hold => hold.id),
-      ...(releaseBlock ? { status: "in_progress", previousStatus: "blocked", _previous: { status: "blocked" } } : {}) } });
+      ...(releaseBlock ? { status: restoredStatus, previousStatus: "blocked", _previous: { status: "blocked" } } : {}) } });
   logger.info({ runId: run.id, issueId: issue.id, interactionId: card.id, recoveryActionIds: owned.map(hold => hold.id) },
     "Cut-off run had raised its card; its holds now wait on that card");
   return { kind: "settled_into_own_card", interactionId: card.id };

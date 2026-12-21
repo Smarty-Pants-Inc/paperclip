@@ -10,7 +10,7 @@ import express from "express";
 import request from "supertest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
+import { activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
   issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
@@ -70,9 +70,8 @@ const support = await getEmbeddedPostgresTestSupport();
       adapterType: "paperclip_runner", adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } }, permissions: {} });
     const issueId = randomUUID(), runId = randomUUID();
     const finishedAt = new Date(Date.now() - 60_000);
-    const blockedAt = options.agentBlocked ? new Date(finishedAt.getTime() - 2 * 60_000) : finishedAt;
     await db.insert(issues).values({ id: issueId, companyId, title: "Finish-line card for the principal", status: "blocked",
-      assigneeAgentId: agentId, responsibleUserId: userId, statusVersion: 4, blockedTransitionAt: blockedAt });
+      assigneeAgentId: agentId, responsibleUserId: userId, statusVersion: 4, blockedTransitionAt: finishedAt });
     const [earlier] = card === "earlier_question" ? await db.insert(heartbeatRuns).values({ companyId, agentId, issueId,
       invocationSource: "assignment", runtimeMode: "native", nativeIssueId: issueId, status: "succeeded",
       startedAt: new Date(finishedAt.getTime() - 30 * 60_000), finishedAt: new Date(finishedAt.getTime() - 20 * 60_000),
@@ -88,6 +87,11 @@ const support = await getEmbeddedPostgresTestSupport();
       { companyId, runId, agentId, seq: 2, eventType: "native.recovery.transition", stream: "system", level: "warn",
         message: "Native restart recovery blocked ambiguous or conflicting ownership", payload: { restartKind: "hard" } },
     ]);
+    // The failure's own record of the block, as the native executor writes it: the status the task had before it.
+    await db.insert(activityLog).values({ companyId, actorType: "system", actorId: "execution-recovery", action: "issue.updated",
+      entityType: "issue", entityId: issueId, runId, createdAt: finishedAt,
+      details: { status: "blocked", previousStatus: options.agentBlocked ? "blocked" : "in_progress",
+        reason: "native_session_interrupted", unblockOwner: "board" } });
     await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", recoveryState: "blocked",
       failureCode: "native_session_interrupted", leaseOwner: null });
     const [hold] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
