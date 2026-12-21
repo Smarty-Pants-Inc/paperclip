@@ -37,6 +37,7 @@ import {
   loadAttentionGroupBy,
   loadCollapsedAttentionGroupKeys,
   buildDeskShelves,
+  attentionDeepLinkable,
   buildPriorityShelves,
   planAttentionRenderRows,
   resolveAttentionDateRange,
@@ -428,7 +429,7 @@ function ClassicWhatNeedsMe() {
   useEffect(() => {
     if (deepLinkConsumed || !deepLinkDecisionId || isLoading) return;
     const target = allItems.find(
-      (item) => item.sourceKind === "decision" && item.subject.id === deepLinkDecisionId,
+      (item) => attentionDeepLinkable(item) && item.subject.id === deepLinkDecisionId,
     );
     if (!target) {
       if (everyone && view !== "all") setView("all");

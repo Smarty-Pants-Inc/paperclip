@@ -152,6 +152,7 @@ import {
   runtimeRequestReplacesComposerSkip,
 } from "@/components/task-chat/task-chat-model";
 import { TaskChatQuestionInteractionsContext } from "@/components/task-chat/TaskChatQuestionInteractionsContext";
+import { TaskChatSeenCardsContext, taskChatSeenCards, useSeenCardDraftCleanup } from "@/components/task-chat/TaskChatSeenCard";
 type TaskChatInteractionCardComponent =
   typeof import("@/components/task-chat/TaskChatInteractionCard")["TaskChatInteractionCard"];
 let resolvedTaskChatInteractionCard: TaskChatInteractionCardComponent | null = null;
@@ -1596,9 +1597,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return Array.isArray(returned) && shownLiveRunIds.current.has(runId) && !wasRunStoppedInThisTab(runId)
       ? returned.filter((id): id is string => typeof id === "string") : [];
   })), [linkedRunMetaById]);
+  // Ours: in a person's chat, a Seen card hangs at the foot of its message (read from what the chat loaded; no fetch).
+  const { byMessageId: seenByMessageId, hiddenIds: seenHiddenIds } = useMemo(
+    () => conversationMode ? taskChatSeenCards(interactions, comments) : { byMessageId: new Map(), hiddenIds: new Set<string>() },
+    [conversationMode, interactions, comments],
+  );
+  useSeenCardDraftCleanup(interactions, seenHiddenIds, currentUserId);
+  const seenCards = useMemo(
+    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, userId: currentUserId, submit: onSubmitInteractionAnswers }),
+    [seenByMessageId, seenHiddenIds, currentUserId, onSubmitInteractionAnswers],
+  );
   const projectedComments = useMemo(
     () => {
       return comments.flatMap((comment) => {
+        if (comment.questionReceipt && seenHiddenIds.has(comment.questionReceipt.id)) return [];
         if (hiddenThreadCommentIds?.has(comment.id) || returnedToAnotherScreen.has(comment.id) || imageReceipts.has(comment.id)) return [];
         const failure = retryRefusedRunIds.has(props.interruption?.observedRunId ?? "") ? props.interruption?.failure : undefined;
         if (failure && props.interruption?.observedRunId === nativeFailureNoticeRunId(comment)) return [{
@@ -1622,7 +1634,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return [summary ? { ...comment, body: summary } : comment];
       });
     },
-    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds],
+    [comments, hiddenThreadCommentIds, returnedToAnotherScreen, interactions, linkedRunMetaById, statusRelevance, imageReceipts, props.interruption, retryRefusedRunIds, seenHiddenIds],
   );
 
   const failureNoticeIds = useSameEntries(useMemo(() => new Map(projectedComments.flatMap(comment => {
@@ -3779,7 +3791,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         : decidedCommentId && answerIds?.includes(decidedCommentId) ? decidedCommentId : null;
       const sourceHasPresentationComment = sourcePresentationCommentId !== null;
       const sourcePresentationItem = sourcePresentationCommentId ? messageItemsById.get(sourcePresentationCommentId) : undefined;
-      const sourcePresentationText = sourcePresentationCommentId ? commentsById.get(sourcePresentationCommentId)?.body : null;
       const sourcePresentationIsStopMarker = sourcePresentationItem != null && stopMarkerCommentIds.has(sourcePresentationItem.id);
       // A yielded wait is not an answer, but prose the agent wrote before it
       // yielded (explaining the question card it posted, say) is. It streamed
@@ -5625,6 +5636,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // Nor do proposed dashboard changes.
           interaction.kind !== "propose_dashboard_changes" &&
           !(coordinatorEnabled && interaction.kind === "suggest_tasks") &&
+          !seenHiddenIds.has(interaction.id) &&
           !shouldHideInteractionCard(interaction),
       )
       .sort((left, right) => toMs(right.createdAt) - toMs(left.createdAt));
@@ -5645,7 +5657,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       });
     }
     return result;
-  }, [interactions, pendingRuntimeRequest, coordinatorEnabled]);
+  }, [interactions, pendingRuntimeRequest, coordinatorEnabled, seenHiddenIds]);
   const { dismissedQuestionIds: dismissedInputIds, dismissQuestion: dismissInput } = useDismissedTaskQuestions(issueId, currentUserId);
   const isInputDismissed = useCallback((input: PendingComposerInput) =>
     input.kind === "durable"
@@ -6188,7 +6200,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const planPreviewRuns = useMemo(() => planDocument && planDocumentSourceRunId ? { settledRunIds, tailRunId } : { settledRunIds: EMPTY_RUN_IDS, tailRunId: null },
     [planDocument, planDocumentSourceRunId, settledRunIds, tailRunId]);
   const renderInteraction = useCallback(
-    (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId ? null : (
+    (item: TaskChatInteractionItem) => item.interaction.id === mobileComposerInteractionId || seenHiddenIds.has(item.interaction.id) ? null : (
       <Suspense fallback={null}>
         <InteractionCardComponent
           item={item}
@@ -6239,6 +6251,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       planPreviewRuns,
       reopenToolReview,
       mobileComposerInteractionId,
+      seenHiddenIds,
     ],
   );
 
@@ -6754,6 +6767,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     <TaskChatQueuedLabel.Provider value={queuedLabelFor}>
     <TaskChatRequestHistoryContext.Provider value={requestHistory}>
     <TaskChatQuestionInteractionsContext.Provider value={interactions ?? []}>
+    <TaskChatSeenCardsContext.Provider value={seenCards}>
     <McpAppIssueProvider issueId={issueId} sendMessage={composerDisabledReason ? null : sendMcpAppMessage}>
     <ProviderToolIconsProvider companyId={companyId}>
     <ToolCallProgressProvider issueId={issueId}>
@@ -7205,6 +7219,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     </ToolCallProgressProvider>
     </ProviderToolIconsProvider>
     </McpAppIssueProvider>
+    </TaskChatSeenCardsContext.Provider>
     </TaskChatQuestionInteractionsContext.Provider>
     </TaskChatRequestHistoryContext.Provider>
     </TaskChatQueuedLabel.Provider>
