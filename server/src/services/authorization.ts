@@ -1871,6 +1871,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     companyId: string;
     agentId: string;
     recurringAssignment?: true;
+    existingRoutineTarget?: true;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
     if (input.actor.type === "agent" && input.actor.agentId === input.agentId) return null;
@@ -1883,7 +1884,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     // Any same-company agent acting for an active member may hand over one-time work,
     // but never changes, wakes, comments on or makes recurring work for that main agent.
     if (input.actor.type === "agent" && input.actor.companyId === input.companyId
-      && input.action === "tasks:assign" && !input.recurringAssignment && person
+      && input.action === "tasks:assign" && !input.recurringAssignment && !input.existingRoutineTarget && person
       && await getActiveMembership(input.companyId, "user", person)) return null;
     // Managing a peer agent never grants edits to a person's conversation with it.
     if (input.actor.type === "agent" && input.action !== "issue:mutate") {
@@ -1896,6 +1897,24 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
       reason: "deny_primary_agent_owner",
       explanation: `This is ${primaryAgentOwnerPossessive(owners)} primary agent. Only its owner or an instance admin can change, pause, wake or assign work to it.`,
     });
+  }
+
+  /**
+   * A one-time task handed by an agent to another person's main agent waits in backlog for that person's
+   * acceptance instead of waking the agent. The owner and their own agents never wait.
+   */
+  async function primaryAgentAssignmentNeedsAcceptance(input: {
+    actor: AuthorizationActor;
+    companyId: string;
+    agentId: string | null | undefined;
+  }): Promise<boolean> {
+    if (input.actor.type !== "agent" || !input.actor.agentId || !input.agentId) return false;
+    if (input.actor.companyId !== input.companyId || input.actor.agentId === input.agentId) return false;
+    if (await exemptFromPrimaryAgentRule(input.actor)) return false;
+    const person = primaryAgentRulePerson(input.actor);
+    if (!person || !(await getActiveMembership(input.companyId, "user", person))) return false;
+    const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
+    return owners.length > 0 && !owners.some((owner) => owner.userId === person);
   }
 
   /**
@@ -4338,6 +4357,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     projectDiscoveryCandidateIds,
     decidePrincipalGrant,
     decidePrimaryAgentControl,
+    primaryAgentAssignmentNeedsAcceptance,
     decidePrimaryAgentChoice,
     exemptFromPrimaryAgentRule,
     decidePrimaryAgentAssignment,

@@ -14953,6 +14953,9 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, companyId, createAssignmentScope);
       }
+      const createWaitsForPrimaryAgentAcceptance = await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
+        actor: req.actor, companyId, agentId: createBody.assigneeAgentId ?? null,
+      });
       // A keyed retry is not a new choice, and only the create service's own idempotency lookup knows whether a key
       // replays. A keyed request this check refuses goes to the service with the refusal: a replay returns its stored
       // task as before, a new task is refused there before any insert, and the named channel below is created only
@@ -15015,6 +15018,7 @@ export function issueRoutes(
       const createInput = {
         ...createBody,
         ...structuredCreatePatch,
+        ...(createWaitsForPrimaryAgentAcceptance ? { status: "backlog" } : {}),
         ...(piLevelRefusalForNewIssue ? { assertNewIssueAllowed: async () => { throw piLevelRefusalForNewIssue; } } : {}),
         ...(Boolean(rawCreateBody.projectId) ? { projectIdExplicit: true } : {}),
         workspaceSelectionActor: req.actor,
@@ -15427,6 +15431,9 @@ export function issueRoutes(
       ) {
         await assertCanAssignTasks(req, parent.companyId, childAssignmentScope);
       }
+      const childWaitsForPrimaryAgentAcceptance = await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
+        actor: req.actor, companyId: parent.companyId, agentId: createBody.assigneeAgentId ?? null,
+      });
       await assertAgentTaskPiLevel(req, parent.companyId, createBody.assigneeAgentId, createBody.assigneeAdapterOverrides);
       await assertAgentTaskInAssigneeTrustBoundary(db, req.actor, parent.companyId, createBody.assigneeAgentId, {
         projectId: childAssignmentScope.projectId,
@@ -15484,6 +15491,7 @@ export function issueRoutes(
       const { issue, parentBlockerAdded } = await svc.createChild(parent.id, {
         ...createBody,
         ...structuredChildPatch,
+        ...(childWaitsForPrimaryAgentAcceptance ? { status: "backlog" } : {}),
         ...(Boolean(createBody.projectId) ? { projectIdExplicit: true } : {}),
         parentDepthPolicy: childParentDepthPolicy,
         ...(childParentDepthPolicy === "flatten" ? { expectedParentId: childPlacement.effectiveParentId } : {}),
@@ -17631,6 +17639,12 @@ export function issueRoutes(
       }
 
       if (nextAssigneeAgentId && nextAssigneeUserId) throw unprocessable("Issue can only have one assignee");
+
+      if (assigneeWillChange && await authorizationService(db).primaryAgentAssignmentNeedsAcceptance({
+        actor: req.actor, companyId: existing.companyId, agentId: nextAssigneeAgentId,
+      })) {
+        updateFields.status = "backlog";
+      }
 
       if (
         svc.assertReassignmentStorageCompatible &&
