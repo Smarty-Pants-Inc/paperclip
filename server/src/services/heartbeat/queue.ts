@@ -24,7 +24,7 @@ import { continueFreshInTransaction, freshContinuationKeepsSession, recoveryOwns
 import { crashDecisionCurrent, crashSourceStillSaved } from "../native-runtime/native-terminal-hold.js";
 import { submitsNoTaskOpening } from "../execution-continuation.js";
 import { blockForProviderCrash } from "../native-interruption-continuation.js";
-import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, retryCanAdoptSavedInput } from "../fresh-continuation-fallback.js";
+import { continueBackedOffTaskForPersonInput, rearmLimitReachedFreshContinuationChecks, savedInputContinuationSource, savedInputSessionDecision, retryCanAdoptSavedInput, savedCommentHandedBack } from "../fresh-continuation-fallback.js";
 import { endedBeforeStartingWorkSql } from "../fresh-continuation-eligibility.js";
 import { deliverContinuationAsRun, foldWaitingRetriesIntoContinuation, foldWaitingRetriesIntoRecordedContinuation, undeliveredContinuation,
   undeliveredContinuationContext } from "../fresh-continuation-retry-fold.js";
@@ -5193,8 +5193,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (pending && lockedIssue && opts.queuedCommentRequestId === pending.id && pending.requestedByActorType === "user" &&
                 wait.reason === "execution_recovery" && wait.recoveryActionId != null && pending.payload?.queuedCommentInterrupt == null) {
               savedPerson = await heldPersonDecision(tx as unknown as Db, lockedIssue, pending);
-              if (!savedPerson || pending.runId || !await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
+              if (!savedPerson || pending.runId) return { kind: "deferred" as const };
+              // An exhausted wait cannot authorize a run. Only the later owner
+              // message can, as checked below against both committed receipts.
+              if (savedPerson.kind === "comment" && savedPerson.sourceRunId &&
+                  await savedCommentHandedBack(tx as unknown as Db, agent.companyId, issueId, pending.payload, wait.recoveryActionId)) {
+                savedPerson = null;
+              } else if (!await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson)) {
                 return { kind: "deferred" as const };
+              }
             }
             if (pending && opts.queuedCommentRequestId === pending.id && !wakeCommentId && isPersonAnswer()) {
               const answer = await readQueuedInteractionResponse(tx as unknown as Db, agent.companyId, issueId, pending.payload);
@@ -7114,6 +7121,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx as unknown as Db,
               issue.companyId, issue.id, agentId, older.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
             oldestPersonWake = older.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+            // An owner’s verified /new is a boundary, not permission to send
+            // a message whose old session could not be verified.
+            if (oldestPersonWake && recovery.conversationResetCommentId === wakeCommentId &&
+                issue.conversationUserId === opts.requestedByActorId &&
+                await savedCommentHandedBack(tx as unknown as Db, issue.companyId, issue.id, oldestPersonWake.payload)) {
+              oldestPersonWake = undefined;
+            }
             if (oldestPersonWake) {
               continuationWait = { reason: "execution_recovery", message: "Waiting for earlier saved messages. Your message is saved." };
               return deferBlockedExecution(continuationHold());

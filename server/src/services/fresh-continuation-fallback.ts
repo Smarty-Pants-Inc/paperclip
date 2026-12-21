@@ -226,6 +226,18 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
 
+function isHandedBackSession(evidence: Record<string, unknown>) {
+  return evidence.continuationDelivery === "exhausted" && evidence.continuationInvalidatedReason === "saved_session_unverified"
+    && object(evidence.freshContinuation).delivery === "saved_input" && freshContinuationKeepsSession(evidence);
+}
+
+export async function savedCommentHandedBack(tx: Db, companyId: string, issueId: string,
+  payload: Record<string, unknown> | null, recoveryActionId?: unknown) {
+  const context = object(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+  const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
+  return Boolean(decision && (recoveryActionId === undefined || recoveryActionId === decision.id) && isHandedBackSession(decision.evidence));
+}
+
 /** A pre-upgrade keep may belong to a saved message, not the delivery worker.
  * Under the task lock, pin its original writer or keep the message waiting and
  * tell the person why. Never manufacture a receiver-only pin. */
@@ -243,8 +255,7 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
     // The later message and its committed, unclaimed receipt are the release
     // signal, not an argument to a post-commit callback. Reread both under
     // the task lock, including when a restart made the sweep the first reader.
-    if (path === "retry" || decision.evidence.continuationDelivery !== "exhausted" ||
-        decision.evidence.continuationInvalidatedReason !== "saved_session_unverified" || !task.conversationUserId) return "wait";
+    if (path === "retry" || !isHandedBackSession(decision.evidence) || !task.conversationUserId) return "wait";
     const { currentConversationCommentCondition } = await import("./agent-conversations.js");
     const [sent] = await tx.select({ id: issueComments.id }).from(agentWakeupRequests)
       .innerJoin(issueComments, and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
@@ -287,15 +298,6 @@ export async function savedInputSessionDecision(tx: Db, task: Pick<typeof issues
     resolutionNote: note, evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"exhausted","continuationInvalidatedReason":"saved_session_unverified"}'::jsonb`,
   }).where(current).returning({ id: issueRecoveryActions.id });
   if (stopped) {
-    // This wait is no longer a request to run behind the old hold. Its own
-    // blocked outcome would veto that exact receipt on every restart. Leave
-    // the message deferred for release, gated by the owner's new receipt.
-    await tx.update(agentWakeupRequests).set({ updatedAt: new Date(),
-      payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{executionWait,reason}', '"saved_session_unverified"'::jsonb)` })
-      .where(and(eq(agentWakeupRequests.id, wakeId), eq(agentWakeupRequests.companyId, companyId),
-        eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'execution_recovery'`,
-        sql`${agentWakeupRequests.payload}#>>'{executionWait,recoveryActionId}' = ${decision.id}`));
     const svc = issueService(tx);
     if (task.status !== "blocked") {
       await svc.updateForCompany(issueId, companyId, { status: "blocked" }, tx);
