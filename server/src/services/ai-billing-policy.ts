@@ -66,13 +66,15 @@ function isTruthyEnvFlag(value: unknown): boolean {
 /**
  * Subscription only blocks paid Google AI credits, and a Google sign-in saved without a paid-credits choice already runs
  * with them off. Record that choice as an explicit false, so the billing guard admits the sign-in under Subscription
- * only and the board's switch shows the saved setting. An explicit choice is left as it is.
+ * only and the board's switch shows the saved setting. An explicit choice is left as it is. Migration
+ * 0597_google_sign_in_credits_off applies the same filter to companies already on Subscription only.
  */
 export async function recordUnsetGoogleSignInCreditsOff(db: Pick<Db, "update">, companyId: string): Promise<void> {
   await db.update(toolConnections)
     .set({ config: sql`jsonb_set(${toolConnections.config}, '{ai,usePaidCredits}', 'false'::jsonb)` })
     .where(and(
       eq(toolConnections.companyId, companyId),
+      eq(toolConnections.connectionPurpose, "ai"),
       sql`${toolConnections.config} #>> '{ai,provider}' = 'google'`,
       sql`${toolConnections.config} #>> '{ai,method}' = 'subscription'`,
       sql`jsonb_typeof(${toolConnections.config} -> 'ai') = 'object'`,

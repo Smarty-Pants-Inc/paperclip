@@ -3,7 +3,7 @@
 // sign-in whose paid credits are off, and still refuses one whose paid credits are on. The real save, company update,
 // run admission (the connection selection a run makes) and board list run on an embedded database.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
@@ -12,6 +12,9 @@ import { agents, authUsers, companies, companyMemberships, createDb, toolConnect
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { companyService } from "../services/companies.js";
+
+// The migration that records off for companies already on Subscription only before this change.
+const backfill = path.resolve(import.meta.dirname, "../../../packages/db/src/migrations/0597_google_sign_in_credits_off.sql");
 
 const signIn = JSON.stringify({
   client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com", client_secret: "fixture-client-secret",
@@ -77,6 +80,26 @@ describe("Google sign-in paid credits under Subscription only", () => {
     await expect(f.admit(earlier)).resolves.toMatchObject({ connection: { id: earlier.connectionId } });
     expect(await f.listed(earlier.connectionId)).toMatchObject({ usePaidCredits: false });
     await expect(f.admit(paid)).rejects.toMatchObject({ status: 422, details: expect.objectContaining({ code: "ai_billing_policy_subscription_only" }) });
+    expect(await f.listed(paid.connectionId)).toMatchObject({ usePaidCredits: true });
+  }, 60_000);
+
+  it("runs an earlier sign-in of a company already on Subscription only once the backfill migration records off", async () => {
+    const f = await company();
+    // The state before this change: sign-ins saved without a choice, then Subscription only chosen.
+    const earlier = await f.save();
+    const paid = await f.save();
+    await f.connections.updateSettings(f.companyId, f.userId, paid.connectionId, { usePaidCredits: true }, { canManageShared: true });
+    await db.update(toolConnections).set({ config: sql`${toolConnections.config} #- '{ai,usePaidCredits}'` })
+      .where(eq(toolConnections.id, earlier.connectionId));
+    await db.update(companies).set({ aiBillingPolicy: "subscription_only" }).where(eq(companies.id, f.companyId));
+    const refused = { status: 422, details: expect.objectContaining({ code: "ai_billing_policy_subscription_only" }) };
+    await expect(f.admit(earlier)).rejects.toMatchObject(refused);
+
+    await db.execute(sql.raw(await readFile(backfill, "utf8")));
+    await expect(f.admit(earlier)).resolves.toMatchObject({ connection: { id: earlier.connectionId } });
+    expect(await f.listed(earlier.connectionId)).toMatchObject({ usePaidCredits: false });
+    // An explicit choice is left as it is, and the guard still refuses paid credits that are on.
+    await expect(f.admit(paid)).rejects.toMatchObject(refused);
     expect(await f.listed(paid.connectionId)).toMatchObject({ usePaidCredits: true });
   }, 60_000);
 });
