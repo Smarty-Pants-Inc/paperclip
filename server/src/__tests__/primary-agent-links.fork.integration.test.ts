@@ -28,6 +28,7 @@ type Started = {
   port: number;
   base: string;
   db: Db;
+  connectionString?: string;
   http: HttpServer;
   shutdown: () => Promise<void>;
   cleanup: () => Promise<void>;
@@ -78,7 +79,7 @@ type Answer = { status: number; body: any };
     await app.locals.bundledPluginsStartup;
     http.on("request", app);
     return {
-      name, port: address.port, base, db, http,
+      name, port: address.port, base, db, http, connectionString: database.connectionString,
       shutdown: async () => { await app.locals.paperclipShutdown?.(); },
       cleanup: async () => {
         await db.$client.end({ timeout: 5 });
@@ -600,7 +601,9 @@ type Answer = { status: number; body: any };
    * A made-up other server that this test signs for itself, as a dishonest peer could: it publishes its own link key
    * set and answers every exchange call with 200, and it sends signed statements of its own to a server here.
    */
-  async function fakePeer() {
+  type PeerAnswer = { status: number; json: Record<string, unknown> };
+  const openAnswer: PeerAnswer = { status: 200, json: { ok: true, state: "open", generation: 0 } };
+  async function fakePeer(answer: (kind: string) => PeerAnswer = () => openAnswer) {
     const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
     const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
     const kid = `made-up-${randomUUID()}`;
@@ -611,10 +614,14 @@ type Answer = { status: number; body: any };
         res.end(JSON.stringify({ keys: [{ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, kid, alg: "ES256", use: "sig" }] }));
         return;
       }
-      req.resume();
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, state: "open", generation: 0 }));
+        let kind = "";
+        try { kind = String(JSON.parse(Buffer.concat(chunks).toString("utf8")).kind ?? ""); } catch { kind = ""; }
+        const chosen = answer(kind);
+        res.writeHead(chosen.status, { "content-type": "application/json" });
+        res.end(JSON.stringify(chosen.json));
       });
     });
     await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
@@ -731,5 +738,102 @@ type Answer = { status: number; body: any };
       audit: [after.audit[0] - before.audit[0], after.audit[1] - before.audit[1]],
       confirmations: [after.confirmations[0] - before.confirmations[0], after.confirmations[1] - before.confirmations[1]],
     }).toEqual({ audit: [0, 0], confirmations: [3 * count, 3 * count] });
+    // The statement ids each half holds stay within its cap of 20 on both servers: the one turned and the other.
+    const held = async (server: Started, halves: any[]) => {
+      const rows = await server.db.$client.unsafe(
+        "select link_id, count(*)::int as n from primary_agent_link_seen_statements where link_id = any($1::uuid[]) group by link_id",
+        [halves.map((half) => half.id)],
+      ) as unknown as Array<{ n: number }>;
+      return Math.max(0, ...rows.map((row) => row.n));
+    };
+    expect([await held(one, await halvesOne()), await held(two, await halvesTwo())].every((most) => most <= 20)).toBe(true);
   }, 240_000);
+  /** A second app on server one's database, from fresh module instances: as after a restart, or a second process. */
+  async function startAppOn(connectionString: string, publicBase: string) {
+    const fresh = await import("../app.js");
+    const db = (await import("@paperclipai/db")).createDb(connectionString);
+    const http = createServer();
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const app = await fresh.createApp(db, {
+      uiMode: "none", serverPort: address.port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      managedPluginAutoInstall: [], authPublicBaseUrl: publicBase,
+      storageService: createStorageService(createLocalDiskStorageProvider(join(home, "storage-one-again"))),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId
+          ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: "Made-up person", email: `${userId}@example.test` } }
+          : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    const started = { name: "one-again", port: address.port, base, db, http, shutdown: async () => {}, cleanup: async () => {} } as Started;
+    return {
+      started,
+      stop: async () => {
+        await app.locals.paperclipShutdown?.();
+        http.closeAllConnections();
+        await new Promise<void>((resolve) => http.close(() => resolve()));
+        await db.$client.end({ timeout: 5 });
+      },
+    };
+  }
+
+  it("the other server's refused statements are counted on the half, so a restart between two still marks it for re-issue", async () => {
+    const refusing = await fakePeer((kind) => kind === "hello"
+      ? { status: 401, json: { error: "Made-up refusal.", code: "assertion_invalid" } } : openAnswer);
+    let second: Awaited<ReturnType<typeof startAppOn>> | null = null;
+    try {
+      const jo = randomUUID(), joAgent = randomUUID();
+      await person(one.db, jo);
+      await member(one.db, ids.acorn, jo);
+      await agent(one.db, ids.acorn, joAgent, "Jo's agent");
+      await primary(one.db, ids.acorn, jo, joAgent);
+      // The make says hello once, and the other server refuses its statement: the first refusal.
+      const made = await make(one, ids.admin1, ids.acorn, { userId: jo, peer: { server: refusing.base, companyId: refusing.companyId, userId: `remote-${randomUUID()}`, companyName: "Juniper" }, checkedAt: checked });
+      expect(made.status).toBe(201);
+      const linkId = made.body.link.id;
+      // Fresh module instances on the same database, as after a restart or in a second server process.
+      vi.resetModules();
+      second = await startAppOn(one.connectionString!, one.base);
+      // Jo's Stop and Restart through it say hello again: the second refusal in a row.
+      expect((await call(second.started, "POST", `${links(ids.acorn)}/me/${linkId}/stop`, asSession(jo), {})).status).toBe(200);
+      expect((await call(second.started, "POST", `${links(ids.acorn)}/me/${linkId}/restart`, asSession(jo), {})).status).toBe(200);
+      const half = (await call(one, "GET", `${links(ids.acorn)}?userId=${jo}`, asSession(ids.admin1))).body.links[0];
+      expect([half.reissueNeeded, half.reissueReason, half.state]).toEqual([true, "peer_refused_statement", "needs_reissue"]);
+    } finally {
+      await second?.stop();
+      await refusing.close();
+    }
+  }, 180_000);
+
+  it("a peer that sends more fresh statements than the cap is refused with 429, and the half holds at most the cap", async () => {
+    const peer = await fakePeer();
+    try {
+      const kim = randomUUID(), kimAgent = randomUUID(), remoteKim = `remote-${randomUUID()}`;
+      await person(one.db, kim);
+      await member(one.db, ids.acorn, kim);
+      await agent(one.db, ids.acorn, kimAgent, "Kim's agent");
+      await primary(one.db, ids.acorn, kim, kimAgent);
+      const made = await make(one, ids.admin1, ids.acorn, { userId: kim, peer: { server: peer.base, companyId: peer.companyId, userId: remoteKim, companyName: "Juniper" }, checkedAt: checked });
+      expect(made.status).toBe(201);
+      const linkId = made.body.link.id;
+      // Twenty-five fresh hellos in quick succession: five more than the cap of twenty.
+      const answers: number[] = [];
+      for (let index = 0; index < 25; index += 1) answers.push((await peer.send(one, ids.acorn, kim, remoteKim, { kind: "hello", generation: 0 })).status);
+      const rows = await one.db.$client.unsafe(
+        "select count(*)::int as n from primary_agent_link_seen_statements where link_id = $1", [linkId],
+      ) as unknown as Array<{ n: number }>;
+      const audit = (await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${linkId}&limit=500`, asSession(ids.admin1))).body.events.length;
+      expect({ held: rows[0]?.n, limited: answers.filter((status) => status === 429).length, audit })
+        .toEqual({ held: 20, limited: 5, audit: 1 });
+    } finally {
+      await peer.close();
+    }
+  }, 120_000);
 });
