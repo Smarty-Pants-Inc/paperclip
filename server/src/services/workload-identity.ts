@@ -390,7 +390,7 @@ export function workloadIdentityService(db: Db, options: { now?: () => Date; pur
           eq(keyTable.status, "active"),
         ));
         await tx.update(keyTable).set({ status: "active", statusChangedAt: at })
-          .where(eq(keyTable.id, next.id));
+          .where(and(eq(keyTable.companyId, companyId), eq(keyTable.id, next.id)));
         return { keyId: next.keyId };
       });
     },
