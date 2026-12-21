@@ -29,7 +29,7 @@ export async function antigravityCliDistribution(platform = process.platform, ar
     || typeof manifest.version !== "string" || !/^\d+\.\d+\.\d+$/.test(manifest.version)
     || typeof manifest.build !== "string" || !manifest.build.startsWith(`${manifest.version}-`) || !/^\d+\.\d+\.\d+-\d+$/.test(manifest.build)
     || !Array.isArray(manifest.args) || manifest.args.some(arg => typeof arg !== "string" || !/^[a-z][a-z0-9-]*$/.test(arg))
-    || !isDeepStrictEqual(manifest.environment, { AGY_CLI_DISABLE_AUTO_UPDATE: "1" })) invalidDeclaration();
+    || !isDeepStrictEqual(manifest.environment, { AGY_CLI_DISABLE_AUTO_UPDATE: "true" })) invalidDeclaration();
   const key = `${platform}-${architecture}`;
   const item = Object.hasOwn(manifest.platforms ?? {}, key) ? manifest.platforms[key] : undefined;
   if (!item) throw new Error(`The Antigravity CLI has no pinned distribution for ${platform}/${architecture}. Supported hosts: ${Object.keys(manifest.platforms ?? {}).join(", ")}.`);

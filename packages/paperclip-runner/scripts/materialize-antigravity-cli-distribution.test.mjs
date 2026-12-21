@@ -72,7 +72,7 @@ test("the CLI route pins Google's 1.5.19 archives for macOS and both Linux targe
   assert.equal(declaration.version, "1.5.19");
   assert.equal(declaration.build, "1.5.19-4821414830800896");
   assert.deepEqual(declaration.args, ["acp"]);
-  assert.deepEqual(declaration.environment, { AGY_CLI_DISABLE_AUTO_UPDATE: "1" });
+  assert.deepEqual(declaration.environment, { AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
   assert.deepEqual(Object.keys(declaration.platforms).sort(), ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64"]);
   const sizes = { "darwin-arm64": 85_928_527, "darwin-x64": 91_516_270, "linux-x64": 103_658_205, "linux-arm64": 94_382_838 };
   for (const [target, size] of Object.entries(sizes)) {

@@ -118,7 +118,7 @@ test("probe environment has only explicit sterile settings and cannot inherit cr
   assert.equal(env.HOME, "/isolated/home");
   assert.equal(env.GEMINI_HOME, "/isolated/gemini");
   assert.equal(env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
-  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+  assert.equal(env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
   assert.deepEqual(Object.keys(env).sort(), [
     "AGY_CLI_DISABLE_AUTO_UPDATE",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
@@ -165,7 +165,7 @@ test("real stdio probe sends initialize only, sanitizes metadata and removes its
   const audit = JSON.parse(await readFile(current.auditPath, "utf8"));
   assert.deepEqual(audit.requests.map(request => request.method), ["initialize"]);
   assert.equal(audit.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
-  assert.equal(audit.env.AGY_CLI_DISABLE_AUTO_UPDATE, "1");
+  assert.equal(audit.env.AGY_CLI_DISABLE_AUTO_UPDATE, "true");
   assert.equal(audit.env.GEMINI_API_KEY, undefined);
   assert.equal(audit.env.GOOGLE_APPLICATION_CREDENTIALS, undefined);
   assert.equal(audit.env.NODE_OPTIONS, undefined);
