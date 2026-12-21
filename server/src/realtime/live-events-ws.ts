@@ -75,6 +75,8 @@ const { WebSocket, WebSocketServer } = require("ws") as {
 import { authorizationService, issuePrivacyMode, readInstanceAdmin, type AuthorizationActor } from "../services/authorization.js";
 import { withFreshAuthorizationReads } from "../services/authorization-read-scope.js";
 import { getHeartbeatRunReadDecisions } from "../services/heartbeat-run-privacy.js";
+// Fork: combine the signed-in viewer, run and task checks in one statement.
+import { readLiveSessionEvent } from "./live-session-read.js";
 
 const LIVE_EVENT_RUN_BINDING_CACHE_MAX = 2_048;
 
@@ -509,9 +511,8 @@ export function setupLiveEventsWebSocketServer(
     })).allowed;
     function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       const useSessionReads = context!.actor.source === "session" && issuePrivacyMode() !== "shadow";
-      // A signed-in page's company check goes through access.decide, not the direct
-      // membership read other sockets make: read it uncached, as every read set must
-      // see a revocation written before the set opened.
+      // Fork: use the socket's existing read set for already queued events.
+      // A new set must see any revocation committed before it opened.
       return useSessionReads
         ? withUncachedMembershipReads(() => withFreshAuthorizationReads(() => authorizeVisibleEvent(event, reads, useSessionReads)))
         : authorizeVisibleEvent(event, reads, useSessionReads);
@@ -698,6 +699,16 @@ export function setupLiveEventsWebSocketServer(
         let bindings = readBindings;
         let run: Awaited<ReturnType<typeof readRunBinding>> | undefined;
         if (folded) {
+          // Fork: only ordinary signed-in boards use the combined read. Keep
+          // delegated checks and shadow auditing on their full policy path.
+          const actor = context!.actor;
+          const mode = issuePrivacyMode();
+          if (usePrepared && mode !== "shadow" && actor.type === "board" && actor.source === "session"
+            && actor.userId && !actor.ignoreInstanceAdmin && !actor.authorizingUserId) {
+            return readLiveSessionEvent(db, mode, {
+              userId: actor.userId, companyId: event.companyId, runId: runId || null, issueId: issueId || null,
+            });
+          }
           if (!(await canReadCompany(event.companyId))) return null;
           run = runId ? await readRunBinding(runId) : undefined;
           if (runId && !run) return null;

@@ -107,6 +107,8 @@ function initialsForName(name: string) {
 }
 
 export const TaskTranscriptAgents = createContext<ReadonlyMap<string, Agent> | null>(null);
+// A saved answer can be portalled above a later input. DOM order is not message order.
+export const TaskChatNewestMessage = createContext<string | undefined>(undefined);
 /** The words under a person's queued or sending message, when the thread knows more (e.g. it goes into the live reply). */
 export const TaskChatQueuedLabel = createContext<((item: TaskChatMessageItem) => string | undefined) | null>(null);
 /** Live, saved and relocated answers use the same header box. */
@@ -187,6 +189,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   onImageClick?: (src: string) => void;
   children?: ReactNode;
 }) {
+  const newest = useContext(TaskChatNewestMessage);
   const receipt = item.questionReceipt;
   const questions = useMemo(() => receipt && questionSetForInteraction(receipt), [receipt]);
   const response = useMemo(() => receipt && questions && questionResponseForInteraction(receipt, questions), [receipt, questions]);
@@ -195,6 +198,7 @@ export function TaskChatMessageBody({ item, text = item.text, testId, onImageCli
   const progress = human || item.channel === "progress" || (item.interstitial && item.channel !== "final");
   return (
     <div
+      data-newest={newest === item.id || undefined}
       data-conversation-text={ownMessage ? "human" : progress ? "progress" : "final"}
       data-reply-run={item.author === "agent" && !item.optimistic && item.origin !== "fast_response"
         && (item.origin === "comment" || item.channel === "final") ? item.sourceRunId : undefined}

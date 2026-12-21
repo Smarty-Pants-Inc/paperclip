@@ -85,6 +85,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -476,6 +477,7 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+import { announceSameTaskRoute } from "@/lib/open-route.fork";
 
 
 const LazyIssuesList = lazy(() =>
@@ -1213,6 +1215,18 @@ export function useTaskDetailInterfaceMode(conversationMode = false) {
   };
 }
 
+// Only a mobile task chat locks the page unconditionally. Desktop chats
+// (including Classic) lock it while the visual keyboard is open.
+function TaskDocumentViewport({ mobile }: { mobile: boolean }) {
+  // Descendants measure the viewport in their first layout effects.
+  useInsertionEffect(() => {
+    const root = document.documentElement;
+    root.dataset.taskViewport = mobile ? "mobile" : "keyboard";
+    return () => { delete root.dataset.taskViewport; };
+  }, [mobile]);
+  return null;
+}
+
 export function IssueDetailLoadingState({
   headerSeed,
   titleEditor,
@@ -1239,6 +1253,7 @@ export function IssueDetailLoadingState({
   }
   if (taskChatShellEnabled) {
     return <div data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
+      <TaskDocumentViewport mobile={isMobile} />
       <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
     </div>;
   }
@@ -7531,11 +7546,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         location.search,
       );
       const taskPath = createIssueDetailPath(canonicalRef);
+      const pathname = taskCompany
+        ? `/${taskCompany.issuePrefix}${taskPath}`
+        : taskPath;
+      // Fork: loadedIssue is this route's task, so an open being timed continues.
+      announceSameTaskRoute(location.pathname, pathname);
       navigate(
         {
-          pathname: taskCompany
-            ? `/${taskCompany.issuePrefix}${taskPath}`
-            : taskPath,
+          pathname,
           search: legacyQuery ? "" : location.search,
           hash: location.hash,
         },
@@ -9859,6 +9877,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               : "max-w-3xl space-y-6"
           }
         >
+          {(taskChatShellEnabled || (!isMobile && resolvedDetailTab === "chat")) && (
+            <TaskDocumentViewport mobile={isMobile} />
+          )}
           {error && coreIssueQuery.data && !isTransientError(error) ? (
             <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
               Some task details could not be loaded.

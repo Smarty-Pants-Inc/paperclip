@@ -1564,6 +1564,15 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key.
+  /**
+   * Stored-only stamp for questions whose customAnswer was disabled before
+   * storage. Only normalizeAskUserQuestionsPayloadForStorage writes it.
+   */
+  disabledCustomAnswerStamp?: {
+    stamp: "paperclip.ask_user_questions.v1.disabled-custom-answer";
+    questionIds: string[];
+  };
 }
 
 export interface AskUserQuestionsAnswer {

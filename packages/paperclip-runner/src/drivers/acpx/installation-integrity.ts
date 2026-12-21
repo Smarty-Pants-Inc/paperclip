@@ -1272,21 +1272,49 @@ export async function openVerifiedRuntimeExecutable(
     let position = 0;
     if (digest === null) {
       const hash = createHash("sha256");
-      const buffer = Buffer.alloc(1024 * 1024);
+      const totalSize = Number(before.size);
+      const chunkSize = Math.min(4 * 1024 * 1024, Math.max(1, totalSize));
+      let currentBuffer = Buffer.allocUnsafe(chunkSize);
+      let nextBuffer = totalSize > chunkSize ? Buffer.allocUnsafe(chunkSize) : null;
       try {
-        while (position < Number(before.size)) {
-          const { bytesRead } = await handle.read(
-            buffer,
-            0,
-            Math.min(buffer.length, Number(before.size) - position),
-            position,
-          );
-          if (bytesRead === 0) break;
-          hash.update(buffer.subarray(0, bytesRead));
-          position += bytesRead;
+        let readResult = await handle.read(
+          currentBuffer,
+          0,
+          Math.min(chunkSize, totalSize),
+          0,
+        );
+        while (position < totalSize) {
+          if (readResult.bytesRead === 0) break;
+          const bytesRead = readResult.bytesRead;
+          const nextPosition = position + bytesRead;
+          const hasMore = nextPosition < totalSize;
+          const nextReadPromise = hasMore && nextBuffer !== null
+            ? handle.read(
+                nextBuffer,
+                0,
+                Math.min(chunkSize, totalSize - nextPosition),
+                nextPosition,
+              )
+            : null;
+          hash.update(currentBuffer.subarray(0, bytesRead));
+          position = nextPosition;
+          if (nextReadPromise !== null) {
+            readResult = await nextReadPromise;
+            const swapped = currentBuffer;
+            currentBuffer = nextBuffer!;
+            nextBuffer = swapped;
+          } else if (hasMore) {
+            readResult = await handle.read(
+              currentBuffer,
+              0,
+              Math.min(chunkSize, totalSize - position),
+              position,
+            );
+          }
         }
       } finally {
-        buffer.fill(0);
+        currentBuffer.fill(0);
+        nextBuffer?.fill(0);
       }
       digest = `sha256:${hash.digest("hex")}`;
     }
@@ -2070,7 +2098,10 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false): string {
     "} finally { fs.closeSync(moduleFd); }",
     "});",
     "} });",
-    "import(target).catch((error) => { console.error(error); process.exitCode = 1; });",
+    // A failed import prints the error as before, then one refusal line that carries only the error's code (a closed
+    // set of characters, never the error's text), and exits. Literal values only: this source is compiled into a
+    // self-contained launcher.
+    'import(target).catch((error) => { try{fs.writeSync(2,(error instanceof Error&&error.stack?error.stack:String(error))+"\\n");}catch{} const code=typeof error?.code==="string"&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)?error.code:"ERR_ACPX_BOOTSTRAP_FAILED"; try{fs.writeSync(2,"PAPERCLIP_ACPX_BOOTSTRAP_REFUSAL "+JSON.stringify({code})+"\\n");}catch{} process.exit(1); });',
   ].join("");
 }
 

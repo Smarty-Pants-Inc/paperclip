@@ -58,7 +58,8 @@ import {
   trustAuthorizationPolicySchema,
 } from "./trust-policy.js";
 import { objectWithoutDefaults } from "./partial.js";
-import { questionSetToAskUserQuestionsPayload } from "../question-set.js";
+// Fork: the stored-only closed stamp for switched-off custom answers.
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, normalizeAskUserQuestionsPayloadForStorage, questionSetToAskUserQuestionsPayload } from "../question-set.js";
 import {
   kvLabelValueSchema,
   writableKvLabelKeySchema,
@@ -1786,6 +1787,14 @@ const askUserQuestionsPayloadFields = {
   questionSet: paperclipQuestionSetPayloadSchema.optional(),
   /** Stable correlation for draft handoff from a live runtime request. */
   runtimeRequestId: z.string().trim().min(1).max(255).nullable().optional(),
+  // Fork: a switched-off custom answer is stored with an explicit stamp; only the stamp reads as closed, never a missing key. The previous build's schema still parses a row that carries it.
+  /** Stored-only stamp written by normalizeAskUserQuestionsPayloadForStorage. */
+  disabledCustomAnswerStamp: z
+    .object({
+      stamp: z.literal(DISABLED_CUSTOM_ANSWER_STORAGE_STAMP),
+      questionIds: z.array(z.string().trim().min(1).max(160)).min(1).max(64),
+    })
+    .optional(),
 };
 
 export const askUserQuestionsPayloadSchema = z
@@ -2533,7 +2542,7 @@ const createAskUserQuestionsPayloadSchema = z.union([
     ...questionSetToAskUserQuestionsPayload(value.questionSet),
     ...value,
   })).pipe(createLegacyAskUserQuestionsPayloadSchema),
-]);
+]).transform(normalizeAskUserQuestionsPayloadForStorage);
 
 export const createIssueThreadInteractionSchema = z.discriminatedUnion("kind", [
   z.object({
