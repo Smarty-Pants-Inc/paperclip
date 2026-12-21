@@ -24,7 +24,12 @@ export const GITHUB_REVIEW_SWEEP_KIND = "github_review_sweep";
 /** Set to `true` to turn the review sweep off. It is on by default. */
 export const GITHUB_REVIEW_SWEEP_DISABLED_ENV = "PAPERCLIP_GITHUB_REVIEW_SWEEP_DISABLED";
 export const GITHUB_REVIEW_SWEEP_INTERVAL_MS = 5 * 60_000;
-/** How long an admitted head waits for its review before the sweep starts one. Also the least time between two attempts. */
+/**
+ * The least time an admitted head with no review waits before the sweep starts
+ * one. The sweep starts it on its first visit to the head after that, which a
+ * list read over several periods or a full start window can make later. Also
+ * the least time between two attempts.
+ */
 export const GITHUB_REVIEW_SWEEP_GRACE_MS = 15 * 60_000;
 export const GITHUB_REVIEW_SWEEP_MAX_ATTEMPTS = 3;
 /**
@@ -65,7 +70,7 @@ export const githubReviewSweepDisabled = () => process.env[GITHUB_REVIEW_SWEEP_D
  * a `synchronize` delivery takes, at most three times per head.
  */
 export function githubReviewSweep(db: Db, options: { fetchImpl: typeof fetch; start: Start }) {
-  /** When this process first saw each admitted head. A restart only delays a head by one grace period. */
+  /** When this process first saw each admitted head. After a restart a head's grace begins again. */
   const firstSeen = new Map<string, number>();
   /**
    * Each repository's pass over its open pull requests: the next page to read,
