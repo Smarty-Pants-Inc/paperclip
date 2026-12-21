@@ -124,6 +124,9 @@ ${options.brokerFile ? String.raw`
 `}
   const diagnostic = (code) => process.stderr.write('Paperclip: GitHub ' + code + '; continuing without managed credentials.\n');
   let connected = false;
+  // Set when the broker was asked and failed, not when it refused or has no identity.
+  let brokerFault = '';
+  let gitCommand, gitOptions = [];
   let localOperation = false;
   let closeAskpass = () => {};
   let credentialInput;
@@ -178,6 +181,7 @@ ${options.brokerFile ? String.raw`
       if (gitValueOptions.some(option => arg.startsWith(option + '=')) || gitFlagOptions.includes(arg)) continue;
       break;
     }
+    if (program === 'git') { gitCommand = args[commandIndex]; gitOptions = args.slice(0, commandIndex); }
     const credentialFill = program === 'git' && args[commandIndex] === 'credential' && args[commandIndex + 1] === 'fill';
     let credentialRepository;
     if (credentialFill) {
@@ -577,7 +581,15 @@ ${options.brokerFile ? String.raw`
         }
       }
       if (!response.ok) {
-        diagnostic(response.status === 401 || response.status === 403 ? 'capability_rejected' : 'broker_response_unavailable');
+        // Name the status and the answer's own short error, so the layer that
+        // answered can be told apart (the box gateway, the host bridge, the session).
+        const answer = await response.text().catch(() => '');
+        let reason = '';
+        try { const parsed = JSON.parse(answer); if (parsed && typeof parsed.error === 'string') reason = parsed.error; } catch {}
+        reason = reason.replace(/[\x00-\x1f\x7f]/g, ' ').slice(0, 200);
+        const status = 'HTTP ' + response.status + (reason ? ': ' + reason : '');
+        if (response.status === 401 || response.status === 403) diagnostic('capability_rejected (' + status + ')');
+        else { brokerFault = 'broker_response_unavailable (' + status + ')'; diagnostic(brokerFault); }
       } else {
       if (result.status === 'unavailable') {
         const reason = typeof result.reason === 'string'
@@ -594,7 +606,22 @@ ${options.brokerFile ? String.raw`
       }
       }
     } else if (askBroker) { diagnostic('capability_missing'); }
-    } catch { diagnostic('broker_transport_unavailable'); }
+    } catch { brokerFault = 'broker_transport_unavailable'; diagnostic(brokerFault); }
+  }
+  // A command that writes commits would take the fallback author in silence
+  // while the broker fails. Refuse it then, unless the command or the repository
+  // names its own author and committer.
+  if (brokerFault && !askpassPrompt && ['commit', 'merge', 'cherry-pick', 'revert', 'rebase', 'am', 'pull'].includes(gitCommand)) {
+    const fallback = ['GIT_AUTHOR_IDENT', 'GIT_COMMITTER_IDENT'].some(name => {
+      const ident = spawnSync(executable, [...gitOptions, 'var', name], { env, encoding: 'utf8', timeout: 2000, maxBuffer: 65536 });
+      return ident.status !== 0 || / <noreply@paperclip\.ing> /.test(ident.stdout || '');
+    });
+    if (fallback) {
+      process.stderr.write('Paperclip: git ' + gitCommand + ' was not run: the GitHub broker gave no identity (' + brokerFault +
+        '), so the commit would have the fallback author Paperclip <noreply@paperclip.ing>. Run it again in a moment.\n');
+      process.exitCode = 1;
+      return;
+    }
   }
   if (askpassPrompt) {
     // Without an answer, Git fails as it did before.
