@@ -163,7 +163,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
   });
 
   // At deploy, the fix must not restart the sessions saved under the previous composition.
-  it("keeps a session saved with the notice in its standing snapshot and one saved before it; a real guidance change still resets", async () => {
+  it("keeps a session saved with the notice in its standing snapshot and one saved before it; a real guidance change resets a session that does not carry it", async () => {
     const { db, run, service, texts, names, connections, gateway, binding } = await twoGitHubConnections();
     const unavailable: Omission[] = [];
     const standing = await gateway.resolveConnectionInstructionsForRun(binding, unavailable);
@@ -184,8 +184,9 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     const changedUnavailable: Omission[] = [];
     const changed = await gateway.resolveConnectionInstructionsForRun(binding, changedUnavailable);
     expect(changedUnavailable).toEqual(unavailable);
-    expect(await freshness(bindingIds, previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
-    expect(await freshness(bindingIds, standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+    // Without the carried category (a session that is not Pi) the change still resets; for Pi it is carried (see the guidance cells).
+    expect(await freshness(bindingIds, previous, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["connectionInstructions"] });
+    expect(await freshness(bindingIds, standing, changed, changedUnavailable)).toMatchObject({ reset: true, changedCategories: ["connectionInstructions"] });
   });
 
 
@@ -222,7 +223,7 @@ describeToolGatewayEmbeddedPostgres("omitted GitHub connection instructions (for
     const changed = await gateway.resolveConnectionInstructionsForRun(binding, changedUnavailable);
     expect(changedUnavailable).toEqual(unavailable);
     expect(await freshness({ db, companyId: run.company.id, agentId: run.agent.id, issueId: run.issue.id }, saved, changed, changedUnavailable))
-      .toMatchObject({ reset: true, changedCategories: ["adapterConfig"] });
+      .toMatchObject({ reset: true, changedCategories: ["connectionInstructions"] });
   });
 
   // A legacy saved notice names connections by name only; Paperclip keeps no per-run record of the omitted ids. A saved session is

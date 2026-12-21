@@ -29,7 +29,9 @@ import { runContentDeleted } from "../tool-access/connections/run-session-reset.
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
-const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
+// The agent's instructions and the standing connection guidance: a Pi launch reads both from the run, so a change reaches a kept
+// conversation at its next turn, which is told what changed.
+const PI_SESSION_CARRIED_CATEGORIES = ["instructions", "connectionInstructions"] as const;
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -393,6 +395,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
   const instructionsReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
     || owedBefore.includes("instructions"));
+  // The same for the standing connection guidance (a connection became available, or a held one's guidance was edited).
+  const connectionGuidanceReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("connectionInstructions")
+    || owedBefore.includes("connectionInstructions"));
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
   const connectionNoticeReplayed = !resetTaskSession && !availability && keptByPriorConnectionComposition ? [...omissions] : [];
   /**
@@ -506,16 +511,17 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (piSession) {
     const carried: SessionNoticeOwedCategory[] = [];
     if (instructionsReplayed) carried.push("instructions");
+    if (connectionGuidanceReplayed) carried.push("connectionInstructions");
     if (taskResumeSessionId && (owedBefore.includes("connectionInstructions") ||
       availability?.lost.some(id => !input.config.connectionInstructionOmissions?.some(omission => omission.id === id)))) {
       addUnavailableConnectionNotice(context);
-      carried.push("connectionInstructions");
+      if (!carried.includes("connectionInstructions")) carried.push("connectionInstructions");
     }
     if (carried.length > 0) sessionConfigMetadata.noticeCarried = carried;
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, connectionGuidanceReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {
