@@ -342,6 +342,77 @@ describe("blocker stop relay for dependents", () => {
     await heartbeat.drainActiveRunExecutions();
   }
 
+  it("keeps both the second refusal and the cap private on a dual-role parent", async () => {
+    const f = await seed({ parent: true, lowTrust: true, withRefusalRun: true });
+    const parentId = f.parentId!;
+    await ctx.db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.wId, relatedIssueId: parentId, type: "blocks" });
+    const [source] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.wId));
+    await f.priorAttempts(1, 20 * 60_000);
+    expect(await f.check()).toMatchObject({ outcome: "enqueue_refused" });
+    expect(await f.comments(f.cId)).toEqual([]);
+    await drain(f, f.parentAgentId);
+    await f.priorAttempts(CONTINUATION_CAP - 2, 30 * 60_000);
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    await drain(f, f.parentAgentId);
+    const comments = await f.comments(parentId);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, parentId));
+    expect(comments).toHaveLength(2);
+    expect(runs.map(r => r.contextSnapshot?.wakeCommentId).sort()).toEqual(comments.map(c => c.id).sort());
+    for (const comment of comments) expect(comment).toMatchObject({ body: lockedNotice, clientRequestId: expect.stringMatching(opaqueKey) });
+    const activities = await ctx.db.select().from(activityLog).where(eq(activityLog.entityId, parentId));
+    const visible = JSON.stringify([comments, activities, await f.wakes(f.parentAgentId), runs]);
+    for (const secret of [f.wIdentifier, f.wId, f.wAgentId, source!.id, raw, "band ", "attempt "]) expect(visible).not.toContain(secret);
+  });
+
+  it("keeps a newer manual block when the stop notice arrives after the edge is gone", async () => {
+    const f = await seed();
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    const unblockDescriptor = { owner: "board", action: "Wait for signature" };
+    await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [], unblockDescriptor }).expect(200);
+    const before = await f.issue(f.cId);
+    expect(before).toMatchObject({ status: "blocked", unblockDescriptor });
+    await drain(f, f.cAgentId);
+    expect(await f.issue(f.cId)).toMatchObject({ status: "blocked", unblockDescriptor,
+      statusVersion: before!.statusVersion, blockedTransitionAt: before!.blockedTransitionAt });
+    const [comment] = await f.comments(f.cId);
+    expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId)))
+      .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
+  });
+
+  it.each(["failed setup", "skipped"])("retries only the generic cap comment after %s", async failure => {
+    const f = await seed({ withRefusalRun: true });
+    const db = ctx.db;
+    const agent = eq(agents.id, f.cAgentId);
+    const runs = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    const sweep = () => wakeWaitersOfStalledIssues(db, heartbeatService(db).wakeup, { companyId: f.companyId });
+    await db.update(agents).set(failure === "skipped" ? { runtimeConfig: { heartbeat: { wakeOnDemand: false } } }
+      : { adapterConfig: { command: `missing-${randomUUID()}` } }).where(agent);
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    await drain(f, f.cAgentId);
+    const [comment] = await f.comments(f.cId);
+    expect(comment!.body).toBe(lockedNotice);
+    expect((await runs()).map(r => r.status)).toEqual(failure === "skipped" ? [] : ["failed"]);
+    expect((await f.wakes(f.cAgentId)).find(w => w.requestedByActorId === "native-status-committer")?.status)
+      .toBe(failure === "skipped" ? "skipped" : "coalesced");
+    await db.update(agents).set({ adapterConfig: { command: "true" }, runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(agent);
+    expect((await sweep()).woken).toBe(0);
+    const past = new Date(Date.now() - 11 * 60_000);
+    await db.update(agentWakeupRequests).set({ requestedAt: past }).where(eq(agentWakeupRequests.agentId, f.cAgentId));
+    await db.update(heartbeatRuns).set({ finishedAt: past }).where(eq(heartbeatRuns.issueId, f.cId));
+    await Promise.all([sweep(), sweep()]);
+    await drain(f, f.cAgentId);
+    await sweep();
+    await drain(f, f.cAgentId);
+    expect((await runs()).filter(r => r.status === "succeeded").map(r => [r.contextSnapshot?.wakeCommentId,
+      r.contextSnapshot?.stopRelay, r.contextSnapshot?.dependencyStop])).toEqual([[comment!.id, true, true]]);
+    expect(await f.comments(f.cId)).toHaveLength(1);
+    expect(await f.wakes(f.cAgentId, "issue_blocker_stalled")).toHaveLength(0);
+    const visible = JSON.stringify([await runs(), await f.wakes(f.cAgentId), await db.select().from(activityLog).where(eq(activityLog.entityId, f.cId))]);
+    for (const secret of [f.wIdentifier, f.wId, f.wAgentId, raw]) expect(visible).not.toContain(secret);
+  });
+
   it.each(["stall first", "dispatch first"])("the cap and board stall share one notice and turn (%s)", async order => {
     const f = await seed({ withRefusalRun: true });
     await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
