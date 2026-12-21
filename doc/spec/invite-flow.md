@@ -295,3 +295,25 @@ sequenceDiagram
 - `GET /api/invites/:token/logo` still rejects accepted invites, so accepted-invite reload states may fall back to the generated company icon even though the summary payload still carries `companyLogoUrl`.
 - Accepted-invite replay is supported for matching human invitees to repair/complete membership, and for `agent` requests with `adapterType=openclaw_gateway` when the existing join request is still `pending_approval` or already `approved`.
 - `bootstrap_ceo` invites are one-time and do not create join requests.
+
+## An invite that names the person's primary agent (fork)
+
+An instance admin can hire a person's agent before that person has an account, and name it in the person's invite. When the person accepts, the agent becomes their primary agent in the same step. Nobody else takes a step after the invite is sent: accepting it is the person's consent.
+
+- **Create.** `POST /api/companies/:companyId/invites` with `allowedJoinTypes: "human"` and `primaryAgentId`. The server records the agent in the invite's defaults under `primaryAgentId`, which only this field writes. A caller's own `defaultsPayload` with that key is refused (`primary_agent_in_defaults`).
+- **Who.** Only an instance admin may name an agent, the same rule as for setting another person's primary agent (403, `details.reason: deny_primary_agent_assignment`). An invite that names an agent must be for a person only (`primary_agent_needs_human_invite`).
+- **Which agent.** The checks run in the invite's insert transaction, under the agent's row lock. Each refusal carries `details.code`:
+
+  | Code | Status | When |
+  | --- | --- | --- |
+  | `primary_agent_not_in_company` | 422 | The agent is not an agent of this company |
+  | `primary_agent_unavailable` | 422 | It is terminated, waiting for approval, or still held in setup |
+  | `primary_agent_taken` | 409 | A member (active, suspended or pending) already has it as their primary agent |
+  | `primary_agent_not_an_admin_hire` | 409 | It was not hired by an instance admin: a person's own hire, or an agent's |
+  | `primary_agent_for_another_person` | 409 | Another open invite (not accepted, revoked or expired) names it |
+
+- **Accept.** After the membership and grants, the server binds the agent under the agent's row lock and then the person's preference lock, as the other primary agent writes do. The accept answer carries `primaryAgent: { bound, agentId, code, message }`.
+  - **Bound:** the person's `primary-agent/me` reads the agent with `initialized: true`, and the person follows the agent. Activity `primary_agent.bound_from_invite` names the person as the actor, with `details: { inviteId, namedByUserId }`.
+  - **Not bound:** the membership stands, and nothing else changes. Activity `primary_agent.invite_binding_refused` has `details: { inviteId, code }`. The codes are `person_has_primary_agent` (a primary agent the person already has is never replaced), `primary_agent_taken`, `primary_agent_unavailable` and `primary_agent_not_in_company`.
+  - Like the other primary agent records, neither row names the agent.
+- **Later.** The person's primary agent then changes only as any other one does: only an instance admin sets another.

@@ -63,7 +63,8 @@ import {
   notFound,
   unauthorized,
   badRequest,
-  tooManyRequests
+  tooManyRequests,
+  unprocessable
 } from "../errors.js";
 import {
   actionMatchesScopePattern,
@@ -109,6 +110,15 @@ import {
 } from "../services/company-member-roles.js";
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
 import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
+import {
+  INVITE_PRIMARY_AGENT_KEY,
+  assertDefaultsDoNotNamePrimaryAgent,
+  assertInviteMayNamePrimaryAgent,
+  bindInvitedPrimaryAgent,
+  invitePrimaryAgentId,
+  invitePrimaryAgentMessage,
+} from "../services/invite-primary-agent.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -3212,7 +3222,11 @@ export function accessRoutes(
     humanRole?: "owner" | "admin" | "operator" | "viewer" | null;
     defaultsPayload?: Record<string, unknown> | null;
     agentMessage?: string | null;
+    /** Checked by the caller (an instance admin, a human invite); the agent is checked here, in the insert's transaction. */
+    primaryAgentId?: string | null;
   }) {
+    // Only primaryAgentId names an agent, after its checks: a caller's own defaults never carry the key.
+    assertDefaultsDoNotNamePrimaryAgent(input.defaultsPayload);
     const normalizedAgentMessage =
       typeof input.agentMessage === "string"
         ? input.agentMessage.trim() || null
@@ -3245,15 +3259,19 @@ export function accessRoutes(
         details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
       });
     }
+    const primaryAgentId = input.primaryAgentId ?? null;
+    const mergedDefaults = mergeInviteDefaults(
+      stripped.defaults,
+      normalizedAgentMessage,
+      effectiveHumanRole,
+    );
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
-      defaultsPayload: mergeInviteDefaults(
-        stripped.defaults,
-        normalizedAgentMessage,
-        effectiveHumanRole,
-      ),
+      defaultsPayload: primaryAgentId
+        ? { ...(mergedDefaults ?? {}), [INVITE_PRIMARY_AGENT_KEY]: primaryAgentId }
+        : mergedDefaults,
       expiresAt: companyInviteExpiresAt(),
       invitedByUserId: input.req.actor.userId ?? null
     };
@@ -3263,7 +3281,7 @@ export function accessRoutes(
     for (let attempt = 0; attempt < INVITE_TOKEN_MAX_RETRIES; attempt += 1) {
       const candidateToken = createInviteToken();
       try {
-        const row = await db
+        const insertInvite = (executor: Db) => executor
           .insert(invites)
           .values({
             ...insertValues,
@@ -3271,6 +3289,13 @@ export function accessRoutes(
           })
           .returning()
           .then((rows) => rows[0]);
+        // With a named agent, the agent's checks and the insert are one transaction under the agent's row lock.
+        const row = primaryAgentId
+          ? await db.transaction(async (tx) => {
+              await assertInviteMayNamePrimaryAgent(tx as unknown as Db, input.companyId, primaryAgentId);
+              return insertInvite(tx as unknown as Db);
+            })
+          : await insertInvite(db);
         token = candidateToken;
         created = row;
         break;
@@ -3492,6 +3517,17 @@ export function accessRoutes(
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
       assertSupportSessionMayMintCredentials(req.actor);
+      const primaryAgentId = (req.body.primaryAgentId as string | null | undefined) ?? null;
+      if (primaryAgentId) {
+        // Naming the agent sets another person's primary agent when they accept: only an instance admin may.
+        const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
+        if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+        if (req.body.allowedJoinTypes !== "human") {
+          throw unprocessable("An invite that names a primary agent must be for a person only (allowedJoinTypes: human).", {
+            code: "primary_agent_needs_human_invite",
+          });
+        }
+      }
       const { token, created, normalizedAgentMessage, warnings } =
         await createCompanyInviteForCompany({
           req,
@@ -3499,7 +3535,8 @@ export function accessRoutes(
           allowedJoinTypes: req.body.allowedJoinTypes,
           humanRole: req.body.humanRole ?? null,
           defaultsPayload: req.body.defaultsPayload ?? null,
-          agentMessage: req.body.agentMessage ?? null
+          agentMessage: req.body.agentMessage ?? null,
+          primaryAgentId,
         });
 
       await logActivity(db, {
@@ -3517,7 +3554,9 @@ export function accessRoutes(
           allowedJoinTypes: created.allowedJoinTypes,
           expiresAt: created.expiresAt.toISOString(),
           humanRole: extractInviteHumanRole(created),
-          hasAgentMessage: Boolean(normalizedAgentMessage)
+          hasAgentMessage: Boolean(normalizedAgentMessage),
+          // Company-visible, like the primary agent records: that it names one, never which.
+          ...(primaryAgentId ? { namesPrimaryAgent: true } : {})
         }
       });
 
@@ -3531,6 +3570,7 @@ export function accessRoutes(
       );
       res.status(201).json({
         ...created,
+        primaryAgentId: invitePrimaryAgentId(created),
         token,
         invitePath: inviteSummary.invitePath,
         inviteUrl: inviteSummary.inviteUrl,
@@ -4265,6 +4305,9 @@ export function accessRoutes(
         }
       });
 
+      let primaryAgent:
+        | { bound: boolean; agentId: string | null; code: string | null; message: string | null }
+        | null = null;
       if (requestType === "human") {
         created = await approveHumanJoinRequestFromInvite({
           req,
@@ -4272,9 +4315,27 @@ export function accessRoutes(
           joinRequest: created,
           companyId,
         });
+        // The invite names the person's primary agent: bound now, with no one else's step, unless they have one.
+        const namedAgentId = invitePrimaryAgentId(invite);
+        if (namedAgentId && created.requestingUserId) {
+          const outcome = await bindInvitedPrimaryAgent(db, {
+            companyId,
+            userId: created.requestingUserId,
+            inviteId: invite.id,
+            agentId: namedAgentId,
+            namedByUserId: invite.invitedByUserId ?? null,
+          });
+          primaryAgent = {
+            ...outcome,
+            message: outcome.code ? invitePrimaryAgentMessage(outcome.code) : null,
+          };
+        }
       }
 
-      const response = toJoinRequestResponse(created);
+      const response = {
+        ...toJoinRequestResponse(created),
+        ...(primaryAgent ? { primaryAgent } : {}),
+      };
       if (claimSecret) {
         const companyBranding = await getInviteCompanyBranding(invite.companyId);
         const onboardingManifest = buildInviteOnboardingManifest(
