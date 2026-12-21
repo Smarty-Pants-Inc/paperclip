@@ -3310,6 +3310,14 @@ export async function executeNativeSession(
       return snapshot;
     };
     const recoveredSnapshot = await session.snapshot();
+    if (continuityBreak && input.provider.kind === "pi_rpc" && await options.backend.confirmRestoredSession?.(recoveredSnapshot)) {
+      if (recoveredSnapshot.sessionId !== continuityBreak.previousDriverSessionId ||
+          recoveredSnapshot.providerSessionId !== continuityBreak.previousProviderSessionId) {
+        throw new Error("pi_restore_open_mismatch");
+      }
+      recovered = true;
+      continuityBreak = null;
+    }
     const restartContinuation = (steeredMessages: Array<{ id: string; text: string }>, attachmentPrompt?: string) => ({
       message: { role: "user" as const, text: JSON.stringify({
         schema: "paperclip.native-continuation.v1",
