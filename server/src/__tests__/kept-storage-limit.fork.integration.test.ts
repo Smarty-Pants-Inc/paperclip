@@ -1270,10 +1270,10 @@ describe("what is kept while connection content deletion is off, and its limit, 
     await backupAcrossTeardown("copy");
   }, 600_000);
   it("goes on with a COPY backup while DDL waits for a table the backup has counted", async () => {
-    // The backup counts each table's rows, then copies them, both on that table's copy session. A lock held on
-    // verification (one row, no column default) stops it at that count; an ALTER-strength lock request on the same table
-    // then queues behind the copy session's. When the first lock is let go, the copy session counts the rows, and the DDL
-    // waits for its transaction. Its COPY of those rows must not wait behind that DDL request: a session that had not
+    // The backup counts each table's rows, then reads them for its COPY section, both on its one session. A lock held
+    // on verification (one row, no column default) stops it at that count; an ALTER-strength lock request on the same
+    // table then queues behind the backup's. When the first lock is let go, the backup counts the rows, and the DDL waits
+    // for the backup's transaction. Its read of those rows must not wait behind that DDL request: a session that had not
     // yet locked the table would, while the backup waited for it.
     const backupDir = await mkdtemp(join(home, "backup-"));
     const verificationId = randomUUID();
@@ -1315,7 +1315,7 @@ describe("what is kept while connection content deletion is off, and its limit, 
       holder.release();
       held = false;
 
-      // The backup finishes: the DDL request, queued behind the copy session's transaction, is granted once it ends.
+      // The backup finishes: the DDL request, queued behind the backup's transaction, is granted once it commits.
       let settled = false;
       const finished = backup.then((result) => { settled = true; return result; });
       const deadline = Date.now() + DEADLINE_MS;
@@ -1344,8 +1344,8 @@ describe("what is kept while connection content deletion is off, and its limit, 
   }, 180_000);
 
   it("finishes a COPY backup whose table ends in a row larger than the stream's buffer, and reads on", async () => {
-    // A row of 100 KiB, more than a stream's 64 KiB buffer, is the last row COPY sends for verification. The backup
-    // reads it on that table's copy session, then must go on to the next tables and commit within the deadline.
+    // A row of 100 KiB, more than a stream's 64 KiB buffer, is the last row of verification. The backup reads it for
+    // that table's COPY section, then must go on to the next tables and commit within the deadline.
     const verificationId = randomUUID();
     const large = "x".repeat(100 * 1024);
     await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
@@ -1383,124 +1383,24 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("fails a COPY backup whose copy session is lost between its count and its COPY, and keeps no archive", async () => {
-    // The backup reaches the database through a relay in this test. When the session that imported the backup's
-    // snapshot has counted verification's rows, the relay holds that answer, commits a second row from another session,
-    // then hands the answer over and closes that connection, as a dropped connection would be closed. The session is
-    // now lost while it waits between the count and the COPY. A COPY run on a new session would read the second row,
-    // outside the snapshot the backup counted in, and the archive would mix two moments. The backup must fail instead,
-    // leave no archive and prune nothing.
-    const beforeId = randomUUID();
-    const lateId = randomUUID();
+  it("reads every table of a COPY backup on its one database session", async () => {
+    // The backup reaches the database through a relay in this test, which counts the connections it is asked for.
+    // An auto backup with a transform must finish with verification's COPY section (one fixture row) in its archive,
+    // having opened one connection: every table is counted and read in its one snapshot, on that session.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-one-session-"));
+    const verificationId = randomUUID();
     await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
-      values (${beforeId}, 'kept-storage-lost-copy', 'before', now() + interval '1 hour', now(), now())`);
-    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-lost-copy-"));
+      values (${verificationId}, 'kept-storage-one-session', 'fixture', now() + interval '1 hour', now(), now())`);
     const target = new URL(database.connectionString);
-    const countQuery = Buffer.from('SELECT count(*)::int AS n FROM "public"."verification"');
-    const readyInTransaction = Buffer.from([0x5a, 0, 0, 0, 5, 0x54]);
-    const sockets = new Set<Socket>();
-    let armed = false;
-    let dropped = false;
-    const relay = createNetServer((client) => {
-      sockets.add(client);
-      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
-      sockets.add(upstream);
-      let sent = Buffer.alloc(0);
-      let held = Buffer.alloc(0);
-      let watching = false;
-      let imported = false;
-      client.on("data", (chunk: Buffer) => {
-        if (!dropped && !armed) {
-          sent = Buffer.concat([sent, chunk]).subarray(-4096);
-          if (sent.includes("SET TRANSACTION SNAPSHOT")) imported = true;
-          if (imported && sent.includes(countQuery)) { armed = true; watching = true; }
-        }
-        upstream.write(chunk);
-      });
-      upstream.on("data", (chunk: Buffer) => {
-        if (!watching) { client.write(chunk); return; }
-        held = Buffer.concat([held, chunk]);
-        if (!held.includes(readyInTransaction)) return;
-        watching = false;
-        const answer = held;
-        void db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
-          values (${lateId}, 'kept-storage-lost-copy', 'late', now() + interval '1 hour', now(), now())`).then(() => {
-          // The answer is handed over first; then both sides close, as when the connection drops.
-          dropped = true;
-          client.end(answer, () => { client.destroy(); upstream.destroy(); });
-        }, (error: unknown) => client.destroy(error as Error));
-      });
-      const close = () => { client.destroy(); upstream.destroy(); };
-      client.on("error", close).on("close", close);
-      upstream.on("error", close).on("close", () => { if (!dropped) close(); });
-    });
-    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
-    const relayed = new URL(database.connectionString);
-    relayed.hostname = "127.0.0.1";
-    relayed.port = String((relay.address() as AddressInfo).port);
-    let verified = 0;
-    try {
-      let failure: unknown = null;
-      let result: { backupFile: string } | null = null;
-      try {
-        result = await runDatabaseBackup({
-          connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
-          backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
-          verifyBeforePrune: async () => { verified += 1; },
-        });
-      } catch (error) {
-        failure = error;
-      }
-      expect(dropped, "the relay closed the copy session between its count and its COPY").toBe(true);
-      const mixed = result ? gunzipSync(await readFile(result.backupFile)).toString("utf8").includes(lateId) : false;
-      expect(failure, `the backup succeeded${mixed ? ", holding the row committed after its count" : ""}`).not.toBeNull();
-      expect(verified, "no archive reached the check before pruning").toBe(0);
-      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
-    } finally {
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolve) => relay.close(() => resolve()));
-      await db.execute(sql`delete from verification where id in (${beforeId}, ${lateId})`);
-      await rm(backupDir, { recursive: true, force: true });
-    }
-  }, 180_000);
-
-  it("fails a COPY backup whose copy connection drops at its first query's answer, and keeps no archive", async () => {
-    // The backup reaches the database through a relay in this test. Its first connection is the backup's own session;
-    // each later one is a table's copy session. On the first copy connection, the relay closes the connection when the
-    // database answers the first query sent on it (a driver's read of the array types, or the backup's BEGIN), before
-    // the answer reaches the driver, and lets every later connection through. The backup must settle within the
-    // deadline, failed, with no archive, no partial file and no check before pruning, rather than wait for ever.
-    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-setup-"));
-    const target = new URL(database.connectionString);
-    const firstQueries = [Buffer.from("select b.oid, b.typarray"), Buffer.from("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")];
     const sockets = new Set<Socket>();
     let connections = 0;
-    let dropped = false;
     const relay = createNetServer((client) => {
       sockets.add(client);
       connections += 1;
-      const copyConnection = connections === 2;
       const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
       sockets.add(upstream);
-      let sent = Buffer.alloc(0);
-      let armed = false;
-      client.on("data", (chunk: Buffer) => {
-        if (copyConnection && !dropped && !armed) {
-          sent = Buffer.concat([sent, chunk]).subarray(-4096);
-          if (firstQueries.some((query) => sent.includes(query))) armed = true;
-        }
-        upstream.write(chunk);
-      });
-      upstream.on("data", (chunk: Buffer) => {
-        if (armed && !dropped) {
-          // The first query's answer is withheld, and the connection closes as a dropped one would.
-          dropped = true;
-          client.destroy();
-          upstream.destroy();
-          return;
-        }
-        client.write(chunk);
-      });
+      client.pipe(upstream);
+      upstream.pipe(client);
       const close = () => { client.destroy(); upstream.destroy(); };
       client.on("error", close).on("close", close);
       upstream.on("error", close).on("close", close);
@@ -1509,114 +1409,67 @@ describe("what is kept while connection content deletion is off, and its limit, 
     const relayed = new URL(database.connectionString);
     relayed.hostname = "127.0.0.1";
     relayed.port = String((relay.address() as AddressInfo).port);
-    let verified = 0;
     try {
-      let settled = false;
-      let failure: unknown = null;
-      const backup = runDatabaseBackup({
+      const { backupFile } = await runDatabaseBackup({
         connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
         backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
-        verifyBeforePrune: async () => { verified += 1; },
-      }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
-      const deadline = Date.now() + DEADLINE_MS;
-      while (!settled) {
-        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection dropped at its first query");
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      await backup;
-      expect(dropped, "the relay dropped a copy connection at its first query's answer").toBe(true);
-      expect(failure, "the backup succeeded").not.toBeNull();
-      expect(verified, "no archive reached the check before pruning").toBe(0);
-      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+      });
+      const archive = gunzipSync(await readFile(backupFile)).toString("utf8");
+      expect(connections, "connections the backup opened").toBe(1);
+      expect(archive).toContain(`COPY "public"."verification" (`);
+      expect(archive).toContain(verificationId);
     } finally {
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await db.execute(sql`delete from verification where id = ${verificationId}`);
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
 
-  it("waits for a copy connection whose first answer is late, finishes, and leaves none of its connections open", async () => {
-    // The same relay holds, on the first copy connection, the database's answer to the first query sent on it for
-    // eight seconds, then passes it on. The backup runs with a one-second connect timeout. It must finish within the
-    // deadline, and once it has, every connection it opened through the relay must close: no connection may be opened
-    // again for a request the backup has given up.
-    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-late-"));
-    const target = new URL(database.connectionString);
-    const firstQueries = [Buffer.from("select b.oid, b.typarray"), Buffer.from("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")];
-    const sockets = new Set<Socket>();
-    let connections = 0;
-    let open = 0;
-    let held = false;
-    const relay = createNetServer((client) => {
-      sockets.add(client);
-      connections += 1;
-      open += 1;
-      client.once("close", () => { open -= 1; });
-      const copyConnection = connections === 2;
-      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
-      sockets.add(upstream);
-      let sent = Buffer.alloc(0);
-      let holding: Buffer[] | null = null;
-      let armed = false;
-      client.on("data", (chunk: Buffer) => {
-        if (copyConnection && !held && !armed) {
-          sent = Buffer.concat([sent, chunk]).subarray(-4096);
-          if (firstQueries.some((query) => sent.includes(query))) armed = true;
-        }
-        upstream.write(chunk);
-      });
-      upstream.on("data", (chunk: Buffer) => {
-        if (holding) { holding.push(chunk); return; }
-        if (armed && !held) {
-          held = true;
-          holding = [chunk];
-          const releaseAt = Date.now() + 8_000;
-          void (async () => {
-            while (Date.now() < releaseAt && !client.destroyed) await new Promise((resolve) => setTimeout(resolve, 50));
-            const late = Buffer.concat(holding!);
-            holding = null;
-            if (!client.destroyed) client.write(late);
-          })();
-          return;
-        }
-        client.write(chunk);
-      });
-      const close = () => { client.destroy(); upstream.destroy(); };
-      client.on("error", close).on("close", close);
-      upstream.on("error", close).on("close", close);
-    });
-    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
-    const relayed = new URL(database.connectionString);
-    relayed.hostname = "127.0.0.1";
-    relayed.port = String((relay.address() as AddressInfo).port);
+  it("writes a COPY section byte for byte as PostgreSQL's COPY TO writes the same rows", async () => {
+    // A fixture table holds values COPY's text format must escape or spell out: a tab, a newline, a carriage return, a
+    // backslash and the other control characters COPY escapes, a control character it does not, multibyte text, NULL,
+    // bytes, an array, JSON, a time with its zone, a float and a number. The archive's section for that table must equal
+    // what COPY TO writes for it, read on a session of the test's own, with no row committed in between.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-text-"));
+    await db.execute(sql.raw(`create table kept_storage_copy_text (
+      id int primary key, label text, payload bytea, numbers int[], document jsonb, at timestamptz, ratio float8, amount numeric)`));
     try {
-      let settled = false;
-      let failure: unknown = null;
-      const backup = runDatabaseBackup({
-        connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
-        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"], connectTimeoutSeconds: 1,
-      }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
-      const deadline = Date.now() + DEADLINE_MS;
-      while (!settled) {
-        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection's late first answer");
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      await db.execute(sql.raw(String.raw`insert into kept_storage_copy_text values
+        (1, E'tab\there\nnew line\rreturn back\\slash \b\f\x0b \x01 é 雪', '\x00ff5c09'::bytea, '{1,NULL,3}',
+         '{"a": "b\\tc", "n": [1, 2]}', '2026-12-21 04:00:00.123456+00', 0.1, 12345.678900),
+        (2, NULL, NULL, NULL, NULL, NULL, 'NaN', NULL),
+        (3, '', '\x'::bytea, '{}', '[]', '-infinity', -0.000001, -1)`));
+      const { backupFile } = await runDatabaseBackup({
+        connectionString: database.connectionString, backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+      });
+      const archive = gunzipSync(await readFile(backupFile));
+      const header = Buffer.from('COPY "public"."kept_storage_copy_text" ("id", "label", "payload", "numbers", "document", "at", "ratio", "amount") FROM stdin;\n');
+      const start = archive.indexOf(header);
+      expect(start, "the fixture table's COPY section").toBeGreaterThanOrEqual(0);
+      // The section ends at its terminator line; the rows before it each end in a newline.
+      const end = archive.indexOf(Buffer.from("\n\\.\n"), start + header.length);
+      expect(end).toBeGreaterThan(start);
+      const written = archive.subarray(start + header.length, end + 1);
+      const reader = createDb(database.connectionString);
+      try {
+        const stream = await reader.$client
+          .unsafe('COPY "public"."kept_storage_copy_text" ("id", "label", "payload", "numbers", "document", "at", "ratio", "amount") TO STDOUT')
+          .readable();
+        const chunks: Buffer[] = [];
+        for await (const chunk of stream) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+        const copied = Buffer.concat(chunks);
+        expect(copied.length, "COPY TO wrote the three rows").toBeGreaterThan(0);
+        expect(written.toString("latin1")).toBe(copied.toString("latin1"));
+      } finally {
+        await reader.$client.end();
       }
-      await backup;
-      expect(held, "the relay held a copy connection's first answer").toBe(true);
-      const closedBy = Date.now() + DEADLINE_MS;
-      while (open > 0) {
-        if (Date.now() > closedBy) {
-          throw new Error(`${open} of the backup's connections stayed open after it settled (${failure ? "failed" : "finished"})`);
-        }
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      expect(failure, "the backup failed").toBeNull();
     } finally {
-      for (const socket of sockets) socket.destroy();
-      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await db.execute(sql.raw("drop table if exists kept_storage_copy_text"));
       await rm(backupDir, { recursive: true, force: true });
     }
-  }, 240_000);
+  }, 180_000);
 
   it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
     // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second

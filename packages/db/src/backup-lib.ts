@@ -73,6 +73,37 @@ type ExtensionDefinition = {
 
 const DEFAULT_BACKUP_WRITE_BUFFER_BYTES = 1024 * 1024;
 const BACKUP_DATA_CURSOR_ROWS = 100;
+
+const COPY_TEXT_ESCAPES = new Map<number, string>([
+  [0x08, "\\b"], [0x09, "\\t"], [0x0a, "\\n"], [0x0b, "\\v"], [0x0c, "\\f"], [0x0d, "\\r"], [0x5c, "\\\\"],
+]);
+
+/**
+ * One row in COPY's text format, from each column's text output as the server sent it (null for NULL): columns joined
+ * by a tab and ended by a newline, NULL as \N, and a backslash and the control characters COPY TO escapes written as
+ * COPY TO writes them. The escaped bytes are all below 0x80, so a multibyte UTF-8 character is never split.
+ */
+function copyTextRow(row: (Buffer | null)[]): Buffer {
+  const parts: Buffer[] = [];
+  row.forEach((value, index) => {
+    if (index > 0) parts.push(Buffer.from("\t"));
+    if (value === null) {
+      parts.push(Buffer.from("\\N"));
+      return;
+    }
+    let start = 0;
+    for (let i = 0; i < value.length; i++) {
+      const escape = COPY_TEXT_ESCAPES.get(value[i]!);
+      if (escape === undefined) continue;
+      if (i > start) parts.push(value.subarray(start, i));
+      parts.push(Buffer.from(escape));
+      start = i + 1;
+    }
+    if (start < value.length) parts.push(value.subarray(start));
+  });
+  parts.push(Buffer.from("\n"));
+  return Buffer.concat(parts);
+}
 const BACKUP_CLI_STDERR_BYTES = 64 * 1024;
 const BACKUP_BREAKPOINT_DETECT_BYTES = 64 * 1024;
 
@@ -601,16 +632,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // connection and no connection lifetime, so BEGIN, every read below on this client and COMMIT run on that one
     // session. If the driver ever replaced it, later reads would run outside the snapshot: the backup reads its
     // session's process id inside the transaction, right after BEGIN and again before COMMIT, and fails if they
-    // differ. The COPY reads run on other sessions, each joined to this snapshot (below).
+    // differ. The COPY sections are read on this session too (below), so the whole archive is one snapshot.
     const sessionProcessId = async () => (await sql<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`)[0]?.pid;
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     // Read inside the transaction, so a pooler that serves each transaction on its own backend compares one backend.
     const snapshotSession = await sessionProcessId();
-    // COPY reads run on a client of their own per table, joined to this transaction's snapshot: COPY output read through
-    // the driver can end with that client's socket paused, so it is never reused for another query.
-    const copySnapshot = effectiveBackupEngine === "javascript"
-      ? null
-      : (await sql<{ snapshot: string }[]>`SELECT pg_export_snapshot() AS snapshot`)[0]?.snapshot ?? null;
     await (async () => {
 
       const emit = (line: string) => writer.emit(line);
@@ -985,71 +1011,32 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         if (excludedTableNames.has(currentTableKey)) continue;
         const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
         if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
-          if (!copySnapshot) throw new Error("The backup's snapshot was not exported, so a table cannot be copied in it");
-          // The table is counted and copied only on this client, in the backup's snapshot. The backup's own transaction
-          // takes no lock on it, so a lock request queued on the table waits for this client alone, which ends here.
-          // Each physical connection of this client that closes before the client is ended fails the table, and with
-          // it the backup: every step below races the close, and no step starts once it has happened. The driver
-          // would otherwise run a later query on a new session, outside the imported snapshot, and a query it wrote
-          // to a connection that was closing could be left unanswered. The client fetches no types, so the first
-          // query it sends is the backup's BEGIN; a connection lost while the driver is still opening it is opened
-          // again before any query runs, and once a query has been sent, a close fails the table.
-          let copyClientEnding = false;
-          let copySessionLost: Error | null = null;
-          let rejectCopySessionLost: (error: Error) => void = () => undefined;
-          const copySessionLostSignal = new Promise<never>((_, reject) => { rejectCopySessionLost = reject; });
-          copySessionLostSignal.catch(() => undefined);
-          const copyClient = connectPostgres(opts.connectionString, {
-            max: 1, connect_timeout: connectTimeout, max_lifetime: null, fetch_types: false,
-            onclose: () => {
-              if (copyClientEnding || copySessionLost) return;
-              copySessionLost = new Error(
-                `The backup's database session copying ${schema_name}.${tablename} closed before it finished, so the backup stopped`,
-              );
-              rejectCopySessionLost(copySessionLost);
-            },
-          });
-          const onCopySession = <T>(step: () => PromiseLike<T>): Promise<T> => {
-            if (copySessionLost) return Promise.reject(copySessionLost);
-            return Promise.race([Promise.resolve(step()), copySessionLostSignal]);
-          };
-          try {
-            await onCopySession(() => copyClient.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"));
-            await onCopySession(() => copyClient.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`));
-            const copyCount = await onCopySession(
-              () => copyClient.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`),
-            );
-            if ((copyCount[0]?.n ?? 0) === 0) continue;
-            const copyCols = await sql<{ column_name: string }[]>`
-              SELECT column_name
-              FROM information_schema.columns
-              WHERE table_schema = ${schema_name} AND table_name = ${tablename}
-              ORDER BY ordinal_position
-            `;
-            const copyColNames = copyCols.map((c) => `"${c.column_name}"`).join(", ");
-            emit(`-- Data for: ${schema_name}.${tablename} (${copyCount[0]!.n} rows)`);
-            emit(`COPY ${qualifiedTableName} (${copyColNames}) FROM stdin;`);
-            await writer.writeRaw("\n");
-            const copyStream = await onCopySession(
-              () => copyClient.unsafe(`COPY ${qualifiedTableName} (${copyColNames}) TO STDOUT`).readable(),
-            );
-            const copyChunks = copyStream[Symbol.asyncIterator]();
-            for (;;) {
-              const next = await onCopySession(() => copyChunks.next());
-              if (next.done) break;
-              const chunk: unknown = next.value;
-              await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-            }
-            // The rows are read; a close from here on is the client's own end.
-            copyClientEnding = true;
-            await writer.writeRaw("\\.\n");
-            emitStatementBoundary();
-            emit("");
-          } finally {
-            // Bounded, and no further query on this client: its read-only transaction ends with it.
-            copyClientEnding = true;
-            await copyClient.end({ timeout: 5 });
+          // A COPY section, read in this transaction's snapshot on its one session. The rows are read through a cursor,
+          // as each column's text output (the type's output function, as COPY TO writes it), and written in COPY's text
+          // format. The driver's COPY stream is not used: it can end with its connection's socket paused, after which
+          // no later query on that session is answered.
+          const copyCount = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
+          if ((copyCount[0]?.n ?? 0) === 0) continue;
+          const copyCols = await sql<{ column_name: string }[]>`
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = ${schema_name} AND table_name = ${tablename}
+            ORDER BY ordinal_position
+          `;
+          const copyColNames = copyCols.map((c) => quoteIdentifier(c.column_name)).join(", ");
+          emit(`-- Data for: ${schema_name}.${tablename} (${copyCount[0]!.n} rows)`);
+          emit(`COPY ${qualifiedTableName} (${copyColNames}) FROM stdin;`);
+          await writer.writeRaw("\n");
+          const copyRows = sql
+            .unsafe(`SELECT ${copyColNames} FROM ${qualifiedTableName}`)
+            .raw()
+            .cursor(BACKUP_DATA_CURSOR_ROWS) as AsyncIterable<(Buffer | null)[][]>;
+          for await (const rows of copyRows) {
+            await writer.writeRaw(Buffer.concat(rows.map(copyTextRow)));
           }
+          await writer.writeRaw("\\.\n");
+          emitStatementBoundary();
+          emit("");
           continue;
         }
         const count = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
