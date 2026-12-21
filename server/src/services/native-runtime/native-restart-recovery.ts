@@ -251,7 +251,7 @@ export async function liveWarmSessionOwnerRetryAt(input: {
   // The owner closed the session (for example, handing it over to this waiting run): nothing is left to wait for,
   // although its process is still alive.
   if (warmSessionOwnerClosed(owner)) return null;
-  // A closing owner is still held until its close settles, but the closing
+  // Fork: a closing owner is still held until its close settles, but the closing
   // marker never removes the finite idle-plus-margin cutoff: a stale marker
   // must not strand a waiter forever.
   const releasedAt = (input.finishedAt ?? owner.updatedAt).getTime();

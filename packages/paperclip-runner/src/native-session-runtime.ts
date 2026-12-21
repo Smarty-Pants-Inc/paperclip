@@ -200,6 +200,7 @@ const QUARANTINED_SESSION_ADMISSION_GRACE_MS =
 // unexpected third generation instead of permitting an unbounded owner chain.
 const MAX_QUARANTINED_SESSION_ADMISSION_OWNER_PHASES = 2;
 
+// Fork: a quarantined cleanup reports its final settlement to the warm-owner close observer.
 type NativeSessionCleanupSettlement =
   | { ok: true }
   | { ok: false; error?: unknown };
@@ -213,6 +214,7 @@ interface QuarantinedSessionCleanup {
   recoveryMaxAttempts: number | null;
   timer: ReturnType<typeof setTimeout> | null;
   operatorRecoveryRequired: boolean;
+  // Fork: the settlement a quarantined cleanup reports to the close observer.
   lastError?: unknown;
   settled: Promise<NativeSessionCleanupSettlement>;
   settle: (outcome: NativeSessionCleanupSettlement) => void;
@@ -260,6 +262,7 @@ export function completeRetainedNativeSessionCleanup(
   for (const entry of matches) {
     quarantinedSessionCleanups.delete(entry);
     announceCleanupSettled(entry.domain);
+    // Fork: settle the close observer when the retained cleanup completes.
     entry.settle({ ok: true });
   }
   return matches.length;
@@ -290,6 +293,7 @@ export function completeTerminatedRemoteNativeSessionCleanup(binding: {
     entry.timer = null;
     quarantinedSessionCleanups.delete(entry);
     announceCleanupSettled(entry.domain);
+    // Fork: settle the close observer when the retained cleanup completes.
     entry.settle({ ok: true });
   }
   return true;
@@ -331,6 +335,7 @@ export function completeTerminatedRemoteNativeSessionCleanupForTask(input: {
     entry.timer = null;
     quarantinedSessionCleanups.delete(entry);
     announceCleanupSettled(entry.domain);
+    // Fork: settle the close observer when the retained cleanup completes.
     entry.settle({ ok: true });
     retired += 1;
   }
@@ -357,6 +362,7 @@ export function completeTerminatedLocalNativeSessionCleanup(binding: {
     if (entry.timer) clearTimeout(entry.timer);
     quarantinedSessionCleanups.delete(entry);
     announceCleanupSettled(entry.domain);
+    // Fork: settle the close observer when the retained cleanup completes.
     entry.settle({ ok: true });
   }
   return true;
@@ -744,6 +750,7 @@ async function runAbortableOperationWithin<T>(input: {
   }
 }
 
+// Fork: report a retained cleanup's final settlement so the closing warm owner is cleared and its waiter answered.
 function reportRetainedCleanupClose(
   onCloseStarted: ExecuteNativeSessionOptions["onSessionCloseStarted"],
   cleanup: Promise<void>,
@@ -770,6 +777,7 @@ async function disposeUnadmittedSession(
   session: NativeSession,
   reason: string,
   cleanupDomain: NativeSessionCleanupDomain,
+  // Fork: the close observer for this session's cleanup settlement.
   onCloseStarted?: ExecuteNativeSessionOptions["onSessionCloseStarted"],
 ): Promise<void> {
   // A provider may ignore abort and return a session after its caller has
@@ -778,6 +786,7 @@ async function disposeUnadmittedSession(
   // Retain slow or failed cleanup in the same admission gate as an admitted
   // session: the absence of an onSession publication does not mean provider
   // resources have already been released.
+  // Fork: keep the quarantine settlement for the close observer.
   const retained = retainUnadmittedSessionCleanup(
     session,
     reason,
@@ -794,11 +803,13 @@ function retainUnadmittedSessionCleanup(
   session: NativeSession,
   reason: string,
   cleanupDomain: NativeSessionCleanupDomain,
+  // Fork: the close observer for this session's cleanup settlement.
   onCloseStarted?: ExecuteNativeSessionOptions["onSessionCloseStarted"],
 ): {
   cleanup: Promise<void>;
   quarantined: () => Promise<NativeSessionCleanupSettlement> | null;
 } {
+  // Fork: remember a quarantine so its final settlement reaches the close observer.
   let quarantined: Promise<NativeSessionCleanupSettlement> | null = null;
   const cleanup = (async () => {
     let attempt = Promise.resolve().then(() => session.close({ reason }));
@@ -809,6 +820,7 @@ function retainUnadmittedSessionCleanup(
         return;
       } catch (error) {
         if (error instanceof NativeSessionCloseUnrecoverableError) {
+          // Fork: keep the quarantine settlement.
           quarantined = quarantineSessionCleanup(
             session,
             cleanupDomain,
@@ -818,6 +830,7 @@ function retainUnadmittedSessionCleanup(
           throw error;
         }
         if (retryCount >= MAX_FAILED_SESSION_CLOSE_RETRIES) {
+          // Fork: keep the quarantine settlement.
           quarantined = quarantineSessionCleanup(
             session,
             cleanupDomain,
@@ -837,6 +850,7 @@ function retainUnadmittedSessionCleanup(
     }
   })();
   retainFailedSessionCleanupOwner(cleanup, cleanupDomain);
+  // Fork: report the retained cleanup's settlement to the close observer.
   reportRetainedCleanupClose(onCloseStarted, cleanup, () => quarantined);
   return { cleanup, quarantined: () => quarantined };
 }
@@ -882,12 +896,13 @@ async function quarantineRetainedSession(
   onSession: ExecuteNativeSessionOptions["onSession"],
   reason: string,
   cleanupDomain: NativeSessionCleanupDomain,
+  // Fork: the close observer for this session's cleanup settlement.
   onCloseStarted?: ExecuteNativeSessionOptions["onSessionCloseStarted"],
 ): Promise<void> {
   // Eviction and provider cleanup are independent obligations. Keep both
   // observed so a throwing owner callback cannot prevent close from starting,
   // and a broken provider cannot keep the failed execution pending forever.
-  // Evict synchronously first so the owner's close observer sees the
+  // Fork: evict synchronously first so the owner's close observer sees the
   // closing owner before cleanup reports that its close started.
   let eviction: Promise<unknown>;
   try {
@@ -1067,6 +1082,7 @@ function quarantineSessionCleanup(
   cleanupDomain: NativeSessionCleanupDomain,
   operatorRecoveryRequired = false,
   cause?: unknown,
+// Fork: quarantineSessionCleanup answers with its final settlement.
 ): Promise<NativeSessionCleanupSettlement> {
   const existing = [...quarantinedSessionCleanups].find(
     (entry) => entry.session === session,
@@ -1076,13 +1092,17 @@ function quarantineSessionCleanup(
       announceCleanupQuarantine(session, true, cause);
     if (operatorRecoveryRequired) {
       existing.operatorRecoveryRequired = true;
+      // Fork: keep the last cleanup error for the settlement.
       existing.lastError = cause;
       if (existing.timer) clearTimeout(existing.timer);
       existing.timer = null;
+      // Fork: settle the close observer with this cleanup outcome.
       existing.settle({ ok: false, error: cause });
     }
+    // Fork: answer with the cleanup's settlement.
     return existing.settled;
   }
+  // Fork: one settlement per quarantined cleanup, settled once.
   let resolveSettled!: (outcome: NativeSessionCleanupSettlement) => void;
   const settled = new Promise<NativeSessionCleanupSettlement>((resolve) => {
     resolveSettled = resolve;
@@ -1108,7 +1128,9 @@ function quarantineSessionCleanup(
   quarantinedSessionCleanups.add(cleanup);
   announceCleanupQuarantine(session, operatorRecoveryRequired, cause);
   if (operatorRecoveryRequired) {
+    // Fork: settle the close observer with this cleanup outcome.
     cleanup.settle({ ok: false, error: cause });
+    // Fork: answer with the cleanup's settlement.
     return cleanup.settled;
   }
   startQuarantinedSessionCleanupRecovery(
@@ -1116,6 +1138,7 @@ function quarantineSessionCleanup(
     MAX_QUARANTINED_SESSION_CLOSE_RETRIES,
     "native session quarantined cleanup recovery",
   );
+  // Fork: answer with the cleanup's settlement.
   return cleanup.settled;
 }
 
@@ -1131,6 +1154,7 @@ function startQuarantinedSessionCleanupRecovery(
     cleanup.automaticAttempts;
   const boundedMaxAttempts = Math.min(maxAttempts, remainingAttempts);
   if (boundedMaxAttempts <= 0) {
+    // Fork: settle the close observer with this cleanup outcome.
     cleanup.settle({ ok: false, error: cleanup.lastError });
     return Promise.resolve();
   }
@@ -1157,13 +1181,16 @@ function startQuarantinedSessionCleanupRecovery(
         await attempt;
         quarantinedSessionCleanups.delete(cleanup);
         announceCleanupSettled(cleanup.domain);
+        // Fork: settle the close observer with this cleanup outcome.
         cleanup.settle({ ok: true });
       } catch (error) {
+        // Fork: keep the last cleanup error for the settlement.
         cleanup.lastError = error;
         if (error instanceof NativeSessionCloseUnrecoverableError) {
           if (!cleanup.operatorRecoveryRequired)
             announceCleanupQuarantine(cleanup.session, true, error);
           cleanup.operatorRecoveryRequired = true;
+          // Fork: settle the close observer with this cleanup outcome.
           cleanup.settle({ ok: false, error });
         }
         // Retain the quarantine after this finite, sequential retry batch.
@@ -1184,6 +1211,7 @@ function startQuarantinedSessionCleanupRecovery(
         cleanup.recoveryMaxAttempts = null;
       }
       scheduleQuarantinedSessionCleanup(cleanup);
+      // Fork: a cleanup that has used its automatic attempts settles the close observer instead of waiting.
       if (
         quarantinedSessionCleanups.has(cleanup) &&
         !cleanup.operatorRecoveryRequired &&
@@ -1191,6 +1219,7 @@ function startQuarantinedSessionCleanupRecovery(
         !cleanup.timer &&
         cleanup.automaticAttempts >= MAX_QUARANTINED_SESSION_AUTOMATIC_CLOSE_ATTEMPTS
       )
+        // Fork: settle the close observer with this cleanup outcome.
         cleanup.settle({ ok: false, error: cleanup.lastError });
     })
     .catch(() => undefined);
@@ -1256,6 +1285,7 @@ function takeOverRetainedRunnerCleanups(
     if (!cleanup.attempt && !cleanup.recovery)
       announceCleanupSettled(cleanup.domain);
     if (!cleanup.attempt && !cleanup.recovery)
+      // Fork: settle the close observer with this cleanup outcome.
       cleanup.settle({ ok: true });
   }
 }
@@ -3014,6 +3044,7 @@ export async function executeNativeSession(
         options.onSession,
         "native session attachment failed",
         cleanupDomain,
+        // Fork: pass the close observer so this cleanup's settlement reaches it.
         options.onSessionCloseStarted,
       );
       throw error;
@@ -3074,6 +3105,7 @@ export async function executeNativeSession(
                   lateRecovery.session,
                   "native session provider recovery timed out",
                   cleanupDomain,
+                  // Fork: pass the close observer so this cleanup's settlement reaches it.
                   options.onSessionCloseStarted,
                 );
               }
@@ -3201,6 +3233,7 @@ export async function executeNativeSession(
             lateSession,
             "native session replacement bootstrap timed out",
             cleanupDomain,
+            // Fork: pass the close observer so this cleanup's settlement reaches it.
             options.onSessionCloseStarted,
           ),
       });
@@ -3233,6 +3266,7 @@ export async function executeNativeSession(
           lateSession,
           "native session bootstrap timed out",
           cleanupDomain,
+          // Fork: pass the close observer so this cleanup's settlement reaches it.
           options.onSessionCloseStarted,
         ),
     });
@@ -3253,6 +3287,7 @@ export async function executeNativeSession(
         options.onSession,
         "native control-plane run admission failed",
         cleanupDomain,
+        // Fork: pass the close observer so this cleanup's settlement reaches it.
         options.onSessionCloseStarted,
       );
     }
@@ -3297,6 +3332,7 @@ export async function executeNativeSession(
       // fails, retain one ordered, delay-bounded production recovery within a
       // finite retry budget. A still-pending attempt is never overlapped or
       // replaced, and repeated terminal failure cannot create an immortal loop.
+      // Fork: remember a quarantine so its final settlement reaches the close observer.
       let quarantined: Promise<NativeSessionCleanupSettlement> | null = null;
       const recovery = (async () => {
         let attempt = firstAttempt;
@@ -3307,6 +3343,7 @@ export async function executeNativeSession(
             return;
           } catch (error) {
             if (error instanceof NativeSessionCloseUnrecoverableError) {
+              // Fork: keep the quarantine settlement.
               quarantined = quarantineSessionCleanup(
                 session,
                 cleanupDomain,
@@ -3316,6 +3353,7 @@ export async function executeNativeSession(
               throw error;
             }
             if (retryCount >= MAX_FAILED_SESSION_CLOSE_RETRIES) {
+              // Fork: keep the quarantine settlement.
               quarantined = quarantineSessionCleanup(
                 session,
                 cleanupDomain,
@@ -3336,9 +3374,10 @@ export async function executeNativeSession(
         }
       })();
       sessionCloseRecoveryPromise = recovery;
-      // Report the started close so the owner stays held until its final
+      // Fork: report the started close so the owner stays held until its final
       // cleanup settlement, including quarantine cleanup, settles.
       reportRetainedCleanupClose(
+        // Fork: pass the close observer so this cleanup's settlement reaches it.
         options.onSessionCloseStarted,
         recovery,
         () => quarantined,
