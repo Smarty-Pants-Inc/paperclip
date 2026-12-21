@@ -42,6 +42,12 @@ type InactiveSource = { root: string; manifestSha256: string; scopeDigest: strin
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
 
+// Retry checks the same scope under this lock before it installs a cache miss.
+// Both ends of an upload must participate, including the first pending row.
+export function lockNativeHarnessPublication(tx: Pick<Db, "execute">, ref: { companyId: string; scopeDigest: string }) {
+  return tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
+}
+
 export function durableNativeHarnessStorage(): StorageService | null {
   if (loadConfig().storageProvider === "s3") return getStorageService();
   if (process.env.PAPERCLIP_EPHEMERAL_SERVER === "true") fail("durable_storage_required");
@@ -226,6 +232,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     if (ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES) fail("size_limit_exceeded");
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
+      await lockNativeHarnessPublication(tx, binding);
       await tx.insert(nativeHarnessBackups).values({ ...binding, issueId: input.owner.issueId, runId: input.owner.runId,
         manifestSha256, reference: ref });
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
@@ -241,7 +248,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups_advisory", operation: "backup_publication",
-      }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
+      }, () => lockNativeHarnessPublication(tx, ref));
       const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups", operation: "backup_publication",
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)

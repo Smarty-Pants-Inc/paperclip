@@ -44,6 +44,8 @@ import { savedStallNoticeDenied } from "./stall-notice-access.fork.js";
 import { beforeCapTurn, capStart } from "./cap-start.fork.js";
 import { CAP_START_MESSAGE } from "./native-tool-call-limit.js";
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
+import { assertChatRestoreReservation, chatProviderDigest, NativeHarnessBackupRestoreRefusalError,
+  pinChatRestore, requireChatRestore, type ChatRestorePin } from "./failed-chat-restore.fork.js";
 import { SANDBOX_ALLOCATION_HOLDER_STATUSES } from "../sandbox-stop-and-retain.js";
 import { lockLeaseAllocation, retiredReusableLeasePredecessors } from "../environment-lease-handoff.js";
 import { PROVIDER_WORK_EVENT_TYPES } from "./stopped-follower.js";
@@ -6737,25 +6739,13 @@ export type NativeFailedRunRetryStateInput = {
   allowVerifiedBackup: boolean;
 };
 
-export const NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL = "native_harness_backup_restore_unavailable";
-/** A local retry-state miss could not be restored from a verified store copy.
- * Admission refuses retryably instead of treating the missing copy as a fresh
- * conversation. */
-export class NativeHarnessBackupRestoreRefusalError extends Error {
-  readonly code = NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL;
-  readonly retryable = true;
-  constructor(readonly reason: string, options?: ErrorOptions) {
-    super(NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL, options);
-    this.name = "NativeHarnessBackupRestoreRefusalError";
-  }
-}
-
 type NativeFailedRunRetryState =
   | { kind: "safe" }
   | { kind: "denied" }
-  | { kind: "missing_backup"; execution: NativeExecutionInput; root: string };
+  | { kind: "backup"; execution: NativeExecutionInput; root: string };
 
-function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput): NativeFailedRunRetryState {
+function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput,
+  candidate?: "inspect" | { root: string; ackedSourceSeq: number }): NativeFailedRunRetryState {
   const denied = { kind: "denied" } as const;
   const safe = { kind: "safe" } as const;
   try {
@@ -6837,14 +6827,11 @@ function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput
     let stateRoot = root;
     const direct = runnerdAuthorityLifecycle(root, identity);
     if (direct === "absent" && input.allowVerifiedBackup) {
-      const backup = verifyNativeHarnessBackup({
-        root,
-        execution,
-        runnerInstanceId: input.runnerInstanceId,
-      });
-      if (!backup) return { kind: "missing_backup", execution, root };
+      if (candidate === "inspect") return { kind: "backup", execution, root };
+      const backup = candidate ?? verifyNativeHarnessBackup({ root, execution, runnerInstanceId: input.runnerInstanceId });
+      if (!backup) return denied;
       stateRoot = backup.root;
-    }
+    } else if (candidate && candidate !== "inspect") return denied;
     if (runnerdAuthorityLifecycle(stateRoot, identity) !== "suspended")
       return denied;
     const runnerState = record(
@@ -6863,6 +6850,7 @@ function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput
       runnerState.runnerInstanceId !== identity.runnerInstanceId ||
       runnerState.normalizedSessionId !== identity.normalizedSessionId ||
       runnerState.environmentLeaseId !== identity.environmentLeaseId ||
+      (candidate && candidate !== "inspect" && runnerState.nextSourceSeq !== candidate.ackedSourceSeq + 1) ||
       !Array.isArray(runnerState.outbox) ||
       runnerState.outbox.length !== 0
     )
@@ -6914,36 +6902,133 @@ export function nativeFailedRunRetryStateIsSafe(input: NativeFailedRunRetryState
   return evaluateNativeFailedRunRetryState(input).kind === "safe";
 }
 
-/** Retry admission checks the local suspended state first. On a local miss,
- * restore the same integrity-checked store copy through the existing store
- * restore path, then re-check the exact retry proof. A missing or corrupt copy
- * is a typed, retryable refusal and never a fresh conversation. */
-export async function restoreNativeHarnessBackupForFailedRunRetry(
-  db: Db,
-  input: NativeFailedRunRetryStateInput,
-): Promise<boolean> {
-  const initial = evaluateNativeFailedRunRetryState(input);
-  if (initial.kind === "safe") return true;
-  if (initial.kind !== "missing_backup") return false;
-  const storage = durableNativeHarnessStorage();
-  if (!storage) throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
-  let restored: boolean;
+export type ChatRestorePlan = {
+  pin: ChatRestorePin; input: NativeFailedRunRetryStateInput; execution: NativeExecutionInput;
+  root: string; leaseIds: string[];
+};
+
+/** Inspect only bounded metadata under the chat authorization locks. A missing
+ * suspended copy is not authority to replace a damaged or unproven slot. */
+export async function planFailedChatRestore(tx: Db, input: NativeFailedRunRetryStateInput,
+  checkpointIdentity: unknown, leaseIds: string[]): Promise<boolean | ChatRestorePlan> {
+  const state = evaluateNativeFailedRunRetryState(input, "inspect");
+  if (state.kind !== "backup") return state.kind === "safe";
+  // Without a durable store keep the original read-only local proof.
   try {
-    restored = await restoreDurableNativeHarnessBackup({
-      db,
-      storage,
-      companyId: initial.execution.binding.companyId,
-      scopeDigest: createHash("sha256").update(nativeSessionScopeKey(initial.execution)).digest("hex"),
-      backupRoot: harnessBackupRoot(initial.root),
-      replaceLocal: true,
-      downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS,
+    if (!durableNativeHarnessStorage()) return nativeFailedRunRetryStateIsSafe(input);
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
+  }
+  const { execution, root } = state;
+  const identity = record(checkpointIdentity);
+  const ackedSourceSeq = readRunnerdControllerAckedSourceSeq(root);
+  requireChatRestore(input.recoveryMode === "exact_checkpoint_resume" && ackedSourceSeq !== null &&
+    identity.companyId === input.companyId && identity.agentId === input.agentId && identity.issueId === input.issueId &&
+    identity.runId === input.runId && identity.sessionId === input.nativeSessionId);
+  const pin = await pinChatRestore(tx, input, {
+    sourceRunId: input.runId, nativeSessionId: input.nativeSessionId, runnerInstanceId: input.runnerInstanceId,
+    scopeDigest: createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex"), ackedSourceSeq,
+    providerDigest: chatProviderDigest(input.providerSessionId, input.providerBackendSessionId),
+  });
+  return { input, execution, root, pin, leaseIds };
+}
+
+function chatBackupSlot(root: string) {
+  const parent = harnessBackupRoot(root);
+  const current = join(parent, "current");
+  let slot: "parent" | "previous" | "current" = "parent";
+  try {
+    requireChatRestore(isSafeNativeStateDirectory(root) &&
+      (!lstatSync(parent, { throwIfNoEntry: false }) || isSafeNativeStateDirectory(parent)));
+    slot = "previous";
+    requireChatRestore(!lstatSync(join(parent, slot), { throwIfNoEntry: false }));
+    slot = "current";
+    const existing = lstatSync(current, { throwIfNoEntry: false });
+    requireChatRestore(!existing || existing.isDirectory());
+    return { parent, current, existing };
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", slot);
+  }
+}
+
+export function assertChatBackupMetadata(plan: ChatRestorePlan, candidate?: string) {
+  const { pin, input } = plan;
+  const root = candidate ?? chatBackupSlot(plan.root).current;
+  try {
+    requireChatRestore(isSafeNativeStateDirectory(root) && readRunnerdControllerAckedSourceSeq(plan.root) === pin.ackedSourceSeq &&
+      evaluateNativeFailedRunRetryState(input, { root, ackedSourceSeq: pin.ackedSourceSeq }).kind === "safe");
+    const manifest = readBoundedNativeFile(join(root, "manifest.json"), NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large");
+    requireChatRestore(nativeHarnessBackupManifestSha256(manifest) === pin.manifestSha256 &&
+      plan.leaseIds.includes(JSON.parse(manifest.toString("utf8")).sourceProviderLeaseId));
+  } catch {
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", candidate ? "store" : "current");
+  }
+}
+
+/** The queue may have waited since verification. Check all local bytes
+ * again before launch, outside the transaction that reauthorizes the chat. */
+export async function verifyChatRestoreForDispatch(db: Db, execution: NativeExecutionInput, pin: ChatRestorePin) {
+  const root = scopedRunnerdStateRoot(execution);
+  requireChatRestore(createHash("sha256").update(nativeSessionScopeKey(execution)).digest("hex") === pin.scopeDigest);
+  try {
+    const { current } = chatBackupSlot(root);
+    const verified = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: pin.runnerInstanceId }, [current]);
+    if (verified && nativeHarnessBackupManifestSha256(readBoundedNativeFile(join(current, "manifest.json"),
+      NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "manifest_too_large")) === pin.manifestSha256) return;
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", "current");
+  } catch (error) {
+    const refusal = error instanceof NativeHarnessBackupRestoreRefusalError ? error
+      : new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", "current");
+    const { companyId, issueId, runId } = execution.binding;
+    const { publication } = await persistActivity(db, { companyId, runId, actorType: "system", actorId: "chat-retry",
+      action: "chat.failed_run_retry_backup_refused", entityType: "issue", entityId: issueId,
+      details: { code: "failed_chat_retry_backup_unavailable", slot: refusal.slot, reason: refusal.reason, nextAction: refusal.message } });
+    publishActivity(publication);
+    throw refusal;
+  }
+}
+
+/** No task or run lock during the download or directory digests. Publish only
+ * the verified directory, never rotate, recover from or remove either slot. */
+export async function stageFailedChatRestore(db: Db, plan: ChatRestorePlan,
+  publish: (commit: (current: ChatRestorePlan) => void) => Promise<void>) {
+  let staging: string | undefined;
+  let reauthorizing = false;
+  try {
+    const { root, execution, pin } = plan;
+    const slot = chatBackupSlot(root);
+    let candidate = slot.current;
+    if (!slot.existing) {
+      const storage = durableNativeHarnessStorage();
+      if (!storage) throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
+      staging = mkdtempSync(join(root, ".retry-"));
+      requireChatRestore(await restoreDurableNativeHarnessBackup({ db, storage, companyId: plan.input.companyId,
+        scopeDigest: pin.scopeDigest, backupRoot: staging, downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS }));
+      candidate = join(staging, "current");
+    }
+    const verified = await verifyNativeHarnessBackupStreamed({ root, execution, runnerInstanceId: pin.runnerInstanceId }, [candidate]);
+    if (!verified) throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", staging ? "store" : "current");
+    const provider = record(verified.manifest.providerSessionIdentity);
+    requireChatRestore(chatProviderDigest(provider.providerSessionId, provider.providerBackendSessionId) === pin.providerDigest);
+    reauthorizing = true;
+    await publish(current => {
+      const now = chatBackupSlot(root);
+      requireChatRestore(current.root === root &&
+        (slot.existing ? now.existing?.ino === slot.existing.ino && now.existing.dev === slot.existing.dev : !now.existing));
+      assertChatBackupMetadata(current, staging ? candidate : undefined);
+      if (staging) {
+        mkdirSync(now.parent, { recursive: true, mode: 0o700 });
+        renameSync(candidate, now.current);
+      }
     });
   } catch (error) {
-    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", { cause: error });
+    // A revoked chat grant is not a transient storage outage. Never expose
+    // the provider's storage exception as the public reason, though.
+    if (error instanceof NativeHarnessBackupRestoreRefusalError || (reauthorizing && error instanceof HttpError)) throw error;
+    throw new NativeHarnessBackupRestoreRefusalError();
+  } finally {
+    if (staging) await removeNativeHarnessBackup(staging);
   }
-  if (!restored) throw new NativeHarnessBackupRestoreRefusalError("store_copy_missing");
-  if (evaluateNativeFailedRunRetryState(input).kind === "safe") return true;
-  throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified");
 }
 
 /** Physical half of retrying a request rejected before provider admission.
@@ -17822,6 +17907,7 @@ async function executePaperclipNativeSessionAttempt(
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
+                if (run) await assertChatRestoreReservation(tx as unknown as Db, run);
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
                 }).where(and(
