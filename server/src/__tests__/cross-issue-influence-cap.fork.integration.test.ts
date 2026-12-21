@@ -1,0 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog,
+  agents,
+  companyMemberships,
+  heartbeatRuns,
+  issueComments,
+  issues,
+  principalPermissionGrants,
+} from "@paperclipai/db";
+import { createLocalAgentJwt } from "../agent-auth-jwt.js";
+import { recoveryPostgresSupport as support } from "./helpers/recovery-postgres.js";
+import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
+
+// The per-run cap on writes to other tasks, through the real server: real HTTP,
+// a signed agent token, the real routes and a real PostgreSQL. The cap brakes a
+// run gone wrong that touches many other agents' tasks, so it counts only acts
+// on others' work, once per act, and its number depends on the agent's trust.
+
+const LIMIT_ENV = "PAPERCLIP_CROSS_ISSUE_INFLUENCE_LIMIT";
+const OBSERVED = "issue.cross_issue_influence_observed";
+const REJECTED = "issue.cross_issue_influence_cap_rejected";
+
+if (!support.supported) console.warn(`Skipping cross-issue cap tests: ${support.reason}`);
+
+describe.skipIf(!support.supported)("cross-issue write cap: acts on others' work, once each, sized by trust", () => {
+  let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
+  const originalSecret = process.env.PAPERCLIP_AGENT_JWT_SECRET;
+  const originalLimit = process.env[LIMIT_ENV];
+
+  beforeAll(async () => {
+    process.env.PAPERCLIP_AGENT_JWT_SECRET = randomUUID();
+    delete process.env[LIMIT_ENV];
+    server = await startRunnerApiTestServer({ humanSessions: true });
+  }, 90_000);
+
+  afterEach(() => {
+    delete process.env[LIMIT_ENV];
+  });
+
+  afterAll(async () => {
+    await server?.close();
+    if (originalSecret === undefined) delete process.env.PAPERCLIP_AGENT_JWT_SECRET;
+    else process.env.PAPERCLIP_AGENT_JWT_SECRET = originalSecret;
+    if (originalLimit === undefined) delete process.env[LIMIT_ENV];
+    else process.env[LIMIT_ENV] = originalLimit;
+  });
+
+  type Actor = { agentId: string; runId: string; sourceIssueId: string; token: string };
+
+  /** A company with an acting agent on its source task, two other agents, and a way to add tasks. */
+  async function world() {
+    const f = await server.fixture({ disableWakeOnDemand: true, connectionScenario: "fresh" });
+    const db = server.db;
+    const [source] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const prefix = source!.identifier!.replace(/-\d+$/, "");
+    let issueNumber = 10;
+
+    const addAgent = async (name: string, permissions: Record<string, unknown> = {}) => {
+      const [agent] = await db.insert(agents).values({
+        companyId: f.companyId, name, role: "engineer", status: "idle", adapterType: "process",
+        adapterConfig: {}, runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: false } }, permissions,
+      }).returning();
+      await db.insert(companyMemberships).values({
+        companyId: f.companyId, principalType: "agent", principalId: agent!.id, status: "active", membershipRole: "member",
+      });
+      return agent!;
+    };
+    const grantAssign = async (agentId: string) => {
+      await db.insert(principalPermissionGrants).values({
+        companyId: f.companyId, principalType: "agent", principalId: agentId, permissionKey: "tasks:assign", scope: null,
+      });
+    };
+    const addTask = async (values: Partial<typeof issues.$inferInsert> = {}) => {
+      issueNumber += 1;
+      const [task] = await db.insert(issues).values({
+        companyId: f.companyId, projectId: f.projectId, issueNumber, identifier: `${prefix}-${issueNumber}`,
+        title: `Task ${issueNumber}`, status: "todo", ...values,
+      }).returning();
+      return task!;
+    };
+    const tokenFor = (agentId: string, adapterType: string, runId: string) =>
+      createLocalAgentJwt(agentId, f.companyId, adapterType, runId, f.responsibleUserId)!;
+
+    await db.insert(companyMemberships).values({
+      companyId: f.companyId, principalType: "agent", principalId: f.agentId, status: "active", membershipRole: "member",
+    });
+    await grantAssign(f.agentId);
+    const ordinary: Actor = {
+      agentId: f.agentId, runId: f.runId, sourceIssueId: f.issueId,
+      token: tokenFor(f.agentId, "paperclip_runner", f.runId),
+    };
+    const peerA = await addAgent("Peer A");
+    const peerB = await addAgent("Peer B");
+
+    /** A low-trust agent working its own review task, with a boundary over the project. */
+    const lowTrustActor = async (): Promise<Actor> => {
+      const agent = await addAgent("Low-trust reviewer", {
+        trustPreset: "low_trust_review",
+        authorizationPolicy: {
+          trustPreset: "low_trust_review",
+          trustBoundary: { mode: "low_trust_review", companyId: f.companyId, projectIds: [f.projectId] },
+        },
+      });
+      const task = await addTask({ title: "Review task", status: "in_progress", assigneeAgentId: agent.id });
+      const runId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: runId, companyId: f.companyId, agentId: agent.id, status: "running", responsibleUserId: f.responsibleUserId,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId: task.id },
+      });
+      await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, task.id));
+      return { agentId: agent.id, runId, sourceIssueId: task.id, token: tokenFor(agent.id, "process", runId) };
+    };
+
+    const call = async (actor: Actor, method: "POST" | "PATCH", path: string, body: unknown) => {
+      const response = await fetch(`${server.apiUrl}/api${path}`, {
+        method,
+        headers: { Authorization: `Bearer ${actor.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: await response.json().catch(() => null) as any };
+    };
+    const comment = (actor: Actor, issueId: string, body: string) =>
+      call(actor, "POST", `/issues/${issueId}/comments`, { body });
+    const updateTask = (actor: Actor, issueId: string, body: Record<string, unknown>) =>
+      call(actor, "PATCH", `/issues/${issueId}`, body);
+
+    const capRows = async (runId: string) => {
+      const rows = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId), eq(activityLog.runId, runId)));
+      return {
+        observed: rows.filter((row) => row.action === OBSERVED),
+        rejected: rows.filter((row) => row.action === REJECTED),
+        all: rows,
+      };
+    };
+
+    return { f, db, ordinary, peerA, peerB, addTask, lowTrustActor, comment, updateTask, capRows };
+  }
+
+  /** Spends `count` counted writes: comments round-robin over `targets`, each answered 201. */
+  async function spend(w: Awaited<ReturnType<typeof world>>, actor: Actor, targets: Array<{ id: string }>, count: number) {
+    const statuses: number[] = [];
+    for (let index = 0; index < count; index += 1) {
+      statuses.push((await w.comment(actor, targets[index % targets.length]!.id, `Note ${index + 1}`)).status);
+    }
+    expect(statuses, `statuses of ${count} writes: ${JSON.stringify(statuses)}`).toEqual(Array(count).fill(201));
+  }
+
+  function expectCapRefusal(response: { status: number; body: any }, cap: number) {
+    expect(response.status, JSON.stringify(response.body)).toBe(429);
+    expect(response.body.details).toMatchObject({ code: "cross_issue_influence_cap_exceeded", cap, count: cap + 1 });
+    // The refusal says what to do: stop here, write the rest on your own task, end the turn.
+    expect(response.body.error).toContain("Stop writing to other tasks in this run");
+    expect(response.body.error).toContain("on your own task, where writes are free");
+    expect(response.body.error).toContain("end the turn: the next heartbeat run starts with a new budget");
+  }
+
+  it("the reproduction: twelve moves with notes from one run all land", async () => {
+    const w = await world();
+    const tasks = [];
+    for (let index = 0; index < 12; index += 1) tasks.push(await w.addTask({ assigneeAgentId: w.peerA.id }));
+
+    const moves: Array<{ move: number; status: number; code?: string }> = [];
+    for (const [index, task] of tasks.entries()) {
+      const moved = await w.updateTask(w.ordinary, task.id, {
+        assigneeAgentId: w.peerB.id,
+        comment: `Moving this to Peer B (${index + 1} of 12).`,
+      });
+      moves.push({ move: index + 1, status: moved.status, code: moved.body?.details?.code });
+    }
+    // Before the fix each move spent two slots (the update and its note), so the
+    // 11th move met 429 cross_issue_influence_cap_exceeded and the 12th with it.
+    expect(moves.map((move) => move.status), `moves: ${JSON.stringify(moves)}`).toEqual(Array(12).fill(200));
+
+    for (const task of tasks) {
+      const [stored] = await w.db.select().from(issues).where(eq(issues.id, task.id));
+      expect(stored!.assigneeAgentId).toBe(w.peerB.id);
+      const notes = await w.db.select().from(issueComments).where(eq(issueComments.issueId, task.id));
+      expect(notes.map((note) => note.authorAgentId)).toEqual([w.ordinary.agentId]);
+    }
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.rejected).toEqual([]);
+    expect(rows.observed).toHaveLength(12);
+    for (const row of rows.observed) expect(row.details).toMatchObject({ kind: "update", withComment: true, cap: 60 });
+  }, 120_000);
+
+  it("one PATCH that changes fields and carries a comment spends one slot", async () => {
+    const w = await world();
+    const target = await w.addTask({ assigneeAgentId: w.peerA.id });
+
+    const res = await w.updateTask(w.ordinary, target.id, { priority: "high", comment: "Raised: the release waits on this." });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed).toHaveLength(1);
+    expect(rows.observed[0]!.entityId).toBe(target.id);
+    expect(rows.observed[0]!.details).toMatchObject({
+      kind: "update", withComment: true, targetIssueId: target.id, sourceIssueId: w.ordinary.sourceIssueId, count: 1, cap: 60,
+    });
+    const receipts = rows.all.filter((row) => row.entityId === target.id).map((row) => row.action);
+    expect(receipts).toEqual(expect.arrayContaining(["issue.updated", "issue.comment_added"]));
+    const notes = await w.db.select().from(issueComments).where(eq(issueComments.issueId, target.id));
+    expect(notes.map((note) => note.body)).toEqual(["Raised: the release waits on this."]);
+  }, 60_000);
+
+  it("writes to the agent's own task and to unheld tasks under its source task spend no slot", async () => {
+    const w = await world();
+    const own = await w.addTask({ assigneeAgentId: w.ordinary.agentId });
+    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId });
+    const grandchild = await w.addTask({ parentId: child.id });
+
+    for (const target of [own, child, grandchild]) {
+      const commented = await w.comment(w.ordinary, target.id, "Progress note.");
+      expect(commented.status, JSON.stringify(commented.body)).toBe(201);
+      const updated = await w.updateTask(w.ordinary, target.id, { priority: "low", comment: "Lowered after review." });
+      expect(updated.status, JSON.stringify(updated.body)).toBe(200);
+    }
+
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed).toEqual([]);
+    expect(rows.rejected).toEqual([]);
+    // The ordinary receipts stay.
+    for (const target of [own, child, grandchild]) {
+      const actions = rows.all.filter((row) => row.entityId === target.id).map((row) => row.action);
+      expect(actions.filter((action) => action === "issue.comment_added")).toHaveLength(2);
+      expect(actions).toContain("issue.updated");
+    }
+  }, 60_000);
+
+  it("work another agent holds counts, under the source task too, and so does handing the agent's own task over", async () => {
+    process.env[LIMIT_ENV] = "4";
+    const w = await world();
+    // A task the agent created, once assigned to another agent, is that agent's work.
+    const handedOff = await w.addTask({ createdByAgentId: w.ordinary.agentId, assigneeAgentId: w.peerA.id });
+    // A child of the source task that a peer holds is the peer's work: a write there may wake the peer.
+    const peerChild = await w.addTask({ parentId: w.ordinary.sourceIssueId, assigneeAgentId: w.peerA.id });
+    const peerGrandchild = await w.addTask({ parentId: peerChild.id, assigneeAgentId: w.peerB.id });
+    // Handing the agent's own task to a peer reaches the peer.
+    const own = await w.addTask({ assigneeAgentId: w.ordinary.agentId });
+
+    expect((await w.comment(w.ordinary, handedOff.id, "Over to you.")).status).toBe(201);
+    expect((await w.comment(w.ordinary, peerChild.id, "Status?")).status).toBe(201);
+    expect((await w.updateTask(w.ordinary, peerGrandchild.id, { priority: "high" })).status).toBe(200);
+    const handed = await w.updateTask(w.ordinary, own.id, { assigneeAgentId: w.peerB.id, comment: "Yours now." });
+    expect(handed.status, JSON.stringify(handed.body)).toBe(200);
+
+    let rows = await w.capRows(w.ordinary.runId);
+    const byCount = [...rows.observed].sort((a, b) => Number((a.details as any).count) - Number((b.details as any).count));
+    expect(byCount.map((row) => row.entityId)).toEqual([handedOff.id, peerChild.id, peerGrandchild.id, own.id]);
+    expect(byCount[3]!.details).toMatchObject({ kind: "update", withComment: true, count: 4, cap: 4 });
+
+    // The cap holds there: a fifth write to a peer's child is refused, and the child keeps no note of it.
+    const refused = await w.comment(w.ordinary, peerChild.id, "One more");
+    expectCapRefusal(refused, 4);
+    expect(refused.body.error).toContain("handing a task to someone else counts");
+    const notes = await w.db.select().from(issueComments).where(eq(issueComments.issueId, peerChild.id));
+    expect(notes.map((note) => note.body)).toEqual(["Status?"]);
+    const [stored] = await w.db.select().from(issues).where(eq(issues.id, own.id));
+    expect(stored!.assigneeAgentId).toBe(w.peerB.id);
+    rows = await w.capRows(w.ordinary.runId);
+    expect(rows.rejected.map((row) => row.entityId)).toEqual([peerChild.id]);
+  }, 60_000);
+
+  it("counts a comment four levels below the source and names the three-level exemption in the refusal", async () => {
+    process.env[LIMIT_ENV] = "1";
+    const w = await world();
+    const child = await w.addTask({ parentId: w.ordinary.sourceIssueId });
+    const grandchild = await w.addTask({ parentId: child.id });
+    const third = await w.addTask({ parentId: grandchild.id });
+    const fourth = await w.addTask({ parentId: third.id });
+
+    expect((await w.comment(w.ordinary, third.id, "Progress at level three.")).status).toBe(201);
+    expect((await w.comment(w.ordinary, fourth.id, "Progress at level four.")).status).toBe(201);
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed.map((row) => row.entityId)).toEqual([fourth.id]);
+
+    const refused = await w.comment(w.ordinary, fourth.id, "One more");
+    expectCapRefusal(refused, 1);
+    expect(refused.body.error).toContain("up to 3 levels under the task the run is working on");
+  }, 60_000);
+
+  it.each([
+    ["unset", undefined],
+    ["0", "0"],
+  ] as const)("an ordinary agent is refused at its 61st counted write (setting %s)", async (_label, setting) => {
+    if (setting !== undefined) process.env[LIMIT_ENV] = setting;
+    const w = await world();
+    const targets = [];
+    for (let index = 0; index < 6; index += 1) targets.push(await w.addTask({ assigneeAgentId: w.peerA.id }));
+
+    await spend(w, w.ordinary, targets, 60);
+    expectCapRefusal(await w.comment(w.ordinary, targets[0]!.id, "One more"), 60);
+
+    // What is left still goes on the agent's own work, which is free.
+    expect((await w.comment(w.ordinary, w.ordinary.sourceIssueId, "Left for later: one note.")).status).toBe(201);
+    const own = await w.addTask({ assigneeAgentId: w.ordinary.agentId });
+    expect((await w.comment(w.ordinary, own.id, "Carry-over list.")).status).toBe(201);
+
+    const rows = await w.capRows(w.ordinary.runId);
+    expect(rows.observed).toHaveLength(60);
+    expect(rows.rejected).toHaveLength(1);
+  }, 180_000);
+
+  it.each([
+    ["unset", undefined],
+    ["100", "100"],
+  ] as const)("a low-trust agent is refused at its 21st counted write (setting %s)", async (_label, setting) => {
+    if (setting !== undefined) process.env[LIMIT_ENV] = setting;
+    const w = await world();
+    const reviewer = await w.lowTrustActor();
+    const targets = [];
+    for (let index = 0; index < 4; index += 1) targets.push(await w.addTask({ assigneeAgentId: w.peerA.id }));
+
+    await spend(w, reviewer, targets, 20);
+    expectCapRefusal(await w.comment(reviewer, targets[0]!.id, "One more"), 20);
+    const rows = await w.capRows(reviewer.runId);
+    expect(rows.observed).toHaveLength(20);
+    expect(rows.rejected).toHaveLength(1);
+  }, 120_000);
+
+  it("the setting 5 caps both an ordinary and a low-trust agent at 5", async () => {
+    process.env[LIMIT_ENV] = "5";
+    const w = await world();
+    const reviewer = await w.lowTrustActor();
+    const targets = [await w.addTask({ assigneeAgentId: w.peerA.id }), await w.addTask({ assigneeAgentId: w.peerB.id })];
+
+    for (const actor of [w.ordinary, reviewer]) {
+      await spend(w, actor, targets, 5);
+      expectCapRefusal(await w.comment(actor, targets[1]!.id, "One more"), 5);
+    }
+  }, 120_000);
+});
