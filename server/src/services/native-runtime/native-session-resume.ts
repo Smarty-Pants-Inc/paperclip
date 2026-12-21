@@ -1217,7 +1217,7 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
-// Verify the selected legacy assignment and its owner. Only the comparison
+// Fork: verify the selected legacy assignment and its owner. Only the comparison
 // copy gets the live contract; no old tool declarations are carried forward.
 export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
   options: { toolRefreshOnResume?: boolean; piLegacyMcpDigest?: string }): NativeExecutionInput {

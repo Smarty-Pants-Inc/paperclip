@@ -1366,7 +1366,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       // A legacy retry can still name the prior session after preparation reset it.
       // That id cannot authorize a combined prompt refresh, whatever caused the reset.
       const vetoPiPromptComposition = parseObject(input.session.configFreshness?.session).reset === true;
-      // Bind the comparison to the selected checkpoint, not today's grants.
+      // Fork: bind the comparison to the selected checkpoint, not today's grants.
       // Pi refreshes declarations on resume; the gateway checks access on each call.
       const savedExecution = parseObject(parseObject(previousNativeRun?.runnerProfileJson).nativeExecutionInput) as unknown as NativeExecutionInput;
       if (toolRefreshOnResume && !vetoPiPromptComposition && taskResumeSessionId && taskResumeSessionId === requestedNativeSessionId &&
