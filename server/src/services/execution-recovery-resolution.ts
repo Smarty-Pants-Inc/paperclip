@@ -329,6 +329,11 @@ export async function markExecutionReconciliation(
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
   options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
 ) {
+  // Reconciling a turn's effects (even with a free-text file note) cannot
+  // certify or set aside the original SSH writer and its conversation.
+  if (action.evidence.sshWorkspaceRepair) {
+    throw conflict("The stopped SSH workspace still needs repair. Your saved messages remain on hold.");
+  }
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
