@@ -48,6 +48,7 @@ import {
 } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
+  afterTransactionCommit,
   agents,
   assets,
   channels,
@@ -177,6 +178,7 @@ import { isCloudManagedInstance } from "./cloud-instance.js";
 import { resolveDeploymentMode } from "../config-file.js";
 import {
   logActivity,
+  logActivityAfterCommit,
   publishActivity,
   type ActivityPublication,
 } from "./activity-log.js";
@@ -1687,7 +1689,7 @@ async function resolveLinkedSecretProposal(
     outcome.actor.agentId ??
     outcome.actor.systemId ??
     "system";
-  await logActivity(db, {
+  await logActivityAfterCommit(db, {
     companyId: interaction.companyId,
     actorType,
     actorId,
@@ -1905,7 +1907,7 @@ async function emitInteractionResolvedTelemetry(
       ? (roleByAgentId.get(interaction.createdByAgentId) ?? undefined)
       : undefined;
 
-    withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
+    afterTransactionCommit(() => withTelemetryCompany(interaction.companyId, () => trackInteractionResolved(telemetryClient, {
       interactionKind:
         interaction.kind === "connection_intent" || interaction.kind === "suggest_routine"
           || interaction.kind === "propose_responsibility_bar" || interaction.kind === "propose_automation"
@@ -1922,7 +1924,7 @@ async function emitInteractionResolvedTelemetry(
       }),
       legacyInheritedRestriction:
         interaction.resolverPolicyProvenance === "legacy_inherited_restriction",
-    }));
+    })));
   } catch (error) {
     console.error(
       "[paperclip] Failed to emit interaction.resolved telemetry",

@@ -22,7 +22,8 @@ import {
 } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
-import { subscribeCompanyLiveEvents, type LiveEvent } from "../services/live-events.js";
+import type { LiveEvent } from "@paperclipai/shared";
+import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 

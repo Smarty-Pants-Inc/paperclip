@@ -360,7 +360,7 @@ export { parseScopeFilter };
 import { finalizeStatusCardsForStalledGeneration } from "./status-card-finalization.js";
 import { finalizeSummarySlotsForTerminalIssue } from "./summary-slot-finalization.js";
 import {
-  logActivity,
+  logActivityAfterCommit,
   persistActivity,
   publishActivity,
   type ActivityPublication,
@@ -4774,7 +4774,7 @@ export async function ensureAssignmentIssueAccessGrant(
     })
     .returning()
     .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0]!);
-  await logActivity(dbOrTx as Db, {
+  await logActivityAfterCommit(dbOrTx as Db, {
     companyId: issue.companyId,
     actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.agentId ?? actor.userId ?? "issue_service",
@@ -4836,7 +4836,7 @@ async function ensurePreviousResponsibleUserAccessGrant(
     })
     .returning()
     .then((rows: Array<typeof issueAccessGrants.$inferSelect>) => rows[0]!);
-  await logActivity(dbOrTx as Db, {
+  await logActivityAfterCommit(dbOrTx as Db, {
     companyId: issue.companyId,
     actorType: actor.agentId ? "agent" : actor.userId ? "user" : "system",
     actorId: actor.agentId ?? actor.userId ?? "issue_service",
@@ -14210,7 +14210,7 @@ export function issueService(db: Db) {
                 ),
               );
             for (const workspace of terminalWorkspaces) {
-              await logActivity(tx as unknown as Db, {
+              await logActivityAfterCommit(tx as unknown as Db, {
                 companyId: updated.companyId,
                 actorType: actorAgentId
                   ? "agent"
@@ -14288,7 +14288,8 @@ export function issueService(db: Db) {
               }
             }
             for (const interaction of expiredInteractions) {
-              await logActivity(tx as unknown as Db, {
+              // A stop can retry its outer transaction after a NOWAIT conflict.
+              await logActivityAfterCommit(tx as unknown as Db, {
                 companyId: updated.companyId,
                 actorType: actorAgentId
                   ? "agent"
@@ -16717,7 +16718,7 @@ export function issueService(db: Db) {
           { agentId: actor.agentId, userId: actor.userId },
         );
         for (const interaction of expiredInteractions) {
-          await logActivity(dbOrTx, {
+          await logActivityAfterCommit(dbOrTx, {
             companyId: issue.companyId,
             actorType: "user",
             actorId: actor.userId,
