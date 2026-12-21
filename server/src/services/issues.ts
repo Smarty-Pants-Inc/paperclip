@@ -1,5 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import { MAX_CHILD_COMPLETION_SUMMARIES } from "./child-completion-summary-limits.js";
+import { cappedChildReports } from "./child-completion-summary-limits.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -11424,9 +11424,8 @@ export function issueService(db: Db) {
         return null;
       }
 
-      const childIdsForSummaries = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
-        .map((child) => child.id);
+      const reportedChildren = cappedChildReports(children, completedChildResult?.issueId);
+      const childIdsForSummaries = reportedChildren.map((child) => child.id);
       const commentRows =
         childIdsForSummaries.length > 0
           ? await db
@@ -11451,8 +11450,7 @@ export function issueService(db: Db) {
           latestCommentByIssueId.set(comment.issueId, comment.body);
         }
       }
-      const childIssueSummaries: ChildIssueCompletionSummary[] = children
-        .slice(0, MAX_CHILD_COMPLETION_SUMMARIES)
+      const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren
         .map((child) => ({
           ...child,
           summary: truncateInlineSummary(

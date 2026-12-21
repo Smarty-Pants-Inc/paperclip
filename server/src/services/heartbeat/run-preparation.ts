@@ -1,5 +1,6 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
-import { MAX_CHILD_COMPLETION_SUMMARIES } from "../child-completion-summary-limits.js";
+import { cappedChildReports } from "../child-completion-summary-limits.js";
+import { nativeRunKeyScope } from "../native-runtime/native-skill-test-scope.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -7,7 +8,7 @@ import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
-import type { AuthorizationActor } from "../authorization.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -64,6 +65,7 @@ import {
   issueRecoveryActions,
   issueThreadInteractions,
   issues,
+  museAgentBindings,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -2012,7 +2014,7 @@ export function mergeCoalescedContextSnapshot(
         return true;
       });
       if (key === "childIssueSummaries") {
-        const capped = mergedEntries.slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
+        const capped = cappedChildReports(mergedEntries, merged.completedChildIssueId);
         if (capped.length < mergedEntries.length) merged.childIssueSummaryTruncated = true;
         merged[key] = capped;
       } else {
@@ -2544,6 +2546,41 @@ export async function readAddressedInteractionWake(input: ProviderExcerptInput &
   };
   prompt?.bind(addressed, "prompt");
   return addressed;
+}
+
+// The saved completion can outlive the parent link and the reader's access.
+// Check IDs, not current parentage. Never fetch a new body in place of a saved report.
+async function visibleChildCompletions(input: {
+  db: Db; companyId: string; agentId?: string | null; runId?: string | null; contextSnapshot: Record<string, unknown>;
+}, issueId: string | null, workMode?: string) {
+  const { db, companyId, agentId, runId, contextSnapshot } = input;
+  const reports = Array.isArray(contextSnapshot.childIssueSummaries) ? contextSnapshot.childIssueSummaries : [];
+  if (contextSnapshot.childIssueSummaryTruncated !== true) return { childIssueSummaries: reports };
+  const none = { childIssueSummaries: [] };
+  if (!issueId || !agentId || !runId || nativeRunKeyScope({ issueId, workMode, contextSnapshot }).kind !== "standard") return none;
+  const ids = [...new Set<string>([
+    ...(Array.isArray(contextSnapshot.childIssueIds) ? contextSnapshot.childIssueIds : []),
+    ...reports.map(report => parseObject(report).id),
+  ].filter(id => isUuidLike(id)))];
+  if (!ids.length) return none;
+  const [run] = await db.select({ responsible: heartbeatRuns.responsibleUserId,
+    provider: sql<string>`${agents.adapterConfig}->>'provider'`, operator: museAgentBindings.operatorId,
+  }).from(heartbeatRuns)
+    .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, heartbeatRuns.agentId)))
+    .leftJoin(museAgentBindings, and(eq(museAgentBindings.companyId, companyId), eq(museAgentBindings.agentId, agentId),
+      sql`${museAgentBindings.id}::text = ${agents.adapterConfig}->>'museBindingId'`, isNull(museAgentBindings.revokedAt)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+      eq(heartbeatRuns.id, runId), eq(boundRunIssueIdSql(), issueId)));
+  if (!run || (run.provider === "muse" && !run.operator)) return none;
+  const readable = await issueReadSqlCondition(db, { type: "agent", companyId, agentId, runId, source: "agent_jwt",
+    onBehalfOfUserId: run.responsible, authorizingUserId: run.provider === "muse" ? run.operator : null });
+  const rows = await db.select({ id: issues.id }).from(issues).where(and(
+    eq(issues.companyId, companyId), inArray(issues.id, ids), readable,
+  ));
+  const visible = new Set(rows.map(row => row.id));
+  const childIssueSummaries = reports.filter(report => visible.has(parseObject(report).id as string));
+  const shown = new Set(childIssueSummaries.map(report => parseObject(report).id));
+  return { childIssueSummaries, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
 }
 
 export async function buildPaperclipWakePayload(input: {
@@ -3180,11 +3217,7 @@ export async function buildPaperclipWakePayload(input: {
         }
       : null,
     agentMessage: session,
-    childIssueSummaries: Array.isArray(
-      input.contextSnapshot.childIssueSummaries,
-    )
-      ? input.contextSnapshot.childIssueSummaries
-      : [],
+    ...await visibleChildCompletions(input, issueId, issueSummary?.workMode),
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),
