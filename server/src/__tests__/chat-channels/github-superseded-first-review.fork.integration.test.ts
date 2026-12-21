@@ -60,9 +60,14 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
     };
     const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)).orderBy(agentWakeupRequests.requestedAt);
+    // The receipt is visible before inbound processing has finished. Do not
+    // claim the first run or send a competing push across that boundary.
+    const processed = (id: string) => expect.poll(async () => (await h.readChatActionsById(id))[0]?.status,
+      { timeout: 10_000 }).toBe("processed");
     await deliver("reopened");
     await expect.poll(async () => (await wakes()).length, { timeout: 10_000 }).toBe(1);
     const [first] = await wakes();
+    await processed(first.id);
     const [conversation] = await h.readChatConversationsByEndpointId(f.endpoint.id);
     const issueId = conversation.issueId, runId = first.runId!;
     const [source] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, issueId,
@@ -100,6 +105,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       await expect.poll(pending, { timeout: 10_000 }).toHaveLength(1);
     }
     const older = (await pending())[0];
+    if (older) await processed(older.id);
     let boardId: string | undefined;
     const boardAuthor = scenario === "other board author" ? randomUUID() : "owner-user";
     if (board) {
@@ -136,7 +142,7 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       // The live pull, not the order in which webhooks arrived, determines the new head.
       head = newHead;
       const next = (await pending()).filter(w => w.idempotencyKey?.startsWith("chat-inbound:")).at(scenario === "out of order" ? 0 : -1)!;
-      await expect.poll(async () => (await h.readChatActionsById(next.id))[0]?.status, { timeout: 10_000 }).toBe("processed");
+      await processed(next.id);
       return next;
     };
     let replacement = scenario === "push during stop" || afterStop ? older : await push();
