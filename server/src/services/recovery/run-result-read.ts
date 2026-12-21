@@ -26,7 +26,7 @@ export const recoveryRunResultColumn = sql<Record<string, unknown> | null>`
     when ${heartbeatRuns.errorCode} in ('adapter_failed', 'provider_quota', 'configuration_incomplete')
       then ${heartbeatRuns.resultJson}
     else (
-      /* jsonb_each expands the whole result, including unkept payloads, and spills to a temp file; list keys and read only kept values instead. */
+      /* Fork: jsonb_each expands the whole result, including unkept payloads, and spills to a temp file; list keys and read only kept values instead. */
       select coalesce(jsonb_object_agg(filtered.key, filtered.value), '{}'::jsonb)
       from (
         select field.key, result_value.value->field.key as value

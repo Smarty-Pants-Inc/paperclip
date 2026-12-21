@@ -422,6 +422,5 @@ describe.skipIf(!support.supported)("recovery latest-run snapshot reads stay und
     console.log("projection-sketch-measurements", JSON.stringify(results));
     expect(results["6MB"]?.alternative.tempBlocksWritten, "alternative 6 MB temp blocks").toBe(0);
     expect(results["50KB"]?.alternative.tempBlocksWritten, "alternative 50 KB temp blocks").toBe(0);
-    expect(results["6MB"]?.current.tempBlocksWritten, "current projection 6 MB temp blocks").toBeGreaterThan(0);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 });

@@ -20,7 +20,7 @@ const recoveryContextKeys = [
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
-  /* jsonb_each expands the whole snapshot, including unkept payloads, and spills to a temp file; list keys and read only kept values instead. */
+  /* Fork: jsonb_each expands the whole snapshot, including unkept payloads, and spills to a temp file; list keys and read only kept values instead. */
   case when ${heartbeatRuns.contextSnapshot} is null then null else (
     select coalesce(jsonb_object_agg(filtered.key, case filtered.key
       when 'paperclipWake' then jsonb_build_object(
