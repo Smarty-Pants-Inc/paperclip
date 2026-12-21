@@ -1256,8 +1256,6 @@ function resolveBlockingIssue(
   return null;
 }
 
-/** Search ancestors for the human instigator only. The responsible member
- * must come from the starting task and be able to read the card. */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };

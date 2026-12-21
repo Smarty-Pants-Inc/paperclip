@@ -31,9 +31,6 @@ export const companies = pgTable(
     // user's "For you" list (Raise limit / Keep paused) while the Company view
     // keeps showing it. Placement only; it grants no authority.
     budgetOwnerUserId: text("budget_owner_user_id"),
-    // Member user accounts that are not people (an automation's filing account).
-    // Card routing never treats them as the person who created a task by hand,
-    // as its responsible member or as a decision owner.
     serviceAccountUserIds: text("service_account_user_ids").array().notNull().default(sql`'{}'::text[]`),
     requireBoardApprovalForNewAgents: boolean("require_board_approval_for_new_agents")
       .notNull()
