@@ -892,6 +892,8 @@ export function decisionHistoryService(db: Db) {
           const withdrawn = row.outcome === "cancelled" && row.resolvedByUserId != null;
           return {
             ...row, id: `approval:${row.sourceId}`, sourceKind: "approval",
+            // Older withdrawals kept the preceding revision's delegation alongside the person who withdrew.
+            ...(row.resolvedByUserId != null ? { resolvedByAgentId: null, resolvedForUserId: null } : {}),
             title: approvalTitle(type, payload), resolvedAt: new Date(row.resolvedAt).toISOString(), target: null,
             label: approvalHistoryLabel({ status: row.outcome, decidedByUserId: row.resolvedByUserId ?? row.resolvedForUserId, type }),
             action: approvalHistoryAction({ status: row.outcome, decidedByUserId: row.resolvedByUserId ?? row.resolvedForUserId, type }),

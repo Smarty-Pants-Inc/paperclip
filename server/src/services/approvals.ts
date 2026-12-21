@@ -93,6 +93,9 @@ export function approvalRecords(db: Db) {
           status: "cancelled",
           decisionNote: reason ?? null,
           ...(options.cancelledByUserId ? { decidedByUserId: options.cancelledByUserId } : {}),
+          decidedByAgentId: null,
+          decidedByRunId: null,
+          decidedForUserId: null,
           decidedAt: now,
           updatedAt: now,
         })
