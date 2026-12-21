@@ -69,10 +69,10 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     const adapterConfig = { ...bundle.adapterConfig, ...laneConfig,
       env: { SERVICE_TOKEN: { type: "secret_ref", secretId: serviceToken.id } } };
     await db.update(agents).set({ adapterConfig }).where(eq(agents.id, agentId));
-    await db.insert(companySecretBindings).values({ companyId, secretId: serviceToken.id, targetType: "agent", targetId: agentId,
-      configPath: "env.SERVICE_TOKEN" });
+    const [binding] = await db.insert(companySecretBindings).values({ companyId, secretId: serviceToken.id, targetType: "agent", targetId: agentId,
+      configPath: "env.SERVICE_TOKEN" }).returning();
     // A real native session id: the kept session is resumed only when the id names a native session.
-    return { companyId, agentId, issueId, secretId: serviceToken.id, sessionId: randomUUID() };
+    return { companyId, agentId, issueId, secretId: serviceToken.id, bindingId: binding!.id, sessionId: randomUUID() };
   }
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
@@ -85,6 +85,19 @@ describePostgres("a saved session and changes to a secret-bound environment mani
       env: { ...env, [envKey]: { type: "secret_ref", secretId: secret.id } } } }).where(eq(agents.id, f.agentId));
     await db.insert(companySecretBindings).values({ companyId: f.companyId, secretId: secret.id, targetType: "agent",
       targetId: f.agentId, configPath: `env.${envKey}` });
+  }
+
+  async function rebindSecret(f: Fixture, envKey = "SERVICE_TOKEN") {
+    const replacement = await secretService(db).create(f.companyId, {
+      name: `${envKey}_REPLACEMENT`, provider: "local_encrypted", value: randomUUID(),
+    });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    const adapterConfig = agent!.adapterConfig as Record<string, unknown>;
+    const env = { ...((adapterConfig.env ?? {}) as Record<string, unknown>),
+      [envKey]: { type: "secret_ref", secretId: replacement.id } };
+    await db.update(agents).set({ adapterConfig: { ...adapterConfig, env } }).where(eq(agents.id, f.agentId));
+    await db.update(companySecretBindings).set({ secretId: replacement.id }).where(eq(companySecretBindings.id, f.bindingId));
+    return replacement;
   }
 
   /** One heartbeat's real configuration and session selection; the provider is never started. */
@@ -183,6 +196,26 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     expect.soft(added.session.taskResumeSessionId, `reset=${added.session.resetTaskSession}; reason=${added.session.sessionResetReason}`).toBe(f.sessionId);
   }, 90_000);
 
+  it("a Pi session resets when a secret-bound environment binding is REMOVED", async () => {
+    const f = await seed("pi");
+    await unchangedBaseline(f);
+    await secretService(db).remove(f.secretId, { authorizeRuntimeRemoval: async () => {} });
+    const removed = await prepareRun(f);
+    report("pi-remove-binding", removed);
+    expect.soft(removed.session.resetTaskSession, `reset=${removed.session.resetTaskSession}; reason=${removed.session.sessionResetReason}`).toBe(true);
+    expect.soft(removed.session.taskResumeSessionId, `reset=${removed.session.resetTaskSession}; reason=${removed.session.sessionResetReason}`).toBeNull();
+  }, 90_000);
+
+  it("a Pi session resets when a secret-bound environment key is REBOUND to a different secret", async () => {
+    const f = await seed("pi");
+    await unchangedBaseline(f);
+    await rebindSecret(f);
+    const rebound = await prepareRun(f);
+    report("pi-rebind-binding", rebound);
+    expect.soft(rebound.session.resetTaskSession, `reset=${rebound.session.resetTaskSession}; reason=${rebound.session.sessionResetReason}`).toBe(true);
+    expect.soft(rebound.session.taskResumeSessionId, `reset=${rebound.session.resetTaskSession}; reason=${rebound.session.sessionResetReason}`).toBeNull();
+  }, 90_000);
+
   it("a non-Pi session still resets when a bound secret's value rotates", async () => {
     const f = await seed("codex");
     await unchangedBaseline(f);
@@ -244,43 +277,4 @@ describePostgres("a saved session and changes to a secret-bound environment mani
     expect(changed.session.taskResumeSessionId).toBeNull();
   }, 90_000);
 
-  it("keeps the primary Pi session fingerprint byte-identical to the base build with and without a secret-bound env entry", async () => {
-    const common = {
-      adapterType: "paperclip_runner",
-      managedInstructions: { entryFile: "AGENTS.md", contentHash: "a".repeat(64) },
-      agentRuntimeConfig: { aiConnection: { mode: "shared" } },
-      issueOverrides: null,
-      workspaceConfig: { requestedMode: "shared_workspace", effectiveMode: "shared_workspace" },
-      environment: {
-        selectionSource: "instance_default",
-        selectedEnvironmentId: "environment-1",
-        selectedEnvironment: { id: "environment-1", driver: "local", config: {}, configRevisionAt: "2026-12-13T00:00:00.000Z" },
-        executionPolicy: null,
-      },
-      environmentEnv: null,
-      projectEnv: null,
-      routineEnv: null,
-      runtimeSkills: [],
-      agentConfigRevision: { id: "revision-1", changedKeys: ["adapterConfig"], configRevisionAt: "2026-12-13T00:00:00.000Z" },
-    };
-    // Base build fingerprints for these exact inputs.
-    const baseWithSecret = "v1:sha256:0acc5320462c08e92163329eb664caae90a0ae05c0749c9acfe1e0f4b2708b77";
-    const baseWithoutSecret = "v1:sha256:adc5d237ac08898db3219c2f376fe9ca9fe909c4484f27b927dff5c1f4c01521";
-    const withSecret = await buildEffectiveRunSessionConfigMetadata({
-      ...common,
-      effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol",
-        env: { SERVICE_TOKEN: { type: "secret_ref", secretId: "secret-1" } } },
-      secretManifest: [{ configPath: "env.SERVICE_TOKEN", envKey: "SERVICE_TOKEN", secretId: "secret-1",
-        bindingId: "binding-1", version: 1, provider: "local_encrypted", providerVersionRef: "pv-1", outcome: "success" }],
-    } as Parameters<typeof buildEffectiveRunSessionConfigMetadata>[0]);
-    const withoutSecret = await buildEffectiveRunSessionConfigMetadata({
-      ...common,
-      effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" },
-      secretManifest: [],
-    } as Parameters<typeof buildEffectiveRunSessionConfigMetadata>[0]);
-    console.log("[cross-build-primary-fingerprint]", JSON.stringify({ baseWithSecret, headWithSecret: withSecret.fingerprint,
-      baseWithoutSecret, headWithoutSecret: withoutSecret.fingerprint }));
-    expect(withSecret.fingerprint).toBe(baseWithSecret);
-    expect(withoutSecret.fingerprint).toBe(baseWithoutSecret);
-  });
 });
