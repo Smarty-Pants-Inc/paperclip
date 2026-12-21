@@ -1,5 +1,8 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
-import { cappedChildReports } from "../child-completion-summary-limits.js";
+import {
+  CHILD_COMPLETION_REPORT_PROJECTION_VERSION,
+  cappedChildReports,
+} from "../child-completion-summary-limits.js";
 import { nativeRunKeyScope } from "../native-runtime/native-skill-test-scope.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
@@ -2554,7 +2557,7 @@ export async function readAddressedInteractionWake(input: ProviderExcerptInput &
 // Check IDs, not current parentage. Never fetch a new body in place of a saved report.
 async function visibleChildCompletions(input: {
   db: Db; companyId: string; agentId?: string | null; runId?: string | null; contextSnapshot: Record<string, unknown>;
-}, issueId: string | null, workMode?: string) {
+}, issueId: string | null, workMode?: string, maskForProvider: <T>(value: T) => T = <T>(value: T): T => value) {
   const { db, companyId, agentId, runId, contextSnapshot } = input;
   const reports = Array.isArray(contextSnapshot.childIssueSummaries) ? contextSnapshot.childIssueSummaries : [];
   // Check the current reader whenever any saved report exists, not only after a cap overflow.
@@ -2584,8 +2587,28 @@ async function visibleChildCompletions(input: {
     channelActor: buildRunnerChannelActor({ companyId, agentId, agentName: run.name, agentRole: run.role,
       responsibleUserId: run.responsible, museRuntime: run.provider === "muse", externalAuthorizingUserId: authorizingUserId }),
   }, ids);
-  const childIssueSummaries = reports.filter(report => visible.has(parseObject(report).id as string));
-  const shown = new Set(childIssueSummaries.map(report => parseObject(report).id));
+  const visibleReports = reports.filter(report => visible.has(parseObject(report).id as string));
+  const childIssueSummaries = visibleReports.map((report) => {
+    const saved = parseObject(report);
+    const id = typeof saved.id === "string" ? saved.id : null;
+    const identifier = typeof saved.identifier === "string" ? maskForProvider(saved.identifier) : null;
+    const status = typeof saved.status === "string" ? maskForProvider(saved.status) : "unknown";
+    const priority = typeof saved.priority === "string" ? maskForProvider(saved.priority) : null;
+    const projectionVersion = typeof saved.projectionVersion === "number" ? saved.projectionVersion : 0;
+    if (projectionVersion < CHILD_COMPLETION_REPORT_PROJECTION_VERSION) {
+      // Saved before the sanitized projection existed: keep the id and labels, withhold free text.
+      return { id, identifier, title: null, status, priority, summary: null };
+    }
+    return {
+      id,
+      identifier,
+      title: typeof saved.title === "string" ? maskForProvider(saved.title) : null,
+      status,
+      priority,
+      summary: typeof saved.summary === "string" ? maskForProvider(saved.summary) : null,
+    };
+  });
+  const shown = new Set(childIssueSummaries.map(report => report.id));
   return { childIssueSummaries, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
 }
 
@@ -2648,8 +2671,25 @@ export async function buildPaperclipWakePayload(input: {
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
   const providerExcerpts = input.providerExcerpts ?? new WeakMap();
+  const savedChildSourceRunIds = (Array.isArray(input.contextSnapshot.childIssueSummaries)
+    ? input.contextSnapshot.childIssueSummaries
+    : []).flatMap((report) => {
+      const saved = parseObject(report);
+      const runs = Array.isArray(saved.sourceRunIds)
+        ? saved.sourceRunIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [];
+      return typeof saved.sourceRunId === "string" && saved.sourceRunId.length > 0
+        ? [...runs, saved.sourceRunId]
+        : runs;
+    });
   const maskForProvider = issueId || input.runId
-    ? await providerInputRedactor(input.db, { companyId: input.companyId, issueId, runId: input.runId ?? null, providerExcerpts })
+    ? await providerInputRedactor(input.db, {
+        companyId: input.companyId,
+        issueId,
+        runId: input.runId ?? null,
+        relatedRunIds: savedChildSourceRunIds,
+        providerExcerpts,
+      })
     : <T>(value: T): T => value;
   const excerpts = { maskForProvider, providerExcerpts };
   const conversationMode = input.contextSnapshot.conversationMode === true;
@@ -3223,7 +3263,7 @@ export async function buildPaperclipWakePayload(input: {
         }
       : null,
     agentMessage: session,
-    ...await visibleChildCompletions(input, issueId, issueSummary?.workMode),
+    ...await visibleChildCompletions(input, issueId, issueSummary?.workMode, maskForProvider),
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),

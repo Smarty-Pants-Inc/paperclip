@@ -1,5 +1,5 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
-import { cappedChildReports } from "./child-completion-summary-limits.js";
+import { CHILD_COMPLETION_REPORT_PROJECTION_VERSION, cappedChildReports } from "./child-completion-summary-limits.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
@@ -2355,6 +2355,8 @@ export type ChildIssueCompletionSummary = {
   assigneeUserId: string | null;
   updatedAt: Date;
   summary: string | null;
+  projectionVersion: number;
+  sourceRunIds: string[];
 };
 
 function sameRunLock(checkoutRunId: string | null, actorRunId: string | null) {
@@ -11467,18 +11469,23 @@ export function issueService(db: Db) {
         ? await providerInputRedactor(db, { companyId: parent.companyId, issueId: parent.id, relatedRunIds })
         : <T>(value: T): T => value;
       const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren
-        .map(({ sourceTrust, ...child }) => ({
-          ...child,
-          title: isLowTrustQuarantined(sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : maskForProvider(child.title),
-          summary: truncateInlineSummary(
-            maskForProvider(
-              child.id === completedChildResult?.issueId
-                ? (completedChildResult.summary ??
-                    latestCommentByIssueId.get(child.id)?.body)
-                : latestCommentByIssueId.get(child.id)?.body,
+        .map(({ sourceTrust, ...child }) => {
+          const sourceRunId = latestCommentByIssueId.get(child.id)?.createdByRunId ?? null;
+          return {
+            ...child,
+            title: isLowTrustQuarantined(sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : maskForProvider(child.title),
+            summary: truncateInlineSummary(
+              maskForProvider(
+                child.id === completedChildResult?.issueId
+                  ? (completedChildResult.summary ??
+                      latestCommentByIssueId.get(child.id)?.body)
+                  : latestCommentByIssueId.get(child.id)?.body,
+              ),
             ),
-          ),
-        }));
+            projectionVersion: CHILD_COMPLETION_REPORT_PROJECTION_VERSION,
+            sourceRunIds: sourceRunId ? [sourceRunId] : [],
+          };
+        });
 
       return {
         onboardingCompletion: parent.originKind === "onboarding_first_task",

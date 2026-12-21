@@ -590,6 +590,140 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
       .rejects.toThrow("run_secret_registry_unreadable");
   }, 60_000);
 
+  it("wakes the parent once with IDs only when a sibling's secret registry is unreadable as the last child finishes", async () => {
+    const f = await seedCompany("Unreadable sibling registry");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "UNR-1", issueNumber: 1, title: "Parent" });
+    const first = await createChild(f, parent.parentId, {
+      identifier: "UNR-2", issueNumber: 2, title: "First sibling", report: "First sibling report: all checks passed.",
+    });
+    const second = await createChild(f, parent.parentId, {
+      identifier: "UNR-3", issueNumber: 3, title: "Last sibling", report: "Second sibling report: finished last.",
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    const firstRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: firstRun, companyId: f.companyId, agentId: f.agentId, scopeKind: "issue", issueId: first,
+      nativeIssueId: first, responsibleUserId: f.userId, invocationSource: "assignment", triggerDetail: "system",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: first, taskId: first },
+    });
+    await ctx.db.update(issueComments).set({ createdByRunId: firstRun })
+      .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, first)));
+    await patchIssue(f, first, { status: "done" });
+    // The registry is unreadable only when the last child finishes and the parent wake reads both reports.
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      issueId: first, taskId: first, paperclipOutputSecretRedactions: [{ fingerprintSha256: "0".repeat(64) }],
+    } }).where(eq(heartbeatRuns.id, firstRun));
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      await patchIssue(f, second, { status: "done" });
+      await waitFor(async () => {
+        const rows = await ctx.db.select().from(agentWakeupRequests).where(and(
+          eq(agentWakeupRequests.companyId, f.companyId),
+          eq(agentWakeupRequests.agentId, f.agentId),
+        ));
+        expect(rows.some(row => row.runId === parent.runId && row.status === "coalesced"
+          && row.payload?.completedChildIssueId === second)).toBe(true);
+      }, { timeout: 5_000 });
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+    expect(unhandled).toEqual([]);
+    const wakeRows = (await ctx.db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.agentId, f.agentId),
+    ))).filter(row => row.runId === parent.runId && row.status === "coalesced"
+      && row.payload?.completedChildIssueId === second);
+    expect(wakeRows).toHaveLength(1);
+    expect(wakeRows[0]!.payload?.childIssueIds).toEqual([first, second]);
+    expect(wakeRows[0]!.payload?.childIssueSummaries ?? []).toEqual([]);
+    expect(JSON.stringify(wakeRows[0]!.payload)).not.toContain("sibling report");
+    const run = await readRun(parent.runId);
+    expect(childSnapshot(run).childIssueIds).toEqual([first, second]);
+    expect(childSnapshot(run).summaries).toEqual([]);
+    expect(JSON.stringify(run.contextSnapshot)).not.toContain("sibling report");
+  }, 60_000);
+
+  it("withholds the text of an old unversioned saved child report that crosses the upgrade while keeping child IDs", async () => {
+    const f = await seedCompany("Pre-upgrade raw child report");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "PRE-1", issueNumber: 1, title: "Parent" });
+    const oldTitle = `OLD-RAW-TITLE-${randomUUID()}`;
+    const oldBody = `OLD-RAW-BODY-${randomUUID()}`;
+    const oldChild = await createChild(f, parent.parentId, {
+      identifier: "PRE-2", issueNumber: 2, title: oldTitle, report: oldBody,
+    });
+    await ctx.db.update(issues).set({ status: "done" })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, oldChild)));
+    const [existingRun] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parent.runId));
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...(existingRun!.contextSnapshot as Record<string, unknown>),
+      childIssueIds: [oldChild],
+      childIssueSummaries: [{
+        id: oldChild, identifier: "PRE-2", title: oldTitle, status: "done", priority: "medium", summary: oldBody,
+      }],
+      childIssueSummaryTruncated: false,
+    } }).where(eq(heartbeatRuns.id, parent.runId));
+    const newChild = await createChild(f, parent.parentId, {
+      identifier: "PRE-3", issueNumber: 3, title: "Upgraded child", report: "Upgraded child report.",
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    await patchIssue(f, newChild, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, newChild);
+    const run = await readRun(parent.runId);
+    const [full, compact] = await prompts(f, run);
+    for (const prompt of [full, compact]) {
+      expect.soft(prompt).not.toContain(oldTitle);
+      expect.soft(prompt).not.toContain(oldBody);
+    }
+    expect.soft(full).toContain("PRE-2");
+    expect.soft(full).toContain("Upgraded child report.");
+    expect(compact).toContain(oldChild);
+    expect(compact).toContain(newChild);
+  }, 60_000);
+
+  it("masks a saved child report's source run at dispatch after the child has left the parent", async () => {
+    const f = await seedCompany("Saved source run masking");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "SRC-1", issueNumber: 1, title: "Parent" });
+    const secretValue = `SAVEDSRC${randomUUID().replaceAll("-", "")}`;
+    const savedChild = await createChild(f, parent.parentId, {
+      identifier: "SRC-2", issueNumber: 2, title: "Detached saved child", report: "Saved child report.",
+    });
+    const sourceRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: sourceRun, companyId: f.companyId, agentId: f.agentId, scopeKind: "issue", issueId: savedChild,
+      nativeIssueId: savedChild, responsibleUserId: f.userId, invocationSource: "assignment", triggerDetail: "system",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: savedChild, taskId: savedChild },
+    });
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, sourceRun, secretValue);
+    await ctx.db.update(issues).set({ status: "done", parentId: null })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, savedChild)));
+    const [existingRun] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, parent.runId));
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...(existingRun!.contextSnapshot as Record<string, unknown>),
+      childIssueIds: [savedChild],
+      childIssueSummaries: [{
+        id: savedChild, identifier: "SRC-2", title: "Detached saved child", status: "done", priority: "medium",
+        summary: `Saved report quotes ${secretValue} now.`, projectionVersion: 1, sourceRunIds: [sourceRun],
+      }],
+      childIssueSummaryTruncated: false,
+    } }).where(eq(heartbeatRuns.id, parent.runId));
+    const trigger = await createChild(f, parent.parentId, {
+      identifier: "SRC-3", issueNumber: 3, title: "Trigger child", report: "Trigger child report.",
+    });
+    await patchIssue(f, trigger, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, trigger);
+    const run = await readRun(parent.runId);
+    const [full, compact] = await prompts(f, run);
+    for (const prompt of [full, compact]) {
+      expect.soft(prompt).not.toContain(secretValue);
+    }
+    expect.soft(full).toContain("SRC-2");
+    expect.soft(full).toContain("Trigger child report.");
+    expect.soft(compact).toContain(savedChild);
+    expect(compact).toContain(trigger);
+  }, 60_000);
+
   it("control: one child completing alone keeps its single id and summary", async () => {
     const f = await seedCompany("One child");
     const parent = await addParentWithQueuedRecovery(f, { identifier: "ONE-1", issueNumber: 1, title: "Parent" });
