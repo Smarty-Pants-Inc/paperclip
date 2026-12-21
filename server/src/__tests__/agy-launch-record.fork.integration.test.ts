@@ -30,10 +30,36 @@ function launchRecords(body: unknown): Array<{ code: string; message: string }> 
     .filter((payload): payload is { code: string; message: string } => payload.code === "acpx_agy_launch" && typeof payload.message === "string");
 }
 
-/** The ACP launches the stand-in itself logged (one line per start, `--version` and `login --status` included). */
+/** Every start the stand-in logged (one line each: `--version`, `login --status` and ACP), none if it never ran. */
+async function standInStarts(run: AgyOperatorRun) {
+  const text = await readFile(join(run.home, ".gemini", "launches"), "utf8").catch(() => "");
+  return text.trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as Array<string | null>);
+}
+
+/** The ACP launches among the stand-in's starts. */
 async function acpLaunches(run: AgyOperatorRun) {
-  const lines = (await readFile(join(run.home, ".gemini", "launches"), "utf8")).trim().split("\n");
-  return lines.map(line => JSON.parse(line) as Array<string | null>).filter(entry => entry[1] === "--settings");
+  return (await standInStarts(run)).filter(entry => entry[1] === "--settings");
+}
+
+/**
+ * One line of the run's own state, for a failure message: the run's outcome, the stored event types and
+ * diagnostic codes, which kinds of start the stand-in saw (argument words only, no paths) and the agy refusal codes
+ * the stack printed. It holds no secret and no account path.
+ */
+async function runState(run: AgyOperatorRun, events: unknown) {
+  const stored = (Array.isArray(events) ? events : []) as StoredRunEvent[];
+  const eventTypes: Record<string, number> = {};
+  for (const event of stored) eventTypes[event.eventType] = (eventTypes[event.eventType] ?? 0) + 1;
+  const diagnostics = stored.filter(event => event.eventType === "harness.diagnostic")
+    .map(event => String(event.payload?.prpEvent?.payload?.code ?? "?"));
+  const read = await run.get(`/api/heartbeat-runs/${run.runId}`);
+  const error = (read.body as { error?: unknown } | null)?.error;
+  const starts = (await standInStarts(run)).map(entry => entry[1] === "--settings" ? "acp" : entry.slice(1, 3).join(" "));
+  const refusals = [...new Set(`${run.stderr()}\n${run.stdout()}`.match(/\bAGY_[A-Z_]+\b/g) ?? [])]
+    .filter(code => code !== "AGY_OPERATOR_RUN" && code !== "AGY_CLI_DISABLE_AUTO_UPDATE");
+  return `run state: ${JSON.stringify({ status: run.status, errorCode: run.errorCode,
+    error: typeof error === "string" ? error.split(run.home).join("~").slice(0, 300) : null,
+    eventTypes, diagnostics, standInStarts: starts, refusals })}`;
 }
 
 /** The run's events and log over HTTP, both answered and not empty. */
@@ -52,10 +78,12 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
     const run = await startAgyOperatorRun();
     try {
       const { events } = await readBack(run);
-      const records = launchRecords(events.body);
-      expect(records).toHaveLength(1);
+      // The stand-in's own launch first, so a failure says whether agy started at all or its record was lost.
+      const state = await runState(run, events.body);
       const launches = await acpLaunches(run);
-      expect(launches).toHaveLength(1);
+      expect(launches, state).toHaveLength(1);
+      const records = launchRecords(events.body);
+      expect(records, state).toHaveLength(1);
       expect(launches[0]![0]).toBe("true");
       const facts = JSON.parse(records[0]!.message) as { argv: string[]; updateSwitch: unknown; binarySha256: string };
       expect(Object.keys(facts).sort()).toEqual(["argv", "binarySha256", "updateSwitch"]);
@@ -73,11 +101,12 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
     const run = await startAgyOperatorRun({ executableName: `agy token=${marker}` });
     try {
       const { events, log } = await readBack(run);
-      // The record is there first, so the absence checks below look at a run that has it.
+      // The launch and its record are there first, so the absence checks below look at a run that has them.
+      const state = await runState(run, events.body);
+      expect(await acpLaunches(run), state).toHaveLength(1);
       const records = launchRecords(events.body);
-      expect(records).toHaveLength(1);
+      expect(records, state).toHaveLength(1);
       expect((JSON.parse(records[0]!.message) as { argv: string[] }).argv[0]).toBe("agy");
-      expect(await acpLaunches(run)).toHaveLength(1);
       // Positive controls: the same searches find the stand-in's reply in the events and the log, and the record
       // in the log.
       expect(events.text.includes(STAND_IN_AGY_REPLY)).toBe(true);
