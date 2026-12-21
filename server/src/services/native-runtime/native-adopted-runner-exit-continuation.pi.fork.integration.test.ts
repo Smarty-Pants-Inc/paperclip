@@ -113,7 +113,7 @@ describeEmbeddedPostgres("native Pi run adopted after a server restart then lose
 
   /** A created Pi conversation that survives until its adopted Runner is stopped. */
   const refused = ["absent", "rejected", "missing_identity", "missing_group", "wrong_turn", "unrecoverable", "newer_rejection"] as const;
-  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number], order?: "timer" | "paused") {
+  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number], order?: "timer" | "paused" | "exits_before_claim" | "foreign" | "unknown" | "unrecorded") {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(label, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -367,16 +367,25 @@ child.on('exit', code => process.exit(code ?? 0));
       await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
       if (order === "paused") {
         await db.update(agents).set({ status: "paused", lifecycleState: "paused", lifecycleHolds: ["manual"] }).where(eq(agents.id, runAgentId));
-        await heartbeat.reapOrphanedRuns();
-        await heartbeat.drainActiveRunExecutions();
-        expect(continuationTransports).toEqual([]);
-        expect(await readFile(turnLog, "utf8")).toBe("turn\n");
-        const [waiting] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
-        expect(waiting).toMatchObject({ phase: "retryable_failure", attempt: coordinator!.attempt, leaseOwner: null });
-        await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [] }).where(eq(agents.id, runAgentId));
+        try {
+          await heartbeat.reapOrphanedRuns();
+          await heartbeat.drainActiveRunExecutions();
+          expect(continuationTransports).toEqual([]);
+          expect(await readFile(turnLog, "utf8")).toBe("turn\n");
+          const [waiting] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+          expect(waiting).toMatchObject({ phase: "retryable_failure", attempt: coordinator!.attempt, leaseOwner: null });
+          expect(waiting?.nextAttemptAt?.getTime()).toBeGreaterThan(Date.now());
+          if (restoredTurn === "live_provider") {
+            expect(processAlive(providerPid)).toBe(true);
+            await stopOwnedProcessGroup(providerPid, proxy);
+          }
+        } finally {
+          await db.update(agents).set({ status: "idle", lifecycleState: "ready", lifecycleHolds: [] }).where(eq(agents.id, runAgentId));
+        }
         await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
       }
-      if (order === "timer") {
+      const changedSpace = order === "foreign" || order === "unknown" || order === "unrecorded";
+      if (order === "timer" || order === "exits_before_claim" || changedSpace) {
         // The ordinary due timer can run after the reaper clears the dead Runner
         // and records its stop, before restart recovery claims the surviving child.
         await db.transaction(async tx => {
@@ -384,7 +393,18 @@ child.on('exit', code => process.exit(code ?? 0));
             .where(eq(heartbeatRuns.id, runId));
           await recordNativeLocalProcessStopInTransaction(tx as unknown as typeof db, failedRun!);
         });
+        if (changedSpace) {
+          await db.update(heartbeatRuns).set({ processHostHash: order === "unrecorded" ? null : order })
+            .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId)));
+        }
         expect(await claimNativeSessionResumptions({ db, runIds: [runId], runnerInstanceId: native.runnerInstanceId })).toEqual([]);
+        if (order === "exits_before_claim") {
+          // Routing saw the child, but the locked restart check now sees it gone.
+          await stopOwnedProcessGroup(providerPid, proxy);
+          const restart = await heartbeat.recoverNativeRunsAfterRestart(new Date(), [runId], { trigger: "same_run_retry" });
+          await heartbeat.drainActiveRunExecutions();
+          expect(restart.claims).toEqual([]);
+        }
       }
       await heartbeat.reapOrphanedRuns();
       await heartbeat.drainActiveRunExecutions();
@@ -392,7 +412,13 @@ child.on('exit', code => process.exit(code ?? 0));
       const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       const calls = (await readFile(callsLog, "utf8")).split("\n");
       const [decision] = await db.select().from(issues).where(eq(issues.id, issueId));
-      if (restoredTurn === "live_provider") {
+      if (changedSpace) {
+        expect(settled).toMatchObject({ phase: "terminal_failure", recoveryState: "blocked",
+          failureDetail: { reason: "live_provider_process_identity_unverifiable" } });
+        expect(continuationTransports).toEqual([]);
+        return;
+      }
+      if (restoredTurn === "live_provider" && order !== "paused" && order !== "exits_before_claim") {
         expect(processAlive(providerPid)).toBe(true);
         expect.soft(failedRun?.runnerProfileJson?.sessionCheckpoint).toMatchObject({ process: {
           providerPid, providerProcessStartedAt: await readProcessStartedAt(providerPid!),
@@ -405,12 +431,13 @@ child.on('exit', code => process.exit(code ?? 0));
         expect(decision?.status).not.toBe("done");
         return;
       }
-      const expectedCalls = restoredTurn === "lost"
+      const resume = restoredTurn === "lost" || order === "paused" || order === "exits_before_claim";
+      const expectedCalls = resume
         ? ["thread/start", "turn/start", "thread/resume", "turn/start", "terminal-result:accepted"]
         : ["thread/start", "turn/start", "thread/resume"];
       expect(calls.filter(call => ["thread/start", "thread/resume", "turn/start", "terminal-result:accepted"].some(prefix => call.startsWith(prefix))))
         .toEqual(expectedCalls);
-      if (restoredTurn !== "lost") {
+      if (!resume) {
         // An absent or non-recoverable Pi turn never grants a replay.
         expect.soft(settled?.phase).toBe("terminal_failure");
         expect.soft(await readFile(turnLog, "utf8")).toBe("turn\n");
@@ -450,6 +477,18 @@ child.on('exit', code => process.exit(code ?? 0));
 
   realProcessIt("the ordinary timer cannot claim a surviving Pi provider after the Runner stop is recorded", async () => {
     await runPiAdoption(`ADOPTED-PI-TIMER-${randomUUID()}`, "live_provider", "timer");
+  }, 120_000);
+
+  realProcessIt.each(["foreign", "unknown", "unrecorded"] as const)("does not infer a provider exit from a local PID miss (process space: %s)", async space => {
+    await runPiAdoption(`ADOPTED-PI-SPACE-${randomUUID()}`, "lost", space);
+  }, 120_000);
+
+  realProcessIt("returns a Pi retry to ordinary admission when the child exits before the restart claim", async () => {
+    await runPiAdoption(`ADOPTED-PI-LATE-EXIT-${randomUUID()}`, "live_provider", "exits_before_claim");
+  }, 120_000);
+
+  realProcessIt("keeps a paused retry while the Pi provider survives, then resumes once after it exits", async () => {
+    await runPiAdoption(`ADOPTED-PI-PAUSED-LIVE-${randomUUID()}`, "live_provider", "paused");
   }, 120_000);
 
   realProcessIt("a paused agent does not resume a dead provider on the adoption retry", async () => {
