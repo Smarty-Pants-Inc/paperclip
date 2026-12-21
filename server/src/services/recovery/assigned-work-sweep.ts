@@ -284,6 +284,18 @@ function agentConfigDigest(agent: SweepAgentRow): string {
   })).digest("hex").slice(0, 16);
 }
 
+/** The stranded-hold run read: the fields the sweep's continuation decision reads, in JS (stranded-hold-continuation.ts). */
+export const strandedHoldRunColumns = { id: heartbeatRuns.id,
+  agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
+  finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+  contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
+  providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
+  providerAccountRefusal: sql<unknown>`${heartbeatRuns.resultJson}->'providerAccountRefusal'`,
+  configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
+  workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
+  connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` };
+
 export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
   const now = () => deps.now?.() ?? new Date();
   const proveOwner = deps.proveOwner ?? ((stamp: LocalOwnerStamp) => proveOwnerGone(stamp, { ...currentProcessProbe(), readOnly: true }));
@@ -376,6 +388,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
             jsonb_build_object('cancelledByActorType', r.result_json->'cancelledByActorType', 'personStop', r.result_json->'personStop',
               'executionRecovery', r.result_json->'executionRecovery',
               'providerFailure', r.result_json->'providerFailure',
+              'providerAccountRefusal', r.result_json->'providerAccountRefusal',
               'workspaceProviderFailure', r.result_json->'workspaceProviderFailure',
               'connectionFailure', r.result_json->'connectionFailure') || case when r.result_json ? 'cancellation'
                 then ${runStopPresentationJson(sql`r.result_json`)} else '{}'::jsonb end as "resultJson"
@@ -500,15 +513,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
 
     const strandedRunIds = [...actionMap.values()].filter(action => action.kind === STRANDED_KIND && action.ownerType === "board")
       .map(action => action.evidence?.latestRunId).filter((id): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id));
-    const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select({ id: heartbeatRuns.id,
-      agentId: heartbeatRuns.agentId, status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode, error: heartbeatRuns.error,
-      finishedAt: heartbeatRuns.finishedAt, retryOfRunId: heartbeatRuns.retryOfRunId, scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-      contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
-      executionRecovery: sql<StrandedHoldRun["executionRecovery"]>`${heartbeatRuns.resultJson}->'executionRecovery'`,
-      providerFailure: sql<unknown>`${heartbeatRuns.resultJson}->'providerFailure'`,
-      configurationIncomplete: sql<unknown>`${heartbeatRuns.resultJson}->'configurationIncomplete'`,
-      workspaceProviderFailure: sql<unknown>`${heartbeatRuns.resultJson}->'workspaceProviderFailure'`,
-      connectionFailure: sql<unknown>`${heartbeatRuns.resultJson}->'connectionFailure'` })
+    const strandedRuns = new Map<string, StrandedHoldRun>((strandedRunIds.length ? await database.select(strandedHoldRunColumns)
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, strandedRunIds))) : [])
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
