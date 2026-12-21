@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { expect } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
-import { environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { agentTaskSessions, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
 import { DurablePrpControlPlane, type DurablePrpCheckpoint, parseNativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -15,7 +15,7 @@ import { insertMigratedNativeRunnerCheckpoint } from "./native-runner-checkpoint
 import { rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 import { describeEmbeddedPostgres, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { piConversationFixture } from "../../__tests__/helpers/pi-crash-continuation.fork.js";
-import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
+import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../fresh-continuation-fallback.js";
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
@@ -51,6 +51,7 @@ async function refuseRetirement(t: Task, runId: string) {
 // The earlier controller still owns the journal when ingress to the follow-up fails.
 // Use the real checkpoint codec, authentication deadline and the previous turn's actual Pi snapshot.
 async function neverAttached(t: Task) {
+  process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
   const { first, companyId, agentId, issueId, db } = t;
   const id = randomUUID();
   const previous = parseNativeExecutionInput(first.runnerProfileJson!.nativeExecutionInput);
@@ -85,7 +86,7 @@ async function neverAttached(t: Task) {
       sessionIdBefore: first.sessionIdAfter, contextSnapshot: { issueId, taskId: issueId }, responsibleUserId: t.owner,
       errorCode: code, error: failure!.message, invocationSource: "assignment", nativePhase: "terminal_failure", finishedAt: new Date(),
       runnerProfileJson: { nativeToolContractFingerprint: first.runnerProfileJson!.nativeToolContractFingerprint,
-        nativeExecutionInput: execution, sessionCheckpoint } });
+        nativeExecutionInput: execution, inheritedProcessIdentityRunId: first.id, sessionCheckpoint } });
     await db.insert(nativeRunFinalizations).values({ runId: id, companyId, issueId, phase: "terminal_failure", failureCode: code,
       recoveryState: "blocked", failureDetail: { recoveryMode: "ambiguous_state", providerEventsExist: false,
         providerSessionEstablished: true, checkpointExists: true } });
@@ -136,7 +137,6 @@ async function next(t: Task, failedId: string, carrier: string) {
 describeEmbeddedPostgres("a failed start never spent a turn of the saved conversation", () => {
   const open = piConversationFixture();
   realProcessIt("the next chat message resumes the saved conversation after an ingress timeout", async () => {
-    process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("hex");
     const t = await open("chat");
     const id = await neverAttached(t);
     const runs = await next(t, id, "comment");
@@ -146,8 +146,61 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
     expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
   }, 60_000);
-  realProcessIt("a missing Runner state during authority archival does not replace a saved conversation", async () => {
+  realProcessIt("a failed attach cannot erase a provider turn, result, or outstanding request", async () => {
     const t = await open("chat");
+    const id = await neverAttached(t);
+    const untouched = (companyId = t.companyId) => nativeSessionUntouchedBySourceRun(t.db, { companyId, runId: id });
+    expect(await untouched()).toBe(true);
+    expect(await untouched(randomUUID())).toBe(false);
+    for (const resultJson of [{ executionRecovery: { providerWorkStarted: true } }, { firstTurnDispatchCommitted: true },
+      { nativeResult: { summary: "Recorded work" } }]) {
+      await t.db.update(heartbeatRuns).set({ resultJson }).where(eq(heartbeatRuns.id, id));
+      expect(await untouched()).toBe(false);
+    }
+    await t.db.update(heartbeatRuns).set({ resultJson: null, runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,pendingRuntimeRequests}', '[{"kind":"user_input"}]'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(false);
+    await t.db.update(heartbeatRuns).set({ runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson},
+      '{sessionCheckpoint,pendingRuntimeRequests}', '[]'::jsonb)` }).where(eq(heartbeatRuns.id, id));
+    expect(await untouched()).toBe(true);
+    for (const eventType of ["turn.submitted", "item.completed", "tool.execution.completed", "turn.completed"]) {
+      // Roll each independent contrary fact back: one must suffice without turn.accepted.
+      const rollback = new Error("rollback probe");
+      await expect(t.db.transaction(async tx => {
+        await tx.insert(heartbeatRunEvents).values({ runId: id, companyId: t.companyId, agentId: t.agentId, seq: 1, eventType });
+        expect(await nativeSessionUntouchedBySourceRun(tx, { companyId: t.companyId, runId: id })).toBe(false);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+  }, 60_000);
+
+  realProcessIt("an ingress failure followed by a refused predecessor still resumes the original chat", async () => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    t.edits.beforeResume = async execution => {
+      delete t.edits.beforeResume;
+      await refuseRetirement(t, execution.binding.runId);
+    };
+    const [, , failed] = await next(t, id, "comment");
+    expect(failed).toMatchObject({ status: "failed", errorCode: "adapter_failed", nativeSessionId: t.first.nativeSessionId,
+      resultJson: { failureCause: "native_predecessor_retirement_unproven" } });
+    const runs = await next(t, failed!.id, "system");
+    expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
+    expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+  }, 60_000);
+
+  realProcessIt.each(["follow-up", "task Retry"])("an authority archive failure before the turn preserves the saved conversation: %s", async start => {
+    const t = await open("chat", start === "task Retry");
+    let retrySource: string | undefined;
+    if (start === "task Retry") {
+      t.edits.beforeResume = async execution => {
+        delete t.edits.beforeResume;
+        await refuseRetirement(t, execution.binding.runId);
+      };
+      const [, prior] = await t.wake();
+      expect(prior?.resultJson).toMatchObject({ failureCause: "native_predecessor_retirement_unproven" });
+      retrySource = prior!.id;
+    }
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
       const runId = execution.binding.runId, workspaceId = randomUUID();
@@ -165,16 +218,59 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         join(t.root, "empty", "runner-state.json"), archive, join(archive, "runner-state.json")]);
       if (moved.status !== 0) throw new Error("native_session_recovery_failed: runner_remote_authority_archive_failed");
     };
-    const [, failed] = await t.wake();
-    expect(failed).toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
+    const failed = (retrySource ? await next(t, retrySource, start) : await t.wake()).at(-1);
+    if (retrySource) expect(failed?.contextSnapshot?.taskRetryRequestId).toBeTruthy();
+    expect(failed, failed?.error ?? "archive").toMatchObject({ status: "failed", errorCode: "native_session_interrupted", nativeSessionId: t.first.nativeSessionId });
     expect(failed!.error).toContain("runner_remote_authority_archive_failed");
     const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
     expect(owner).toMatchObject({ attempt: 1, resultId: null, failureDetail: { providerEventsExist: false } });
     expect(await t.opens()).toEqual(["thread/start:-"]);
     const runs = await next(t, failed!.id, "system");
-    expect(runs[2]?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
+    expect(runs.at(-1)?.contextSnapshot?.wakeReason).toBe("issue_recovery_action_restored");
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
-    expect(runs[2]!.status).toBe("succeeded");
+    expect(runs.at(-1)!.status).toBe("succeeded");
+  }, 60_000);
+  realProcessIt.each(["resume", "reset during setup"])("a failed Runner bootstrap before native selection: %s", async mode => {
+    const t = await open("chat", true);
+    t.edits.beforeDispatch = async () => {
+      delete t.edits.beforeDispatch;
+      if (mode !== "resume") t.edits.duringSetup = async () => {
+        delete t.edits.duringSetup;
+        await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId });
+      };
+      throw new Error("Workspace preparation failed before selection");
+    };
+    const [, failed, continuation] = await t.wake();
+    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy", runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    const source = { companyId: t.companyId, runId: failed!.id };
+    for (const change of [
+      { resultJson: sql`${heartbeatRuns.resultJson} #- '{executionRecovery,providerWorkStarted}'` },
+      { runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{adapterDispatch,adapterType}', '"process"'::jsonb)` },
+    ]) {
+      const rollback = new Error("rollback probe");
+      await expect(t.db.transaction(async tx => {
+        await tx.update(heartbeatRuns).set(change).where(eq(heartbeatRuns.id, source.runId));
+        expect(await nativeSessionUntouchedBySourceRun(tx, source)).toBe(false);
+        throw rollback;
+      })).rejects.toBe(rollback);
+    }
+    expect(continuation?.retryOfRunId).toBe(source.runId);
+    expect(await t.opens()).toEqual(mode === "resume" ? ["thread/start:-", t.resume] : ["thread/start:-"]);
+    expect(continuation).toMatchObject({ status: mode === "resume" ? "succeeded" : "failed", nativeSessionId: t.first.nativeSessionId });
+    expect(await readFile(t.turns, "utf8")).toBe(mode === "resume" ? "turn\nturn\n" : "turn\n");
+  }, 60_000);
+  realProcessIt("Reset Sessions during setup wins over the queued recovery", async () => {
+    const t = await open("chat");
+    const id = await neverAttached(t);
+    t.edits.duringSetup = async () => {
+      delete t.edits.duringSetup;
+      expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    };
+    const runs = await next(t, id, "comment");
+    expect(runs[2]?.errorCode).toBe("native_checkpoint_resume_refused");
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    expect(await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId))).toHaveLength(0);
   }, 60_000);
   realProcessIt.each(["system", "task Retry", "changed workspace", "run Retry", "comment", "/new"])("unsettled predecessor, then %s", async carrier => {
     const t = await open("chat", carrier === "task Retry");
@@ -193,6 +289,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     if (carrier === "changed workspace") {
       expect(await t.opens()).toEqual(["thread/start:-"]);
       expect(continued!.errorCode).toBe("native_checkpoint_resume_refused");
+      const [saved] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
+      expect(saved?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
       return;
     }
     expect(await t.opens()).toEqual(["thread/start:-", carrier === "/new" ? "thread/start:-" : t.resume]);
