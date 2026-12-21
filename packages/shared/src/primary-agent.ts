@@ -8,7 +8,7 @@ export interface PrimaryAgentPreference {
   initialized: boolean;
   /** The person's own choice: false keeps their primary agent off other people's SMARTIES list. Default true. */
   listed: boolean;
-  /** The person's own switch: their primary agent may answer the cards and approvals that are theirs. Default false. */
+  /** The person's own switch: their primary agent may answer the cards and approvals that are theirs, and read their Inbox while it is on. Default false. */
   answersEnabled?: boolean;
 }
 
