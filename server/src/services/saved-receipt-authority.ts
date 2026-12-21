@@ -5,7 +5,7 @@ import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
-import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
+import { dependencyHumanWait, hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -116,7 +116,9 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   }
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
-    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
+    // Fork: an approval or interaction can have landed since the queue commit.
+    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true
+      && !await dependencyHumanWait(tx, task.companyId, task.id);
   }
   if (task.status !== "blocked") return true;
   return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
@@ -156,6 +158,9 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  // Fork: the execution-recovery receipt was never a saved input. A newer
+  // decision retires it; never turn it into another deferred execution.
+  if (decision.kind === "dependency" && run.contextSnapshot?.source === "execution.reconciled") return null;
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(

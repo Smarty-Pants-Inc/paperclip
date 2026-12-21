@@ -1,9 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  activityLog, agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueThreadInteractions, issues, statusDecisions, type Db,
+  activityLog, agentWakeupRequests, heartbeatRuns, issueThreadInteractions, issues, statusDecisions, type Db,
 } from "@paperclipai/db";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { hasPendingLinkedApproval } from "./issue-approvals.js";
 import { redactNativeResultText } from "../redaction.js";
 import {
   buildIssueBlockersResolvedWakeStateKey,
@@ -35,23 +36,25 @@ async function latestBlock(tx: Db, companyId: string, issueId: string) {
   return superseded ? null : block;
 }
 
+/** Fork: approvals and active questions can arrive without changing the task version. */
+export async function dependencyHumanWait(db: Db, companyId: string, issueId: string) {
+  const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
+    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
+    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),
+  )).limit(1);
+  if (interaction) return { waitFor: "interaction", blockerIssueIds: [] } as const;
+  if (await hasPendingLinkedApproval(db, companyId, issueId)) return { waitFor: "approval", blockerIssueIds: [] } as const;
+  return null;
+}
+
 /** Read the same current waits at release and through the final locked handoff.
  * A wake policy determines who resumes the task, not whether it is blocked. */
 async function readyRemovalBlock(db: Db, companyId: string, issueId: string, phase: "release" | "delivery") {
   const { listIssueDependencyReadinessMap } = await import("./issues.js");
   const readiness = (await listIssueDependencyReadinessMap(db, companyId, [issueId])).get(issueId);
   if (!readiness || (phase === "release" && readiness.blockerIssueIds.length)) return null;
-  const [interaction] = await db.select({ id: issueThreadInteractions.id }).from(issueThreadInteractions).where(and(
-    eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issueId),
-    eq(issueThreadInteractions.status, "pending"), activeIssueInteractionCondition(),
-  )).limit(1);
-  if (interaction) return { waitFor: "interaction", blockerIssueIds: [] } as const;
-  const [approval] = await db.select({ id: approvals.id }).from(issueApprovals)
-    .innerJoin(approvals, eq(approvals.id, issueApprovals.approvalId)).where(and(
-      eq(issueApprovals.companyId, companyId), eq(issueApprovals.issueId, issueId),
-      eq(approvals.companyId, companyId), inArray(approvals.status, ["pending", "revision_requested"]),
-    )).limit(1);
-  if (approval) return { waitFor: "approval", blockerIssueIds: [] } as const;
+  const wait = await dependencyHumanWait(db, companyId, issueId);
+  if (wait) return wait;
   if (readiness.unresolvedBlockerCount > readiness.unresolvedBlockerIssueIds.length)
     return { waitFor: "requirement", blockerIssueIds: [] } as const;
   if (!readiness.isDependencyReady) return { waitFor: "dependencies", blockerIssueIds: readiness.unresolvedBlockerIssueIds } as const;

@@ -459,6 +459,8 @@ export async function markExecutionReconciliation(
 export async function deliverReconciledExecutions(
   db: Db,
   wake: ReturnType<typeof import("./heartbeat.js").heartbeatService>["wakeup"],
+  // Fork: dispatch a newly released dependency through the same admission and pacing as the worker.
+  only?: { companyId: string; actionId: string },
 ) {
   if (isReattachPhaseActive()) return;
   const recoveryReasons = [...RECOVERY_WAKE_REASONS];
@@ -512,6 +514,7 @@ export async function deliverReconciledExecutions(
           sql`${issueRecoveryActions.status} = 'resolved'`,
           sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'pending'`,
           continuationDeliveryDue(new Date()),
+          only ? and(eq(issueRecoveryActions.companyId, only.companyId), eq(issueRecoveryActions.id, only.actionId)) : undefined,
           seenActionIds.size ? not(inArray(issueRecoveryActions.id, [...seenActionIds])) : undefined,
           seenAgents.size ? sql`coalesce(${issueRecoveryActions.returnOwnerAgentId}::text, '') <> all(${sql.param([...seenAgents])}::text[])` : undefined,
           companies.length ? not(inArray(issueRecoveryActions.companyId, companies)) : undefined,
@@ -566,6 +569,7 @@ export async function deliverReconciledExecutions(
     const [kind, limit] = phases[phase]!;
     companyLimit = limit;
     const seenAgents = seenAgentIds[kind];
+    if (only && seenActionIds.has(only.actionId)) break;
     const pending = await readPendingPage(kind);
     if (!pending.length) {
       page = (phase + 1) * RECOVERY_CONTINUATION_PAGES_PER_PASS - 1;
