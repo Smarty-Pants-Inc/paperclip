@@ -701,7 +701,7 @@ export async function admitExplicitNativeContinuation(input: {
           run.status === "cancelled" && !coordinator.leaseOwner
             ? "The cancelled run still needs verified cleanup. Your message is saved. Inspect the run and its environment for details."
             : "Waiting for the previous run to finish recovery. Your message will start automatically.");
-    // A stopped SSH writer's unsaved files wait for the host repair. Report
+    // Fork: a stopped SSH writer's unsaved files wait for the host repair. Report
     // that repair ahead of the generic cleanup waits, which would promise an
     // automatic start that only the host repair releases.
     if (action.evidence.sshWorkspaceRepair) {
