@@ -18,11 +18,14 @@ import { createAgentLifecycle } from "../services/agent-lifecycle.js";
 import { issueService } from "../services/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
+import { resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
 import { stopQueuedRun } from "../services/person-stop-before-turn.js";
 import { steerCommittedQueuedComment } from "../modules/wake-queue/adapters/automatic-comment-steering.js";
 import { PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY } from "../lib/queued-comment-context.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
+import { admitPersonStop, deliverOwnedPersonStops } from "../services/native-runtime/native-person-stop-delivery.js";
+import { setNativeExecutionActive } from "../services/native-runtime/native-active-runs.js";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 
@@ -31,6 +34,7 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
   const HOLD = { owner: "board", action: "Wait for sign-off" };
 
   async function fixture() {
+    resetBacklogContinuationPacingForTests(h.db);
     const { companyId } = await h.seedCompany("CHTP");
     const db = h.db;
     const userA = randomUUID(), userB = randomUUID();
@@ -111,6 +115,10 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
     }
     return { companyId, userA, userB, ann, bea, senderRun, chat, board: app(boardActor), peer: app(peerActor),
       wakes, runsFor, chatRuns, dispatchQueued, productSweep, queueOnly, lifecycle };
+  }
+
+  async function makeBeaReady(f: Awaited<ReturnType<typeof fixture>>) {
+    await h.db.update(agents).set({ status: "idle", lifecycleState: "ready" }).where(eq(agents.id, f.bea.id));
   }
 
   it("delivers the exact peer comment and its actor once on the first chat turn after Unblock", async () => {
@@ -262,7 +270,7 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
   it("never starts a blocked chat after a completed chat turn while a parked peer note waits for Unblock", async () => {
     const f = await fixture();
     const priorRun = (await h.db.insert(heartbeatRuns).values({
-      companyId: f.companyId, agentId: f.bea.id, status: "done", responsibleUserId: f.userB,
+      companyId: f.companyId, agentId: f.bea.id, status: "succeeded", responsibleUserId: f.userB,
       issueId: f.chat.id, finishedAt: new Date(),
       contextSnapshot: { issueId: f.chat.id, taskKey: f.chat.id, conversationMode: true, wakeReason: "issue_commented" },
     }).returning())[0]!;
@@ -286,6 +294,19 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
     }, { timeout: 10_000 });
     const run = (await f.chatRuns()).filter(run => run.id !== priorRun.id)[0]!;
     expect(((run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).filter(id => id === commentId)).toHaveLength(1);
+    const wakePayload = await buildPaperclipWakePayload({
+      db: h.db, companyId: f.companyId, agentId: f.bea.id, runId: run.id,
+      contextSnapshot: { ...run.contextSnapshot, conversationMode: true },
+    });
+    expect((wakePayload?.comments ?? []).filter(comment => comment.id === commentId)).toHaveLength(1);
+    const peerTrace = (await f.wakes()).find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+      return wake.requestedByActorType === "agent" && wake.requestedByActorId === f.ann.id &&
+        (payload.commentId === commentId ||
+          (Array.isArray(context.wakeCommentIds) && context.wakeCommentIds.includes(commentId)));
+    });
+    expect(peerTrace).toMatchObject({ status: "coalesced", runId: run.id });
   }, 60_000);
 
   it("does not steer a parked peer note into a live turn while Block holds", async () => {
@@ -421,5 +442,203 @@ describeAttentionEmbeddedPostgres("a blocked chat keeps a peer comment until its
     const after = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, before.id));
     expect(after[0]).toMatchObject({ status: "deferred_issue_execution", runId: null });
     expect(await f.chatRuns()).toEqual([]);
+  }, 60_000);
+
+  it("never adopts a parked peer note across the owner's /new", async () => {
+    const f = await fixture();
+    await makeBeaReady(f);
+    const { path, commentId } = await blockedParkedPeer(f);
+    try {
+      await f.board.post(`${path}/comments`).send({ body: "/new", clientRequestId: randomUUID() }).expect(201);
+      const [afterNew] = await h.db.select({ status: issues.status }).from(issues).where(eq(issues.id, f.chat.id));
+      if (afterNew?.status === "blocked") await f.board.patch(path).send({ status: "todo" }).expect(200);
+      await f.dispatchQueued();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const [issue] = await h.db.select({ generation: issues.conversationSessionGeneration,
+          boundary: issues.conversationBoundaryCommentId }).from(issues).where(eq(issues.id, f.chat.id));
+        if (!issue?.boundary || (issue.generation ?? 0) < 1) throw new Error("owner /new boundary missing");
+      }, { timeout: 10_000 });
+      await f.board.post(`${path}/comments`).send({ body: "A fresh session message", clientRequestId: randomUUID() }).expect(201);
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      for (const run of await f.chatRuns()) {
+        const ids = (run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? [];
+        expect(ids, `run ${run.id} adopted the pre-/new peer note: ${JSON.stringify(run.contextSnapshot)}`)
+          .not.toContain(commentId);
+        const wake = await buildPaperclipWakePayload({ db: h.db, companyId: f.companyId, agentId: f.bea.id,
+          runId: run.id, contextSnapshot: { ...run.contextSnapshot, conversationMode: true } });
+        expect((wake?.comments ?? []).map(comment => comment.id)).not.toContain(commentId);
+      }
+      const parked = (await f.wakes()).find(wake => {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        return payload.commentId === commentId;
+      });
+      expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  }, 60_000);
+
+  it("a busy Unblock promotes the successor with the parked peer note", async () => {
+    const f = await fixture();
+    await makeBeaReady(f);
+    const path = `/api/issues/${f.chat.id}`;
+    try {
+      closeProcessRunAdmission();
+      await f.board.post(`${path}/comments`).send({ body: "Please look at this first",
+        clientRequestId: randomUUID() }).expect(201);
+      await waitForReal(async () => {
+        if ((await f.chatRuns()).length === 0) throw new Error("earlier queued chat run missing");
+      }, { timeout: 10_000 });
+      const earlier = (await f.chatRuns())[0]!;
+      expect(earlier.status).toBe("queued");
+      await f.board.patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+      const peerId = `/api/companies/${f.companyId}/primary-agents/${f.userB}/messages`;
+      const body = `Peer note ${randomUUID()}`;
+      const sent = await f.peer.post(peerId).send({ body, idempotencyKey: `peer-blocked-${randomUUID()}` }).expect(201);
+      const commentId = sent.body.commentId as string;
+      await f.board.patch(path).send({ status: "todo" }).expect(200);
+      const unblockOf = (wake: Awaited<ReturnType<typeof f.wakes>>[number]) => {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+        return wake.reason === "issue_status_changed" || context.wakeReason === "issue_status_changed";
+      };
+      await waitForReal(async () => {
+        if (!(await f.wakes()).some(unblockOf)) throw new Error("unblock wake missing");
+      }, { timeout: 10_000 });
+      const unblock = (await f.wakes()).find(unblockOf)!;
+      expect(unblock).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      await f.dispatchQueued();
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      const allRuns = await f.chatRuns();
+      const successors = allRuns.filter(run => run.id !== earlier.id);
+      const carriers = successors.filter(run =>
+        (((run.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).includes(commentId)));
+      expect(carriers.length, `successors: ${JSON.stringify(successors.map(run => ({ id: run.id, status: run.status,
+        context: run.contextSnapshot })))}`).toBeGreaterThanOrEqual(1);
+      const parked = (await f.wakes()).find(wake => {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+        return wake.requestedByActorType === "agent" && (payload.commentId === commentId ||
+          (Array.isArray(context.wakeCommentIds) && context.wakeCommentIds.includes(commentId)));
+      });
+      expect(parked).toMatchObject({ status: "coalesced" });
+      expect(successors.map(run => run.id)).toContain(parked!.runId);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  }, 60_000);
+
+  it("an acknowledged live Pi Stop does not restore an adopted parked peer opening input", async () => {
+    const f = await fixture();
+    const { commentId } = await blockedParkedPeer(f);
+    const parked = (await f.wakes()).find(wake => {
+      const payload = (wake.payload ?? {}) as Record<string, unknown>;
+      return payload.commentId === commentId;
+    })!;
+    const runId = randomUUID();
+    const boot = currentControllerBootId();
+    try {
+      await h.db.insert(heartbeatRuns).values({
+        id: runId, companyId: f.companyId, agentId: f.bea.id, issueId: f.chat.id, nativeIssueId: f.chat.id,
+        scopeKind: "issue", status: "running", startedAt: new Date(), runtimeMode: "native",
+        runtimeModeResolvedAt: new Date(), invocationSource: "automation", responsibleUserId: f.userB,
+        runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc" } } },
+        contextSnapshot: { issueId: f.chat.id, taskKey: f.chat.id, conversationMode: true,
+          wakeCommentIds: [commentId], wakeCommentId: commentId, commentId },
+      });
+      await h.db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, f.chat.id));
+      await h.db.update(agentWakeupRequests).set({ status: "coalesced", runId, finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, parked.id));
+      await h.db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.chat.id, runId,
+        controllerBootId: boot, controllerGeneration: 1, leaseExpiresAt: new Date(Date.now() + 120_000),
+        leaseOwner: "owner", phase: "observed" });
+      await h.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId, agentId: f.bea.id, seq: 1,
+        eventType: "turn.started", payload: { prpEvent: { turnId: "turn-1" } } });
+      const [run] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const admitted = await admitPersonStop(h.db, run!, { userId: f.userB,
+        pressedAt: new Date().toISOString(), requestId: null });
+      expect(admitted.kind).toBe("turn");
+      await h.db.insert(heartbeatRunEvents).values({ companyId: f.companyId, runId, agentId: f.bea.id, seq: 2,
+        eventType: "turn.interrupted", payload: { prpEvent: { turnId: "turn-1" } } });
+      setNativeExecutionActive(runId, true);
+      try {
+        await deliverOwnedPersonStops(h.db, [runId], boot, new AbortController().signal);
+      } finally {
+        setNativeExecutionActive(runId, false);
+      }
+      const [after] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
+      expect(after).toMatchObject({ status: "coalesced", runId });
+      expect((await h.db.select().from(issueComments).where(and(eq(issueComments.companyId, f.companyId),
+        eq(issueComments.issueId, f.chat.id)))).map(comment => comment.id)).toContain(commentId);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  }, 60_000);
+
+  it("Pause after adoption before dispatch restores the coalesced parked peer receipt", async () => {
+    const f = await fixture();
+    const { path, commentId } = await blockedParkedPeer(f);
+    try {
+      await f.board.patch(path).send({ status: "todo" }).expect(200);
+      await waitForReal(async () => {
+        if (!(await f.wakes()).some(wake => wake.reason === "issue_status_changed")) throw new Error("unblock wake missing");
+      }, { timeout: 10_000 });
+      await f.queueOnly();
+      await waitForReal(async () => {
+        if ((await f.chatRuns()).length === 0) throw new Error("queued chat run missing");
+      }, { timeout: 10_000 });
+      const queued = (await f.chatRuns())[0]!;
+      expect((queued.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? []).toContain(commentId);
+      const parked = (await f.wakes()).find(wake => {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        const context = (payload._paperclipWakeContext ?? {}) as Record<string, unknown>;
+        return wake.requestedByActorType === "agent" && (payload.commentId === commentId ||
+          (Array.isArray(context.wakeCommentIds) && context.wakeCommentIds.includes(commentId)));
+      })!;
+      expect(parked).toMatchObject({ status: "coalesced", runId: queued.id });
+      await h.db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model: "fixture/model" } })
+        .where(eq(agents.id, f.bea.id));
+      await f.lifecycle.pauseAgent(f.bea.id);
+      await heartbeatService(h.db).agentInvocationStopBlocker([f.bea.id], "Cancelled due to agent pause",
+        { preservePauseDeferred: true });
+      await f.productSweep();
+      const [after] = await h.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, parked.id));
+      expect(after).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      expect((after!.payload as Record<string, unknown>)?.executionWait).toMatchObject({
+        reason: "issue_blocked", [PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY]: true,
+      });
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  }, 60_000);
+
+  it("Compact now does not consume a restored parked peer receipt without sending it", async () => {
+    const f = await fixture();
+    await makeBeaReady(f);
+    const { commentId } = await blockedParkedPeer(f);
+    try {
+      await h.db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.chat.id));
+      await h.db.update(agents).set({ adapterType: "paperclip_runner", adapterConfig: { provider: "codex" } })
+        .where(eq(agents.id, f.bea.id));
+      resetProcessRunAdmissionForTests();
+      closeProcessRunAdmission();
+      const accepted = await f.board.post(`/api/issues/${f.chat.id}/context/compact`).send({}).expect(202);
+      const parked = (await f.wakes()).find(wake => {
+        const payload = (wake.payload ?? {}) as Record<string, unknown>;
+        return payload.commentId === commentId;
+      })!;
+      expect(parked).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      const [compactRun] = await h.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, accepted.body.runId));
+      expect(compactRun?.contextSnapshot?.contextCompactionRequestId).toBe(accepted.body.requestId);
+      expect(((compactRun?.contextSnapshot?.wakeCommentIds as string[] | undefined) ?? [])).not.toContain(commentId);
+      expect(parked.runId).not.toBe(compactRun?.id);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
   }, 60_000);
 });
