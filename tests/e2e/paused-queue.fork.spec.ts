@@ -43,13 +43,16 @@ test("a paused task can reorder only the messages belonging to its first wake", 
     await expect(row(later)).toBeVisible();
     expect.soft(await handle(later).isDisabled()).toBe(true);
     expect.soft(await row(later).innerText()).toContain("Waiting");
-    await handle(first).focus();
-    await page.keyboard.press("Space");
+    const grip = handle(first);
+    await grip.click({ trial: true });
+    await grip.press("Space");
     await expect(page.getByText(`was moved over droppable area ${first}`)).toBeAttached();
-    await page.keyboard.press("ArrowDown");
+    // The list must finish laying out the picked-up row before the next key.
+    await grip.click({ trial: true });
+    await grip.press("ArrowDown");
     await expect(page.getByText(`was moved over droppable area ${second}`)).toBeAttached();
     const response = page.waitForResponse(r => r.request().method() === "PUT" && new URL(r.url()).pathname === `${queuePath}/order`);
-    await page.keyboard.press("Space");
+    await grip.press("Space");
     const saved = await response;
     expect.soft(saved.request().postDataJSON().orderedCommentIds).toEqual([second, first]);
     expect(saved.status()).toBe(200);
