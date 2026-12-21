@@ -1,5 +1,5 @@
 import { FINISHED_COORDINATOR_PHASES } from "../../../services/system-recovery-state.js";
-import { insertHeartbeatRun } from "../../../services/admitted-project.js";
+import { insertHeartbeatRun, runContextKeepingAdmission } from "../../../services/admitted-project.js";
 import { lockCompanyForAdmission } from "../../../services/company-deletion-fence.js";
 import { canRetryStoppedRun } from "../../../services/cancelled-native-startup.js";
 import { authorizationService } from "../../../services/authorization.js";
@@ -1635,7 +1635,7 @@ export function createWakeAdmissionWriter(rawTx: IssueAdmissionDbTransaction, ad
         eq(agentWakeupRequests.agentId, input.agentId), eq(agentWakeupRequests.runId, current.id), eq(agentWakeupRequests.status, primary.status)));
       const mergedRun = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot), updatedAt: now })
+        .set({ contextSnapshot: runContextKeepingAdmission(withRunRedactionHistory(input.mergedContextSnapshot, current.contextSnapshot)), updatedAt: now })
         .where(
           and(
             eq(heartbeatRuns.id, input.activeExecutionRunId),

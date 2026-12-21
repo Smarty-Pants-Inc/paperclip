@@ -1,5 +1,5 @@
 import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
-import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf } from "./admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, admittedProjectOf, runContextKeepingAdmission } from "./admitted-project.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -3432,9 +3432,14 @@ export function heartbeatService(
       let { requestedExecutionWorkspaceMode, issueRef } = workspaceInputs();
       const storedLedgerScope = parseObject(parseObject(run.usageJson).ledgerScope);
       const persistLedgerScope = async () => {
-        const scope = Object.keys(storedLedgerScope).length > 0
+        // The ledger follows the project the run is admitted under (admitted-project.ts). A run prepared again under
+        // its task's new project (the launch fence, after a move) does not keep the scope its first preparation stored.
+        const ledgerProject = admittedProjectOf(context);
+        const storedScopeCurrent = Object.keys(storedLedgerScope).length > 0 && (ledgerProject === undefined
+          || (readNonEmptyString(storedLedgerScope.projectId) ?? null) === ledgerProject);
+        const scope = storedScopeCurrent
           ? storedLedgerScope
-          : await resolveLedgerScopeForRun(db, agent.companyId, run);
+          : { ...await resolveLedgerScopeForRun(db, agent.companyId, run), ...(ledgerProject === undefined ? {} : { projectId: ledgerProject }) };
         await db.update(heartbeatRuns).set({
           usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: scope })}::jsonb`,
         }).where(eq(heartbeatRuns.id, run.id));
@@ -4225,7 +4230,7 @@ export function heartbeatService(
                 startedAt,
                 sessionIdBefore:
                   runtimeForAdapter.sessionDisplayId ?? runtimeForAdapter.sessionId,
-                contextSnapshot: runContextWithRedactionHistory(startContext),
+                contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(startContext)),
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, run.id))

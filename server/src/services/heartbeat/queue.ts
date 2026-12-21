@@ -275,7 +275,7 @@ import { crashPoint } from "@paperclipai/shared/crash-points";
 import { emitSystemTaskBlockedAfterCommit } from "../product-telemetry.js";
 import { readSystemRecovery, SYSTEM_RECOVERY_WINDOW_MS } from "../system-recovery-state.js";
 import { runContextWithRedactionHistory } from "../run-secret-redaction.js";
-import { ADMITTED_PROJECT_ID_KEY, readStoredTaskProject } from "../admitted-project.js";
+import { ADMITTED_PROJECT_ID_KEY, readStoredTaskProject, runContextKeepingAdmission } from "../admitted-project.js";
 import { columnPlaceholder, preparedStatement, preparedStatements, supportsPreparedStatements } from "../prepared-statements.js";
 
 type HeartbeatRun = typeof heartbeatRuns.$inferSelect;
@@ -2738,10 +2738,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                       ...legacyControllerClaim(run.runtimeMode),
                     responsibleUserId,
                     startedAt: lockedRun.startedAt ?? claimedAt,
-                    contextSnapshot: withQueuedCommentIdsInRunContext(
+                    contextSnapshot: runContextKeepingAdmission(withQueuedCommentIdsInRunContext(
                       lockedRun.contextSnapshot,
                       liveIds,
-                    ),
+                    )),
                     updatedAt: claimedAt,
                   })
                   .where(
@@ -7537,7 +7537,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       const mergedRun = await db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: runContextWithRedactionHistory(mergedContextSnapshot),
+          contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(mergedContextSnapshot)),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))

@@ -12,7 +12,7 @@
  * (mergeCoalescedContextSnapshot). The live project only ADDS restrictions (tool-access-policy `movedToProjectId`).
  * A run admitted before this key existed has none and keeps its saved `projectId`.
  */
-import { and, eq } from "drizzle-orm";
+import { and, eq, is, sql, SQL } from "drizzle-orm";
 import type { PgInsertValue } from "drizzle-orm/pg-core";
 import { heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
@@ -27,6 +27,23 @@ export function admittedProjectOf(context: Record<string, unknown> | null | unde
   if (!context || !Object.hasOwn(context, ADMITTED_PROJECT_ID_KEY)) return undefined;
   const value = context[ADMITTED_PROJECT_ID_KEY];
   return typeof value === "string" && value.trim() ? value : null;
+}
+
+/**
+ * The value for a whole-context write of an existing run (`update(heartbeatRuns).set({ contextSnapshot })`): the
+ * written value, except that the admission the row stores NOW (its key and, with it, `projectId`) is kept. A writer
+ * reads the context before it writes; a run's start can save a new admission in between (heartbeat.ts), and the
+ * stale copy must not put the old one back. Only an insert and the start's own merge write the admission.
+ */
+export function runContextKeepingAdmission(value: unknown): SQL {
+  // A value may already be an SQL expression (runContextWithRedactionHistory keeps the row's redaction arrays the same way).
+  const next = is(value, SQL) ? sql`(${value})` : sql`${JSON.stringify(value ?? {})}::jsonb`;
+  const stored = heartbeatRuns.contextSnapshot;
+  return sql`(case when jsonb_typeof(${stored}) = 'object' and ${stored} ? 'admittedProjectId'
+    then (${next} - 'admittedProjectId' - 'projectId')
+      || jsonb_build_object('admittedProjectId', ${stored} -> 'admittedProjectId')
+      || (case when ${stored} ? 'projectId' then jsonb_build_object('projectId', ${stored} -> 'projectId') else '{}'::jsonb end)
+    else ${next} end)`;
 }
 
 /** The admitted project of a saved run context, else (a run that predates the key) its saved project. */

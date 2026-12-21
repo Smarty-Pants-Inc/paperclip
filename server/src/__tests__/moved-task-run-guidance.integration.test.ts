@@ -19,14 +19,15 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, authUsers, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, projects, projectWorkspaces,
-  toolApplications, toolCatalogEntries, toolConnections, toolPolicies } from "@paperclipai/db";
+import { agents, authUsers, budgetPolicies, budgetReservations, companies, companyMemberships, connectionGrants, createDb, heartbeatRuns, issues, projects,
+  projectWorkspaces, toolApplications, toolCatalogEntries, toolConnections, toolPolicies } from "@paperclipai/db";
 import { registerServerAdapter, unregisterServerAdapter, type AdapterExecutionContext } from "../adapters/index.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { toolAccessService } from "../services/tool-access.js";
+import { prepareChatCompletionTurn } from "../services/chat-completion-delivery.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 import { createTestToolGatewayService } from "./helpers/tool-gateway-service-harness.js";
 
@@ -43,14 +44,47 @@ vi.mock("../services/heartbeat/warm-turn-prepare-fingerprint.js", async importOr
 
 /** Called (by task) with the run id each time a pending workspace move is applied: at admission and in preparation. */
 const beforePreparation = vi.hoisted(() => new Map<string, (runId: string | null) => Promise<void>>());
+/** Called (by task) with the run id right AFTER a pending workspace move was applied. */
+const afterPreparationApply = vi.hoisted(() => new Map<string, (runId: string | null) => Promise<void>>());
 vi.mock("../services/execution-workspaces.js", async importOriginal => {
   const actual = await importOriginal<typeof import("../services/execution-workspaces.js")>();
   return { ...actual, executionWorkspaceService: (...args: Parameters<typeof actual.executionWorkspaceService>) => {
     const service = actual.executionWorkspaceService(...args);
     return { ...service, applyPendingTaskWorkspaceSelection: async (...input: Parameters<typeof service.applyPendingTaskWorkspaceSelection>) => {
       await beforePreparation.get(input[0].issueId)?.(input[0].runId ?? null);
-      return service.applyPendingTaskWorkspaceSelection(...input);
+      const applied = await service.applyPendingTaskWorkspaceSelection(...input);
+      await afterPreparationApply.get(input[0].issueId)?.(input[0].runId ?? null);
+      return applied;
     } };
+  } };
+});
+
+/** Runs once (by task), right after an issue wake has read the task's live run (the run it may join), before it writes. */
+const afterLiveRunRead = vi.hoisted(() => new Map<string, () => Promise<void>>());
+vi.mock("../services/native-runtime/native-runner-ownership.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/native-runtime/native-runner-ownership.js")>();
+  return { ...actual, nativeManualAdmissionHoldsExecution: async (...input: Parameters<typeof actual.nativeManualAdmissionHoldsExecution>) => {
+    const hook = afterLiveRunRead.get(input[1].issueId);
+    if (hook) { afterLiveRunRead.delete(input[1].issueId); await hook(); }
+    return actual.nativeManualAdmissionHoldsExecution(...input);
+  } };
+});
+
+/** Called (by task) with the run id right after a run's start has checked the task out (its issue lock is released). */
+const afterCheckout = vi.hoisted(() => new Map<string, (runId: string) => Promise<void>>());
+vi.mock("../services/issues.js", async importOriginal => {
+  const actual = await importOriginal<typeof import("../services/issues.js")>();
+  return { ...actual, issueService: (...args: Parameters<typeof actual.issueService>) => {
+    const service = actual.issueService(...args);
+    return Object.assign(Object.create(Object.getPrototypeOf(service)), service, {
+      checkout: async (...input: Parameters<typeof service.checkout>) => {
+        const out = await service.checkout(...input);
+        const issueId = String(input[0]), runId = typeof input[3] === "string" ? input[3] : "";
+        const hook = afterCheckout.get(issueId);
+        if (hook) { afterCheckout.delete(issueId); await hook(runId); }
+        return out;
+      },
+    });
   } };
 });
 
@@ -232,4 +266,89 @@ describePostgres("a moved task's run: guidance, environment and directory", () =
     expect(envOf(seen.get(queuedAtMove.id))).toEqual(envOf(seen.get(afterIdleMove.id)));
     expect(guidanceOf(seen.get(queuedAtMove.id))).toBe(guidanceOf(seen.get(afterIdleMove.id)));
   }, 120_000);
+
+  const reservationsOf = (runId: string) => db.select().from(budgetReservations).where(eq(budgetReservations.runId, runId));
+  const runRow = async (runId: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]!;
+  const waitFor = async (check: () => Promise<boolean>, ms = 10_000) => {
+    for (const end = Date.now() + ms; Date.now() < end;) { if (await check()) return true; await new Promise(r => setTimeout(r, 50)); }
+    return false;
+  };
+
+  it("keeps the admission a run saves at its start when a wake that read the run before that save joins it afterwards", async () => {
+    const f = await seed();
+    const t = await f.task();
+    let read = false, atSetup = false, storedAtSetup: unknown, second: Promise<unknown> | undefined;
+    // The task moves as the start's preparation applies its pending workspace move, before the start reads the task,
+    // so the start admits the run again under P2 and saves that (heartbeat.ts). A wake on the task reads the live run
+    // before that save, and writes after it, before the run's setup reads its connection guidance.
+    beforePreparation.set(t.issueId, async runId => {
+      if (!runId || (await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0]?.status !== "running") return;
+      beforePreparation.delete(t.issueId);
+      await t.moveTask();
+    });
+    afterCheckout.set(t.issueId, async () => {
+      afterLiveRunRead.set(t.issueId, async () => { read = true; await waitFor(async () => atSetup); });
+      second = heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: t.issueId }, contextSnapshot: { issueId: t.issueId } });
+      await waitFor(async () => read, 5_000);
+    });
+    beforeFingerprint.set(t.issueId, async () => {
+      atSetup = true;
+      await Promise.race([second, new Promise(r => setTimeout(r, 10_000))]);
+      const [row] = await db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.status, "running")));
+      storedAtSetup = (row?.context as Record<string, unknown> | undefined)?.admittedProjectId;
+    });
+    const run = await wake(f.agentId, t.issueId);
+    expect(((await second) as { id?: string } | null)?.id, "the wake joined the running run").toBe(run.id);
+    afterLiveRunRead.delete(t.issueId);
+    expect(read, "the wake read the live run before the start saved its admission").toBe(true);
+    // The run's setup reads its stored admission (the tool gateway does): it is P2, not the P1 the wake had read.
+    expect(storedAtSetup).toBe(f.p2);
+    expect(guidanceOf(seen.get(run.id))).toContain("GUIDANCE-P2-ONLY");
+    expect((await runRow(run.id)).contextSnapshot).toMatchObject({ admittedProjectId: f.p2, projectId: f.p2 });
+  }, 90_000);
+
+  it("reserves and charges a run prepared again under the project its task moved into, not the project it was first prepared under", async () => {
+    const f = await seed();
+    const t = await f.task();
+    beforeFingerprint.set(t.issueId, async () => { await t.moveTask(); });
+    const run = await wake(f.agentId, t.issueId);
+    expect((await runRow(run.id)).contextSnapshot).toMatchObject({ admittedProjectId: f.p2 });
+    const reservations = await reservationsOf(run.id);
+    expect(reservations.map(r => r.projectId)).toEqual([f.p2]);
+    expect(reservations.some(r => r.projectId === f.p1)).toBe(false);
+    expect(((await runRow(run.id)).usageJson as { ledgerScope?: { projectId?: string } } | null)?.ledgerScope?.projectId).toBe(f.p2);
+  }, 90_000);
+
+  it("stops a run prepared again under the project its task moved into when that project is over its budget, and leaves no hold on the first", async () => {
+    const f = await seed();
+    const t = await f.task();
+    // The moved-to project has no room for a run: its hard-stop budget (1 cent) is below what each run reserves (2 cents).
+    await db.insert(budgetPolicies).values({ companyId: f.companyId, scopeType: "project", scopeId: f.p2, windowKind: "calendar_month_utc",
+      amount: 1, reservationCents: "2", hardStopEnabled: true });
+    beforeFingerprint.set(t.issueId, async () => { await t.moveTask(); });
+    const run = await wake(f.agentId, t.issueId);
+    expect(seen.has(run.id), "the run never reached its adapter").toBe(false);
+    expect((await runRow(run.id)).contextSnapshot).toMatchObject({ admittedProjectId: f.p2 });
+    expect((await reservationsOf(run.id)).filter(r => r.state === "held")).toEqual([]);
+    expect((await reservationsOf(run.id)).some(r => r.projectId === f.p1 && r.state !== "released")).toBe(false);
+  }, 90_000);
+
+  it("keeps the stored admission when another writer of the run's context writes from a copy it read before the start saved a new one", async () => {
+    const f = await seed();
+    // An onboarding task whose child is done: the chat-completion turn writes the run's whole context from the run it was given.
+    const sourceId = randomUUID(), childId = randomUUID(), runId = randomUUID();
+    await db.insert(issues).values([
+      { id: sourceId, companyId: f.companyId, projectId: f.p2, title: "Onboarding source", status: "in_progress", assigneeAgentId: f.agentId,
+        originKind: "onboarding_first_task", issueNumber: 91 },
+      { id: childId, companyId: f.companyId, projectId: f.p2, parentId: sourceId, title: "Onboarding child", status: "done", issueNumber: 92 },
+    ]);
+    const stale = { issueId: sourceId, wakeReason: "issue_children_completed", projectId: f.p1, admittedProjectId: f.p1 };
+    // The row holds the admission the start saved (P2); the writer holds a copy read before that save (P1).
+    const [row] = await db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId, invocationSource: "assignment",
+      status: "running", contextSnapshot: { ...stale, projectId: f.p2, admittedProjectId: f.p2 } }).returning();
+    await prepareChatCompletionTurn(db, { ...row!, contextSnapshot: stale } as never);
+    expect((await runRow(runId)).contextSnapshot).toMatchObject({ onboardingCompletion: true, admittedProjectId: f.p2, projectId: f.p2 });
+  }, 60_000);
 });

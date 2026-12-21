@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../admitted-project.js";
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch, remoteRecoveryAllocationTerminated } from "../native-runtime/remote-recovery-lease-mismatch.js";
 import { recordRetiredRunnerSandboxTerminated } from "../native-runtime/native-runner-retirement.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
@@ -1858,7 +1859,7 @@ async function prepareHeartbeatWorkspaceLocked(
     ? db
         .update(heartbeatRuns)
         .set({
-          contextSnapshot: context,
+          contextSnapshot: runContextKeepingAdmission(context),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, run.id))
@@ -1945,8 +1946,8 @@ async function prepareHeartbeatWorkspaceLocked(
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
-          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.task.providerExcerpts })),
+        contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.task.providerExcerpts }))),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));

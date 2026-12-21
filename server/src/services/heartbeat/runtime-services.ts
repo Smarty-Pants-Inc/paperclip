@@ -1,3 +1,4 @@
+import { runContextKeepingAdmission } from "../admitted-project.js";
 import { eq } from "drizzle-orm";
 import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { AdapterExecutionResult } from "@paperclipai/adapter-utils";
@@ -147,8 +148,8 @@ export async function startHeartbeatRuntimeServices(db: Db, input: RuntimeServic
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
-          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts })),
+        contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts }))),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
@@ -211,8 +212,8 @@ export async function recordHeartbeatAdapterRuntimeServices(db: Db, input: Runti
     await db
       .update(heartbeatRuns)
       .set({
-        contextSnapshot: runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
-          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts })),
+        contextSnapshot: runContextKeepingAdmission(runContextWithRedactionHistory(await preparedContextSnapshot(db, context,
+          { companyId: agent.companyId, issueId, runId: run.id, providerExcerpts: input.providerExcerpts }))),
         updatedAt: new Date(),
       })
       .where(eq(heartbeatRuns.id, run.id));
