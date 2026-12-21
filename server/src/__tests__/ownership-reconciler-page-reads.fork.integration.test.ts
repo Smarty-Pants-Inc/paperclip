@@ -119,9 +119,6 @@ describeEmbeddedPostgres("ownership reconciler page reads on a long run history"
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-ownership-page-reads-", { localOnly: true });
     db = createDb(temporary.connectionString);
     reader = createDb(temporary.connectionString, { maxConnections: 1, prepare: true });
-    // The one reader connection plans every prepared statement generically from its first call, so the measured
-    // call is the generic plan a long-lived pass keeps, not a custom plan that six warm-ups may not have replaced.
-    await reader.execute(sql`set plan_cache_mode = force_generic_plan`);
     await db.insert(companies).values({ id: companyId, name: "Ownership page reads", issuePrefix: "OPR" });
     await db.insert(agents).values({ id: agentId, companyId, name: "History agent" });
     await seedHistory(HISTORY, 0);
@@ -157,14 +154,22 @@ describeEmbeddedPostgres("ownership reconciler page reads on a long run history"
     const [issue] = await db.insert(issues).values({ companyId, title: "Interrupted preparations" }).returning({ id: issues.id });
     await seedPreparations(issue!.id, 1, "held");
     await seedPreparations(issue!.id, 200, "settled");
-    const first = { ...await measure(kind), history: HISTORY, candidates: 201 };
-    // As much unrelated history again.
-    await seedHistory(HISTORY, HISTORY);
-    const moreHistory = { ...await measure(kind), history: 2 * HISTORY, candidates: 201 };
-    // Three times as many settled candidates.
-    await seedPreparations(issue!.id, 600, "settled");
-    const moreCandidates = { ...await measure(kind), history: 2 * HISTORY, candidates: 801 };
-    const steps = [first, moreHistory, moreCandidates];
+    // This listing is measured on its generic plan, the one a long-lived pass keeps, from its first call: six warm-ups
+    // may not have replaced a custom plan. Only here, so the other kinds above keep the plan their pass would use.
+    const steps: Array<Awaited<ReturnType<typeof measure>> & { history: number; candidates: number }> = [];
+    await reader.execute(sql`set plan_cache_mode = force_generic_plan`);
+    try {
+      steps.push({ ...await measure(kind), history: HISTORY, candidates: 201 });
+      // As much unrelated history again.
+      await seedHistory(HISTORY, HISTORY);
+      steps.push({ ...await measure(kind), history: 2 * HISTORY, candidates: 201 });
+      // Three times as many settled candidates.
+      await seedPreparations(issue!.id, 600, "settled");
+      steps.push({ ...await measure(kind), history: 2 * HISTORY, candidates: 801 });
+    } finally {
+      await reader.execute(sql`reset plan_cache_mode`);
+    }
+    const [first, moreHistory, moreCandidates] = steps as [typeof steps[number], typeof steps[number], typeof steps[number]];
     console.log(`HELD_PREPARATION_READS ${JSON.stringify(steps)}`);
     // Only the held preparation is listed; settled ones are candidates, not records.
     for (const step of steps) expect(step.records, JSON.stringify(step)).toBe(1);
