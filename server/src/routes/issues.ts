@@ -678,6 +678,7 @@ type ActivityExecutionParticipant = Pick<
 type ExecutionStageWakeContext = {
   wakeRole: "reviewer" | "approver" | "executor";
   stageId: string | null;
+  currentStageAttemptId: ParsedExecutionState["currentStageAttemptId"];
   stageType: ParsedExecutionState["currentStageType"];
   currentParticipant: ParsedExecutionState["currentParticipant"];
   returnAssignee: ParsedExecutionState["returnAssignee"];
@@ -2291,6 +2292,7 @@ function buildExecutionStageWakeContext(input: {
   return {
     wakeRole: input.wakeRole,
     stageId: input.state.currentStageId,
+    currentStageAttemptId: input.state.currentStageAttemptId ?? null,
     stageType: input.state.currentStageType,
     currentParticipant: input.state.currentParticipant,
     returnAssignee: input.state.returnAssignee,

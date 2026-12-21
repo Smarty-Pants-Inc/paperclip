@@ -42,7 +42,7 @@ import { queuedRunDispatchFacts } from "./queued-run-line.js";
 import { QUEUED_RUN_ORDER_CONTEXT_KEYS } from "./queued-run-provenance.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { PersistedExecutionWaitRefusal, upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
-import { assignmentWakePayloadSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
+import { assignmentWakePayloadSql, deferredBudgetReviewSql, isAssignmentWakePayload, nativeReviewRepairIntentSql, nativeStatusWakeNotHeldByCompanyPauseSql,
   notifyDeferredExecutionWork, notifyNativeStatusWakeWork } from "../deferred-execution-notifications.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { notifyQueuedRunDispatch, notifyRunDispatch } from "../run-dispatch-notifications.js";
@@ -112,6 +112,7 @@ import { GITHUB_REVIEW_REQUESTER_MISMATCH, GITHUB_REVIEW_SOURCE_UNAVAILABLE } fr
 import { validateNativeWorkspaceReconstruction } from "../native-runtime/native-workspace-reconstruction.js";
 import { isConversationAdapter } from "../conversation-continuation.js";
 import { recordExecutionWait } from "../execution-wait.js";
+import { parseIssueExecutionState } from "../issue-execution-policy.js";
 import {
   getNativeReviewAssignment,
   readNativeReviewAssignmentContext,
@@ -473,6 +474,33 @@ const deferredPauseLiftedStatements = preparedStatements<DeferredScopeShape, any
     .orderBy(asc(agentWakeupRequests.updatedAt))
     .limit(50)
     .prepare(`heartbeat_deferred_pause_lifted_${shape}`),
+);
+
+const deferredBudgetReviewWakesStatements = preparedStatements<DeferredScopeShape, any, Db>((db, shape) =>
+  db
+    .select({ wake: agentWakeupRequests })
+    .from(agentWakeupRequests)
+    .where(and(
+      shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
+      shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
+      deferredBudgetReviewSql,
+      shape[2] === "t" ? gte(agentWakeupRequests.requestedAt, columnPlaceholder("cutoff", agentWakeupRequests.requestedAt)) : undefined,
+    ))
+    .orderBy(asc(agentWakeupRequests.updatedAt))
+    .limit(50)
+    .prepare(`heartbeat_deferred_budget_review_wakes_${shape}`),
+);
+
+const touchDeferredBudgetReviewWakeStatement = preparedStatement<any, Db>((db) =>
+  db
+    .update(agentWakeupRequests)
+    .set({ updatedAt: sql`${columnPlaceholder("now", agentWakeupRequests.updatedAt)}` })
+    .where(and(
+      eq(agentWakeupRequests.companyId, sql.placeholder("companyId")),
+      eq(agentWakeupRequests.id, sql.placeholder("id")),
+      deferredBudgetReviewSql,
+    ))
+    .prepare("heartbeat_touch_deferred_budget_review_wake"),
 );
 
 const deferredSavedIssueWakesStatement = preparedStatement<any, Db>((db) =>
@@ -3215,6 +3243,46 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         logger.warn({ err, queueId: wake.id }, "failed to resume interrupted comment queue");
       });
     }
+    // A lift expedites these receipts, but is not required for discovery.
+    // Ordinary admission rechecks all budgets and adopts the exact receipt.
+    const budgetReviewWakes: Array<{ wake: typeof agentWakeupRequests.$inferSelect }> = scopedProbe && scopedProbe.reason !== "budget.blocked" ? []
+      : usePrepared
+        ? await deferredBudgetReviewWakesStatements(db, scopeShape).execute(scopeParams)
+        : await db.select({ wake: agentWakeupRequests })
+            .from(agentWakeupRequests)
+            .where(and(
+              scope.companyId ? eq(agentWakeupRequests.companyId, scope.companyId) : undefined,
+              scope.requestId ? eq(agentWakeupRequests.id, scope.requestId) : undefined,
+              deferredBudgetReviewSql,
+              cutoff ? gte(agentWakeupRequests.requestedAt, cutoff) : undefined,
+            ))
+            .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
+    for (const { wake } of budgetReviewWakes) {
+      const savedPayload = parseObject(wake.payload);
+      const context = parseObject(savedPayload[DEFERRED_WAKE_CONTEXT_KEY]);
+      const { executionWait: _wait, [DEFERRED_WAKE_CONTEXT_KEY]: _context, ...deliveryPayload } = savedPayload;
+      if (usePrepared) {
+        await touchDeferredBudgetReviewWakeStatement(db).execute({ companyId: wake.companyId, id: wake.id, now: new Date() });
+      } else {
+        await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
+          eq(agentWakeupRequests.companyId, wake.companyId), eq(agentWakeupRequests.id, wake.id), deferredBudgetReviewSql,
+        ));
+      }
+      await enqueueWakeup(wake.agentId, {
+        source: wake.source as WakeupOptions["source"],
+        triggerDetail: wake.triggerDetail as WakeupOptions["triggerDetail"],
+        reason: "execution_review_requested",
+        payload: deliveryPayload,
+        contextSnapshot: context,
+        requestedByActorType: wake.requestedByActorType as WakeupOptions["requestedByActorType"],
+        requestedByActorId: wake.requestedByActorId ?? undefined,
+        idempotencyKey: wake.idempotencyKey ?? undefined,
+      }, wake.id, wake.payload?.interactionOrigin).catch(err => {
+        if (err instanceof PersistedExecutionWaitRefusal) return;
+        scope.onError?.(err);
+        logger.warn({ err, requestId: wake.id }, "a review wake saved under a budget hard stop could not resume");
+      });
+    }
     // Work-intent outbox: a message refused by a pause waits for the pause to
     // lift, not behind the run. Lifting the pause is the operator's explicit
     // authorization to send what the pause refused, as Send is after a Stop:
@@ -4723,8 +4791,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
     // Automatic signals are replaceable; user input and interaction delivery
     // retain distinct durable receipts even when the same gate blocks them.
+    // Stage review wakes are automatic workflow signals even when the acting
+    // agent's completion requested them. Rechecks and duplicate review requests
+    // for the same stage state reuse one receipt rather than writing noise.
+    const automaticStageReviewWake =
+      opts.requestedByActorType === "agent" &&
+      reason === "execution_review_requested" &&
+      Object.keys(parseObject(enrichedContextSnapshot.executionStage)).length > 0;
     const coalesceExecutionWait =
-      opts.requestedByActorType === "system" &&
+      (opts.requestedByActorType === "system" || automaticStageReviewWake) &&
       opts.allowRunCoalescing !== false &&
       !receiptRequest &&
       !wakeCommentId &&
@@ -4767,8 +4842,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (durableRequest) await notifyChatInboundWakeNotices(tx, {
             companyId: durableRequest.companyId, issueId: durableRequest.issueId,
           });
+          const defer = waitCondition.deferredWake === "budget_hard_stop_review";
+          if (defer) await notifyDeferredExecutionWork(tx, { companyId: agent.companyId });
           return recordExecutionWait(tx as unknown as Db, {
-            issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait,
+            issueId: waitIssueId, request, condition: waitCondition, coalesce: coalesceExecutionWait, defer,
           });
         });
       }
@@ -5077,13 +5154,30 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           );
     if (budgetBlock) {
       if (budgetBlock.cause === "company_paused" && admission?.onCompanyPaused) { admission.onCompanyPaused(); return null; }
+      const hardStop = await isBoardOwnedBudgetBlock(db, agent.companyId, budgetBlock);
       // A budget block that is not a reached hard stop is an explicit pause.
-      if ((await canSaveDeferredMessage()) && !(await isBoardOwnedBudgetBlock(db, agent.companyId, budgetBlock)))
+      if ((await canSaveDeferredMessage()) && !hardStop)
         throw await saveDeferredMessage("budget.blocked", budgetBlock.reason,
           { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId });
+      // Persist the review as retriable from its first commit: the lift's
+      // snapshot can predate this insert, or even the ownership check above.
+      // An explicit pause that still holds is not a budget-resume grant.
+      const deferredReviewWake = enrichedContextSnapshot.wakeReason === "execution_review_requested" &&
+        (hardStop || !await budgets.getInvocationBlock(agent.companyId, agentId, { issueId, projectId }));
       const wait = await writeSkippedRequest("budget.blocked", { error: budgetBlock.reason }, {
         scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId,
+        ...(deferredReviewWake ? { deferredWake: "budget_hard_stop_review", trigger: "pause_lifted" } : {}),
       });
+      // The prefetched block can outlive a lift that commits before this wait
+      // is saved: its promotion already ran, while this write moved the
+      // receipt's retry deadline forward. Wake the receipt worker at once so
+      // the live budget, not the stale snapshot, decides the review.
+      if (executionWaitRequestId && wait.waitSaved
+        && !await budgets.getInvocationBlock(agent.companyId, agentId, { issueId, projectId })) {
+        await db.transaction(tx => notifyDeferredExecutionWork(tx, {
+          companyId: agent.companyId, requestId: executionWaitRequestId, immediate: true,
+        }));
+      }
       const details = { scopeType: budgetBlock.scopeType, scopeId: budgetBlock.scopeId };
       throw wait.waitSaved ? new PersistedExecutionWaitRefusal(budgetBlock.reason, details)
         : conflict(budgetBlock.reason, details);
@@ -5238,15 +5332,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           let modelCorrection: PiChatModelRetrySelection | undefined;
           let restartCommentIds: string[] = [];
           let savedPerson: SavedDecision | null = null;
+          let deferredBudgetReview = false;
           if (executionWaitRequestId) {
             const [pending] = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.id, executionWaitRequestId), eq(agentWakeupRequests.companyId, agent.companyId),
               eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
               // A user message can join a queue originally created by a
               // system wake. Admission validates the saved user comment or board click.
+              // A review wake held by a budget hard stop keeps its original actor.
               (opts.queuedCommentInterruptId ?? opts.queuedCommentRequestId) === executionWaitRequestId
-                ? undefined : eq(agentWakeupRequests.requestedByActorType,
-                    durableRequest ? opts.requestedByActorType ?? "" : "user"),
+                ? undefined : or(
+                    eq(agentWakeupRequests.requestedByActorType,
+                      durableRequest ? opts.requestedByActorType ?? "" : "user"),
+                    sql`${deferredBudgetReviewSql}
+                      and ${agentWakeupRequests.requestedByActorType} is not distinct from ${opts.requestedByActorType ?? null}
+                      and ${agentWakeupRequests.requestedByActorId} is not distinct from ${opts.requestedByActorId ?? null}`,
+                  ),
               opts.queuedCommentInterruptId === executionWaitRequestId
                 ? sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt'->>'actorId' = ${opts.requestedByActorId ?? ""}`
                 : opts.queuedCommentRequestId === executionWaitRequestId ? undefined
@@ -5279,7 +5380,38 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 savedPerson?.kind !== "answer" || answer?.source.interactionKind !== "ask_user_questions" ||
                 answer.comment.authorUserId !== pending.requestedByActorId) return { kind: "deferred" as const };
             } else if (savedPerson?.kind === "answer") return { kind: "deferred" as const };
-            if (!pending || ((savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
+            const budgetHeldReview = reason === "execution_review_requested" && pending?.reason === "budget.blocked"
+              && wait.deferredWake === "budget_hard_stop_review"
+              && wait.trigger === "pause_lifted"
+              && pending.requestedByActorType === (opts.requestedByActorType ?? null)
+              && (pending.requestedByActorId ?? null) === (opts.requestedByActorId ?? null);
+            if (pending && budgetHeldReview) {
+              const savedContext = parseObject(parseObject(pending.payload?.[DEFERRED_WAKE_CONTEXT_KEY]));
+              const savedStage = parseObject(savedContext.executionStage ?? pending.payload?.executionStage);
+              const boundAttemptId = readNonEmptyString(savedStage.currentStageAttemptId);
+              const liveReview = parseIssueExecutionState(lockedIssue?.executionState);
+              const liveAttemptId = lockedIssue?.status === "in_review" && liveReview?.status === "pending"
+                ? readNonEmptyString(liveReview.currentStageAttemptId) : null;
+              const liveParticipantId = liveReview?.status === "pending" && liveReview.currentParticipant?.type === "agent"
+                ? liveReview.currentParticipant.agentId : null;
+              if (boundAttemptId !== null && boundAttemptId === liveAttemptId && liveParticipantId === agentId) {
+                deferredBudgetReview = true;
+              } else {
+                // The review stage this receipt belongs to is gone or replaced.
+                // Retire it under the task lock so a lift cannot start this
+                // assignee outside the review it was saved for.
+                await tx.update(agentWakeupRequests).set({
+                  status: "cancelled", runId: null, finishedAt: new Date(),
+                  error: "The review stage changed before the held review started.", updatedAt: new Date(),
+                }).where(and(
+                  eq(agentWakeupRequests.companyId, agent.companyId),
+                  eq(agentWakeupRequests.id, pending.id),
+                  eq(agentWakeupRequests.status, "deferred_issue_execution"),
+                ));
+                return { kind: "skipped" as const };
+              }
+            }
+            if (!pending || ((savedPerson?.kind !== "answer") && !opts.taskRetryRequestId && !isAnnotationQuestionReceipt && !deferredBudgetReview && !(wakeCommentId && queuedCommentIdsFromWakePayload(pending.payload).includes(wakeCommentId)) &&
                 !(opts.queuedCommentInterruptId && await readQueuedInteractionResponse(tx as unknown as Db,
                   agent.companyId, issueId, pending.payload)))) {
               return { kind: "deferred" as const };
@@ -6795,10 +6927,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // Only failedRunId validated against the stored run above can name a
             // deferred source. Never infer it from a caller's previousRunId.
             if (exactResume && opts.failedRunId) payload = { ...payload, runDetailRetryOfRunId: opts.failedRunId };
-            // An already-deferred interrupt, saved-comment, or task-retry receipt
-            // is its own durable outbox. Never fold it into an active run or insert
-            // a second deferred wake that loses its exact receipt-binding authority.
-            if (opts.queuedCommentInterruptId || opts.queuedCommentRequestId || opts.taskRetryRequestId) {
+            // An already-deferred interrupt, comment, Retry or budget review is
+            // its own durable outbox. Folding it into the holder would deliver
+            // it without consuming the receipt, once on every pass.
+            if (deferredBudgetReview || opts.queuedCommentInterruptId || opts.queuedCommentRequestId || opts.taskRetryRequestId) {
               return { kind: "deferred" as const };
             }
 
