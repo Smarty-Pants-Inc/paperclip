@@ -69,6 +69,7 @@ import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCur
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
+import { ISSUE_CHILDREN_COMPLETED_COMMITTER } from "../child-completion-wake-obligation.js";
 import { normalizeAgentNameKey } from "./retries.js";
 import { publishActiveDotComment } from "../dot-assignment-follow-up.js";
 import { publishActiveMuseComment } from "../muse-assignment-follow-up.js";
@@ -620,7 +621,7 @@ const nativeStatusWakeCandidatesStatements = preparedStatements<DeferredScopeNoC
       shape[0] === "c" ? eq(agentWakeupRequests.companyId, sql.placeholder("companyId")) : undefined,
       shape[1] === "r" ? eq(agentWakeupRequests.id, sql.placeholder("requestId")) : undefined,
       sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
-      sql`${agentWakeupRequests.requestedByActorId} = 'native-status-committer'`,
+      sql`${agentWakeupRequests.requestedByActorId} IN ('native-status-committer', ${ISSUE_CHILDREN_COMPLETED_COMMITTER})`,
       sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
       isNull(agentWakeupRequests.runId),
       nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -7745,7 +7746,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 : undefined,
               input.requestId ? eq(agentWakeupRequests.id, input.requestId) : undefined,
               eq(agentWakeupRequests.requestedByActorType, "system"),
-              eq(agentWakeupRequests.requestedByActorId, "native-status-committer"),
+              inArray(agentWakeupRequests.requestedByActorId, ["native-status-committer", ISSUE_CHILDREN_COMPLETED_COMMITTER]),
               sql`${agentWakeupRequests.status} IN ('queued', 'claimed')`,
               isNull(agentWakeupRequests.runId),
               nativeStatusWakeNotHeldByCompanyPauseSql,
@@ -7908,6 +7909,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         continue;
       }
 
+      const childCompletionObligation = candidate.requestedByActorId === ISSUE_CHILDREN_COMPLETED_COMMITTER;
       const removal = isLastBlockerRemoval(candidate);
       let dispatchGuard: WakeupOptions["issueStateGuard"];
       if (issueId) {
@@ -7936,10 +7938,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               contextSnapshot: wakeContext,
             })
           : null;
-        const onboardingResultReport = targetIssue?.status === "done" && await isCompletedOnboardingHandoffWake(db, {
-          companyId: candidate.companyId, issueId, agentId: candidate.agentId,
-          reason: candidate.reason, contextSnapshot: wakeContext,
-        });
+        const onboardingResultReport = childCompletionObligation
+          ? targetIssue?.status === "done" && wakeContext.onboardingCompletion === true
+          : targetIssue?.status === "done" && await isCompletedOnboardingHandoffWake(db, {
+              companyId: candidate.companyId, issueId, agentId: candidate.agentId,
+              reason: candidate.reason, contextSnapshot: wakeContext,
+            });
         if (onboardingResultReport) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["done"], statusVersion: targetIssue!.statusVersion };
         const staleRemoval = removal && await db.transaction(async tx => {
           await tx.select({ id: issues.id }).from(issues).where(and(
@@ -8006,14 +8010,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           requestedByActorType: "system",
           requestedByActorId: dispatchActorId,
           ...(dispatchGuard ? { issueStateGuard: dispatchGuard } : {}),
-          contextSnapshot: {
-            ...wakeContext,
-            ...(issueId ? { issueId, taskId: issueId } : {}),
-            wakeReason: candidate.reason,
-            source: "native_status_decision",
-            statusDecisionSource: "native_status_decision",
-            nativeStatusWakeIntentId: candidate.id,
-          },
+          contextSnapshot: childCompletionObligation
+            ? {
+                ...wakeContext,
+                ...(issueId ? { issueId, taskId: issueId } : {}),
+                wakeReason: candidate.reason,
+              }
+            : {
+                ...wakeContext,
+                ...(issueId ? { issueId, taskId: issueId } : {}),
+                wakeReason: candidate.reason,
+                source: "native_status_decision",
+                statusDecisionSource: "native_status_decision",
+                nativeStatusWakeIntentId: candidate.id,
+              },
         }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
           ? { onCompanyPaused: () => { heldForCompanyPause = true; }, onAgentPaused: () => { heldForCompanyPause = true; } }
           : removal ? { removal: candidate } : undefined);

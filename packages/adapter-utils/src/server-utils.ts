@@ -867,6 +867,7 @@ type PaperclipWakePayload = {
   agentMessage: PaperclipWakeAgentMessage | null;
   annotationDeltas: PaperclipWakeAnnotationDelta[];
   childIssueSummaries: PaperclipWakeChildIssueSummary[];
+  omittedChildIssueIds?: string[];
   childIssueSummaryTruncated: boolean;
   blockerStall: PaperclipWakeBlockerStall | null;
   commentIds: string[];
@@ -1836,6 +1837,7 @@ export function normalizePaperclipWakePayload(
   );
   const taskWatchdog = normalizePaperclipWakeTaskWatchdog(payload.taskWatchdog);
   const recovery = normalizePaperclipWakeRecovery(payload.recovery);
+  const omittedChildIssueIds = asStringArray(payload.omittedChildIssueIds);
   const childIssueSummaries = Array.isArray(payload.childIssueSummaries)
     ? payload.childIssueSummaries
         .map((entry) => normalizePaperclipWakeChildIssueSummary(entry))
@@ -1902,6 +1904,7 @@ export function normalizePaperclipWakePayload(
     commentIds.length === 0 &&
     annotationDeltas.length === 0 &&
     childIssueSummaries.length === 0 &&
+    omittedChildIssueIds.length === 0 &&
     unresolvedBlockerIssueIds.length === 0 &&
     unresolvedBlockerSummaries.length === 0 &&
     !activeTreeHold &&
@@ -1978,6 +1981,7 @@ export function normalizePaperclipWakePayload(
     executionWorkspace,
     agentMessage,
     childIssueSummaries,
+    ...(omittedChildIssueIds.length ? { omittedChildIssueIds } : {}),
     childIssueSummaryTruncated: asBoolean(
       payload.childIssueSummaryTruncated,
       false,
@@ -3385,7 +3389,7 @@ function renderPaperclipWakePromptBody(
     );
   }
 
-  if (normalized.childIssueSummaries.length > 0) {
+  if (normalized.childIssueSummaries.length || normalized.omittedChildIssueIds?.length) {
     lines.push("", "Direct child issue summaries:");
     for (const child of normalized.childIssueSummaries) {
       const label = child.identifier ?? child.id ?? "unknown";
@@ -3398,6 +3402,9 @@ function renderPaperclipWakePromptBody(
     }
     if (normalized.childIssueSummaryTruncated) {
       lines.push("[child issue summaries truncated]");
+    }
+    if (normalized.omittedChildIssueIds?.length) {
+      lines.push(`Completed children without summaries: ${normalized.omittedChildIssueIds.join(", ")}`);
     }
   }
 

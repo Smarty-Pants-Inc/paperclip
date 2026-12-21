@@ -62,6 +62,10 @@ import { listIssueStatusBlockerAttention } from "../services/issue-status-presen
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { recordNativeHumanSelfHandoff } from "../services/native-runtime/native-human-self-handoff.js";
 import { recordChildTaskRead, recordChildTaskReads } from "../services/native-runtime/native-child-completion-delivery.js";
+import {
+  recordChildCompletionWakeObligation,
+  type ChildCompletionWakeObligation,
+} from "../services/child-completion-wake-obligation.js";
 import { recordCompletedHandoffRead, recordCompletedHandoffReads, recordHandoffCommentRead } from "../services/chat-completion-delivery.js";
 import { recordDeclinedInteractionRead } from "../services/chat-interaction-outcome-report.js";
 import { recordInteractionResponseRead } from "../services/queued-interaction-response.js";
@@ -18116,6 +18120,7 @@ export function issueRoutes(
         transition.decision && decisionId ? transition.decision : null;
       let transactionalComment: Awaited<ReturnType<typeof svc.addComment>> | null =
         null;
+      let childCompletionObligation: ChildCompletionWakeObligation | null = null;
       const commentWithAdapterOverrides = Boolean(
         commentBody && updateFields.assigneeAdapterOverrides !== undefined,
       );
@@ -18136,6 +18141,10 @@ export function issueRoutes(
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate
         ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      const terminalChildTransition =
+        Boolean(existing.parentId || typeof updateFields.parentId === "string") &&
+        !["done", "cancelled"].includes(existing.status) &&
+        (updateFields.status === "done" || updateFields.status === "cancelled");
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -18146,6 +18155,7 @@ export function issueRoutes(
         Boolean(expectedExecutionStageId) ||
         shouldRelayStop ||
         persistTransitionActivityTransactionally ||
+        terminalChildTransition ||
         reviewPolicySensitiveMutationRequested;
       try {
         if (shouldUseTransactionalIssueUpdate) {
@@ -18167,6 +18177,20 @@ export function issueRoutes(
               return null;
             const updated = await updateIssue(tx);
             if (!updated) return null;
+            if (
+              !["done", "cancelled"].includes(existing.status) &&
+              ["done", "cancelled"].includes(updated.status) &&
+              updated.parentId
+            ) {
+              childCompletionObligation = await recordChildCompletionWakeObligation(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  parentIssueId: updated.parentId,
+                  completedChildIssueId: updated.id,
+                },
+              );
+            }
             if (endPiHeldTurn) await requestHeldNativeConfigurationEnd(tx as unknown as Db, {
               companyId: updated.companyId, agentId: modelAssigneeId!, issueId: id,
             });
@@ -19032,6 +19056,16 @@ export function issueRoutes(
           string,
           { agentId: string; wakeup: WakeupRequest }
         >();
+        const childCompletionObligationByWakeup = new Map<string, string>();
+        const wakeupKeyFor = (agentId: string, wakeup: WakeupRequest) => {
+          const wakeIssueId =
+            wakeup.payload &&
+            typeof wakeup.payload === "object" &&
+            typeof wakeup.payload.issueId === "string"
+              ? wakeup.payload.issueId
+              : issue.id;
+          return `${agentId}:${wakeIssueId}`;
+        };
         const addWakeup = (agentId: string, wakeup: WakeupRequest) => {
           const wakeIssueId =
             wakeup.payload &&
@@ -19044,7 +19078,40 @@ export function issueRoutes(
           if (wakeIssueId === issue.id && issue.externalConversationState && issue.identifier) {
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: issue.identifier };
           }
-          wakeups.set(`${agentId}:${wakeIssueId}`, { agentId, wakeup });
+          wakeups.set(wakeupKeyFor(agentId, wakeup), { agentId, wakeup });
+        };
+        const settleChildCompletionObligation = async (
+          obligationId: string | null | undefined,
+          outcome: { status: "completed" | "queued" | "skipped"; runId?: string | null; error?: string | null },
+        ) => {
+          if (!obligationId) return;
+          const now = new Date();
+          try {
+            const obligationScope = and(
+              eq(agentWakeupRequests.id, obligationId),
+              eq(agentWakeupRequests.companyId, issue.companyId),
+              eq(agentWakeupRequests.status, "claimed"),
+              isNull(agentWakeupRequests.runId),
+            );
+            if (outcome.status === "queued") {
+              await db.update(agentWakeupRequests).set({
+                status: "queued",
+                claimedAt: null,
+                finishedAt: null,
+                error: outcome.error ?? null,
+                updatedAt: now,
+              }).where(obligationScope);
+            } else {
+              // The wake was handed to the normal queue (or is no longer owed); drop the
+              // internal obligation so only the real wake request remains.
+              await db.delete(agentWakeupRequests).where(obligationScope);
+            }
+          } catch (err) {
+            logger.warn(
+              { err, issueId: issue.id, parentIssueId: issue.parentId, wakeupRequestId: obligationId },
+              "failed to settle child completion wake obligation",
+            );
+          }
         };
         const addDependencyResolvedWakeup = async (input: {
           agentId: string;
@@ -19385,11 +19452,22 @@ export function issueRoutes(
           await destroyReusableSandboxLeasesForTerminalIssue(issue);
         }
         if (becameTerminal && issue.parentId) {
-          const parent = await svc.getWakeableParentAfterChildCompletion(
-            issue.parentId,
-          );
+          const obligation = childCompletionObligation;
+          let parent: Awaited<ReturnType<typeof svc.getWakeableParentAfterChildCompletion>> = null;
+          let summaryReadFailed = false;
+          try {
+            parent = await svc.getWakeableParentAfterChildCompletion(
+              issue.parentId, { issueId: issue.id, summary: null },
+            );
+          } catch (err) {
+            summaryReadFailed = true;
+            logger.warn(
+              { err, issueId: issue.id, parentIssueId: issue.parentId, wakeupRequestId: obligation?.id ?? null },
+              "failed to read child completion reports; sending an ID-only parent wake",
+            );
+          }
           if (parent) {
-            addWakeup(parent.assigneeAgentId, {
+            const wakeup: WakeupRequest = {
               source: "automation",
               triggerDetail: "system",
               reason: "issue_children_completed",
@@ -19414,14 +19492,59 @@ export function issueRoutes(
                 onboardingCompletion: parent.onboardingCompletion,
                 childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
               },
+            };
+            if (obligation) {
+              addWakeup(parent.assigneeAgentId, wakeup);
+              childCompletionObligationByWakeup.set(wakeupKeyFor(parent.assigneeAgentId, wakeup), obligation.id);
+            } else {
+              addWakeup(parent.assigneeAgentId, wakeup);
+            }
+          } else if (obligation && summaryReadFailed) {
+            const wakeup: WakeupRequest = {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_children_completed",
+              payload: {
+                issueId: obligation.parentId,
+                completedChildIssueId: issue.id,
+                childIssueIds: obligation.childIssueIds,
+                childIssueSummaries: [],
+                onboardingCompletion: obligation.onboardingCompletion,
+                childIssueSummaryTruncated: true,
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: obligation.parentId,
+                taskId: obligation.parentId,
+                wakeReason: "issue_children_completed",
+                source: "issue.children_completed",
+                completedChildIssueId: issue.id,
+                childIssueIds: obligation.childIssueIds,
+                childIssueSummaries: [],
+                onboardingCompletion: obligation.onboardingCompletion,
+                childIssueSummaryTruncated: true,
+              },
+            };
+            addWakeup(obligation.assigneeAgentId, wakeup);
+            childCompletionObligationByWakeup.set(wakeupKeyFor(obligation.assigneeAgentId, wakeup), obligation.id);
+          } else if (obligation) {
+            await settleChildCompletionObligation(obligation.id, {
+              status: "skipped",
+              error: "parent_no_longer_wakeable",
             });
           }
         }
 
         for (const { agentId, wakeup } of wakeups.values()) {
+          const obligationId = childCompletionObligationByWakeup.get(wakeupKeyFor(agentId, wakeup));
           heartbeat
             .wakeup(agentId, wakeup)
-            .then((wakeRun) => {
+            .then(async (wakeRun) => {
+              await settleChildCompletionObligation(obligationId, {
+                status: "completed",
+                runId: wakeRun?.id ?? null,
+              });
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -19455,14 +19578,20 @@ export function issueRoutes(
                 },
               });
             })
-            .catch((err) =>
+            .catch(async (err) => {
+              await settleChildCompletionObligation(obligationId, {
+                status: "queued",
+                error: err instanceof Error ? err.message.slice(0, 1_000) : String(err).slice(0, 1_000),
+              });
               logger.warn(
                 { err, issueId: issue.id, agentId },
                 "failed to wake agent on issue update",
-              ),
-            );
+              );
+            });
         }
-      })();
+      })().catch((err) =>
+        logger.warn({ err, issueId: issue.id }, "failed to process issue update post-commit wakeups"),
+      );
 
       await queueTaskWatchdogEvaluation(issue, actor.runId);
       const changes = issueResponse.changes ?? {};
@@ -23072,6 +23201,7 @@ export function issueRoutes(
       // comment is inserted would leave an orphan comment without the corresponding state change.
       let comment: Awaited<ReturnType<typeof svc.addComment>>;
       let fastResponseEnqueued = false;
+      let commentChildCompletionObligation: ChildCompletionWakeObligation | null = null;
       if (shouldAutoApproveReviewComment) {
         const transition = applyIssueExecutionPolicyTransition({
           issue: currentIssue,
@@ -23179,6 +23309,21 @@ export function issueRoutes(
             // Throw (not return null) so drizzle rolls back the inserted comment when the issue
             // has been concurrently deleted between the initial fetch and the in-transaction update.
             if (!updated) throw new AutoApprovalIssueMissingError();
+            if (
+              issueBeforeCommentDecision &&
+              !["done", "cancelled"].includes(issueBeforeCommentDecision.status) &&
+              ["done", "cancelled"].includes(updated.status) &&
+              updated.parentId
+            ) {
+              commentChildCompletionObligation = await recordChildCompletionWakeObligation(
+                tx as unknown as Db,
+                {
+                  companyId: updated.companyId,
+                  parentIssueId: updated.parentId,
+                  completedChildIssueId: updated.id,
+                },
+              );
+            }
 
             if (transition.decision && decisionId) {
               await tx.insert(issueExecutionDecisions).values({
@@ -23502,6 +23647,16 @@ export function issueRoutes(
           string,
           { agentId: string; wakeup: WakeupRequest }
         >();
+        const childCompletionObligationByWakeup = new Map<string, string>();
+        const wakeupKeyFor = (agentId: string, wakeup: WakeupRequest) => {
+          const wakeIssueId =
+            wakeup.payload &&
+            typeof wakeup.payload === "object" &&
+            typeof wakeup.payload.issueId === "string"
+              ? wakeup.payload.issueId
+              : currentIssue.id;
+          return `${agentId}:${wakeIssueId}`;
+        };
         const addWakeup = (agentId: string, wakeup: WakeupRequest) => {
           const wakeIssueId =
             wakeup.payload &&
@@ -23515,6 +23670,37 @@ export function issueRoutes(
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: currentIssue.identifier };
           }
           wakeups.set(key, { agentId, wakeup });
+        };
+        const settleChildCompletionObligation = async (
+          obligationId: string | null | undefined,
+          outcome: { status: "completed" | "queued" | "skipped"; runId?: string | null; error?: string | null },
+        ) => {
+          if (!obligationId) return;
+          const now = new Date();
+          try {
+            const obligationScope = and(
+              eq(agentWakeupRequests.id, obligationId),
+              eq(agentWakeupRequests.companyId, currentIssue.companyId),
+              eq(agentWakeupRequests.status, "claimed"),
+              isNull(agentWakeupRequests.runId),
+            );
+            if (outcome.status === "queued") {
+              await db.update(agentWakeupRequests).set({
+                status: "queued",
+                claimedAt: null,
+                finishedAt: null,
+                error: outcome.error ?? null,
+                updatedAt: now,
+              }).where(obligationScope);
+            } else {
+              await db.delete(agentWakeupRequests).where(obligationScope);
+            }
+          } catch (err) {
+            logger.warn(
+              { err, issueId: currentIssue.id, parentIssueId: currentIssue.parentId, wakeupRequestId: obligationId },
+              "failed to settle child completion wake obligation",
+            );
+          }
         };
         const addDependencyResolvedWakeup = async (input: {
           agentId: string;
@@ -23762,11 +23948,22 @@ export function issueRoutes(
           await destroyReusableSandboxLeasesForTerminalIssue(currentIssue);
         }
         if (becameTerminal && currentIssue.parentId) {
-          const parent = await svc.getWakeableParentAfterChildCompletion(
-            currentIssue.parentId,
-          );
+          const obligation = commentChildCompletionObligation;
+          let parent: Awaited<ReturnType<typeof svc.getWakeableParentAfterChildCompletion>> = null;
+          let summaryReadFailed = false;
+          try {
+            parent = await svc.getWakeableParentAfterChildCompletion(
+              currentIssue.parentId, { issueId: currentIssue.id, summary: null },
+            );
+          } catch (err) {
+            summaryReadFailed = true;
+            logger.warn(
+              { err, issueId: currentIssue.id, parentIssueId: currentIssue.parentId, wakeupRequestId: obligation?.id ?? null },
+              "failed to read child completion reports; sending an ID-only parent wake",
+            );
+          }
           if (parent) {
-            addWakeup(parent.assigneeAgentId, {
+            const wakeup: WakeupRequest = {
               source: "automation",
               triggerDetail: "system",
               reason: "issue_children_completed",
@@ -23791,14 +23988,57 @@ export function issueRoutes(
                 onboardingCompletion: parent.onboardingCompletion,
                 childIssueSummaryTruncated: parent.childIssueSummaryTruncated,
               },
+            };
+            addWakeup(parent.assigneeAgentId, wakeup);
+            if (obligation) {
+              childCompletionObligationByWakeup.set(wakeupKeyFor(parent.assigneeAgentId, wakeup), obligation.id);
+            }
+          } else if (obligation && summaryReadFailed) {
+            const wakeup: WakeupRequest = {
+              source: "automation",
+              triggerDetail: "system",
+              reason: "issue_children_completed",
+              payload: {
+                issueId: obligation.parentId,
+                completedChildIssueId: currentIssue.id,
+                childIssueIds: obligation.childIssueIds,
+                childIssueSummaries: [],
+                onboardingCompletion: obligation.onboardingCompletion,
+                childIssueSummaryTruncated: true,
+              },
+              requestedByActorType: actor.actorType,
+              requestedByActorId: actor.actorId,
+              contextSnapshot: {
+                issueId: obligation.parentId,
+                taskId: obligation.parentId,
+                wakeReason: "issue_children_completed",
+                source: "issue.children_completed",
+                completedChildIssueId: currentIssue.id,
+                childIssueIds: obligation.childIssueIds,
+                childIssueSummaries: [],
+                onboardingCompletion: obligation.onboardingCompletion,
+                childIssueSummaryTruncated: true,
+              },
+            };
+            addWakeup(obligation.assigneeAgentId, wakeup);
+            childCompletionObligationByWakeup.set(wakeupKeyFor(obligation.assigneeAgentId, wakeup), obligation.id);
+          } else if (obligation) {
+            await settleChildCompletionObligation(obligation.id, {
+              status: "skipped",
+              error: "parent_no_longer_wakeable",
             });
           }
         }
 
         for (const { agentId, wakeup } of wakeups.values()) {
+          const obligationId = childCompletionObligationByWakeup.get(wakeupKeyFor(agentId, wakeup));
           heartbeat
             .wakeup(agentId, wakeup)
-            .then((wakeRun) => {
+            .then(async (wakeRun) => {
+              await settleChildCompletionObligation(obligationId, {
+                status: "completed",
+                runId: wakeRun?.id ?? null,
+              });
               if (wakeup.reason !== ISSUE_BLOCKERS_RESOLVED_WAKE_REASON || !wakeRun) return;
               const payload =
                 wakeup.payload && typeof wakeup.payload === "object"
@@ -23832,14 +24072,20 @@ export function issueRoutes(
                 },
               });
             })
-            .catch((err) =>
+            .catch(async (err) => {
+              await settleChildCompletionObligation(obligationId, {
+                status: "queued",
+                error: err instanceof Error ? err.message.slice(0, 1_000) : String(err).slice(0, 1_000),
+              });
               logger.warn(
                 { err, issueId: currentIssue.id, agentId },
                 "failed to wake agent on issue comment",
-              ),
-            );
+              );
+            });
         }
-      })();
+      })().catch((err) =>
+        logger.warn({ err, issueId: currentIssue.id }, "failed to process issue comment post-commit wakeups"),
+      );
 
 
       const watchdogPromise = queueTaskWatchdogEvaluation(currentIssue, actor.runId);

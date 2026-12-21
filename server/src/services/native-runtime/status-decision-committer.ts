@@ -10,6 +10,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import { toolCallLoopContinuationKey } from "./repeated-tool-failure-guard.js";
 import { assertAgentInteraction } from "../agent-interaction-policy.js";
 import { forbidden, HttpError } from "../../errors.js";
+import { LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustStateForIssue } from "../source-trust.js";
 import { agentInteractionDeliveryDenial, agentWakeInteractionTexts, INTERACTION_DELIVERY_DENIED, withInteractionDeliveryOrigin } from "../agent-interaction-delivery.js";
 import { pinNativeReviewSubmission, prepareNativeReviewRenewal, retireRenewedNativeReviews } from "./native-review-renewal.js";
 import { withoutLeftNativeReviewers } from "./native-review-round.js";
@@ -2883,15 +2884,23 @@ export async function commitNativeStatusDecision(input: {
           and(
             eq(nativeRunResults.companyId, input.companyId),
             eq(nativeRunResults.runId, input.runId),
+            eq(nativeRunResults.issueId, input.issueId),
           ),
         )
         .limit(1)
-        .then((rows) => {
-          // The parent's wake carries this summary to a person or model: masked as the run's events are.
+        .then(async (rows) => {
           const summary = record(record(rows[0]?.resultJson).result).summary;
-          return typeof summary === "string" && summary.trim().length > 0
-            ? redactNativeResultText(summary.trim())
-            : null;
+          if (!issue.parentId || typeof summary !== "string" || !summary.trim()) return null;
+          // A native result takes precedence over the latest comment. It must
+          // cross the same trust boundary before entering the parent's wake.
+          if (!originRun?.agentId) return LOW_TRUST_QUARANTINED_BODY;
+          const trust = await resolveActorSourceTrustStateForIssue({ db: tx as unknown as Db, issue,
+            actor: { actorType: "agent", actorId: originRun.agentId, agentId: originRun.agentId, runId: input.runId },
+          }).catch(error => {
+            if (error instanceof HttpError && error.status === 403) return null;
+            throw error;
+          });
+          return trust?.kind === "standard" ? redactNativeResultText(summary.trim()) : LOW_TRUST_QUARANTINED_BODY;
         });
       const parent = issue.parentId
         ? await issueSvc.getWakeableParentAfterChildCompletion(issue.parentId, {
