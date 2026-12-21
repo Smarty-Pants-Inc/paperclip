@@ -1,3 +1,4 @@
+import { PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY } from "../../lib/queued-comment-context.js";
 import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
@@ -2794,6 +2795,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
           // lift (work-intent outbox), so the pause's own stop keeps it.
           options.preservePauseDeferred ? sql`not (${agentWakeupRequests.status} = 'deferred_issue_execution'
             and coalesce(${agentWakeupRequests.payload}->'executionWait'->>'trigger', '') = 'pause_lifted')` : undefined,
+          // A parked blocked-chat peer receipt survives a pause; the next
+          // authorized chat turn after Unblock still carries it.
+          options.preservePauseDeferred ? sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'` : undefined,
           options.preservePauseDeferred ? notKeptByCompanyPauseSql : undefined,
           options.preservePauseDeferred ? sql`not ${keptWhilePausingSql}` : undefined,
           // A person's chat receipt or Interrupt queue waiting when any temporary pause stops the agent resumes

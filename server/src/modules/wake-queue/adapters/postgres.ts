@@ -94,6 +94,7 @@ import { withRecoveryContext } from "../../../services/recovery/status-only-cont
 import { parseIssueExecutionState } from "../../../services/issue-execution-policy.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
+  PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY,
   queuedCommentIdsFromRunContext,
   queuedCommentIdsFromWakePayload,
   withQueuedCommentIdsInWakePayload,
@@ -374,6 +375,8 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
             and(
               eq(agentWakeupRequests.companyId, companyId),
               eq(agentWakeupRequests.status, DEFERRED_WAKE_STATUS),
+              // A blocked chat peer comment waits for an authorized fresh turn after Unblock.
+              sql`coalesce(${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY}, '') <> 'true'`,
               // Pending input does not authorize another automatic attempt.
               // The bounded retry/user-admitted successor claims it at turn start.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -2282,7 +2285,8 @@ export function createFreshIssueRunStore(
       )).returning();
       return receipt;
     },
-    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker, conversationResetCommentId }) {
+    async readCommentCandidates({ issueId, agentId, handoffRunId, receiptScope, checkExecutionBlocker,
+      includeParkedBlockedChatPeerComments, conversationResetCommentId }) {
       const [handoff] = handoffRunId ? await tx.select({ agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
         eq(heartbeatRuns.id, handoffRunId), eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.status, "cancelled"), eq(heartbeatRuns.errorCode, "issue_reassigned"),
@@ -2290,8 +2294,14 @@ export function createFreshIssueRunStore(
         sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
         or(isNull(heartbeatRuns.nativeIssueId), eq(heartbeatRuns.nativeIssueId, issueId)),
       )) : [];
-      const candidates = receiptScope
-        ? await tx.select({
+      const parkedSql = sql`(${agentWakeupRequests.requestedByActorType} = 'agent' and ${agentWakeupRequests.payload}->'executionWait'->>'reason' = 'issue_blocked' and ${agentWakeupRequests.payload}->'executionWait'->>${PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY} = 'true')`;
+      const scopeWhere = receiptScope?.kind === "exact"
+        ? (includeParkedBlockedChatPeerComments
+            ? or(eq(agentWakeupRequests.id, receiptScope.wakeId), parkedSql)
+            : eq(agentWakeupRequests.id, receiptScope.wakeId))
+        : receiptScope?.kind === "all" ? undefined
+        : includeParkedBlockedChatPeerComments ? parkedSql : null;
+      const candidates = scopeWhere === null ? [] : await tx.select({
             id: agentWakeupRequests.id,
             reason: agentWakeupRequests.reason,
             idempotencyKey: agentWakeupRequests.idempotencyKey,
@@ -2301,9 +2311,8 @@ export function createFreshIssueRunStore(
             inArray(agentWakeupRequests.agentId, handoff ? [agentId, handoff.agentId] : [agentId]),
             eq(agentWakeupRequests.status, "deferred_issue_execution"),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
-            receiptScope.kind === "exact" ? eq(agentWakeupRequests.id, receiptScope.wakeId) : undefined,
-          )).orderBy(...wakeDispatchOrder)
-        : [];
+            scopeWhere ?? undefined,
+          )).orderBy(...wakeDispatchOrder);
       const blocked = candidates.length > 0 && checkExecutionBlocker && await (
         conversationResetCommentId
           ? getExecutionBlocker(tx, companyId, issueId, { conversationResetCommentId })
