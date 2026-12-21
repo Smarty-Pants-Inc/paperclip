@@ -2,8 +2,8 @@
 // session and let the next run reuse it. Real embedded Postgres, the real agents HTTP route (mounted behind the real
 // error handler), and the product's own session save path (prepareHeartbeatSession + runState.upsertTaskSession).
 // The provider is never started: the next run's selection is prepared with the real configuration and session pipeline.
-import { randomUUID } from "node:crypto";
-import { mkdtemp } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { appendFile, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import request from "supertest";
@@ -15,6 +15,7 @@ import {
 import { agentRoutes } from "./agents.js";
 import { pluginManagedAgentService } from "../services/plugin-managed-agents.js";
 import { agentService } from "../services/agents.js";
+import { providerTraceStore } from "../services/provider-trace-store.js";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { routeApp, seedCompanyWithBoardAccess } from "../__tests__/helpers/route-test-harness.js";
@@ -88,8 +89,8 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
   }
 
   /** The agent's current adapter config as a fresh row. */
-  async function readAgent(agentId: string) {
-    const [row] = await db.select().from(agents).where(eq(agents.id, agentId));
+  async function readAgent(f: Fixture) {
+    const [row] = await db.select().from(agents).where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agent.id)));
     return row!;
   }
 
@@ -101,7 +102,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
 
   /** One heartbeat's real configuration and session preparation; the provider is never started. */
   async function prepareRun(f: Fixture, issueId: string) {
-    const agent = await readAgent(f.agent.id);
+    const agent = await readAgent(f);
     const [run] = await db.insert(heartbeatRuns).values({
       companyId: f.companyId, agentId: agent.id, issueId, scopeKind: "issue", status: "running",
       contextSnapshot: { issueId, taskKey: issueId },
@@ -159,7 +160,8 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     for (const issue of f.issues) {
       const sessionId = randomUUID();
       const prepared = await prepareRun(f, issue.id);
-      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(eq(heartbeatRuns.id, prepared.run.id));
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(and(
+        eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, prepared.run.id)));
       const sessionParamsJson = attachPaperclipSessionMetadataToSessionParams(
         { sessionId }, prepared.session.configuredModel, prepared.session.sessionConfigMetadata,
       );
@@ -177,7 +179,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const prepared = await prepareRun(f, issueId);
     const taskSession = prepared.taskSession;
     const adapterSession = await resolveHeartbeatAdapterSession({
-      agent: await readAgent(f.agent.id),
+      agent: await readAgent(f),
       task: { context: prepared.run.contextSnapshot!, taskKey: issueId, issueId, continuationSummary: null, executionContinuation: null },
       session: { runtime: { sessionId: null }, taskSession, sessionCodec: getAdapterSessionCodec("paperclip_runner"),
         explicitResumeSessionDisplayId: null, runtimeSessionParams: null, managedAiRuntime: undefined, prepared: prepared.session },
@@ -214,7 +216,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const response = await request(f.app).patch(`/api/agents/${f.agent.id}`)
       .send({ adapterConfig: { model: MODEL_B } });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    const after = await readAgent(f.agent.id);
+    const after = await readAgent(f);
     expect(after.adapterConfig).toMatchObject({ provider: "pi_rpc", model: MODEL_B, piRpcThinkingLevel: "high" });
     expect(after.adapterType).toBe("paperclip_runner");
 
@@ -230,7 +232,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const response = await request(f.app).patch(`/api/agents/${f.agent.id}`)
       .send({ adapterConfig: { piRpcThinkingLevel: "max" } });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({
+    expect((await readAgent(f)).adapterConfig).toMatchObject({
       provider: "pi_rpc", model: MODEL_A, piRpcThinkingLevel: "max",
     });
     await expectSavedSessionsReused(f, saved);
@@ -246,7 +248,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     expect(response.body.code).toBe("agent_config_change_resets_conversations");
     expect(response.body.error).toContain("2");
     expect(response.body.details).toMatchObject({ code: "agent_config_change_resets_conversations", savedSessionCount: 2 });
-    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({ provider: "pi_rpc", model: MODEL_A });
+    expect((await readAgent(f)).adapterConfig).toMatchObject({ provider: "pi_rpc", model: MODEL_A });
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows.map(row => row.id).sort()).toEqual(saved.map(entry => entry.row.id).sort());
   }, 120_000);
@@ -255,16 +257,78 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const f = await seedAgent();
     await saveTaskSessions(f);
 
+    const change = { adapterConfig: { provider: "codex", model: "gpt-5.6-sol" } };
+    const prompt = await request(f.app).patch(`/api/agents/${f.agent.id}`).send(change).expect(409);
     const response = await request(f.app).patch(`/api/agents/${f.agent.id}`)
-      .send({ adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, confirmResetConversations: true });
+      .send({ ...change, confirmResetConversations: true, savedSessionFingerprint: prompt.body.details.savedSessionFingerprint });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({ provider: "codex", model: "gpt-5.6-sol" });
+    expect((await readAgent(f)).adapterConfig).toMatchObject({ provider: "codex", model: "gpt-5.6-sol" });
     expect(await readSessionRows(f.agent.id, f.companyId)).toHaveLength(0);
     const state = await db.select().from(agentRuntimeState).where(and(
       eq(agentRuntimeState.companyId, f.companyId), eq(agentRuntimeState.agentId, f.agent.id),
     ));
     expect(state.every(row => row.sessionId === null)).toBe(true);
   }, 120_000);
+
+  it.each(["new task", "same count"])("asks again if a session is saved before confirmation: %s", async change => {
+    const f = await seedAgent();
+    const saved = await saveTaskSessions(f);
+    const patch = (consent = {}) => request(f.app).patch(`/api/agents/${f.agent.id}`)
+      .send({ adapterConfig: { provider: "codex", model: "gpt-5.6-sol" }, ...consent });
+    const prompt = await patch().expect(409);
+    expect(prompt.body.details.savedSessionCount).toBe(2);
+    const key = change === "new task" ? randomUUID() : saved[0]!.issueId;
+    const sessionId = randomUUID();
+    await createHeartbeatRunState(db).upsertTaskSession({ companyId: f.companyId, agentId: f.agent.id,
+      adapterType: f.agent.adapterType, taskKey: key, sessionDisplayId: sessionId,
+      sessionParamsJson: { sessionId }, lastRunId: null, lastError: null });
+    const confirm = (savedSessionFingerprint?: string) => patch({ confirmResetConversations: true, savedSessionFingerprint });
+    const stale = await confirm(prompt.body.details.savedSessionFingerprint).expect(409);
+    expect(stale.body.details.savedSessionCount).toBe(change === "new task" ? 3 : 2);
+    expect(stale.body.details.savedSessionFingerprint).toMatch(/^[a-f0-9]{64}$/);
+    expect(stale.body.details.savedSessionFingerprint).not.toBe(prompt.body.details.savedSessionFingerprint);
+    await confirm().expect(409);
+    expect((await readAgent(f)).adapterConfig.provider).toBe("pi_rpc");
+    const kept = await readSessionRows(f.agent.id, f.companyId);
+    expect(kept).toHaveLength(stale.body.details.savedSessionCount);
+    expect(kept.find(row => row.taskKey === key)?.sessionDisplayId).toBe(sessionId);
+    await confirm(stale.body.details.savedSessionFingerprint).expect(200);
+    expect(await readSessionRows(f.agent.id, f.companyId)).toHaveLength(0);
+  });
+
+  it("preserves the original trace across a resumed session write and an authorized reset", async () => {
+    const f = await seedAgent({ sessionCount: 1 });
+    const [saved] = await saveTaskSessions(f);
+    const runId = saved!.row.lastRunId!;
+    const traces = providerTraceStore(db);
+    const capture = await traces.prepare({ runId, companyId: f.companyId, provider: "pi_rpc", requestedBy: f.userId });
+    const frame = Buffer.from("Generated conversation fixture");
+    const bytes = Buffer.from([
+      { kind: "frame", debugChannel: "rust_native", debugSequence: 1, frameId: 1, byteLength: frame.length,
+        rawBase64: frame.toString("base64"), digest: `sha256:${createHash("sha256").update(frame).digest("hex")}` },
+      { kind: "trace_status", debugChannel: "rust_native", debugSequence: 2, acknowledgedDebugSequence: 1, status: "complete" },
+      { kind: "trace_status", debugChannel: "typescript_runnerd_rehydration", debugSequence: 1, acknowledgedDebugSequence: 0, status: "complete" },
+    ].map(entry => JSON.stringify(entry)).join("\n") + "\n");
+    await appendFile(capture.path, bytes);
+    expect((await traces.finalize(runId, f.companyId))?.status).toBe("complete");
+    const path = `/api/agents/${f.agent.id}`;
+    await request(f.app).patch(path).send({ adapterConfig: { model: MODEL_B } }).expect(200);
+    const { prepared } = await nextRunSelection(f, saved!.issueId);
+    expect(prepared.session.taskResumeSessionId).toBe(saved!.sessionId);
+    const resumed = await prepared.runState.upsertTaskSession({ companyId: f.companyId, agentId: f.agent.id,
+      adapterType: f.agent.adapterType, taskKey: saved!.issueId, lastRunId: prepared.run.id, lastError: null,
+      sessionDisplayId: saved!.sessionId, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams(
+        { sessionId: saved!.sessionId }, prepared.session.configuredModel, prepared.session.sessionConfigMetadata) });
+    expect(resumed).toMatchObject({ id: saved!.row.id, lastRunId: prepared.run.id });
+    expect((await traces.download(runId, f.companyId))?.bytes.equals(bytes)).toBe(true);
+    const change = { adapterType: "codex_local", adapterConfig: { model: "gpt-5.6-sol" } };
+    const prompt = await request(f.app).patch(path).send(change).expect(409);
+    await request(f.app).patch(path).send({ ...change, confirmResetConversations: true,
+      savedSessionFingerprint: prompt.body.details.savedSessionFingerprint }).expect(200);
+    expect(await readSessionRows(f.agent.id, f.companyId)).toHaveLength(0);
+    expect((await traces.download(runId, f.companyId))?.bytes.equals(bytes)).toBe(true);
+    expect(await traces.download(runId, randomUUID())).toBeNull();
+  });
 
   it("control: an adapterType change without confirmation is refused with 409 and deletes nothing", async () => {
     const f = await seedAgent();
@@ -275,7 +339,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     expect(response.status, JSON.stringify(response.body)).toBe(409);
     expect(response.body.code).toBe("agent_config_change_resets_conversations");
     expect(response.body.details).toMatchObject({ code: "agent_config_change_resets_conversations", savedSessionCount: 2 });
-    expect((await readAgent(f.agent.id)).adapterType).toBe("paperclip_runner");
+    expect((await readAgent(f)).adapterType).toBe("paperclip_runner");
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows.map(row => row.id).sort()).toEqual(saved.map(entry => entry.row.id).sort());
   }, 120_000);
@@ -291,7 +355,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const response = await patch("claude");
     expect(response.status, JSON.stringify(response.body)).toBe(409);
     expect(response.body.details).toMatchObject({ code: "agent_config_change_resets_conversations", savedSessionCount: 1 });
-    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({ acpxAgent: "cursor" });
+    expect((await readAgent(f)).adapterConfig).toMatchObject({ acpxAgent: "cursor" });
   });
 
   it("keeps an explicit revision rollback outside the PATCH confirmation contract", async () => {
@@ -320,7 +384,8 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
       status: "ready", installOrder: 1 });
     const managed = pluginManagedAgentService(db, { pluginId, pluginKey: manifest.id, manifest });
     const { agentId } = await managed.reconcile("writer", companyId);
-    await db.update(agents).set({ adapterType: "codex_local", adapterConfig: {} }).where(eq(agents.id, agentId!));
+    await db.update(agents).set({ adapterType: "codex_local", adapterConfig: {} })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId!)));
     await db.insert(agentTaskSessions).values({ companyId, agentId: agentId!, adapterType: "codex_local",
       taskKey: randomUUID(), sessionParamsJson: { sessionId: randomUUID() } });
     expect((await managed.reset("writer", companyId)).agent?.adapterType).toBe("process");
@@ -338,7 +403,7 @@ describePostgres("a Paperclip Runner model change through PATCH /api/agents/:id 
     const response = await request(f.app).patch(`/api/agents/${f.agent.id}`)
       .send({ adapterConfig: { model: "gpt-5.6-luna" } });
     expect(response.status, JSON.stringify(response.body)).toBe(200);
-    expect((await readAgent(f.agent.id)).adapterConfig).toMatchObject({ model: "gpt-5.6-luna" });
+    expect((await readAgent(f)).adapterConfig).toMatchObject({ model: "gpt-5.6-luna" });
     const rows = await readSessionRows(f.agent.id, f.companyId);
     expect(rows.map(row => row.id).sort()).toEqual(seededSessions.map(row => row.id).sort());
   }, 120_000);

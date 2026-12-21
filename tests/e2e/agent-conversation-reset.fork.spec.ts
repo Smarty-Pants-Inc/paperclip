@@ -12,7 +12,7 @@ test("changing the adapter asks once with the saved count and only repeats the P
   try {
     await sql`insert into agent_task_sessions (company_id, agent_id, adapter_type, task_key)
       select ${company.id}, ${agent.id}, ${agent.adapterType}, 'task-' || n from generate_series(1, 2) n`;
-    const sessions = () => sql`select id from agent_task_sessions where agent_id = ${agent.id} order by id`;
+    const sessions = () => sql`select id from agent_task_sessions where company_id = ${company.id} and agent_id = ${agent.id} order by id`;
     const before = await sessions();
     const patches: Record<string, unknown>[] = [];
     page.on("request", req => {
@@ -26,7 +26,11 @@ test("changing the adapter asks once with the saved count and only repeats the P
     const prompts: string[] = [];
     page.on("dialog", async dialog => {
       prompts.push(dialog.message());
-      if (prompts.length === 2) await dialog.accept();
+      if (prompts.length === 2) {
+        await sql`insert into agent_task_sessions (company_id, agent_id, adapter_type, task_key)
+          values (${company.id}, ${agent.id}, ${agent.adapterType}, 'task-3')`;
+      }
+      if (prompts.length === 2 || prompts.length === 4) await dialog.accept();
       else await dialog.dismiss();
     });
     const button = page.getByRole("button", { name: "Save changes", exact: true });
@@ -38,9 +42,18 @@ test("changing the adapter asks once with the saved count and only repeats the P
     expect((await json(await request.get(`/api/agents/${agent.id}`))).adapterType).toBe(agent.adapterType);
     expect(await sessions()).toEqual(before);
     await expect(button).toBeEnabled();
+    await button.click();
+    await expect.poll(() => prompts.length).toBe(3);
+    await expect(button).toBeEnabled();
+    expect(prompts[2]).toContain("3 saved conversations");
+    expect(await sessions()).toHaveLength(3);
+    expect(patches).toEqual([patches[0], patches[0], { ...patches[0], confirmResetConversations: true,
+      savedSessionFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
     await save(page);
-    expect(prompts).toEqual([prompts[0], prompts[0]]);
-    expect(patches).toEqual([patches[0], patches[0], { ...patches[0], confirmResetConversations: true }]);
+    expect(prompts).toEqual([prompts[0], prompts[0], prompts[2], prompts[2]]);
+    expect(patches.slice(3)).toEqual([patches[0], { ...patches[0], confirmResetConversations: true,
+      savedSessionFingerprint: expect.stringMatching(/^[a-f0-9]{64}$/) }]);
+    expect(patches[4].savedSessionFingerprint).not.toBe(patches[2].savedSessionFingerprint);
     expect((await json(await request.get(`/api/agents/${agent.id}`))).adapterType).toBe("codex_local");
     expect(await sessions()).toHaveLength(0);
   } finally {
