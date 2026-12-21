@@ -20,7 +20,7 @@ import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js"
 import { readConnectionFailure, type GitConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { AI_AUTH_ENV_KEYS, managedAiSessionFingerprintConfig } from "../ai-connection-runtime.js";
 import { SHARED_AUDIENCE_KEY, type SharedAudienceCarry, type SharedAudienceRecord } from "../managed-ai-session-personal-use.js";
-import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings } from "./session-fingerprint-inputs.js";
+import { paperclipRunnerSessionAdapterConfig, previousPiSessionInputs, sessionAgentRuntimeConfig, sessionEnvironment, sessionPiTurnSettings, withoutPiGateway, type PriorPiAccount } from "./session-fingerprint-inputs.js";
 import {
   PROJECT_REPOSITORIES_DIR,
   readGitWorkspaceSnapshot,
@@ -2182,6 +2182,7 @@ const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   "__paperclipConnectionSourceRunId",
   "paperclipPiCheckpoint",
   SESSION_NOTICE_OWED_KEY,
+  "__paperclipPiAccountProjected",
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_OMITTED_CATALOG_KEY,
@@ -2232,6 +2233,7 @@ export type EffectiveRunSessionConfigMetadata = {
   /** Comparison only: the precise model list this writer left out of the fingerprint. */
   omittedCatalogDigest?: string;
   aiCredentialIdentity?: string;
+  piAccountProjected?: true;
   /** For an organization AI grant: the audience record of the conversation this run continued (run completion saves the next). */
   sharedAudience?: SharedAudienceCarry;
   version: typeof EFFECTIVE_RUN_CONFIG_FINGERPRINT_VERSION;
@@ -2910,6 +2912,7 @@ export function buildSessionConfigCategoryValues(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  priorPiAccount?: PriorPiAccount;
   /** Hash a Pi session's Runner lifecycle keys as sessions saved before they left the fingerprint did. */
   retainPiEnvironmentLifecycle?: boolean;
   /** Hash these environment config keys as sessions saved before the pool-key exclusion did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION). */
@@ -2940,7 +2943,7 @@ export function buildSessionConfigCategoryValues(input: {
   const runnerConfig = legacy || input.adapterType !== "paperclip_runner"
     ? null : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig);
   const piTurn = runnerConfig && input.effectiveAdapterConfig.provider === "pi_rpc"
-    ? sessionPiTurnSettings(runnerConfig, input.issueOverrides, input.retainPiModel) : null;
+    ? sessionPiTurnSettings(runnerConfig, input.issueOverrides, input.retainPiModel, input.priorPiAccount) : null;
   return {
     adapter: {
       adapterType: input.adapterType,
@@ -3006,6 +3009,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   agentIdentityKeyId?: string;
   legacyComposition?: boolean;
   retainPiModel?: boolean;
+  priorPiAccount?: PriorPiAccount;
   retainPiEnvironmentLifecycle?: boolean;
   retainEnvironmentConfigKeys?: readonly string[];
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
@@ -3018,7 +3022,9 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     pathKind: "absolute", readPolicy: "root_bound", readable: input.managedInstructions.contentHash !== null,
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
-  const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  const managedConfig = managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome);
+  const effectiveAdapterConfig = { ...(input.managedAiHome && input.adapterType === "paperclip_runner" &&
+    managedConfig.provider === "pi_rpc" && !input.priorPiAccount ? withoutPiGateway(managedConfig) : managedConfig) };
   // Fork: change only the managed session comparison copy, never the runtime env.
   if (input.managedAiHome) {
     const env = { ...parseObject(effectiveAdapterConfig.env) };
@@ -3084,6 +3090,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     agentIdentityKeyId: input.agentIdentityKeyId,
     legacyComposition: input.legacyComposition,
     retainPiModel: input.retainPiModel,
+    priorPiAccount: input.priorPiAccount,
     retainPiEnvironmentLifecycle: input.retainPiEnvironmentLifecycle,
     retainEnvironmentConfigKeys: input.retainEnvironmentConfigKeys,
   });
@@ -3386,6 +3393,7 @@ export function attachPaperclipSessionMetadataToSessionParams(
     if (configMetadata.aiCredentialIdentity) next[SESSION_AI_CREDENTIAL_IDENTITY_KEY] = configMetadata.aiCredentialIdentity;
     if (configMetadata.omittedCatalogDigest) next[SESSION_OMITTED_CATALOG_KEY] = configMetadata.omittedCatalogDigest;
     else delete next[SESSION_OMITTED_CATALOG_KEY];
+    if (configMetadata.piAccountProjected) next.__paperclipPiAccountProjected = true;
     next[SESSION_CONFIG_FINGERPRINT_KEY] = configMetadata.fingerprint;
     next[SESSION_CONFIG_FINGERPRINT_VERSION_KEY] = configMetadata.version;
     next[SESSION_CONFIG_CATEGORIES_KEY] = configMetadata.categories;

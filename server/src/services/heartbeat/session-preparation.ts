@@ -243,40 +243,53 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           }
         : null,
     };
-  const catalog = agent.adapterType === "paperclip_runner" ? sessionRoutingCatalog(runtimeConfig, agent.adapterConfig.model) : null;
-  const digest = catalog && sessionCatalogDigest(catalog.models);
-  const withoutCatalog = (candidate: SessionMetadataInput) => {
-    const config = candidate.effectiveAdapterConfig;
-    if (!catalog || config.managedAiRouting !== runtimeConfig.managedAiRouting) return candidate;
-    return { ...candidate, effectiveAdapterConfig: { ...config, managedAiRouting: catalog.withoutModels } };
+  const catalogFor = (config: Record<string, unknown>, model: unknown) => {
+    const catalog = agent.adapterType === "paperclip_runner" ? sessionRoutingCatalog(config, model) : null;
+    const digest = catalog && sessionCatalogDigest(catalog.models);
+    // Outside the hints, only an unchanged list can explain a list-free writer.
+    const mayOmit = catalog?.listed || (digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest);
+    return {
+      withoutCatalog(candidate: SessionMetadataInput): SessionMetadataInput | null {
+        if (!catalog || !mayOmit || candidate.effectiveAdapterConfig.managedAiRouting !== config.managedAiRouting) return null;
+        return { ...candidate, effectiveAdapterConfig: { ...candidate.effectiveAdapterConfig, managedAiRouting: catalog.withoutModels } };
+      },
+    };
   };
-  // Fork: older servers compare the complete catalog. Keep their exact writer;
-  // list-free fingerprints are read candidates only.
-  const primary = sessionConfigMetadataInput;
-  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
+  // Publish the complete routing list. Omission and expanded blank credentials
+  // describe earlier writers only, never the next saved fingerprint.
+  const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput);
+  if (piSession) sessionConfigMetadata.piAccountProjected = true;
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   const differsFromPrimary = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
-  // A change of writer alone is not a change of settings. In particular a
-  // failed run can republish an older checkpoint with its own skill versions.
-  // On an exact match, authorize against the run that owns the checkpoint.
-  // A default selected outside the hints does not mean the catalog changed.
-  // Only replay a list-free writer for that default if its omitted list is
-  // provably unchanged. The next save includes the full list in that case.
-  // Fork: compare a list-free writer only on a same-version miss.
-  const alternate = differsFromPrimary && storedConfig?.version === sessionConfigMetadata.version &&
-    (catalog?.listed || (digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest))
-    ? withoutCatalog(primary) : null;
-  const priorRouting = alternate ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
-  // Fork: the expanded blank-key writer existed both before and after catalog
-  // omission. Replay only the shapes allowed above, never a removed catalog.
-  // An exact writer-only match still checks the selected checkpoint's skills.
-  const differsFromRouting = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
-  const expandedWriters = managedAiRuntime && differsFromRouting && storedConfig?.version === sessionConfigMetadata.version
-    ? (alternate ? [primary, alternate] : [primary]).map(candidate => ({ ...candidate, retainExpandedAuthPlaceholders: true }))
-    : [];
-  const expandedMetadata = await Promise.all(expandedWriters.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
-  const storedFingerprintDiffers = differsFromRouting && !expandedMetadata.some(candidate => candidate.fingerprint === storedConfig?.fingerprint);
+  const sameVersion = storedConfig?.version === sessionConfigMetadata.version;
+  const catalog = catalogFor(runtimeConfig, agent.adapterConfig.model);
+  // Reconstruct the whole writer, not independent exceptions for the gateway and catalog.
+  // Older Pi writers kept the gateway and used either of two parsed override shapes.
+  const priorAccount = piSession && !taskSession?.sessionParamsJson?.__paperclipPiAccountProjected;
+  const writerAccounts = (candidate: SessionMetadataInput): SessionMetadataInput[] => {
+    if (!priorAccount) return [candidate];
+    const accounts: SessionMetadataInput[] = [
+      managedAiRuntime?.sharedIdentity ? { ...candidate, priorPiAccount: "original" } : candidate,
+    ];
+    if (candidate.issueOverrides) accounts.push({ ...candidate, priorPiAccount: "parsed" });
+    return accounts;
+  };
+  const writerInputs = (candidate: SessionMetadataInput) => {
+    const omitted = sameVersion ? catalog.withoutCatalog(candidate) : null;
+    const forms = omitted ? [candidate, omitted] : [candidate];
+    const inputs = forms.filter(form => form !== sessionConfigMetadataInput);
+    if (managedAiRuntime && sameVersion) {
+      inputs.push(...forms.map(form => ({ ...form, retainExpandedAuthPlaceholders: true })));
+    }
+    return inputs;
+  };
+  // A writer-only match must still authorize the selected checkpoint's skills,
+  // not those of a failed follower that republished the pointer.
+  const accounts = differsFromPrimary && sameVersion ? writerAccounts(sessionConfigMetadataInput) : [];
+  const priorInputs = accounts.flatMap(writerInputs);
+  const priorMetadata = await Promise.all(priorInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)));
+  const storedFingerprintDiffers = differsFromPrimary && !priorMetadata.some(prior => prior.fingerprint === storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
   const binding = { companyId: agent.companyId, agentId: agent.id, responsibleUserId: input.config.responsibleUserId ?? null };
@@ -368,11 +381,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
   }
-  const legacyInputs = storedFingerprintDiffers
-    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
-    : [];
-  const previousPiInputs = piSession && storedConfig && storedFingerprintDiffers && storedConfig.version === sessionConfigMetadata.version
-    ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({
+  const compatibleWriters = compatibleInputs.flatMap(writerAccounts);
+  // Historical Pi turn settings and legacy composition predate catalog omission.
+  const fullCatalogInputs = storedFingerprintDiffers ? [...accounts, ...compatibleWriters] : [];
+  const legacyInputs = fullCatalogInputs.map(candidate => ({ ...candidate, legacyComposition: true }));
+  const previousPiInputs = piSession && storedConfig && storedConfig.version === sessionConfigMetadata.version
+    ? fullCatalogInputs.map(candidate => ({
         ...candidate,
         previousPiFingerprint: {
           fingerprint: storedConfig.fingerprint,
@@ -380,23 +394,11 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           configuredModel: piModelSelection ? storedModel : null,
         },
       })) : [];
-  const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
-  // Fork: a published skill can change at the same time as the writer.
-  if (skillVersionChanges && expandedWriters.length) {
-    const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
-    compatibleCandidateInputs.push(...expandedWriters.map(candidate => ({ ...candidate, previousSkillVersions })));
-  }
-  const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
-  );
-  // Fork: keep the candidate and its metadata at the same index. Never publish a replay.
-  compatibleCandidateInputs.push(...expandedWriters);
-  compatibleConfigMetadata.push(...expandedMetadata);
-  if (alternate && priorRouting) {
-    const replays = compatibleInputs.map(withoutCatalog);
-    compatibleCandidateInputs.push(alternate, ...replays);
-    compatibleConfigMetadata.push(priorRouting, ...await Promise.all(replays.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate))));
-  }
+  const replays = [...compatibleWriters.flatMap(writerInputs), ...legacyInputs, ...previousPiInputs];
+  const compatibleCandidateInputs: SessionMetadataInput[] = [...priorInputs, ...replays];
+  const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = [...priorMetadata, ...await Promise.all(
+    replays.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
+  )];
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
     candidate.previousSkillVersions && compatibleConfigMetadata[index]!.version === storedConfig.version
       && compatibleConfigMetadata[index]!.fingerprint === storedConfig.fingerprint));

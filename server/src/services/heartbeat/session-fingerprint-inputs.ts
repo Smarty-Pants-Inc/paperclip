@@ -1,5 +1,6 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
 import { aiRoutingHarness, aiRoutingModel, type AiProviderRouting } from "@paperclipai/shared";
+import { isOpenRouterUrl } from "@paperclipai/shared/openrouter-attribution";
 import { PI_SESSION_THINKING_LEVELS } from "../native-runtime/native-session-resume.js";
 import { isUnchosenPiTaskLevel, PaperclipRunnerProviderProfileError, piRpcThinking, PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
@@ -219,8 +220,27 @@ export function canSwitchPiSessionModel(adapterConfig: Record<string, unknown>, 
     && hasLegalPiLevels(adapterConfig) && hasLegalPiLevels(overrides);
 }
 
+/** Before the choice, the parser omitted its fields. The next parser included them even when unset. */
+export type PriorPiAccount = "original" | "parsed";
+
+export function withoutPiGateway(config: Record<string, unknown>) {
+  const route = config.managedAiRouting;
+  if (!isRecord(config.managedAiConnection) || config.managedAiConnection.mode !== "shared" ||
+      !isRecord(route) || route.kind !== "gateway" || !isRecord(config.env)) {
+    return config;
+  }
+  // Only the values projected by managedProviderRouting for Pi. The agent's own
+  // binding stays in agentRuntimeConfig; launch and warm process identity are unchanged.
+  const keys = ["PAPERCLIP_AI_PROVIDER_URL", "PAPERCLIP_AI_PROVIDER_KEY", "PAPERCLIP_AI_PROVIDER_PROTOCOL", "PAPERCLIP_AI_PROVIDER_AUTH"];
+  if (typeof route.baseUrl === "string" && isOpenRouterUrl(route.baseUrl)) keys.push("PAPERCLIP_AI_PROVIDER_HEADERS");
+  // A list the catalog check did not omit is still binding, even on a managed gateway.
+  return { ...omitKeys(config, ["managedAiConnection", "managedAiRouting"]), env: omitKeys(config.env, keys),
+    ...(Array.isArray(route.models) ? { managedAiRouting: { models: route.models } } : {}) };
+}
+
 /** Pi applies model and level when opening the saved session in a new process. */
-export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown, retainModel = false) {
+export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, issueOverrides: unknown, retainModel = false,
+  priorAccount?: PriorPiAccount) {
   const overrides = readPiOverrideConfig(issueOverrides);
   if (!overrides || !hasLegalPiLevels(adapterConfig) || !hasLegalPiLevels(overrides)) {
     return { adapterConfig, issueOverrides };
@@ -230,7 +250,9 @@ export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, is
   // The parsed connection choice includes its actor and a validity flag, even on reset.
   // Compare the account at the credential gate. Keep every other override, including false.
   const task = isRecord(issueOverrides) && issueOverrides.aiConnectionInvalid === false
-    ? omitKeys(issueOverrides, ["aiConnection", "aiConnectionInvalid", "personPick"])
+    ? priorAccount === "parsed"
+      ? { ...issueOverrides, aiConnection: null, personPick: null }
+      : omitKeys(issueOverrides, ["aiConnection", "aiConnectionInvalid", "personPick"])
     : issueOverrides;
   return {
     adapterConfig: omitKeys(adapterConfig, keys),
