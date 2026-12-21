@@ -114,9 +114,13 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
 
   async function ageIssueIntoRecovery(companyId: string, issueId: string, ageMs: number) {
     const old = new Date(Date.now() - ageMs);
-    await db.update(heartbeatRuns).set({ finishedAt: old, createdAt: old, startedAt: old }).where(and(
-      eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-    ));
+    // Keep the original attempt order so the latest run is never chosen by a random UUID.
+    const runs = await issueRuns(companyId, issueId);
+    for (const [index, run] of runs.entries()) {
+      const at = new Date(old.getTime() - (runs.length - index - 1) * 1_000);
+      await db.update(heartbeatRuns).set({ finishedAt: at, createdAt: at, startedAt: at })
+        .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, run.id)));
+    }
     await db.update(issues).set({ updatedAt: old, createdAt: old }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
     await db.update(activityLog).set({ createdAt: old }).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId),
@@ -191,11 +195,11 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
       eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' is not null`,
     ));
-    expect(runs.length + freshContinuations.length).toBeGreaterThanOrEqual(3);
+    expect(runs.length + freshContinuations.length).toBe(3);
     if (runs.length === 3) {
-      expect(runs.at(-1)).toMatchObject({ agentId: f.agentId });
-      expect(runs.at(-1).contextSnapshot).toMatchObject({ wakeReason: "issue_continuation_needed" });
+      expect(runs.at(-1)).toMatchObject({ agentId: f.agentId, contextSnapshot: { wakeReason: "issue_continuation_needed" } });
     }
+    await hb.drainActiveRunExecutions();
   });
 
   it("keeps the blocked recovery path for a channel task the sweep otherwise leaves waiting for input", async () => {
@@ -231,6 +235,21 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
     const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
     expect(issue.status).toBe("blocked");
+  });
+
+  it("still admits a person's fresh Retry through the task route after setup failed", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { issueId, run } = await createTask(f);
+    expect(await finishQueuedRun(hb, f.companyId, run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    const response = await request(f.app).post(`/api/issues/${issueId}/retry`).send({
+      idempotencyKey: randomUUID(), observedRunId: run.id,
+    });
+    expect(response.status).toBe(202);
+    await expect.poll(() => issueRuns(f.companyId, issueId), { timeout: 10_000 }).toHaveLength(2);
+    const retry = (await issueRuns(f.companyId, issueId)).find(row => row.id !== run.id)!;
+    expect(retry.contextSnapshot?.taskRetryRequestId).toBe(response.body.requestId);
+    expect(await finishQueuedRun(hb, f.companyId, retry.id)).toMatchObject({ status: "succeeded" });
   });
 
   it("still raises the board card when a person's run fails setup before provider work", async () => {
