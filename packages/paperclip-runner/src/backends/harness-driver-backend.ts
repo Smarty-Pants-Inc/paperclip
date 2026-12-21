@@ -160,6 +160,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.process === undefined ? {} : { process: structuredClone(snapshot.process) }),
       ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
       ...(snapshot.transcriptSourceSeq === undefined ? {} : { transcriptSourceSequence: snapshot.transcriptSourceSeq }),
     };
@@ -968,6 +969,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.process === undefined ? {} : { process: structuredClone(snapshot.process) }),
       ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitEnded ? { awaitingProviderTurn: true } : {}),
     };
   }

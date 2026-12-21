@@ -242,6 +242,7 @@ export const validatePrpStructuredRunResult =
 
 export const NativeFinalizationMissingError = runner.NativeFinalizationMissingError;
 export const NativeProviderTerminalFailure = runner.NativeProviderTerminalFailure;
+export const NATIVE_ADOPTED_RUNNER_EXITED_CODE = runner.NATIVE_ADOPTED_RUNNER_EXITED_CODE;
 export const NativeGovernedWaitSettlementPendingError = runner.NativeGovernedWaitSettlementPendingError;
 export const runAttachRecoveryClass = runner.runAttachRecoveryClass;
 export const NativeProviderStateIncompatibleError = runner.NativeProviderStateIncompatibleError;
