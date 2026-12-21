@@ -11,7 +11,10 @@ import {
   issues,
 } from "@paperclipai/db";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { issueRoutes } from "../routes/issues.js";
+import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { buildNativeContinuationPrompt } from "../services/native-runtime/native-continuation.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import {
   describeEmbeddedPostgres,
@@ -134,6 +137,7 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
       agentId: f.agentId,
       scopeKind: "issue",
       issueId: parentId,
+      responsibleUserId: f.userId,
       invocationSource: "automation",
       triggerDetail: "system",
       status: "queued",
@@ -326,9 +330,7 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
         expect(childSnapshot(full!).summaryIds).toEqual(childIds);
         expect(full!.contextSnapshot?.childIssueSummaryTruncated).toBe(false);
       }
-      if (index < childCount - 1) {
-        await patchIssue(f, child, { parentId: null });
-      }
+      await patchIssue(f, child, { parentId: null });
     }
 
     const runs = await ctx.db
@@ -348,14 +350,39 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     expect(snapshot.childIssueIds).toEqual(childIds);
     expect(new Set(snapshot.childIssueIds).size).toBe(childCount);
     expect(snapshot.summaryIds.length).toBeLessThanOrEqual(summaryCap);
-    expect(snapshot.summaryIds).toEqual(childIds.slice(0, summaryCap));
-    expect(snapshot.summaries).toEqual(
-      Array.from({ length: summaryCap }, (_, index) => ({
-        id: childIds[index],
-        summary: `Child ${index + 1} report.`,
-      })),
-    );
-    expect((runs[0]!.contextSnapshot as Record<string, unknown>).childIssueSummaryTruncated).toBe(true);
+    expect(runs[0]!.contextSnapshot?.childIssueSummaryTruncated).toBe(true);
+    const render = async () => {
+      const previousRunId = randomUUID();
+      const issue = { title: "Parent", description: null };
+      const wakePayload = await buildPaperclipWakePayload({
+        db: ctx.db, companyId: f.companyId, agentId: f.agentId, runId: parent.runId,
+        contextSnapshot: runs[0]!.contextSnapshot!,
+        executionContinuationPromise: Promise.resolve({ version: 1, objective: issue.title, messages: [],
+          resumeDelta: { baseRunId: previousRunId, messages: [] } }),
+      });
+      const compact = buildNativeContinuationPrompt({ wakePayload, issue, previousIssue: issue, previousRunId });
+      expect(compact).not.toBeNull();
+      return [renderPaperclipWakePrompt(wakePayload), compact!];
+    };
+    for (const prompt of await render()) {
+      expect.soft(prompt).toContain("Child 21 report.");
+      expect.soft(prompt).toContain(childIds[19]);
+      expect.soft(prompt).not.toContain("Child 20 report.");
+      expect(prompt.match(/Child \d+ report\./g)).toHaveLength(summaryCap);
+    }
+    expect.soft(snapshot.summaryIds).toEqual([...childIds.slice(0, summaryCap - 1), childIds[20]]);
+    // A moved task can become private before the waiting parent starts. Check
+    // the current reader for both a withheld ID and a retained report.
+    for (const id of childIds.slice(-2)) {
+      await ctx.db.update(issues).set({ visibility: "private", privacyRootIssueId: id,
+        assigneeAgentId: null, responsibleUserId: null, createdByUserId: null })
+        .where(and(eq(issues.companyId, f.companyId), eq(issues.id, id)));
+    }
+    for (const prompt of await render()) {
+      for (const id of childIds.slice(-2)) expect.soft(prompt).not.toContain(id);
+      expect.soft(prompt).not.toMatch(/CAP-2[12]|Child 2[01]\b/);
+      expect(prompt).toContain("Child 19 report.");
+    }
   }, 120_000);
 
   it("control: one child completing alone keeps its single id and summary", async () => {
