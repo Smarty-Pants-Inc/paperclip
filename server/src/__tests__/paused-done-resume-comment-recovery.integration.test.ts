@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   agentWakeupRequests,
@@ -163,6 +163,68 @@ describe.skipIf(!support.supported)("a resumed done task of a paused agent", () 
     expect(actions, "no recovery hold or card exists for a intentionally paused agent's task").toEqual([]);
     const comments = await db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
     expect(comments.map((comment) => comment.body)).toEqual(["Resume this task."]);
+  }, 60_000);
+
+  it("post-write comment revalidation never cancels a hold written after its snapshot", async () => {
+    const { companyId, userId } = await seedCompany();
+    const managerId = await seedAgent(companyId, {
+      status: "terminated", lifecycleState: "terminated", name: "Terminated manager",
+    });
+    const agentId = await seedAgent(companyId, { status: "idle", reportsTo: managerId });
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Reopened stranded task",
+      status: "done",
+      assigneeAgentId: agentId,
+      responsibleUserId: userId,
+      issueNumber: 1,
+    });
+
+    const gateKey = 913780 + Math.floor(Math.random() * 1000);
+    await db.execute(sql.raw(`create or replace function paused_resume_comment_gate() returns trigger language plpgsql as $$ begin
+      if new.entity_id = '${issueId}' and new.action = 'issue.updated' and new.details->>'reopened' = 'true' then
+        perform pg_advisory_xact_lock(${gateKey});
+      end if; return new; end $$`));
+    await db.execute(sql.raw(`create trigger paused_resume_comment_gate before insert on activity_log for each row execute function paused_resume_comment_gate()`));
+    const reserved = await db.$client.reserve();
+    let gateHeld = true;
+    await reserved`select pg_advisory_lock(${gateKey})`;
+    try {
+      const responsePromise = postResumeComment(issueId).then((response) => response);
+      await expect.poll(async () => {
+        const waiting = await db.execute(sql`select 1 from pg_locks where locktype = 'advisory' and objid = ${gateKey} and not granted`);
+        return waiting.length;
+      }, { timeout: 10_000 }).toBeGreaterThan(0);
+
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+      const [afterSweep] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(afterSweep?.status).toBe("blocked");
+      const holdsAfterSweep = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+      expect(holdsAfterSweep).toHaveLength(1);
+      expect(holdsAfterSweep[0]).toMatchObject({ status: "active", ownerType: "board" });
+
+      await reserved`select pg_advisory_unlock(${gateKey})`;
+      gateHeld = false;
+      const response = await responsePromise;
+      expect(response.status, JSON.stringify(response.body)).toBe(201);
+      await heartbeat.drainActiveRunExecutions();
+
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(issue?.status).toBe("blocked");
+      const activeHolds = await db.select().from(issueRecoveryActions).where(and(
+        eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId),
+        sql`${issueRecoveryActions.status} in ('active', 'escalated')`));
+      expect(activeHolds, "the block keeps the hold written after the route snapshot").toHaveLength(1);
+    } finally {
+      if (gateHeld) await reserved`select pg_advisory_unlock(${gateKey})`.catch(() => {});
+      reserved.release();
+      await db.execute(sql.raw(`drop trigger if exists paused_resume_comment_gate on activity_log`)).catch(() => {});
+      await db.execute(sql.raw(`drop function if exists paused_resume_comment_gate()`)).catch(() => {});
+    }
   }, 60_000);
 
   it("control: a non-paused agent's reopened done task behaves as today", async () => {
