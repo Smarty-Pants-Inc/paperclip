@@ -184,6 +184,7 @@ import { logger } from "../../middleware/logger.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
+import { runActivityTouch } from "../run-activity-clock.js";
 import {
   DEFERRED_WAKE_CONTEXT_KEY,
   queuedCommentIdsFromWakePayload,
@@ -6052,7 +6053,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
             await tx
               .update(heartbeatRuns)
-              .set({ nextEventSeq: eventSeq + 1, updatedAt: now })
+              // Fork: updated_at goes through runActivityTouch, so a running native run's cancel stays a HOT update (legacy runs keep the per-write rule).
+              .set({ nextEventSeq: eventSeq + 1, updatedAt: runActivityTouch(now) })
               .where(eq(heartbeatRuns.id, cancelled.id));
 
             cancelledRunsToEmit.push(cancelled);

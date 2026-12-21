@@ -138,7 +138,8 @@ async function reserveRunEventSeq(
     .set({
       ...runUpdate,
       nextEventSeq: sql`${heartbeatRuns.nextEventSeq} + 1`,
-      updatedAt: new Date(),
+      // Fork: updated_at goes through runActivityTouch, so a running native run's append stays a HOT update (legacy runs keep the per-write rule).
+      updatedAt: runActivityTouch(new Date()),
     })
     .where(eq(heartbeatRuns.id, runId))
     .returning({ nextEventSeq: heartbeatRuns.nextEventSeq });
