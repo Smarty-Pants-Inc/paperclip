@@ -2,7 +2,7 @@ import { providerInputRedactor } from "../provider-input-redaction.js";
 import { createHash } from "node:crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, heartbeatRunEvents, heartbeatRuns, issueAttachments, issueComments, issues } from "@paperclipai/db";
 import type { SourceTrustMetadata } from "@paperclipai/shared";
 
 import { isConversationReset } from "../agent-conversations.js";
@@ -115,10 +115,18 @@ export class ParkedOpeningNotSealedError extends Error {
 
 /** A quota retry belongs to the people whose input it holds, even if fallback
  * is disabled after parking. Check the same saved input at admission and at
- * the first-turn seal: the responsible user need not be the questioner. */
+ * the first-turn seal: the responsible user need not be the questioner.
+ * A run of a Google Antigravity agent with the quota fallback set may become
+ * that retry before its first turn, so its input is kept to one person from
+ * the first wake on. */
 export function quotaInputHasOtherAuthor(companyId: string, issueId: string, user: string | typeof heartbeatRuns.responsibleUserId) {
   const context = heartbeatRuns.contextSnapshot;
-  return sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb then
+  return sql<boolean>`case when ${heartbeatRuns.resultJson}->'quotaInputHeld' = 'true'::jsonb or exists (
+      select 1 from ${agents} where ${agents.id} = ${heartbeatRuns.agentId} and ${agents.companyId} = ${heartbeatRuns.companyId}
+      and ${agents.adapterType} = 'paperclip_runner' and ${agents.adapterConfig}->>'provider' = 'acpx'
+      and ${agents.adapterConfig}->>'acpxAgent' = 'antigravity'
+      and coalesce(${agents.runtimeConfig}->'quotaFallbackAgentId', 'null'::jsonb) <> 'null'::jsonb
+    ) then
     coalesce(${context}->>'annotationReactionUserId' <> ${user}, false) or exists (
       select 1 from ${issueComments} where ${issueComments.companyId} = ${companyId}
       and ${issueComments.issueId} = ${issueId} and ${issueComments.authorType} = 'user'

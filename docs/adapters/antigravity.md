@@ -86,6 +86,8 @@ Paperclip checks the agent when you save and again before reassignment. If Gemin
 
 Omit the field or set it to `null` to skip the pre-dispatch usage probe and keep the normal quota hold. If the configured agent is no longer eligible, a task comment explains why the task is waiting. Chats, disabled quota windows, `/swarm` limits, and temporary rate limits do not trigger reassignment. If a person's message or annotation question is still awaiting delivery, or a Retry is pending, Paperclip keeps that request with the original agent.
 
+While the field is set, each turn takes input from one person. If two or more people comment before a turn starts, each other person's comment waits and goes to the agent in its own turn, including when one of them presses **Retry**. Comments from one person still go together. If a run stops before any provider work, an automatic recovery of that run, or the same person's **Retry**, carries that person's undelivered input. Delivery is not guaranteed in every case. If another person's waiting comment starts the next run instead, the stopped person's input is not carried into it and can be left without a turn. This is a known gap with a follow-up. Reply to the task to send it again.
+
 If Google reports no reset time and the task cannot transfer, Paperclip rechecks the quota once. If the account is still empty, the original agent keeps the task and its pending input without another automatic retry. Use **Retry** or reply to the task to recheck. Changing the account also triggers a recheck.
 
 ### Model IDs and thinking levels
