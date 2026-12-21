@@ -326,10 +326,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   // The previous writer hashed the full catalog but already omitted Pi turn
   // settings. Keep that exact input and its skill/connection replays above.
   // Only the current writer and its replays can omit the catalog.
-  const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
   if (storedFingerprintDiffers && primary !== sessionConfigMetadataInput) {
-    compatibleCandidateInputs.push(sessionConfigMetadataInput, ...compatibleInputs.map(currentRouting));
+    compatibleInputs.push(sessionConfigMetadataInput, ...compatibleInputs.map(currentRouting));
   }
+  const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
     compatibleCandidateInputs.map(candidate => buildEffectiveRunSessionConfigMetadata(candidate)),
   );
