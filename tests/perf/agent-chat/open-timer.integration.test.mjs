@@ -22,7 +22,12 @@ const live = `/api/companies/${fixture.company.id}/events/ws`;
 const plan = `/api/issues/${fixture.issue.id}/documents/plan`;
 const entry = "/assets/index-shared.js";
 const preload = '<link rel="preload" href="/italic.woff2" as="font" crossorigin />\n';
+const italicFont = readFileSync(new URL("../../../ui/public/fonts/InterVariable-Italic.woff2", import.meta.url));
 const html = `<!doctype html><html><head>
+<style>
+  @font-face { font-family: Timer; font-style: italic; src: url(/italic.woff2); }
+  em { font-family: Timer; }
+</style>
 <!-- PAPERCLIP_OPEN_GRAPH_START --><!-- PAPERCLIP_OPEN_GRAPH_END -->
 <!-- PAPERCLIP_RUNTIME_BRANDING_START --><!-- PAPERCLIP_RUNTIME_BRANDING_END -->
 <!-- PAPERCLIP_FAVICON_START --><!-- PAPERCLIP_FAVICON_END -->
@@ -33,11 +38,24 @@ const script = `
 const { mode, rows } = await (await fetch('/history')).json();
 fetch('${plan}');
 if (mode === 'errors') { fetch('/unavailable'); fetch('/broken').catch(() => {}); }
+// One open waits for a real extra network round trip before the edit, separating the paired deltas.
+if (mode === 'font-first') await document.fonts.load('italic 16px Timer');
 if (mode === 'rejected') new WebSocket('/other');
 const socket = new WebSocket('${live}?view=fixture');
 if (mode === 'closed') await new Promise(resolve => socket.onclose = resolve);
-for (const { body } of mode === 'errors' ? rows.slice(0, 1) : rows) {
-  const row = document.createElement('p'); row.textContent = body; document.body.append(row);
+// History arrives newest first. Render the older message above the new one.
+for (const [i, { body }] of (mode === 'errors' ? rows.slice(0, 1) : rows).entries()) {
+  const row = document.createElement('p');
+  const [start, run, end] = body.split('*');
+  row.textContent = start;
+  if (mode === 'older-italic' && i === 0) {
+    row.textContent = body.replaceAll('*', ''); // New message lost its emphasis.
+  } else if (run || mode === 'older-italic') {
+    const em = document.createElement('em');
+    em.textContent = run ?? 'green, drawn in italic'; // Older history can have italics even in plain mode.
+    row.append(em, end ?? '');
+  }
+  document.body.prepend(row);
 }
 const wrapper = document.createElement('div');
 const field = document.createElement(mode === 'rich' ? 'div' : 'textarea');
@@ -100,6 +118,8 @@ test("open timer CLI", async t => {
         .replace("<!-- PAPERCLIP_FAVICON_END", '<link rel="icon" href="/favicon.ico" /><!-- PAPERCLIP_FAVICON_END'));
     } else if (req.url === entry) {
       res.setHeader("Content-Type", "text/javascript"); res.end(script);
+    } else if (req.url === "/italic.woff2") {
+      res.setHeader("Content-Type", "font/woff2"); res.end(italicFont);
     } else if (req.url === "/history") {
       const rows = await sql`select body from issue_comments order by id desc limit 2`;
       res.end(JSON.stringify({ mode, rows }));
@@ -118,12 +138,13 @@ test("open timer CLI", async t => {
   cleanup.push(() => { for (const ws of sockets.clients) ws.terminate(); sockets.close(); server.close(); });
 
   const base = `base=${join(dir, "base")}`;
-  async function run(modes, variants = base) {
+  async function run(modes, variants = base, options = {}) {
     await sql`truncate issue_comments restart identity`;
     cases = modes;
     const settings = { ORIGIN: origin, DATABASE_URL: url, CHAT_PATH: "/chat", FIXTURE: join(dir, "fixture.json"),
       COOKIE_JAR: join(dir, "empty.jar"), UI_DIST_LINK: link, VARIANTS: variants, KINDS: "afterbuild",
-      ROUNDS: modes.length / variants.split(",").length, CHROME: process.env.PAPERCLIP_OPEN_TIMER_CHROME ?? "google-chrome" };
+      ROUNDS: modes.length / variants.split(",").length, CHROME: process.env.PAPERCLIP_OPEN_TIMER_CHROME ?? "google-chrome",
+      ...options };
     const env = { PATH: process.env.PATH, HOME: dir, TMPDIR: dir };
     for (const [name, value] of Object.entries(settings)) env[`PAPERCLIP_OPEN_TIMER_${name}`] = String(value);
     const proc = spawn(process.execPath, [cli], { env, timeout: 480_000 });
@@ -136,7 +157,8 @@ test("open timer CLI", async t => {
     const samples = lines(stdout), summaries = lines(stderr);
     const summary = summaries.pop();
     t.diagnostic(JSON.stringify({ modes, code, summary, pairs: summaries, opens: samples.map((s, i) =>
-      ({ mode: modes[i], variant: s.variant, ready: s.ready, artifactOk: s.artifactOk, valid: s.valid, invalidReasons: s.invalidReasons })) }));
+      ({ mode: modes[i], variant: s.variant, ready: s.ready, artifactOk: s.artifactOk, valid: s.valid,
+        invalidReasons: s.invalidReasons, italic: s.italic, italicPlatform: s.italicPlatform, italicMissing: s.italicMissing })) }));
     return { samples, code, summary, pairs: summaries, stderr };
   }
 
@@ -184,6 +206,29 @@ test("open timer CLI", async t => {
     assert.equal(pairs[0].pairs, 1);
     assert.deepEqual(pairs[0].readyDeltaMs, [samples[1].ready - samples[0].ready]);
   });
+
+  await t.test("even pairs use the midpoint of the two middle Ready differences", async () => {
+    const { code, samples, pairs, stderr } = await run(["control", "font-first", "control", "rich"], both, { LATENCY_MS: 250 });
+    assert.equal(code, 0, stderr);
+    const [base1, head1, head2, base2] = samples; // Order rotates in round two.
+    const first = head1.ready - base1.ready, second = head2.ready - base2.ready;
+    assert.notEqual(first, second);
+    assert.equal(pairs[0].pairs, 2);
+    assert.deepEqual(pairs[0].readyDeltaMs, [first, second]);
+    assert.equal(pairs[0].medianMs, (first + second) / 2);
+    assert.match(head1.italicPlatform, /InterVariableItalic\(web\)/);
+    assert.equal(head1.italicMissing, false);
+  });
+
+  for (const italic of [true, false]) {
+    await t.test(`a plain new message cannot borrow an older italic face (italic=${italic})`, async () => {
+      const { samples, code, stderr } = await run(["older-italic"], base, { ITALIC: Number(italic) });
+      assert.equal(code, 0, stderr);
+      assert.equal(samples[0].italic, italic);
+      assert.equal(samples[0].italicPlatform, null);
+      assert.equal(samples[0].italicMissing, italic);
+    });
+  }
 
   await t.test("the wrong HTML with the right entry excludes only its pair", async () => {
     const { code, samples, pairs, summary, stderr } = await run(["control", "control", "stale", "control"], both);
