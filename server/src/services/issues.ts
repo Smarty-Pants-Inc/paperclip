@@ -9532,8 +9532,9 @@ export function issueService(db: Db) {
     child: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier">,
     dbOrTx: any = db,
     refusal?: { episode: string; band: number; attempt: number },
+    recipientId = child.parentId,
   ) {
-    if (!child.parentId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
+    if (!recipientId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
     const episode = refusal ? `refusal:${refusal.episode}:${refusal.band}:${refusal.attempt}` : child.status;
     const relayKey = `issue-stop-relay:${child.id}:${episode}`;
@@ -9553,7 +9554,7 @@ export function issueService(db: Db) {
       .where(
         and(
           eq(issueComments.companyId, child.companyId),
-          eq(issueComments.issueId, child.parentId),
+          eq(issueComments.issueId, recipientId),
           eq(issueComments.authorType, "system"),
           // Older stop comments predate the stored key.
           or(eq(issueComments.clientRequestId, relayKey), refusal ? undefined : eq(issueComments.body, body)),
@@ -9573,7 +9574,7 @@ export function issueService(db: Db) {
       .from(issues)
       .where(
         and(
-          eq(issues.id, child.parentId),
+          eq(issues.id, recipientId),
           eq(issues.companyId, child.companyId),
         ),
       )

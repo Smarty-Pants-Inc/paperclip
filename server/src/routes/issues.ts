@@ -17853,11 +17853,10 @@ export function issueRoutes(
         plannedParentId === undefined
           ? existing.parentId
           : (plannedParentId as string | null);
+      const stopTransition = existing.status !== updateFields.status &&
+        (updateFields.status === "blocked" || updateFields.status === "cancelled");
       const shouldRelayStop =
-        Boolean(nextParentId) &&
-        existing.status !== updateFields.status &&
-        (updateFields.status === "blocked" ||
-          updateFields.status === "cancelled") &&
+        Boolean(nextParentId) && stopTransition &&
         (await directParentReportDisabledForIssue({
           companyId: existing.companyId,
           projectId:
@@ -18135,7 +18134,7 @@ export function issueRoutes(
         endPiHeldTurn ||
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
-        shouldRelayStop ||
+        stopTransition ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
@@ -18217,6 +18216,11 @@ export function issueRoutes(
                 updated,
                 tx,
               );
+            }
+            // The locked change receipt, not the preflight, proves a stop.
+            if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
+              const { relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
+              await relayDependentStops(tx as unknown as Db, updated);
             }
 
             await persistTransitionActivity(tx, updated);
