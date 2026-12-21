@@ -1,20 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { cp, mkdir, readFile } from "node:fs/promises";
+import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { PassThrough } from "node:stream";
 import { eq } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
-import {
-  createRequest, definePlugin, isJsonRpcResponse, isJsonRpcSuccessResponse, JsonRpcCallError,
-  parseMessage, serializeMessage, startWorkerRpcHost,
-  type PluginEnvironmentSyncResult, type PluginSyncOperation,
-} from "@paperclipai/plugin-sdk";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import {
   environmentLeases, environments, heartbeatRuns, issueRecoveryActions, plugins,
 } from "@paperclipai/db";
-import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { createPluginWorkerManager, type PluginWorkerManager } from "./plugin-worker-manager.js";
 import { environmentRuntimeService } from "./environment-runtime.js";
 import { environmentService } from "./environments.js";
 import { heartbeatService } from "./heartbeat.js";
@@ -28,26 +23,7 @@ import type { AdapterSandboxExecutionTarget } from "@paperclipai/adapter-utils/e
 import { useWorkspaceRecoveryFixture, db, run, seed, action } from "./__tests__/workspace-recovery-fixture.js";
 
 const targets = new Map<string, AdapterSandboxExecutionTarget>();
-const activeHarnesses: Array<() => void> = [];
-
-function runProviderCommand(command: string, args: string[], options: { cwd?: string; env?: Record<string, string>; timeoutMs?: number; stdin?: string }) {
-  return new Promise<{ exitCode: number | null; signal: string | null; timedOut: boolean; stdout: string; stderr: string }>(resolve => {
-    const child = execFile(command, args, {
-      cwd: options.cwd ?? "/",
-      env: { ...process.env, ...options.env },
-      timeout: options.timeoutMs ?? 30_000,
-      maxBuffer: 16 * 1024 * 1024,
-    }, (error, stdout, stderr) => resolve({
-      exitCode: error ? (typeof error.code === "number" ? error.code : 1) : 0,
-      signal: error?.signal ?? null,
-      timedOut: error?.killed ?? false,
-      stdout,
-      stderr,
-    }));
-    child.stdin?.on("error", () => {});
-    child.stdin?.end(options.stdin ?? "");
-  });
-}
+const activeHarnesses: Array<() => Promise<void>> = [];
 
 function fakeProviderManifest(pluginKey: string): PaperclipPluginManifestV1 {
   return {
@@ -59,7 +35,7 @@ function fakeProviderManifest(pluginKey: string): PaperclipPluginManifestV1 {
     author: "Paperclip",
     categories: ["automation"],
     capabilities: ["environment.drivers.register"],
-    entrypoints: { worker: "dist/worker.js" },
+    entrypoints: { worker: "stopped-box-copyback-provider.fork.mjs" },
     environmentDrivers: [{
       driverKey: "fake-plugin",
       kind: "sandbox_provider",
@@ -85,60 +61,40 @@ function insertFakeProviderPlugin(pluginId: string, pluginKey: string, manifest:
   } as never);
 }
 
-/** Real SDK JSON-RPC dispatch for a test provider plugin. */
-function sdkWorkerHarness(plugin: ReturnType<typeof definePlugin>, manifest: PaperclipPluginManifestV1) {
-  const stdin = new PassThrough(), stdout = new PassThrough();
-  const host = startWorkerRpcHost({ plugin, stdin, stdout });
-  const pending = new Map<number, { resolve: (value: any) => void; reject: (error: Error) => void }>();
-  let nextId = 0, buffer = "";
-  stdout.on("data", chunk => {
-    buffer += String(chunk);
-    let end: number;
-    while ((end = buffer.indexOf("\n")) >= 0) {
-      const message = parseMessage(buffer.slice(0, end));
-      buffer = buffer.slice(end + 1);
-      if (!isJsonRpcResponse(message)) continue;
-      const waiter = pending.get(Number(message.id));
-      pending.delete(Number(message.id));
-      if (isJsonRpcSuccessResponse(message)) waiter?.resolve(message.result);
-      else waiter?.reject(new JsonRpcCallError(message.error));
-    }
-  });
-  const call = (method: string, params: unknown) => new Promise<any>((resolve, reject) => {
-    const id = ++nextId;
-    pending.set(id, { resolve, reject });
-    stdin.write(serializeMessage(createRequest(method as never, params as never, id)));
-  });
-  return {
-    call,
-    initialize: async () => await call("initialize", {
-      manifest, config: {}, instanceInfo: { instanceId: "fixture", hostVersion: "1.0.0" }, apiVersion: 1,
-    }) as { supportedMethods: string[] },
-    stop: () => { host.stop(); stdin.destroy(); stdout.destroy(); },
-  };
+type BoxState = {
+  state: "active" | "stopped" | "destroyed" | "unknown";
+  resumeCalls: number;
+  stopCalls: number;
+  releaseCalls: number;
+  acquireCalls: number;
+};
+
+function defaultBoxState(): BoxState {
+  return { state: "stopped", resumeCalls: 0, stopCalls: 0, releaseCalls: 0, acquireCalls: 0 };
 }
 
-async function runSyncOperations(operations: PluginSyncOperation[]): Promise<PluginEnvironmentSyncResult> {
-  for (const operation of operations) {
-    for (const file of operation.files) {
-      await mkdir(path.dirname(file.targetPath), { recursive: true });
-      await cp(file.sourcePath, file.targetPath, { recursive: true, dereference: false, force: true });
+function boxControl(stateDir: string) {
+  const statePath = path.join(stateDir, "state.json");
+  const controlPath = path.join(stateDir, "control.json");
+  const readState = (): BoxState => {
+    try {
+      return { ...defaultBoxState(), ...JSON.parse(readFileSync(statePath, "utf8")) as Partial<BoxState> };
+    } catch {
+      return defaultBoxState();
     }
-    for (const postUpload of operation.postUploadCommands ?? []) {
-      const result = await runProviderCommand("/bin/sh", ["-c", postUpload.command], {
-        cwd: postUpload.cwd,
-        timeoutMs: postUpload.timeoutMs,
-      });
-      if (result.timedOut || result.exitCode !== 0) {
-        throw new Error(`fake provider post-upload command failed: ${result.stderr}`);
-      }
-    }
-  }
-  return { operations: operations.map(operation => ({
-    operationId: operation.operationId,
-    filesTransferred: operation.files.length,
-    bytesTransferred: 0,
-  })) };
+  };
+  const writeState = (state: BoxState) => writeFileSync(statePath, JSON.stringify(state));
+  return {
+    get state() { return readState().state; },
+    set state(value: BoxState["state"]) { writeState({ ...readState(), state: value }); },
+    get resumeCalls() { return readState().resumeCalls; },
+    get stopCalls() { return readState().stopCalls; },
+    get rejectStops() {
+      try { return (JSON.parse(readFileSync(controlPath, "utf8")) as { rejectStops?: boolean }).rejectStops === true; }
+      catch { return false; }
+    },
+    set rejectStops(value: boolean) { writeFileSync(controlPath, JSON.stringify({ rejectStops: value })); },
+  };
 }
 
 async function fakeProviderBoundary() {
@@ -146,67 +102,23 @@ async function fakeProviderBoundary() {
   const pluginKey = `paperclip.fake-stopped-box-provider.${pluginId}`;
   const manifest = fakeProviderManifest(pluginKey);
   await insertFakeProviderPlugin(pluginId, pluginKey, manifest);
-  const box = {
-    state: "stopped" as "active" | "stopped" | "destroyed" | "unknown",
-    resumeCalls: 0,
-    stopCalls: 0,
-    releaseCalls: 0,
-    acquireCalls: 0,
-    rejectStops: false,
-  };
-  const plugin = definePlugin({
-    async setup() {},
-    async onEnvironmentResumeLease(params) {
-      box.resumeCalls += 1;
-      box.state = "active";
-      return { providerLeaseId: params.providerLeaseId, metadata: params.leaseMetadata ?? {} };
-    },
-    async onEnvironmentStopLease(params) {
-      box.stopCalls += 1;
-      if (box.rejectStops) throw new Error("provider stop unavailable");
-      if (!params.providerLeaseId) throw new Error("provider stop requires the exact allocation");
-      box.state = "stopped";
-      return { providerLeaseId: params.providerLeaseId, state: "stopped" };
-    },
-    async onEnvironmentReleaseLease(params) {
-      box.releaseCalls += 1;
-      if (!params.providerLeaseId) return;
-      box.state = "stopped";
-      return { providerLeaseId: params.providerLeaseId, state: "stopped" };
-    },
-    async onEnvironmentDestroyLease(params) {
-      if (!params.providerLeaseId) return;
-      box.state = "destroyed";
-      return { providerLeaseId: params.providerLeaseId, state: "destroyed" };
-    },
-    async onEnvironmentInspectLease(params) {
-      return { providerLeaseId: params.providerLeaseId, state: box.state };
-    },
-    async onEnvironmentAcquireLease(params) {
-      box.acquireCalls += 1;
-      box.state = "active";
-      return { providerLeaseId: randomUUID(), metadata: { ...params.config, remoteCwd: "/workspace" } };
-    },
-    async onEnvironmentExecute(params) {
-      return await runProviderCommand(params.command, params.args ?? [], {
-        cwd: params.cwd ?? "/",
-        env: params.env ?? {},
-        timeoutMs: params.timeoutMs,
-        stdin: params.stdin,
-      });
-    },
-    async onEnvironmentSyncIn(params) { return await runSyncOperations(params.operations); },
-    async onEnvironmentSyncOut(params) { return await runSyncOperations(params.operations); },
+  const stateDir = await mkdtemp(path.join(tmpdir(), "stopped-box-provider-"));
+  const manager = createPluginWorkerManager();
+  await manager.startWorker(pluginId, {
+    entrypointPath: path.join(import.meta.dirname, "..", "__tests__", "fixtures", "stopped-box-copyback-provider.fork.mjs"),
+    manifest,
+    config: {},
+    execArgv: ["--import", import.meta.resolve("tsx")],
+    instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
+    apiVersion: 1,
+    hostHandlers: {},
+    env: { STOPPED_BOX_PROVIDER_STATE_DIR: stateDir },
   });
-  const harness = sdkWorkerHarness(plugin, manifest);
-  const { supportedMethods } = await harness.initialize();
-  activeHarnesses.push(harness.stop);
-  const worker = {
-    isRunning: (id: string) => id === pluginId,
-    getWorker: (id: string) => id === pluginId ? { pluginId, status: "running", supportedMethods } : undefined,
-    call: (_pluginId: string, method: string, params: unknown) => harness.call(method, params),
-  } as unknown as PluginWorkerManager;
-  return { pluginId, pluginKey, box, worker };
+  activeHarnesses.push(async () => {
+    await manager.stopAll();
+    await rm(stateDir, { recursive: true, force: true });
+  });
+  return { pluginId, pluginKey, box: boxControl(stateDir), manager };
 }
 
 async function bindFixtureToPlugin(
@@ -259,10 +171,10 @@ function waitForBootRecoveryWork() {
 }
 
 async function bootController(
-  provider: { worker: PluginWorkerManager },
+  provider: { manager: PluginWorkerManager },
   runtime: ReturnType<typeof environmentRuntimeService>,
 ) {
-  const service = heartbeatService(db, { environmentRuntime: runtime, pluginWorkerManager: provider.worker });
+  const service = heartbeatService(db, { environmentRuntime: runtime, pluginWorkerManager: provider.manager });
   await service.recoverNativeRunsAfterRestart(new Date());
   await waitForBootRecoveryWork();
 }
@@ -271,14 +183,14 @@ async function preparedCopyBack() {
   const f = await seed("native", true, "keep_running");
   const provider = await fakeProviderBoundary();
   await bindFixtureToPlugin(f, provider);
-  const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.worker });
+  const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.manager });
   await adoptSystemRecovery(db, { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: f.actionId });
   return { ...f, provider, runtime };
 }
 
 describe("a stopped worker box after its run finished", () => {
   useWorkspaceRecoveryFixture(targets);
-  afterEach(() => { for (const stop of activeHarnesses.splice(0)) stop(); });
+  afterEach(async () => { for (const stop of activeHarnesses.splice(0)) await stop(); });
 
   it("control: the designed copy-back reopens the stopped box once and ends stopped", async () => {
     const f = await preparedCopyBack();
@@ -337,7 +249,7 @@ describe("a stopped worker box after its run finished", () => {
     f.provider.box.rejectStops = false;
     const service = heartbeatService(db, {
       environmentRuntime: f.runtime,
-      pluginWorkerManager: f.provider.worker,
+      pluginWorkerManager: f.provider.manager,
     });
     await service.sweepPendingCleanupLeases({ backoffMs: 0 });
 
@@ -383,7 +295,7 @@ describe("a stopped worker box after its run finished", () => {
     const f = await seed("native", true, "keep_running");
     const provider = await fakeProviderBoundary();
     const environment = await bindFixtureToPlugin(f, provider);
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.worker });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.manager });
     await db.update(heartbeatRuns).set({ status: "running", finishedAt: null, errorCode: null }).where(eq(heartbeatRuns.id, f.runId));
     await db.update(environmentLeases).set({ status: "active", releasedAt: null, cleanupStatus: null }).where(eq(environmentLeases.id, f.lease.id));
     const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, f.lease.id));
@@ -399,7 +311,7 @@ describe("a stopped worker box after its run finished", () => {
     const provider = await fakeProviderBoundary();
     provider.box.state = "active";
     await bindFixtureToPlugin(f, provider);
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.worker });
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: provider.manager });
     await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
     await db.update(environmentLeases).set({ status: "retained", leasePolicy: "reuse_by_environment", releasedAt: null }).where(eq(environmentLeases.id, f.lease.id));
     await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.id, f.actionId));
