@@ -1,3 +1,4 @@
+import { assertAgentHoldsAddedEnvSecretRefs } from "./agent-held-secrets.js";
 import { persistRoutineRevision } from "./routine-revision-writes.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -2561,6 +2562,10 @@ export function routineService(
             strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
             fieldPath: "env",
           });
+      // Fork: an agent binds into a routine's env only a secret its own agent holds (agent-held-secrets.ts).
+      if (actor.agentId) {
+        await assertAgentHoldsAddedEnvSecretRefs(db, actor.agentId, { companyId, nextEnv: env, previousEnv: null, target: "routine" });
+      }
       const variables = syncRoutineVariablesWithTemplate(
         [input.title, input.description],
         sanitizeRoutineVariableInputs(input.variables),
@@ -2659,6 +2664,11 @@ export function routineService(
               strictMode: process.env.PAPERCLIP_SECRETS_STRICT_MODE === "true",
               fieldPath: "env",
             });
+      if (actor.agentId && nextEnv) {
+        await assertAgentHoldsAddedEnvSecretRefs(db, actor.agentId, {
+          companyId: existing.companyId, nextEnv, previousEnv: existing.env, target: "routine",
+        });
+      }
       const requestedStatus = patch.status ?? existing.status;
       if (patch.status === "active") {
         assertRoutineCanEnable(patch.status, nextAssigneeAgentId);
@@ -3175,6 +3185,11 @@ export function routineService(
           });
         }
         await options.assertMayRestoreAssignee?.(routineSnapshot.assigneeAgentId ?? null, txDb);
+        if (actor.agentId) {
+          await assertAgentHoldsAddedEnvSecretRefs(txDb, actor.agentId, {
+            companyId: locked.companyId, nextEnv: routineSnapshot.env, previousEnv: locked.env, target: "routine",
+          });
+        }
 
         const currentTriggers = await txDb
           .select({ id: routineTriggers.id, signingMode: routineTriggers.signingMode })
