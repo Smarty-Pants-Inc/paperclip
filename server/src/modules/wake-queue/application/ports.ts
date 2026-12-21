@@ -121,7 +121,14 @@ export type PromoteDeferredWakeInput = {
  */
 export interface WakeQueueTransaction {
   findInvokableAgent(input: { companyId: string; agentId: string }): Promise<InvokableAgentSnapshot | null>;
-  findNextDeferredWake(input: { companyId: string; issueId: string; excludedWakeIds?: string[] }): Promise<DeferredWakeCandidate | null>;
+  // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+  findNextDeferredWake(input: {
+    companyId: string;
+    issueId: string;
+    excludedWakeIds?: string[];
+    /** Start of the finishing person-comment run; its older system follow-up dispatches first. */
+    finishingPersonRunStartedAt?: Date | null;
+  }): Promise<DeferredWakeCandidate | null>;
   getQueuedCommentLiveness(input: {
     companyId: string;
     issueId: string;
@@ -437,6 +444,12 @@ export interface WakeAdmissionReader {
       /** Matches only deferred wakes for this chat conversation or for no conversation. */
       chatConversationId?: string | null;
       durableActor?: { type: string | null; id: string | null };
+      // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+      /**
+       * True for a person's plain comment: skip an unstarted system
+       * follow-up so the comment keeps its own wake.
+       */
+      personComment?: true;
     },
   ): Promise<ExistingDeferredWake | null>;
 }

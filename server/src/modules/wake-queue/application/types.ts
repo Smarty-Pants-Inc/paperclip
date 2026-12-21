@@ -19,6 +19,10 @@ export type RunSnapshot = {
   responsibleUserId: string | null;
   /** The run's own context snapshot, kept as plain JSON so ports carry no drizzle types. */
   contextSnapshot: Record<string, unknown>;
+  // Fork: person-comment wakes dispatch ahead of deferred system follow-ups.
+  /** Wall-clock start of the finishing run, when it started. */
+  startedAt?: Date | null;
+  createdAt?: Date | null;
   /** `resultJson.configurationIncomplete`, already parsed; non-null only on a configuration-incomplete failed run. */
   configurationIncompletePayload: Record<string, unknown> | null;
   /** The host schedules failed conversation turns with its durable retry budget. */
