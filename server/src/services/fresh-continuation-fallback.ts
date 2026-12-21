@@ -1,7 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  agentTaskSessions, agentWakeupRequests, agents, approvals, chatConversations, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -44,7 +44,8 @@ import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWrit
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
+import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
+import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -223,6 +224,56 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
     status: heartbeatRuns.status }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
   return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
+}
+
+// Fork: withdraw only a restart's own fresh-session request. A new workspace
+// does not invalidate the conversation. The usual identity, credential, config,
+// workspace and provider checks still decide whether this checkpoint opens.
+async function restartCanKeepSession(tx: Pick<Db, "select">, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const issueId = run.nativeIssueId ?? run.issueId;
+  if (!issueId || run.runtimeMode !== "native" || !UNFINISHED_STATUSES.includes(run.status)
+    || !RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode)
+    || SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? "") || run.resultJson?.nativeExactResumeRefusal !== undefined
+    || currentRunFailureText(run)?.trim() === "native_controller_recovery_missing_evidence:retained_sandbox_binding") return false;
+
+  // An empty queue doesn't imply an empty opening: a system wake can owe
+  // the interrupted turn's messages. Leave their entire policy to stock.
+  const context = object(run.contextSnapshot);
+  const sealed = object(context.firstTurnQueuedInput).commentIds;
+  const carried = object(run.resultJson?.continuedSessionInput).commentIds;
+  if (context.commentId || context.wakeCommentId || queuedCommentIdsFromRunContext(context).length
+    || (Array.isArray(sealed) && sealed.length) || (Array.isArray(carried) && carried.length)
+    || Object.keys(object(run.resultJson?.queuedSteeringAcknowledgements)).length) return false;
+
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).innerJoin(agents, and(eq(agents.companyId, agentTaskSessions.companyId),
+      eq(agents.id, agentTaskSessions.agentId), eq(agents.adapterType, agentTaskSessions.adapterType))).where(and(
+      eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId),
+      sql`not exists (select 1 from ${chatConversations} c where c.company_id = ${run.companyId} and c.issue_id = ${issueId})`)).limit(1);
+  const sessionId = saved?.params?.sessionId;
+  if (!saved?.lastRunId || typeof sessionId !== "string" || !sessionId.trim()
+    || (run.nativeSessionId && run.nativeSessionId !== sessionId)) return false;
+  // A failed setup can have no checkpoint of its own. Only the exact pointer
+  // writer may supply it, never an arbitrary earlier run in this conversation.
+  let checkpoint = object(run.runnerProfileJson?.sessionCheckpoint);
+  if (!Object.keys(checkpoint).length && saved.lastRunId !== run.id) {
+    const [prior] = await tx.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.id, saved.lastRunId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, sessionId), inArray(heartbeatRuns.status, ["succeeded", ...UNFINISHED_STATUSES]))).limit(1);
+    checkpoint = object(prior?.profile?.sessionCheckpoint);
+  }
+  const identity = object(checkpoint.identity);
+  return typeof checkpoint.sessionId === "string" && !!checkpoint.sessionId.trim() && identity.sessionId === sessionId
+    && identity.runId === saved.lastRunId && identity.companyId === run.companyId
+    && identity.agentId === run.agentId && identity.issueId === issueId;
+}
+
+export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }) {
+  const [run] = await db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  return Boolean(run && await restartCanKeepSession(db, run));
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
@@ -955,7 +1006,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
   // same session instead of starting a fresh one.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
+  // Fork: a recorded restart without waiting input can also keep its verified conversation.
+  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run)
+    || (delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run));
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
