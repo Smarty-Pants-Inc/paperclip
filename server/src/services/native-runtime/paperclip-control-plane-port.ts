@@ -324,6 +324,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       agentId: this.#binding.agentId,
       turnId,
     });
+    crashPoint("native.turn_dispatch.after_admission_before_provider_start");
     return {
       abandon: () => abandonNativeTurnDispatchAdmission(this.#db, {
         companyId: this.#binding.companyId,
