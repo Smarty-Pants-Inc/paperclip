@@ -78,7 +78,7 @@ import { notifyInstructionCollection } from "../instruction-collection-notificat
 import { readColdPiLaunch } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
-import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
+import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, measureProviderPackScale, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
 import { toPackProvider } from "./provider-pack-compatibility.js";
 import { writeEnvironmentCleanup } from "../environment-cleanup-notifications.js";
 import { NATIVE_SESSION_EXECUTION_LEASE_TTL_MS, lockNativeExecutionLeaseForReacquire, nativeExecutionLeaseHeldCondition, releaseUnstartedNativeExecutionClaim, startNativeSessionExecutionLeaseRenewal, type NativeExecutionLeaseRenewal } from "./native-execution-lease.js";
@@ -20087,6 +20087,8 @@ type RemoteProviderPackManifest = {
     pins: typeof REMOTE_PROVIDER_PACK_PINS;
     target: { platform: string; architecture: string };
     runnerSourceRevision: string;
+    packBytes?: number;
+    fileCount?: number;
     distDigest: string;
     bridgeDigest: string;
     acpxProfileDigests: typeof REMOTE_PROVIDER_PACK_PROFILE_DIGESTS;
@@ -20851,10 +20853,14 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   let preinstalledProviderPackRoots: string[] = [];
   let selectedProviderPackManifest = expectedProviderPackManifest;
   const seal = remoteProviderPackSeal(remoteTarget);
+  const configuredPackScale = expectedProviderPackManifest.payload.packBytes === undefined
+    && expectedProviderPackManifest.payload.fileCount === undefined
+    ? await measureProviderPackScale(configuredProviderPackRoot) : null;
   const verifyRemoteProviderPack = (packRoot: string, acceptProvenance = false) =>
     verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner, cwd: remoteTarget.remoteCwd, packRoot,
       manifest: expectedProviderPackManifest, ...(input.provider ? { provider: input.provider } : {}),
       acceptProvenance: acceptProvenance && input.acceptProvenanceDifferences === true,
+      ...(configuredPackScale ? { packBytes: configuredPackScale.packBytes, packFileCount: configuredPackScale.fileCount } : {}),
       ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
@@ -21006,6 +21012,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
               packRoot: stagedRemoteProviderPackRoot,
               manifest: expectedProviderPackManifest,
               provider: { kind: "opencode" },
+              ...(configuredPackScale ? { packBytes: configuredPackScale.packBytes, packFileCount: configuredPackScale.fileCount } : {}),
               ...(seal ? { seal } : {}),
             });
             return true;
@@ -24634,9 +24641,14 @@ async function createRunnerdBackendWithinSessionClaim(
     if (!remoteTarget || !remoteCommandRunner || !expectedProviderPackManifest)
       return;
     const seal = remoteProviderPackSeal(remoteTarget);
+    const scale = expectedProviderPackManifest.payload.packBytes === undefined
+      && expectedProviderPackManifest.payload.fileCount === undefined
+      ? await measureProviderPackScale(configuredProviderPackRoot) : null;
     await verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner,
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
-      ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
+      ...(packProvider ? { provider: packProvider } : {}),
+      ...(scale ? { packBytes: scale.packBytes, packFileCount: scale.fileCount } : {}),
+      ...(seal ? { seal } : {}) });
     providerPackVerified = true;
   };
 
