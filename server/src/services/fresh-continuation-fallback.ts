@@ -1,7 +1,7 @@
 import { HELD_RECOVERY_BOUND_MS } from "./held-recovery-stop-at.js";
 import { and, asc, desc, eq, gt, inArray, isNull, or, sql } from "drizzle-orm";
 import {
-  agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
+  agentTaskSessions, agentWakeupRequests, agents, approvals, companies, documentRevisions, documents, executionWorkspaces, heartbeatRuns, issueApprovals,
   issueComments, issueRecoveryActions, issueThreadInteractions, issues, nativeRunFinalizations, toolInvocations, type Db,
 } from "@paperclipai/db";
 import {
@@ -44,7 +44,8 @@ import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWrit
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
-import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
+import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
+import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -223,6 +224,69 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
     status: heartbeatRuns.status }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
   return Boolean(run && UNFINISHED_STATUSES.includes(run.status) && await nativeSessionUntouchedByRun(db, run));
+}
+
+// Fork: repairing a workspace after a restart need not discard the task's saved native session.
+type NativeSessionKeepDecision = { kept: boolean; restartOnly?: boolean; refusal?: { code: string } };
+
+const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
+const nonEmptyString = (value: unknown): string | null =>
+  typeof value === "string" && value.trim().length > 0 ? value : null;
+
+/**
+ * Whether the task's next continuation resumes its kept native conversation.
+ * A run that only lost its controller lease before any provider turn ran
+ * nothing in the session (unchanged rule). A run that failed after a turn ran
+ * keeps the conversation only when the task still has a saved session pointer
+ * and a saved checkpoint that names that same session; a saved local workspace
+ * is not part of this proof (fresh WORKSPACE is not fresh SESSION). A
+ * checkpoint that cannot be accepted names its refusal instead of silently
+ * starting fresh.
+ */
+async function nativeSessionKeepDecision(tx: Pick<Db, "select">,
+  run: typeof heartbeatRuns.$inferSelect, allowRestartKeep = true): Promise<NativeSessionKeepDecision> {
+  if (await nativeSessionUntouchedByRun(tx, run)) return { kept: true };
+  if (!allowRestartKeep || run.runtimeMode !== "native" || !UNFINISHED_STATUSES.includes(run.status)) return { kept: false };
+  const context = object(run.contextSnapshot);
+  const issueId = nonEmptyString(run.nativeIssueId) ?? nonEmptyString(run.issueId) ?? nonEmptyString(context.issueId);
+  if (!issueId || !RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode)) return { kept: false };
+  const [saved] = await tx.select({ params: agentTaskSessions.sessionParamsJson, lastRunId: agentTaskSessions.lastRunId })
+    .from(agentTaskSessions).innerJoin(agents, and(eq(agents.companyId, agentTaskSessions.companyId),
+      eq(agents.id, agentTaskSessions.agentId), eq(agents.adapterType, agentTaskSessions.adapterType))).where(and(
+    eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+    eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId))).limit(1);
+  const pointerSessionId = nonEmptyString(object(saved?.params).sessionId);
+  if (!saved || !pointerSessionId) return { kept: false };
+  let checkpoint = object(object(run.runnerProfileJson).sessionCheckpoint);
+  if (Object.keys(checkpoint).length === 0 && saved.lastRunId && saved.lastRunId !== run.id) {
+    const [prior] = await tx.select({ profile: heartbeatRuns.runnerProfileJson }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(heartbeatRuns.id, saved.lastRunId), eq(heartbeatRuns.nativeIssueId, issueId),
+      eq(heartbeatRuns.nativeSessionId, pointerSessionId), inArray(heartbeatRuns.status, ["succeeded", ...UNFINISHED_STATUSES]),
+    )).limit(1);
+    checkpoint = object(object(prior?.profile).sessionCheckpoint);
+  }
+  // The outer id is the provider's. Only identity.sessionId names the normalized conversation.
+  const identity = object(checkpoint.identity);
+  if (!saved.lastRunId || !nonEmptyString(checkpoint.sessionId) || identity.sessionId !== pointerSessionId
+    || identity.companyId !== run.companyId || identity.agentId !== run.agentId || identity.issueId !== issueId
+    || identity.runId !== saved.lastRunId || (run.nativeSessionId && run.nativeSessionId !== pointerSessionId)) {
+    return { kept: false, refusal: { code: "native_session_checkpoint_mismatch" } };
+  }
+  if (SESSION_CANNOT_CONTINUE_CODES.has(run.errorCode ?? ""))
+    return { kept: false, refusal: { code: "native_session_cannot_continue" } };
+  if (object(run.resultJson).nativeExactResumeRefusal !== undefined)
+    return { kept: false, refusal: { code: "native_session_exact_resume_refused" } };
+  if (currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING)
+    return { kept: false, refusal: { code: "native_session_binding_missing" } };
+  return { kept: true, restartOnly: true };
+}
+
+/** `nativeSessionKeepDecision` for a run named by id. */
+export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, input: { companyId: string; runId: string }): Promise<NativeSessionKeepDecision> {
+  const [run] = await db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId))).limit(1);
+  return run ? nativeSessionKeepDecision(db, run) : { kept: false };
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
@@ -953,9 +1017,17 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   }
   // A run that ended only because a controller's lease or hand-over did not complete, before any provider turn,
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
-  // same session instead of starting a fresh one.
+  // same session instead of starting a fresh one. A kept native conversation whose run failed after a turn ran
+  // resumes its saved checkpoint; fresh workspace isolation never implies a fresh session.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
+  // Fork: isolation may require a recorded retry instead of the parked
+  // person's wake. That retry keeps the original actor and session rules.
+  const restart = run.runtimeMode === "native" && RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode);
+  const restartWithoutSavedInput = restart && savedWakes.length === 0;
+  const keepDecision: NativeSessionKeepDecision = providerCrash ? { kept: true }
+    : await nativeSessionKeepDecision(tx, run, restartWithoutSavedInput);
+  const sessionKept = keepDecision.kept;
+  const sessionKeepRefusal = keepDecision.refusal;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -974,8 +1046,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
+    ...(restartWithoutSavedInput && delivery === "recorded" ? { restartWithoutSavedInput: true,
+      ...(keepDecision.restartOnly ? { requireRestartIdentity: true } : {}) } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
+    ...(sessionKeepRefusal ? { sessionKeepRefusal } : {}),
     recordedAt: now.toISOString(), isolation,
     stopProof: isolation === "writer_ended" ? "writer_ended" : fenced ? "unproven_epoch_abandoned" : "unproven_isolated",
     unverifiedActions: unverified, createdObjects: created, ...(fenced ? { workspace: fenced } : {}) };
@@ -1047,8 +1122,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
       await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: hold.resolvedAt ?? now,
         updatedAt: now, ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null,
         returnOwnerAgentId: primary ? run.agentId : hold.returnOwnerAgentId,
-        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT : USER_TEXT,
-        resolutionNote: "continued_fresh_from_last_saved",
+        nextAction: delivery === "restore_only" ? GIT_STATE_RESTORED_TEXT
+          : sessionKeepRefusal ? `${USER_TEXT} (${sessionKeepRefusal.code})` : USER_TEXT,
+        resolutionNote: sessionKept ? "continued_kept_from_last_saved" : "continued_fresh_from_last_saved",
         evidence: { ...evidence, executionReconciliation: reconciliation, freshContinuationSettlement: settlement,
           ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
           ...(primary ? { freshContinuation, continuationDelivery }
@@ -1059,7 +1135,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     const [created] = await tx.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issue.id,
       kind: "active_run_watchdog", status: "resolved", outcome: "restored", ownerType: "system",
       returnOwnerAgentId: run.agentId, cause: FRESH_CONTINUATION_CAUSE, fingerprint: `fresh-continuation:${run.id}`,
-      nextAction: USER_TEXT, resolutionNote: "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
+      nextAction: sessionKeepRefusal ? `${USER_TEXT} (${sessionKeepRefusal.code})` : USER_TEXT,
+      resolutionNote: sessionKept ? "continued_kept_from_last_saved" : "continued_fresh_from_last_saved", resolvedAt: now, attemptCount: 1,
       evidence: { runId: run.id, originalFailureCode: run.errorCode ?? null, executionReconciliation: reconciliation,
         freshContinuationSettlement: settlement, freshContinuation, continuationDelivery } }).returning({ id: issueRecoveryActions.id });
     primaryId = created!.id;
@@ -1157,7 +1234,8 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
     const { automaticRecovery, [FRESH_CONTINUATION_CHECK_KEY]: _check, ...evidence } = hold.evidence;
     await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: now, updatedAt: now,
       ownerType: "system", ownerAgentId: null, ownerUserId: null, wakePolicy: null, monitorPolicy: null, nextAction: USER_TEXT,
-      resolutionNote: "continued_fresh_from_last_saved",
+      resolutionNote: (prior.evidence.freshContinuation as { session?: string } | undefined)?.session === "kept"
+        ? "continued_kept_from_last_saved" : "continued_fresh_from_last_saved",
       evidence: { ...evidence, ...(automaticRecovery !== undefined ? { automaticRecoveryHistory: automaticRecovery } : {}),
         continuationDelivery: followed, coalescedIntoRecoveryActionId: prior.id,
         ...(typeof prior.evidence.continuationRunId === "string" ? { continuationRunId: prior.evidence.continuationRunId } : {}) },

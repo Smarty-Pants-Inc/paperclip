@@ -1,4 +1,5 @@
 import type { ConnectionAvailability, ConnectionReplay } from "../connection-instructions.js";
+import { SelectedCheckpointRefused } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { liveAppContext, usesLiveApps } from "../native-runtime/app-tool-contract.js";
 import { isNativeSessionId, piLiveAppComparison, warnNativeCheckpointNotAccepted } from "../native-runtime/native-session-resume.js";
 import { readKeptPiCrash } from "../native-runtime/native-terminal-hold.js";
@@ -235,6 +236,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    selectedRunId?: string;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -1443,7 +1445,13 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       }
       nativeSessionId = selectedNativeExecution.normalizedSessionId;
     }
-    if (nativeResumeCheckpoint && antigravityForcesSameSessionRecovery(nativeExecution.provider)) {
+    // Fork: the native selector may fall back to a fresh bootstrap on an incompatible checkpoint.
+    // An explicit Resume is for this one run; never dispatch that fallback as a successful resume.
+    if (input.session.selectedRunId && !persistedNativeExecutionInput && (!nativeResumeCheckpoint ||
+        previousNativeRun?.id !== input.session.selectedRunId || nativeSessionId !== taskResumeSessionId)) {
+      throw new SelectedCheckpointRefused();
+    }
+    if (nativeResumeCheckpoint && (input.session.selectedRunId || antigravityForcesSameSessionRecovery(nativeExecution.provider))) {
       nativeResumeCheckpoint = { ...nativeResumeCheckpoint, providerRecoveryPolicy: "same_session_only" };
     }
     const nativeSandboxLifecycle = resolveNativeSandboxLifecycle({
@@ -1597,6 +1605,12 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
             runnerProfileJson: {
               ...nativeRuntimeResolution.profile,
               ...lockedProfile,
+              // Fork: only the verified board pick can bind an exact Resume. Keep
+              // it with the execution input through a controller handover.
+              ...(!lockedProfile.nativeExecutionInput && input.session.selectedRunId && nativeResumeCheckpoint
+                ? { nativeSelectedResume: { sourceRunId: input.session.selectedRunId, nativeSessionId,
+                    sessionId: nativeResumeCheckpoint.sessionId, providerSessionId: nativeResumeCheckpoint.providerSessionId ?? null } }
+                : {}),
               ...(runtimeSkillPreservation ? { nativeRuntimeSkillPreservation: runtimeSkillPreservation } : {}),
               ...(nativeExecution?.provider.kind === "cursor_cloud" ? { executionPlacement: resolveProviderApiPlacement({ agent, run }) } : {}),
               nativePreparationFencingVersion: !lockedRun.runnerInstanceId && !lockedRun.nativeSessionId

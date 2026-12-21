@@ -167,6 +167,9 @@ export function deferredWakeJoinsFirstTurn(
   const requester = wake.requestedByActorType === "user"
     ? wake.requestedByActorId === run.responsibleUserId
     : wake.requestedByActorType === "system" || wake.requestedByActorType === null;
+  // Fork: a selected Resume must not take an independent Send. A restart
+  // still seals same-author messages, including ones its history already saw.
+  if (record(run.contextSnapshot).wakeReason === "resume_process_lost_run") return false;
   return wake.status === DEFERRED_WAKE_STATUS &&
     wake.agentId === run.agentId &&
     Boolean(run.responsibleUserId) && requester && !run.otherQuotaAuthor &&
