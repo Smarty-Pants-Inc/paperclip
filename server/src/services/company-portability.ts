@@ -4473,7 +4473,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             issuesSvc.listComments(issue.id, { order: "asc" }, trustReader),
             issuesSvc.getRelationSummaries(issue.id),
             documentsSvc.listIssueDocuments(issue.id, { includeSystem: true }),
-            workProductsSvc.listForIssue(issue.id),
+            workProductsSvc.listForIssue(issue.id, undefined, trustReader),
             issuesSvc.listAttachments(issue.id),
           ]);
           return [issue.id, {

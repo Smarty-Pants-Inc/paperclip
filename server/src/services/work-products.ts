@@ -1,4 +1,5 @@
 import { notifyNativeStatusReassessment } from "./native-status-reassessment-notifications.js";
+import { REDACT_READER, redactWorkProduct, type SourceTrustReader } from "./source-trust.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { notifyApprovalQueueWork } from "./approval-work-notifications.js";
 import { and, desc, eq, inArray, or } from "drizzle-orm";
@@ -217,7 +218,11 @@ export function workProductService(
   const resolvePullRequestDetails = opts.resolvePullRequestDetails ?? createPullRequestMergeDetailsResolver(db);
   const resolveCommitDetails = opts.resolveCommitDetails ?? createGitHubCommitDiffDetailsResolver(db);
   return {
-    listPullRequestsForIssues: async (companyId: string, issueIds: string[]) => {
+    listPullRequestsForIssues: async (
+      companyId: string,
+      issueIds: string[],
+      reader: SourceTrustReader | ReadonlyMap<string, SourceTrustReader>,
+    ) => {
       const byIssue = new Map<string, IssueWorkProduct[]>(issueIds.map((id) => [id, []]));
       if (byIssue.size === 0) return byIssue;
       const rows = await db
@@ -230,12 +235,18 @@ export function workProductService(
         ))
         .orderBy(desc(issueWorkProducts.isPrimary), desc(issueWorkProducts.updatedAt));
       for (const row of rows) {
-        byIssue.get(row.issueId)?.push(toIssueWorkProduct(row));
+        const product = toIssueWorkProduct(row);
+        const issueReader = reader instanceof Map ? reader.get(row.issueId) ?? REDACT_READER : reader;
+        byIssue.get(row.issueId)?.push(issueReader.allowsRaw ? product : redactWorkProduct(product));
       }
       return byIssue;
     },
 
-    listForIssue: async (issueId: string, options: { refreshPullRequests?: boolean } = {}) => {
+    listForIssue: async (
+      issueId: string,
+      options: { refreshPullRequests?: boolean } | undefined,
+      reader: SourceTrustReader,
+    ) => {
       const rows = await db
         .select()
         .from(issueWorkProducts)
@@ -256,9 +267,10 @@ export function workProductService(
             })
             .from(workspaceRuntimeServices)
             .where(inArray(workspaceRuntimeServices.id, [...new Set(runtimeServiceIds)])));
-      return options.refreshPullRequests
-        ? refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
+      const refreshed = options?.refreshPullRequests
+        ? await refreshPullRequestWorkProductMetadata(reconciled, resolvePullRequestDetails)
         : reconciled;
+      return reader.allowsRaw ? refreshed : refreshed.map((product) => redactWorkProduct(product));
     },
 
     latestRunDiffSummary: async (runId: string): Promise<WorkProductDiffSummary | null> => {

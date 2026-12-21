@@ -9001,9 +9001,10 @@ export function issueRoutes(
     issue: T,
     time: <R>(phase: "documents" | "work_products", read: () => Promise<R>) => Promise<R> = (_phase, read) => read(),
   ) {
+    const workProductReader = await sourceTrustReaderForRequest(req, issue);
     const [documentPayload, workProducts, channelPath] = await Promise.all([
       time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
-      time("work_products", () => workProductsSvc.listForIssue(issue.id)),
+      time("work_products", () => workProductsSvc.listForIssue(issue.id, undefined, workProductReader)),
       resolveVisibleChannelPathForIssue(req, issue),
     ]);
     return {
@@ -10635,6 +10636,7 @@ export function issueRoutes(
       req.actor.type === "board" && req.actor.userId
         ? timing.time("inbox", () => svc.getActiveInboxArchiveFields(issue, req.actor.userId!))
         : Promise.resolve({});
+    const workProductReader = await sourceTrustReaderForRequest(req, issue);
     const [
       { project, goal },
       ancestors,
@@ -10680,7 +10682,7 @@ export function issueRoutes(
       timing.time("workspace", () => issue.executionWorkspaceId
         ? executionWorkspacesSvc.getStoredById(issue.companyId, issue.executionWorkspaceId, { includeRuntimeServices: true })
         : Promise.resolve(null)),
-      timing.time("work_products", () => workProductsSvc.listForIssue(issue.id)),
+      timing.time("work_products", () => workProductsSvc.listForIssue(issue.id, undefined, workProductReader)),
       timing.time("created_from", () => resolveVisibleIssueCreationSource(req, issue)),
       timing.time("stalled_dependencies", () =>
         listStalledDependencies(db, { companyId: issue.companyId, issueId: issue.id }),
@@ -11978,9 +11980,10 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
+    const reader = await sourceTrustReaderForRequest(req, issue);
     const workProducts = await workProductsSvc.listForIssue(issue.id, {
       refreshPullRequests: req.query.refreshPullRequests === "true",
-    });
+    }, reader);
     res.json(workProducts);
   });
 
@@ -11998,7 +12001,20 @@ export function issueRoutes(
     }
     const issueIds = query.data.issueIds.toLowerCase().split(",");
     const readableIds = await readableIssueIds(req, companyId, issueIds);
-    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, [...readableIds]);
+    const readableIssueList = [...readableIds];
+    const issueContexts = readableIssueList.length === 0 ? [] : await db
+      .select({
+        id: issueRows.id,
+        companyId: issueRows.companyId,
+        projectId: issueRows.projectId,
+        executionPolicy: issueRows.executionPolicy,
+      })
+      .from(issueRows)
+      .where(and(eq(issueRows.companyId, companyId), inArray(issueRows.id, readableIssueList)));
+    const issueReaders = new Map(await Promise.all(issueContexts.map(async (issueContext) => {
+      return [issueContext.id, await sourceTrustReaderForRequest(req, issueContext)] as const;
+    })));
+    const workProducts = await workProductsSvc.listPullRequestsForIssues(companyId, readableIssueList, issueReaders);
     res.set("Cache-Control", "private, no-store");
     res.json({ workProductsByIssueId: Object.fromEntries(workProducts) });
   });

@@ -4,6 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { companies, createDb, executionWorkspaces, issues, issueWorkProducts, projects, projectWorkspaces } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { workProductService } from "../services/work-products.js";
+import { SYSTEM_READER } from "../services/source-trust.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -46,7 +47,7 @@ describeDatabase("work product execution workspace validation", () => {
       : kind === "other company" ? (await fixture()).executionWorkspaceId : randomUUID();
     await expect(svc.createForIssue(f.issueId, f.companyId, { ...input, executionWorkspaceId: invalidId }))
       .rejects.toMatchObject({ status: 422, message: expect.stringContaining("Project workspace IDs are not execution workspace IDs") });
-    expect(await svc.listForIssue(f.issueId)).toMatchObject([{ id: primary!.id, isPrimary: true }]);
+    expect(await svc.listForIssue(f.issueId, undefined, SYSTEM_READER)).toMatchObject([{ id: primary!.id, isPrimary: true }]);
   });
 
   it.each(["missing", "project", "other company"])("rejects a %s workspace on update without modifying either product", async (kind) => {

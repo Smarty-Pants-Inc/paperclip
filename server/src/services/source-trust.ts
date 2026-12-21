@@ -82,6 +82,28 @@ export function redactDocument<T extends SourceTrustDocumentShape>(document: T):
   } as T;
 }
 
+export type SourceTrustWorkProductShape = {
+  title?: string | null;
+  summary?: string | null;
+  url?: string | null;
+  externalId?: string | null;
+  metadata?: unknown;
+  sourceTrust?: SourceTrustMetadata | null;
+};
+
+/** Shape projection for a work product returned to a reader that may not see quarantined low-trust output raw. */
+export function redactWorkProduct<T extends SourceTrustWorkProductShape>(workProduct: T): T {
+  if (!isLowTrustQuarantined(workProduct.sourceTrust)) return workProduct;
+  return {
+    ...workProduct,
+    title: LOW_TRUST_QUARANTINED_BODY,
+    summary: LOW_TRUST_QUARANTINED_BODY,
+    url: null,
+    externalId: null,
+    metadata: null,
+  } as T;
+}
+
 export function sanitizeQuarantinedCommentForHigherTrust<
   T extends SourceTrustCommentShape,
 >(comment: T): T {

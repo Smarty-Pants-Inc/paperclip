@@ -21,6 +21,7 @@ import {
   heartbeatRuns,
   issueComments,
   issueDocuments,
+  issueWorkProducts,
   issues,
   principalPermissionGrants,
   projects,
@@ -361,6 +362,7 @@ describeEmbeddedPostgres(
       await db.delete(activityLog);
       await db.delete(heartbeatRunEvents);
       await deleteHeartbeatRunsAndWakeupsAfterActivityLogDrains(db);
+      await db.delete(issueWorkProducts);
       await db.delete(issues);
       await db.delete(agentRuntimeState);
       await db.delete(principalPermissionGrants);
@@ -438,6 +440,34 @@ describeEmbeddedPostgres(
       const serialized = JSON.stringify(doc);
       expect(serialized).not.toContain(QUARANTINE_PROBE);
       expect(serialized).toContain(LOW_TRUST_QUARANTINED_BODY);
+    });
+
+    it("redacts a quarantined work product from an export requested by an agent, and keeps it raw for the board", async () => {
+      const fixture = await seedComments(db);
+      const lowTrustApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+      );
+      const created = await request(lowTrustApp)
+        .post(`/api/issues/${fixture.issue.id}/work-products`)
+        .send({ type: "artifact", provider: "test", title: "Low-trust artifact", status: "active", summary: QUARANTINE_PROBE });
+      expect(created.status, JSON.stringify(created.body)).toBe(201);
+      const ceoApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.ceo.id, fixture.runs.ceo.id),
+      );
+
+      const agentExport = await request(ceoApp)
+        .post(`/api/companies/${fixture.company.id}/export`)
+        .send(EXPORT_BODY);
+      expect(agentExport.status, JSON.stringify(agentExport.body)).toBe(200);
+      expect(JSON.stringify(agentExport.body)).not.toContain(QUARANTINE_PROBE);
+
+      const boardExport = await request(createApp(db, boardActor(fixture)))
+        .post(`/api/companies/${fixture.company.id}/export`)
+        .send(EXPORT_BODY);
+      expect(boardExport.status, JSON.stringify(boardExport.body)).toBe(200);
+      expect(JSON.stringify(boardExport.body)).toContain(QUARANTINE_PROBE);
     });
 
     it("keeps the raw quarantined comment text in an export requested by the board", async () => {
