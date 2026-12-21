@@ -1,6 +1,6 @@
 // Black-box CLI test: real Chrome, HTTP/WS and Postgres, no Paperclip install or login.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -37,7 +37,7 @@ ${preload}<script type="module" src="${entry}"></script></head><body></body></ht
 const script = `
 const { mode, rows } = await (await fetch('/history')).json();
 fetch('${plan}');
-if (mode === 'errors') { fetch('/unavailable'); fetch('/broken').catch(() => {}); }
+if (mode === 'errors') { fetch('/unavailable?private=fixture-query'); fetch('/broken').catch(() => {}); }
 // One open waits for a real extra network round trip before the edit, separating the paired deltas.
 if (mode === 'font-first') await document.fonts.load('italic 16px Timer');
 if (mode === 'rejected') new WebSocket('/other');
@@ -72,6 +72,30 @@ async function listen(server) {
   server.listen(0, host);
   await once(server, "listening");
   return server.address().port;
+}
+
+// Check the captured streams without including the offending text in a failing assertion.
+function checkRejection(code, stdout, stderr, name, value, marker) {
+  assert.ok(code > 0);
+  const output = stdout + stderr;
+  assert.deepEqual({
+    namesSetting: output.includes(`PAPERCLIP_OPEN_TIMER_${name}`),
+    printsPassword: output.includes(marker),
+    printsValue: output.includes(value),
+  }, { namesSetting: true, printsPassword: false, printsValue: false });
+}
+
+for (const [name, scheme] of [["DATABASE_URL", "postgres"], ["ORIGIN", "http"]]) {
+  for (const [reason, address] of [["malformed", `${host}:bad-port`], ["non-loopback", "outside.invalid"]]) {
+    test(`open timer rejects ${reason} ${name} without echoing credentials`, () => {
+      const marker = `made-up-${randomUUID()}`;
+      const value = `${scheme}://fixture:${marker}@${address}/`;
+      const env = { PAPERCLIP_OPEN_TIMER_ORIGIN: `http://${host}`, PAPERCLIP_OPEN_TIMER_DATABASE_URL: `postgres://${host}/test`,
+        [`PAPERCLIP_OPEN_TIMER_${name}`]: value };
+      const { status, stdout, stderr } = spawnSync(process.execPath, [cli], { env, encoding: "utf8" });
+      checkRejection(status, stdout, stderr, name, value, marker);
+    });
+  }
 }
 
 test("open timer CLI", async t => {
@@ -124,7 +148,7 @@ test("open timer CLI", async t => {
       const rows = await sql`select body from issue_comments order by id desc limit 2`;
       res.end(JSON.stringify({ mode, rows }));
     } else if (req.url === "/broken") res.destroy();
-    else res.writeHead(req.url === plan ? 404 : req.url === "/unavailable" ? 503 : 200).end();
+    else res.writeHead(req.url === plan ? 404 : req.url === "/unavailable?private=fixture-query" ? 503 : 200).end();
   });
   const sockets = new WebSocketServer({ noServer: true });
   server.on("upgrade", (req, socket, head) => {
@@ -153,19 +177,37 @@ test("open timer CLI", async t => {
     proc.stderr.on("data", chunk => { stderr += chunk; });
     const [code, signal] = await once(proc, "close");
     assert.equal(signal, null);
-    const lines = text => text.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line));
+    assert.ok(!(stdout + stderr).includes(password), "Unexpected database password in CLI output");
+    const lines = text => text.split("\n").filter(line => line.startsWith("{")).map(line => {
+      try { return JSON.parse(line); } catch { assert.fail("Invalid CLI JSON"); }
+    });
     const samples = lines(stdout), summaries = lines(stderr);
     const summary = summaries.pop();
     t.diagnostic(JSON.stringify({ modes, code, summary, pairs: summaries, opens: samples.map((s, i) =>
       ({ mode: modes[i], variant: s.variant, ready: s.ready, artifactOk: s.artifactOk, valid: s.valid,
         invalidReasons: s.invalidReasons, italic: s.italic, italicPlatform: s.italicPlatform, italicMissing: s.italicMissing })) }));
-    return { samples, code, summary, pairs: summaries, stderr };
+    return { samples, code, summary, pairs: summaries, stdout, stderr };
   }
+
+  await t.test("setting errors never forward filesystem, database or process diagnostics", async t => {
+    const marker = `made-up-${randomUUID()}`;
+    const missing = join(dir, marker);
+    for (const [name, value] of Object.entries({
+      DATABASE_URL: `${url}?target_session_attrs=${marker}`,
+      FIXTURE: missing, COOKIE_JAR: missing, VARIANTS: `base=${missing}`, CHROME: missing,
+      UI_DIST_LINK: join(missing, "ui-dist"), REQUEST_LOG: join(dir, "empty.jar", marker),
+      KINDS: `http://fixture:${marker}@${host}`,
+    })) await t.test(name, async () => {
+      const { code, stdout, stderr } = await run(["control"], base, { [name]: value });
+      checkRejection(code, stdout, stderr, name, value, marker);
+    });
+  });
 
   await t.test("a rejected live upgrade and an inert ancestor each invalidate an open", async t => {
     const modes = ["rejected", "inert", "control", "closed", "pointer", "blur", "blocked", "errors"];
-    const { samples, summary, code, stderr } = await run(modes);
-    assert.equal(samples.length, modes.length, stderr);
+    const log = join(dir, "requests");
+    const { samples, summary, code } = await run(modes, base, { REQUEST_LOG: log });
+    assert.equal(samples.length, modes.length);
     for (const [i, mode] of modes.entries()) await t.test(mode, () => {
       const open = samples[i];
       assert.equal(open.artifactOk, true);
@@ -182,6 +224,9 @@ test("open timer CLI", async t => {
           assert.deepEqual(open.invalidReasons, ["socket"]);
         } else if (mode === "errors") {
           assert.deepEqual(open.invalidReasons.toSorted(), ["failedRequest", "httpError", "missingSeen"]);
+          assert.ok(open.httpErrors.includes("/unavailable:503"));
+          const requests = readFileSync(join(log, `base-afterbuild-r${i + 1}.json`), "utf8");
+          assert.ok(!requests.includes("fixture-query"));
         } else assert.deepEqual(open.invalidReasons, ["composer"]);
       }
     });
@@ -192,8 +237,8 @@ test("open timer CLI", async t => {
 
   const both = `${base},head=${join(dir, "head")}`;
   await t.test("identical JS, one preload apart: both valid and paired", async () => {
-    const { code, samples, summary, pairs, stderr } = await run(["control", "rich"], both);
-    assert.equal(code, 0, stderr);
+    const { code, samples, summary, pairs } = await run(["control", "rich"], both);
+    assert.equal(code, 0);
     assert.equal(samples.length, 2);
     for (const open of samples) {
       assert.equal(open.servedEntry, entry);
@@ -208,8 +253,8 @@ test("open timer CLI", async t => {
   });
 
   await t.test("even pairs use the midpoint of the two middle Ready differences", async () => {
-    const { code, samples, pairs, stderr } = await run(["control", "font-first", "control", "rich"], both, { LATENCY_MS: 250 });
-    assert.equal(code, 0, stderr);
+    const { code, samples, pairs } = await run(["control", "font-first", "control", "rich"], both, { LATENCY_MS: 250 });
+    assert.equal(code, 0);
     const [base1, head1, head2, base2] = samples; // Order rotates in round two.
     const first = head1.ready - base1.ready, second = head2.ready - base2.ready;
     assert.notEqual(first, second);
@@ -222,8 +267,8 @@ test("open timer CLI", async t => {
 
   for (const italic of [true, false]) {
     await t.test(`a plain new message cannot borrow an older italic face (italic=${italic})`, async () => {
-      const { samples, code, stderr } = await run(["older-italic"], base, { ITALIC: Number(italic) });
-      assert.equal(code, 0, stderr);
+      const { samples, code } = await run(["older-italic"], base, { ITALIC: Number(italic) });
+      assert.equal(code, 0);
       assert.equal(samples[0].italic, italic);
       assert.equal(samples[0].italicPlatform, null);
       assert.equal(samples[0].italicMissing, italic);
@@ -231,8 +276,8 @@ test("open timer CLI", async t => {
   }
 
   await t.test("the wrong HTML with the right entry excludes only its pair", async () => {
-    const { code, samples, pairs, summary, stderr } = await run(["control", "control", "stale", "control"], both);
-    assert.equal(samples.length, 4, stderr);
+    const { code, samples, pairs, summary } = await run(["control", "control", "stale", "control"], both);
+    assert.equal(samples.length, 4);
     assert.equal(code, 1);
     const [baseOpen, headOpen, stale] = samples;
     assert.equal(stale.variant, "head");
@@ -248,7 +293,7 @@ test("open timer CLI", async t => {
   await t.test("indistinguishable documents are refused before measuring", async () => {
     const { code, samples, stderr } = await run(["control", "control"], `${base},copy=${join(dir, "base")}`);
     assert.equal(code, 1);
-    assert.match(stderr, /distinct.*index\.html|indistinguishable/);
+    assert.ok(/distinct.*index\.html|indistinguishable/.test(stderr));
     assert.equal(samples.length, 0);
   });
 });
