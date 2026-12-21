@@ -9,7 +9,7 @@ import { notifyVoiceChange } from "./voice/voice-recovery-notifications.js";
 import { notifyChatEndpointWork } from "./chat-work-notifications.js";
 import { notifyToolConnectionHealth } from "./tool-connection-health-notifications.js";
 import { lockAgentRuntimeEvents } from "./agent-runtime-locks.js";
-import { and, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, notInArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -809,7 +809,15 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
-      const resetInProgress = await tx
+      const assignedOpenIssues = await tx
+        .select({ id: issues.id, status: issues.status })
+        .from(issues)
+        .where(assignedOpenIssueWhere)
+        .orderBy(asc(issues.id))
+        .for("update");
+      const inProgressIssueIds = assignedOpenIssues.filter((row) => row.status === "in_progress").map((row) => row.id);
+      const remainingIssueIds = assignedOpenIssues.filter((row) => row.status !== "in_progress").map((row) => row.id);
+      const resetInProgress = inProgressIssueIds.length > 0 ? await tx
         .update(issues)
         .set({
           ...assignmentPatch,
@@ -819,14 +827,14 @@ export function accessService(db: Db) {
           executionRunId: null,
           executionLockedAt: null,
         })
-        .where(and(assignedOpenIssueWhere, eq(issues.status, "in_progress")))
-        .returning({ id: issues.id });
+        .where(and(assignedOpenIssueWhere, inArray(issues.id, inProgressIssueIds)))
+        .returning({ id: issues.id }) : [];
       if (assignmentPatch.assigneeAgentId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId });
-      const reassigned = await tx
+      const reassigned = remainingIssueIds.length > 0 ? await tx
         .update(issues)
         .set(assignmentPatch)
-        .where(and(assignedOpenIssueWhere, ne(issues.status, "in_progress")))
-        .returning({ id: issues.id });
+        .where(and(assignedOpenIssueWhere, inArray(issues.id, remainingIssueIds)))
+        .returning({ id: issues.id }) : [];
 
       await tx
         .delete(principalPermissionGrants)

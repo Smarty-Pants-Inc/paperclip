@@ -225,7 +225,8 @@ async function sessionRetentionBlocker(
       closedAt: sql<Date | null>`coalesce(${issues.completedAt}, ${issues.cancelledAt})`,
     })
     .from(issues)
-    .where(and(eq(issues.companyId, owner.companyId), inArray(issues.id, issueIds)));
+    .where(and(eq(issues.companyId, owner.companyId), inArray(issues.id, issueIds)))
+    .orderBy(asc(issues.id));
   const issueRows = await issueQuery.for("share");
   if (issueRows.length !== issueIds.length) return { reason: "issue_unknown" };
   for (const issue of issueRows) {

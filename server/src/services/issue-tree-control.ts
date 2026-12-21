@@ -1113,6 +1113,11 @@ export function issueTreeControlService(db: Db) {
       await notifyDeferredExecutionEligibility(tx, { companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      if (restoreIssueIds.length > 0) {
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.companyId, companyId), inArray(issues.id, restoreIssueIds)))
+          .orderBy(asc(issues.id)).for("update");
+      }
       const restored: TreeStatusUpdateResult["updatedIssues"] = [];
       for (const [status, issueIdsForStatus] of issueIdsByStatus) {
         if (issueIdsForStatus.length === 0) continue;

@@ -9,7 +9,7 @@ import { notifyDirectoryCleanup } from "./directory-cleanup-notifications.js";
 import { notifyInstructionCommit } from "./instruction-commit-notifications.js";
 import { notifyScheduledRetryCancellation } from "./scheduled-retry-cancellation-notifications.js";
 import { notifyIssueRecovery } from "./issue-recovery-notifications.js";
-import { and, eq, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { agents, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, activityLog,
   budgetReservations, costEvents, financeEvents, heartbeatRunEvents, heartbeatRuns, issueExecutionDecisions, issues, issueComments,
   caseHandoffs, principalPermissionGrants, type Db } from "@paperclipai/db";
@@ -77,19 +77,37 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   const reports = await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id)).returning({ id: agents.id });
   // Their chain no longer passes the deleted agent; see prepareAgentConfiguration.
   if (reports.length > 0) await notifyIssueRecovery(tx, { companyId, everyTask: true });
-  await tx
-    .update(issues)
-    .set({
-      assigneeAgentId: null,
-      conversationAgentId: null,
-      conversationUserId: null,
-      conversationState: null,
+  const agentIssueRows = await tx
+    .select({
+      id: issues.id,
+      conversationAgentId: issues.conversationAgentId,
+      assigneeAgentId: issues.assigneeAgentId,
+      createdByAgentId: issues.createdByAgentId,
     })
-    .where(eq(issues.conversationAgentId, id));
-  await tx
-    .update(issues)
-    .set({ assigneeAgentId: null, createdByAgentId: null })
-    .where(or(eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)));
+    .from(issues)
+    .where(or(eq(issues.conversationAgentId, id), eq(issues.assigneeAgentId, id), eq(issues.createdByAgentId, id)))
+    .orderBy(asc(issues.id))
+    .for("update");
+  const conversationIssueIds = agentIssueRows.filter((row) => row.conversationAgentId === id).map((row) => row.id);
+  const reassignedIssueIds = agentIssueRows
+    .filter((row) => row.assigneeAgentId === id || row.createdByAgentId === id).map((row) => row.id);
+  if (conversationIssueIds.length > 0) {
+    await tx
+      .update(issues)
+      .set({
+        assigneeAgentId: null,
+        conversationAgentId: null,
+        conversationUserId: null,
+        conversationState: null,
+      })
+      .where(inArray(issues.id, conversationIssueIds));
+  }
+  if (reassignedIssueIds.length > 0) {
+    await tx
+      .update(issues)
+      .set({ assigneeAgentId: null, createdByAgentId: null })
+      .where(inArray(issues.id, reassignedIssueIds));
+  }
   await tx.delete(heartbeatRunEvents).where(eq(heartbeatRunEvents.agentId, id));
   await tx.delete(agentTaskSessions).where(eq(agentTaskSessions.agentId, id));
   await tx.delete(activityLog).where(

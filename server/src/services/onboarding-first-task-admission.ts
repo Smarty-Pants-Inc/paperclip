@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql } from "drizzle-orm";
 import { agents, documents, heartbeatRuns, issueComments, issueDocuments, issues, issueThreadInteractions, type Db } from "@paperclipai/db";
 import { ONBOARDING_FIRST_TASK_ORIGIN_KIND } from "@paperclipai/shared";
 import { badRequest, forbidden } from "../errors.js";
@@ -49,7 +49,7 @@ async function readAuthenticatedFirstTaskSources(tx: Db, input: FirstTaskMutatio
   const query = tx.select({ id: issues.id, isRequestedBlocker }).from(issues).where(and(
     inArray(issues.id, sourceIssueIds), eq(issues.companyId, input.companyId),
     eq(issues.originKind, ONBOARDING_FIRST_TASK_ORIGIN_KIND),
-  ));
+  )).orderBy(asc(issues.id));
   return lockSource ? await query.for("update") : await query;
 }
 

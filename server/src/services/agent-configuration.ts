@@ -14,7 +14,7 @@ import { notifyAttentionRetentionWork } from "./retention-work-notifications.js"
 import { notifySkillVersionPinChange } from "./skill-version-retention-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { notifyExternalConversationSettlement } from "./external-conversation-settlement-notifications.js";
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import { agents, assets, agentConfigRevisions, agentTaskSessions, agentRuntimeState, issues, type Db } from "@paperclipai/db";
 import { normalizeAgentUrlKey, extractAgentMentionIds } from "@paperclipai/shared";
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
@@ -171,10 +171,16 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     companyId: updated.companyId, agentId: id, before: existing.permissions, after: updated.permissions, source: "agent_configuration",
   });
   if (existing.name !== updated.name) {
-    const renamed = await txDb.update(issues).set({ title: `Chat with ${updated.name}`, updatedAt: updated.updatedAt }).where(and(
+    const renameWhere = and(
       eq(issues.companyId, updated.companyId), eq(issues.conversationAgentId, id),
       eq(issues.title, `Chat with ${existing.name}`),
-    )).returning({ id: issues.id, title: issues.title, identifier: issues.identifier });
+    );
+    const renameIds = (await txDb.select({ id: issues.id }).from(issues).where(renameWhere)
+      .orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+    const renamed = renameIds.length ? await txDb.update(issues)
+      .set({ title: `Chat with ${updated.name}`, updatedAt: updated.updatedAt })
+      .where(inArray(issues.id, renameIds))
+      .returning({ id: issues.id, title: issues.title, identifier: issues.identifier }) : [];
     for (const chat of renamed) {
       const actorAgentId = options?.recordRevision?.createdByAgentId;
       const actorUserId = options?.recordRevision?.createdByUserId;

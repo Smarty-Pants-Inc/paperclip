@@ -134,6 +134,11 @@ export async function retryNativeWorkspaceExport(input: {
       }
       await ownership.assertHeld();
       const admitted = await input.db.transaction(async tx => {
+        // Global row-lock order: take the issue row before the coordinator and run.
+        // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, input.issueId), eq(issues.companyId, input.companyId)))
+          .for("update");
         const current = await inspect(tx as unknown as Db, true, resumeRequestId);
         if (current.result.id !== initial.result.id || current.lease.id !== initial.lease.id
           || current.reference.descriptorSha256 !== initial.reference.descriptorSha256) throw changed();

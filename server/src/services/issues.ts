@@ -13054,7 +13054,7 @@ export function issueService(db: Db) {
           await lockAgentWork(tx as unknown as Db, companyId, agentId);
         }
         const newIssueIds = new Set(rows.map(row => row.id));
-        for (const row of rows) await assertAgentInteraction(tx, {
+        for (const row of [...rows].sort((a, b) => (a.parentId ?? "").localeCompare(b.parentId ?? ""))) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
           parentIssueId: row.parentId && !newIssueIds.has(row.parentId) ? row.parentId : undefined,
           texts: [row.title, row.description ?? "", row.monitorNotes ?? ""], lock: true,
@@ -13270,7 +13270,14 @@ export function issueService(db: Db) {
       const censorUsernameInLogs = (await instanceSettings.getGeneral())
         .censorUsernameInLogs;
       await db.transaction(async (tx) => {
-        for (const row of rows) await assertAgentInteraction(tx, { companyId: row.companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined,
+        const importedIssueIds = [...new Set(rows.map(row => row.issueId))].sort();
+        if (importedIssueIds.length > 0) {
+          await tx.select({ id: issues.id }).from(issues)
+            .where(inArray(issues.id, importedIssueIds))
+            .orderBy(asc(issues.id))
+            .for("no key update");
+        }
+        for (const row of [...rows].sort((a, b) => a.issueId.localeCompare(b.issueId))) await assertAgentInteraction(tx, { companyId: row.companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined,
           operation: "mention", issueId: row.issueId, texts: [row.body], lock: true });
         for (const companyId of new Set(rows.map(row => row.companyId))) await notifyStatusCardIssueChange(tx, companyId);
         const commentRows = rows.map((row) => {
@@ -13743,6 +13750,13 @@ export function issueService(db: Db) {
       const runUpdate = async (tx: any) => {
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
+        const relatedIssueIds = [...new Set([id, existing.parentId, issueData.parentId ?? null, privacySourceParentId]
+          .filter((issueId): issueId is string => Boolean(issueId)))].sort();
+        if (relatedIssueIds.length > 1) {
+          await tx.select({ id: issues.id }).from(issues)
+            .where(and(eq(issues.companyId, existing.companyId), inArray(issues.id, relatedIssueIds)))
+            .orderBy(asc(issues.id)).for("update");
+        }
         if (issueData.parentId) await assertParentInCompany(tx, existing.companyId, issueData.parentId);
         if (lockedParentPlan && issueData.parentId !== undefined) {
           const relocked = await planIssueParentChange(tx, existing, lockedParentPlan.requestedParentId, lockedParentPlan.policy);
@@ -13795,8 +13809,10 @@ export function issueService(db: Db) {
           }
         }
         if (issueData.parentId !== undefined && issueData.parentId !== receiptExisting.parentId) {
-          for (const parentId of new Set([receiptExisting.parentId, issueData.parentId, privacySourceParentId])) {
-            if (parentId) await assertAgentInteraction(tx as unknown as Db, {
+          for (const parentId of [...new Set([receiptExisting.parentId, issueData.parentId, privacySourceParentId])]
+            .filter((parentId): parentId is string => Boolean(parentId))
+            .sort()) {
+            await assertAgentInteraction(tx as unknown as Db, {
               companyId: receiptExisting.companyId, actorAgentId, operation: "edit", issueId: parentId, lock: true,
             });
           }
@@ -14246,10 +14262,15 @@ export function issueService(db: Db) {
             select i.id, i.parent_id, i.privacy_parent_issue_id from issues i join descendants p
               on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
+          ), locked_descendants as (
+            select i.id from descendants d join issues i on i.id = d.id
+              where i.id <> ${updated.id}
+              order by i.id
+              for update of i
           ) update issues i set visibility = 'private',
               privacy_root_issue_id = ${updated.privacyRootIssueId ?? updated.id},
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from descendants d where i.id = d.id and i.id <> ${updated.id} returning i.id`);
+            from locked_descendants d where i.id = d.id returning i.id`);
           if (protectedRows.length) {
             const descendants = await tx.select().from(issues).where(inArray(issues.id, protectedRows.map((row: { id: string }) => row.id)));
             for (const descendant of descendants) await ensureAssignmentIssueAccessGrant(tx, descendant, null, {
@@ -15631,16 +15652,19 @@ export function issueService(db: Db) {
       if (!label) return null;
       if (!label.labelValue || label.labelValue === "") {
         const tagKey = effectiveLabelCatalogKey(label);
-        await tx
-          .update(issues)
-          .set({ kvLabels: sql`${issues.kvLabels} - ${tagKey}` })
-          .where(
-            and(
-              eq(issues.companyId, label.companyId),
-              sql`jsonb_exists(${issues.kvLabels}, ${tagKey})`,
-              sql`${issues.kvLabels}->>${tagKey} = ''`,
-            ),
-          );
+        const labelIssueWhere = and(
+          eq(issues.companyId, label.companyId),
+          sql`jsonb_exists(${issues.kvLabels}, ${tagKey})`,
+          sql`${issues.kvLabels}->>${tagKey} = ''`,
+        );
+        const labelIssueIds = (await tx.select({ id: issues.id }).from(issues)
+          .where(labelIssueWhere).orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+        if (labelIssueIds.length > 0) {
+          await tx
+            .update(issues)
+            .set({ kvLabels: sql`${issues.kvLabels} - ${tagKey}` })
+            .where(inArray(issues.id, labelIssueIds));
+        }
       }
       await notifyStatusCardIssueChange(tx, label.companyId);
       return tx.delete(labels).where(eq(labels.id, id)).returning().then(rows => rows[0] ?? null);
