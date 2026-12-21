@@ -21,16 +21,20 @@ import { prepareRemoteWorkspace, readRemoteWorkspaceAuthority, reserveRemoteWork
 
 const exec = promisify(execFile);
 const REAL_GIT = "/usr/bin/git";
-const CLONE_DELAY_MS = 1_000;
+// A hang guard far above the normal event-driven run; never a performance bound.
+const EVENT_HANG_GUARD_MS = 60_000;
 
-// A real Git executable that delays only the additional checkout clone after
-// recording its start, then delegates to the system Git. The server sees the
-// real Git protocol, exit statuses, and error text; only wall time is shaped.
+// A real Git executable whose additional checkout clone waits at an event gate
+// the test controls, then delegates to the system Git. It records "start"
+// before waiting and records "end" only after the real Git process exits. The
+// server still sees the real Git protocol, exit statuses, and error text.
 const GIT_WRAPPER = `#!/usr/bin/env node
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const net = require("node:net");
 const path = require("node:path");
 const args = process.argv.slice(2);
+const realGit = process.env.PARALLEL_REAL_GIT || "${REAL_GIT}";
 let clone = false, url = "", target = "";
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] !== "clone") continue;
@@ -41,29 +45,164 @@ for (let i = 0; i < args.length; i += 1) {
   }
   break;
 }
-if (clone && target.includes(path.sep + ".paperclip-repositories" + path.sep) && process.env.PARALLEL_FIXTURE_DIR) {
-  const dir = process.env.PARALLEL_FIXTURE_DIR;
-  const name = decodeURIComponent(url.split("/").filter(Boolean).pop() || "repo");
-  let delay = Number(process.env.PARALLEL_CLONE_DELAY_MS || 1000);
-  try {
-    const overrides = JSON.parse(process.env.PARALLEL_CLONE_DELAYS || "{}");
-    if (Number.isFinite(Number(overrides[name]))) delay = Number(overrides[name]);
-  } catch {}
-  fs.mkdirSync(path.join(dir, "active"), { recursive: true });
-  const active = path.join(dir, "active", String(process.pid));
-  fs.appendFileSync(path.join(dir, "events.log"), JSON.stringify({
-    event: "start", pid: process.pid, name, target: path.basename(target), at: Date.now(),
-  }) + "\\n");
-  fs.writeFileSync(active, String(process.pid));
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, delay);
-  fs.rmSync(active, { force: true });
-  fs.appendFileSync(path.join(dir, "events.log"), JSON.stringify({
-    event: "end", pid: process.pid, name, target: path.basename(target), at: Date.now(),
-  }) + "\\n");
+const gated = clone && target.includes(path.sep + ".paperclip-repositories" + path.sep)
+  && process.env.PARALLEL_FIXTURE_DIR && process.env.PARALLEL_GATE_SOCKET;
+if (!gated) {
+  const result = spawnSync(realGit, args, { stdio: "inherit", env: process.env });
+  process.exit(result.status ?? 1);
 }
-const result = spawnSync(process.env.PARALLEL_REAL_GIT || "${REAL_GIT}", args, { stdio: "inherit", env: process.env });
-process.exit(result.status ?? 1);
+const dir = process.env.PARALLEL_FIXTURE_DIR;
+const name = decodeURIComponent(url.split("/").filter(Boolean).pop() || "repo");
+const activeDir = path.join(dir, "active");
+fs.mkdirSync(activeDir, { recursive: true });
+const active = path.join(activeDir, String(process.pid));
+fs.writeFileSync(active, String(process.pid));
+const record = extra => ({ pid: process.pid, name, target: path.basename(target), at: Date.now(), ...extra });
+const start = record({ event: "start" });
+fs.appendFileSync(path.join(dir, "events.log"), JSON.stringify(start) + "\\n");
+(async () => {
+  const socket = net.connect(process.env.PARALLEL_GATE_SOCKET);
+  socket.setEncoding("utf8");
+  let buffer = "";
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("parallel_gate_release_timeout")), 110000);
+    socket.on("connect", () => {
+      socket.write(JSON.stringify(start) + "\\n");
+    });
+    socket.on("data", chunk => {
+      buffer += chunk;
+      if (!buffer.includes("release\\n")) return;
+      clearTimeout(timer);
+      resolve();
+    });
+    socket.on("error", error => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
+  const result = spawnSync(realGit, args, { stdio: "inherit", env: process.env });
+  fs.rmSync(active, { force: true });
+  const end = record({ event: "end", exitCode: result.status, signal: result.signal });
+  fs.appendFileSync(path.join(dir, "events.log"), JSON.stringify(end) + "\\n");
+  await new Promise(resolve => socket.end(JSON.stringify(end) + "\\n", resolve));
+  process.exitCode = result.status ?? 1;
+})().catch(error => {
+  fs.rmSync(active, { force: true });
+  process.stderr.write(String(error && error.stack || error) + "\\n");
+  process.exitCode = 1;
+});
 `;
+
+type CloneEvent = {
+  event: "start" | "end";
+  pid: number;
+  name: string;
+  target: string;
+  at: number;
+  exitCode?: number | null;
+  signal?: string | null;
+};
+
+// One Unix-socket gate per test fixture. Each fake Git announces its start and
+// blocks until this server writes "release"; after the real Git process exits
+// it announces its end. Tests wait on these events with one hang-guard deadline.
+class CloneGate {
+  readonly events: CloneEvent[] = [];
+  private readonly sockets = new Map<number, net.Socket>();
+  private readonly waiters = new Set<() => void>();
+  private constructor(private readonly server: net.Server, readonly socketPath: string) {}
+
+  static async listen(socketPath: string) {
+    const gate = new CloneGate(net.createServer(), socketPath);
+    gate.server.on("connection", socket => gate.accept(socket));
+    await new Promise<void>((resolve, reject) => {
+      gate.server.once("error", reject);
+      gate.server.listen(socketPath, () => {
+        gate.server.off("error", reject);
+        resolve();
+      });
+    });
+    return gate;
+  }
+
+  private accept(socket: net.Socket) {
+    socket.setEncoding("utf8");
+    let buffer = "";
+    socket.on("data", chunk => {
+      buffer += chunk;
+      for (;;) {
+        const newline = buffer.indexOf("\n");
+        if (newline < 0) break;
+        const line = buffer.slice(0, newline);
+        buffer = buffer.slice(newline + 1);
+        if (!line) continue;
+        const event = JSON.parse(line) as CloneEvent;
+        this.events.push(event);
+        if (event.event === "start") this.sockets.set(event.pid, socket);
+        else if (this.sockets.get(event.pid) === socket) this.sockets.delete(event.pid);
+        this.notify();
+      }
+    });
+    socket.on("error", () => undefined);
+  }
+
+  private notify() {
+    for (const check of [...this.waiters]) check();
+  }
+
+  starts() {
+    return this.events.filter(event => event.event === "start");
+  }
+
+  ends() {
+    return this.events.filter(event => event.event === "end");
+  }
+
+  activeCount() {
+    return this.starts().length - this.ends().length;
+  }
+
+  private waitFor<T>(description: string, predicate: () => T | null): Promise<T> {
+    const immediate = predicate();
+    if (immediate !== null) return Promise.resolve(immediate);
+    return new Promise<T>((resolve, reject) => {
+      let check = () => undefined;
+      const timer = setTimeout(() => {
+        this.waiters.delete(check);
+        reject(new Error(`Timed out waiting for ${description}; events=${JSON.stringify(this.events)}`));
+      }, EVENT_HANG_GUARD_MS);
+      check = () => {
+        const value = predicate();
+        if (value === null) return;
+        clearTimeout(timer);
+        this.waiters.delete(check);
+        resolve(value);
+      };
+      this.waiters.add(check);
+    });
+  }
+
+  waitForStarts(count: number) {
+    return this.waitFor(`at least ${count} clone starts`,
+      () => this.starts().length >= count ? [...this.starts()] : null);
+  }
+
+  waitForEnd(pid: number) {
+    return this.waitFor(`clone ${pid} end`, () => this.ends().find(event => event.pid === pid) ?? null);
+  }
+
+  release(starter: CloneEvent) {
+    const socket = this.sockets.get(starter.pid);
+    if (!socket) throw new Error(`clone ${starter.name} (${starter.pid}) is not waiting at the gate`);
+    socket.write("release\n");
+  }
+
+  async close() {
+    for (const socket of this.sockets.values()) socket.destroy();
+    this.sockets.clear();
+    await new Promise<void>(resolve => this.server.close(() => resolve()));
+  }
+}
 
 const git = async (cwd: string, ...args: string[]) => (await exec(REAL_GIT, args, { cwd, env: {
   PATH: process.env.PATH, HOME: cwd, GIT_TERMINAL_PROMPT: "0", GIT_AUTHOR_NAME: "Fixture", GIT_COMMITTER_NAME: "Fixture",
@@ -106,7 +245,7 @@ async function origins(directory: string) {
   }
 }
 
-function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string, binDir: string, delays: Record<string, number>) {
+function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string, binDir: string, gateSocketPath: string) {
   const transfer: NonNullable<CommandManagedRuntimeRunner["syncIn"]> = async operations => {
     const results = [];
     for (const { operationId, files } of operations) {
@@ -125,8 +264,8 @@ function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string,
     try {
       const { stdout, stderr } = await exec(input.command, input.args ?? [], { cwd: input.cwd ?? remoteCwd,
         env: { PATH: `${binDir}:${process.env.PATH}`, HOME: remoteCwd, TMPDIR: os.tmpdir(),
-          PARALLEL_FIXTURE_DIR: fixtureDir, PARALLEL_REAL_GIT: REAL_GIT,
-          PARALLEL_CLONE_DELAY_MS: String(CLONE_DELAY_MS), PARALLEL_CLONE_DELAYS: JSON.stringify(delays), ...input.env },
+          PARALLEL_FIXTURE_DIR: fixtureDir, PARALLEL_GATE_SOCKET: gateSocketPath,
+          PARALLEL_REAL_GIT: REAL_GIT, ...input.env },
         timeout: input.timeoutMs });
       return { ...receipt, stdout, stderr, exitCode: 0 };
     } catch (error) {
@@ -140,19 +279,26 @@ function sandbox(remoteCwd: string, lease: EnvironmentLease, fixtureDir: string,
 
 async function readEvents(fixtureDir: string) {
   const text = await fs.readFile(path.join(fixtureDir, "events.log"), "utf8").catch(() => "");
-  return text.split("\n").filter(Boolean).map(line => JSON.parse(line) as {
-    event: "start" | "end"; pid: number; name: string; target: string; at: number;
-  });
+  return text.split("\n").filter(Boolean).map(line => JSON.parse(line) as CloneEvent);
 }
 
-function maxConcurrent(events: Awaited<ReturnType<typeof readEvents>>) {
-  const ordered = [...events].sort((a, b) => a.at - b.at || (a.event === b.event ? 0 : a.event === "end" ? -1 : 1));
+function maxConcurrent(events: CloneEvent[]) {
   let active = 0, max = 0;
-  for (const event of ordered) {
+  for (const event of events) {
     active += event.event === "start" ? 1 : -1;
     max = Math.max(max, active);
   }
   return max;
+}
+
+function atLeastTwoStartsBeforeAnyEnd(events: CloneEvent[]) {
+  let starts = 0;
+  for (const event of events) {
+    if (event.event === "end") return false;
+    starts += 1;
+    if (starts >= 2) return true;
+  }
+  return false;
 }
 
 describe("parallel remote workspace repository preparation", () => {
@@ -161,6 +307,7 @@ describe("parallel remote workspace repository preparation", () => {
   let directory: string;
   let binDir: string;
   let source: Awaited<ReturnType<typeof origins>>;
+  let gates: CloneGate[] = [];
   beforeAll(async () => {
     directory = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "parallel-repositories-")));
     binDir = path.join(directory, "bin");
@@ -179,6 +326,8 @@ describe("parallel remote workspace repository preparation", () => {
       source.daemon.kill();
       await stopped;
     }
+    await Promise.all(gates.map(gate => gate.close()));
+    gates = [];
   });
   afterAll(async () => {
     if (db) await closeCheckpointDb(db, 1);
@@ -188,7 +337,7 @@ describe("parallel remote workspace repository preparation", () => {
     if (directory) await fs.rm(directory, { recursive: true, force: true });
   });
 
-  async function fresh(input: { urls: string[]; refs?: Array<string | null>; delays?: Record<string, number> }) {
+  async function fresh(input: { urls: string[]; refs?: Array<string | null> }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), environmentId = randomUUID(), runId = randomUUID();
     const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(directory, companyId))), provider: "s3" as const };
     await db.insert(companies).values({ id: companyId, name: "TEST workspaces", issuePrefix: `P${companyId.slice(0, 7)}` });
@@ -201,7 +350,9 @@ describe("parallel remote workspace repository preparation", () => {
     const lease = row! as EnvironmentLease;
     const fixtureDir = await fs.realpath(await fs.mkdtemp(path.join(directory, "fixture-")));
     await fs.mkdir(path.join(fixtureDir, "active"), { recursive: true });
-    const target = sandbox(await fs.mkdtemp(path.join(directory, "worker-")), lease, fixtureDir, binDir, input.delays ?? {});
+    const gate = await CloneGate.listen(path.join(fixtureDir, "gate.sock"));
+    gates.push(gate);
+    const target = sandbox(await fs.mkdtemp(path.join(directory, "worker-")), lease, fixtureDir, binDir, gate.socketPath);
     const repositories = input.urls.map((repoUrl, index) => {
       const id = randomUUID();
       const ref = input.refs?.[index] ?? null;
@@ -213,7 +364,7 @@ describe("parallel remote workspace repository preparation", () => {
       projectId: null, projectWorkspaceId: null, existingWorkspaceId: null,
       source: { kind: "empty" as const, repositories } });
     const workspaceInput = { db, storage, runId, target, workspace, lease, deferInitialSave: true };
-    return { input: workspaceInput, target, fixtureDir, repositories, companyId, issueId, agentId, environmentId };
+    return { input: workspaceInput, target, fixtureDir, gate, repositories, companyId, issueId, agentId, environmentId };
   }
 
   async function settleInitialStaging(ready: Awaited<ReturnType<typeof prepareRemoteWorkspace>>, runId: string) {
@@ -222,14 +373,21 @@ describe("parallel remote workspace repository preparation", () => {
 
   it("clones four repositories concurrently and keeps their pins in source order", async () => {
     const fixture = await fresh({ urls: source.urls.slice(0, 4) });
-    const started = performance.now();
-    const ready = await prepareRemoteWorkspace(fixture.input);
-    const elapsedMs = performance.now() - started;
+    const preparation = prepareRemoteWorkspace(fixture.input);
+    const started = await fixture.gate.waitForStarts(4);
+    expect(started).toHaveLength(4);
+    expect(fixture.gate.ends()).toHaveLength(0);
+    expect(fixture.gate.activeCount()).toBe(4);
+    for (const starter of started) {
+      fixture.gate.release(starter);
+      await fixture.gate.waitForEnd(starter.pid);
+    }
+    const ready = await preparation;
     await settleInitialStaging(ready, fixture.input.runId);
     const events = await readEvents(fixture.fixtureDir);
     expect(events.filter(event => event.event === "start")).toHaveLength(4);
-    // Sequential clones take the sum (4 s+); concurrent preparation takes one delay.
-    expect(elapsedMs).toBeLessThan(3_000);
+    expect(events.filter(event => event.event === "end")).toHaveLength(4);
+    expect(atLeastTwoStartsBeforeAnyEnd(events)).toBe(true);
     expect(maxConcurrent(events)).toBe(4);
     const recipe = initialRecipe(ready.workspace)!;
     expect(recipe.repositories).toEqual(fixture.repositories.map((repo, index) => ({
@@ -240,10 +398,16 @@ describe("parallel remote workspace repository preparation", () => {
 
   it("keeps preparation of one repository unchanged", async () => {
     const fixture = await fresh({ urls: [source.urls[0]!] });
-    const ready = await prepareRemoteWorkspace(fixture.input);
+    const preparation = prepareRemoteWorkspace(fixture.input);
+    const started = await fixture.gate.waitForStarts(1);
+    expect(started).toHaveLength(1);
+    fixture.gate.release(started[0]!);
+    await fixture.gate.waitForEnd(started[0]!.pid);
+    const ready = await preparation;
     await settleInitialStaging(ready, fixture.input.runId);
     const events = await readEvents(fixture.fixtureDir);
     expect(events.filter(event => event.event === "start")).toHaveLength(1);
+    expect(events.filter(event => event.event === "end")).toHaveLength(1);
     expect(maxConcurrent(events)).toBe(1);
     const repo = fixture.repositories[0]!;
     expect(initialRecipe(ready.workspace)!.repositories).toEqual([{
@@ -255,13 +419,36 @@ describe("parallel remote workspace repository preparation", () => {
 
   it("bounds concurrent clones to four when more repositories are configured", async () => {
     const fixture = await fresh({ urls: source.urls });
-    const started = performance.now();
-    const ready = await prepareRemoteWorkspace(fixture.input);
-    const elapsedMs = performance.now() - started;
+    const preparation = prepareRemoteWorkspace(fixture.input);
+    let started = await fixture.gate.waitForStarts(4);
+    expect(started).toHaveLength(4);
+    expect(fixture.gate.ends()).toHaveLength(0);
+    expect(fixture.gate.activeCount()).toBe(4);
+    const released = new Set<number>();
+    const releaseOne = async (starter: CloneEvent) => {
+      fixture.gate.release(starter);
+      released.add(starter.pid);
+      await fixture.gate.waitForEnd(starter.pid);
+    };
+    const eventIndex = (event: CloneEvent) => fixture.gate.events.indexOf(
+      fixture.gate.events.find(candidate => candidate.event === event.event && candidate.pid === event.pid)!);
+    await releaseOne(started[0]!);
+    started = await fixture.gate.waitForStarts(5);
+    expect(started).toHaveLength(5);
+    expect(eventIndex(started[4]!)).toBeGreaterThan(eventIndex(fixture.gate.ends().find(event => event.pid === started[0]!.pid)!));
+    await releaseOne(started[1]!);
+    started = await fixture.gate.waitForStarts(6);
+    expect(started).toHaveLength(6);
+    expect(eventIndex(started[5]!)).toBeGreaterThan(eventIndex(fixture.gate.ends().find(event => event.pid === started[1]!.pid)!));
+    for (const starter of started.slice(2)) {
+      if (!released.has(starter.pid)) await releaseOne(starter);
+    }
+    const ready = await preparation;
     await settleInitialStaging(ready, fixture.input.runId);
     const events = await readEvents(fixture.fixtureDir);
     expect(events.filter(event => event.event === "start")).toHaveLength(6);
-    expect(elapsedMs).toBeLessThan(5_000);
+    expect(events.filter(event => event.event === "end")).toHaveLength(6);
+    expect(atLeastTwoStartsBeforeAnyEnd(events)).toBe(true);
     expect(maxConcurrent(events)).toBe(4);
     expect(initialRecipe(ready.workspace)!.repositories.map(repo => repo.commit))
       .toEqual(REPO_NAMES.map(name => source.heads[name]));
@@ -271,10 +458,24 @@ describe("parallel remote workspace repository preparation", () => {
     const fixture = await fresh({
       urls: [source.urls[0]!, "git://127.0.0.1:1/absent", source.urls[2]!, source.urls[3]!],
       refs: ["missing-ref", null, null, null],
-      delays: { one: 1_000, absent: 200, three: 1_000, four: 1_000 },
     });
-    let failure: unknown;
-    try { await prepareRemoteWorkspace(fixture.input); } catch (error) { failure = error; }
+    const outcome = prepareRemoteWorkspace(fixture.input).then(
+      () => ({ failed: false as const }),
+      error => ({ failed: true as const, error }),
+    );
+    const started = await fixture.gate.waitForStarts(4);
+    expect(started).toHaveLength(4);
+    expect(fixture.gate.ends()).toHaveLength(0);
+    expect(fixture.gate.activeCount()).toBe(4);
+    for (const name of ["absent", "one", "three", "four"]) {
+      const starter = started.find(event => event.name === name);
+      expect(starter, `start event for ${name}`).toBeDefined();
+      fixture.gate.release(starter!);
+      await fixture.gate.waitForEnd(starter!.pid);
+    }
+    const result = await outcome;
+    expect(result.failed).toBe(true);
+    const failure = result.failed ? result.error : null;
     expect(failure).toBeInstanceOf(Error);
     expect((failure as Error).message).toBe(
       "remote_workspace_operation_failed: operation=repository exit=1; " +
@@ -284,6 +485,7 @@ describe("parallel remote workspace repository preparation", () => {
     const events = await readEvents(fixture.fixtureDir);
     expect(events.filter(event => event.event === "start")).toHaveLength(4);
     expect(events.filter(event => event.event === "end")).toHaveLength(4);
+    expect(maxConcurrent(events)).toBe(4);
     const roots = await fs.readdir(path.join(fixture.target.remoteCwd, ".paperclip-workspaces"));
     for (const root of roots) {
       const repositoriesDir = path.join(fixture.target.remoteCwd, ".paperclip-workspaces", root, ".paperclip-repositories");
