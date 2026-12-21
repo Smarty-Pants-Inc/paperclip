@@ -21,6 +21,7 @@ import {
   REUSABLE_SANDBOX_KEPT_AFTER_REPLACEMENT_KEY,
   REUSABLE_SANDBOX_RESUME_BUDGET_MS,
   keepReplacedReusableSandboxLease,
+  needsReplacementAfterSavedExport,
   retireReplacedReusableSandboxLease,
   reusableSandboxKeptAfterReplacement,
   reusableSandboxLeaseIsIdle,
@@ -2444,9 +2445,11 @@ function createSandboxEnvironmentDriver(
           }) : null;
           replacingUnretiredOwner = unretiredOwnerPlan !== null;
           let idleStartWaitSpent = false;
-          if (replacingUnretiredOwner) {
+          // Fork: restore a settled export on a new allocation rather than
+          // attempting to attach to its uncommitted Runner. Preserve the source.
+          if (replacingUnretiredOwner || await needsReplacementAfterSavedExport(db, reusableLease, input)) {
             replacementReason = "resume_failed";
-            replacementPlan = unretiredOwnerPlan;
+            replacementPlan = unretiredOwnerPlan ?? "keep";
           } else try {
             // One run spends a bounded budget resuming, retries included; the
             // provider's own start deadline (five minutes on Daytona) is not it.
