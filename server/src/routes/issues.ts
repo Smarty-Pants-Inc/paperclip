@@ -138,7 +138,7 @@ import { isDeepStrictEqual } from "node:util";
 import { Router, type Request, type Response } from "express";
 import multer from "multer";
 import { z } from "zod";
-import { and, asc, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import type { ChatChannelService } from "../services/chat-channels.js";
 import { ANTIGRAVITY_SWARM_COMMAND, ANTIGRAVITY_SWARM_UNAVAILABLE, antigravitySwarmCommentRefusal, antigravitySwarmRequestFromComment, antigravitySwarmRequestRefusal, applyAntigravitySwarmMarkers, loadAntigravitySwarmCommentMarkers, loadAntigravitySwarmCommentMarkersForIssues, recordAntigravitySwarmRequest, withAntigravitySwarmMarkers } from "../services/antigravity-swarm.js";
@@ -18070,6 +18070,27 @@ export function issueRoutes(
       const transactionalCommentSourceTrust = commentAttachmentIds?.length || commentWithAdapterOverrides || commentWithStructuredPayload || agentCommentUpdate
         ? patchActorSourceTrust ?? await sourceTrustForActorWrite(existing, actor)
         : undefined;
+      // A stop only needs the status transaction when it can relay to a
+      // parent or an assigned dependent. The locked receipt inside the
+      // transaction still decides the relay.
+      const stopNeedsRelayTransaction = stopRequested && (
+        Boolean(plannedParentId === undefined ? existing.parentId : plannedParentId) ||
+        (await db
+          .select({ blockingDependentId: issueRows.id })
+          .from(issueRelations)
+          .innerJoin(issueRows, eq(issueRows.id, issueRelations.relatedIssueId))
+          .where(and(
+            eq(issueRelations.companyId, existing.companyId),
+            eq(issueRelations.issueId, id),
+            eq(issueRelations.type, "blocks"),
+            eq(issueRows.companyId, existing.companyId),
+            ne(issueRows.id, id),
+            isNotNull(issueRows.assigneeAgentId),
+            notInArray(issueRows.status, ["done", "cancelled"]),
+          ))
+          .limit(1)
+        ).some(row => typeof row.blockingDependentId === "string")
+      );
       const shouldUseTransactionalIssueUpdate =
         Boolean(commentAttachmentIds?.length) ||
         agentCommentUpdate ||
@@ -18078,7 +18099,7 @@ export function issueRoutes(
         endPiHeldTurn ||
         Boolean(decision) ||
         Boolean(expectedExecutionStageId) ||
-        stopRequested ||
+        stopNeedsRelayTransaction ||
         persistTransitionActivityTransactionally ||
         reviewPolicySensitiveMutationRequested;
       try {
