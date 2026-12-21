@@ -8,7 +8,7 @@ import {
   EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, logActivityAfterCommit } from "./activity-log.js";
 import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
@@ -37,7 +37,7 @@ import { readRunCancellation } from "./run-cancellation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 import { gitStateSaveRest, readSystemRecovery } from "./system-recovery-state.js";
 import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
-import { preTurnFailure, preTurnRetrySession } from "./native-runtime/pre-turn-session.js";
+import { legacyPreTurnWriter, preTurnFailure, preTurnRetrySession } from "./native-runtime/pre-turn-session.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
@@ -226,6 +226,49 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
 
+/** A pre-upgrade keep may belong to a saved message, not the delivery worker.
+ * Under the task lock, pin its original writer or keep the message waiting and
+ * tell the person why. Never manufacture a receiver-only pin. */
+export async function legacySavedInputRefused(tx: Db, task: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">,
+  agentId: string, payload: Record<string, unknown>) {
+  const context = object(payload[DEFERRED_WAKE_CONTEXT_KEY]);
+  if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return false;
+  const { companyId, id: issueId } = task;
+  const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
+  if (!decision || !freshContinuationKeepsSession(decision.evidence) ||
+      Object.hasOwn(object(decision.evidence.freshContinuation), "preTurnWriter")) return false;
+  if (decision.evidence.continuationDelivery !== "not_requested" || task.assigneeAgentId !== agentId ||
+      decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return true;
+  const writer = await legacyPreTurnWriter(tx, { companyId, agentId, issueId, runId: decision.sourceRunId });
+  const current = and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, decision.id),
+    eq(issueRecoveryActions.status, "resolved"), eq(issueRecoveryActions.outcome, "restored"),
+    sql`${issueRecoveryActions.evidence}->>'continuationDelivery' = 'not_requested'`,
+    sql`${issueRecoveryActions.evidence}->'freshContinuation' = ${JSON.stringify(decision.evidence.freshContinuation)}::jsonb`);
+  if (writer) {
+    const [bound] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(),
+      evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{freshContinuation,preTurnWriter}', ${JSON.stringify(writer)}::jsonb)`,
+    }).where(current).returning({ id: issueRecoveryActions.id });
+    return !bound;
+  }
+  if (!["todo", "in_progress", "blocked"].includes(task.status)) return true;
+  const note = "Your message is saved, but the conversation could not be verified after the update. Send a new message to continue.";
+  const [stopped] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), outcome: "blocked", nextAction: note,
+    resolutionNote: note, evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"exhausted","continuationInvalidatedReason":"saved_session_unverified"}'::jsonb`,
+  }).where(current).returning({ id: issueRecoveryActions.id });
+  if (stopped) {
+    const svc = issueService(tx);
+    if (task.status !== "blocked") {
+      await svc.updateForCompany(issueId, companyId, { status: "blocked" }, tx);
+      await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
+        action: "issue.updated", entityType: "issue", entityId: issueId, runId: decision.sourceRunId,
+        details: { status: "blocked", previousStatus: task.status, reason: "saved_session_unverified" } });
+    }
+    await svc.addComment(issueId, note, {}, { authorType: "system",
+      presentation: systemNoticePresentation({ tone: "warning", title: "Couldn't answer your message" }) });
+  }
+  return true;
+}
+
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
   receivingRunId: string; context: Record<string, unknown> }) {
   delete input.context.preTurnRetrySession;
@@ -261,12 +304,13 @@ export async function savedInputContinuationSource(db: Db, input: { companyId: s
 async function savedInputContinuationDecision(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> }) {
   const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
   if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
-  const [record] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+  const [record] = await db.select({ id: issueRecoveryActions.id, returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
+    evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`)).limit(1);
-  return record ? { sourceRunId, evidence: record.evidence } : null;
+  return record ? { sourceRunId, ...record } : null;
 }
 
 function holdRunId(evidence: Record<string, unknown>): string | null {

@@ -6713,7 +6713,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (reconciledSourceRunId) return { kind: "deferred" as const };
             // Retry may arrive after the worker delivered the keep but before claim.
             // Return that very successor without merging the click's implicit reset.
-            const exactResume = activeExecutionRun.contextSnapshot?.requireSameSession === true;
+            const exactResume = activeExecutionRun.contextSnapshot?.requireSameSession === true ||
+              parseObject(activeExecutionRun.contextSnapshot?.preTurnRetrySession).receivingRunId === activeExecutionRun.id;
             if (exactResume && opts.failedRunId && activeExecutionRun.retryOfRunId === opts.failedRunId
                 && ["queued", "running"].includes(activeExecutionRun.status) && issue.assigneeAgentId === agentId
                 && activeExecutionRun.agentId === agentId && activeExecutionRun.contextSnapshot?.issueId === issue.id
