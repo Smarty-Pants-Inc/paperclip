@@ -1,23 +1,24 @@
 import { and, eq } from "drizzle-orm";
 import { agentWakeupRequests, heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
+import { hasOwnerChatInstructionAuthority } from "./owner-chat-instruction-authority.js";
 
 /**
  * Whether a run was started by the person's own message in the person's own chat with this agent, and by nothing else.
  *
- * It reads four records the server already keeps: the run, the wake requests that started or joined it, the comments
- * they name, and the chat. All six tests must hold:
+ * Taken from the server's existing test of a direct owner-chat turn (`hasOwnerChatInstructionAuthority`): the run's
+ * task is this agent's chat with the person; the run's responsible person and its accepted identity are the person's;
+ * the chat session has not been reset; and the person's own Agent Chat message (written by them, not deleted, after any
+ * reset boundary) started the run through the chat outbox's own wake (`conversation-comment:<message id>`, on demand),
+ * or a server-linked retry of that run carried the same accepted identity.
  *
- * 1. The chat: the run's task belongs to the company and is the chat of this agent with this person.
- * 2. The run has a recorded start (`wakeup_request_id`).
- * 3. The initiating request is the person's chat message: on demand, `issue_commented`, requested by that user, for
- *    the chat, with the key `conversation-comment:<comment id>`.
- * 4. The message is the person's, written by them: a direct human comment on the chat, by the server's own definition
- *    (no author agent, no derived agent, no creating run, author type user or empty, no outside chat channel).
- * 5. Nothing else joined the run: every other wake request with this run's id passes tests 3 and 4 too.
- * 6. The run's context agrees: every comment id the run was woken for is one of the verified messages.
+ * Added here:
+ * - nothing else joined the run: every other wake request with this run's id is the same person's own chat message
+ *   in the same chat, written by them;
+ * - the run's context agrees: every comment the run was woken for is one of those messages;
+ * - a retry counts only with a recorded start of its own;
+ * - a run whose person came from the company's default is never the person's own.
  *
- * A run whose person came from the company's default is never the person's own. Missing evidence refuses. The result
- * names the message that started the run; callers record its id, never its text.
+ * Missing evidence refuses. The result names the message that started the run; callers record its id, never its text.
  */
 
 export type PersonMessageOriginCode = "origin_not_person" | "origin_mixed" | "origin_unproven";
@@ -76,6 +77,7 @@ export async function evaluatePersonMessageOrigin(
       id: heartbeatRuns.id,
       issueId: heartbeatRuns.issueId,
       wakeupRequestId: heartbeatRuns.wakeupRequestId,
+      retryOfRunId: heartbeatRuns.retryOfRunId,
       contextSnapshot: heartbeatRuns.contextSnapshot,
     })
     .from(heartbeatRuns)
@@ -105,7 +107,7 @@ export async function evaluatePersonMessageOrigin(
     return refuse("origin_not_person");
   }
 
-  // Test 2: a recorded start.
+  // A recorded start of its own; a retry without one is refused.
   if (!run.wakeupRequestId) return refuse("origin_unproven");
 
   const wakeColumns = {
@@ -167,7 +169,14 @@ export async function evaluatePersonMessageOrigin(
   if (first === "missing") return refuse("origin_unproven");
   if (first !== "person") return refuse("origin_not_person");
 
-  // Test 5: nothing else joined the run.
+  // The server's own test of a direct owner-chat turn must hold too (identity, session, chat outbox).
+  if (!(await hasOwnerChatInstructionAuthority(db, {
+    companyId: input.companyId, agentId: input.agentId, runId: run.id, userId: input.personUserId,
+  }))) {
+    return refuse("origin_unproven");
+  }
+
+  // Added test: nothing else joined the run.
   const verified = new Set([originCommentId]);
   const joined = await db
     .select(wakeColumns)
@@ -182,7 +191,7 @@ export async function evaluatePersonMessageOrigin(
     verified.add(commentId);
   }
 
-  // Test 6: the run's context names no other comment.
+  // Added test: the run's context names no other comment.
   const contextCommentIds = [
     readString(context.wakeCommentId),
     ...(Array.isArray(context.wakeCommentIds) ? context.wakeCommentIds.map(readString) : []),

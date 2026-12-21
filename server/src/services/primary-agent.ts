@@ -1,6 +1,5 @@
 import { and, eq, isNotNull, ne, type SQL } from "drizzle-orm";
-import { agentMemberships, agents, authUsers, companyMemberships, principalPermissionGrants, userCompanyPreferences, type Db } from "@paperclipai/db";
-import { INBOX_READ_PERMISSION } from "./inbox-read-grant-scope.js";
+import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
@@ -141,12 +140,10 @@ export function primaryAgentService(db: Db) {
       return result.preference;
     },
     /**
-     * The person's own switch: their current primary agent may answer the cards and approvals that are theirs (off by
-     * default). The route lets only the signed-in person reach this, for their own row. Turning it on also gives their
-     * current primary agent the inbox:read grant scoped to them, as their own act, so the agent can see the cards it may
-     * answer; turning it off takes away only the grant that the switch gave. An agent that already holds an inbox:read
-     * grant keeps it as it is, and the switch neither widens nor removes it. One activity record names the person, the
-     * new choice and the grant; never the cards.
+     * The person's own switch: their current primary agent may answer the cards and approvals that are theirs, and read
+     * their Inbox while it is on (off by default). The route lets only the signed-in person reach this, for their own
+     * row. It writes no grant and touches none: the read right is decided from the switch at the time of each read.
+     * One activity record names the person and the new choice.
      */
     async setAnswersEnabled(companyId: string, userId: string, enabled: boolean) {
       const result = await db.transaction(async tx => {
@@ -156,50 +153,11 @@ export function primaryAgentService(db: Db) {
         if ((locked?.primaryAgentAnswersEnabled ?? false) === enabled) {
           return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication: null };
         }
-        let grantId: string | null = null;
-        let grantAgentId: string | null = null;
-        let grantOutcome: "given" | "already_held" | "removed" | "none" = "none";
-        if (enabled) {
-          grantAgentId = locked?.primaryAgentId ?? null;
-          if (grantAgentId) {
-            const [held] = await tx.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
-              eq(principalPermissionGrants.companyId, companyId), eq(principalPermissionGrants.principalType, "agent"),
-              eq(principalPermissionGrants.principalId, grantAgentId),
-              eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION))).for("update");
-            if (held) {
-              grantOutcome = "already_held";
-            } else {
-              const [created] = await tx.insert(principalPermissionGrants).values({
-                companyId, principalType: "agent", principalId: grantAgentId, permissionKey: INBOX_READ_PERMISSION,
-                scope: { userId }, grantedByUserId: userId,
-              }).returning({ id: principalPermissionGrants.id });
-              grantId = created?.id ?? null;
-              grantOutcome = "given";
-            }
-          }
-        } else if (locked?.primaryAgentAnswersGrantId) {
-          const [removed] = await tx.delete(principalPermissionGrants).where(and(
-            eq(principalPermissionGrants.id, locked.primaryAgentAnswersGrantId),
-            eq(principalPermissionGrants.companyId, companyId),
-            eq(principalPermissionGrants.permissionKey, INBOX_READ_PERMISSION),
-            eq(principalPermissionGrants.grantedByUserId, userId))).returning({
-            id: principalPermissionGrants.id, principalId: principalPermissionGrants.principalId });
-          if (removed) {
-            grantId = removed.id;
-            grantAgentId = removed.principalId;
-            grantOutcome = "removed";
-          }
-        }
-        await tx.update(userCompanyPreferences).set({
-          primaryAgentAnswersEnabled: enabled,
-          primaryAgentAnswersGrantId: enabled ? grantId : null,
-          updatedAt: new Date(),
-        }).where(preferenceWhere(companyId, userId));
+        await tx.update(userCompanyPreferences).set({ primaryAgentAnswersEnabled: enabled, updatedAt: new Date() })
+          .where(preferenceWhere(companyId, userId));
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId, action: "primary_agent.answers_updated",
-          entityType: "user_preference", entityId: userId,
-          details: { enabled, inboxReadGrant: grantOutcome, ...(grantAgentId ? { grantAgentId } : {}),
-            ...(grantId ? { grantId } : {}) },
+          entityType: "user_preference", entityId: userId, details: { enabled },
         });
         return { preference: { ...await primaryAgentService(txDb).get(companyId, userId), answersEnabled: enabled }, publication };
       });

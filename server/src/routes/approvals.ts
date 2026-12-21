@@ -58,7 +58,12 @@ function isStatusOnlyRecoveryContext(contextSnapshot: unknown) {
  */
 type ApprovalDecisionActor =
   | { actorType: "user"; actorId: string }
-  | { actorType: "agent"; actorId: string; agentId: string; runId: string };
+  | { actorType: "agent"; actorId: string; agentId: string; runId: string; forUserId: string };
+
+/** "For P" on every follow-on record of a decision a person's own primary agent made for them. */
+function decisionForDetails(actor: ApprovalDecisionActor) {
+  return actor.actorType === "agent" ? { answeredForUserId: actor.forUserId } : {};
+}
 
 function decisionActivityActor(actor: ApprovalDecisionActor) {
   return actor.actorType === "agent"
@@ -116,6 +121,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             ...approvalReviewPathContext(input.approvalId),
+            ...decisionForDetails(input.requestedBy),
           },
           requestedByActorType: input.requestedBy.actorType,
           requestedByActorId: input.requestedBy.actorId,
@@ -137,6 +143,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
           entityType: "approval",
           entityId: input.approvalId,
           details: {
+            ...decisionForDetails(input.requestedBy),
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             assigneeAgentId: issue.assigneeAgentId,
@@ -155,6 +162,7 @@ function approvalReviewPathWakes(db: Db, heartbeat: ReturnType<typeof heartbeatS
           entityType: "approval",
           entityId: input.approvalId,
           details: {
+            ...decisionForDetails(input.requestedBy),
             approvalStatus: input.approvalStatus,
             issueId: issue.id,
             assigneeAgentId: issue.assigneeAgentId,
@@ -514,7 +522,8 @@ export function approvalRoutes(
         throw forbidden("This approval is no longer one this agent may decide for the person", { code: "board_access_required" });
       }
     };
-    const decider: ApprovalDecisionActor = { actorType: "agent", actorId: owner.agentId, agentId: owner.agentId, runId: owner.runId };
+    const decider: ApprovalDecisionActor = { actorType: "agent", actorId: owner.agentId, agentId: owner.agentId, runId: owner.runId,
+      forUserId: owner.forUserId };
     return {
       found,
       owner: { ...owner, beforeDecision },
@@ -590,6 +599,7 @@ export function approvalRoutes(
               issueId: primaryIssueId,
               issueIds: linkedIssueIds,
               ...(primaryReviewPathContext ?? {}),
+              ...decisionForDetails(decider),
             },
             requestedByActorType: decider.actorType,
             requestedByActorId: decider.actorId,
@@ -616,6 +626,7 @@ export function approvalRoutes(
               requesterAgentId: approval.requestedByAgentId,
               wakeRunId: wakeRun?.id ?? null,
               linkedIssueIds,
+              ...decisionForDetails(decider),
             },
           });
         } catch (err) {

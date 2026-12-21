@@ -7,7 +7,7 @@ import {
 } from "./membership-read-cache.js";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
+import { agentIsRestricted, INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -169,6 +169,7 @@ export type AuthorizationDecision = {
     | "allow_role_default"
     | "allow_primary_peer_management"
     | "allow_user_inbox_policy"
+    | "allow_owner_switch"
     | "allow_direct_change"
     | "allow_consented_change"
     | "allow_legacy_agent_creator"
@@ -1219,6 +1220,33 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
       eq(companyMemberships.status, "active")))
     .leftJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId)));
+}
+
+/**
+ * Whether a person's own switch lets this agent read their Inbox now: the switch is on in this company, the agent is
+ * the person's current primary agent here (the person's membership active), the agent is not restricted, and the
+ * person's inbox agent policy does not refuse it (`disabled`, or an `allowlist` that leaves the agent out).
+ */
+export async function ownerSwitchAllowsInboxRead(
+  db: Db | DbTransaction,
+  companyId: string,
+  userId: string,
+  agentId: string,
+  agentPermissions: unknown,
+): Promise<boolean> {
+  if (agentIsRestricted(companyId, agentPermissions)) return false;
+  const [preference] = await db.select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
+    .from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
+      eq(userCompanyPreferences.primaryAgentId, agentId)));
+  if (!preference?.enabled) return false;
+  if (!(await primaryAgentOwners(db, companyId, agentId)).some((owner) => owner.userId === userId)) return false;
+  const [policy] = await db.select({ mode: userInboxAgentPolicies.mode, allowedAgentIds: userInboxAgentPolicies.allowedAgentIds })
+    .from(userInboxAgentPolicies)
+    .where(and(eq(userInboxAgentPolicies.companyId, companyId), eq(userInboxAgentPolicies.userId, userId)));
+  if (policy?.mode === "disabled") return false;
+  if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(agentId)) return false;
+  return true;
 }
 
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
@@ -3574,6 +3602,15 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           action: input.action,
           reason: "deny_missing_membership",
           explanation: "Actor agent is not active in the target company.",
+        });
+      }
+      // The person's own switch: while it is on, their current primary agent may read their Inbox, decided now.
+      // No grant row stands for it. Their inbox agent policy still refuses, even where a grant would override it.
+      if (await ownerSwitchAllowsInboxRead(db, companyId, targetUserId, actorAgentId, actorAgent.permissions)) {
+        return allow({
+          action: input.action,
+          reason: "allow_owner_switch",
+          explanation: "Allowed by the person's own switch: their primary agent may read their Inbox while it is on.",
         });
       }
       const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);

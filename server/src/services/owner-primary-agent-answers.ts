@@ -70,8 +70,25 @@ export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteract
   "suggest_tasks",
 ];
 
-/** Approval types on the first list. A record review sent as a board approval is not on it. */
+/** Approval types on the first list, when a plain site made the approval (see approvalFromPlainSite). */
 export const OWNER_PRIMARY_AGENT_APPROVAL_TYPES = ["request_board_approval", "approve_ceo_strategy"] as const;
+
+/**
+ * Approvals are sorted by the site that inserted them. Four statements insert an approval:
+ * - the approvals service's `create` (services/approvals.ts): for these two types only the approvals route
+ *   (POST /companies/{companyId}/approvals) calls it, and its whole effect is the approval row, its task links and the
+ *   requester's wake: plain;
+ * - the tool gateway's formal approval of a high-risk tool call (services/tool-gateway.ts), marked
+ *   `payload.source: "tool_gateway"`: not plain (its tool action is decided with it);
+ * - a record review (services/coordination/reviews.ts), marked `payload.kind: "record_requirement_review"`: not plain;
+ * - a budget override (services/budgets.ts), type `budget_override_required`: not on the list.
+ * Hires (`hire_agent`) are not on the list. A row that carries either marker is never treated as plain.
+ */
+export function approvalFromPlainSite(approval: { type: string; payload: Record<string, unknown> | null }) {
+  if (!(OWNER_PRIMARY_AGENT_APPROVAL_TYPES as readonly string[]).includes(approval.type)) return false;
+  const payload = readObject(approval.payload);
+  return payload.source !== "tool_gateway" && payload.kind !== "record_requirement_review";
+}
 
 export type OwnerPrimaryAgentRefusalCode =
   | PersonMessageOriginCode
@@ -147,7 +164,7 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
     "This agent raised this card itself, so it cannot answer it. The person answers it on the card, or tells this agent in its own chat so it can record their reply.",
   approval_requester_excluded: "This agent requested this approval itself, so it cannot decide it.",
   card_raised_by_owner_agent:
-    "Another primary agent of this person raised this card, so it waits for the person's own answer.",
+    "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
   own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
 };
 
@@ -224,7 +241,7 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     }
   } else {
     if (!(OWNER_PRIMARY_AGENT_APPROVAL_TYPES as readonly string[]).includes(card.approval.type)) return NOT_APPLICABLE;
-    if (readObject(card.approval.payload).kind === "record_requirement_review") return NOT_APPLICABLE;
+    if (!approvalFromPlainSite(card.approval)) return NOT_APPLICABLE;
   }
 
   // The live run, and the person it is for.
@@ -320,10 +337,9 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   const ownAgents = await personPrimaryAgentIds(db, forUserId);
   if (card.sourceKind === "issue_thread_interaction") {
     const interaction = card.interaction;
-    if (interaction.createdByAgentId === agentId || (interaction.sourceRunId && interaction.sourceRunId === runId)) {
-      return refused("interaction_creator_excluded", baseDetails);
-    }
-    if (interaction.createdByAgentId && ownAgents.has(interaction.createdByAgentId)) {
+    // This agent, its run, or any other primary agent of the person raised it: the person's own word is needed.
+    if (interaction.createdByAgentId === agentId || (interaction.sourceRunId && interaction.sourceRunId === runId)
+      || (interaction.createdByAgentId && ownAgents.has(interaction.createdByAgentId))) {
       return refused("card_raised_by_owner_agent", baseDetails);
     }
     if (interaction.ownClickRequired) return refused("own_click_required", baseDetails);

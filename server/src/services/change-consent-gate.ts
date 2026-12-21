@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { activityLog, issueThreadInteractions } from "@paperclipai/db";
+import { issueComments, issues, issueThreadInteractions } from "@paperclipai/db";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { RequestConfirmationPayload, RequestConfirmationResult } from "@paperclipai/shared";
 import { forbidden } from "../errors.js";
@@ -120,34 +120,48 @@ function expandTargetKeysForLegacyCompatibility(targetKeys: string[]) {
 }
 
 /**
- * The cards among `rows` that the verified relay answered: an agent recorded the bound person's own chat reply
- * (`resolve-from-comment`, resolution `relayed_human_decision`), with that comment's id on the card and in the
- * activity row that recorded it.
+ * The cards among `rows` that the verified relay answered. For every row, marked or older, the comment that the card's
+ * `result.commentId` names is read again and must pass the relay's own test (confirmation-comment-resolution.ts): a
+ * user's message by the bound person (the card's addressee, else the chat's person) on the same task, written after the
+ * card, not deleted, not quarantined, and written by no agent and no run. A card a person or an agent for a person
+ * resolved is not a relay.
  */
 async function verifiedRelayInteractionIds(
   db: Db | Parameters<Parameters<Db["transaction"]>[0]>[0],
   companyId: string,
-  rows: Array<{ id: string; result: unknown; resolvedByUserId: string | null; resolvedForUserId: string | null }>,
+  rows: Array<{ id: string; issueId: string; createdAt: Date; addresseeUserId: string | null; result: unknown;
+    resolvedByUserId: string | null; resolvedForUserId: string | null }>,
 ) {
-  const candidates = rows.filter((row) => {
+  const candidates = rows.flatMap((row) => {
     const commentId = (row.result as { commentId?: unknown } | null)?.commentId;
-    return typeof commentId === "string" && commentId.length > 0 && !row.resolvedByUserId && !row.resolvedForUserId;
+    return typeof commentId === "string" && commentId.length > 0 && !row.resolvedByUserId && !row.resolvedForUserId
+      ? [{ ...row, commentId }] : [];
   });
   if (candidates.length === 0) return new Set<string>();
-  const logged = await db
-    .select({ details: activityLog.details })
-    .from(activityLog)
-    .where(and(
-      eq(activityLog.companyId, companyId),
-      eq(activityLog.action, "issue.thread_interaction_accepted"),
-      sql`${activityLog.details} ->> 'resolution' = 'relayed_human_decision'`,
-      inArray(sql<string>`${activityLog.details} ->> 'interactionId'`, candidates.map((row) => row.id)),
-    ));
+  const [comments, chats] = await Promise.all([
+    db.select({
+      id: issueComments.id, issueId: issueComments.issueId, authorType: issueComments.authorType,
+      authorUserId: issueComments.authorUserId, authorAgentId: issueComments.authorAgentId,
+      createdByRunId: issueComments.createdByRunId, deletedAt: issueComments.deletedAt,
+      sourceTrust: issueComments.sourceTrust, createdAt: issueComments.createdAt,
+    }).from(issueComments).where(and(eq(issueComments.companyId, companyId),
+      inArray(issueComments.id, candidates.map((row) => row.commentId)))),
+    db.select({ id: issues.id, conversationUserId: issues.conversationUserId }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, candidates.map((row) => row.issueId)))),
+  ]);
+  const commentById = new Map(comments.map((comment) => [comment.id, comment]));
+  const chatPerson = new Map(chats.map((chat) => [chat.id, chat.conversationUserId]));
   const ids = new Set<string>();
-  for (const row of logged) {
-    const details = (row.details ?? {}) as Record<string, unknown>;
-    const card = candidates.find((candidate) => candidate.id === details.interactionId);
-    if (card && details.responseCommentId === (card.result as { commentId?: unknown }).commentId) ids.add(card.id);
+  for (const card of candidates) {
+    const comment = commentById.get(card.commentId);
+    const boundUserId = card.addresseeUserId ?? chatPerson.get(card.issueId) ?? null;
+    if (!comment || !boundUserId) continue;
+    const quarantined = (comment.sourceTrust as { disposition?: unknown } | null)?.disposition === "quarantined";
+    if (comment.issueId === card.issueId && comment.authorType === "user" && comment.authorUserId === boundUserId
+      && !comment.authorAgentId && !comment.createdByRunId && !comment.deletedAt && !quarantined
+      && comment.createdAt >= card.createdAt) {
+      ids.add(card.id);
+    }
   }
   return ids;
 }
@@ -193,6 +207,9 @@ export function changeConsentGateService(db: Db | Parameters<Parameters<Db["tran
           resolvedByUserId: issueThreadInteractions.resolvedByUserId,
           resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
           resolvedForUserId: issueThreadInteractions.resolvedForUserId,
+          issueId: issueThreadInteractions.issueId,
+          createdAt: issueThreadInteractions.createdAt,
+          addresseeUserId: issueThreadInteractions.addresseeUserId,
         })
         .from(issueThreadInteractions)
         .where(and(

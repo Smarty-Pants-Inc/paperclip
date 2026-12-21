@@ -4880,7 +4880,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
     // Fork: another person's inbox view needs the same inbox:read grant as GET /agents/me/inboxes/:userId, and is logged the same
     // way. The agent's responsible user (the person its run acts for) keeps reading their own view with no grant and no row.
     const grantRead = !isAgentsResponsibleUser(req, query.userId);
-    if (grantRead) await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId);
+    const inboxReadReason = grantRead ? await authorizeAgentInboxRead(db, access, req, req.actor.companyId, query.userId) : undefined;
     const issuesSvc = issueService(db);
     const rows = await issuesSvc.list(req.actor.companyId, {
       readCondition: await issueReadSqlCondition(db, req.actor),
@@ -4902,7 +4902,7 @@ function inlineAgentFileMimeType(filename: string): string | null {
 
     const visibleRows = rows.filter((_, index) => decisions[index]?.allowed);
     const body = await issueAttentionVisibilityService(db).redactRows(req.actor, req.actor.companyId, visibleRows);
-    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length);
+    if (grantRead) await recordAgentInboxRead(db, req, req.actor.companyId, query.userId, body.length, inboxReadReason);
     res.json(body);
   });
 

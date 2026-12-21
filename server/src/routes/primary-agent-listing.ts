@@ -6,7 +6,7 @@ import { forbidden, notFound } from "../errors.js";
 import { validate } from "../middleware/validate.js";
 import { isCloudSupportSession } from "../services/cloud-support-session.js";
 import { primaryAgentService } from "../services/primary-agent.js";
-import { hasCompanyAccess } from "./authz.js";
+import { hasCompanyAccess, signedInPerson } from "./authz.js";
 
 /**
  * The person themself, signed in through the browser: a session, or a Cloud workspace session that is not Paperclip
@@ -43,9 +43,7 @@ export function primaryAgentListingRoutes(db: Db) {
    */
   router.put("/companies/:companyId/primary-agent/me/answers", validate(updatePrimaryAgentAnswersSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    const signedIn = isSignedInPerson(req.actor)
-      || (req.actor.type === "board" && req.actor.source === "local_implicit" && Boolean(req.actor.userId));
-    if (!signedIn) throw forbidden("Only you, signed in, can let your primary agent answer your cards and approvals.");
+    if (!signedInPerson(req.actor)) throw forbidden("Only you, signed in, can let your primary agent answer your cards and approvals.");
     if (!hasCompanyAccess(req, companyId)
       || (req.actor.source !== "local_implicit"
         && !req.actor.memberships?.some(membership => membership.companyId === companyId && membership.status === "active"))) {

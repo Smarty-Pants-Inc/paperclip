@@ -2199,6 +2199,12 @@ function resolveRequestItemVerdictSubmissions(args: {
     if (newlyResolvedById.has(submitted.id)) {
       continue;
     }
+    // An item with a quality review stays on the card for a person, as the relay leaves it.
+    if (args.actor.ownerPrimaryAgentForUserId
+      && args.interaction.payload.items.find((item) => item.id === submitted.id)?.qualityReview) {
+      throw issueThreadInteractionResolutionError(403, "interaction_human_only",
+        "This item has a quality review, so it waits for a person's own verdict.", { itemId: submitted.id });
+    }
     newlyResolvedById.set(submitted.id, {
       id: submitted.id,
       verdict: submitted.verdict,
@@ -2206,6 +2212,8 @@ function resolveRequestItemVerdictSubmissions(args: {
       ...(args.actor.userId ? { resolvedByUserId: args.actor.userId } : {}),
       ...(args.actor.agentId ? { resolvedByAgentId: args.actor.agentId } : {}),
       ...(args.actor.runId ? { resolvedByRunId: args.actor.runId } : {}),
+      // Each item a person's own primary agent decided records the person it decided for.
+      ...(args.actor.ownerPrimaryAgentForUserId ? { resolvedForUserId: args.actor.ownerPrimaryAgentForUserId } : {}),
       resolvedAt: args.now,
     });
     newlyResolvedItemIds.push(submitted.id);

@@ -17,6 +17,7 @@ import {
 } from "./coordination/reviews.js";
 
 import { decisionPrioritizationService } from "./decision-prioritization.js";
+import { approvalFromPlainSite } from "./owner-primary-agent-answers.js";
 import { instanceSettingsService } from "./instance-settings.js";
 
 export function approvalRecords(db: Db) {
@@ -108,7 +109,7 @@ export function approvalRecords(db: Db) {
           const [locked] = await tx.select().from(approvals)
             .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id))).for("update");
           if (locked?.status !== "pending") throw unprocessable("Only pending approvals can request revision");
-          if (locked.payload?.kind === "record_requirement_review") throw unprocessable("A record review needs its reviewer");
+          if (!approvalFromPlainSite(locked)) throw unprocessable("This approval needs a person's own decision");
           await options.beforeDecision?.(locked, txDb);
           const now = new Date();
           return writeApprovalChange(txDb, locked.companyId, database => database.update(approvals)
@@ -248,10 +249,7 @@ export function approvalService(db: Db) {
     beforeDecision: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>,
   ) {
     const approval = await getExistingApproval(id);
-    if ((approval.type !== "request_board_approval" && approval.type !== "approve_ceo_strategy")
-      || approval.payload?.kind === "record_requirement_review") {
-      throw unprocessable("This approval needs a person's own decision");
-    }
+    if (!approvalFromPlainSite(approval)) throw unprocessable("This approval needs a person's own decision");
     return db.transaction(async tx => {
       const txDb = tx as unknown as Db;
       return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb));

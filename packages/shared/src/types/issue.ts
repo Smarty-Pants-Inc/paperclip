@@ -1874,6 +1874,8 @@ export interface RequestItemVerdictsResultItem {
   resolvedByUserId?: string | null;
   resolvedByAgentId?: string | null;
   resolvedByRunId?: string | null;
+  /** The person a primary agent gave this item's verdict for (their own switch on). */
+  resolvedForUserId?: string | null;
   resolvedAt: Date | string;
   commentId?: string | null;
 }

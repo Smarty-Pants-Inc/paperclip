@@ -54,6 +54,8 @@ export const issueThreadInteractions = pgTable(
     resolvedByUserId: text("resolved_by_user_id"),
     /** The person a main agent answered this card for (the owner's own switch); the resolver user stays empty then. */
     resolvedForUserId: text("resolved_for_user_id"),
+    /** How the card was resolved when it is not the resolver itself: `relayed_human_decision` for the relay of a person's own reply. */
+    resolutionSource: text("resolution_source"),
     /** Set by the asker when the card is made: only the person's own click answers it, never an agent for them. */
     ownClickRequired: boolean("own_click_required").notNull().default(false),
     payload: jsonb("payload").$type<IssueThreadInteractionPayload>().notNull(),

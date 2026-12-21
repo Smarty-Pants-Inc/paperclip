@@ -1,5 +1,5 @@
 {
-  "id": "557ff5c3-b6b9-4e1e-ae4c-18101c920370",
+  "id": "345a12a4-09b5-44cb-a7e6-5d44cf896fb6",
   "prevId": "a2f38d51-0161-4d93-9cb8-a65265cff7d7",
   "version": "7",
   "dialect": "postgresql",
@@ -50384,6 +50384,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "resolution_source": {
+          "name": "resolution_source",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": false
+        },
         "own_click_required": {
           "name": "own_click_required",
           "type": "boolean",
@@ -78053,12 +78059,6 @@
           "primaryKey": false,
           "notNull": true,
           "default": false
-        },
-        "primary_agent_answers_grant_id": {
-          "name": "primary_agent_answers_grant_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": false
         },
         "created_at": {
           "name": "created_at",

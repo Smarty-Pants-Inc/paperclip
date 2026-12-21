@@ -10106,7 +10106,7 @@ export function issueRoutes(
     const targetUserId = String(req.params.userId ?? "").trim();
     // The one authority for an agent's read of a person's inbox view, shared with GET /agents/me/inbox/mine?userId=
     // (agent-inbox-read.fork.ts): the key scope, company access and the inbox:read grant, each refusal logged.
-    await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
+    const inboxReadReason = await authorizeAgentInboxRead(db, access, req, companyId, targetUserId);
     const membership = await access.getMembership(companyId, "user", targetUserId);
     // The person's own read applies their admin rights. On a cloud-managed instance that elevation comes
     // from the request's stack role, which is not stored for the person, so the delegated view carries
@@ -10125,7 +10125,7 @@ export function issueRoutes(
       userId: targetUserId,
       actor: viewer,
       // Whose inbox, read by which agent in which run: no item contents, only how many items.
-      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length),
+      onRead: (body) => recordAgentInboxRead(db, req, companyId, targetUserId, body.issues.length, inboxReadReason),
     });
   });
 

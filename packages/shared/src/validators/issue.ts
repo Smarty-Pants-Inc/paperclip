@@ -2269,6 +2269,8 @@ export const requestItemVerdictsResultItemSchema = z
     resolvedByUserId: z.string().trim().min(1).max(255).nullable().optional(),
     resolvedByAgentId: z.string().guid().nullable().optional(),
     resolvedByRunId: z.string().guid().nullable().optional(),
+    /** The person a primary agent gave this item's verdict for (their own switch on). */
+    resolvedForUserId: z.string().trim().min(1).max(255).nullable().optional(),
     resolvedAt: z.union([z.string().datetime(), z.date()]),
     commentId: z.string().guid().nullable().optional(),
   })
