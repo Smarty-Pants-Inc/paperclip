@@ -21217,6 +21217,26 @@ export async function retryTransientRemoteCheckpointRead<T>(
   }
 }
 
+const REMOTE_CHECKPOINT_RESTORE_WAIT_MS = 120_000;
+
+/** In-box: wait for a moved box's lazy FUSE restore layer to leave this path's mount. */
+function remoteCheckpointRestoreWaitScript(sourcePath: string): string {
+  const escapedSource = sourcePath.replaceAll("'", "'\\''");
+  return [
+    "set -e",
+    `source='${escapedSource}'`,
+    `real=$(cd "$source" 2>/dev/null && pwd -P || printf '%s' "$source")`,
+    "started=$(date +%s)",
+    "while :; do",
+    String.raw`type=$(awk -v root="$real" 'BEGIN{best="";bestlen=-1}{sep=0;for(i=1;i<=NF;i++)if($i=="-"){sep=i;break}if(sep<=4)next;point=$5;gsub(/\\040/," ",point);prefix=(point=="/")?"/":point"/";if((root==point||index(root,prefix)==1)&&length(point)>=bestlen){best=point;bestlen=length(point);type=$(sep+1)}}END{if(best!="")print type}' /proc/self/mountinfo 2>/dev/null || true)`,
+    'case "$type" in fuse|fuseblk|fuse.*) ;; *) exit 0 ;; esac',
+    "now=$(date +%s)",
+    `[ $((now - started)) -lt ${REMOTE_CHECKPOINT_RESTORE_WAIT_MS / 1000} ] || exit 0`,
+    "sleep 1",
+    "done",
+  ].join("\n");
+}
+
 /**
  * Copy a remote runner directory into durable local state.
  *
@@ -21266,51 +21286,66 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let syncBytes: number | null = null;
     let snapshotStdoutNonEmpty = false;
     if (!input.providerSnapshot && excluded.length > 0) {
-      const checkpointId = randomUUID();
-      snapshotPath = posix.join(
-        posix.dirname(input.sourcePath),
-        `.paperclip-checkpoint-${checkpointId}`,
-      );
-      const archivePath = `${snapshotPath}.tar`;
       const escapedSource = input.sourcePath.replaceAll("'", "'\\''");
-      const escapedSnapshot = snapshotPath.replaceAll("'", "'\\''");
-      const escapedArchive = archivePath.replaceAll("'", "'\\''");
-      const snapshotResult = await input.runner.execute({
-        command: "sh",
-        args: [
-          "-c",
-          `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
-            `trap "rm -f '${escapedArchive}'" EXIT; ` +
-            `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
-            `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
-            // Preserve child modes for comparison, but never widen the 0700 staging root.
-            `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
-        ],
-        bypassSession: true,
-        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
-      });
-      if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
+      for (let attempt = 1; ; attempt++) {
+        const checkpointId = randomUUID();
+        snapshotPath = posix.join(
+          posix.dirname(input.sourcePath),
+          `.paperclip-checkpoint-${checkpointId}`,
+        );
+        const archivePath = `${snapshotPath}.tar`;
+        const escapedSnapshot = snapshotPath.replaceAll("'", "'\\''");
+        const escapedArchive = archivePath.replaceAll("'", "'\\''");
+        const snapshotResult = await input.runner.execute({
+          command: "sh",
+          args: [
+            "-c",
+            `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
+              `trap "rm -f '${escapedArchive}'" EXIT; ` +
+              `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
+              `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
+              // Preserve child modes for comparison, but never widen the 0700 staging root.
+              `tar ${input.onDeferredMode ? "--no-overwrite-dir -xpf" : "-xf"} '${escapedArchive}' -C '${escapedSnapshot}'`,
+          ],
+          bypassSession: true,
+          timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        });
+        if (snapshotResult.exitCode === 0 && !snapshotResult.timedOut) {
+          syncSourcePath = snapshotPath;
+          syncBytes = parsePositiveByteCount(snapshotResult.stdout);
+          snapshotStdoutNonEmpty = snapshotResult.stdout.trim().length > 0;
+          break;
+        }
         // A partial copy would hold sandbox disk that the next save needs.
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
         snapshotPath = null;
         if (
-          snapshotResult.timedOut ||
-          !SANDBOX_DISK_FULL_PATTERN.test(
+          !snapshotResult.timedOut &&
+          SANDBOX_DISK_FULL_PATTERN.test(
             `${snapshotResult.stderr}\n${snapshotResult.stdout}`,
           )
         ) {
-          const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
-          const reason = snapshotResult.timedOut ? "timeout"
-            : first.includes("file changed as we read it") ? "source_changed"
-            : first.includes("Permission denied") ? "permission_denied"
-            : first.includes("Read-only file system") ? "read_only" : "unknown";
-          throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
+          providerExclude = [...excluded];
+          break;
         }
-        providerExclude = [...excluded];
-      } else {
-        syncSourcePath = snapshotPath;
-        syncBytes = parsePositiveByteCount(snapshotResult.stdout);
-        snapshotStdoutNonEmpty = snapshotResult.stdout.trim().length > 0;
+        const first = snapshotResult.stderr.split("\n", 1)[0] ?? "";
+        const reason = snapshotResult.timedOut ? "timeout"
+          : first.includes("file changed as we read it") ? "source_changed"
+          : first.includes("Permission denied") ? "permission_denied"
+          : first.includes("Read-only file system") ? "read_only" : "unknown";
+        if (reason === "source_changed" && attempt === 1) {
+          // A moved box can serve its files from a lazy FUSE restore layer until
+          // the provider swaps in the real disk. Wait for that swap, then read
+          // the source once more; a real change still refuses on the retry.
+          await input.runner.execute({
+            command: "sh",
+            args: ["-c", remoteCheckpointRestoreWaitScript(input.sourcePath)],
+            bypassSession: true,
+            timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+          }).catch(() => undefined);
+          continue;
+        }
+        throw new Error(`runner_remote_checkpoint_snapshot_failed: ${reason}`);
       }
     }
     try {
