@@ -1,6 +1,6 @@
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
-import { sendPrimaryAgentLinkAct } from "../services/primary-agent-link-acts.js";
+import { readPrimaryAgentLinkAct, sendPrimaryAgentLinkAct } from "../services/primary-agent-link-acts.js";
 import {
   PrimaryAgentLinkSenderRefusal,
   listPrimaryAgentLinksForAgent,
@@ -40,6 +40,13 @@ export function agentPrimaryAgentLinkRoutes(db: Db) {
     try {
       const { receipt, created } = await sendPrimaryAgentLinkAct(db, actorOf(req), req.params.linkId as string, req.body);
       res.status(created ? 201 : 200).json(receipt);
+    } catch (error) {
+      answer(res, error);
+    }
+  });
+  router.get("/agents/me/primary-agent-links/:linkId/acts/:actId", async (req, res) => {
+    try {
+      res.json(await readPrimaryAgentLinkAct(db, actorOf(req), req.params.linkId as string, req.params.actId as string));
     } catch (error) {
       answer(res, error);
     }

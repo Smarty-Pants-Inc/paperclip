@@ -1,0 +1,874 @@
+// test-budget:allow-standalone-db: two servers in one process, each with its own embedded database and 127.0.0.1 listener, talking real HTTP
+//
+// Acts over a link between one person's primary agents on two servers: a primary agent on server A reads and changes
+// the model of the same person's primary agent on server B, and reads that agent's last run. Everything is driven
+// through the servers' own entry points: instance admins sign in to make the links and turn the switches, people sign
+// in to write in their chats and to stop their links, and each primary agent calls its own routes with its own key on
+// a live run. Server B is reached through a pass-through proxy at B's public address, which can drop one answer, so a
+// lost answer happens on the real HTTP path. What each server stored is read back from its own routes and database.
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { and, eq, sql } from "drizzle-orm";
+import request from "supertest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import {
+  activityLog, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers,
+  companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issueComments, issues, primaryAgentLinkActs,
+  primaryAgentLinks, userCompanyPreferences, type Db,
+} from "@paperclipai/db";
+import { createApp } from "../app.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const SESSION_HEADER = "x-test-session-user";
+const EXCHANGE = "/api/primary-agent-link-exchange";
+const M1 = "gpt-5.2";
+const M2 = "gpt-5.4";
+const M3 = "gpt-5.4-mini";
+const env = {
+  PAPERCLIP_PRIMARY_AGENT_LINKS_ALLOW_INSECURE_LOOPBACK: "true",
+  PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
+} as const;
+
+type TestServer = { name: string; db: Db; app: Awaited<ReturnType<typeof createApp>>; origin: string; stop(): Promise<void> };
+
+/** A pass-through proxy at server B's public address; `dropNextActAnswer` lets B answer one act, then cuts the reply. */
+type Proxy = { origin: string; dropNextActAnswer(): void; dropped(): number; close(): Promise<void> };
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("acts over a link between a person's primary agents on two servers", () => {
+  const previousEnv: Record<string, string | undefined> = {};
+  let a: TestServer;
+  let b: TestServer;
+  let proxy: Proxy;
+  let counter = 0;
+
+  async function listen(server: Server) {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    return (server.address() as AddressInfo).port;
+  }
+
+  async function startProxy(): Promise<{ proxy: Proxy; setTarget(port: number): void }> {
+    let target = 0;
+    let dropNext = false;
+    let droppedCount = 0;
+    const server = createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks);
+        let isAct = false;
+        if (req.url === EXCHANGE) {
+          try { isAct = JSON.parse(body.toString("utf8")).kind === "act"; } catch { isAct = false; }
+        }
+        const upstream = httpRequest({ host: "127.0.0.1", port: target, method: req.method, path: req.url, headers: req.headers }, (answer) => {
+          const parts: Buffer[] = [];
+          answer.on("data", (chunk: Buffer) => parts.push(chunk));
+          answer.on("end", () => {
+            if (isAct && dropNext) {
+              // B ran the act and answered; the answer never reaches A.
+              dropNext = false;
+              droppedCount += 1;
+              res.socket?.destroy();
+              return;
+            }
+            res.writeHead(answer.statusCode ?? 502, answer.headers);
+            res.end(Buffer.concat(parts));
+          });
+        });
+        upstream.on("error", () => { res.socket?.destroy(); });
+        upstream.end(body);
+      });
+    });
+    const port = await listen(server);
+    return {
+      setTarget: (value) => { target = value; },
+      proxy: {
+        origin: `http://127.0.0.1:${port}`,
+        dropNextActAnswer: () => { dropNext = true; },
+        dropped: () => droppedCount,
+        close: async () => { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); },
+      },
+    };
+  }
+
+  async function startServer(name: string, publicOrigin?: string): Promise<TestServer & { port: number }> {
+    const database = await startEmbeddedPostgresTestDatabase(`primary-agent-link-acts-${name}-`, { localOnly: true });
+    const db = createDb(database.connectionString);
+    const directory = await mkdtemp(join(tmpdir(), `primary-agent-link-acts-${name}-`));
+    const http = createServer();
+    const port = await listen(http);
+    const origin = publicOrigin ?? `http://127.0.0.1:${port}`;
+    const app = await createApp(db, {
+      uiMode: "none", serverPort: port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
+      storageService: createStorageService(createLocalDiskStorageProvider(directory)),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: names.get(userId) ?? "Made-up person", email: `${userId}@example.test` } } as never : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    return {
+      name, db, app, origin, port,
+      async stop() {
+        http.closeAllConnections();
+        await new Promise<void>((resolve) => http.close(() => resolve()));
+        await app.locals.paperclipShutdown?.();
+        await db.$client.end({ timeout: 5 });
+        await database.cleanup();
+        await rm(directory, { recursive: true, force: true });
+      },
+    };
+  }
+
+  // ---- Made-up people, companies and agents ----
+
+  const names = new Map<string, string>();
+  async function person(s: TestServer, label: string) {
+    const id = `${label.toLowerCase()}-${randomUUID().slice(0, 8)}`;
+    names.set(id, label);
+    await s.db.insert(authUsers).values({ id, name: label, email: `${id}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    return id;
+  }
+  async function instanceAdmin(s: TestServer) {
+    const id = await person(s, "Admin");
+    await s.db.insert(instanceUserRoles).values({ userId: id, role: "instance_admin" });
+    return id;
+  }
+  async function company(s: TestServer, name: string) {
+    const id = randomUUID();
+    await s.db.insert(companies).values({ id, name, issuePrefix: `X${id.replaceAll("-", "").slice(0, 7).toUpperCase()}` });
+    return id;
+  }
+  async function member(s: TestServer, companyId: string, userId: string, role: "owner" | "operator" = "operator") {
+    await s.db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: role, status: "active" });
+  }
+  /** An agent; when `primaryFor` names a person, it is that person's current primary agent in the company. */
+  async function agent(s: TestServer, companyId: string, name: string, primaryFor?: string, runner = false) {
+    const id = randomUUID();
+    // No adapter runs here. An agent on server A takes wakes on demand but holds its one run slot with an earlier
+    // run, so the heartbeat admits each wake and queues its run, and the test starts that run as the heartbeat would.
+    await s.db.insert(agents).values({ id, companyId, name, role: "engineer", status: "idle",
+      adapterType: runner ? "paperclip_runner" : "process", adapterConfig: runner ? { provider: "codex", model: M1 } : {},
+      runtimeConfig: { heartbeat: runner ? { enabled: false, wakeOnDemand: false } : { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await s.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: id, membershipRole: "member", status: "active" })
+      .onConflictDoNothing();
+    if (!runner) {
+      const slotTask = randomUUID();
+      counter += 1;
+      await s.db.insert(issues).values({ id: slotTask, companyId, issueNumber: 9000 + counter, identifier: `SLOT-${counter}`, title: "Earlier work",
+        status: "in_progress", workMode: "standard", assigneeAgentId: id });
+      const slotRun = randomUUID();
+      await s.db.insert(heartbeatRuns).values({ id: slotRun, companyId, agentId: id, status: "running", invocationSource: "assignment",
+        issueId: slotTask, startedAt: new Date(), contextSnapshot: { issueId: slotTask } });
+      await s.db.update(issues).set({ executionRunId: slotRun, checkoutRunId: slotRun }).where(eq(issues.id, slotTask));
+    }
+    if (primaryFor) {
+      await s.db.insert(userCompanyPreferences).values({ companyId, userId: primaryFor, primaryAgentId: id, primaryAgentInitialized: true })
+        .onConflictDoUpdate({ target: [userCompanyPreferences.companyId, userCompanyPreferences.userId], set: { primaryAgentId: id } });
+    }
+    return id;
+  }
+  async function agentKey(s: TestServer, companyId: string, agentId: string, responsibleUserId: string) {
+    const token = `agent-${randomUUID()}`;
+    await s.db.insert(agentApiKeys).values({ companyId, agentId, name: "Run key", responsibleUserId,
+      keyHash: createHash("sha256").update(token).digest("hex") });
+    return token;
+  }
+
+  const asPerson = (userId: string) => ({ [SESSION_HEADER]: userId, origin: "http://localhost:3100" });
+
+  /** An instance admin gives a member their role and the grant to configure agents, through the product's member route. */
+  async function grantConfigure(s: TestServer, admin: string, companyId: string, userId: string, role: "owner" | "operator") {
+    const members = await request(s.origin).get(`/api/companies/${companyId}/members`).set(asPerson(admin));
+    expect(members.status, JSON.stringify(members.body)).toBe(200);
+    const rows = (Array.isArray(members.body) ? members.body : members.body.members) as Array<{ id: string; principalId: string }>;
+    const memberId = rows.find((row) => row.principalId === userId)!.id;
+    const res = await request(s.origin).patch(`/api/companies/${companyId}/members/${memberId}/role-and-grants`).set(asPerson(admin))
+      .send({ membershipRole: role, grants: [{ permissionKey: "agents:configure" }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  }
+
+  /** The person's own chat with their primary agent, as the product keeps it. */
+  async function chatOf(s: TestServer, companyId: string, agentId: string, userId: string) {
+    const [existing] = await s.db.select().from(issues).where(and(eq(issues.companyId, companyId),
+      eq(issues.conversationAgentId, agentId), eq(issues.conversationUserId, userId)));
+    if (existing) return existing.id;
+    const id = randomUUID();
+    counter += 1;
+    await s.db.insert(issues).values({ id, companyId, issueNumber: 5000 + counter, identifier: `CHAT-${counter}-${id.slice(0, 6)}`,
+      title: "Chat", status: "todo", workMode: "standard", assigneeAgentId: agentId, visibility: "private",
+      conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", responsibleUserId: userId });
+    return id;
+  }
+
+  type Run = { runId: string; issueId: string; headers: Record<string, string> };
+
+  /** Starts a run of the agent on the task, bound to the wake receipt, as the heartbeat leaves it when the run starts. */
+  async function startRun(s: TestServer, input: { companyId: string; agentId: string; issueId: string; responsibleUserId: string | null;
+    keyUserId: string; receiptId: string | null; context?: Record<string, unknown>; invocationSource?: string }): Promise<Run> {
+    const runId = randomUUID();
+    await s.db.insert(heartbeatRuns).values({ id: runId, companyId: input.companyId, agentId: input.agentId, status: "running",
+      responsibleUserId: input.responsibleUserId, invocationSource: input.invocationSource ?? "on_demand", triggerDetail: "manual",
+      issueId: input.issueId, wakeupRequestId: input.receiptId, startedAt: new Date(),
+      contextSnapshot: { issueId: input.issueId, taskKey: input.issueId, ...input.context } });
+    if (input.receiptId) {
+      await s.db.update(agentWakeupRequests).set({ status: "claimed", runId, claimedAt: new Date() }).where(eq(agentWakeupRequests.id, input.receiptId));
+    }
+    await s.db.update(issues).set({ status: "in_progress", executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, input.issueId));
+    const token = await agentKey(s, input.companyId, input.agentId, input.keyUserId);
+    return { runId, issueId: input.issueId, headers: { authorization: `Bearer ${token}`, "x-paperclip-run-id": runId } };
+  }
+
+  /** The wake receipt a delivered chat comment leaves, as the chat's delivery asks the heartbeat for it. */
+  async function chatReceipt(s: TestServer, input: { companyId: string; agentId: string; issueId: string; commentId: string;
+    byType?: string; byId: string | null; reason?: string; source?: string; key?: string }) {
+    const key = input.key ?? `conversation-comment:${input.commentId}`;
+    const [existing] = await s.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.idempotencyKey, key)));
+    if (existing) return existing.id;
+    const [row] = await s.db.insert(agentWakeupRequests).values({ companyId: input.companyId, agentId: input.agentId,
+      source: input.source ?? "on_demand", triggerDetail: "manual", reason: input.reason ?? "issue_commented",
+      payload: { issueId: input.issueId, commentId: input.commentId }, status: "queued", idempotencyKey: key,
+      requestedByActorType: input.byType ?? "user", requestedByActorId: input.byId }).returning();
+    return row!.id;
+  }
+
+  /**
+   * The person writes in their own chat with their primary agent through the server's comment route; the run the
+   * message starts is then the one that acts.
+   */
+  async function personMessageRun(s: TestServer, companyId: string, agentId: string, userId: string): Promise<Run & { commentId: string }> {
+    const issueId = await chatOf(s, companyId, agentId, userId);
+    // The chat's earlier turn has ended, as it has before a person writes again.
+    await s.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(and(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "running")));
+    await s.db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    const sent = await request(s.origin).post(`/api/issues/${issueId}/comments`).set(asPerson(userId))
+      .send({ body: "Please check the other company's agent.", clientRequestId: randomUUID() });
+    expect(sent.status, JSON.stringify(sent.body)).toBe(201);
+    const commentId = sent.body.id as string;
+    // The chat's delivery asked the heartbeat for a wake; the heartbeat admitted it and queued its run.
+    const [receipt] = await s.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+      eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${commentId}`)));
+    expect(receipt, "the chat delivery's wake receipt").toBeDefined();
+    const [queued] = receipt?.runId ? await s.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, receipt.runId)) : [];
+    expect({ reason: receipt?.reason, by: receipt?.requestedByActorId, run: queued?.status, bound: queued?.wakeupRequestId })
+      .toEqual({ reason: "issue_commented", by: userId, run: "queued", bound: receipt?.id });
+    // It starts now, as the heartbeat starts a queued run when a slot frees.
+    await s.db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, queued!.id));
+    await s.db.update(issues).set({ status: "in_progress", executionRunId: queued!.id, checkoutRunId: queued!.id }).where(eq(issues.id, issueId));
+    const token = await agentKey(s, companyId, agentId, userId);
+    return { runId: queued!.id, issueId, commentId, headers: { authorization: `Bearer ${token}`, "x-paperclip-run-id": queued!.id } };
+  }
+
+  async function makeLink(s: TestServer, admin: string, companyId: string, userId: string, peer: { server: string; companyId: string; userId: string; companyName: string }) {
+    const res = await request(s.origin).post(`/api/companies/${companyId}/primary-agent-links`).set(asPerson(admin))
+      .send({ userId, peer, checkedAt: new Date(Date.now() - 60_000).toISOString() });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    return res.body.link.id as string;
+  }
+  async function adminLink(s: TestServer, admin: string, companyId: string, linkId: string) {
+    const res = await request(s.origin).get(`/api/companies/${companyId}/primary-agent-links`).set(asPerson(admin));
+    expect(res.status).toBe(200);
+    return (res.body.links as Array<{ id: string; state: string }>).find((link) => link.id === linkId)!;
+  }
+  async function audit(s: TestServer, admin: string, companyId: string, linkId: string) {
+    const res = await request(s.origin).get(`/api/companies/${companyId}/primary-agent-links/audit`).query({ linkId, limit: 500 }).set(asPerson(admin));
+    expect(res.status).toBe(200);
+    return { text: JSON.stringify(res.body), events: res.body.events as Array<Record<string, any>> };
+  }
+  async function configuration(s: TestServer, admin: string, agentId: string) {
+    const res = await request(s.origin).get(`/api/agents/${agentId}/configuration`).set(asPerson(admin));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body as { configurationRevision: string; adapterConfig: { model?: string }; status: string };
+  }
+  const patOrigin = () => `Pat's Smarty on Acorn, over the link (${new URL(a.origin).host})`;
+  const list = (s: TestServer, run: Run) => request(s.origin).get("/api/agents/me/primary-agent-links").set(run.headers);
+  const act = (s: TestServer, run: Run, linkId: string, input: { operation: string; arguments?: Record<string, unknown>; idempotencyKey: string }) =>
+    request(s.origin).post(`/api/agents/me/primary-agent-links/${linkId}/acts`).set(run.headers).send(input);
+  async function inboundActs(linkId: string) {
+    return b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.linkId, linkId), eq(primaryAgentLinkActs.direction, "inbound")));
+  }
+  /** B's own activity rows the acting primary agent wrote while an act ran, by act id. */
+  async function activityOf(actId: string) {
+    return b.db.select().from(activityLog).where(sql`${activityLog.details}->'viaPrimaryAgentLink'->>'actId' = ${actId}`);
+  }
+
+  // ---- The world ----
+  const w = {} as {
+    adminA: string; adminB: string;
+    oa: string; ob: string;
+    pA: string; qA: string; cyA: string; pB: string; qB: string;
+    saP: string; saQ: string; saCy: string; worker: string;
+    sbP: string; sbQ: string; unowned: string;
+    pLinkA: string; pLinkB: string; qLinkA: string; qLinkB: string;
+  };
+
+  beforeAll(async () => {
+    for (const [name, value] of Object.entries(env)) {
+      previousEnv[name] = process.env[name];
+      process.env[name] = value;
+    }
+    a = await startServer("a");
+    const started = await startProxy();
+    proxy = started.proxy;
+    const serverB = await startServer("b", proxy.origin);
+    started.setTarget(serverB.port);
+    b = serverB;
+    w.adminA = await instanceAdmin(a);
+    w.adminB = await instanceAdmin(b);
+    for (const [s, admin] of [[a, w.adminA], [b, w.adminB]] as const) {
+      const res = await request(s.origin).patch("/api/instance/settings/experimental").set(asPerson(admin)).send({ enablePrimaryAgentLinks: true });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+    }
+    w.oa = await company(a, "Acorn");
+    w.ob = await company(b, "Bluebird");
+    w.pA = await person(a, "Pat");
+    w.qA = await person(a, "Quinn");
+    w.cyA = await person(a, "Cy");
+    w.pB = await person(b, "Pat");
+    w.qB = await person(b, "Quinn");
+    await member(a, w.oa, w.pA, "owner");
+    await member(a, w.oa, w.qA);
+    await member(a, w.oa, w.cyA);
+    // Pat joins Bluebird as an operator; an instance admin then makes Pat an owner with the grant to configure agents.
+    await member(b, w.ob, w.pB);
+    await member(b, w.ob, w.qB);
+    w.saP = await agent(a, w.oa, "Pat's primary agent", w.pA);
+    w.saQ = await agent(a, w.oa, "Quinn's primary agent", w.qA);
+    w.saCy = await agent(a, w.oa, "Cy's primary agent", w.cyA);
+    w.worker = await agent(a, w.oa, "Worker");
+    w.sbP = await agent(b, w.ob, "Pat's primary agent in Bluebird", w.pB, true);
+    w.sbQ = await agent(b, w.ob, "Quinn's primary agent in Bluebird", w.qB, true);
+    w.unowned = await agent(b, w.ob, "Unowned test agent", undefined, true);
+    // SB-Q holds an effective direct grant to configure agents, given through the product by an instance admin, since
+    // what another person's primary agent may do is theirs or an instance admin's to change.
+    await member(b, w.ob, w.adminB, "owner");
+    // Pat and Quinn hold the grant to configure agents in Bluebird: the person's own ceiling then lets B's checks reach
+    // the primary-agent rule.
+    await grantConfigure(b, w.adminB, w.ob, w.pB, "owner");
+    await grantConfigure(b, w.adminB, w.ob, w.qB, "operator");
+    const granted = await request(b.origin).patch(`/api/agents/${w.sbQ}/permission-grants`).set(asPerson(w.adminB))
+      .send({ permissionKey: "agents:configure", enabled: true });
+    expect(granted.status, JSON.stringify(granted.body)).toBe(200);
+    w.pLinkA = await makeLink(a, w.adminA, w.oa, w.pA, { server: b.origin, companyId: w.ob, userId: w.pB, companyName: "Bluebird" });
+    w.pLinkB = await makeLink(b, w.adminB, w.ob, w.pB, { server: a.origin, companyId: w.oa, userId: w.pA, companyName: "Acorn" });
+    w.qLinkA = await makeLink(a, w.adminA, w.oa, w.qA, { server: b.origin, companyId: w.ob, userId: w.qB, companyName: "Bluebird" });
+    w.qLinkB = await makeLink(b, w.adminB, w.ob, w.qB, { server: a.origin, companyId: w.oa, userId: w.qA, companyName: "Acorn" });
+    for (const [s, admin, companyId, linkId] of [
+      [a, w.adminA, w.oa, w.pLinkA], [b, w.adminB, w.ob, w.pLinkB], [a, w.adminA, w.oa, w.qLinkA], [b, w.adminB, w.ob, w.qLinkB],
+    ] as const) {
+      expect((await adminLink(s, admin, companyId, linkId)).state).toBe("open");
+    }
+  }, 300_000);
+
+  afterAll(async () => {
+    await a?.stop();
+    await b?.stop();
+    await proxy?.close();
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }, 120_000);
+
+  it("refuses Quinn's act on Pat's agent on server B by B's own primary-agent rule, and lets Quinn's agent change an unowned agent", async () => {
+    const before = await configuration(b, w.adminB, w.sbP);
+    const quinn = await personMessageRun(a, w.oa, w.saQ, w.qA);
+    const refused = await act(a, quinn, w.qLinkA, { operation: "agent.model.update", idempotencyKey: "q-1",
+      arguments: { agentId: w.sbP, model: M2, expectedConfigurationRevision: before.configurationRevision } });
+    expect(refused.status, JSON.stringify(refused.body)).toBe(201);
+    expect(refused.body).toMatchObject({ state: "settled", status: 403, result: null,
+      refusal: { code: "RESPONSIBLE_USER_UNAUTHORIZED", reason: "deny_primary_agent_owner" } });
+    // B's own act record says the same.
+    const [receipt] = (await inboundActs(w.qLinkB)).filter((row) => row.actId === refused.body.actId);
+    expect(receipt).toMatchObject({ state: "settled", httpStatus: 403, agentId: w.sbQ,
+      projection: { refusal: { code: "RESPONSIBLE_USER_UNAUTHORIZED", reason: "deny_primary_agent_owner" } } });
+    const recordB = (await audit(b, w.adminB, w.ob, w.qLinkB)).events.find((event) => event.actId === refused.body.actId);
+    expect(recordB).toMatchObject({ event: "act_received", direction: "inbound", result: "refused", httpStatus: 403,
+      reason: "RESPONSIBLE_USER_UNAUTHORIZED", operation: "agent.model.update", primaryAgentId: w.sbQ });
+    expect((await configuration(b, w.adminB, w.sbP)).adapterConfig.model).toBe(M1);
+    // The control: the same grant changes an agent nobody owns.
+    const unowned = await configuration(b, w.adminB, w.unowned);
+    const allowed = await act(a, quinn, w.qLinkA, { operation: "agent.model.update", idempotencyKey: "q-2",
+      arguments: { agentId: w.unowned, model: M2, expectedConfigurationRevision: unowned.configurationRevision } });
+    expect(allowed.body, JSON.stringify(allowed.body)).toMatchObject({ state: "settled", status: 200,
+      result: { agentId: w.unowned, previousModel: M1, model: M2, unchanged: { provider: true, harness: true, binding: true } } });
+    expect((await configuration(b, w.adminB, w.unowned)).adapterConfig.model).toBe(M2);
+  }, 120_000);
+
+  it("refuses Quinn's own agent on server B the same change in its own run, on both builds", async () => {
+    const issueId = randomUUID();
+    counter += 1;
+    await b.db.insert(issues).values({ id: issueId, companyId: w.ob, issueNumber: 7000 + counter, identifier: `BQ-${counter}`, title: "Change a model",
+      status: "in_progress", workMode: "standard", assigneeAgentId: w.sbQ, responsibleUserId: w.qB });
+    const run = await startRun(b, { companyId: w.ob, agentId: w.sbQ, issueId, responsibleUserId: w.qB, keyUserId: w.qB, receiptId: null });
+    const current = await configuration(b, w.adminB, w.sbP);
+    const res = await request(b.origin).patch(`/api/agents/${w.sbP}`).set(run.headers)
+      .send({ adapterConfig: { model: M2 }, expectedConfigurationRevision: current.configurationRevision });
+    expect(res.status).toBe(403);
+    expect(res.body).toMatchObject({ code: "RESPONSIBLE_USER_UNAUTHORIZED", details: { reason: "deny_primary_agent_owner" } });
+  }, 60_000);
+
+  it("reads Pat's agent on server B from Pat's own chat, and changes its model, recorded on both servers", async () => {
+    // SB-P has a task session and runtime session state that a model change ends, and one earlier run on M1.
+    const earlier = randomUUID();
+    await b.db.insert(heartbeatRuns).values({ id: earlier, companyId: w.ob, agentId: w.sbP, status: "succeeded", invocationSource: "on_demand",
+      startedAt: new Date(Date.now() - 120_000), finishedAt: new Date(Date.now() - 60_000), usageJson: { model: M1 } });
+    await b.db.insert(agentTaskSessions).values({ companyId: w.ob, agentId: w.sbP, adapterType: "paperclip_runner", taskKey: "earlier-task",
+      sessionParamsJson: { sessionId: "made-up-session" }, lastRunId: earlier });
+    await b.db.insert(agentRuntimeState).values({ agentId: w.sbP, companyId: w.ob, adapterType: "paperclip_runner", sessionId: "made-up-session",
+      stateJson: { turn: 1 } }).onConflictDoNothing();
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const listed = await list(a, pat);
+    expect(listed.status).toBe(200);
+    expect(listed.body.links).toEqual([{ linkId: w.pLinkA, peerCompanyLabel: "Bluebird", state: "open", threadIssueId: null }]);
+
+    const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-1" });
+    expect(read.status, JSON.stringify(read.body)).toBe(201);
+    expect(read.body, JSON.stringify(read.body)).toMatchObject({ state: "settled", status: 200, replayed: false,
+      result: { agentId: w.sbP, model: M1, status: "idle" } });
+    const revision = read.body.result.configurationRevision as string;
+    expect(revision).toMatch(/^[0-9a-f]{64}$/);
+
+    const changed = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-1",
+      arguments: { model: M2, expectedConfigurationRevision: revision } });
+    expect(changed.status, JSON.stringify(changed.body)).toBe(201);
+    expect(changed.body).toMatchObject({ state: "settled", status: 200, replayed: false,
+      result: { agentId: w.sbP, previousModel: M1, model: M2, unchanged: { provider: true, harness: true, binding: true } } });
+    expect(changed.body.result.configurationRevision).not.toBe(revision);
+
+    // Read back three ways: a fresh read over the link, B's own record and revision, and both audits.
+    const again = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-2" });
+    expect(again.body.result).toMatchObject({ agentId: w.sbP, model: M2, configurationRevision: changed.body.result.configurationRevision });
+    expect((await configuration(b, w.adminB, w.sbP)).adapterConfig.model).toBe(M2);
+    const revisions = await request(b.origin).get(`/api/agents/${w.sbP}/config-revisions`).set(asPerson(w.adminB));
+    expect(revisions.body[0]).toMatchObject({ createdByAgentId: w.sbP, createdByUserId: null });
+    const sent = (await audit(a, w.adminA, w.oa, w.pLinkA));
+    const received = (await audit(b, w.adminB, w.ob, w.pLinkB));
+    const rowA = sent.events.find((event) => event.actId === changed.body.actId);
+    const rowB = received.events.find((event) => event.actId === changed.body.actId);
+    expect(rowA).toMatchObject({ event: "act_sent", direction: "outbound", result: "settled", httpStatus: 200, operation: "agent.model.update",
+      attempt: "run", userId: w.pA, primaryAgentId: w.saP, runId: pat.runId, taskId: pat.issueId, originCommentId: pat.commentId });
+    expect(rowB).toMatchObject({ event: "act_received", direction: "inbound", result: "settled", httpStatus: 200, operation: "agent.model.update",
+      attempt: "run", userId: w.pB, primaryAgentId: w.sbP, originLabel: patOrigin(), peerClaimedName: "Pat's primary agent" });
+    expect(rowA!.requestSha256).toBe(rowB!.requestSha256);
+    expect(rowA!.localGeneration).toBe(rowB!.peerGeneration);
+    // No body, model, statement or key in either audit.
+    for (const text of [sent.text, received.text]) expect(text).not.toMatch(new RegExp(`${M2}|${M1}|eyJ|"kid"`));
+    // B's own activity rows for the call name where it came from, from B's own half.
+    const activity = await activityOf(changed.body.actId);
+    expect(activity.map((row) => [row.action, row.actorType, row.actorId, (row.details as any).viaPrimaryAgentLink.origin]))
+      .toEqual([["agent.updated", "agent", w.sbP, patOrigin()]]);
+    // The model change ended SB-P's task sessions and runtime session state, as a change by hand does.
+    expect(await b.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, w.sbP))).toEqual([]);
+    const [runtime] = await b.db.select().from(agentRuntimeState).where(eq(agentRuntimeState.agentId, w.sbP));
+    expect(runtime?.sessionId ?? null).toBeNull();
+    // The saved model is M2; the last run, from before the change, is still recorded as it ran, on M1.
+    const [earlierRun] = await b.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, earlier));
+    expect(earlierRun!.usageJson).toEqual({ model: M1 });
+    // The answer went only into the calling run's record: nothing of it is in Pat's chat or any comment here.
+    const comments = await a.db.select().from(issueComments).where(eq(issueComments.companyId, w.oa));
+    expect(JSON.stringify(comments)).not.toContain(M2);
+  }, 180_000);
+
+  it("runs a repeated act once, settles a lost answer from B's receipt, and refuses another request under the same key", async () => {
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-3" });
+    const first = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-2",
+      arguments: { model: M3, expectedConfigurationRevision: read.body.result.configurationRevision } });
+    expect(first.body).toMatchObject({ state: "settled", status: 200, replayed: false });
+    const repeat = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-2",
+      arguments: { model: M3, expectedConfigurationRevision: read.body.result.configurationRevision } });
+    expect(repeat.status).toBe(200);
+    expect(repeat.body).toEqual({ ...first.body, replayed: true });
+    expect((await activityOf(first.body.actId)).filter((row) => row.action === "agent.updated")).toHaveLength(1);
+
+    // A lost answer: B runs the act, the reply is cut on the way back.
+    const read2 = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-4" });
+    proxy.dropNextActAnswer();
+    const lost = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-3",
+      arguments: { model: M2, expectedConfigurationRevision: read2.body.result.configurationRevision } });
+    expect(proxy.dropped()).toBe(1);
+    expect(lost.status, JSON.stringify(lost.body)).toBe(201);
+    expect(lost.body).toMatchObject({ state: "outcome_unknown", status: null, result: null });
+    const [onB] = (await inboundActs(w.pLinkB)).filter((row) => row.actId === lost.body.actId);
+    expect(onB).toMatchObject({ state: "settled", httpStatus: 200 });
+    const settled = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-3",
+      arguments: { model: M2, expectedConfigurationRevision: read2.body.result.configurationRevision } });
+    expect(settled.body).toMatchObject({ actId: lost.body.actId, state: "settled", status: 200, result: { previousModel: M3, model: M2 } });
+    expect((await activityOf(lost.body.actId)).filter((row) => row.action === "agent.updated")).toHaveLength(1);
+    // The same key with another request.
+    const conflict = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-3",
+      arguments: { model: M1, expectedConfigurationRevision: read2.body.result.configurationRevision } });
+    expect(conflict.status).toBe(409);
+    expect(conflict.body.code).toBe("idempotency_conflict");
+  }, 180_000);
+
+  it("refuses an act on Pat's link from Quinn's run, before anything reaches B", async () => {
+    const quinn = await personMessageRun(a, w.oa, w.saQ, w.qA);
+    const countBefore = (await inboundActs(w.pLinkB)).length;
+    const res = await act(a, quinn, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "q-on-p" });
+    expect(res.status).toBe(403);
+    expect(res.body.code).toBe("not_link_person");
+    expect((await inboundActs(w.pLinkB)).length).toBe(countBefore);
+  }, 60_000);
+
+  it("acts only from a run the person's own chat message started; each other start is refused with its own code", async () => {
+    const cy = await personMessageRun(a, w.oa, w.saCy, w.cyA);
+    expect((await list(a, cy)).body).toEqual({ links: [] });
+    const countBefore = (await inboundActs(w.pLinkB)).length;
+    const read = (run: Run, key: string) => act(a, run, w.pLinkA, { operation: "agent.model.read", idempotencyKey: key });
+    const outcomes: Record<string, unknown> = {};
+
+    // A worker in a run for Pat.
+    const workerTask = randomUUID();
+    counter += 1;
+    await a.db.insert(issues).values({ id: workerTask, companyId: w.oa, issueNumber: 8000 + counter, identifier: `W-${counter}`, title: "Work",
+      status: "in_progress", workMode: "standard", assigneeAgentId: w.worker, responsibleUserId: w.pA });
+    const worker = await startRun(a, { companyId: w.oa, agentId: w.worker, issueId: workerTask, responsibleUserId: w.pA, keyUserId: w.pA, receiptId: null });
+    outcomes.worker = (await read(worker, "w-1")).body.code;
+
+    // Pat's agent on a task Quinn filed.
+    const quinnsTask = randomUUID();
+    counter += 1;
+    await a.db.insert(issues).values({ id: quinnsTask, companyId: w.oa, issueNumber: 8000 + counter, identifier: `Q-${counter}`, title: "Quinn asks",
+      status: "in_progress", workMode: "standard", assigneeAgentId: w.saP, createdByUserId: w.qA, responsibleUserId: w.qA });
+    const forQuinn = await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: quinnsTask, responsibleUserId: w.qA, keyUserId: w.qA, receiptId: null });
+    outcomes.taskQuinnFiled = (await read(forQuinn, "qf-1")).body.code;
+
+    // Pat's chat, woken by Quinn's agent's comment.
+    const chat = await chatOf(a, w.oa, w.saP, w.pA);
+    const [peerComment] = await a.db.insert(issueComments).values({ companyId: w.oa, issueId: chat, body: "From Quinn's agent",
+      authorType: "agent", authorAgentId: w.saQ }).returning();
+    const peerReceipt = await chatReceipt(a, { companyId: w.oa, agentId: w.saP, issueId: chat, commentId: peerComment!.id, byType: "agent", byId: w.saQ });
+    const peerWoken = await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: chat, responsibleUserId: w.pA, keyUserId: w.pA, receiptId: peerReceipt,
+      context: { wakeCommentIds: [peerComment!.id] } });
+    outcomes.peerComment = (await read(peerWoken, "pc-1")).body.code;
+
+    // A monitor wake, a continuation wake and a retry with no recorded origin, on Pat's chat.
+    const monitorReceipt = await chatReceipt(a, { companyId: w.oa, agentId: w.saP, issueId: chat, commentId: randomUUID(), byType: "system", byId: null,
+      reason: "issue_monitor_due", source: "automation", key: `monitor:${randomUUID()}` });
+    outcomes.monitor = (await read(await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: chat, responsibleUserId: w.pA, keyUserId: w.pA,
+      receiptId: monitorReceipt }), "m-1")).body.code;
+    const continuationReceipt = await chatReceipt(a, { companyId: w.oa, agentId: w.saP, issueId: chat, commentId: randomUUID(), byType: "system", byId: null,
+      reason: "conversation_continuation", source: "automation", key: `continuation:${randomUUID()}` });
+    outcomes.continuation = (await read(await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: chat, responsibleUserId: w.pA, keyUserId: w.pA,
+      receiptId: continuationReceipt }), "c-1")).body.code;
+    outcomes.retry = (await read(await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: chat, responsibleUserId: w.pA, keyUserId: w.pA,
+      receiptId: null, context: { retryOfRunId: randomUUID() } }), "r-1")).body.code;
+
+    // A run Pat's message started, into which Quinn's agent's comment was also delivered.
+    const mixed = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const [late] = await a.db.insert(issueComments).values({ companyId: w.oa, issueId: mixed.issueId, body: "Also from Quinn's agent",
+      authorType: "agent", authorAgentId: w.saQ }).returning();
+    await a.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: mixed.issueId, wakeCommentIds: [mixed.commentId, late!.id] } })
+      .where(eq(heartbeatRuns.id, mixed.runId));
+    outcomes.mixedInputs = (await read(mixed, "mx-1")).body.code;
+
+    expect(outcomes).toEqual({
+      worker: "not_a_primary_agent", taskQuinnFiled: "responsible_person_mismatch", peerComment: "origin_not_person",
+      monitor: "origin_not_person", continuation: "origin_not_person", retry: "origin_unproven", mixedInputs: "origin_mixed",
+    });
+    expect((await inboundActs(w.pLinkB)).length).toBe(countBefore);
+    // The control: Pat's fresh message starts a run that acts.
+    const fresh = await personMessageRun(a, w.oa, w.saP, w.pA);
+    expect((await read(fresh, "fresh-1")).body).toMatchObject({ state: "settled", status: 200, result: { agentId: w.sbP } });
+    expect((await list(a, cy)).body).toEqual({ links: [] });
+  }, 180_000);
+
+  it("stops at every stop, tells A's own refusal from B's, and lets only a model change through while SB-P is paused", async () => {
+    let n = 0;
+    const readNow = async () => act(a, await personMessageRun(a, w.oa, w.saP, w.pA), w.pLinkA, { operation: "agent.model.read", idempotencyKey: `stop-${n += 1}` });
+    // Where the refusal came from: A's own (a code on A's answer, nothing reaches B) or B's at the exchange (a settled refusal).
+    const where = (res: { body: any }) => res.body.code ? ["A", res.body.code] : ["B", res.body.state, res.body.refusal?.code];
+    const reconfirm = async () => {
+      await request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/${w.pLinkA}/reissue`).set(asPerson(w.adminA)).send({});
+      expect((await adminLink(a, w.adminA, w.oa, w.pLinkA)).state).toBe("open");
+    };
+    const seen: Record<string, unknown> = {};
+    // Pat's own Stop on A: A refuses at once, nothing reaches B.
+    const countBefore = (await inboundActs(w.pLinkB)).length;
+    expect((await request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/me/${w.pLinkA}/stop`).set(asPerson(w.pA)).send({})).status).toBe(200);
+    seen.patStopA = where(await readNow());
+    expect((await inboundActs(w.pLinkB)).length).toBe(countBefore);
+    expect((await request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/me/${w.pLinkA}/restart`).set(asPerson(w.pA)).send({})).status).toBe(200);
+    await reconfirm();
+    // Pat's own Stop on B: B refuses the exchange call.
+    expect((await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/me/${w.pLinkB}/stop`).set(asPerson(w.pB)).send({})).status).toBe(200);
+    // B tells A of the stop once, so A refuses at once and nothing reaches B.
+    const bRowsBefore = (await inboundActs(w.pLinkB)).length;
+    seen.patStopB = where(await readNow());
+    expect((await inboundActs(w.pLinkB)).length).toBe(bRowsBefore);
+    expect((await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/me/${w.pLinkB}/restart`).set(asPerson(w.pB)).send({})).status).toBe(200);
+    await reconfirm();
+    // Bluebird's own setting off.
+    expect((await request(b.app).put(`/api/companies/${w.ob}/primary-agents-cross-company`).set(asPerson(w.pB)).send({ enabled: false })).status).toBe(200);
+    // With contact off B sends nothing: A learns only from B's refusal at the exchange.
+    seen.settingOff = where(await readNow());
+    expect((await request(b.app).put(`/api/companies/${w.ob}/primary-agents-cross-company`).set(asPerson(w.pB)).send({ enabled: true })).status).toBe(200);
+    await reconfirm();
+    // B's kill switch.
+    expect((await request(b.origin).patch("/api/instance/settings/general").set(asPerson(w.adminB)).send({ primaryAgentLinksStopped: true })).status).toBe(200);
+    seen.killSwitch = where(await readNow());
+    expect((await request(b.origin).patch("/api/instance/settings/general").set(asPerson(w.adminB)).send({ primaryAgentLinksStopped: false })).status).toBe(200);
+    await reconfirm();
+    // An admin's stop of B's half.
+    expect((await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${w.pLinkB}/admin-stop`).set(asPerson(w.adminB)).send({})).status).toBe(200);
+    seen.adminStop = where(await readNow());
+    expect((await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${w.pLinkB}/admin-restart`).set(asPerson(w.adminB)).send({})).status).toBe(200);
+    await reconfirm();
+    expect(seen).toEqual({
+      patStopA: ["A", "link_stopped"],
+      patStopB: ["A", "link_stopped"],
+      settingOff: ["B", "settled", "paused"],
+      killSwitch: ["B", "settled", "paused"],
+      adminStop: ["A", "link_stopped"],
+    });
+    expect((await readNow()).body).toMatchObject({ state: "settled", status: 200 });
+
+    // SB-P paused: a model change runs and wakes, resumes and re-budgets nothing; a read is refused as paused.
+    // An instance admin on B pauses it, signed in (Pat's grants here are only the one this proof needs).
+    const paused = await request(b.origin).post(`/api/agents/${w.sbP}/pause`).set(asPerson(w.adminB)).send({});
+    expect(paused.status, JSON.stringify(paused.body)).toBe(200);
+    const pausedBefore = await b.db.select().from(agents).where(eq(agents.id, w.sbP));
+    const wakesBefore = (await b.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.sbP))).length;
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const readPaused = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "paused-read" });
+    const other = await configuration(b, w.adminB, w.unowned);
+    const otherPaused = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "paused-other",
+      arguments: { agentId: w.unowned, model: M3, expectedConfigurationRevision: other.configurationRevision } });
+    const current = await configuration(b, w.adminB, w.sbP);
+    const changePaused = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "paused-change",
+      arguments: { model: M1, expectedConfigurationRevision: current.configurationRevision } });
+    expect([readPaused.body.refusal?.code, otherPaused.body.refusal?.code]).toEqual(["receiver_agent_paused", "receiver_agent_paused"]);
+    expect(changePaused.body).toMatchObject({ state: "settled", status: 200, result: { model: M1 } });
+    const [pausedAfter] = await b.db.select().from(agents).where(eq(agents.id, w.sbP));
+    expect({ status: pausedAfter!.status, budget: pausedAfter!.budgetMonthlyCents })
+      .toEqual({ status: "paused", budget: pausedBefore[0]!.budgetMonthlyCents });
+    expect((await b.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, w.sbP))).length).toBe(wakesBefore);
+    expect((await request(b.origin).post(`/api/agents/${w.sbP}/resume`).set(asPerson(w.adminB)).send({})).status).toBe(200);
+  }, 300_000);
+
+  it("never answers a card or an approval on B: such an act is refused by the act's own rule, and B's state is unchanged", async () => {
+    const [approval] = await b.db.insert(approvals).values({ companyId: w.ob, type: "hire_agent", requestedByAgentId: w.sbP, status: "pending",
+      payload: { name: "Made-up hire" } }).returning();
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const countBefore = (await inboundActs(w.pLinkB)).length;
+    const outcomes = [];
+    for (const operation of ["approval.approve", "interaction.respond", "agent.key.create", "primary_agent_link.stop"]) {
+      const res = await act(a, pat, w.pLinkA, { operation, arguments: { approvalId: approval!.id }, idempotencyKey: `never-${operation}` });
+      outcomes.push([operation, res.status, res.body.code]);
+    }
+    expect(outcomes).toEqual([
+      ["approval.approve", 422, "operation_not_allowed"], ["interaction.respond", 422, "operation_not_allowed"],
+      ["agent.key.create", 422, "operation_not_allowed"], ["primary_agent_link.stop", 422, "operation_not_allowed"],
+    ]);
+    const [after] = await b.db.select().from(approvals).where(eq(approvals.id, approval!.id));
+    expect(after!.status).toBe("pending");
+    expect((await inboundActs(w.pLinkB)).length).toBe(countBefore);
+  }, 120_000);
+
+  // ---- In this box only, where the test can sign: a made-up other server with keys of its own ----
+
+  type Signer = { kid: string; privateKey: KeyObject; jwk: { x: string; y: string }; thumbprint: string };
+  function newKey(): Signer {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+    const thumbprint = createHash("sha256").update(JSON.stringify({ crv: "P-256", kty: "EC", x: jwk.x, y: jwk.y })).digest("base64url");
+    return { kid: `made-up-${randomUUID()}`, privateKey, jwk, thumbprint };
+  }
+  const requestHash = (operation: string, args: Record<string, unknown> = {}) =>
+    createHash("sha256").update(`{"arguments":${JSON.stringify(args)},"operation":${JSON.stringify(operation)}}`).digest("hex");
+
+  async function madeUpPeer() {
+    let published: Signer[] = [newKey()];
+    const companyId = randomUUID();
+    const server = createServer((req, res) => {
+      if (req.method === "GET" && req.url === `/oidc/companies/${companyId}/primary-agent-links/jwks.json`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ keys: published.map((key) => ({ kty: "EC", crv: "P-256", x: key.jwk.x, y: key.jwk.y, kid: key.kid, alg: "ES256", use: "sig" })) }));
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, state: "open", generation: 0, kinds: ["act", "hello", "stop"] }));
+      });
+    });
+    const port = await listen(server);
+    const base = `http://127.0.0.1:${port}`;
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    function statement(key: Signer, input: { toUser: string; fromUser: string; kind: string; body: string; vouchFor?: Signer[] }) {
+      const now = Math.floor(Date.now() / 1000);
+      const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid: key.kid });
+      const claims = part({
+        iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${input.fromUser}`,
+        aud: `${b.origin}${EXCHANGE}`, to_company: w.ob, to_user: input.toUser, kind: input.kind,
+        body_sha256: createHash("sha256").update(input.body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID(),
+        ...(input.vouchFor ? { link_keys: input.vouchFor.map((next) => ({ kid: next.kid, thumbprint: next.thumbprint })) } : {}),
+      });
+      const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: key.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+      return `${header}.${claims}.${signature}`;
+    }
+    async function post(assertion: string, body: string) {
+      const res = await fetch(`${b.origin}${EXCHANGE}`, { method: "POST",
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": assertion }, body });
+      return { status: res.status, body: await res.json().catch(() => null) as any };
+    }
+    return {
+      base, companyId,
+      keys: () => published,
+      publish: (keys: Signer[]) => { published = keys; },
+      statement, post,
+      close: async () => { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); },
+    };
+  }
+
+  it("checks an act's statement in stages, and trusts a key for acts only at the make, a re-issue or by a trusted key's signature", async () => {
+    const peer = await madeUpPeer();
+    try {
+      const rae = await person(b, "Rae");
+      await member(b, w.ob, rae);
+      await grantConfigure(b, w.adminB, w.ob, rae, "operator");
+      const raeAgent = await agent(b, w.ob, "Rae's primary agent", rae, true);
+      const remoteRae = `remote-${randomUUID()}`;
+      const linkId = await makeLink(b, w.adminB, w.ob, rae, { server: peer.base, companyId: peer.companyId, userId: remoteRae, companyName: "Juniper" });
+      const half = async () => (await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId)))[0]!;
+      const k1 = peer.keys()[0]!;
+      const results: Record<string, unknown> = {};
+      // First pairing: the make recorded the key set at the half's address.
+      results.firstPairing = (await half()).trustedKeys?.map((key) => [key.kid === k1.kid, key.via, key.thumbprint === k1.thumbprint]);
+      const hello = () => JSON.stringify({ kind: "hello", generation: 0 });
+      const sendHello = (key: Signer, vouchFor?: Signer[]) => { const body = hello(); return peer.post(peer.statement(key, { toUser: rae, fromUser: remoteRae, kind: "hello", body, vouchFor }), body); };
+      expect((await sendHello(k1)).status).toBe(200);
+      expect((await adminLink(b, w.adminB, w.ob, linkId)).state).toBe("open");
+      const envelope = async (operation: string, extra: Record<string, unknown> = {}) => JSON.stringify({ kind: "act", generation: 0,
+        peerGeneration: (await half()).stopGeneration, actId: randomUUID(), requestSha256: requestHash(operation), attempt: "run",
+        operation, arguments: {}, ...extra });
+      const sendAct = async (key: Signer, body: string) => peer.post(peer.statement(key, { toUser: rae, fromUser: remoteRae, kind: "act", body }), body);
+
+      // A first act, signed with the trusted key: it runs, and B names where it came from from its own half.
+      const body1 = await envelope("agent.model.read");
+      const signed1 = peer.statement(k1, { toUser: rae, fromUser: remoteRae, kind: "act", body: body1 });
+      const first = await peer.post(signed1, body1);
+      results.trusted = [first.status, first.body?.result, first.body?.status, first.body?.projection?.agentId === raeAgent];
+      // A status query for it runs nothing and answers its settlement; one for an act B never saw answers not_found.
+      const actId1 = JSON.parse(body1).actId;
+      const status = async (actId: string) => {
+        const body = JSON.stringify({ kind: "act", generation: 0, peerGeneration: (await half()).stopGeneration, actId,
+          requestSha256: requestHash("agent.model.read"), attempt: "status" });
+        return (await sendAct(k1, body)).body?.result;
+      };
+      results.statusQueries = [await status(actId1), await status(randomUUID())];
+      // The same statement again: refused as used. A body changed after signing: refused as not bound to it.
+      results.usedTwice = [(await peer.post(signed1, body1)).status, (await peer.post(signed1, body1)).body?.code];
+      const altered = body1.replace(`"actId":"${actId1}"`, `"actId":"${randomUUID()}"`);
+      const changedBody = await peer.post(peer.statement(k1, { toUser: rae, fromUser: remoteRae, kind: "act", body: body1 }), altered);
+      results.bodyChanged = [changedBody.status, changedBody.body?.code];
+      // A sending name of the other server's own: kept only as its claim; the name B shows is built from its half.
+      const named = await sendAct(k1, await envelope("agent.model.read", { senderName: "Someone else's Smarty" }));
+      const tooLongName = await sendAct(k1, await envelope("agent.model.read", { senderName: "x".repeat(81) }));
+      results.named = [named.status, named.body?.result, tooLongName.status, tooLongName.body?.code];
+      // An operation that is never allowed: refused by the act's own rule, and recorded.
+      const never = await sendAct(k1, await envelope("approval.approve"));
+      results.never = [never.status, never.body?.status, never.body?.refusal?.code];
+
+      // A planned rotation, on a quiet link: the next key is published, the active key vouches for it by signature in a
+      // hello, and acts continue on it after the switch with no admin.
+      const k3 = newKey();
+      peer.publish([k1, k3]);
+      expect((await sendHello(k1, [k1, k3])).status).toBe(200);
+      peer.publish([k3]);
+      const rotated = await sendAct(k3, await envelope("agent.model.read"));
+      results.plannedRotation = [rotated.status, rotated.body?.result];
+      results.vouched = (await half()).trustedKeys?.find((key) => key.kid === k3.kid)?.vouchedBy === k1.kid;
+
+      // An emergency rotation there: a key nobody trusted vouched for. A hello still verifies (by the address); an act
+      // does not, the half's acts then wait for a re-issue, and the trusted key is refused too until then.
+      const k2 = newKey();
+      peer.publish([k2]);
+      // An admin's stop and restart drop the cached key set, as after an emergency rotation.
+      await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkId}/admin-stop`).set(asPerson(w.adminB)).send({});
+      await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkId}/admin-restart`).set(asPerson(w.adminB)).send({});
+      results.helloNewKey = (await sendHello(k2, [k2])).status;
+      const untrusted = await sendAct(k2, await envelope("agent.model.read"));
+      results.untrustedKey = [untrusted.status, untrusted.body?.code, (await adminLink(b, w.adminB, w.ob, linkId) as any).actsNeedReissue];
+      peer.publish([k2, k3]);
+      results.waitsForReissue = (await sendAct(k3, await envelope("agent.model.read"))).body?.code;
+
+      // A re-issue records a new trust decision from the key set at the address; the old key is no longer trusted.
+      peer.publish([k2]);
+      expect((await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${linkId}/reissue`).set(asPerson(w.adminB)).send({})).status).toBe(200);
+      results.reissuedTrust = (await half()).trustedKeys?.map((key) => [key.kid === k2.kid, key.via]);
+      expect((await sendHello(k2)).status).toBe(200);
+      const afterReissue = await sendAct(k2, await envelope("agent.model.read"));
+      peer.publish([k2, k3]);
+      const oldKey = await sendAct(k3, await envelope("agent.model.read"));
+      results.afterReissue = [afterReissue.status, afterReissue.body?.result, oldKey.status, oldKey.body?.code];
+
+      expect(results).toEqual({
+        firstPairing: [[true, "make", true]],
+        trusted: [200, "settled", 200, true],
+        statusQueries: ["settled", "not_found"],
+        usedTwice: [409, "statement_replayed"],
+        bodyChanged: [401, "assertion_invalid"],
+        named: [200, "settled", 422, "envelope_invalid"],
+        never: [200, 422, "operation_not_allowed"],
+        plannedRotation: [200, "settled"],
+        vouched: true,
+        helloNewKey: 200,
+        untrustedKey: [401, "acts_need_reissue", true],
+        waitsForReissue: "acts_need_reissue",
+        reissuedTrust: [[true, "reissue"]],
+        afterReissue: [200, "settled", 401, "acts_need_reissue"],
+      });
+      const recorded = await audit(b, w.adminB, w.ob, linkId);
+      const acts = recorded.events.filter((event) => event.event === "act_received");
+      const raeOrigin = `Rae's Smarty on Juniper, over the link (${new URL(peer.base).host})`;
+      expect(acts.every((event) => event.originLabel === raeOrigin)).toBe(true);
+      expect(acts.filter((event) => event.peerClaimedName).map((event) => event.peerClaimedName)).toEqual(["Someone else's Smarty"]);
+      expect(acts.map((event) => event.result).sort()).toEqual(["refused", "settled", "settled", "settled", "settled"]);
+      // One row when the emergency key was refused, and one when the old key was refused after the re-issue.
+      expect(recorded.events.filter((event) => event.event === "acts_reissue_needed")).toHaveLength(2);
+
+      // A burst: act statements beyond 20 current ones in the window are refused before anything is written, and a
+      // stop sent then is still accepted.
+      const burst: number[] = [];
+      for (let index = 0; index < 21; index += 1) {
+        const body = JSON.stringify({ kind: "act", generation: 0, peerGeneration: (await half()).stopGeneration, actId: randomUUID(),
+          requestSha256: requestHash("agent.model.read"), attempt: "status" });
+        burst.push((await sendAct(k2, body)).status);
+      }
+      const stop = JSON.stringify({ kind: "stop", generation: 0, refusal: "stopped" });
+      const stopped = await peer.post(peer.statement(k2, { toUser: rae, fromUser: remoteRae, kind: "stop", body: stop }), stop);
+      expect({ last: burst[burst.length - 1], limited: burst.filter((code) => code === 429).length >= 1, stop: stopped.status })
+        .toEqual({ last: 429, limited: true, stop: 200 });
+    } finally {
+      await peer.close();
+    }
+  }, 180_000);
+
+  it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
+    const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);
+    const set = await request(b.origin).put(`/api/companies/${w.ob}/primary-agents/${w.pB}`).set(asPerson(w.adminB)).send({ primaryAgentId: next });
+    expect(set.status, JSON.stringify(set.body)).toBe(200);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const res = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "after-replace" });
+    expect(res.body).toMatchObject({ state: "settled", refusal: { code: "stopped" } });
+    const half = await adminLink(b, w.adminB, w.ob, w.pLinkB);
+    expect(half.state).toBe("stopped");
+  }, 120_000);
+});

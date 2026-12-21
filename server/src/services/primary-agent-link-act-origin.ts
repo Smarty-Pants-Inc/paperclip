@@ -10,8 +10,10 @@ export type PrimaryAgentLinkActOrigin = {
   actId: string;
   /** The local primary agent the call runs as. */
   agentId: string;
-  /** For example "Ada's primary agent in Acorn (over a link)". */
+  /** For example "Ada's Smarty on Acorn, over the link (b.example.test)". */
   label: string;
+  /** The name the other server gave itself, at most 80 characters: shown only as its claim. */
+  claimedName?: string | null;
 };
 
 const storage = new AsyncLocalStorage<PrimaryAgentLinkActOrigin>();
@@ -24,5 +26,6 @@ export function runWithPrimaryAgentLinkActOrigin<T>(origin: PrimaryAgentLinkActO
 export function primaryAgentLinkActOriginFor(actor: { actorType: string; actorId: string }) {
   const origin = storage.getStore();
   if (!origin || actor.actorType !== "agent" || actor.actorId !== origin.agentId) return null;
-  return { linkId: origin.linkId, actId: origin.actId, origin: origin.label };
+  return { linkId: origin.linkId, actId: origin.actId, origin: origin.label,
+    ...(origin.claimedName ? { otherServerClaimsName: origin.claimedName } : {}) };
 }

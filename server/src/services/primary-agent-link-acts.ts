@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { IncomingMessage } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import express, { type Router } from "express";
 import { inject } from "light-my-request";
-import { and, eq, gte, lt, sql } from "drizzle-orm";
-import { isDeepStrictEqual } from "node:util";
+import { and, desc, eq, gte, isNotNull, lt, sql } from "drizzle-orm";
 import {
   agents,
   authUsers,
@@ -13,11 +13,14 @@ import {
   type Db,
 } from "@paperclipai/db";
 import {
+  PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS,
+  PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS,
   PRIMARY_AGENT_LINK_ACT_OPERATIONS,
-  PRIMARY_AGENT_LINK_ACT_PAUSED_OPERATIONS,
   PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS,
   PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES as ACT_CODES,
   PRIMARY_AGENT_LINK_ACT_REPEAT_WINDOW_MS,
+  PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS,
+  PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS,
   PRIMARY_AGENT_LINK_ACTS_PER_HOUR,
   PRIMARY_AGENT_LINK_REFUSAL_CODES as CODES,
   PRIMARY_AGENT_LINK_STORED_BLOCKS,
@@ -28,6 +31,8 @@ import {
   type PrimaryAgentLinkActProjection,
   type PrimaryAgentLinkActReceipt,
   type PrimaryAgentLinkActRefusal,
+  type PrimaryAgentLinkActState,
+  type PrimaryAgentLinkExchangeEnvelope,
 } from "@paperclipai/shared";
 import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { errorHandler } from "../middleware/error-handler.js";
@@ -35,11 +40,11 @@ import { loadResponsibleUserMemberships } from "../middleware/auth.js";
 import { logger } from "../middleware/logger.js";
 import { runWithPrimaryAgentLinkActOrigin } from "./primary-agent-link-act-origin.js";
 import {
+  blockedRefusal,
   checkPrimaryAgentLinkSender,
   primaryAgentLinkActOrigin,
-  primaryAgentLinkBlockedRefusal,
-  primaryAgentLinkStandardScope,
   refusePrimaryAgentLinkSender as refuse,
+  standardScope,
   type PrimaryAgentLinkSenderActor,
 } from "./primary-agent-link-sender.js";
 import {
@@ -62,7 +67,15 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  * started, for one listed operation to run as the same person's primary agent in the other company. The receiving
  * server runs it through its own routes, with every guard, permission decision and activity row a run's call gets,
  * and answers a projection. Each act has one identity (the link, the act id and the hash of its request), one
- * receipt on each server, one change and one settlement; a repeat answers from the receipt.
+ * receipt on each server and one row in each server's link audit, one change and one settlement; a repeat answers
+ * from the receipt, or from the audit row once the receipt has expired, and never runs again.
+ *
+ * The settlement used: the receiving server claims the act (receipt `in_progress` and its audit row) in one
+ * transaction, runs the operation through its route stack, and settles in a second transaction. The route stack is
+ * kept because it runs every route check, permission decision and activity row exactly as for a run's call; it opens
+ * its own transactions, so the change and the settlement are not one transaction. What closes the gap: a receipt
+ * still `in_progress` past its bound (the exchange's 15 s plus a 45 s margin) becomes `outcome_unknown` at the next
+ * repeat or status query and at server start, and never runs again; the sender then reads the agent.
  */
 
 const IN_FLIGHT_STALE_MS = 5 * 60_000;
@@ -120,8 +133,8 @@ export function configurePrimaryAgentLinkActDispatch(db: Db, call: PrimaryAgentL
 
 /**
  * Runs one call through the API router in this process, as a request with the given actor: every route guard, every
- * permission decision and every activity row runs as it does for a run's call. Nothing else reaches the router: no
- * header, cookie or credential is read, and the actor is set by the act, never by the other server.
+ * permission decision and every activity row runs as it does for a run's call. No header, cookie or credential is
+ * read, and the actor is set by the act, never by the other server.
  */
 export function createPrimaryAgentLinkActDispatch(api: Router, parentLocals?: Record<string, unknown>): PrimaryAgentLinkActCall {
   return async (actor, method, path, body) => {
@@ -151,7 +164,7 @@ export function createPrimaryAgentLinkActDispatch(api: Router, parentLocals?: Re
   };
 }
 
-// ---- Projections: the fields named for each operation, never a whole record ----
+// ---- The act list: one registry entry per operation ----
 
 const asRecord = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -172,21 +185,24 @@ function refusalOf(json: unknown): PrimaryAgentLinkActRefusal {
 }
 
 type ActOutcome = { status: number; projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null };
-
 const refused = (status: number, code: string): ActOutcome => ({ status, projection: null, refusal: { code, reason: null } });
+const fromRoute = (answer: { status: number; json: unknown }): ActOutcome =>
+  ({ status: answer.status, projection: null, refusal: refusalOf(answer.json) });
+const ok = (status: number) => status >= 200 && status < 300;
 
-/** The settings that must not move when only the model changes: the harness, the provider and the AI connection binding. */
-function bindingOf(agent: Record<string, unknown>) {
-  const adapterConfig = asRecord(agent.adapterConfig);
-  const runtimeConfig = asRecord(agent.runtimeConfig);
-  return {
-    adapterType: agent.adapterType ?? null,
-    provider: adapterConfig.provider ?? null,
-    acpxAgent: adapterConfig.acpxAgent ?? null,
-    engine: adapterConfig.engine ?? null,
-    aiConnection: runtimeConfig.aiConnection ?? null,
-  };
-}
+type OperationInput = {
+  db: Db; call: PrimaryAgentLinkActCall; actor: Express.Request["actor"]; companyId: string;
+  args: Record<string, unknown>; target: string;
+};
+
+type OperationEntry = {
+  /** The route the operation runs through: checked against the "never" list below when this module loads. */
+  method: "GET" | "PATCH";
+  route: string;
+  /** Runs while the receiving primary agent is paused, and then only on that agent itself. */
+  whilePausedOnSelf: boolean;
+  run(input: OperationInput): Promise<ActOutcome>;
+};
 
 async function revisionTime(call: PrimaryAgentLinkActCall, actor: Express.Request["actor"], agentId: string, fallback: unknown) {
   const revisions = await call(actor, "GET", `/agents/${agentId}/config-revisions`);
@@ -194,73 +210,116 @@ async function revisionTime(call: PrimaryAgentLinkActCall, actor: Express.Reques
   return asIso(newest.createdAt) ?? asIso(fallback);
 }
 
-async function runOperation(db: Db, call: PrimaryAgentLinkActCall, input: {
-  actor: Express.Request["actor"]; companyId: string; operation: PrimaryAgentLinkActOperation; args: Record<string, unknown>; actingAgentId: string;
-}): Promise<ActOutcome> {
-  const target = asString(input.args.agentId) ?? input.actingAgentId;
-  if (input.operation === "agent.read") {
-    const read = await call(input.actor, "GET", `/agents/${target}/configuration`);
-    if (read.status < 200 || read.status >= 300) return { status: read.status, projection: null, refusal: refusalOf(read.json) };
-    const agent = asRecord(read.json);
-    return { status: read.status, refusal: null, projection: {
-      agentId: asString(agent.id) ?? target,
-      model: asString(asRecord(agent.adapterConfig).model),
-      configurationRevision: asString(agent.configurationRevision) ?? "",
-      revisionAt: await revisionTime(call, input.actor, target, agent.updatedAt),
-    } };
+/**
+ * How each listed operation runs on the receiving server, and its projection (its arguments are in the shared
+ * validators). A further operation is one more entry here and in the shared list. Every projection is ids, statuses,
+ * model names, revision marks and times: none holds a company's content.
+ */
+const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
+  "agent.model.read": {
+    method: "GET", route: "/agents/{id}/configuration", whilePausedOnSelf: false,
+    async run({ call, actor, target }) {
+      const read = await call(actor, "GET", `/agents/${target}/configuration`);
+      if (!ok(read.status)) return fromRoute(read);
+      const agent = asRecord(read.json);
+      return { status: read.status, refusal: null, projection: {
+        agentId: asString(agent.id) ?? target,
+        model: asString(asRecord(agent.adapterConfig).model),
+        status: asString(agent.status),
+        configurationRevision: asString(agent.configurationRevision) ?? "",
+        updatedAt: asIso(agent.updatedAt),
+      } };
+    },
+  },
+  "agent.model.update": {
+    method: "PATCH", route: "/agents/{id}", whilePausedOnSelf: true,
+    async run({ db, call, actor, companyId, args, target }) {
+      // The model only, on the same harness, provider and AI connection binding. The saved state the change applies
+      // to is shown only after the route accepted the change with the caller's configuration revision, so it is the
+      // state that revision names.
+      const [before] = await db.select().from(agents).where(and(eq(agents.id, target), eq(agents.companyId, companyId)));
+      const changed = await call(actor, "PATCH", `/agents/${target}`, {
+        adapterConfig: { model: args.model },
+        expectedConfigurationRevision: args.expectedConfigurationRevision,
+      });
+      if (!ok(changed.status)) return fromRoute(changed);
+      const after = asRecord(changed.json);
+      const priorConfig = asRecord(before?.adapterConfig);
+      const nextConfig = asRecord(after.adapterConfig);
+      return { status: changed.status, refusal: null, projection: {
+        agentId: asString(after.id) ?? target,
+        model: asString(nextConfig.model),
+        previousModel: asString(priorConfig.model),
+        unchanged: {
+          provider: !!before && priorConfig.provider === nextConfig.provider,
+          harness: !!before && before.adapterType === after.adapterType && priorConfig.acpxAgent === nextConfig.acpxAgent,
+          binding: !!before && isDeepStrictEqual(asRecord(before.runtimeConfig).aiConnection ?? null,
+            asRecord(after.runtimeConfig).aiConnection ?? null),
+        },
+        configurationRevision: asString(after.configurationRevision) ?? "",
+        revisionAt: await revisionTime(call, actor, target, after.updatedAt),
+      } };
+    },
+  },
+};
+
+/**
+ * What an act can never be, whatever the list becomes: an answer to a card or an approval; a control that stops a
+ * person's primary agents (their Stop and Restart, a company's cross-company setting, the kill switch, the guard, the
+ * link routes); the making of a credential or the giving of consent; a call whose answer is sensitive; a delete of a
+ * task, a project, a company or an agent (deleting an agent deletes its run records); an upload or a stream.
+ */
+const NEVER: RegExp[] = [
+  /approval/, /interaction/, /primary-agent-link/, /primary-agents-cross-company/, /primary-agent\/me/, /\/instance\//,
+  /key/, /token/, /secret/, /consent/, /assistant-connection/, /sign-?in/, /oauth/, /export/, /upload/, /stream/, /attachment/,
+  /\/(stop|restart|terminate)\b/,
+];
+for (const [name, entry] of Object.entries(OPERATIONS)) {
+  if ((entry.method as string) === "DELETE" || NEVER.some((pattern) => pattern.test(entry.route))) {
+    throw new Error(`Primary agent link act "${name}" names a route an act may never run`);
   }
-  if (input.operation === "agent.model.update") {
-    // The saved state the change applies to. It is shown only after the route accepted the change with the caller's
-    // configuration revision, so it is the state that revision names.
-    const [before] = await db.select().from(agents).where(and(eq(agents.id, target), eq(agents.companyId, input.companyId)));
-    const changed = await call(input.actor, "PATCH", `/agents/${target}`, {
-      adapterConfig: { model: input.args.model },
-      expectedConfigurationRevision: input.args.expectedConfigurationRevision,
-    });
-    if (changed.status < 200 || changed.status >= 300) return { status: changed.status, projection: null, refusal: refusalOf(changed.json) };
-    const after = asRecord(changed.json);
-    return { status: changed.status, refusal: null, projection: {
-      agentId: asString(after.id) ?? target,
-      previousModel: before ? asString(asRecord(before.adapterConfig).model) : null,
-      model: asString(asRecord(after.adapterConfig).model),
-      providerHarnessAndBindingUnchanged: before ? isDeepStrictEqual(bindingOf(before as unknown as Record<string, unknown>), bindingOf(after)) : false,
-      configurationRevision: asString(after.configurationRevision) ?? "",
-      revisionAt: await revisionTime(call, input.actor, target, after.updatedAt),
-    } };
-  }
-  const runs = await call(input.actor, "GET", `/companies/${input.companyId}/heartbeat-runs?agentId=${target}&limit=1`);
-  if (runs.status < 200 || runs.status >= 300) return { status: runs.status, projection: null, refusal: refusalOf(runs.json) };
-  const last = Array.isArray(runs.json) && runs.json.length > 0 ? asRecord(runs.json[0]) : null;
-  const usage = asRecord(last?.usageJson);
-  const profile = asRecord(last?.runnerProfileJson);
-  return { status: runs.status, refusal: null, projection: {
-    agentId: target,
-    run: last ? {
-      runId: asString(last.id) ?? "",
-      status: asString(last.status) ?? "",
-      model: asString(usage.model) ?? asString(profile.model) ?? null,
-      startedAt: asIso(last.startedAt),
-      finishedAt: asIso(last.finishedAt),
-    } : null,
-  } };
 }
 
-// ---- Receipts ----
+function targetOf(args: Record<string, unknown>, actingAgentId: string) {
+  return typeof args.agentId === "string" && isUuidLike(args.agentId) ? args.agentId : actingAgentId;
+}
+
+// ---- Receipts and the audit ----
 
 type ActRow = typeof primaryAgentLinkActs.$inferSelect;
+type AuditRow = typeof primaryAgentLinkAuditEvents.$inferSelect;
 
 function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
   const projection = row.projection ?? null;
-  const refusal = projection && "refusal" in projection ? projection.refusal as PrimaryAgentLinkActRefusal : null;
-  const result = projection && "result" in projection ? projection.result as PrimaryAgentLinkActProjection : null;
+  const settled = row.state === "settled";
   return {
     linkId: row.linkId, actId: row.actId, operation: row.operation, state: row.state,
-    status: row.state === "settled" ? row.httpStatus : null, result: row.state === "settled" ? result : null,
-    refusal: row.state === "settled" ? refusal : null, replayed,
+    status: settled ? row.httpStatus : null,
+    result: settled && projection && "result" in projection ? projection.result as PrimaryAgentLinkActProjection : null,
+    refusal: settled && projection && "refusal" in projection ? projection.refusal as PrimaryAgentLinkActRefusal : null,
+    projectionExpired: false, replayed,
   };
 }
 
-/** Drops this half's receipts whose time is up, scoped by its company: they are kept for a bounded time only. */
+/** An act whose receipt has expired, answered from its audit row: the status stands, the projection is gone. */
+function receiptFromAudit(row: AuditRow, linkId: string): PrimaryAgentLinkActReceipt {
+  const state: PrimaryAgentLinkActState = row.result === "settled" || row.result === "refused" ? "settled"
+    : row.result === "not_executed" ? "not_executed" : "outcome_unknown";
+  return {
+    linkId, actId: row.actId!, operation: row.operation ?? "", state, status: state === "settled" ? row.httpStatus : null,
+    result: null, refusal: row.result === "refused" ? { code: row.reason, reason: null } : null, projectionExpired: true, replayed: true,
+  };
+}
+
+async function auditOf(tx: Db, link: PrimaryAgentLinkRow, actId: string, event: "act_sent" | "act_received") {
+  const [row] = await tx.select().from(primaryAgentLinkAuditEvents).where(and(
+    eq(primaryAgentLinkAuditEvents.companyId, link.companyId), eq(primaryAgentLinkAuditEvents.linkId, link.id),
+    eq(primaryAgentLinkAuditEvents.actId, actId), eq(primaryAgentLinkAuditEvents.event, event),
+  )).orderBy(desc(primaryAgentLinkAuditEvents.createdAt)).limit(1);
+  return row ?? null;
+}
+
+/** Drops this half's receipts whose time is up, scoped by its company. Their audit rows stay. */
 async function pruneReceipts(tx: Db, link: PrimaryAgentLinkRow) {
   await tx.delete(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, link.companyId),
     eq(primaryAgentLinkActs.linkId, link.id), lt(primaryAgentLinkActs.expiresAt, new Date())));
@@ -274,25 +333,34 @@ async function actsInLastHour(tx: Db, link: PrimaryAgentLinkRow, direction: "out
   return row?.count ?? 0;
 }
 
-/** Settles a receipt once (and its one audit row with it): a second settlement finds nothing to change. */
-async function settle(tx: Db, row: ActRow, outcome: { state: "settled" | "outcome_unknown"; status: number | null;
-  projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null; answerBytes: number | null }) {
+type Settlement = { state: "settled" | "outcome_unknown" | "not_executed"; status: number | null;
+  projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null; answerBytes: number | null };
+
+/** Settles a receipt (and its one audit row with it). A settled receipt never changes again. */
+async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
-  const stored = outcome.state === "settled"
-    ? (outcome.refusal ? { refusal: outcome.refusal } : { result: outcome.projection })
-    : null;
+  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: outcome.projection }) : null;
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
+    ...(outcome.state !== "outcome_unknown" ? { nextStatusAt: null } : {}),
   }).where(and(eq(primaryAgentLinkActs.id, row.id), sql`${primaryAgentLinkActs.state} <> 'settled'`)).returning();
   if (!updated) return null;
-  const result = outcome.state === "outcome_unknown" ? "outcome_unknown" : outcome.refusal ? "refused" : "settled";
+  const result = outcome.state === "settled" ? (outcome.refusal ? "refused" : "settled") : outcome.state;
   await tx.update(primaryAgentLinkAuditEvents).set({
     result, reason: outcome.refusal?.code ?? null, httpStatus: outcome.status, sizeBytes: outcome.answerBytes,
+    settledAt: outcome.state === "settled" ? now : null,
   }).where(and(eq(primaryAgentLinkAuditEvents.companyId, row.companyId), eq(primaryAgentLinkAuditEvents.linkId, row.linkId),
     eq(primaryAgentLinkAuditEvents.actId, row.actId),
     eq(primaryAgentLinkAuditEvents.event, row.direction === "outbound" ? "act_sent" : "act_received")));
   return updated;
+}
+
+const unknownSettlement: Settlement = { state: "outcome_unknown", status: null, projection: null, refusal: null, answerBytes: null };
+
+function isStale(row: ActRow, now: Date) {
+  const started = row.lastAttemptAt ?? row.createdAt;
+  return now.getTime() - started.getTime() > PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS;
 }
 
 // ---- Send ----
@@ -305,37 +373,135 @@ function rolledBackContention(error: unknown) {
 /** Exchange refusals: nothing ran on the other server, and the code says why. Anything else is no usable answer. */
 const EXCHANGE_REFUSALS = new Set<string>([
   CODES.noLink, CODES.stopped, CODES.paused, CODES.staleGeneration, CODES.statementReplayed, CODES.statementLimit,
-  CODES.bodyTooLarge, CODES.assertionInvalid, ACT_CODES.conflict, ACT_CODES.rateLimited, ACT_CODES.keyNotTrusted,
+  CODES.bodyTooLarge, CODES.assertionInvalid, ACT_CODES.idempotencyConflict, ACT_CODES.rateLimited, ACT_CODES.actsNeedReissue,
   ACT_CODES.unavailable,
 ]);
 
 /** What one answer from the other server means for the sender's receipt. */
-function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, actId: string) {
+function readAnswer(answer: PrimaryAgentLinkExchangeAnswer, actId: string): Settlement | { state: "in_progress" } {
   const json = answer.json;
   const answerBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
-  if (answer.status === 200 && json.result === "settled" && json.actId === actId && typeof json.status === "number") {
-    const refusal = json.refusal ? refusalOf({ code: asRecord(json.refusal).code, reason: asRecord(json.refusal).reason }) : null;
-    const projection = json.refusal ? null : (asRecord(json.projection) as unknown as PrimaryAgentLinkActProjection);
-    return { state: "settled" as const, status: json.status, projection, refusal, answerBytes };
+  if (answer.status === 200 && json.actId === actId) {
+    if (json.result === "settled" && typeof json.status === "number") {
+      const refusal = json.refusal ? refusalOf({ code: asRecord(json.refusal).code, reason: asRecord(json.refusal).reason }) : null;
+      const projection = json.refusal || json.projectionExpired ? null : (asRecord(json.projection) as unknown as PrimaryAgentLinkActProjection);
+      return { state: "settled", status: json.status, projection, refusal, answerBytes };
+    }
+    if (json.result === "not_found") return { state: "not_executed", status: null, projection: null, refusal: null, answerBytes };
+    if (json.result === "in_progress") return { state: "in_progress" };
   }
   const code = typeof json.code === "string" ? json.code : null;
   // An older build answers an unknown kind with envelope_invalid: it cannot act yet. Nothing more is claimed.
   if (answer.status === 422 && code === CODES.envelopeInvalid) {
-    return { state: "settled" as const, status: 422, projection: null, refusal: { code: ACT_CODES.notSupported, reason: null }, answerBytes };
+    return { state: "settled", status: 422, projection: null, refusal: { code: ACT_CODES.notSupported, reason: null }, answerBytes };
   }
   if (answer.status >= 400 && answer.status < 500 && code && EXCHANGE_REFUSALS.has(code)) {
-    return { state: "settled" as const, status: answer.status, projection: null, refusal: { code, reason: null }, answerBytes };
+    return { state: "settled", status: answer.status, projection: null, refusal: { code, reason: null }, answerBytes };
   }
-  // No answer, a server error, an answer too large or not understood, or the act still running there: unknown.
-  return { state: "outcome_unknown" as const, status: null, projection: null, refusal: null, answerBytes: answer.status === 0 ? null : answerBytes };
+  // No answer, a server error, an answer too large or not understood, or one the other server could not settle.
+  return { ...unknownSettlement, answerBytes: answer.status === 0 ? null : answerBytes };
+}
+
+async function exchange(db: Db, link: PrimaryAgentLinkRow, envelope: PrimaryAgentLinkExchangeEnvelope): Promise<PrimaryAgentLinkExchangeAnswer> {
+  try {
+    return await sendPrimaryAgentLinkEnvelope(db, link, envelope);
+  } catch (error) {
+    const code = error instanceof PrimaryAgentLinkTrustError ? error.code : "server_error";
+    if (!(error instanceof PrimaryAgentLinkTrustError)) {
+      logger.warn({ linkId: link.id, err: error instanceof Error ? error.name : "Error" }, "primary agent link act attempt failed");
+    }
+    return { status: 0, json: { code } };
+  }
+}
+
+/** Applies one answer to the sender's receipt, under the half's lock then the receipt's, and returns the receipt. */
+async function applyAnswer(db: Db, row: ActRow, read: Settlement | { state: "in_progress" }) {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
+      .where(and(eq(primaryAgentLinks.companyId, row.companyId), eq(primaryAgentLinks.id, row.linkId))).for("update");
+    const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
+    if (!current || current.state === "settled") return current ?? row;
+    if (read.state === "in_progress") {
+      const [kept] = await tx.update(primaryAgentLinkActs).set({ state: "outcome_unknown", updatedAt: new Date() })
+        .where(eq(primaryAgentLinkActs.id, current.id)).returning();
+      return kept ?? current;
+    }
+    return (await settle(tx, current, read)) ?? current;
+  });
+}
+
+/** The envelope of a status query: what became of this act there? It runs nothing. */
+function statusEnvelope(link: PrimaryAgentLinkRow, row: ActRow): PrimaryAgentLinkExchangeEnvelope {
+  return { kind: "act", attempt: "status", generation: link.stopGeneration, peerGeneration: link.peerGeneration ?? undefined,
+    actId: row.actId, requestSha256: row.requestSha256 };
+}
+
+/** Asks the other server once what became of an act whose outcome is unknown here, and settles the receipt by the answer. */
+async function queryStatus(db: Db, row: ActRow): Promise<ActRow> {
+  const evaluation = await db.transaction((tx) => evaluatePrimaryAgentLink(tx as unknown as Db, row.companyId, row.linkId, { record: false }));
+  if (!evaluation?.usable || !evaluation.pairConfirmed) return row;
+  const answer = await exchange(db, evaluation.link, statusEnvelope(evaluation.link, row));
+  const read = readAnswer(answer, row.actId);
+  // An exchange refusal of a status query says nothing about the act itself: the outcome stays unknown.
+  if (read.state === "settled" && answer.status !== 200) return row;
+  const updated = await applyAnswer(db, row, read);
+  if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, evaluation.link, evaluation.link.stopGeneration, answer);
+  return updated;
+}
+
+const statusTimers = new WeakMap<object, Map<string, ReturnType<typeof setTimeout>>>();
+
+/**
+ * After an unanswered attempt the sending server asks by itself, with backoff, for up to 10 minutes (kept in process
+ * memory: one timer per act, keyed by its receipt id; the due time is also on the receipt, so a restart resumes).
+ */
+function scheduleStatusQueries(db: Db, row: ActRow) {
+  let timers = statusTimers.get(db);
+  if (!timers) statusTimers.set(db, timers = new Map());
+  if (timers.has(row.id)) return;
+  const step = Math.min(row.statusQueries, PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS.length - 1);
+  const due = row.nextStatusAt ? row.nextStatusAt.getTime() : Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!;
+  const timer = setTimeout(() => {
+    timers!.delete(row.id);
+    void (async () => {
+      const [current] = await db.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id));
+      if (!current || current.state !== "outcome_unknown") return;
+      const started = current.lastAttemptAt ?? current.createdAt;
+      if (Date.now() - started.getTime() > PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS) {
+        await db.update(primaryAgentLinkActs).set({ nextStatusAt: null, updatedAt: new Date() }).where(eq(primaryAgentLinkActs.id, current.id));
+        return;
+      }
+      const after = await queryStatus(db, current);
+      if (after.state !== "outcome_unknown") return;
+      const next = Math.min(after.statusQueries + 1, PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS.length - 1);
+      const [waiting] = await db.update(primaryAgentLinkActs).set({
+        statusQueries: after.statusQueries + 1, nextStatusAt: new Date(Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[next]!),
+        updatedAt: new Date(),
+      }).where(and(eq(primaryAgentLinkActs.id, after.id), eq(primaryAgentLinkActs.state, "outcome_unknown"))).returning();
+      if (waiting) scheduleStatusQueries(db, waiting);
+    })().catch((error) => {
+      logger.warn({ actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act status query failed");
+    });
+  }, Math.max(0, due - Date.now()));
+  timer.unref?.();
+  timers.set(row.id, timer);
+}
+
+/** At server start: resumes the status queries still due for acts sent from here whose outcome is unknown. */
+export async function resumePrimaryAgentLinkActStatusQueries(db: Db) {
+  const due = await db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.direction, "outbound"),
+    eq(primaryAgentLinkActs.state, "outcome_unknown"), isNotNull(primaryAgentLinkActs.nextStatusAt))).limit(500);
+  for (const row of due) scheduleStatusQueries(db, row);
+  return due.length;
 }
 
 /**
  * Sends one act from the calling primary agent over its person's link. The receipt and the act's audit row commit
- * first; then one attempt is made and its outcome returned. The same idempotencyKey from the same task names the
- * same act: settled, it answers from the receipt; unknown or unanswered, it is sent again with the same identity (only
- * within the repeat window), and the other server answers from its own receipt. Another request under the same key
- * is refused `act_conflict`.
+ * first; then one attempt is made and its outcome returned. The same idempotencyKey from the same task names the same
+ * act: settled, it answers from the receipt (or the audit row, once the receipt expired); unknown, it asks the other
+ * server what became of it; not executed there, it is sent again with the same identity (only within the repeat
+ * window). Another request under the same key is refused `idempotency_conflict`.
  */
 export async function sendPrimaryAgentLinkAct(
   db: Db,
@@ -346,11 +512,11 @@ export async function sendPrimaryAgentLinkAct(
   const parsed = sendPrimaryAgentLinkActSchema.safeParse(value);
   if (!parsed.success) throw refuse(400, ACT_CODES.argumentsInvalid, "An act needs operation, arguments and idempotencyKey only.");
   const input = parsed.data;
-  const scope = primaryAgentLinkStandardScope(actor);
+  const scope = standardScope(actor);
   if (!isUuidLike(linkId)) throw refuse(404, "not_found", "Link not found.");
   // Refused before anything is read, written or sent: an operation that is not listed, or arguments that do not fit it.
   if (!isListed(input.operation)) {
-    throw refuse(422, ACT_CODES.operationNotAllowed, `An act runs only ${PRIMARY_AGENT_LINK_ACT_OPERATIONS.join(", ")}.`);
+    throw refuse(422, ACT_CODES.operationNotAllowed, `An act runs only ${PRIMARY_AGENT_LINK_ACT_OPERATIONS.join(" or ")}.`);
   }
   const operation = input.operation;
   if (!argumentsFit(operation, input.arguments)) {
@@ -360,10 +526,16 @@ export async function sendPrimaryAgentLinkAct(
   }
   const requestSha256 = primaryAgentLinkActRequestSha256(operation, input.arguments);
 
-  const acceptOnce = () => db.transaction(async (rawTx) => {
+  type Accepted = { row: ActRow; link: PrimaryAgentLinkRow; action: "answer" | "run" | "status"; created: boolean }
+    | { fromAudit: PrimaryAgentLinkActReceipt } | { needsHello: true };
+  const acceptOnce = () => db.transaction(async (rawTx): Promise<Accepted> => {
     const tx = rawTx as unknown as Db;
-    const { context, person, evaluation } = await checkPrimaryAgentLinkSender(tx, actor, linkId, scope);
-    await primaryAgentLinkActOrigin(tx, { context, agentId: actor.agentId, person });
+    let originCommentId: string | null = null;
+    const origin = async (context: Parameters<typeof primaryAgentLinkActOrigin>[1]["context"], person: string) => {
+      originCommentId = (await primaryAgentLinkActOrigin(tx, { context, agentId: actor.agentId, person })).originCommentId;
+    };
+    // The origin is checked before the half's lock and again after it, with the other sending checks.
+    const { context, evaluation } = await checkPrimaryAgentLinkSender(tx, actor, linkId, scope, { beforeLock: origin, afterLock: origin });
     const link = evaluation.link;
     const actId = primaryAgentLinkActId(link.id, context.source.id, input.idempotencyKey);
     const [prior] = await tx.select().from(primaryAgentLinkActs).where(and(
@@ -371,31 +543,41 @@ export async function sendPrimaryAgentLinkAct(
       eq(primaryAgentLinkActs.direction, "outbound"), eq(primaryAgentLinkActs.actId, actId),
     )).for("update");
     const now = new Date();
+    if (!prior) {
+      // A receipt that expired: the audit row keeps the act's identity and status, and it never runs again.
+      const audited = await auditOf(tx, link, actId, "act_sent");
+      if (audited) {
+        if (audited.requestSha256 !== requestSha256) throw refuse(409, ACT_CODES.idempotencyConflict, "This idempotencyKey was already used for another act.");
+        return { fromAudit: receiptFromAudit(audited, link.id) };
+      }
+    }
     if (prior) {
       if (prior.requestSha256 !== requestSha256) {
-        throw refuse(409, ACT_CODES.conflict, "This idempotencyKey was already used for another act.");
+        throw refuse(409, ACT_CODES.idempotencyConflict, "This idempotencyKey was already used for another act.");
       }
-      if (prior.state === "settled") return { row: prior, link, send: false, created: false };
+      if (prior.state === "settled") return { row: prior, link, action: "answer", created: false };
       if (now.getTime() - prior.createdAt.getTime() > PRIMARY_AGENT_LINK_ACT_REPEAT_WINDOW_MS) {
-        throw refuse(409, ACT_CODES.repeatExpired, "This act's outcome is unknown and too old to send again; read the agent to learn its state.");
+        throw refuse(409, ACT_CODES.repeatExpired, "This act's outcome is not settled and it is too old to send again; read the agent to learn its state.");
       }
       // Another attempt holds it now: its answer settles it.
       if (prior.state === "in_progress" && prior.lastAttemptAt && now.getTime() - prior.lastAttemptAt.getTime() < IN_FLIGHT_STALE_MS) {
-        return { row: prior, link, send: false, created: false };
+        return { row: prior, link, action: "answer", created: false };
       }
-      if (!evaluation.usable) throw primaryAgentLinkBlockedRefusal(evaluation);
-      if (!evaluation.pairConfirmed || link.stopGeneration !== prior.localGeneration || link.peerGeneration !== prior.peerGeneration) {
-        // The act was accepted on other generations: it is sent again only on the ones it was accepted on.
-        if (!evaluation.pairConfirmed) return { needsHello: true as const };
-        throw refuse(409, CODES.linkPaused, "This link's generations moved since the act was sent; its outcome stays unknown. Read the agent to learn its state.");
-      }
+      if (!evaluation.usable) throw blockedRefusal(evaluation);
+      if (!evaluation.pairConfirmed) return { needsHello: true };
+      if (prior.state !== "not_executed") return { row: prior, link, action: "status", created: false };
+      // Never ran there: sent again with the same identity, on the generations confirmed now.
       const [again] = await tx.update(primaryAgentLinkActs).set({
-        state: "in_progress", attempts: prior.attempts + 1, lastAttemptAt: now, updatedAt: now,
+        state: "in_progress", attempts: prior.attempts + 1, lastAttemptAt: now, localGeneration: link.stopGeneration,
+        peerGeneration: link.peerGeneration, statusQueries: 0, nextStatusAt: null, updatedAt: now,
       }).where(eq(primaryAgentLinkActs.id, prior.id)).returning();
-      return { row: again!, link, send: true, created: false };
+      await tx.update(primaryAgentLinkAuditEvents).set({ result: "in_progress" }).where(and(
+        eq(primaryAgentLinkAuditEvents.companyId, link.companyId), eq(primaryAgentLinkAuditEvents.linkId, link.id),
+        eq(primaryAgentLinkAuditEvents.actId, actId), eq(primaryAgentLinkAuditEvents.event, "act_sent")));
+      return { row: again!, link, action: "run", created: false };
     }
-    if (!evaluation.usable) throw primaryAgentLinkBlockedRefusal(evaluation);
-    if (!evaluation.pairConfirmed) return { needsHello: true as const };
+    if (!evaluation.usable) throw blockedRefusal(evaluation);
+    if (!evaluation.pairConfirmed || !(link.peerKinds ?? []).includes("act")) return { needsHello: true };
     if (await actsInLastHour(tx, link, "outbound") >= PRIMARY_AGENT_LINK_ACTS_PER_HOUR) {
       throw refuse(429, ACT_CODES.rateLimited, "Too many acts on this link in the last hour.");
     }
@@ -410,10 +592,11 @@ export async function sendPrimaryAgentLinkAct(
     // The act's one row on this server, written before it is sent and completed when it settles.
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: link.companyId, linkId: link.id, event: "act_sent", direction: "outbound", userId: link.userId,
-      primaryAgentId: actor.agentId, actId, operation, result: "in_progress", runId: actor.runId, taskId: context.source.id,
+      primaryAgentId: actor.agentId, actId, operation, requestSha256, attempt: "run", result: "in_progress",
+      runId: actor.runId, taskId: context.source.id, originCommentId,
       localGeneration: link.stopGeneration, peerGeneration: link.peerGeneration, actorType: "agent", actorId: actor.agentId,
     });
-    return { row: row!, link, send: true, created: true };
+    return { row: row!, link, action: "run", created: true };
   });
 
   const accept = () => retryTransientLockContention(acceptOnce, SEND_ATTEMPTS, { shouldRetry: rolledBackContention })
@@ -424,53 +607,78 @@ export async function sendPrimaryAgentLinkAct(
 
   let accepted = await accept();
   if ("needsHello" in accepted) {
-    // The two generations are not confirmed: say hello once, then accept against the confirmed ones or refuse.
+    // Not confirmed, or the other server has not said it takes acts: say hello once, then accept or refuse.
     await announcePrimaryAgentLinkState(db, actor.companyId, linkId);
     accepted = await accept();
-    if ("needsHello" in accepted) throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
-  }
-  const { row, link, send, created } = accepted;
-  if (!send) return { receipt: receiptOf(row, true), created: false };
-
-  let answer: PrimaryAgentLinkExchangeAnswer;
-  try {
-    answer = await sendPrimaryAgentLinkEnvelope(db, link, {
-      kind: "act", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
-      actId: row.actId, operation: row.operation, arguments: input.arguments,
-    });
-  } catch (error) {
-    const code = error instanceof PrimaryAgentLinkTrustError ? error.code : "server_error";
-    if (!(error instanceof PrimaryAgentLinkTrustError)) {
-      logger.warn({ linkId: link.id, actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act attempt failed");
+    if ("needsHello" in accepted) {
+      const [half] = await db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, linkId));
+      if (half && half.peerGeneration !== null && half.confirmedGeneration === half.stopGeneration) {
+        throw refuse(409, ACT_CODES.peerCannotAct, "The other company's server did not say it takes acts.");
+      }
+      // The other half told this one it stopped or paused: refused here, and nothing is sent.
+      if (half?.peerRefusal === "stopped") throw refuse(409, CODES.linkStopped, "The other company's half of this link is stopped.");
+      throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
     }
-    // Signing failed here: nothing was sent, so the act settles as refused by this server.
-    answer = { status: 409, json: { code: code === "needs_reissue" ? CODES.needsReissue : code } };
   }
-  const read = readAnswer(answer, row.actId);
-  const settled = await db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as Db;
-    // The half first, then the receipt: the order every act and every stop takes.
-    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
-      .where(and(eq(primaryAgentLinks.companyId, row.companyId), eq(primaryAgentLinks.id, row.linkId))).for("update");
-    const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
-    if (!current || current.state === "settled") return current ?? row;
-    return (await settle(tx, current, read)) ?? current;
+  if ("fromAudit" in accepted) return { receipt: accepted.fromAudit, created: false };
+  const { row, link, action, created } = accepted;
+  if (action === "answer") return { receipt: receiptOf(row, true), created: false };
+  if (action === "status") {
+    const settled = await queryStatus(db, row);
+    if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
+    return { receipt: receiptOf(settled, true), created: false };
+  }
+
+  const senderName = await agentName(db, actor.agentId);
+  const answer = await exchange(db, link, {
+    kind: "act", attempt: "run", generation: row.localGeneration, peerGeneration: row.peerGeneration ?? undefined,
+    actId: row.actId, requestSha256: row.requestSha256, operation: row.operation, arguments: input.arguments,
+    ...(senderName ? { senderName } : {}),
   });
+  const settled = await applyAnswer(db, row, readAnswer(answer, row.actId));
   if (answer.status !== 0 && answer.status !== 200) await recordPrimaryAgentLinkPeerAnswer(db, link, row.localGeneration, answer);
+  if (settled.state === "outcome_unknown") scheduleStatusQueries(db, settled);
   return { receipt: receiptOf(settled, !created), created };
+}
+
+async function agentName(db: Db, agentId: string) {
+  const [row] = await db.select({ name: agents.name }).from(agents).where(eq(agents.id, agentId));
+  return row?.name?.trim().slice(0, PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS) || null;
+}
+
+/** The calling primary agent reads its own receipt of one act, with the same run, person and credential checks as the send. */
+export async function readPrimaryAgentLinkAct(db: Db, actor: PrimaryAgentLinkSenderActor, linkId: string, actId: string) {
+  const scope = standardScope(actor);
+  if (!isUuidLike(linkId) || !isUuidLike(actId)) throw refuse(404, "not_found", "Act not found.");
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    const { evaluation } = await checkPrimaryAgentLinkSender(tx, actor, linkId, scope);
+    const link = evaluation.link;
+    const [row] = await tx.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, link.companyId),
+      eq(primaryAgentLinkActs.linkId, link.id), eq(primaryAgentLinkActs.direction, "outbound"), eq(primaryAgentLinkActs.actId, actId)));
+    if (row) return receiptOf(row, true);
+    const audited = await auditOf(tx, link, actId, "act_sent");
+    if (audited) return receiptFromAudit(audited, link.id);
+    throw refuse(404, "not_found", "Act not found.");
+  });
 }
 
 // ---- Receive ----
 
-/** Who an act came from, as this server names it: only from its own half (the person here, and the label the admin gave). */
+/**
+ * Who an act came from, as this server names it: only from its own half (the person here, the label the instance
+ * admin gave the other company and the other server's host), in the word the product uses for a person's primary
+ * agent. Written into the rows when they are written.
+ */
 async function originLabel(tx: Db, link: PrimaryAgentLinkRow) {
   const [person] = await tx.select({ name: authUsers.name }).from(authUsers).where(eq(authUsers.id, link.userId));
-  const name = person?.name?.trim() || "This person";
-  let other = link.peerCompanyLabel?.trim() || "";
-  if (!other) {
-    try { other = new URL(link.peerServer).host; } catch { other = "another company"; }
-  }
-  return `${name.slice(0, 80)}'s primary agent in ${other.slice(0, 120)} (over a link)`;
+  const name = (person?.name?.trim() || "This person").slice(0, 80);
+  let host = "another server";
+  try { host = new URL(link.peerServer).host; } catch { host = "another server"; }
+  const label = link.peerCompanyLabel?.trim().slice(0, 120);
+  return label
+    ? `${name}'s Smarty on ${label}, over the link (${host})`
+    : `${name}'s Smarty on ${host} (company ${link.peerCompanyId}), over the link`;
 }
 
 function exchangeRefusal(status: number, code: string, message: string, extra: Record<string, unknown> = {}): PrimaryAgentLinkExchangeAnswer {
@@ -485,14 +693,52 @@ function settledAnswer(row: ActRow, replayed: boolean): PrimaryAgentLinkExchange
   } };
 }
 
+function stateAnswer(actId: string, result: "outcome_unknown" | "in_progress" | "not_found"): PrimaryAgentLinkExchangeAnswer {
+  return { status: 200, json: { result, actId } };
+}
+
+/** An act whose receipt expired, answered from the audit row: its settled status, with no projection; it never runs again. */
+function auditAnswer(row: AuditRow): PrimaryAgentLinkExchangeAnswer {
+  if (row.result === "settled" || row.result === "refused") {
+    return { status: 200, json: { result: "settled", actId: row.actId, operation: row.operation, status: row.httpStatus,
+      ...(row.result === "refused" ? { refusal: { code: row.reason, reason: null } } : { projectionExpired: true }), replayed: true } };
+  }
+  return stateAnswer(row.actId!, "outcome_unknown");
+}
+
+/**
+ * At server start: every act still `in_progress` past its bound was left by a stopped process. Its outcome is unknown on
+ * this server too, its audit row says so, and it never runs again. Acts within the bound may belong to another process
+ * that is still running them, and are left alone.
+ */
+export async function expireStalePrimaryAgentLinkActs(db: Db) {
+  const cutoff = new Date(Date.now() - PRIMARY_AGENT_LINK_ACT_IN_PROGRESS_BOUND_MS);
+  const stale = await db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.state, "in_progress"),
+    lt(sql`coalesce(${primaryAgentLinkActs.lastAttemptAt}, ${primaryAgentLinkActs.createdAt})`, cutoff))).limit(500);
+  for (const row of stale) {
+    await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
+      if (current?.state === "in_progress" && isStale(current, new Date())) await settle(tx, current, unknownSettlement);
+    });
+  }
+  return stale.length;
+}
+
 registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelope }) => {
   const actId = envelope.actId;
+  const attempt = envelope.attempt ?? "run";
   const operation = envelope.operation;
   const args = envelope.arguments ?? {};
-  if (!actId || !operation || typeof envelope.peerGeneration !== "number") {
-    return exchangeRefusal(422, CODES.envelopeInvalid, "An act needs an id, an operation and the generations it was sent on.");
+  if (!actId || !envelope.requestSha256 || typeof envelope.peerGeneration !== "number" || (attempt === "run" && !operation)) {
+    return exchangeRefusal(422, CODES.envelopeInvalid, "An act needs an id, its request's hash, the generations it was sent on and, to run, its operation.");
   }
-  const requestSha256 = primaryAgentLinkActRequestSha256(operation, args);
+  // The identity binds the request the envelope carries: a run whose hash does not match it is refused as malformed.
+  if (attempt === "run" && primaryAgentLinkActRequestSha256(operation!, args) !== envelope.requestSha256) {
+    return exchangeRefusal(422, CODES.envelopeInvalid, "The act's request does not match its hash.");
+  }
+  const requestSha256 = envelope.requestSha256;
+  const claimedName = envelope.senderName?.trim().slice(0, PRIMARY_AGENT_LINK_ACT_CLAIMED_NAME_MAX_CHARS) || null;
   const accepted = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
     // The half under its lock: every stored stop, the member, the person's current primary agent.
@@ -508,29 +754,45 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       return { answer: exchangeRefusal(409, CODES.staleGeneration, "This act was sent on generations that are no longer the confirmed ones.",
         { generation: link.stopGeneration }) };
     }
-    // The operation's identity: new, a repeat (answered from the receipt) or a conflict.
+    // The receipt: new, a repeat (answered from the receipt, or from the audit row once it expired) or a conflict.
     const [prior] = await tx.select().from(primaryAgentLinkActs).where(and(
       eq(primaryAgentLinkActs.companyId, link.companyId), eq(primaryAgentLinkActs.linkId, link.id),
       eq(primaryAgentLinkActs.direction, "inbound"), eq(primaryAgentLinkActs.actId, actId),
     )).for("update");
     if (prior) {
       if (prior.requestSha256 !== requestSha256) {
-        return { answer: exchangeRefusal(409, ACT_CODES.conflict, "This act id was already used for another request.") };
+        return { answer: exchangeRefusal(409, ACT_CODES.idempotencyConflict, "This act id was already used for another request.") };
       }
       if (prior.state === "settled") return { answer: settledAnswer(prior, true) };
-      return { answer: exchangeRefusal(409, "act_in_progress", "This act is still running here; ask again later with the same id.") };
+      // Past its bound an act still in progress was left by a stopped process: its outcome is unknown, and it never runs again.
+      if (prior.state === "in_progress" && isStale(prior, new Date())) {
+        await settle(tx, prior, unknownSettlement);
+        return { answer: stateAnswer(actId, "outcome_unknown") };
+      }
+      if (prior.state === "outcome_unknown") return { answer: stateAnswer(actId, "outcome_unknown") };
+      return { answer: attempt === "status" ? stateAnswer(actId, "in_progress")
+        : exchangeRefusal(409, ACT_CODES.inProgress, "This act is still running here; ask again later with the same id.") };
     }
+    const audited = await auditOf(tx, link, actId, "act_received");
+    if (audited) {
+      if (audited.requestSha256 !== requestSha256) {
+        return { answer: exchangeRefusal(409, ACT_CODES.idempotencyConflict, "This act id was already used for another request.") };
+      }
+      return { answer: auditAnswer(audited) };
+    }
+    // A status query stops here: it runs nothing and writes nothing.
+    if (attempt === "status") return { answer: stateAnswer(actId, "not_found") };
     if (await actsInLastHour(tx, link, "inbound") >= PRIMARY_AGENT_LINK_ACTS_PER_HOUR) {
       return { answer: exchangeRefusal(429, ACT_CODES.rateLimited, "Too many acts on this link in the last hour.") };
     }
     await pruneReceipts(tx, link);
     const actingAgentId = evaluation.primaryAgentId;
     const label = await originLabel(tx, link);
-    const listed = isListed(operation) ? operation : null;
-    const targetAgentId = typeof args.agentId === "string" && isUuidLike(args.agentId) ? args.agentId : (listed ? actingAgentId : null);
+    const listed = isListed(operation!) ? operation as PrimaryAgentLinkActOperation : null;
+    const targetAgentId = listed ? targetOf(args, actingAgentId) : null;
     const now = new Date();
     const [row] = await tx.insert(primaryAgentLinkActs).values({
-      companyId: link.companyId, linkId: link.id, direction: "inbound", actId, requestSha256, operation: operation.slice(0, 64),
+      companyId: link.companyId, linkId: link.id, direction: "inbound", actId, requestSha256, operation: operation!.slice(0, 64),
       state: "in_progress", targetAgentId, agentId: actingAgentId, localGeneration: link.stopGeneration,
       peerGeneration: envelope.generation, attempts: 1, lastAttemptAt: now,
       expiresAt: new Date(now.getTime() + PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS),
@@ -538,29 +800,31 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     // Every access is recorded here, reads included, before it runs, with the name of where it came from.
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: link.companyId, linkId: link.id, event: "act_received", direction: "inbound", userId: link.userId,
-      primaryAgentId: actingAgentId, actId, operation: operation.slice(0, 64), result: "in_progress", originLabel: label,
+      primaryAgentId: actingAgentId, actId, operation: operation!.slice(0, 64), requestSha256, attempt: "run", result: "in_progress",
+      originLabel: label, peerClaimedName: claimedName,
       localGeneration: link.stopGeneration, peerGeneration: envelope.generation, actorType: "agent", actorId: actingAgentId,
     });
-    // The act's own rules, before anything runs: the list, the arguments, and the receiving primary agent's state.
+    // The act's own rules, before anything runs: the list, the request's form, and the receiving primary agent's state.
     const [agent] = await tx.select({ status: agents.status, lifecycleHolds: agents.lifecycleHolds }).from(agents)
       .where(and(eq(agents.id, actingAgentId), eq(agents.companyId, link.companyId)));
     let early: ActOutcome | null = null;
     if (!listed) early = refused(422, ACT_CODES.operationNotAllowed);
     else if (!argumentsFit(listed, args)) early = refused(422, ACT_CODES.argumentsInvalid);
     else if (!agent || ["terminated", "pending_approval"].includes(agent.status) || agent.lifecycleHolds?.includes("setup")) {
-      early = refused(409, ACT_CODES.agentUnavailable);
-    } else if (agent.status === "paused" && !PRIMARY_AGENT_LINK_ACT_PAUSED_OPERATIONS.includes(listed)) {
-      early = refused(409, ACT_CODES.agentPaused);
+      early = refused(409, ACT_CODES.receiverAgentUnavailable);
+    } else if (["paused", "error"].includes(agent.status) && !(OPERATIONS[listed].whilePausedOnSelf && targetAgentId === actingAgentId)) {
+      // Paused (or in error), the receiving primary agent takes only a model change of itself.
+      early = refused(409, ACT_CODES.receiverAgentPaused);
     }
     if (early) {
       const settledRow = await settle(tx, row!, { state: "settled", ...early, answerBytes: null });
       return { answer: settledAnswer(settledRow ?? row!, false) };
     }
-    return { run: { row: row!, link, operation: listed!, actingAgentId, label } };
+    return { run: { row: row!, link, operation: listed!, actingAgentId, label, targetAgentId: targetAgentId! } };
   });
   if (!accepted.run) return accepted.answer!;
 
-  const { row, link, operation: listed, actingAgentId, label } = accepted.run;
+  const { row, link, operation: listed, actingAgentId, label, targetAgentId } = accepted.run;
   const call = dispatchers.get(db);
   let outcome: ActOutcome;
   if (!call) {
@@ -574,8 +838,8 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
       source: "primary_agent_link",
     };
     try {
-      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label },
-        () => runOperation(db, call, { actor, companyId: link.companyId, operation: listed, args, actingAgentId }));
+      outcome = await runWithPrimaryAgentLinkActOrigin({ linkId: link.id, actId: row.actId, agentId: actingAgentId, label, claimedName },
+        () => OPERATIONS[listed].run({ db, call, actor, companyId: link.companyId, args, target: targetAgentId }));
     } catch (error) {
       logger.warn({ linkId: link.id, actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act failed to run");
       outcome = refused(500, "act_failed");

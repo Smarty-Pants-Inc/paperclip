@@ -1876,7 +1876,8 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
-  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/acts") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/acts"
+    || key === "GET /api/agents/me/primary-agent-links/{linkId}/acts/{actId}") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
@@ -6768,14 +6769,22 @@ registry.registerPath({
 
 registry.registerPath({
   method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/acts", tags: ["agents"],
-  summary: "Act as your person's primary agent in another company: read an agent, change its model, or read its last run",
-  description: "Runs one listed operation on the other company's server, as the same person's primary agent there, through that server's own routes and permission checks, and returns a projection only. Operations: agent.read { agentId? } answers the agent's id, model, configuration revision and the revision's time; agent.model.update { agentId?, model, expectedConfigurationRevision } changes the model only, on the same harness, provider and AI connection (a competing edit is refused by the revision check); agent.last_run.read { agentId? } answers the last run's id, status, model, and start and end times. agentId defaults to that primary agent itself. Anything else is refused 422 act_operation_not_allowed before it runs. Allowed only from a run the person's own message in their own chat with you started (403 act_origin_not_chat, act_origin_missing, act_origin_not_person, act_origin_scheduled, act_origin_continuation, act_origin_retry, act_origin_mixed_inputs otherwise), with the same live-run, person and credential checks as the list. The receipt's state is settled (with the other server's status and the projection, or a refusal's code and reason), or outcome_unknown when no usable answer came back: send the same idempotencyKey again to read the other server's receipt. The same idempotencyKey from the same task never runs twice; with another request it is refused 409 act_conflict. A stopped or paused link answers 409 link_stopped or link_paused; 429 act_rate_limited past the hourly cap. A model change ends the agent's task sessions and runtime session state there, as a change by hand does. Each act is recorded on both servers.",
+  summary: "Act as your person's primary agent in another company: read an agent's model, or change it",
+  description: "Runs one listed operation on the other company's server, as the same person's primary agent there, through that server's own routes and permission checks: it carries only what that primary agent may already do there. Returns a projection only. Operations: agent.model.read { agentId? } answers the agent's id, model, status, configuration revision and last update; agent.model.update { agentId?, model, expectedConfigurationRevision } changes the model only, on the same harness, provider and AI connection binding (a competing edit is refused by the revision check), and answers the model, the previous model, unchanged { provider, harness, binding }, the new revision and its time. agentId defaults to that primary agent itself. Anything else is refused 422 operation_not_allowed before it runs. Allowed only from a run that the person's own message in their own chat with you started (403 origin_not_person, origin_mixed or origin_unproven otherwise), with the same live-run, person and credential checks as the list, and only on a link whose other server said it takes acts (409 peer_cannot_act). The receipt's state is settled (with the other server's status and the projection, or a refusal's code and reason), outcome_unknown (no usable answer: the server asks the other server what became of it, and the same idempotencyKey asks again), or not_executed (it never ran there; the same key may send it again). The same idempotencyKey from the same task never runs twice; with another request it is refused 409 idempotency_conflict. A stopped or paused link answers 409 link_stopped or link_paused; 429 act_rate_limited past the hourly cap. A model change ends the agent's task sessions and runtime session state there, as a change by hand does. Each act is recorded on both servers.",
   request: {
     params: z.object({ linkId: z.string().uuid() }),
     body: jsonBody(sendPrimaryAgentLinkActSchema),
   },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Act sent" }, 400: r.badRequest,
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links/{linkId}/acts/{actId}", tags: ["agents"],
+  summary: "Read the receipt of one of your acts over a link",
+  description: "The same live-run, person and credential checks as the act route. Returns the act's receipt here: its state, the other server's status and the projection or refusal. After the receipt is no longer kept, the act's status comes from its audit row with projectionExpired true.",
+  request: { params: z.object({ linkId: z.string().uuid(), actId: z.string().uuid() }) },
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 
 const agentCommentaryAcknowledgementSchema = z.object({

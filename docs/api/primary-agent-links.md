@@ -52,9 +52,13 @@ passes only public facts: an address, a company id and a user id.
   its own checks to every call.
 - For `hello`, `stop` and messages, the https origin is the root of trust.
   **An act verifies only with a key the half trusts:** each half records the
-  other company's link key ids read at the make and at a re-issue, and adds a
-  key only when a statement signed by a key it already trusts lists it. Elapsed
-  time never adds a key. So whoever later controls the other server's name or
+  other company's link keys (each key id with its public key's thumbprint) read
+  at the make, at a remake and at a re-issue, and adds a key only when a
+  statement signed by a key it already trusts names it by thumbprint. When the key set cannot be read at the make (the other company has not
+  signed anything yet, or its server is not reachable), the first `hello`,
+  `stop` or message the half verifies records the key that signed it: that is
+  the first pairing. An act never records trust, and elapsed time never adds a
+  key. So whoever later controls the other server's name or
   certificate cannot act here with a key of their own; an instance admin here
   re-issues the half to trust a new key set.
 - Someone who steals both the vault master key and the key database can sign as
@@ -73,7 +77,7 @@ passes only public facts: an address, a company id and a user id.
 | `kind` | `hello`, `stop`, `message` or `act`, equal to the body's `kind` |
 | `body_sha256` | SHA-256 of the exact request body |
 | `iat`, `nbf`, `exp`, `jti` | `nbf` = `iat`, `exp` at most `iat` + 60 s, a fresh `jti` on every attempt |
-| `link_kids` | optional: the key ids the sender publishes now for links (its active key and a planned next one), at most four |
+| `link_keys` | optional: the keys the sender publishes now for links (its active key and a planned next one), each `{ kid, thumbprint }` (RFC 7638), at most four. The signing key vouches for them |
 
 The receiver accepts a statement from `iat` − 30 s to `exp` + 30 s, a window of at
 most 120 seconds. It refuses a `hello`, `stop` or `act` whose `jti` it has already
@@ -110,15 +114,20 @@ unknown key id it is read again, at most once every 60 seconds per issuer (the
 other company's key-set address). That is a best-effort cooldown: two first reads
 at the same moment can both fetch, and dropping the cached sets resets it. A
 planned rotation publishes the next key 24 hours before it signs, so receivers see
-no gap. Every statement lists the sender's active and next key ids (`link_kids`),
-so a receiver that trusts the active key also trusts the next one from the first
-statement it verifies in those 24 hours; acts then continue across the rotation.
-A link that carries no statement in that window, and every emergency rotation,
-needs an instance admin's re-issue on the receiving side before acts verify
-again (`401 key_not_trusted` until then); messages are not affected. After an
-**emergency rotation**, a receiver can keep trusting the retired key from its
-cache for up to five minutes. An admin's stop of a half, or turning the kill
-switch on, drops the cached key sets at once. A key set that cannot be read
+no gap. Every statement lists the sender's active and next keys by thumbprint
+(`link_keys`), signed by the active key, so a receiver that trusts the active key
+also trusts the next one from the first statement it verifies in those 24 hours.
+When a planned rotation publishes its next key, every usable half of that
+company says `hello` at once, so even a quiet link learns the next key before it
+signs; acts then continue across the rotation with no admin. A key with no such
+signed path (an emergency rotation, or a key id that later names another key)
+is not trusted for acts: the act is refused `401 acts_need_reissue`, the half
+shows "acts need a re-issue" (`actsNeedReissue`) to its person and to instance
+admins, with one audit row, and every act on it waits until an instance admin
+re-issues it. Messages are not affected. After an **emergency rotation**, a
+receiver can keep trusting the retired key from its cache for up to five
+minutes. An admin's stop of a half, or turning the kill switch on, drops the
+cached key sets at once. A key set that cannot be read
 refuses that call, but never marks a half "needs re-issue".
 
 ## Stop history
@@ -202,11 +211,11 @@ Another person's link answers `404`.
 | Method | Path | Answers |
 |--------|------|---------|
 | GET | `/oidc/companies/{companyId}/primary-agent-links/jwks.json` | the company's link key set; `404` while the guard is off |
-| POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation }` for `hello` and `stop`; `200 { result: "settled", actId, operation, status, projection \| refusal, replayed }` for `act` |
+| POST | `/api/primary-agent-link-exchange` | `200 { ok, state, generation, kinds }` for `hello` (`kinds`: what this server accepts), `200 { ok, state, generation }` for `stop`; for `act`, `200 { result: "settled", actId, operation, status, projection \| refusal, replayed }`, or `200 { result: "in_progress" \| "outcome_unknown" \| "not_found", actId }` |
 
-Exchange refusals: `401 assertion_invalid` or `key_not_trusted`, `404 no_link`,
+Exchange refusals: `401 assertion_invalid` or `acts_need_reissue`, `404 no_link`,
 `409 stopped`, `paused`, `stale_generation`, `statement_replayed`,
-`act_conflict` or `act_in_progress`, `413 body_too_large`,
+`idempotency_conflict` or `act_in_progress`, `413 body_too_large`,
 `422 envelope_invalid`, `429 statement_limit` or `act_rate_limited`. No company
 name is ever sent. The person's label for the other company comes only from the
 admin's make call.
@@ -237,6 +246,10 @@ agent the caller is.
 |--------|------|------|---------|
 | GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: each link's `linkId`, the label the admin gave the other company, its state and the person's thread here |
 | POST | `/api/agents/me/primary-agent-links/{linkId}/acts` | `{ operation, arguments, idempotencyKey }` | `201` receipt for a new act, `200` for a repeat |
+| GET | `/api/agents/me/primary-agent-links/{linkId}/acts/{actId}` | | `200` the act's receipt here |
+
+An act is sent only on a half whose last confirmed `hello` answer listed `act`
+(`409 peer_cannot_act` otherwise).
 
 ### The operations
 
@@ -245,17 +258,22 @@ there. Each operation answers these fields and nothing else:
 
 | Operation | Arguments | Projection |
 |-----------|-----------|------------|
-| `agent.read` | `agentId?` | `agentId`, `model`, `configurationRevision`, `revisionAt` |
-| `agent.model.update` | `agentId?`, `model`, `expectedConfigurationRevision` | `agentId`, `previousModel`, `model`, `providerHarnessAndBindingUnchanged`, `configurationRevision`, `revisionAt` |
-| `agent.last_run.read` | `agentId?` | `agentId`, `run: { runId, status, model, startedAt, finishedAt }` or `null` |
+| `agent.model.read` | `agentId?` | `agentId`, `model`, `status`, `configurationRevision`, `updatedAt` |
+| `agent.model.update` | `agentId?`, `model`, `expectedConfigurationRevision` | `agentId`, `model`, `previousModel`, `unchanged: { provider, harness, binding }`, `configurationRevision`, `revisionAt` |
+
+`unchanged` is computed on the receiving server from the agent's `adapterType`,
+`adapterConfig.provider`, `acpxAgent` and `runtimeConfig.aiConnection` before
+and after the change.
 
 A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
 revision check refuses a competing edit. Any other argument is refused
 (`422 act_arguments_invalid`), and so is any other operation
-(`422 act_operation_not_allowed`), before anything runs. An act never answers a
-card or an approval, never calls a link route, never makes, shows or revokes a
-credential or a consent, and never uploads or streams.
+(`422 operation_not_allowed`), before anything runs. An act never answers a
+card or an approval, never calls a link route or a control that stops a
+person's primary agents, never makes, shows or revokes a credential or a
+consent, never deletes a task, a project, a company or an agent (deleting an
+agent deletes its run records), and never uploads or streams.
 
 **A model change resets that agent's sessions.** As when a person changes the
 model by hand, it clears the agent's task sessions and runtime session state,
@@ -264,28 +282,33 @@ agent's next run.
 
 ### What rights an act carries
 
-Exactly the rights of the other company's primary agent there, acting for the
-person its half names, decided by that server: the agent's own grants, then
+An act carries only what the other company's primary agent may already do on
+that server, acting for the person its half names, as that server's own checks
+decide. It adds no right of its own: the agent's own grants, then
 that person's own permissions in that company as a ceiling. A primary agent
 changes its own model as a self-change. Another person's primary agent is
 refused there as it is for any agent (`403 RESPONSIBLE_USER_UNAUTHORIZED`,
 `details.reason` `deny_primary_agent_owner`), and the act's receipt carries
 that code and reason. While the receiving primary agent is paused, only a model
-change runs, and it wakes, resumes and re-budgets nothing; the others settle as
-`409 agent_paused`. A primary agent that is terminated, awaiting approval or
-still being set up takes no act (`409 agent_unavailable`).
+change of that agent itself runs, and it wakes, resumes and re-budgets nothing;
+every other act, a model change of another agent included, settles as
+`409 receiver_agent_paused`, which is not the link's `paused`. A model change of another agent is the same model-only
+change, on that agent's same binding, with the same projection. A primary agent that is terminated, awaiting approval or
+still being set up takes no act (`409 receiver_agent_unavailable`).
 
 ### Where an act may start
 
 Only from a run whose server-recorded initiating delivery is a message the
 person wrote in their own chat with this primary agent, in this company. Every
 other input delivered into that run must be the person's own message in the
-same chat. Refused with its own code: a task that is not that chat
-(`act_origin_not_chat`), no recorded start (`act_origin_missing`), a message
-the person did not write (`act_origin_not_person`), a routine, schedule or
-monitor wake (`act_origin_scheduled`), a continuation (`act_origin_continuation`),
-a retry (`act_origin_retry`), and a run that also holds input the person did not
-write (`act_origin_mixed_inputs`). A later wake the person did not start cannot
+same chat, and a direct message by the server's own definition (no agent
+author, no run author, no outside chat channel). Refused `403 origin_not_person`
+for a task that is not that chat, or a run that a routine, a monitor, a
+continuation, an assignment, a retry or another agent's comment started;
+`403 origin_mixed` when the person's message was joined by input they did not
+write; `403 origin_unproven` when the start is not recorded or a record is
+missing. A steer the person sent into a run their message started counts as
+theirs; it never makes eligible a run something else started. A later wake the person did not start cannot
 act: the primary agent asks the person again.
 
 ### One act, one outcome
@@ -298,14 +321,33 @@ keeps one receipt per act, for seven days, with one state:
 - `settled`: answered once, with the status of the call there and its
   projection, or a refusal's code and reason;
 - `outcome_unknown`: the sender got no usable answer (no answer within 15
-  seconds, a server error, an answer it could not read). The act may have run.
+  seconds, a server error, an answer it could not read), or the receiving
+  server stopped while running it. The act may have run; it never runs again;
+- `not_executed` (sender only): the other server has no record of it, so it
+  never ran there.
 
-A repeat with the same identity runs nothing new: a settled receipt answers
-here; otherwise the sender asks again with the same act id, and the other server
-answers from its own receipt, so a lost answer settles on the next repeat. A
+A repeat with the same identity runs nothing new. A settled receipt answers here.
+An unknown outcome is settled by a **status query**: the same act id with
+`attempt: "status"`, which runs nothing and answers `settled` (with the first
+status and projection), `in_progress`, `outcome_unknown` or `not_found`. The
+sending server asks by itself, with backoff, for up to ten minutes after an
+unanswered attempt, and a repeat of the agent's call asks too. `not_found` makes
+the sender's receipt `not_executed`; a later run the person's own message
+started may then send it again with the same key. The
+receiving server lets an act stay `in_progress` for at most 60 seconds (the
+15-second answer timeout plus a margin for a slow route and for clocks between
+processes). Past that, at the next repeat and when the server starts, the act
+becomes `outcome_unknown` there too and never runs again: a process stopped
+between the change and its settlement does not apply the change twice. A repeat
+then answers `outcome_unknown`, and the sender reads the agent (`agent.model.read`)
+to learn where it stands. A
 timeout is never taken as a failure. The sender repeats an unsettled act only
 within 24 hours (`409 act_repeat_expired` after that: read the agent instead).
-The same act id with another request is refused `409 act_conflict` on either
+A receipt and its projection are kept for seven days; the act's identity and
+status (link, act id, request hash, state, HTTP status, times) stay in its audit
+row for the audit's life, so a repeat after the receipt is gone is answered from
+the audit row, with `projectionExpired: true`, and never runs again. The same
+act id with another request is refused `409 idempotency_conflict` on either
 server. Receipts hold no request or answer body beyond the projection.
 
 Each end takes at most 60 acts per half per hour (`429 act_rate_limited`),
@@ -339,10 +381,14 @@ Every act, reads included, leaves one row in the link audit on **each** server,
 written before it runs and completed when it settles, matched by its act id:
 the link, the direction, the local person and primary agent, the operation's
 name, the result, the status, the answer's size and both generations. The
-sending row also names the run and the task. The receiving row names where the
-act came from, for example "Ada's primary agent in Acorn (over a link)", built
-only from that half's own stored fields: the person's name there and the label
-the instance admin gave the other company. Every activity row the call writes
+sending row also names the run, the task and the person's chat message that
+started the run. The receiving row names where the act came from, for example
+"Ada's Smarty on Acorn, over the link (a.example.test)", built only from that
+half's own stored fields when the row is written: the person's name there, the
+label the instance admin gave the other company (or, with no label, the other
+server's host and company id) and the other server's host. A name the other
+server gives itself is kept beside it, at most 80 characters, only as its claim
+(`peerClaimedName`). Every activity row the call writes
 there carries the same name and the act id (`details.viaPrimaryAgentLink`), so
 the company's activity view shows it. Rows never hold a body, a query, a
 statement or a key.
