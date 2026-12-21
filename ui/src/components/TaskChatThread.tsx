@@ -687,7 +687,8 @@ function runSavedComments(
     if (typeof receipt.commentId !== "string") continue;
     const saved = ensure(receipt.commentId);
     if (!saved) continue;
-    add(saved.itemIds, itemId);
+    // An older steered receipt keyed its item under the full native-final key.
+    add(saved.itemIds, itemId.startsWith(keyPrefix) ? itemId.slice(keyPrefix.length) : itemId);
     addSourceEvents(saved, receipt);
   }
   return order.map((id) => byId.get(id)!).filter(Boolean);
