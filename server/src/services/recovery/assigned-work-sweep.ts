@@ -129,6 +129,7 @@ function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "ass
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
   issueId: string;
+  retryOfRunId?: string | null;
   workspaceHolderId?: string | null;
   workspaceWaiterId?: string | null;
   startedAt?: Date | null;
@@ -363,7 +364,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.error, r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.error, r.retry_of_run_id as "retryOfRunId", r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             case when r.status = 'cancelled' and r.runtime_mode = 'legacy' and r.error_code = 'issue_waiting_for_response'
@@ -513,21 +514,33 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
       run?.errorCode === "setup_failed" && run.error === REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE;
-    const writerHeldIssueIds = [...new Set([
-      ...[...actionMap.entries()].filter(([, action]) => writerPending(strandedRuns.get(String(action.evidence?.latestRunId ?? ""))))
-        .map(([issueId]) => issueId),
-      ...rowsOf<RunRow>(latestRuns).filter(run => writerPending(run)).map(run => run.issueId),
-    ])];
+    const writerPendingRunByIssue = new Map<string, { retryOfRunId?: string | null }>();
+    for (const [issueId, action] of actionMap) {
+      const run = strandedRuns.get(String(action.evidence?.latestRunId ?? ""));
+      if (writerPending(run)) writerPendingRunByIssue.set(issueId, run!);
+    }
+    for (const run of rowsOf<RunRow>(latestRuns)) {
+      if (writerPending(run)) writerPendingRunByIssue.set(run.issueId, run);
+    }
+    const writerHeldIssueIds = [...writerPendingRunByIssue.keys()];
     const writerRefusedIssueIds = new Set<string>();
     if (writerHeldIssueIds.length) {
-      const bound = await database.select({ issueId: issues.id, metadata: executionWorkspaces.metadata }).from(issues)
+      const bound = await database.select({ issueId: issues.id, metadata: executionWorkspaces.metadata,
+        workspaceSourceIssueId: executionWorkspaces.sourceIssueId }).from(issues)
         .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
           eq(executionWorkspaces.id, issues.executionWorkspaceId)))
         .where(and(eq(issues.companyId, companyId), inArray(issues.id, writerHeldIssueIds)));
       for (const row of bound) {
         const authority = readRemoteWorkspaceAuthority(row.metadata);
-        if (authority && remoteWorkspaceHoldRefusesStart(
-          await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
+        if (!authority) continue;
+        const hold = await readRemoteWorkspaceWriterHold(database, { companyId, authority });
+        // A follow-up reusing the task's own workspace continues like a first
+        // run once its predecessor writer has ended. Another task's workspace,
+        // or a writer that is not the follow-up's predecessor, still refuses.
+        const ownFollowUpReuse = hold.kind === "held" && hold.writer.ended === true
+          && hold.writer.issueId === row.issueId && row.workspaceSourceIssueId === row.issueId
+          && writerPendingRunByIssue.get(row.issueId)?.retryOfRunId === authority.writerRunId;
+        if (remoteWorkspaceHoldRefusesStart(hold, at.getTime()) && !ownFollowUpReuse) writerRefusedIssueIds.add(row.issueId);
       }
     }
     const agentsById = new Map<string, SweepAgentRow & { invokable: boolean; invokableUnpaused?: boolean }>();
