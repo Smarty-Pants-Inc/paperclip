@@ -1,4 +1,5 @@
 import { ConfigurationIncompleteFailure } from "../configuration-incomplete.js";
+import { MAX_CHILD_COMPLETION_SUMMARIES } from "../child-completion-summary-limits.js";
 import { isUniqueViolation } from "../../db-errors.js";
 import { skillPackageStore, skillVersionMetadataColumns } from "../skill-package-store.js";
 import { skillAccessService } from "../skill-access.js";
@@ -2003,15 +2004,31 @@ export function mergeCoalescedContextSnapshot(
       const next = incoming[key];
       if (!Array.isArray(previous) || !Array.isArray(next)) continue;
       const seen = new Set<string>();
-      merged[key] = [...previous, ...next].filter((entry) => {
+      const mergedEntries = [...previous, ...next].filter((entry) => {
         const id = readNonEmptyString(key === "childIssueIds" ? entry : parseObject(entry).id);
         if (!id) return true;
         if (seen.has(id)) return false;
         seen.add(id);
         return true;
       });
+      if (key === "childIssueSummaries") {
+        const capped = mergedEntries.slice(0, MAX_CHILD_COMPLETION_SUMMARIES);
+        if (capped.length < mergedEntries.length) merged.childIssueSummaryTruncated = true;
+        merged[key] = capped;
+      } else {
+        merged[key] = mergedEntries;
+      }
     }
-    if (existing.childIssueSummaryTruncated === true) merged.childIssueSummaryTruncated = true;
+    if (existing.childIssueSummaryTruncated === true || incoming.childIssueSummaryTruncated === true) {
+      merged.childIssueSummaryTruncated = true;
+    }
+    if (
+      Array.isArray(merged.childIssueIds) &&
+      Array.isArray(merged.childIssueSummaries) &&
+      merged.childIssueIds.length > merged.childIssueSummaries.length
+    ) {
+      merged.childIssueSummaryTruncated = true;
+    }
   }
   // Only executeRun can mint this proof. Coalescence may retain an unchanged
   // admitted proof, but must never accept a new marker from an incoming wake.

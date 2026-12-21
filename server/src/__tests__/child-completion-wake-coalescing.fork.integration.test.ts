@@ -304,7 +304,6 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
   it("caps merged child summaries at the per-wake limit while keeping every child id once", async () => {
     const f = await seedCompany("Coalesced summaries over cap");
     const parent = await addParentWithQueuedRecovery(f, { identifier: "CAP-1", issueNumber: 1, title: "Parent" });
-    // Matches MAX_CHILD_COMPLETION_SUMMARIES in server/src/services/issues.ts.
     const summaryCap = 20;
     const childCount = summaryCap + 1;
     const baseTime = Date.now();
@@ -320,6 +319,13 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
       childIds.push(child);
       await patchIssue(f, child, { status: "done" });
       await waitForChildCompletionToCoalesce(f, parent.runId, child);
+      if (childIds.length === summaryCap) {
+        const [full] = await ctx.db.select().from(heartbeatRuns).where(and(
+          eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, parent.runId),
+        ));
+        expect(childSnapshot(full!).summaryIds).toEqual(childIds);
+        expect(full!.contextSnapshot?.childIssueSummaryTruncated).toBe(false);
+      }
       if (index < childCount - 1) {
         await patchIssue(f, child, { parentId: null });
       }
