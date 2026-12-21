@@ -17903,11 +17903,11 @@ async function executePaperclipNativeSessionAttempt(
                 // reserved, this is an ordinary turn, even during recovery.
                 if (run?.status === "running" && beforeCapTurn(run) &&
                     await capStart(tx as unknown as Db, run, "check", capPublications) !== "quiet") return null;
+                if (run) await assertChatRestoreReservation(tx as unknown as Db, run);
                 if (run && (!automaticTurnStillOwned(task, run) || !await savedRunCurrent(tx as unknown as Db, run, "dispatch"))) {
                   if (!requireSameSession) throw conflict("The task changed before the saved turn could start.");
                   throw new NativeCheckpointResumeRefusedError("pi_crash_resume_refused", "The task changed before the resumed turn could start.");
                 }
-                if (run) await assertChatRestoreReservation(tx as unknown as Db, run);
                 const [reserved] = await tx.update(heartbeatRuns).set({
                   resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || '{"firstTurnDispatchCommitted":true}'::jsonb`,
                 }).where(and(
