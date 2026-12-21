@@ -91,8 +91,13 @@ async function leaseRunnerPort(): Promise<Socket> {
 
 // The only replaced service is the external environment-task/Launcher edge.
 // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
-export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopted"): void {
-  const cases = allReleaseResumeCases.filter(([, mode]) => (group === "adopted") === mode.startsWith("adopted"));
+export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopted", scenario?: {
+  label: string;
+  idleTimeoutMs: number;
+  afterRelease(input: { db: import("@paperclipai/db").Db; companyId: string; runId: string }): Promise<void>;
+}): void {
+  const cases = allReleaseResumeCases.filter(([harness, mode]) => scenario
+    ? harness === "codex" && mode === group : (group === "adopted") === mode.startsWith("adopted"));
   describeEmbeddedPostgres(`plugin Runner release/resume through the Core execution entry (${group})`, () => {
     type FixtureCase = { teardown?: () => Promise<void>; portLease?: Socket };
     let currentCase: FixtureCase | undefined;
@@ -117,7 +122,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       https.globalAgent.destroy(); https.globalAgent = oldAgent; setDefaultCACertificates(oldCAs);
     });
     const nativeIt = process.platform === "win32" ? it.skip : realProcessIt;
-    nativeIt.for(cases)("completes %s runs through a retained %s process", { timeout: 60_000 }, async ([harness, mode], context) => {
+    nativeIt.for(cases)(scenario?.label ?? "completes %s runs through a retained %s process", { timeout: 60_000 }, async ([harness, mode], context) => {
     if (harness === "claude" && !existsSync(fakeAcpxSidecar)) context.skip();
     const thisCase: FixtureCase = {};
     currentCase = thisCase;
@@ -151,7 +156,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       task: { identifier: "RELEASE-ENTRY", title: issue!.title, description: null, prompt: "Complete the controlled task.", workMode: "standard" },
       workspace: { cwd: workspace, repoUrl: null, repoRef: null, branchName: null },
       session: { normalizedSessionId: native.normalizedSessionId, driverKind: harness === "codex" ? "codex_app_server" : "acpx_runtime", protocolVersion: 1,
-        lifecyclePolicy: { mode: "warm", idleTimeoutMs: adopted && !restart ? adoptedIdleTimeoutMs : 60_000 } },
+        lifecyclePolicy: { mode: "warm", idleTimeoutMs: scenario?.idleTimeoutMs ?? (adopted && !restart ? adoptedIdleTimeoutMs : 60_000) } },
       completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) }, interactionResponses: [], credentialBindings: [] });
     const resultFile = join(root, "result.json"), calls = join(root, "provider-calls");
@@ -376,6 +381,7 @@ export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopte
       expect(readNativeSessionIdleWork()).toBe("none");
       await reconcileNativeFinalizations(db, [runId]);
       expect((await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0]).toMatchObject({ phase: "committed", leaseOwner: null });
+      await scenario?.afterRelease({ db, companyId, runId });
       const admitNext = async () => {
         const runB = randomUUID(), leaseB = randomUUID();
         await db.insert(heartbeatRuns).values({ id: runB, companyId, agentId, nativeIssueId: issueId, status: "running", runtimeMode: "native" });
