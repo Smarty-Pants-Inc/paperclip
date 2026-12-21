@@ -54,10 +54,13 @@ Serve the **production build** on the disposable loopback instance above with
 its matching `_test` database. Keep both URL variables set, even for a retained
 fixture, and run `pnpm exec playwright test --config tests/perf/agent-chat/playwright.late-reply.fork.config.ts`.
 The cases hold the entry script until the early chat read finishes and save a
-reply or pending confirmation before the socket opens. The chat script then
-loads after subscription. The prior message and the new item must both appear,
-with one bootstrap, one ascending comment read after its cursor and one read of
-that conversation's cards. The interactions API does not support a cursor.
+reply, a pending confirmation, or a burst that grows the recent window past the
+50-comment saved-chat cap before the socket opens. The chat script then loads
+after subscription. The prior message and the new item must both appear, with
+one bootstrap, one ascending comment read after its cursor and one read of that
+conversation's cards. The interactions API does not support a cursor. After the
+burst, the persisted chat record must keep the chronological newest 50 comments,
+including the newest message.
 
 ### Local comparison, 2026-11-06
 

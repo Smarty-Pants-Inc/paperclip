@@ -299,11 +299,13 @@ export async function reconcileEarlyAgentChat(
         after: recent.latestCommentId ?? undefined, order: "asc",
       }, { fresh: true, cache: "no-store" });
       if (!added.length) return;
+      const comments = [...recent.comments, ...added].sort((a, b) =>
+        new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime() || a.id.localeCompare(b.id));
       return {
         ...recent,
-        oldestCommentId: recent.oldestCommentId ?? recent.comments[0]?.id ?? added[0].id,
+        oldestCommentId: recent.oldestCommentId ?? comments[0]?.id ?? null,
         latestCommentId: added[added.length - 1].id,
-        comments: [...recent.comments, ...added],
+        comments,
       };
     }),
     // Interactions have no cursor: read this one conversation's list.
