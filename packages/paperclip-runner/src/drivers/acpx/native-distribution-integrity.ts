@@ -52,7 +52,9 @@ const STORE_RECORD = "verified.json";
 const STORE_SCHEMA = "paperclip.native-acpx-verified-store.v1";
 const SOURCE_SCHEMA = "paperclip.native-acpx-verified-source.v1";
 export const NATIVE_ACPX_BOOTSTRAP_NAME = BOOTSTRAP;
+// The launcher builders repeat these values as literals, because their source is compiled into a self-contained launcher.
 export const NATIVE_ACPX_EXECUTABLE_CHANGED_CODE = "ERR_ACPX_UNVERIFIED_EXECUTABLE";
+export const NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE = "Native ACPX executable changed before spawn";
 export const NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX = "PAPERCLIP_ACPX_BOOTSTRAP_REFUSAL ";
 /** Optional absolute directory for the runner-owned verified closure store. */
 export const NATIVE_ACPX_STORE_ROOT_ENV = "PAPERCLIP_ACPX_NATIVE_STORE_ROOT";
@@ -840,7 +842,7 @@ function nativeBootstrap(executable: string, executableDigest: string, args: str
     // Hash the exact descriptor that is spawned against the pinned digest. The
     // store's recorded identity is not trusted for this: a same-user process
     // can rewrite it. Fixed 4 MiB chunks keep a large executable out of memory.
-    `const refuse=()=>{const error=new Error("Native ACPX executable changed before spawn");error.code=${JSON.stringify(NATIVE_ACPX_EXECUTABLE_CHANGED_CODE)};throw error;};`,
+    'const refuse=()=>{const error=new Error("Native ACPX executable changed before spawn");error.code="ERR_ACPX_UNVERIFIED_EXECUTABLE";throw error;};',
     'const opened=fs.fstatSync(fd,{bigint:true});if(!opened.isFile()||opened.nlink!==1n)refuse();',
     'const executableHash=require("node:crypto").createHash("sha256");const chunk=Buffer.allocUnsafe(4194304);let offset=0;for(let read;(read=fs.readSync(fd,chunk,0,chunk.length,offset))>0;offset+=read)executableHash.update(chunk.subarray(0,read));',
     'const hashed=fs.fstatSync(fd,{bigint:true});',

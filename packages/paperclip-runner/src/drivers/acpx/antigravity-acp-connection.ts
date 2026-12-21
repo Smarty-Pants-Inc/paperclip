@@ -1,6 +1,6 @@
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import type { AcpRuntimeEvent } from "acpx/runtime";
-import { NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX } from "./native-distribution-integrity.js";
+import { NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX, NATIVE_ACPX_EXECUTABLE_CHANGED_CODE, NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE } from "./native-distribution-integrity.js";
 
 const EXIT_OUTPUT_GRACE_MS = 200;
 
@@ -23,18 +23,21 @@ export class AntigravityAcpBootstrapRefusalError extends Error {
   }
 }
 
+/**
+ * The bootstrap's refusal of a changed executable, read from its stderr. Only that one code is accepted, and the
+ * message is fixed here: nothing else on the process's stderr reaches the error.
+ */
 function bootstrapRefusal(stderr: string): AntigravityAcpBootstrapRefusalError | null {
   const start = stderr.lastIndexOf(NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX);
   if (start < 0) return null;
   const end = stderr.indexOf("\n", start);
   if (end < 0) return null;
   try {
-    const parsed = JSON.parse(stderr.slice(start + NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX.length, end)) as { code?: unknown; message?: unknown };
-    if (typeof parsed.code === "string" && /^ERR_ACPX_[A-Z0-9_]+$/.test(parsed.code)
-      && typeof parsed.message === "string" && parsed.message.length > 0) {
-      return new AntigravityAcpBootstrapRefusalError(parsed.code, parsed.message);
+    const parsed = JSON.parse(stderr.slice(start + NATIVE_ACPX_BOOTSTRAP_REFUSAL_PREFIX.length, end)) as { code?: unknown } | null;
+    if (parsed?.code === NATIVE_ACPX_EXECUTABLE_CHANGED_CODE) {
+      return new AntigravityAcpBootstrapRefusalError(NATIVE_ACPX_EXECUTABLE_CHANGED_CODE, NATIVE_ACPX_EXECUTABLE_CHANGED_MESSAGE);
     }
-  } catch { /* A partial or malformed marker stays an ordinary process loss. */ }
+  } catch { /* A partial or malformed line stays an ordinary process loss. */ }
   return null;
 }
 
