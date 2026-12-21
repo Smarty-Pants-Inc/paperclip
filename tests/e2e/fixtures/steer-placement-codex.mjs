@@ -1,6 +1,6 @@
 // Hold a real Runner session at startup until released, then work until cancelled.
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -8,8 +8,14 @@ if (process.argv.includes("--version")) {
   console.log("codex-cli 0.115.0 (placement fixture)");
   process.exit(0);
 }
+// Pin the case once at launch. A late event from this process can only append to its
+// own log, never the next case's. Record method names and signals, not request bodies.
 const dir = readFileSync(join(process.argv[2], "current"), "utf8");
-const signal = (name) => writeFileSync(join(dir, name), "");
+const note = (step) => appendFileSync(join(dir, "provider.log"), `${Date.now()} ${step}\n`);
+const signal = (name) => {
+  note(name);
+  writeFileSync(join(dir, name), "");
+};
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 let threadId = randomUUID();
 let turnId;
@@ -28,6 +34,7 @@ function start(reply) {
 createInterface({ input: process.stdin }).on("line", (line) => {
   const { id, method, params } = JSON.parse(line);
   if (!method) return;
+  note(method);
   const reply = (result) => send({ id, result });
   const event = (method, details) => send({ method, params: { threadId, turnId, ...details } });
   if (method === "initialize") reply({ user: { sessionId: threadId } });

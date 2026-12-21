@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test, type Page } from "@playwright/test";
 import { json } from "./agent-chat.shared";
@@ -49,7 +49,9 @@ async function placements(page: Page) {
 }
 
 async function openChat(page: Page, messages: Record<string, string>, interrupt = false) {
-  const dir = mkdtempSync(join(root, "case-"));
+  // One output directory per case and repetition, shared by its probe and reply.
+  const dir = test.info().outputPath("provider");
+  mkdirSync(dir, { recursive: true });
   writeFileSync(join(root, "current"), dir);
   const company = await json(await page.request.post("/api/companies", { data: { name: `Chat placement ${Date.now()}` } }));
   const agent = await json(await page.request.post(`/api/companies/${company.id}/agents`, { data: {
