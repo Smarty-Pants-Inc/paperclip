@@ -763,7 +763,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         }) : Promise.resolve(null),
         // An exact crash resume requires the task's current pointer. Reset Sessions
         // removes that authority even though retryOfRunId still names a checkpoint.
-        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true
+        run.retryOfRunId && !isFailedChatRunRetry && context.requireSameSession !== true && context.preTurnRetrySession == null
           ? measureRunPhase("runtime_selection.resume", () => db
               .select({
                 id: heartbeatRuns.id,

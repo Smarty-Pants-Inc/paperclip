@@ -151,13 +151,16 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(continued!.status, continued!.error ?? "continued").toBe("succeeded");
     expect(continued!.nativeSessionId).toBe(t.first.nativeSessionId);
   }, 60_000);
-  realProcessIt("Reset between a recovery decision and delivery invalidates the pending continuation", async () => {
+  realProcessIt.each(["missing", "replaced"])("Reset between a recovery decision and delivery: %s writer", async change => {
     const t = await open(undefined, true);
     const id = await neverAttached(t);
     const decision = await ensureFreshContinuation(t.db, { companyId: t.companyId, runId: id, trigger: "recovery_refused",
       now: new Date(Date.now() + 20 * 60_000) });
     expect(decision).toMatchObject({ kind: "continued", delivery: "recorded" });
+    const [before] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, t.issueId));
     expect((await t.heartbeat.resetRuntimeSession(t.agentId, { taskKey: t.issueId }))?.clearedTaskSessions).toBe(1);
+    // Even a new row naming the same thread cannot inherit an earlier decision.
+    if (change === "replaced") await t.db.insert(agentTaskSessions).values({ ...before!, id: randomUUID() });
     await deliverReconciledExecutions(t.db, t.heartbeat.wakeup);
     expect(await t.drain()).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-"]);
@@ -179,7 +182,7 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const id = await neverAttached(t);
     await writeFile(t.mode, "cap");
     const [, , retried, scheduled] = await next(t, id, "system");
-    expect(retried?.contextSnapshot?.preTurnRetrySession).toMatchObject({ lastRunId: t.first.id });
+    expect(retried?.contextSnapshot?.preTurnRetrySession).toMatchObject({ lastRunId: t.first.id, receivingRunId: retried?.id });
     const [result] = await t.db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, retried!.id));
     expect(await verifiedTurnSignalSequence(t.db, retried!, result!.turnId, NATIVE_TOOL_CALL_LIMIT_NOTICE)).not.toBeNull();
     expect(scheduled).toMatchObject({ status: "scheduled_retry", retryOfRunId: retried!.id, scheduledRetryReason: "pi_tool_call_limit_reached" });

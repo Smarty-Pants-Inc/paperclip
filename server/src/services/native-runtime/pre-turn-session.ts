@@ -104,38 +104,49 @@ type Task = Omit<Required<Source>, "runId">;
 
 async function savedTaskSession(db: Reader, input: Task, lockForDispatch = false) {
   const query = db.select({ id: agentTaskSessions.id, lastRunId: agentTaskSessions.lastRunId,
-    sessionId: heartbeatRuns.nativeSessionId, driverKind: heartbeatRuns.driverKind,
+    sessionId: sql<string>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`, driverKind: heartbeatRuns.driverKind,
+    nativeSessionId: heartbeatRuns.nativeSessionId, publishedId: heartbeatRuns.sessionIdAfter,
     displayId: agentTaskSessions.sessionDisplayId, createdAt: heartbeatRuns.createdAt,
     providerSessionId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,providerSessionId}'`,
     threadId: sql<string>`${heartbeatRuns.runnerProfileJson}#>>'{sessionCheckpoint,sessionId}'` })
     .from(agentTaskSessions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, agentTaskSessions.companyId),
       eq(heartbeatRuns.agentId, agentTaskSessions.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
-      eq(heartbeatRuns.id, agentTaskSessions.lastRunId),
-      sql`${heartbeatRuns.nativeSessionId}::text = ${agentTaskSessions.sessionParamsJson}->>'sessionId'`))
+      eq(heartbeatRuns.id, agentTaskSessions.lastRunId)))
     .where(and(eq(agentTaskSessions.companyId, input.companyId),
       eq(agentTaskSessions.agentId, input.agentId), eq(agentTaskSessions.taskKey, input.issueId),
       eq(agentTaskSessions.adapterType, "paperclip_runner"),
       sql`not exists (select 1 from ${chatConversations} where company_id = ${input.companyId} and issue_id = ${input.issueId})`));
   const [pointer] = await (lockForDispatch ? query.for("share", { of: agentTaskSessions }) : query);
-  return pointer?.lastRunId && pointer.sessionId && pointer.threadId && pointer.providerSessionId && pointer.driverKind ? pointer : null;
+  if (!pointer?.lastRunId || !pointer.sessionId) return null;
+  // Older task writers only published a display id. It binds the decision, but
+  // never supplies the missing checkpoint: the provider gate still needs both IDs.
+  if (!pointer.nativeSessionId) return pointer.publishedId === pointer.sessionId ? pointer : null;
+  return pointer.nativeSessionId === pointer.sessionId && pointer.threadId && pointer.providerSessionId && pointer.driverKind ? pointer : null;
 }
 
 /** Narrow the next run, never authorize it. Pin the writer, not provider identifiers in wake context. */
-export async function preTurnRetrySession(db: Reader, input: Required<Source>) {
+export async function preTurnRetrySession(db: Reader, input: Required<Source>, lockWriter = false) {
   const source = await preTurnFailure(db, input);
   if (!source) return null;
-  const saved = await savedTaskSession(db, input);
+  const saved = await savedTaskSession(db, input, lockWriter);
   if (!saved || saved.createdAt > source.createdAt || (source.sessionId && source.sessionId !== saved.sessionId)) return null;
   return { id: saved.id, lastRunId: saved.lastRunId, sessionId: saved.sessionId, driverKind: saved.driverKind };
 }
 
+export function samePreTurnWriter(expected: unknown, current: Awaited<ReturnType<typeof preTurnRetrySession>>) {
+  const pin = record(expected);
+  return current !== null && pin.id === current.id && pin.lastRunId === current.lastRunId
+    && pin.sessionId === current.sessionId && pin.driverKind === current.driverKind;
+}
+
 /** This restriction never supplies a session. Selection must already have rebound the same saved
  * thread, and Reset Sessions or a newer writer can still withdraw it before Runner admission. */
-export async function assertPreTurnRetrySession(db: Reader, binding: Task,
+export async function assertPreTurnRetrySession(db: Reader, binding: Required<Source>,
   saved: unknown, checkpoint: PersistedNativeSession | null | undefined, stage?: "dispatch") {
   const pin = record(saved);
   const pointer = await savedTaskSession(db, binding, stage === "dispatch");
-  if (!pointer || pointer.id !== pin.id || pointer.lastRunId !== pin.lastRunId || pointer.sessionId !== pin.sessionId
+  if (!pointer || !pointer.nativeSessionId || !pointer.threadId || !pointer.providerSessionId || pin.receivingRunId !== binding.runId
+    || pointer.id !== pin.id || pointer.lastRunId !== pin.lastRunId || pointer.sessionId !== pin.sessionId
     || !checkpoint || checkpoint.identity.sessionId !== pin.sessionId || checkpoint.sessionId !== pointer.threadId
     || checkpoint.providerSessionId !== pointer.providerSessionId || checkpoint.providerRecoveryPolicy !== "same_session_only") {
     throw new NativeCheckpointResumeRefusedError("pre_turn_resume_refused", "The saved conversation could not be resumed after the failed start.");
