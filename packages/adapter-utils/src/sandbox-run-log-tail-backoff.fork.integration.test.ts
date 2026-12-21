@@ -9,8 +9,10 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { runAdapterExecutionTargetProcess, type AdapterSandboxExecutionTarget } from "./execution-target.js";
-import { createSandboxRunLogTailFactory } from "./sandbox-run-log-stream.js";
+import { createSandboxRunLogTailFactory, type SandboxRunLogSink } from "./sandbox-run-log-stream.js";
 import { shellQuote } from "./ssh.js";
+import { createUsageCheckpointLog } from "./usage-checkpoint.js";
+import type { AdapterUsageCheckpoint } from "./types.js";
 
 type LogEvent = { stream: "stdout" | "stderr"; chunk: string };
 type Tick = { startedAt: number; finishedAt: number | null };
@@ -53,7 +55,8 @@ function createLocalRunner(ticks: Tick[] = [], onTick?: () => void, onTickComple
     new Promise((resolve, reject) => {
       const startedAt = new Date().toISOString();
       const script = request.args?.[1] ?? "";
-      const isTailTick = script.includes("__PAPERCLIP_RUN_LOG_STDOUT__");
+      const isTailTick = script.includes("__PAPERCLIP_RUN_LOG_STDOUT__")
+        || script.includes("__PAPERCLIP_RUN_LOG_EVENTS__");
       let tick: Tick | null = null;
       if (isTailTick) {
         tick = { startedAt: performance.now(), finishedAt: null };
@@ -140,6 +143,26 @@ function combined(events: LogEvent[], stream: "stdout" | "stderr"): string {
 function median(values: number[]): number {
   const sorted = [...values].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)]!;
+}
+
+async function runWrappedCommand(
+  runner: ReturnType<typeof createLocalRunner>,
+  factory: ReturnType<typeof createSandboxRunLogTailFactory>,
+  root: string,
+  script: string,
+  sink: SandboxRunLogSink,
+) {
+  const handle = factory.create();
+  const wrapped = handle.wrapCommand("/bin/bash", ["-c", script]);
+  handle.start(sink);
+  const result = await runner.execute({
+    command: wrapped.command,
+    args: wrapped.args,
+    cwd: root,
+    env: {},
+    timeoutMs: 20_000,
+  });
+  return { handle, result };
 }
 
 describe("sandbox run-log tail cadence (fork integration)", () => {
@@ -458,4 +481,219 @@ describe("sandbox run-log tail cadence (fork integration)", () => {
       }
     }
   }, 30_000);
+  it("delivers a completed turn log and usage checkpoint when the worker is lost inside the backoff window", async () => {
+    const root = await createRoot("paperclip-log-tail-worker-loss-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const turnFifo = path.join(root, "turn.fifo");
+    await createFifo(turnFifo);
+    const ticks: Tick[] = [];
+    const baseRunner = createLocalRunner(ticks);
+    const runner = {
+      ...baseRunner,
+      execute: async (request: Parameters<CommandManagedRuntimeRunner["execute"]>[0]) => {
+        const script = request.args?.[1] ?? "";
+        if (script.includes("__PAPERCLIP_RUN_LOG_")) return baseRunner.execute(request);
+        await baseRunner.execute(request);
+        throw new Error("worker lost after the turn completed");
+      },
+    };
+    const target: AdapterSandboxExecutionTarget = {
+      kind: "remote",
+      transport: "sandbox",
+      providerKey: "local-test",
+      remoteCwd: root,
+      timeoutMs: 30_000,
+      runner,
+    };
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      shellCommand: "bash",
+    });
+    const traceLine = JSON.stringify({ type: "message", role: "assistant", content: "turn-complete-trace" });
+    const usageLine = JSON.stringify({
+      type: "agent_end",
+      model: "pi-fixture",
+      usage: { inputTokens: 120, outputTokens: 45, costUsd: 0.42 },
+    });
+    const script = [
+      `read -r _ < ${shellQuote(turnFifo)} || true`,
+      `printf '%s\\n' ${shellQuote(traceLine)}`,
+      `printf '%s\\n' ${shellQuote(usageLine)}`,
+    ].join("\n");
+    const events: LogEvent[] = [];
+    const checkpoints: AdapterUsageCheckpoint[] = [];
+    const createPiLikeParser = () => {
+      let usage = { inputTokens: 0, outputTokens: 0 };
+      let costUsd: number | null = null;
+      let sawAgentEnd = false;
+      return (records: string): AdapterUsageCheckpoint => {
+        for (const line of records.split("\n").filter(Boolean)) {
+          const record = JSON.parse(line) as {
+            type?: string;
+            usage?: { inputTokens?: number; outputTokens?: number; costUsd?: number };
+          };
+          if (record.usage) {
+            usage = {
+              inputTokens: record.usage.inputTokens ?? usage.inputTokens,
+              outputTokens: record.usage.outputTokens ?? usage.outputTokens,
+            };
+            if (typeof record.usage.costUsd === "number") costUsd = record.usage.costUsd;
+          }
+          if (record.type === "agent_end") sawAgentEnd = true;
+        }
+        return { usage, costUsd, complete: sawAgentEnd };
+      };
+    };
+    const accountingLog = createUsageCheckpointLog(
+      async (stream, chunk) => {
+        events.push({ stream, chunk });
+      },
+      async (receipt) => {
+        checkpoints.push(receipt);
+      },
+      createPiLikeParser(),
+    );
+    const run = runAdapterExecutionTargetProcess(
+      "run-log-tail-worker-loss",
+      target,
+      "/bin/bash",
+      ["-c", script],
+      {
+        cwd: root,
+        env: {},
+        timeoutSec: 25,
+        graceSec: 1,
+        runLogTail: factory,
+        onLog: accountingLog,
+      },
+    );
+    const rejection = expect(run).rejects.toThrow("worker lost after the turn completed");
+    try {
+      await new Promise((resolve) => {
+        const deadline = Date.now() + 20_000;
+        const check = () => {
+          if (ticks.length >= 3 && ticks[2]!.finishedAt !== null) return resolve(undefined);
+          if (Date.now() >= deadline) throw new Error("the tail did not back off to two seconds");
+          setTimeout(check, 10);
+        };
+        check();
+      });
+      // The next quiet read is a full two-second backoff away. Complete the
+      // turn and lose the worker now; durable delivery must not wait for it.
+      await sendFifo(turnFifo, "turn-complete");
+      await rejection;
+      expect(combined(events, "stdout")).toContain(traceLine);
+      expect(combined(events, "stdout")).toContain(usageLine);
+      expect(checkpoints.at(-1)).toMatchObject({ costUsd: 0.42, complete: true });
+    } finally {
+      baseRunner.killAll();
+      await run.catch(() => undefined);
+    }
+  }, 30_000);
+
+  it("propagates a sink rejection and keeps the rejected bytes deliverable", async () => {
+    const root = await createRoot("paperclip-log-tail-sink-error-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const runner = createLocalRunner();
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      shellCommand: "bash",
+      pollIntervalMs: 60_000,
+    });
+    const events: LogEvent[] = [];
+    let attempts = 0;
+    const sink: SandboxRunLogSink = async (stream, chunk) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error("sink unavailable");
+      events.push({ stream, chunk });
+    };
+    const script = "printf 'sink-out\\n'; printf 'sink-err\\n' >&2";
+    const { handle, result } = await runWrappedCommand(runner, factory, root, script, sink);
+    try {
+      await expect(handle.finish({ stdout: result.stdout, stderr: result.stderr })).rejects.toThrow("sink unavailable");
+      await handle.finish({ stdout: result.stdout, stderr: result.stderr });
+      expect(combined(events, "stdout")).toBe("sink-out\n");
+      expect(combined(events, "stderr")).toBe("sink-err\n");
+    } finally {
+      runner.killAll();
+    }
+  }, 30_000);
+
+  it("bounds every emission at 64 KiB when a four-byte character crosses the read boundary", async () => {
+    const root = await createRoot("paperclip-log-tail-unicode-cap-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const runner = createLocalRunner();
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      shellCommand: "bash",
+      pollIntervalMs: 60_000,
+    });
+    const events: LogEvent[] = [];
+    const sink: SandboxRunLogSink = async (stream, chunk) => {
+      events.push({ stream, chunk });
+    };
+    const prefixBytes = 64 * 1024 - 3;
+    const suffixBytes = 64 * 1024 - 1;
+    const expected = `${"a".repeat(prefixBytes)}\u{1F600}${"b".repeat(suffixBytes)}`;
+    const script = [
+      `head -c ${prefixBytes} /dev/zero | tr '\\0' a`,
+      `printf '😀'`,
+      `head -c ${suffixBytes} /dev/zero | tr '\\0' b`,
+    ].join("\n");
+    const { handle, result } = await runWrappedCommand(runner, factory, root, script, sink);
+    try {
+      await handle.finish({ stdout: result.stdout, stderr: result.stderr });
+      expect(combined(events, "stdout")).toBe(expected);
+      for (const event of events) {
+        expect(Buffer.byteLength(event.chunk, "utf8")).toBeLessThanOrEqual(64 * 1024);
+      }
+    } finally {
+      runner.killAll();
+    }
+  }, 30_000);
+
+  it("emits interleaved stdout and stderr writes in producer order", async () => {
+    const root = await createRoot("paperclip-log-tail-mixed-order-");
+    const logsDir = path.posix.join(root, ".paperclip-runtime", "bridge", "logs");
+    const runner = createLocalRunner();
+    const factory = createSandboxRunLogTailFactory({
+      runner,
+      remoteCwd: root,
+      logsDir,
+      shellCommand: "bash",
+      pollIntervalMs: 60_000,
+    });
+    const events: LogEvent[] = [];
+    const sink: SandboxRunLogSink = async (stream, chunk) => {
+      events.push({ stream, chunk });
+    };
+    const script = [
+      "printf 'out-1\\n'",
+      "sleep 0.02",
+      "printf 'err-1\\n' >&2",
+      "sleep 0.02",
+      "printf 'out-2\\n'",
+      "sleep 0.02",
+      "printf 'err-2\\n' >&2",
+    ].join("\n");
+    const { handle, result } = await runWrappedCommand(runner, factory, root, script, sink);
+    try {
+      await handle.finish({ stdout: result.stdout, stderr: result.stderr });
+      expect(result.stdout).toBe("out-1\nout-2\n");
+      expect(result.stderr).toBe("err-1\nerr-2\n");
+      const ordered = events.flatMap((event) =>
+        event.chunk.split("\n").filter(Boolean).map((line) => `${event.stream}:${line}`),
+      );
+      expect(ordered).toEqual(["stdout:out-1", "stderr:err-1", "stdout:out-2", "stderr:err-2"]);
+    } finally {
+      runner.killAll();
+    }
+  }, 30_000);
+
 });
