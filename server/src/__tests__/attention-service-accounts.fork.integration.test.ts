@@ -3,7 +3,10 @@ import { eq } from "drizzle-orm";
 import { Router } from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, issues, issueThreadInteractions, projects } from "@paperclipai/db";
+import {
+  agents, authUsers, companies, companyMemberships, heartbeatRunEvents, heartbeatRuns, issues, issueThreadInteractions,
+  projects,
+} from "@paperclipai/db";
 import type { AttentionFeed } from "@paperclipai/shared";
 import { attentionRoutes } from "../routes/attention.js";
 import { companyRoutes } from "../routes/companies.js";
@@ -101,6 +104,36 @@ describe("cards and the company's service accounts", () => {
     const mine = await f.card(byPerson.id);
     expect(await f.audience(f.setup, named)).toMatchObject({ userId: f.setup, reason: "addressee" });
     expect(await f.audience(f.member, mine)).toMatchObject({ userId: f.member, reason: "instigator" });
+  });
+
+  it("moves only an agent's ask past the service account; every other card keeps its reader", async () => {
+    const f = await fixture();
+    const [project] = await pg.db.insert(projects).values({ companyId: f.companyId, name: "Review", decisionOwnerUserId: f.setup }).returning();
+    const filed = await f.task({
+      createdByUserId: f.setup, originKind: "manual", responsibleUserId: f.setup, projectId: project.id, status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Pick the owner" }, blockedTransitionAt: new Date(),
+    });
+    const [run] = await pg.db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.agent.id, invocationSource: "automation", status: "failed", errorCode: "adapter_failed",
+      error: "The command failed", contextSnapshot: { issueId: filed.id },
+    }).returning();
+    await pg.db.insert(heartbeatRunEvents).values({
+      companyId: f.companyId, runId: run.id, agentId: f.agent.id, seq: 1, eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+    });
+    const ask = await f.card(filed.id);
+    const others = [filed.id, run.id];
+    for (const id of [ask, ...others]) expect.soft(await f.audience(f.setup, id)).toMatchObject({ userId: f.setup });
+
+    await f.nameServiceAccounts([f.setup]).expect(200);
+    expect(await f.audience(f.owner, ask)).toMatchObject({ userId: f.owner, reason: "escalation_owner" });
+    expect(await f.audience(f.setup, ask)).toBeUndefined();
+    for (const id of others) {
+      expect.soft(await f.audience(f.setup, id)).toMatchObject({ userId: f.setup, reason: "instigator" });
+      expect.soft(await f.audience(f.owner, id)).toBeUndefined();
+    }
+    await f.nameServiceAccounts([]).expect(200);
+    for (const id of [ask, ...others]) expect.soft(await f.audience(f.setup, id)).toMatchObject({ userId: f.setup });
   });
 
   it("keeps another company's service accounts out of the directory and out of every read of it", async () => {
