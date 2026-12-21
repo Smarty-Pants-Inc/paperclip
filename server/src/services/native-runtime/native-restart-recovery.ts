@@ -192,7 +192,9 @@ export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: s
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      // An answer never replaces a record already there: a real close keeps its own provenance.
+      input.notHeld ? sql`${nativeRunFinalizations.failureDetail} -> 'warmSessionClosed' is null` : undefined));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */

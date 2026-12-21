@@ -287,9 +287,21 @@ describeEmbeddedPostgres("a run waiting on its predecessor's warm owner after th
       // Asked, the controller hands the held session over through its real close: the first record is that close,
       // never an answer that it holds nothing.
       const answer = await askAsWaitingRun({ db, companyId, agentId, issueId, runId, execution });
-      console.log(`OBSERVED held predecessor, asked: ${JSON.stringify({ firstRecord: answer })}`);
+      // Asked again once the session is closed (a repeated hint): the controller now holds nothing, but its answer
+      // never replaces the real close's record (checked for 3 s).
+      await askAsWaitingRun({ db, companyId, agentId, issueId, runId, execution, boundMs: 0 });
+      let afterRepeat: unknown = answer;
+      for (const until = Date.now() + 3_000; Date.now() < until;) {
+        const [row] = await db.select({ detail: nativeRunFinalizations.failureDetail }).from(nativeRunFinalizations)
+          .where(eq(nativeRunFinalizations.runId, runId));
+        afterRepeat = (row?.detail as Record<string, unknown> | null)?.warmSessionClosed ?? null;
+        if (JSON.stringify(afterRepeat) !== JSON.stringify(answer)) break;
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      console.log(`OBSERVED held predecessor, asked: ${JSON.stringify({ firstRecord: answer, afterARepeatedAsk: afterRepeat })}`);
       expect(answer).toMatchObject({ controllerBootId: currentControllerBootId() });
       expect(answer).not.toHaveProperty("notHeld");
+      expect(afterRepeat).toEqual(answer);
     } finally {
       await closeIdleWarmNativeSessionsForRestart();
       await runner.transport.close();
