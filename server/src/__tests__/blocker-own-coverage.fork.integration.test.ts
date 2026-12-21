@@ -19,9 +19,11 @@ import { requestTaskRetry } from "../services/task-retry.js";
 import { recordRequiredWorkspaceRestoreFailure } from "../services/legacy-execution-recovery.js";
 import { SAVED_WORK_RECOVERY_START_BOUND_MS } from "../services/recovery/assigned-work-invariant.js";
 import { NATIVE_TERMINAL_HOLD_CAUSE } from "../services/native-runtime/native-terminal-hold.js";
-import { adoptSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
-import { failSystemRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure,
-  STOP_PROOF_MAX_REARMS, STOP_PROOF_RECOVERY_SCHEMA, SYSTEM_RECOVERY_WINDOW_MS } from "../services/system-recovery-state.js";
+import { adoptSystemRecovery, nextWorkspaceRecoveryAt, updateSystemRecovery } from "../services/system-recovery.js";
+import { failSystemRecovery, readStopProofRecovery, readSystemRecovery, reserveSystemRecoveryAttempt, SystemRecoveryFailure,
+  STOP_PROOF_MAX_REARMS, SYSTEM_RECOVERY_MAX_RETRIES } from "../services/system-recovery-state.js";
+import { rearmExhaustedStopProof } from "../services/workspace-recovery-stop-proof.js";
+import { retainedWorkspaceCandidates } from "../services/workspace-recovery.js";
 import { continueHeldExecutions, recordFreshContinuationCheck, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
@@ -471,29 +473,86 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     await checkSave(f, true);
   });
 
+  // Exercise the recovery writer, not a fixture's guess at the remaining budget. Advance its
+  // logical clock to each persisted due time; the attention reads use the ordinary wall clock.
+  async function exhaustStopProof(f: Save, now: number) {
+    const hold = await readHold(f);
+    const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: hold.id };
+    let state = readSystemRecovery(hold.evidence)!;
+    for (let i = 0; i <= SYSTEM_RECOVERY_MAX_RETRIES; i++) {
+      const at = state.nextAttemptAt ?? now;
+      const running = reserveSystemRecoveryAttempt(state, at)!;
+      expect(await updateSystemRecovery(h.db, source, state, running)).toBe(true);
+      state = failSystemRecovery(running, new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"), { now: at });
+      expect(await updateSystemRecovery(h.db, source, running, state)).toBe(true);
+    }
+    expect(state.state).toBe("exhausted");
+    return { source, state };
+  }
+
+  async function rearmStopProof(f: Save, count: number, at: number) {
+    const hold = await readHold(f);
+    const source = { companyId: f.companyId, issueId: f.issueId, runId: f.runId, actionId: hold.id };
+    const prior = readSystemRecovery(hold.evidence)!;
+    expect(await rearmExhaustedStopProof(h.db, source, prior, at)).toBe(true);
+    expect(await rearmExhaustedStopProof(h.db, source, prior, at)).toBe(false);
+    const scheduled = await readHold(f);
+    expect(scheduled).toMatchObject({ id: hold.id, status: "resolved", outcome: "blocked", ownerType: "system", evidence: {
+      stopProofRecovery: { rearms: count, previousGenerationId: prior.generationId },
+      systemRecovery: { sourceRunId: f.runId, state: "scheduled", attempts: 0 },
+    } });
+    expect(readSystemRecovery(scheduled.evidence)?.generationId).not.toBe(prior.generationId);
+    return exhaustStopProof(f, at);
+  }
+
+  it("discovers an old board-owned resolved save and shows its card after the last real stop check", async () => {
+    const finishedAt = Date.now() - 25 * 60 * 60_000;
+    const f = await fileRecovery("scheduled", { finishedAt });
+    const { source } = await exhaustStopProof(f, finishedAt);
+    // Older releases handed the exhausted save to the board before the first re-arm.
+    // Preserve that starting owner only; the product writes every counter and successor generation.
+    await h.db.update(issueRecoveryActions).set({ ownerType: "board" }).where(holdScope(f));
+    const old = await readHold(f);
+    expect(old).toMatchObject({ ownerType: "board", status: "resolved", outcome: "blocked",
+      evidence: { systemRecovery: { state: "exhausted", sourceRunId: f.runId } } });
+    expect(old.evidence.stopProofRecovery).toBeUndefined();
+    expect(await continueHeldExecutions(h.db)).toEqual({ checked: 0, continued: 0 });
+    expect((await readHold(f)).evidence.freshContinuationCheck).toBeUndefined();
+    await checkSave(f, true);
+    expect.soft(await nextWorkspaceRecoveryAt(h.db)).toBe(0);
+    const due = await retainedWorkspaceCandidates(h.db, undefined, false, true, [], true);
+    expect.soft(due.map(row => row.action.id)).toContain(source.actionId);
+    for (let count = 1; count <= STOP_PROOF_MAX_REARMS; count++) {
+      const at = readStopProofRecovery((await readHold(f)).evidence)?.nextRearmAt ?? Date.now();
+      const { state } = await rearmStopProof(f, count, at);
+      const spent = count === STOP_PROOF_MAX_REARMS;
+      expect((await readHold(f)).ownerType).toBe(spent ? "board" : "system");
+      await checkSave(f, !spent);
+      if (spent) expect(await rearmExhaustedStopProof(h.db, source, state, at)).toBe(false);
+    }
+    expect(await h.db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.issueId, f.issueId)))).toEqual([{ id: f.runId }]);
+  });
+
   it.each([0, STOP_PROOF_MAX_REARMS - 1, STOP_PROOF_MAX_REARMS])(
     "the retained save is covered until its stop-proof re-arms are spent: %i used", async rearms => {
-      const f = await fileRecovery("running");
-      const hold = await readHold(f);
-      const running = readSystemRecovery(hold.evidence)!;
-      const spent = failSystemRecovery(running, new SystemRecoveryFailure("agent_stop_unconfirmed", "recheck_evidence"),
-        { retryAfterAt: Date.now() + 2 * SYSTEM_RECOVERY_WINDOW_MS });
-      expect(await updateSystemRecovery(h.db, { ...f, actionId: hold.id }, running, spent)).toBe(true);
-      expect(await readHold(f)).toMatchObject({ ownerType: "board", status: "resolved", outcome: "blocked",
+      const f = await fileRecovery("scheduled");
+      const { source } = await exhaustStopProof(f, Date.now());
+      for (let count = 1; count <= rearms; count++) {
+        const at = readStopProofRecovery((await readHold(f)).evidence)?.nextRearmAt ?? Date.now();
+        await rearmStopProof(f, count, at);
+      }
+      const remaining = rearms < STOP_PROOF_MAX_REARMS;
+      expect(await readHold(f)).toMatchObject({ ownerType: remaining ? "system" : "board", status: "resolved", outcome: "blocked",
         evidence: { systemRecovery: { state: "exhausted" } } });
-      // The resolved-hold re-arm writer is separate. Vary only its recorded budget, never the owner.
-      if (rearms) await h.db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence},
-        '{stopProofRecovery}', ${JSON.stringify({ schema: STOP_PROOF_RECOVERY_SCHEMA, rearms, generationId: spent.generationId,
-          nextRearmAt: rearms < STOP_PROOF_MAX_REARMS ? Date.now() + 60_000 : null })}::jsonb)` }).where(holdScope(f));
-      await checkSave(f, rearms < STOP_PROOF_MAX_REARMS);
-      if (rearms === STOP_PROOF_MAX_REARMS) {
-        await recordFreshContinuationCheck(h.db, { companyId: f.companyId, actionId: hold.id },
+      await checkSave(f, remaining);
+      if (!remaining) {
+        await recordFreshContinuationCheck(h.db, source,
           { kind: "exact_recovery_pending", reason: "workspace_recovery_owns_restore", retryAt: new Date(Date.now() + 60_000) });
         // A separate exact continuation still owns the next step even when the re-arm budget is spent.
         await checkSave(f, true);
       }
-      await recordFreshContinuationCheck(h.db, { companyId: f.companyId, actionId: hold.id },
-        { kind: "person_owned", reason: "blocked_by_another_decision" });
+      await recordFreshContinuationCheck(h.db, source, { kind: "person_owned", reason: "blocked_by_another_decision" });
       await checkSave(f, false);
     });
 
