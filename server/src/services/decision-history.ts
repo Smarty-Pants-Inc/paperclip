@@ -614,6 +614,8 @@ export function decisionHistoryService(db: Db) {
         // whose audience is them: the addressee or requester, else the task's person.
         const interactionScope = mine && !handledForMe ? or(
           eq(issueThreadInteractions.resolvedByUserId, userId),
+          // What the person's own primary agent answered for them.
+          eq(issueThreadInteractions.resolvedForUserId, userId),
           eq(issueThreadInteractions.addresseeUserId, userId),
           and(isNull(issueThreadInteractions.addresseeUserId), audienceIsUser),
           interactionReceiptFilter,
@@ -625,6 +627,7 @@ export function decisionHistoryService(db: Db) {
         ) : undefined;
         const approvalScope = mine && !handledForMe ? or(
           eq(approvals.decidedByUserId, userId),
+          eq(approvals.decidedForUserId, userId),
           eq(approvals.requestedByUserId, userId),
           and(isNull(approvals.requestedByUserId), isNotNull(issues.id), audienceIsUser),
           // A hard stop's override approval is folded into the budget owner's card.
@@ -704,6 +707,7 @@ export function decisionHistoryService(db: Db) {
                 resolvedAt: interactionTime,
                 resolvedByUserId: issueThreadInteractions.resolvedByUserId,
                 resolvedByAgentId: issueThreadInteractions.resolvedByAgentId,
+                resolvedForUserId: issueThreadInteractions.resolvedForUserId,
                 kind: issueThreadInteractions.kind,
                 payloadTarget: sql<unknown>`${issueThreadInteractions.payload} -> 'target'`,
                 result: sql<unknown>`case
@@ -825,6 +829,8 @@ export function decisionHistoryService(db: Db) {
                   outcome: approvals.status,
                   resolvedAt: approvalTime,
                   resolvedByUserId: approvals.decidedByUserId,
+                  resolvedByAgentId: approvals.decidedByAgentId,
+                  resolvedForUserId: approvals.decidedForUserId,
                   decisionNote: approvals.decisionNote,
                 })
                 .from(approvals)
@@ -882,7 +888,7 @@ export function decisionHistoryService(db: Db) {
         const approvalItems: DecisionHistoryItem[] = approvalRows.map(({ type, payload, decisionNote, ...row }) => {
           const withdrawn = row.outcome === "cancelled" && row.resolvedByUserId != null;
           return {
-            ...row, id: `approval:${row.sourceId}`, sourceKind: "approval", resolvedByAgentId: null,
+            ...row, id: `approval:${row.sourceId}`, sourceKind: "approval",
             title: approvalTitle(type, payload), resolvedAt: new Date(row.resolvedAt).toISOString(), target: null,
             label: approvalHistoryLabel({ status: row.outcome, decidedByUserId: row.resolvedByUserId, type }),
             action: approvalHistoryAction({ status: row.outcome, decidedByUserId: row.resolvedByUserId, type }),
@@ -895,7 +901,7 @@ export function decisionHistoryService(db: Db) {
         });
         const page = pageDecisionHistory([...interactionItems, ...decisionItems, ...approvalItems], limit, sort);
         const handledFor = await timing.time("handled_for", () => handledForBySource(db, companyId, page.items));
-        for (const item of page.items) item.handledForUserId = handledFor.get(item.id) ?? null;
+        for (const item of page.items) item.handledForUserId = handledFor.get(item.id) ?? item.resolvedForUserId ?? null;
         setRootAttrs({ "attention.history.item_count": page.items.length });
         return page;
       },

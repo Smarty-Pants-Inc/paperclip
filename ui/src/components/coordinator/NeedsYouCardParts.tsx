@@ -132,7 +132,9 @@ export function NeedsYouReceiptCard({ receipt, userLabelMap, onDismiss, onOpen, 
   onOpen?: (href: string) => void;
   dismissing?: boolean;
 }) {
-  const actor = userLabelMap?.get(receipt.actorUserId) ?? "Someone";
+  const actor = receipt.actorAgentId
+    ? receipt.actorAgentName ?? "Your primary agent"
+    : (receipt.actorUserId ? userLabelMap?.get(receipt.actorUserId) : null) ?? "Someone";
   const href = receipt.href ?? receipt.issue?.href ?? null;
   const negative = receipt.outcome === "rejected" || receipt.outcome === "withdrawn";
   return <article className="coordinator-decision-card space-y-3" data-attention-receipt={receipt.outcome} aria-label={attentionReceiptLine(receipt, userLabelMap)}>

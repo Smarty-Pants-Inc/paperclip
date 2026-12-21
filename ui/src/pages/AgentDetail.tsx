@@ -7,6 +7,7 @@ import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
 import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
+import { OwnerAgentAnswersControl } from "@/components/primary-agent/OwnerAgentAnswersControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -1353,7 +1354,7 @@ export function AgentDetail() {
       )}
 
       {activeView === "instructions" && (
-        <div><SmartiesListingControl agent={agent} />
+        <div><SmartiesListingControl agent={agent} /><OwnerAgentAnswersControl agent={agent} />
         <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
