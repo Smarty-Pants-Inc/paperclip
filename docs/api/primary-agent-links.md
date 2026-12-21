@@ -350,7 +350,9 @@ An unknown outcome is settled by a **status query**: the same act id with
 `attempt: "status"`, which runs nothing and answers `settled` (with the first
 status and projection), `in_progress`, `outcome_unknown` or `not_found`. The
 sending server asks by itself, with backoff, for up to ten minutes after an
-unanswered attempt, and a repeat of the agent's call asks too. `not_found` makes
+unanswered attempt, and a repeat of the agent's call asks too. The time of the
+first query is stored with the unknown outcome, in the same write, so a server
+that starts again resumes the queries. `not_found` makes
 the sender's receipt `not_executed`; a later run the person's own message
 started may then send it again with the same key. The
 receiving server lets an act stay `in_progress` for at most 60 seconds (the

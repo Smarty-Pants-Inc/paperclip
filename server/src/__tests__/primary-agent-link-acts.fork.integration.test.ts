@@ -13,7 +13,7 @@ import { createServer, request as httpRequest, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, isNotNull, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
@@ -1197,6 +1197,44 @@ const support = await getEmbeddedPostgresTestSupport();
       receivedAdded: 1,
       auditUnchanged: true,
     });
+  }, 120_000);
+
+  it("stores the first status query's time with an unknown outcome, so a reader at server start finds the act", async () => {
+    await quietLink(6);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "due-read" });
+    proxy.dropNextActAnswer();
+    const sentAt = Date.now();
+    const lost = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "due-change",
+      arguments: { model: M3, expectedConfigurationRevision: read.body.result.configurationRevision } });
+    expect(lost.body.state, JSON.stringify(lost.body)).toBe("outcome_unknown");
+    // At once, before the first status query is due: the start-up reader's own query, on a new database handle.
+    const fresh = createDb(a.connectionString);
+    let found: Array<{ actId: string; nextStatusAt: Date | null }>;
+    try {
+      found = await fresh.select({ actId: primaryAgentLinkActs.actId, nextStatusAt: primaryAgentLinkActs.nextStatusAt })
+        .from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.direction, "outbound"),
+          eq(primaryAgentLinkActs.state, "outcome_unknown"), isNotNull(primaryAgentLinkActs.nextStatusAt),
+          eq(primaryAgentLinkActs.actId, lost.body.actId)));
+    } finally {
+      await fresh.$client.end({ timeout: 5 });
+    }
+    const due = found[0]?.nextStatusAt?.getTime() ?? null;
+    // The status query then settles it from B's receipt, and the change ran once.
+    await vi.waitFor(async () => {
+      const [row] = await a.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, lost.body.actId),
+        eq(primaryAgentLinkActs.direction, "outbound")));
+      expect(row?.state).toBe("settled");
+    }, { timeout: 60_000, interval: 250 });
+    const settled = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "due-change",
+      arguments: { model: M3, expectedConfigurationRevision: read.body.result.configurationRevision } });
+    expect({
+      dropped: proxy.dropped() >= 1,
+      foundByStartReader: found.length,
+      dueWithinFirstStep: due !== null && due > sentAt && due <= Date.now() + 5_000,
+      settled: [settled.body.state, settled.body.status, settled.body.result?.model],
+      changes: (await activityOf(lost.body.actId)).filter((row) => row.action === "agent.updated").length,
+    }).toEqual({ dropped: true, foundByStartReader: 1, dueWithinFirstStep: true, settled: ["settled", 200, M3], changes: 1 });
   }, 120_000);
 
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {

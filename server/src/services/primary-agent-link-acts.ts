@@ -369,6 +369,17 @@ async function actsInLastHour(tx: Db, link: PrimaryAgentLinkRow, direction: "out
 type Settlement = { state: "settled" | "outcome_unknown" | "not_executed"; status: number | null;
   projection: PrimaryAgentLinkActProjection | null; refusal: PrimaryAgentLinkActRefusal | null; answerBytes: number | null };
 
+/**
+ * When the sender next asks what became of an act whose outcome is unknown here: its stored due time, or the first
+ * step of the schedule from now. Written in the same statement that makes the receipt `outcome_unknown`, so a fresh
+ * reader at server start finds it even when this process stopped before its own timer ran.
+ */
+function statusQueryDue(row: ActRow, now: Date) {
+  if (row.direction !== "outbound") return null;
+  const step = Math.min(row.statusQueries, PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS.length - 1);
+  return row.nextStatusAt ?? new Date(now.getTime() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[step]!);
+}
+
 /** Settles a receipt (and its one audit row with it). A settled receipt never changes again. */
 async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
@@ -376,7 +387,7 @@ async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
-    ...(outcome.state !== "outcome_unknown" ? { nextStatusAt: null } : {}),
+    nextStatusAt: outcome.state === "outcome_unknown" ? statusQueryDue(row, now) : null,
   }).where(and(eq(primaryAgentLinkActs.id, row.id), sql`${primaryAgentLinkActs.state} <> 'settled'`)).returning();
   if (!updated) return null;
   const result = outcome.state === "settled" ? (outcome.refusal ? "refused" : "settled") : outcome.state;
@@ -456,7 +467,8 @@ async function applyAnswer(db: Db, row: ActRow, read: Settlement | { state: "in_
     const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
     if (!current || current.state === "settled") return current ?? row;
     if (read.state === "in_progress") {
-      const [kept] = await tx.update(primaryAgentLinkActs).set({ state: "outcome_unknown", updatedAt: new Date() })
+      const now = new Date();
+      const [kept] = await tx.update(primaryAgentLinkActs).set({ state: "outcome_unknown", nextStatusAt: statusQueryDue(current, now), updatedAt: now })
         .where(eq(primaryAgentLinkActs.id, current.id)).returning();
       return kept ?? current;
     }
