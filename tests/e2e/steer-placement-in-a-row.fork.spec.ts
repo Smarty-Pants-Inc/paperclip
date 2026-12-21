@@ -38,13 +38,13 @@ test.afterAll(async ({ playwright }, info) => {
 });
 
 /** A new company and agent, the chat's page open, and a recorder of where each text is drawn on every painted frame. */
-async function openChat(page: Page, texts: Record<string, string>) {
+async function openChat(page: Page, texts: Record<string, string>, chatDelivery?: "interrupt") {
   const request = page.request;
   const company = await json(await request.post("/api/companies", { data: { name: `Steer placement ${Date.now()}` } }));
   const agent = await json(await request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "Alpha", role: "engineer", adapterType: "paperclip_runner",
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
-    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, ...(chatDelivery ? { chatDelivery } : {}) } },
   } }));
   await page.addInitScript((watched) => {
     const frames: Array<Record<string, { feed: boolean; tray: boolean; words: string }>> = [];
@@ -188,6 +188,32 @@ test("B: while the live reply holds a steered message, the next message goes str
   expect(m2[0]?.feed && !m2.some((state) => state.tray), "the message during a live reply stays in the feed").toBe(true);
   expect(m3.some((state) => state.feed), "B: the second message is never drawn in the feed").toBe(false);
   expect(m3.some((state) => /Sending into this reply/.test(state.words)), "B: its row never reads \"Sending into this reply\"").toBe(false);
+  for (const name of ["M1", "M2", "M3"]) expectNeverMoved(await drawn(page, name), name);
+  await stopRun(page, company.id, agent.id);
+});
+
+test("D: with a saved Interrupt default, the second message of a plain Send in a row still goes straight to its queue row", async ({ page }) => {
+  const [first, second, third] = ["Please start on the launch checklist.", "Also, compare what you do daily with the plan.", "And one more thing: keep the summary short."];
+  writeFileSync(providerLog, "");
+  rmSync(holdStart, { force: true });
+  const { company, agent, editor } = await openChat(page, { M1: first, M2: second, M3: third }, "interrupt");
+  await send(page, editor, first);
+  await expect.poll(providerDid("turn/start held"), { timeout: 60_000 }).toBe(true);
+  await expect(page.getByText("Working through the launch checklist now.")).toBeVisible();
+  const steerTaken = queueRead(page, (queue) => queue.entries?.length === 0 && queue.sendWouldSteer === false);
+  await send(page, editor, second);
+  await expect(page.getByText("Sent into this reply")).toBeVisible({ timeout: 30_000 });
+  await steerTaken;
+  const thirdListed = queueListing(page, third);
+  await send(page, editor, third);
+  await thirdListed;
+  await expect(page.locator('[data-testid="task-chat-queued-messages"]')).toContainText("Queued for next run");
+
+  const m2 = await drawn(page, "M2");
+  const m3 = await drawn(page, "M3");
+  expect(m2[0]?.feed && !m2.some((state) => state.tray), "the message during a live reply stays in the feed").toBe(true);
+  expect(m3.some((state) => state.feed), "D: the second message is never drawn in the feed").toBe(false);
+  expect(m3.some((state) => /Sending into this reply/.test(state.words)), "D: its row never reads \"Sending into this reply\"").toBe(false);
   for (const name of ["M1", "M2", "M3"]) expectNeverMoved(await drawn(page, name), name);
   await stopRun(page, company.id, agent.id);
 });

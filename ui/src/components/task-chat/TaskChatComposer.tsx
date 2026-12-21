@@ -1431,7 +1431,9 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
-        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted } } : {}),
+        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted,
+          // A plain Send the server would not steer, whose Steer is only posted to override a saved default: the page expects no steer.
+          ...(mode === undefined && offerDelivery.postSteer && !offerDelivery.canSteer && !offerDelivery.steersByDefault ? { override: true } : {}) } } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);

@@ -364,7 +364,9 @@ export type ChatSendDelivery = { mode: ChatSendMode; runId: string;
    * anyway. A plain Send leaves it unset so the server applies the agent's own default. Requests saved before this
    * field fall back to sending Queue and Interrupt only.
    */
-  posted?: boolean };
+  posted?: boolean;
+  /** The Steer is posted only to override a saved default; the server's read says a plain Send would not steer, so the page draws no steer. */
+  override?: boolean };
 
 /** Whether a send's delivery choice goes to the server (see ChatSendDelivery.posted). */
 export function postedChatDelivery(delivery: ChatSendDelivery | undefined): { mode: ChatSendMode; runId: string } | undefined {
@@ -426,7 +428,8 @@ export function isComposerSendRequest(value: unknown): value is ComposerSendRequ
   if (row.chatDelivery !== undefined) {
     const delivery = row.chatDelivery as Partial<ChatSendDelivery> | null;
     if (!delivery || typeof delivery.runId !== "string" || !["steer", "queue", "interrupt"].some(mode => mode === delivery.mode)
-      || (delivery.posted !== undefined && typeof delivery.posted !== "boolean")) return false;
+      || (delivery.posted !== undefined && typeof delivery.posted !== "boolean")
+      || (delivery.override !== undefined && typeof delivery.override !== "boolean")) return false;
   }
   if (typeof row.body !== "string") return false;
   if (row.nativeCommand !== undefined && row.nativeCommand !== "swarm") return false;

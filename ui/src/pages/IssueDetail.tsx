@@ -6366,12 +6366,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
       // The composer chose steer (explicitly, or by default into this live reply): the server steers it. Keyed by the
       // request id every copy carries (echo, live read, POST response), so none lands in the tray meanwhile.
-      const expectedSteer = chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
+      const expectedSteer = chatDelivery?.mode === "steer" && !chatDelivery.override && Boolean(queuedComment) &&
         instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true;
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.override ? undefined : chatDelivery?.mode }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(
