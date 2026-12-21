@@ -50,7 +50,6 @@ import {
   decodeChannelBytes,
   hostCallPolicyRefusalErrorData,
   hostCallRefusalErrorData,
-  readHostCallPolicyRefusal,
 } from "@paperclipai/plugin-sdk";
 import type {
   JsonRpcError,
@@ -580,8 +579,8 @@ interface ActiveInvocation {
   scope: PluginInvocationScope;
   /** Host-only: the signed-in person a board user's performAction serves (never sent to the worker). */
   actingUserId?: string;
-  /** Host-only: a policy refusal from HOST_CARRIED_POLICY_REFUSALS that the host returned to a host call made in it. */
-  hostCallPolicyRefusal?: PluginHostCallPolicyRefusal;
+  /** Host-only: the policy errors sent during this invocation, keyed by their exact host message. */
+  refusedHostCalls?: Map<string, JsonRpcError>;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -1365,15 +1364,14 @@ export function createPluginWorkerHandle(
   }
 
   /**
-   * A failed action or data call, with the policy refusal the host returned to one of its own host calls when the
-   * worker named none, so that the route answers the person with that refusal rather than a worker fault. A refusal
-   * the worker named stands as sent. Read before the call settles and its invocation is cleared.
+   * An older SDK propagates a rejected host call's RPC code and message but drops unknown refusal data.
+   * Restore it only for that exact error. The plugin may have caught the refusal and failed for another
+   * reason. Leave any data the worker did send (including a policy refusal) alone.
    */
   function withHostPolicyRefusal(method: string, invocation: PluginInvocationContext | null, error: JsonRpcError): JsonRpcError {
-    if (method !== "performAction" && method !== "getData") return error;
-    const refusal = invocation ? activeInvocations.get(invocation.id)?.hostCallPolicyRefusal : undefined;
-    if (!refusal || readHostCallPolicyRefusal(error)) return error;
-    return { ...error, data: hostCallPolicyRefusalErrorData({ hostCallPolicyRefusal: refusal }) };
+    if (!invocation || error.data !== undefined || (method !== "performAction" && method !== "getData")) return error;
+    const refused = activeInvocations.get(invocation.id)?.refusedHostCalls?.get(error.message);
+    return refused && refused.code === error.code ? refused : error;
   }
 
   function clearInvocation(invocation: PluginInvocationContext | null): void {
@@ -2991,27 +2989,28 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      const refusal = hostCallPolicyRefusalErrorData(err)?.refusal;
+      const policyData = hostCallPolicyRefusalErrorData(err);
+      const refusal = policyData?.refusal;
       // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
       if (refusal) log.warn({ method, refusal }, "host call refused");
       else log.error({ method, err: errorMessage }, "host handler error");
-      if (refusal && HOST_CARRIED_POLICY_REFUSALS.has(refusal)) {
-        // Kept on the invocation the call was made in, for the action or data call it may fail (withHostPolicyRefusal).
-        const invocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
-        const invocation = invocationId ? activeInvocations.get(invocationId) : undefined;
-        if (invocation) invocation.hostCallPolicyRefusal ??= refusal;
-      }
       try {
-        sendMessage(
-          createErrorResponse(
-            request.id,
-            errorCodeForWorkerHostError(err),
-            errorMessage,
-            // Only a closed refusal reason crosses the bridge, so a plugin can
-            // classify the refusal without reading Core's message text.
-            hostCallRefusalErrorData(err) ?? hostCallPolicyRefusalErrorData(err),
-          ),
+        const response = createErrorResponse(
+          request.id,
+          errorCodeForWorkerHostError(err),
+          errorMessage,
+          // Only a closed refusal reason crosses the bridge.
+          hostCallRefusalErrorData(err) ?? policyData,
         );
+        sendMessage(response);
+        if (refusal && HOST_CARRIED_POLICY_REFUSALS.has(refusal)) {
+          const invocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+          const invocation = invocationId ? activeInvocations.get(invocationId) : undefined;
+          if (invocation) {
+            invocation.refusedHostCalls ??= new Map();
+            invocation.refusedHostCalls.set(errorMessage, response.error);
+          }
+        }
       } catch {
         // Worker may have exited, ignore send error
       }
