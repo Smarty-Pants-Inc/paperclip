@@ -93,6 +93,7 @@ import {
 } from "../services/invite-rate-limit.js";
 import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
+import { boardApiKeyBelongsToCompany } from "../services/board-auth.js";
 import { collectReachableInterfaceHosts } from "../runtime-api.js";
 import {
   accessService,
@@ -3107,14 +3108,16 @@ export function accessRoutes(
           action: "board_api_key.created",
           entityType: "user",
           entityId: req.actor.userId,
-          details: {
-            boardApiKeyId: key.id,
-            name: key.name,
-            companyId: key.companyId ?? null,
-            lockedProfile: key.lockedProfile ?? null,
-            requestedCompanyId: targetCompanyId,
-            expiresAt: key.expiresAt?.toISOString() ?? null,
-          },
+          details: boardApiKeyBelongsToCompany(key, companyId)
+            ? {
+                boardApiKeyId: key.id,
+                name: key.name,
+                companyId: key.companyId ?? null,
+                lockedProfile: key.lockedProfile ?? null,
+                requestedCompanyId: targetCompanyId,
+                expiresAt: key.expiresAt?.toISOString() ?? null,
+              }
+            : { boardApiKeyId: key.id, expiresAt: key.expiresAt?.toISOString() ?? null },
         });
       }
 
