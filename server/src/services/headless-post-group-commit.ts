@@ -1,6 +1,7 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { assertRequiredAgentReviewStage } from "./assignee-trust-boundary.js";
 import { credentialSafeTaskTitle } from "./task-title-secrets.js";
 import {
   channels,
@@ -126,7 +127,11 @@ async function prevalidateChannelPostItem(
     assigneeAgentId: item.assigneeAgentIdInput,
     for: item.forInput,
   });
-  if (assigneeAgentId) await item.assertMayAssignAgent?.(assigneeAgentId);
+  if (assigneeAgentId) {
+    await item.assertMayAssignAgent?.(assigneeAgentId);
+    const projectId = explicitProjectId !== undefined ? explicitProjectId : existingChannel?.defaultProjectId;
+    await assertRequiredAgentReviewStage(tx, companyId, assigneeAgentId, { projectId, executionPolicy: null });
+  }
 
   return {
     entry,
@@ -305,6 +310,8 @@ async function runCoalescedChannelPostsBatch(
               : (channel.defaultProjectId ?? null);
           if (!p.existingChannel && p.explicitProjectId === undefined && projectId) {
             await assertProjectReadAccess(tx, companyId, projectId, p.entry.item.actor);
+            // Another writer created this channel with a default project after prevalidation.
+            await assertRequiredAgentReviewStage(tx, companyId, p.assigneeAgentId, { projectId, executionPolicy: null });
           }
           activeItems.push({
             entry: p.entry,

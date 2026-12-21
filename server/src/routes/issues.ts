@@ -519,7 +519,7 @@ import {
   resolveCoreTrustPreset,
   type TrustPresetResolution,
 } from "../services/trust-preset-resolver.js";
-import { assertAgentTaskInAssigneeTrustBoundary } from "../services/assignee-trust-boundary.js";
+import { assertAgentTaskInAssigneeTrustBoundary, assertReviewStageForTaskChange } from "../services/assignee-trust-boundary.js";
 import { externalObjectService } from "../services/external-objects.js";
 import { getExternalChannelBindingSummary } from "../services/chat-channel-binding.js";
 import { deliverAgentUnblockNotification } from "../services/routable-blocked.js";
@@ -17716,6 +17716,12 @@ export function issueRoutes(
       // own run (for example handing work to a signoff reviewer).
       const issueMutationStopId = randomUUID();
       if (req.actor.source !== "mcp_oauth" && assigneeWillChange && existing.assigneeAgentId) {
+        await assertReviewStageForTaskChange(db, existing, {
+          status: nextStatus,
+          assigneeAgentId: nextAssigneeAgentId,
+          projectId: updateFields.projectId === undefined ? existing.projectId : updateFields.projectId,
+          executionPolicy: updateFields.executionPolicy === undefined ? existing.executionPolicy : updateFields.executionPolicy,
+        }, transition.workflowControlledAssignment);
         await stopRunnerGoalForOwnershipChange({
           companyId: existing.companyId,
           issueId: existing.id,

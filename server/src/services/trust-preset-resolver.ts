@@ -92,6 +92,15 @@ function asRecord(value: unknown): JsonRecord | null {
     : null;
 }
 
+/** Admission checks each source independently: a conflicting task scope can
+ * deny execution, but must never switch off the assignee's review requirement. */
+export function requiresAgentReviewStage(...policies: unknown[]): boolean {
+  return policies.some(policy => {
+    const boundary = asRecord(asRecord(policy)?.authorizationPolicy)?.trustBoundary;
+    return boundary != null && lowTrustBoundarySchema.safeParse(boundary).data?.requireAgentReviewStage === true;
+  });
+}
+
 function deny(
   reason: TrustPresetDenyReason,
   source: TrustPresetPolicySource | null,
@@ -258,8 +267,10 @@ function mergeBoundary(
     );
   }
 
+  const requireAgentReviewStage = base.requireAgentReviewStage === true || next.requireAgentReviewStage === true;
   return {
     ...base,
+    ...(requireAgentReviewStage ? { requireAgentReviewStage: true } : {}),
     projectIds: intersectSets(base.projectIds, next.projectIds),
     rootIssueId: base.rootIssueId ?? next.rootIssueId,
     issueIds: intersectSets(base.issueIds, next.issueIds),

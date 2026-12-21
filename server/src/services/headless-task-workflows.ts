@@ -1,6 +1,7 @@
 import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
+import { assertRequiredAgentReviewStage } from "./assignee-trust-boundary.js";
 import {
   activityLog,
   channels,
@@ -189,6 +190,7 @@ export async function assignTask(
     if (opts?.authorizeTargetAssignee) {
       await opts.authorizeTargetAssignee(tx, resolvedAgentId);
     }
+    await assertRequiredAgentReviewStage(tx, issue.companyId, resolvedAgentId, issue);
 
     const now = new Date();
     const clearingLease = hasActiveWork(issue);
@@ -479,6 +481,9 @@ export async function handoffTask(
     }
 
     const nextStatus: IssueStatus = input.status ?? "todo";
+    if (assigneeChanging || (issue.status === "backlog" && nextStatus !== "backlog")) {
+      await assertRequiredAgentReviewStage(tx, issue.companyId, nextAssigneeAgentId, issue);
+    }
     const now = new Date();
     if (hadActiveLease) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.claimLeaseExpiry, issue.id);
@@ -857,6 +862,9 @@ export async function reopenTask(
       });
     }
 
+    if (issue.status === "backlog" && targetStatus === "todo") {
+      await assertRequiredAgentReviewStage(tx, issue.companyId, issue.assigneeAgentId, issue);
+    }
     const blockerRows = await tx.execute<{ cnt: number }>(sql`
       SELECT count(*)::int AS cnt
       FROM issue_relations ir
