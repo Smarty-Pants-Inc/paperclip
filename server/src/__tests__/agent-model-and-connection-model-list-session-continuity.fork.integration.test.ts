@@ -5,6 +5,9 @@
 // the list. Controls keep the stock resets: a provider change, a non-Pi model change, and removing
 // the agent's own model from the connection list.
 import { randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import priorSession from "./fixtures/pi-routing-session.fork.json" with { type: "json" };
+import { validatePiGatewayModelSelection } from "../adapters/pi-model-selection.js";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -40,6 +43,7 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     runtimeConfig?: Record<string, unknown>;
     managedAiRuntime?: Awaited<ReturnType<typeof prepareManagedAiRuntime>>;
     aiBinding?: Record<string, unknown>;
+    issueOverrides?: Record<string, unknown>;
     save?: boolean;
     sessionId?: string;
   };
@@ -103,7 +107,8 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
         workspaceProjectContext: null, wakeCommentId: null, acceptedPlanContinuationWake: false, acceptedPlanWakeRoutingDecision: null },
       session: { taskSession, taskSessionDecodedParams: taskSession?.sessionParamsJson ?? null, explicitResumeSessionParams: null,
         explicitResumeSessionDisplayId: null, sessionCodec: getAdapterSessionCodec("paperclip_runner") },
-      config: { runtimeConfig: effectiveRuntimeConfig, agentIdentity: undefined, issueAssigneeOverrides: null, originalAiIssueOverrides: null,
+      config: { runtimeConfig: effectiveRuntimeConfig, agentIdentity: undefined, issueAssigneeOverrides: options.issueOverrides ?? null,
+        originalAiIssueOverrides: options.issueOverrides ?? null,
         ...(managedAiRuntime ? { managedAiRuntime } : {}), ...(aiBinding ? { aiBinding } : {}),
         secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
       workspace: { requestedExecutionWorkspaceMode: "agent_default", effectiveExecutionWorkspaceMode: "agent_default",
@@ -143,12 +148,12 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     return { first, second };
   }
 
-  async function seedGatewayFixture() {
+  async function seedGatewayFixture(baseUrl = "http://127.0.0.1:9/v1") {
     const f = await seedAgentFixture({ provider: "pi_rpc", model: "paperclip/model-a" });
     const account = await aiConnectionService(db).save(f.companyId, f.userId, {
       provider: "openai", method: "api_key", ownership: "personal", name: "Fixture gateway", apiKey: "fixture-gateway-key",
       agentIds: [f.agentId], allAgents: false,
-      routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1",
+      routing: { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl,
         models: [{ id: "model-a", label: "Model A" }, { id: "model-b", label: "Model B" }] },
     }, "fixture-gateway-key");
     const binding = { provider: "openai" as const, method: "api_key" as const, mode: "delegated" as const,
@@ -165,6 +170,57 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     await db.update(toolConnections).set({ config: { ...config, ai: { ...ai, routing: { ...routing,
       models: modelIds.map(id => ({ id, label: id })) } } }, updatedAt: new Date() }).where(eq(toolConnections.id, connectionId));
   }
+
+  it("reads a session saved with the original routing list on an unchanged follow-up, not on a different destination", async () => {
+    // Exact task-session params saved by b820330e with this synthetic routing input.
+    const model = "paperclip/model-a";
+    const f = await seedAgentFixture({ provider: "pi_rpc", model });
+    const issueId = f.issueIds[0]!;
+    const routing = { kind: "gateway", protocol: "responses", auth: "bearer", baseUrl: "http://127.0.0.1:9/v1", models: [{ id: "model-a" }] };
+    const [writer] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId,
+      scopeKind: "issue", status: "succeeded", contextSnapshot: { issueId, taskKey: issueId } }).returning();
+    await createHeartbeatRunState(db).upsertTaskSession({ companyId: f.companyId, agentId: f.agentId, adapterType: "paperclip_runner",
+      taskKey: issueId, sessionParamsJson: priorSession, sessionDisplayId: priorSession.sessionId, lastRunId: writer!.id, lastError: null });
+    const taskSession = await readTaskSession(f, issueId);
+    const followUp = (baseUrl: string) => prepareSession(f, issueId, { taskSession,
+      runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: { ...routing, baseUrl } } });
+    expect((await followUp("http://127.0.0.1:8/v1")).prepared.resetTaskSession).toBe(true);
+    const next = await followUp(routing.baseUrl);
+    expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
+    expect(next.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
+  });
+
+  it("switches to a gateway-offered task model outside the connection hints without resetting", async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ data: [{ id: "model-a" }, { id: "model-c" }] }));
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("No test gateway");
+      const { f, binding } = await seedGatewayFixture(`http://127.0.0.1:${address.port}/v1`);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+      const overrides = (model: string) => ({ adapterConfig: { model } });
+      await expect(validatePiGatewayModelSelection(db, agent!, f.userId, overrides("paperclip/absent"))).rejects.toThrow("not offered");
+      const selected = "paperclip/model-c";
+      await validatePiGatewayModelSelection(db, agent!, f.userId, overrides(selected));
+      const issueId = f.issueIds[0]!;
+      const turn = async (model: string, save: boolean) => {
+        const runtime = await prepareManagedAiRuntime(db, { companyId: f.companyId, agentId: f.agentId, responsibleUserId: f.userId,
+          adapterType: "paperclip_runner", binding, config: { provider: "pi_rpc", model } });
+        try {
+          return await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId), runtimeConfig: runtime.config,
+            managedAiRuntime: runtime, aiBinding: binding, issueOverrides: save ? undefined : overrides(model), save });
+        } finally { await runtime.cleanup(); }
+      };
+      const saved = await turn("paperclip/model-a", true);
+      const next = await turn(selected, false);
+      expect(next.prepared.configuredModel).toBe(selected);
+      expect(next.prepared.resetTaskSession, String(next.prepared.sessionResetReason)).toBe(false);
+      expect(next.prepared.taskResumeSessionId).toBe(saved.sessionId);
+    } finally { server.close(); }
+  });
 
   it("a saved Pi model change to another qualified model of the same provider keeps both sessions and resumes the same session with the new model", async () => {
     const f = await seedAgentFixture({ provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" });
