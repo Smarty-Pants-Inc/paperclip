@@ -1810,6 +1810,7 @@ const issueAdmissionFields = {
   executionWorkspaceSettings: issues.executionWorkspaceSettings,
   assigneeAgentId: issues.assigneeAgentId,
   assigneeUserId: issues.assigneeUserId,
+  executionState: issues.executionState,
   monitorNextCheckAt: issues.monitorNextCheckAt,
   monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
   checkoutRunId: issues.checkoutRunId,
