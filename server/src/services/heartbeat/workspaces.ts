@@ -2172,10 +2172,14 @@ const SESSION_CONFIG_CATEGORY_FINGERPRINTS_KEY =
 /** Carried categories a Compact now run could not tell the conversation about (it sends no text): owed to the next task turn. */
 const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 
+/** The agent adapterConfig.env keys the saved session last ran with, so a later plain key addition is known as one. */
+const SESSION_AGENT_ENV_KEYS_KEY = "__paperclipAgentEnvKeys";
+
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   "__paperclipConnectionSources",
   "__paperclipConnectionSourceRunId",
   SESSION_NOTICE_OWED_KEY,
+  SESSION_AGENT_ENV_KEYS_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,
   SESSION_CONFIG_FINGERPRINT_KEY,
@@ -2196,6 +2200,7 @@ const EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES = [
   "workspaceConfig",
   "environment",
   "envBindings",
+  "envAdditions",
   "secrets",
   "runtimeSkills",
 ] as const;
@@ -2240,6 +2245,8 @@ export type EffectiveRunSessionConfigMetadata = {
    * by a run that delivers them; a Compact now run saves them as owed, and so does a run that fails (see sessionConfigMetadataOwingNotice).
    */
   noticeCarried?: ReadonlyArray<SessionNoticeOwedCategory>;
+  /** The agent adapterConfig.env keys this run carried; saved so the next run can tell a newly added plain key. */
+  agentEnvKeys?: readonly string[];
 };
 export type SessionNoticeOwedCategory = "instructions" | "connectionInstructions";
 
@@ -2499,6 +2506,7 @@ const EFFECTIVE_RUN_SESSION_CONFIG_CATEGORY_LABELS: Record<
   workspaceConfig: "workspace config",
   environment: "environment",
   envBindings: "env bindings",
+  envAdditions: "added env bindings",
   secrets: "secrets",
   runtimeSkills: "runtime skills",
 };
@@ -2905,6 +2913,8 @@ export function buildSessionConfigCategoryValues(input: {
   retainPiEnvironmentLifecycle?: boolean;
   /** Hash these environment config keys as sessions saved before the pool-key exclusion did (ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION). */
   retainEnvironmentConfigKeys?: readonly string[];
+  /** Plain agent adapterConfig.env keys newly added since the saved session (Pi carries only this category). */
+  addedPlainEnvBindings?: Readonly<Record<string, string>>;
 }) {
   const sanitizedSecretManifest = sanitizeSecretManifestForConfigFingerprint(
     input.secretManifest,
@@ -2932,7 +2942,7 @@ export function buildSessionConfigCategoryValues(input: {
     ? null : paperclipRunnerSessionAdapterConfig(input.effectiveAdapterConfig);
   const piTurn = runnerConfig && input.effectiveAdapterConfig.provider === "pi_rpc"
     ? sessionPiTurnSettings(runnerConfig, input.issueOverrides, input.retainPiModel) : null;
-  return {
+  const baseValues = {
     adapter: {
       adapterType: input.adapterType,
       ...(input.agentIdentityKeyId ? { agentIdentityKeyId: input.agentIdentityKeyId } : {}),
@@ -2953,6 +2963,13 @@ export function buildSessionConfigCategoryValues(input: {
     },
     secrets: sanitizedSecretManifest,
     runtimeSkills: input.runtimeSkills,
+  } satisfies Record<Exclude<EffectiveRunSessionConfigCategory, "envAdditions">, unknown>;
+  if (legacy || !input.addedPlainEnvBindings || Object.keys(input.addedPlainEnvBindings).length === 0) {
+    return baseValues as unknown as Record<EffectiveRunSessionConfigCategory, unknown>;
+  }
+  return {
+    ...baseValues,
+    envAdditions: { env: input.addedPlainEnvBindings },
   } satisfies Record<EffectiveRunSessionConfigCategory, unknown>;
 }
 
@@ -2980,6 +2997,12 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   previousPiFingerprint?: { fingerprint: string; agentConfig: Record<string, unknown>; configuredModel: string | null };
   /** Compatibility candidate only: the saved session's skill versions by key (smarty-dev#25608). */
   previousSkillVersions?: Readonly<Record<string, string>>;
+  /** Plain agent adapterConfig.env keys newly added since the saved session (Pi carries only this category). */
+  addedPlainEnvBindings?: Readonly<Record<string, string>>;
+  /** Compatibility candidate only: fingerprint the adapter config without the newly added plain env keys. */
+  stripAddedPlainEnvKeys?: boolean;
+  /** The agent adapterConfig.env keys this run carried, saved for the next run's addition comparison. */
+  agentEnvKeys?: readonly string[];
 }): Promise<EffectiveRunSessionConfigMetadata> {
   const secretManifest = input.secretManifest ?? [];
   const instructions = input.managedInstructions ? {
@@ -2987,7 +3010,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     pathKind: "absolute", readPolicy: "root_bound", readable: input.managedInstructions.contentHash !== null,
     ...(input.managedInstructions.contentHash !== null ? { contentHash: input.managedInstructions.contentHash } : {}),
   } : await resolveInstructionsConfigFingerprintMetadata(input.effectiveAdapterConfig);
-  const effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
+  let effectiveAdapterConfig = { ...managedAiSessionFingerprintConfig(input.effectiveAdapterConfig, input.managedAiHome) };
   // Migration 0443 cleared the stored per_turn creation default from native
   // agents. Fingerprint an unset lifecycle as that stored value so clearing it
   // keeps saved task sessions and their provider history. An explicit change
@@ -2998,6 +3021,14 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
   if (input.managedInstructions && !input.retainManagedInstructionPaths) {
     delete effectiveAdapterConfig.instructionsRootPath;
     delete effectiveAdapterConfig.instructionsFilePath;
+  }
+  if (input.stripAddedPlainEnvKeys && input.addedPlainEnvBindings && Object.keys(input.addedPlainEnvBindings).length > 0) {
+    const env = parseObject(effectiveAdapterConfig.env);
+    if (Object.keys(env).length > 0) {
+      const remaining = { ...env };
+      for (const key of Object.keys(input.addedPlainEnvBindings)) delete remaining[key];
+      effectiveAdapterConfig = { ...effectiveAdapterConfig, env: remaining };
+    }
   }
   // A selected immutable skill version is its identity; source is merely its
   // disposable projection. Unversioned/local skills retain their path boundary.
@@ -3044,6 +3075,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     retainPiModel: input.retainPiModel,
     retainPiEnvironmentLifecycle: input.retainPiEnvironmentLifecycle,
     retainEnvironmentConfigKeys: input.retainEnvironmentConfigKeys,
+    addedPlainEnvBindings: input.addedPlainEnvBindings,
   });
   let fingerprints = createEffectiveRunConfigFingerprints({ session: categoryValues, secretManifest });
   if (previousPi && fingerprints.sessionFingerprint.fingerprint !== previousPi.fingerprint) {
@@ -3074,6 +3106,7 @@ export async function buildEffectiveRunSessionConfigMetadata(input: {
     categories: [...EFFECTIVE_RUN_SESSION_CONFIG_CATEGORIES],
     categoryFingerprints,
     fingerprints,
+    ...(input.agentEnvKeys ? { agentEnvKeys: [...input.agentEnvKeys] } : {}),
   };
 }
 
@@ -3354,8 +3387,18 @@ export function attachPaperclipSessionMetadataToSessionParams(
     else if (configMetadata.connectionSourceRunId) next.__paperclipConnectionSourceRunId = configMetadata.connectionSourceRunId;
     delete next[SESSION_NOTICE_OWED_KEY];
     if (configMetadata.noticeOwed?.length) next[SESSION_NOTICE_OWED_KEY] = [...configMetadata.noticeOwed];
+    delete next[SESSION_AGENT_ENV_KEYS_KEY];
+    if (configMetadata.agentEnvKeys) next[SESSION_AGENT_ENV_KEYS_KEY] = [...configMetadata.agentEnvKeys];
   }
   return next;
+}
+
+export function readAgentEnvKeysFromSessionParams(
+  sessionParams: Record<string, unknown> | null | undefined,
+) {
+  const raw = sessionParams?.[SESSION_AGENT_ENV_KEYS_KEY];
+  if (!Array.isArray(raw)) return null;
+  return raw.filter((key): key is string => typeof key === "string");
 }
 
 export function readConfiguredModelFromSessionParams(

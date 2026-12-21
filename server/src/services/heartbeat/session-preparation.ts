@@ -18,8 +18,8 @@ import {
   truncateDisplayId, type createHeartbeatRunState, type getAdapterSessionCodec,
 } from "./run-state.js";
 import {
-  buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSessionNoticeOwed, type SessionNoticeOwedCategory,
-  readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
+  buildEffectiveRunSessionConfigMetadata, readAgentEnvKeysFromSessionParams, readConfigFingerprintFromSessionParams, readSessionNoticeOwed,
+  type SessionNoticeOwedCategory, readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
   stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
 import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel } from "./session-fingerprint-inputs.js";
@@ -29,7 +29,7 @@ import { runContentDeleted } from "../tool-access/connections/run-session-reset.
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
-const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
+const PI_SESSION_CARRIED_CATEGORIES = ["instructions", "envAdditions"] as const;
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type WorkspaceInput = HeartbeatWorkspacePreparationInput;
@@ -165,8 +165,27 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   ]);
   const piSession = agent.adapterType === "paperclip_runner" && runtimeConfig.provider === "pi_rpc";
   const piModelSelection = piSession && agent.adapterConfig.provider === "pi_rpc";
+  const storedAgentEnvKeys = readAgentEnvKeysFromSessionParams(taskSession?.sessionParamsJson);
+  const rawAgentEnv = parseObjectValue(parseObjectValue(agent.adapterConfig).env);
+  const resolvedEnv = parseObjectValue(runtimeConfig.env);
+  const nonAgentEnvKeys = new Set([
+    ...Object.keys(parseObjectValue(selectedEnvironmentForConfig?.envVars)),
+    ...Object.keys(parseObjectValue(taskProjectContext?.env)),
+    ...Object.keys(parseObjectValue(routineEnvContext.env)),
+  ]);
+  const addedPlainEnvBindings: Record<string, string> = {};
+  if (storedAgentEnvKeys !== null) {
+    for (const [key, value] of Object.entries(rawAgentEnv)) {
+      if (typeof value === "string" && !storedAgentEnvKeys.includes(key)
+        && !nonAgentEnvKeys.has(key) && typeof resolvedEnv[key] === "string") {
+        addedPlainEnvBindings[key] = value;
+      }
+    }
+  }
   const sessionConfigMetadataInput = {
       retainPiModel: !piModelSelection,
+      agentEnvKeys: Object.keys(rawAgentEnv),
+      addedPlainEnvBindings,
       agentIdentityKeyId: agentIdentity?.keyId,
       adapterType: agent.adapterType,
       effectiveAdapterConfig: runtimeConfig,
@@ -304,6 +323,12 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (storedFingerprintDiffers) {
     compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
       .map(candidate => ({ ...candidate, retainEnvironmentConfigKeys: ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION })));
+  }
+  // A newly added plain agent environment variable alone keeps a Pi session: the candidate puts back the
+  // saved adapter config without those added keys, so against it only the envAdditions category differs.
+  if (piSession && storedFingerprintDiffers && Object.keys(addedPlainEnvBindings).length > 0) {
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs]
+      .map(candidate => ({ ...candidate, stripAddedPlainEnvKeys: true })));
   }
   const legacyInputs = storedFingerprintDiffers
     ? [sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, legacyComposition: true }))
