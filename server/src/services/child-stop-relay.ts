@@ -3,6 +3,7 @@ import { agents, heartbeatRuns, issues, projects, type Db } from "@paperclipai/d
 import type { IssueChanges } from "@paperclipai/shared";
 import { logActivityAfterCommit } from "./activity-log.js";
 import { issueService } from "./issues.js";
+import { canActorReadIssuePrivacy, type IssuePrivacyRow } from "./authorization.js";
 import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
 
 type ChildStopIssue = Pick<
@@ -18,7 +19,7 @@ type ChildStopIssue = Pick<
   | "assigneeAgentId"
   | "checkoutRunId"
   | "executionRunId"
-> & { changes?: IssueChanges };
+> & IssuePrivacyRow & { changes?: IssueChanges };
 
 /**
  * Non-standard (contained/low-trust) assignees do not report directly to their
@@ -135,6 +136,14 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
   if (dependent.length) {
     if (child.changes?.status) await relayDependentStops(tx, child, dependent);
     return null;
+  }
+  // A stored link is visible to every parent reader, not just its current
+  // assignee. Only identify children readable without a personal grant.
+  if (!await canActorReadIssuePrivacy(tx, { type: "none" }, child)) {
+    const parents = await tx.select().from(issues).where(and(
+      eq(issues.companyId, child.companyId), eq(issues.id, child.parentId),
+    )).for("update", { noWait: true });
+    return relayDependentStops(tx, child, parents, undefined, "child");
   }
   const relay = await issueService(tx).addStopRelayCommentIfNeeded(child, tx);
   if (!relay) return null;

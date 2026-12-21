@@ -41,7 +41,8 @@ export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "compan
 export async function relayDependentStops(tx: Db,
   blocker: Pick<typeof issues.$inferSelect, "id" | "companyId" | "parentId" | "status" | "identifier" | "statusVersion">,
   locked: Awaited<ReturnType<typeof lockStopDependents>>,
-  refusal?: { episode: string; band: number; attempt: number; actionId?: string }) {
+  refusal?: { episode: string; band: number; attempt: number; actionId?: string },
+  relation: "dependency" | "child" = "dependency") {
   const { companyId, id } = blocker;
   const episode = refusal ? refusal.actionId ?? `${refusal.episode}:${refusal.band}:${refusal.attempt}`
     : String(blocker.statusVersion);
@@ -49,14 +50,16 @@ export async function relayDependentStops(tx: Db,
   for (const task of locked) {
     const { id: issueId, assigneeAgentId: agentId } = task;
     if (!agentId || !await canReceiveDependencyStop(tx, task, agentId)) continue;
-    const relay = await svc.addStopRelayCommentIfNeeded(blocker, tx, refusal, issueId, dependencyStopKey(issueId, id, episode));
+    const relay = await svc.addStopRelayCommentIfNeeded(blocker, tx, refusal, issueId, dependencyStopKey(issueId, id, episode), relation);
     if (!relay) continue;
     const commentId = relay.comment.id;
     await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "issue_stop_relay",
       action: "issue.comment_added", entityType: "issue", entityId: issueId,
-      details: { commentId, source: "dependency_stop_relay" } });
+      details: { commentId, source: relation === "child" ? "child_stop_relay" : "dependency_stop_relay" } });
     await enqueueDependencyStop(tx, { companyId, issueId, agentId, commentId, idempotencyKey: relay.relayKey });
+    if (relation === "child") return relay;
   }
+  return null;
 }
 
 function enqueueDependencyStop(tx: Db, input: { companyId: string; issueId: string; agentId: string; commentId: string; idempotencyKey: string }) {

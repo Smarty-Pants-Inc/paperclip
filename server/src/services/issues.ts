@@ -9534,6 +9534,7 @@ export function issueService(db: Db) {
     refusal?: { episode: string; band: number; attempt: number },
     recipientId = child.parentId,
     dependencyKey?: string,
+    relation: "dependency" | "child" = "dependency",
   ) {
     if (!recipientId || (!refusal && child.status !== "blocked" && child.status !== "cancelled")) return null;
 
@@ -9548,8 +9549,9 @@ export function issueService(db: Db) {
     // The child may be a low-trust worker. Neither a report nor an error is safe to quote here.
     const event = refusal ? `could not continue automatically (attempt ${refusal.attempt}, band ${refusal.band})`
       : `transitioned to \`${child.status}\``;
-    const body = dependencyKey ? "A prerequisite needs attention. Check this task's dependencies."
-      : `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`;
+    const body = !dependencyKey ? `System relay: [${childIdentifier}](/${childPrefix}/issues/${childIdentifier}) ${event}.`
+      : relation === "child" ? "A child task needs attention. Check this task's children."
+      : "A prerequisite needs attention. Check this task's dependencies.";
     const existingRelay = await dbOrTx
       .select({ id: issueComments.id })
       .from(issueComments)
