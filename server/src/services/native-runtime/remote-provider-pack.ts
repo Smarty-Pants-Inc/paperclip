@@ -6,6 +6,10 @@ import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
+import { annotateBoatCommandUnconfirmedError, boatCommandUnconfirmedEvidence, BOAT_COMMAND_UNCONFIRMED } from "./boat-command-unconfirmed.js";
+
+export { BOAT_COMMAND_UNCONFIRMED, boatCommandUnconfirmedEvidence };
+export type { BoatCommandEvidence } from "./boat-command-unconfirmed.js";
 
 /** Absence keeps stock Pi. An advertised but damaged native installation must fail closed. */
 export async function installedNativePiDriverAvailable(): Promise<boolean> {
@@ -197,19 +201,6 @@ type VerificationCommandResult = {
   stderr: string;
 };
 
-export const BOAT_COMMAND_UNCONFIRMED = /^Boat command result_unconfirmed, evidence=(ran|not_recorded|unknown) \(possibly ran\)\.(?: Boat box archived\.)?$/;
-
-/** The Boat add-on's evidence when it could not confirm a command's result
- * (its closed "possibly ran" message), or null for any other failure. The plug-in RPC
- * carries only the message of an environmentExecute error (worker-rpc-host.ts
- * sends no error data for it), so the add-on's closed message is read here.
- * not_recorded: Boat's own command history after the timeout does not hold
- * the command. An unconfirmed result is never proof that saved state is lost. */
-export function boatCommandUnconfirmedEvidence(error: unknown): "ran" | "not_recorded" | "unknown" | null {
-  const match = error instanceof Error ? BOAT_COMMAND_UNCONFIRMED.exec(error.message) : null;
-  return match ? match[1] as "ran" | "not_recorded" | "unknown" : null;
-}
-
 /** A read-only provider pack command (verify, discover) whose Boat result the
  * add-on could not confirm. It says nothing about the pack, so pack selection
  * never falls through to linking or uploading (both write) on it. Its message
@@ -218,8 +209,9 @@ export function boatCommandUnconfirmedEvidence(error: unknown): "ran" | "not_rec
  * (nativeProviderRecoveryEvidence), not an unclassified interruption. */
 export class RemoteProviderCommandUnconfirmedError extends Error {
   constructor(label: string, readonly evidence: "ran" | "not_recorded" | "unknown", cause: unknown) {
+    const annotated = annotateBoatCommandUnconfirmedError(cause);
     super(`runner_remote_provider_verification_unavailable: ${label} unconfirmed (${
-      redactSensitiveText(cause instanceof Error ? cause.message : String(cause)).slice(-1_024)})`, { cause });
+      redactSensitiveText(annotated instanceof Error ? annotated.message : String(annotated)).slice(-1_024)})`, { cause: annotated });
     this.name = "RemoteProviderCommandUnconfirmedError";
   }
 }
@@ -236,7 +228,8 @@ export async function runRemoteProviderRead<T>(execute: () => Promise<T>, label:
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await execute();
-    } catch (error) {
+    } catch (rawError) {
+      const error = annotateBoatCommandUnconfirmedError(rawError);
       const evidence = boatCommandUnconfirmedEvidence(error);
       if (evidence === null) throw error;
       if (attempt >= 2) throw new RemoteProviderCommandUnconfirmedError(label, evidence, error);

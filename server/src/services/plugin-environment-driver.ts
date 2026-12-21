@@ -34,6 +34,7 @@ import {
 import { pluginManifestRevision } from "./plugin-manifest-revision.js";
 import { pluginRegistryService } from "./plugin-registry.js";
 import type { PluginWorkerManager } from "./plugin-worker-manager.js";
+import { annotateBoatCommandUnconfirmedError } from "./native-runtime/boat-command-unconfirmed.js";
 
 type AgentEnvironmentRef = { driver: string; config: Record<string, unknown> | null };
 type AgentEnvironmentPlugin = {
@@ -812,15 +813,19 @@ export async function executePluginEnvironmentCommand(input: {
         workerManager: input.workerManager,
         config: input.config,
       });
-  return await input.workerManager.call(
-    plugin.id,
-    "environmentExecute",
-    input.params,
-    resolvePluginExecuteRpcTimeoutMs({
-      requestedTimeoutMs: input.params.timeoutMs,
-      config: input.config.driverConfig,
-    }),
-  );
+  try {
+    return await input.workerManager.call(
+      plugin.id,
+      "environmentExecute",
+      input.params,
+      resolvePluginExecuteRpcTimeoutMs({
+        requestedTimeoutMs: input.params.timeoutMs,
+        config: input.config.driverConfig,
+      }),
+    );
+  } catch (error) {
+    throw annotateBoatCommandUnconfirmedError(error);
+  }
 }
 
 export async function startPluginEnvironmentInteractiveSetup(input: {
