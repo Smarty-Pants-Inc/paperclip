@@ -8,6 +8,11 @@ export function useMobileVisualViewport(enabled: boolean) {
     const shell = ref.current;
     const viewport = window.visualViewport;
     if (!enabled || !shell || !viewport) return;
+    const setKeyboardOpen = (open: boolean) => {
+      if (open) shell.dataset.keyboardOpen = "true";
+      else delete shell.dataset.keyboardOpen;
+      document.documentElement.toggleAttribute("data-viewport-keyboard", open);
+    };
     const restoreDocumentPosition = () => {
       if (viewport.scale !== 1 || shell.dataset.keyboardOpen !== "true" || !shell.querySelector("[data-task-chat-shell], [data-classic-task-shell]")) return;
       const page = document.scrollingElement ?? document.documentElement;
@@ -24,7 +29,7 @@ export function useMobileVisualViewport(enabled: boolean) {
     let previousHeight: number | undefined;
     const update = () => {
       if (viewport.scale !== 1) {
-        delete shell.dataset.keyboardOpen;
+        setKeyboardOpen(false);
         return;
       }
       if (!Number.isFinite(viewport.height) || viewport.height <= 0) return;
@@ -34,11 +39,7 @@ export function useMobileVisualViewport(enabled: boolean) {
       shell.style.setProperty("--mobile-chat-viewport-height", `${viewport.height}px`);
       // innerHeight can shrink with visualViewport on iOS, so it is not the
       // keyboard-closed baseline. The layout viewport remains stable.
-      if (keyboardOpen) {
-        shell.dataset.keyboardOpen = "true";
-      } else {
-        delete shell.dataset.keyboardOpen;
-      }
+      setKeyboardOpen(keyboardOpen);
       if (viewport.height !== previousHeight) revealQuestionField();
       previousHeight = viewport.height;
       restoreDocumentPosition();
@@ -57,7 +58,7 @@ export function useMobileVisualViewport(enabled: boolean) {
       window.removeEventListener("resize", update);
       document.removeEventListener("scroll", restoreDocumentPosition);
       shell.style.removeProperty("--mobile-chat-viewport-height");
-      delete shell.dataset.keyboardOpen;
+      setKeyboardOpen(false);
     };
   }, [enabled]);
   return ref;

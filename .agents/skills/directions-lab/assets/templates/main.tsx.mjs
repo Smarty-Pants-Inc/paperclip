@@ -2,6 +2,7 @@ export default (ctx) => `import { Component, StrictMode, useCallback, useEffect,
 import { createRoot } from "react-dom/client";
 import { AvatarInitialProvider } from "@/components/ui/avatar-initials";
 import { useTheme } from "@/context/ThemeContext";
+import { bindDesignProposalTheme } from "@/lib/design-proposal-theme";
 import "../index.css";
 import "./lab.css";
 import { installApiStub } from "./api-stub";
@@ -166,7 +167,7 @@ function Lab() {
   );
   return state.proposal ? (
     <AvatarInitialProvider>
-      <div className="design-proposal-theme">{page}</div>
+      <div ref={bindDesignProposalTheme} className="design-proposal-theme">{page}</div>
     </AvatarInitialProvider>
   ) : (
     page
