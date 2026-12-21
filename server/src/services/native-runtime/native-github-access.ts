@@ -63,10 +63,28 @@ export async function createNativeGitHubAccess(input: {
   let verification: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
+  let bridgePollingPaused = false;
   const stopBridge = async () => {
     bridge?.markOrderlyCompletion?.();
     await bridge?.stop();
     bridge = null;
+    bridgePollingPaused = false;
+  };
+  // A warm managed session keeps its bridge open between runs. Poll the sandbox
+  // only while a run is active or a transport check still needs the queue: an
+  // idle bridge must not keep issuing commands to the box.
+  const syncBridgePolling = (): void | Promise<void> => {
+    if (!bridge) return;
+    const shouldPoll = !stopped && (active !== null || !verified);
+    if (shouldPoll) {
+      if (!bridgePollingPaused) return;
+      bridgePollingPaused = false;
+      return bridge.resumePolling?.();
+    } else {
+      if (bridgePollingPaused) return;
+      bridgePollingPaused = true;
+      return bridge.pausePolling?.();
+    }
   };
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -163,6 +181,7 @@ export async function createNativeGitHubAccess(input: {
         duplexObservabilityRecorder: adapterExecutionTargetDuplexObservabilityRecorder(input.target),
         onLog: input.onLog,
       }));
+      bridgePollingPaused = false;
       if (input.target?.kind === "remote" && !bridge) {
         throw new Error("GitHub session requires a remote callback bridge");
       }
@@ -217,7 +236,13 @@ export async function createNativeGitHubAccess(input: {
             binding.issueId !== input.scope.issueId) throw new Error("GitHub session scope mismatch");
         const owner = { ...binding };
         active = owner;
-        return () => { if (active === owner) active = null; };
+        void syncBridgePolling();
+        return () => {
+          if (active === owner) {
+            active = null;
+            void syncBridgePolling();
+          }
+        };
       },
       stop,
     });
@@ -280,7 +305,9 @@ export async function createNativeGitHubAccess(input: {
         await giveUpTransport();
       }
       if (launcherError !== undefined) throw launcherError;
-      return handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      const result = handle(stagedEnv ?? await stageLaunchers(currentBroker()));
+      await syncBridgePolling();
+      return result;
     }
 
     // Deferred check (fork): return once the bridge has started and the
@@ -330,12 +357,15 @@ export async function createNativeGitHubAccess(input: {
           await stageLaunchers(settled);
         }
         if (ready && !stopped) verified = true;
+        syncBridgePolling();
       })().catch(async () => {
         ready = false;
         await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
       });
     }
-    return handle(await staging);
+    const deferredResult = handle(await staging);
+    await syncBridgePolling();
+    return deferredResult;
   } catch (error) {
     await stop().catch(() => undefined);
     throw error;
