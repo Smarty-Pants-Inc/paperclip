@@ -560,11 +560,13 @@ export function connectRunnerPrpIngress(input: {
         if (abort.signal.aborted) return;
         let failure: unknown = error;
         recordAttachmentStage();
-        const statusCode =
+        const rawStatusCode =
           typeof error === "object" && error !== null && "statusCode" in error
-            ? Number((error as { statusCode?: unknown }).statusCode)
+            ? (error as { statusCode?: unknown }).statusCode
             : null;
-        if (statusCode !== null && Number.isInteger(statusCode)) lastHttpStatus = statusCode;
+        const statusCode = typeof rawStatusCode === "number"
+          && Number.isInteger(rawStatusCode) && rawStatusCode > 0 ? rawStatusCode : null;
+        if (statusCode !== null) lastHttpStatus = statusCode;
         const authRejected = statusCode === 401 || statusCode === 403;
         const shouldRefresh =
           authRejected ||

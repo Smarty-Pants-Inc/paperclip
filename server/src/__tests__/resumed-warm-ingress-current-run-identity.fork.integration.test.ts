@@ -1,17 +1,24 @@
 // test-budget:allow-standalone-db: stand-alone black-box integration case for the runner-ingress call made on a reused warm sandbox lease; it needs its own process and embedded PostgreSQL.
 import { randomUUID } from "node:crypto";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
   createDb,
+  environmentLeases,
   environments,
   heartbeatRuns,
+  issues,
   plugins,
 } from "@paperclipai/db";
-import type { Environment, EnvironmentLease, EnvironmentStatus } from "@paperclipai/shared";
+import type { Environment, EnvironmentStatus, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import type { PluginWorkerManager } from "../services/plugin-worker-manager.ts";
+import { createPluginWorkerManager } from "../services/plugin-worker-manager.ts";
+import { recordWorkerProviderSpan } from "../services/plugin-host-services.js";
 import { environmentRuntimeService } from "../services/environment-runtime.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -23,15 +30,66 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
+interface IngressReceipt {
+  runId: string | null;
+  lease: {
+    providerLeaseId?: string | null;
+    metadata?: Record<string, unknown>;
+    expiresAt?: string | null;
+  };
+  port: number;
+  path: string;
+}
+
 describeEmbeddedPostgres("runner ingress credential identity on a reused warm lease", () => {
   let stopDb: (() => Promise<void>) | null = null;
   let db!: ReturnType<typeof createDb>;
   let connectionString: string;
+  const manager = createPluginWorkerManager();
+  const pluginId = randomUUID();
+  const driverKey = "resumed-warm-ingress";
+  const pluginKey = `paperclip.warm-ingress-${pluginId.slice(0, 8)}`;
+  const manifest: PaperclipPluginManifestV1 = {
+    id: pluginKey,
+    apiVersion: 1,
+    version: "1.0.0",
+    displayName: "Resumed warm ingress provider",
+    description: "Real fixture provider for a resumed warm sandbox runner ingress call",
+    author: "Fixture",
+    categories: ["automation"],
+    capabilities: ["environment.drivers.register"],
+    entrypoints: { worker: "resumed-warm-ingress.fork.mjs" },
+    environmentDrivers: [
+      {
+        driverKey,
+        kind: "sandbox_provider",
+        displayName: "Resumed warm ingress driver",
+        supportsReusableLeases: true,
+        sandboxCapabilities: { runnerWebSocketIngress: true },
+        configSchema: {
+          type: "object",
+          properties: {
+            root: { type: "string" },
+            reuseLease: { type: "boolean" },
+          },
+        },
+      },
+    ],
+  };
 
   beforeAll(async () => {
     const started = await startEmbeddedPostgresTestDatabase("resumed-warm-ingress-run-identity");
     stopDb = started.cleanup;
     connectionString = started.connectionString;
+    await manager.startWorker(pluginId, {
+      entrypointPath: join(import.meta.dirname, "fixtures", "resumed-warm-ingress.fork.mjs"),
+      manifest,
+      config: {},
+      execArgv: ["--import", import.meta.resolve("tsx")],
+      instanceInfo: { instanceId: randomUUID(), hostVersion: "1.0.0" },
+      apiVersion: 1,
+      hostHandlers: { "span.record": async (params, context) => recordWorkerProviderSpan(params, context) },
+    });
   });
 
   beforeEach(() => {
@@ -39,7 +97,9 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
   });
 
   afterEach(async () => {
+    await db.delete(environmentLeases);
     await db.delete(heartbeatRuns);
+    await db.delete(issues);
     await db.delete(agents);
     await db.delete(environments);
     await db.delete(plugins);
@@ -48,64 +108,36 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
   });
 
   afterAll(async () => {
+    await manager.stopAll();
     await stopDb?.();
   });
 
-  function insertSandboxProviderPlugin(pluginId: string, driverKey: string) {
-    const pluginKey = `paperclip.warm-ingress-${pluginId.slice(0, 8)}`;
-    return db.insert(plugins).values({
+  async function seedFixture() {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const environmentId = randomUUID();
+    const issueId = randomUUID();
+    const previousRunId = randomUUID();
+    const currentRunId = randomUUID();
+    const root = mkdtempSync(join(tmpdir(), "resumed-warm-ingress-"));
+    const config = { provider: driverKey, root, reuseLease: true };
+    await db.insert(plugins).values({
       id: pluginId,
       pluginKey,
       packageName: `@paperclipai/warm-ingress-${pluginId.slice(0, 8)}`,
       version: "1.0.0",
       apiVersion: 1,
       categories: ["automation"],
-      manifestJson: {
-        id: pluginKey,
-        apiVersion: 1,
-        version: "1.0.0",
-        displayName: `Warm ingress provider ${pluginId.slice(0, 8)}`,
-        description: "Fixture provider for a resumed warm sandbox runner ingress call",
-        author: "Fixture",
-        categories: ["automation"],
-        capabilities: ["environment.drivers.register"],
-        entrypoints: { worker: "dist/worker.js" },
-        environmentDrivers: [
-          {
-            driverKey,
-            kind: "sandbox_provider",
-            displayName: `Warm ingress driver ${driverKey}`,
-            sandboxCapabilities: { runnerWebSocketIngress: true },
-            configSchema: {
-              type: "object",
-              properties: {
-                image: { type: "string" },
-                timeoutMs: { type: "number" },
-              },
-            },
-          },
-        ],
-      },
+      manifestJson: manifest,
       status: "ready",
       installOrder: 1,
       updatedAt: new Date(),
     } as any);
-  }
-
-  async function seedFixture() {
-    const pluginId = randomUUID();
-    const driverKey = `warm-ingress-driver-${pluginId.slice(0, 8)}`;
-    const companyId = randomUUID();
-    const agentId = randomUUID();
-    const environmentId = randomUUID();
-    const previousRunId = randomUUID();
-    const currentRunId = randomUUID();
-    const config = { provider: driverKey, image: "fixture-image", timeoutMs: 1234 };
-    await insertSandboxProviderPlugin(pluginId, driverKey);
     await db.insert(companies).values({
       id: companyId,
       name: `Warm ingress tenant ${companyId.slice(0, 8)}`,
       status: "active",
+      requireBoardApprovalForNewAgents: false,
       createdAt: new Date(),
       updatedAt: new Date(),
     });
@@ -121,6 +153,16 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
       permissions: {},
       createdAt: new Date(),
       updatedAt: new Date(),
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      identifier: `WIR-${issueId.slice(0, 8)}`,
+      title: "Resume the warm sandbox",
+      status: "in_progress",
+      priority: "medium",
+      workMode: "standard",
+      assigneeAgentId: agentId,
     });
     const createdAt = new Date();
     const updatedAt = new Date();
@@ -139,6 +181,8 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
         id: previousRunId,
         companyId,
         agentId,
+        issueId,
+        nativeIssueId: issueId,
         invocationSource: "manual",
         status: "running",
         createdAt,
@@ -148,6 +192,8 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
         id: currentRunId,
         companyId,
         agentId,
+        issueId,
+        nativeIssueId: issueId,
         invocationSource: "manual",
         status: "running",
         createdAt,
@@ -166,163 +212,133 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
       createdAt,
       updatedAt,
     };
-    return { pluginId, driverKey, companyId, agentId, environment, previousRunId, currentRunId };
+    return { companyId, agentId, issueId, environment, previousRunId, currentRunId, root };
   }
 
-  function buildLease(input: {
-    pluginId: string;
-    driverKey: string;
-    companyId: string;
-    environmentId: string;
-    heartbeatRunId: string;
-    renewalRunId: string;
-  }): EnvironmentLease {
-    const now = new Date();
+  function leaseInput(
+    fixture: Awaited<ReturnType<typeof seedFixture>>,
+    heartbeatRunId: string,
+  ) {
     return {
-      id: randomUUID(),
-      companyId: input.companyId,
-      environmentId: input.environmentId,
-      executionWorkspaceId: null,
-      issueId: null,
-      heartbeatRunId: input.heartbeatRunId,
-      status: "active",
-      leasePolicy: "reuse_by_environment",
-      provider: input.driverKey,
-      providerLeaseId: `sandbox-lease-${input.pluginId.slice(0, 8)}`,
-      acquiredAt: now,
-      lastUsedAt: now,
-      expiresAt: new Date(now.getTime() + 60_000),
-      releasedAt: null,
-      failureReason: null,
-      cleanupStatus: null,
-      metadata: {
-        sandboxProviderPlugin: true,
-        pluginId: input.pluginId,
-        provider: input.driverKey,
-        remoteCwd: "/workspace",
-        runLeaseRenewal: {
-          runId: input.renewalRunId,
-          until: new Date(now.getTime() + 60_000).toISOString(),
-        },
-      },
-      createdAt: now,
-      updatedAt: now,
+      companyId: fixture.companyId,
+      agentId: fixture.agentId,
+      issueId: fixture.issueId,
+      environment: fixture.environment,
+      adapterType: "paperclip_runner",
+      persistedExecutionWorkspace: null,
+      heartbeatRunId,
     };
   }
 
-  function createIngressWorker(pluginId: string) {
-    // A provider that keys its per-run ingress credential on the run named by
-    // the ingress request, falling back to the lease's renewal metadata only
-    // when the host omits the current run.
-    const worker = {
-      isRunning: vi.fn((id: string) => id === pluginId),
-      call: vi.fn(async (_pluginId: string, _method: string, params: Record<string, unknown>) => {
-        const lease = params.lease as { metadata?: Record<string, unknown> } | undefined;
-        const renewal = lease?.metadata?.runLeaseRenewal as { runId?: unknown } | undefined;
-        const renewalRunId = typeof renewal?.runId === "string" ? renewal.runId : null;
-        const runKey = typeof params.runId === "string" ? params.runId : renewalRunId ?? "unknown";
-        return {
-          kind: "authenticated_websocket",
-          websocketUrl: `wss://sandbox.invalid${String(params.path)}`,
-          secretHeaders: [{ name: "x-run-ingress", value: `token:${runKey}` }],
-          generation: `gen:${runKey}`,
-        };
-      }),
-      getWorker: vi.fn(() => ({
-        supportedMethods: ["environmentRunnerIngressEndpoint"],
-      })),
-    };
-    return worker as unknown as PluginWorkerManager & { call: ReturnType<typeof vi.fn> };
+  async function acquireFreshLease(fixture: Awaited<ReturnType<typeof seedFixture>>) {
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    const acquired = await runtime.acquireRunLease({ ...leaseInput(fixture, fixture.previousRunId), heartbeatRunId: fixture.currentRunId });
+    expect(acquired.lease.leasePolicy).toBe("reuse_by_environment");
+    expect(acquired.lease.heartbeatRunId).toBe(fixture.currentRunId);
+    return { runtime, lease: acquired.lease };
+  }
+
+  async function acquireResumedWarmLease(fixture: Awaited<ReturnType<typeof seedFixture>>) {
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    const first = await runtime.acquireRunLease(leaseInput(fixture, fixture.previousRunId));
+    expect(first.lease.leasePolicy).toBe("reuse_by_environment");
+    await db.update(heartbeatRuns)
+      .set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.id, fixture.previousRunId));
+    await runtime.releaseRunLeases(fixture.previousRunId);
+    const resumed = await runtime.acquireRunLease(leaseInput(fixture, fixture.currentRunId));
+    expect(resumed.lease.providerLeaseId).toBe(first.lease.providerLeaseId);
+    expect(resumed.lease.heartbeatRunId).toBe(fixture.currentRunId);
+    const renewal = resumed.lease.metadata?.runLeaseRenewal as { runId?: string; until?: number } | undefined;
+    expect(renewal?.runId).toBe(fixture.previousRunId);
+    expect(renewal?.until).toBeGreaterThan(Date.now());
+    // The real lease row, not a synthetic snapshot, carries the predecessor renewal.
+    const [stored] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, resumed.lease.id));
+    expect(stored!.heartbeatRunId).toBe(fixture.currentRunId);
+    expect((stored!.metadata as { runLeaseRenewal?: { runId?: string } }).runLeaseRenewal?.runId)
+      .toBe(fixture.previousRunId);
+    return { runtime, lease: resumed.lease, firstLease: first.lease };
+  }
+
+  function ingressReceipts(root: string): IngressReceipt[] {
+    return readFileSync(join(root, "ingress-receipts.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map(line => JSON.parse(line) as IngressReceipt);
   }
 
   it("gives the provider the current run's ingress credential after a warm sandbox resume", async () => {
     const fixture = await seedFixture();
-    const lease = buildLease({
-      pluginId: fixture.pluginId,
-      driverKey: fixture.driverKey,
-      companyId: fixture.companyId,
-      environmentId: fixture.environment.id,
-      heartbeatRunId: fixture.currentRunId,
-      renewalRunId: fixture.previousRunId,
-    });
-    expect(lease.heartbeatRunId).toBe(fixture.currentRunId);
-    expect((lease.metadata?.runLeaseRenewal as { runId?: string }).runId).toBe(fixture.previousRunId);
-    const worker = createIngressWorker(fixture.pluginId);
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    try {
+      const { runtime, lease } = await acquireResumedWarmLease(fixture);
 
-    const endpoint = await runtime.getRunnerIngressEndpoint({
-      environment: fixture.environment,
-      lease,
-      port: 43_127,
-      path: `/api/runner/v1/connect/${fixture.currentRunId}`,
-    });
+      const endpoint = await runtime.getRunnerIngressEndpoint({
+        environment: fixture.environment,
+        lease,
+        port: 43_127,
+        path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+      });
 
-    expect(endpoint.kind).toBe("authenticated_websocket");
-    expect(worker.call).toHaveBeenCalledTimes(1);
-    const [calledPluginId, method, params] = worker.call.mock.calls[0] as [string, string, Record<string, unknown>];
-    expect(calledPluginId).toBe(fixture.pluginId);
-    expect(method).toBe("environmentRunnerIngressEndpoint");
-    expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
-    expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
-    expect(params.runId).toBe(fixture.currentRunId);
-  });
+      expect(endpoint.kind).toBe("authenticated_websocket");
+      expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
+      expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
+      const receipts = ingressReceipts(fixture.root);
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]!.runId).toBe(fixture.currentRunId);
+      expect(receipts[0]!.lease.providerLeaseId).toBe(lease.providerLeaseId);
+      expect(receipts[0]!.lease.metadata?.pluginId).toBe(pluginId);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("omits a predecessor run's renewal metadata from the provider ingress call", async () => {
     const fixture = await seedFixture();
-    const lease = buildLease({
-      pluginId: fixture.pluginId,
-      driverKey: fixture.driverKey,
-      companyId: fixture.companyId,
-      environmentId: fixture.environment.id,
-      heartbeatRunId: fixture.currentRunId,
-      renewalRunId: fixture.previousRunId,
-    });
-    const worker = createIngressWorker(fixture.pluginId);
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    try {
+      const { runtime, lease } = await acquireResumedWarmLease(fixture);
 
-    await runtime.getRunnerIngressEndpoint({
-      environment: fixture.environment,
-      lease,
-      port: 43_127,
-      path: `/api/runner/v1/connect/${fixture.currentRunId}`,
-    });
+      await runtime.getRunnerIngressEndpoint({
+        environment: fixture.environment,
+        lease,
+        port: 43_127,
+        path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+      });
 
-    const [, , params] = worker.call.mock.calls[0] as [string, string, Record<string, unknown>];
-    const providerLease = params.lease as { metadata?: Record<string, unknown> };
-    expect(providerLease.metadata?.runLeaseRenewal).toBeUndefined();
-    expect(providerLease.metadata?.pluginId).toBe(fixture.pluginId);
-    expect(providerLease.metadata?.remoteCwd).toBe("/workspace");
-  });
+      const [receipt] = ingressReceipts(fixture.root);
+      expect(receipt!.runId).toBe(fixture.currentRunId);
+      expect(receipt!.lease.metadata?.runLeaseRenewal).toBeUndefined();
+      expect(receipt!.lease.metadata?.pluginId).toBe(pluginId);
+      expect(receipt!.lease.metadata?.providerMarker).toBe("provider-owned");
+      // The host's snapshot still carries the provider's stale renewal; only the call omits it.
+      expect((lease.metadata?.runLeaseRenewal as { runId?: string }).runId).toBe(fixture.previousRunId);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it("keeps a fresh lease's provider metadata and credential unchanged", async () => {
     const fixture = await seedFixture();
-    const lease = buildLease({
-      pluginId: fixture.pluginId,
-      driverKey: fixture.driverKey,
-      companyId: fixture.companyId,
-      environmentId: fixture.environment.id,
-      heartbeatRunId: fixture.currentRunId,
-      renewalRunId: fixture.currentRunId,
-    });
-    const metadata = lease.metadata as Record<string, unknown>;
-    delete metadata.runLeaseRenewal;
-    metadata.sandboxLeaseAcquisition = { outcome: "created", providerLeaseId: lease.providerLeaseId };
-    const originalMetadata = structuredClone(metadata);
-    const worker = createIngressWorker(fixture.pluginId);
-    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+    try {
+      const { runtime, lease } = await acquireFreshLease(fixture);
+      expect(lease.metadata?.runLeaseRenewal).toBeUndefined();
+      const originalMetadata = JSON.parse(JSON.stringify(lease.metadata)) as Record<string, unknown>;
 
-    const endpoint = await runtime.getRunnerIngressEndpoint({
-      environment: fixture.environment,
-      lease,
-      port: 43_127,
-      path: `/api/runner/v1/connect/${fixture.currentRunId}`,
-    });
+      const endpoint = await runtime.getRunnerIngressEndpoint({
+        environment: fixture.environment,
+        lease,
+        port: 43_127,
+        path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+      });
 
-    const [, , params] = worker.call.mock.calls[0] as [string, string, Record<string, unknown>];
-    expect(params.runId).toBe(fixture.currentRunId);
-    expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
-    expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
-    expect((params.lease as { metadata?: Record<string, unknown> }).metadata).toEqual(originalMetadata);
-    expect(metadata).toEqual(originalMetadata);
-  });
+      const [receipt] = ingressReceipts(fixture.root);
+      expect(receipt!.runId).toBe(fixture.currentRunId);
+      expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
+      expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
+      expect(receipt!.lease.metadata).toEqual(originalMetadata);
+      expect(lease.metadata).toEqual(originalMetadata);
+    } finally {
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
