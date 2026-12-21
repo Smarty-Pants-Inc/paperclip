@@ -10,6 +10,7 @@ import {
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
+import { toolAccessService } from "../services/tool-access.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
 import {
   managedAiTaskSessionCompatible, readSharedAudience, sharedAudienceForSave,
@@ -136,6 +137,27 @@ describe("re-saving an unchanged shared AI account keeps its task conversation",
     expect(again).toEqual(f.shared);
     expect({ before, epochUnchanged: epochAfter === epochBefore, after })
       .toEqual({ before: true, epochUnchanged: true, after: true });
+  }, 120_000);
+
+  it("RED: revoking and reconnecting the shared account with the same credential advances the epoch and resets the conversation", async () => {
+    const f = await company();
+    const alice = await f.runtime("alice", f.sharedBinding());
+    const saved = await f.saveSession(await f.run("alice"), alice);
+    const bobBefore = await f.runtime("bob", f.sharedBinding());
+    const before = await f.continues(saved, bobBefore, "bob");
+    const epochBefore = await f.secretEpoch();
+    const revoked = await toolAccessService(db).revokeConnectionGrant(
+      f.shared.connectionId, f.shared.grantId, { actorType: "user", actorId: "alice" },
+    );
+    expect(revoked.status).toBe("revoked");
+    const again = await f.reconnectShared("alice", f.credential);
+    const epochAfter = await f.secretEpoch();
+    const bobAfter = await f.runtime("bob", f.sharedBinding());
+    const after = await f.continues(saved, bobAfter, "bob");
+    console.log("OBS revoked-same-key-reconnect", JSON.stringify({ before, epochBefore, epochAfter, after }));
+    expect(again).toEqual(f.shared);
+    expect({ before, epochAdvanced: epochAfter > epochBefore, after })
+      .toEqual({ before: true, epochAdvanced: true, after: false });
   }, 120_000);
 
   it("control: reconnecting the shared account to a different credential still resets the conversation", async () => {
