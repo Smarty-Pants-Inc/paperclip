@@ -927,7 +927,11 @@ function readPortableIssueComments(
       warnings.push(`${sourceLabel} comment ${index + 1} has invalid presentation metadata and was ignored.`);
       continue;
     }
-    const metadata = entry.metadata == null ? null : issueCommentMetadataSchema.safeParse(entry.metadata);
+    // Export drops empty values, and with them the `sections: []` that comment metadata requires
+    // (a plain chat message's metadata has no other content), so put it back before validating.
+    const metadata = entry.metadata == null ? null : issueCommentMetadataSchema.safeParse(
+      isPlainRecord(entry.metadata) && entry.metadata.sections === undefined ? { ...entry.metadata, sections: [] } : entry.metadata,
+    );
     if (metadata && !metadata.success) {
       warnings.push(`${sourceLabel} comment ${index + 1} has invalid hidden metadata and was ignored.`);
       continue;
