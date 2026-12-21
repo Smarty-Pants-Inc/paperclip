@@ -1,11 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { expect, it } from "vitest";
 import {
   agentWakeupRequests, chatActions, chatEndpointLeases, chatEndpointResources, chatEndpoints, chatGitHubReleaseEdges,
   chatGitHubReleases, chatGitHubReviews, chatIdentityLinks, chatMessageLinks, heartbeatRuns,
 } from "@paperclipai/db";
 import { githubReviewCheckService } from "../../services/chat-github-checks.js";
+import { createDeliveryWorkCoordinator } from "../../services/delivery-work-coordinator.js";
 import { githubChatReviewService } from "../../services/chat-github-reviews.js";
 import { githubReleaseService } from "../../services/chat-channels/github/release-service.js";
 import { stageGitHubReleaseWork } from "../../services/chat-channels/github/release-ledger.js";
@@ -155,7 +156,7 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
       writes.length = 0;
     };
     return { first, action, review, webhook, admitted, start, claim, submit, fail, manual, endAutomatic, pass, outagePass, loseReply, schedule,
-      pull, writes, calls };
+      pull, writes, calls, providerFetch: f.providerFetch };
   }
 
   /**
@@ -681,6 +682,30 @@ describeEmbeddedPostgres("GitHub review checks on an unchanged pull request head
     await f.start(`pr-event:${next}`, "running");
     await f.pass(next);
     expect(f.writes.at(-1)).toBe("PATCH 1 in_progress Agent is reviewing this commit");
+  });
+
+  it("polls a claimed review's run without reading chat_deliveries", async () => {
+    const f = await fixture();
+    const run = await f.start(`pr-event:${f.first}`, "running");
+    await f.claim(run.id);
+    await f.pass(f.first);
+    expect(await f.review(f.first)).toMatchObject({ runId: run.id, state: "running" });
+
+    // Restart the check worker with the next dispatch still in the future.
+    // PostgreSQL retains the poll's table locks until the transaction ends.
+    await h.db.transaction(async tx => {
+      const errors: unknown[] = [];
+      const coordinator = createDeliveryWorkCoordinator({ owner: tx, canRun: () => true, onError: error => errors.push(error) });
+      try {
+        const checks = githubReviewCheckService(tx as unknown as typeof h.db, f.providerFetch);
+        await checks.registerCheckWork(coordinator, () => true).ready;
+        expect(errors).toEqual([]);
+        const reads = await tx.execute(sql`select relation::regclass::text as name from pg_locks
+          where pid = pg_backend_pid() and mode = 'AccessShareLock'
+            and relation in ('heartbeat_runs'::regclass, 'chat_deliveries'::regclass)`);
+        expect(reads).toEqual([{ name: "heartbeat_runs" }]);
+      } finally { await coordinator.stop(); }
+    });
   });
 
   it("continues following the delivery when the run claims it after merge", async () => {

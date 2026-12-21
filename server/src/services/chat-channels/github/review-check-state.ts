@@ -275,21 +275,28 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   ) {
     return { disposition: "connection_changed" as const };
   }
-  const [delivery] = await deliveryStateStatement(db).execute({
+  const deliveryKey = {
     companyId: action.companyId,
     endpointId: action.endpointId,
     deliveryId: event.deliveryId,
-  });
-  // Resolve the delivery and the head owner in one snapshot. The delivery_id
-  // column is a local receipt or run key, not the event's delivery identity.
-  const [head] = await headReviewStatement(db).execute({
-    companyId: action.companyId,
-    endpointId: action.endpointId,
+  };
+  const headKey = {
+    ...deliveryKey,
     repositoryId: event.repositoryId,
     pullNumber: event.pullNumber,
     headSha: event.headSha,
-    deliveryId: event.deliveryId,
-  });
+  };
+  let [head] = await headReviewStatement(db).execute(headKey);
+  // A refusal needs no admission check unless an untyped event with no head could have a wake.
+  const checkAdmission = !head?.hasOwn && (action.payload.admitted || (!head && !event.event));
+  let delivery: Pick<typeof chatDeliveries.$inferSelect, "id" | "state"> | undefined;
+  if (checkAdmission) {
+    // For admission and wake-only decisions, read the delivery before the
+    // deciding head. Admission can insert a review before settling the delivery.
+    [delivery] = await deliveryStateStatement(db).execute(deliveryKey);
+    [head] = await headReviewStatement(db).execute(headKey);
+  }
+  // The delivery_id column is a local receipt or run key, not the event's delivery identity.
   const review = head?.latest.event.deliveryId === event.deliveryId ? head.latest : undefined;
   if (!review && head?.hasOwn) return { disposition: "superseded" as const };
   const admissionEnded =
@@ -332,11 +339,7 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
     // Read the delivery's few comments first. A join lets the planner walk
     // the agent's whole run history by creation time; a known comment list
     // uses the wake-comment index, and no comment means no run to find.
-    const commentIds = [...new Set((await deliveryCommentsStatement(db).execute({
-      companyId: action.companyId,
-      endpointId: action.endpointId,
-      deliveryId: event.deliveryId,
-    })).map(link => link.commentId!))];
+    const commentIds = [...new Set((await deliveryCommentsStatement(db).execute(deliveryKey)).map(link => link.commentId!))];
     if (commentIds.length) {
       [run] = await wakeCommentRunStatement(db).execute({
         companyId: action.companyId,
@@ -348,11 +351,16 @@ export async function githubReviewCheckState(db: Db, action: typeof chatActions.
   // The newest review owns the head's single check. An older delivery whose
   // wake was skipped finishes its own action without publishing over that
   // check, even when the newest review already has a run.
-  const skipped = head && delivery && (!run || !review) && source.endpoint.assignedAgentId
-    && await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
-      issueId: head.latest.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
+  let skipped = false;
+  if (head && (!run || !review) && source.endpoint.assignedAgentId) {
+    if (!checkAdmission) [delivery] = await deliveryStateStatement(db).execute(deliveryKey);
+    if (delivery) {
+      skipped = await closedBeforeRun(db, { companyId: action.companyId, endpointId: action.endpointId,
+        issueId: head.latest.issueId, deliveryId: delivery.id, agentId: source.endpoint.assignedAgentId });
+    }
+  }
   if (skipped && !review) return { disposition: "superseded" as const };
-  const terminal = Boolean(skipped) ||
+  const terminal = skipped ||
     !!run &&
     [
       "succeeded",
