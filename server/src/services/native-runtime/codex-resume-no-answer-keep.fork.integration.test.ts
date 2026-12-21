@@ -28,7 +28,8 @@ import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./nat
 describeEmbeddedPostgres("Codex conversation recovery", () => {
   const fixture = nativeRestartFixture();
   realProcessIt.each(["answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
-    "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout"] as const)("thread/resume: %s", async fault => {
+    "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout",
+    "reset at selection", "provider after queue", "reset after queue", "blocked after queue"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -88,11 +89,15 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    let beforeCheckout: (() => Promise<void>) | undefined, duringSetup: (() => Promise<void>) | undefined,
+    let holdClaim = false;
+    let beforeSelection: (() => Promise<void>) | undefined, beforeCheckout: (() => Promise<void>) | undefined,
+      duringSetup: (() => Promise<void>) | undefined,
       afterResume: (() => Promise<void>) | undefined;
     const backends: string[] = [];
     const heartbeat = heartbeatService(db, {
+      runStartHandover: { isYielding: () => holdClaim, refreshIfStale: () => null },
       beforeRunAttempt: async () => beforeCheckout?.(),
+      beforeNativeRuntimeSelection: async () => beforeSelection?.(),
       nativeSessionBackendFactory: execution => {
       backends.push(execution.provider.kind);
       const backend = driver(execution);
@@ -205,8 +210,8 @@ child.on('exit', code => process.exit(code ?? 0));
             const response = await request(app).post(`/api/agents/${agentId}/runtime-state/reset-session`).send({ taskKey: issueId });
             expect(response.status, response.body.error).toBe(200);
             expect(response.body.clearedTaskSessions).toBe(1);
-          } else if (fault === "provider" || fault === "direct adapter") {
-            const response = await request(app).patch(`/api/agents/${agentId}`).send(fault === "provider"
+          } else if (fault.startsWith("provider") || fault === "direct adapter") {
+            const response = await request(app).patch(`/api/agents/${agentId}`).send(fault.startsWith("provider")
               ? { adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } }
               : { adapterType: "process", adapterConfig: { command: process.execPath, cwd: root,
                   args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'direct\\n')`] } });
@@ -217,24 +222,36 @@ child.on('exit', code => process.exit(code ?? 0));
             expect(response.status, response.body.error).toBe(200);
           }
         };
-        if (fault === "blocked before checkout") beforeCheckout = change;
+        if (fault.endsWith("after queue")) holdClaim = true;
+        else if (fault === "reset at selection") beforeSelection = change;
+        else if (fault === "blocked before checkout") beforeCheckout = change;
         else if (fault === "reset during setup") duringSetup = change;
         else if (fault === "blocked after resume") afterResume = change;
         else await change();
         const deliver = async () => { await deliverReconciledExecutions(db, heartbeat.wakeup); await drain(); };
         await deliver();
+        if (holdClaim) {
+          expect(await successorsOfTimeout()).toMatchObject([{ status: "queued" }]);
+          await change();
+          holdClaim = false;
+          await heartbeat.resumeQueuedRuns();
+          await drain();
+        }
         expect(edited).toBe(true);
         const beforeSweep = await successorsOfTimeout();
         const log = async () => (await readFile(calls, "utf8")).trim().split("\n");
         const expected = fault === "blocked after resume" ? [...methods, resume] : methods;
         expect.soft(await log()).toEqual(expected);
         expect.soft(beforeSweep.some(r => r.resultJson?.firstTurnDispatchCommitted || r.status === "succeeded")).toBe(false);
-        if (fault === "provider" || fault === "direct adapter") expect.soft(backends).toEqual(["codex", "codex"]);
+        if (fault.startsWith("provider") || fault === "direct adapter") expect.soft(backends).toEqual(["codex", "codex"]);
         if (fault === "backlog" || fault.startsWith("blocked")) {
           const [task] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
           expect.soft(task).toMatchObject(fault === "backlog" ? { status: "backlog" } : {
             status: "blocked", unblockDescriptor: { action: "Wait for a decision." } });
+        } else {
+          expect.soft((await holds()).filter(h => h.status === "active")).toMatchObject([{ ownerType: "board" }]);
         }
+        await settleUnrecoverableExecutions(db);
         await assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup, now: () => new Date() }).checkIssue({ companyId, issueId });
         await deliver();
         expect(await log()).toEqual(expected);
