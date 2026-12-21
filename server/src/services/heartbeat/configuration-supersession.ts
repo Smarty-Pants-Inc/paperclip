@@ -69,9 +69,11 @@ export async function parkConfigurationSupersession(db: Db, original: Run,
       await capStart(tx, current, "refusal");
       return "cap_withdrawn";
     }
-    const attempt = Number(parseObject(current.resultJson?.configurationSupersession).attempt ?? 0) + 1;
+    const earlier = parseObject(current.resultJson?.configurationSupersession);
+    const attempt = Number(earlier.attempt ?? 0) + 1;
     if (attempt > 3) return refuse();
-    const receipt = { attempt, state: "cleanup_pending", reservationId: dispatch.reservationId ?? null,
+    // Fork: a park before this preparation's dispatch claim still owns the hold an earlier park recorded.
+    const receipt = { attempt, state: "cleanup_pending", reservationId: dispatch.reservationId ?? earlier.reservationId ?? null,
       // Recovery must never reinterpret an already-admitted native execution.
       // This fresh run's original (legacy) profile is the re-preparation base.
       originalProfile: original.runnerProfileJson,
