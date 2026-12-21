@@ -1342,10 +1342,9 @@ export function createPostgresRunDispatchAdapter(
   }
 
   /**
-   * A queued or claimed wake that carries a person's message is never dropped
-   * by the stale queued-run gate. On reassignment it moves to the new owner'
-   * wake; on any other stale cancel the same receipt stays deferred so the
-   * ordinary release/admission rules reopen or deliver it when they apply.
+   * On reassignment a queued or claimed wake that carries a person's message
+   * moves to the new owner's wake instead of being silently skipped. Other
+   * stale-cancel reasons keep their upstream outcome (the wake is skipped).
    */
   async function preservePersonMessageWakeOnStaleCancel(
     tx: Db,
@@ -1354,6 +1353,7 @@ export function createPostgresRunDispatchAdapter(
     decision: Extract<ReturnType<typeof decideQueuedRunStaleness>, { stale: true }>,
     now: Date,
   ): Promise<boolean> {
+    if (decision.errorCode !== "issue_assignee_changed") return false;
     if (!run.wakeupRequestId) return false;
     const wake = await tx.select({
       id: agentWakeupRequests.id,
@@ -1446,20 +1446,7 @@ export function createPostgresRunDispatchAdapter(
       }
     }
 
-    await tx.update(agentWakeupRequests).set({
-      status: "deferred_issue_execution",
-      runId: null,
-      claimedAt: null,
-      finishedAt: null,
-      error: null,
-      updatedAt: now,
-    }).where(and(
-      eq(agentWakeupRequests.companyId, wake.companyId),
-      eq(agentWakeupRequests.id, wake.id),
-      inArray(agentWakeupRequests.status, ["queued", "claimed"]),
-    ));
-    await notifyDeferredExecutionWork(tx, { companyId: wake.companyId, requestId: wake.id });
-    return true;
+    return false;
   }
 
   async function cancelStaleRunInTx(
@@ -1540,11 +1527,12 @@ export function createPostgresRunDispatchAdapter(
       if (!deferredWakeRequestId && expectedStatus === "queued" && decision.errorCode === "execution_reconciliation_required")
         await saveRefusedPersonMessages(tx, row, issueId, now);
       // A retry's system receipt still settles when its user's message was
-      // saved on the originating user receipt. A wake that itself carries a
-      // person's message is preserved (deferred or moved to the new owner)
-      // instead of being marked skipped here.
+      // saved on the originating user receipt. On reassignment, a wake that
+      // carries a person's message moves to the new owner; other stale cancel
+      // reasons keep the upstream skipped outcome.
       if (row.wakeupRequestId && deferredWakeRequestId !== row.wakeupRequestId) {
-        const preservedPersonWake = await preservePersonMessageWakeOnStaleCancel(tx, row, issueId, decision, now);
+        const preservedPersonWake = decision.errorCode === "issue_assignee_changed"
+          && await preservePersonMessageWakeOnStaleCancel(tx, row, issueId, decision, now);
         if (!preservedPersonWake) {
           await tx
             .update(agentWakeupRequests)
