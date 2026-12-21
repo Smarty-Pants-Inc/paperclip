@@ -40,6 +40,7 @@ export type CancelStaleQueuedRunInput = {
   companyId: string;
   now: Date;
   expectedStatus: "queued" | "running";
+  issueId?: string;
 };
 
 export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
@@ -55,6 +56,20 @@ export type DispatchResolvedInteractionInput<T> = CancelStaleQueuedRunInput & {
   dispatch: (markDispatchStarted: () => void) => Promise<T>;
 };
 
+/** A guarded admission, after the dispatch handoff, for a recovery that must launch a replacement Runner
+ * because the process its reattach claim named proved gone. The same configuration fence runs again under
+ * the final issue/run ownership locks, and the handed-off claim and recovery owner must still hold. */
+export type AdmitReplacementRunnerLaunchInput = {
+  runId: string;
+  companyId: string;
+  expectedStatus: "queued" | "running";
+  recoveryLeaseOwner?: string;
+  enforceContinuationOwnership?: boolean;
+  configurationFence: NonNullable<DispatchResolvedInteractionInput<unknown>["configurationFence"]>;
+};
+
+export type AdmitReplacementRunnerLaunchOutcome = { admitted: true } | { admitted: false; reason: string };
+
 export type DispatchResolvedInteractionOutcome<T> =
   | { dispatched: true; resultPromise: Promise<T> }
   | { dispatched: false; admissionBlockReason: string }
@@ -67,4 +82,5 @@ export interface RunDispatchWriter {
   dispatchResolvedInteractionIfCurrent<T>(
     input: DispatchResolvedInteractionInput<T>,
   ): Promise<DispatchResolvedInteractionOutcome<T>>;
+  admitReplacementRunnerLaunch?(input: AdmitReplacementRunnerLaunchInput): Promise<AdmitReplacementRunnerLaunchOutcome>;
 }

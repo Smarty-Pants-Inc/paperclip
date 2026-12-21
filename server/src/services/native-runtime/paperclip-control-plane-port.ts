@@ -9,6 +9,7 @@ import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEv
 import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { createKeyedTrailingThrottle, isToolCompletedEvent } from "./steering-retry-trigger.js";
 import {
   heartbeatRunEvents,
   heartbeatRuns,
@@ -31,6 +32,7 @@ import type {
   ReplayControlPlaneEventsInput,
 } from "../../vendor/paperclip-runner/index.js";
 import {
+  nativeRunnerCheckpointError,
   normalizePrpResultSignals,
   validatePrpEvent,
   validatePrpStructuredRunResult,
@@ -112,6 +114,44 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * A model-made question id is model output, not protocol vocabulary. Its `id` key would otherwise be left
+ * as a typed protocol field by the output redactor, so mask the registered secret values inside it at the
+ * checkpoint copy only; the live request and provider session keep the provider-restored id.
+ */
+function maskQuestionIds(container: unknown, mask: (value: string) => string): unknown {
+  if (!container || typeof container !== "object" || Array.isArray(container)) return container;
+  const questions = (container as Record<string, unknown>).questions;
+  if (!Array.isArray(questions)) return container;
+  let changed = false;
+  const masked = questions.map((question) => {
+    if (!question || typeof question !== "object" || Array.isArray(question)) return question;
+    const entry = question as Record<string, unknown>;
+    if (typeof entry.id !== "string") return question;
+    const id = mask(entry.id);
+    if (id === entry.id) return question;
+    changed = true;
+    return { ...entry, id };
+  });
+  return changed ? { ...(container as Record<string, unknown>), questions: masked } : container;
+}
+
+function maskCheckpointQuestionIds(snapshot: PersistedNativeSession, mask: (value: string) => string): PersistedNativeSession {
+  const pending = snapshot.pendingRuntimeRequests;
+  if (!Array.isArray(pending) || pending.length === 0) return snapshot;
+  let changed = false;
+  const maskedPending = pending.map((request) => {
+    if (!request || typeof request !== "object" || Array.isArray(request)) return request;
+    const entry = request as unknown as Record<string, unknown>;
+    const input = maskQuestionIds(entry.input, mask);
+    const details = maskQuestionIds(entry.details, mask);
+    if (input === entry.input && details === entry.details) return request;
+    changed = true;
+    return { ...entry, input, details } as unknown as typeof request;
+  });
+  return changed ? { ...snapshot, pendingRuntimeRequests: maskedPending } : snapshot;
+}
+
 const reasoningEffortLabels: ReadonlySet<unknown> = new Set(REASONING_EFFORT_LABELS);
 
 /**
@@ -148,8 +188,26 @@ function assertTerminal(value: unknown): asserts value is PrpTerminalState {
   }
 }
 
+const STEERING_RETRY_WINDOW_MS = 2_000;
+const steeringRetries = new WeakMap<Db, ReturnType<typeof createKeyedTrailingThrottle>>();
+/** One throttled retry per issue (at most one per STEERING_RETRY_WINDOW_MS, the last call always runs). */
+export function retryQueuedSteeringAtToolBoundary(db: Db, binding: { companyId: string; issueId: string; agentId: string }) {
+  let retry = steeringRetries.get(db);
+  if (!retry) {
+    retry = createKeyedTrailingThrottle(STEERING_RETRY_WINDOW_MS, key => {
+      const [companyId, issueId, agentId] = key.split("|") as [string, string, string];
+      void import("../../modules/wake-queue/index.js").then(({ reconsiderQueuedCommentSteering }) =>
+        reconsiderQueuedCommentSteering(db, { companyId, issueId, agentId })).catch(() => {});
+    });
+    steeringRetries.set(db, retry);
+  }
+  retry(`${binding.companyId}|${binding.issueId}|${binding.agentId}`);
+}
+
 /** The coordinator no longer names this checkpoint owner's boot and generation. */
 class CheckpointOwnerTakenError extends Error {
+  // The same code as upstream's nativeRunnerCheckpointError, so its ownership-loss checks read it.
+  readonly code = "native_runner_checkpoint_owner_lost" as const;
   constructor() { super("native_runner_checkpoint_owner_lost"); }
 }
 
@@ -370,7 +428,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
     this.#assertActive(options);
     if (this.#streamingEventsPending > 0) await this.#flushStreamingEvents();
     if (this.#deferredEventObservers.size > 0 || this.#deferredObserverFailure) await this.#settleDeferredObservers(options);
-    snapshot = redactRunnerApiPayloads(this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot)));
+    snapshot = this.#identityRedactor.redact(snapshot, undefined, protectedCheckpointExemptions(snapshot));
+    snapshot = maskCheckpointQuestionIds(snapshot, (value) => this.#identityRedactor.redact(value));
+    snapshot = redactRunnerApiPayloads(snapshot);
     const identity = snapshot.identity;
     if (
       identity.companyId !== this.#binding.companyId
@@ -461,6 +521,13 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       const profile: Record<string, unknown> = {
           ...record(run.runnerProfileJson),
           sessionCheckpoint: structuredClone(snapshot) as unknown as Record<string, unknown>,
+          // The ACP driver publishes its identity only after verifying the session's
+          // effective model. This is a selection, not a response-origin Pi report.
+          ...(run.runnerProfileJson?.quotaAttribution && snapshot.providerIdentity?.kind === "acpx"
+            && snapshot.providerIdentity.effectiveModel ? { quotaAttribution: {
+              ...record(run.runnerProfileJson.quotaAttribution),
+              model: { name: snapshot.providerIdentity.effectiveModel, source: "selected (ACP, verified)" },
+            } } : {}),
           ...(recovery ? { nativeControllerRecovery: createNativeControllerRecovery(snapshot, recovery.compatibility,
             header ? { runId: this.#binding.runId, runnerInstanceId: header.runnerInstanceId,
               normalizedSessionId: header.normalizedSessionId } : null) } : {}),
@@ -796,6 +863,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
           reconsiderQueuedCommentSteering(this.#db, { companyId: this.#binding.companyId,
             issueId: this.#binding.issueId, agentId: this.#binding.agentId }),
         ).catch(() => {});
+      } else if (isToolCompletedEvent(event)) {
+        // A tool boundary of the live turn: retry a steer that had no active turn when its message was saved.
+        retryQueuedSteeringAtToolBoundary(this.#db, this.#binding);
       }
       const diagnosticCodes = extractRunPlatformDiagnosticsFromEvent(
         persisted.row.eventType,

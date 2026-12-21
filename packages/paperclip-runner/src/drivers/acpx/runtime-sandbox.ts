@@ -34,6 +34,7 @@ import {
 
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
 import { ANTIGRAVITY_CLI_TOKEN_DIR } from "./antigravity-auth.js";
+import { AGY_OS_HOME, AGY_OS_USER, agyAccountHome } from "./agy-sign-in.js";
 import { antigravityUsePaidCredits } from "./antigravity-swarm-route.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { CLAUDE_SELF_SCHEDULING_TOOLS, claudePaperclipPermissionRules } from "./permission-policy.js";
@@ -354,6 +355,8 @@ export async function prepareAcpxRuntimeSandbox(input: {
   if (input.agent === "pi" && (input.providerPolicy === undefined || typeof input.providerPolicy.readOnly !== "boolean")) {
     throw new Error("Pi admission requires an explicit task execution policy");
   }
+  const agyUser = input.agent === "antigravity" ? input.environment?.[AGY_OS_USER] : undefined;
+  const agyHome = agyUser ? agyAccountHome(agyUser, input.environment?.[AGY_OS_HOME]) : undefined;
   const policy = await validateProviderPolicy(input.providerPolicy, input.agent);
   const expectedRoot = input.binding.runtimeRoot;
   if (resolve(expectedRoot) !== expectedRoot) {
@@ -408,27 +411,29 @@ export async function prepareAcpxRuntimeSandbox(input: {
   }
   const preparedHome = preparedHarnessHome(input.environment, input.agent);
   const preparedIdentity = preparedHome ? preconfiguredIdentityEnvironment(input.environment) : undefined;
-  const homeDirectory = preparedHome ? preconfiguredHomeEnvironment(input.environment).HOME
-    : await ensurePrivateDirectory(join(root, "home"), root);
-  const configDirectory = await ensurePrivateDirectory(
-    join(root, "config"),
-    root,
-  );
-  const dataDirectory = await ensurePrivateDirectory(join(stateRoot, "data"), stateRoot);
-  const cacheDirectory = await ensurePrivateDirectory(
-    join(root, "cache"),
-    root,
-  );
-  const agentHomeDirectory = preparedHome ?? await ensurePrivateDirectory(
-    join(stateRoot, `${input.agent}-home`),
-    stateRoot,
-  );
-  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   const workspaceRecordPath = join(root, "workspace");
-  await writePrivateFile(
-    workspaceRecordPath,
-    `${input.binding.workspacePath}\n`,
-  );
+  // Wait for every sibling directory/file operation to settle before throwing
+  // so no background mkdir or writePrivateFile outlives a failed sandbox open.
+  const sandboxResults = await Promise.allSettled([
+    preparedHome
+      ? Promise.resolve(preconfiguredHomeEnvironment(input.environment).HOME)
+      : ensurePrivateDirectory(join(root, "home"), root),
+    ensurePrivateDirectory(join(root, "config"), root),
+    ensurePrivateDirectory(join(stateRoot, "data"), stateRoot),
+    ensurePrivateDirectory(join(root, "cache"), root),
+    preparedHome
+      ? Promise.resolve(preparedHome)
+      : ensurePrivateDirectory(join(stateRoot, `${input.agent}-home`), stateRoot),
+    writePrivateFile(workspaceRecordPath, `${input.binding.workspacePath}\n`),
+  ]);
+  const failedSandboxOp = sandboxResults.find((result): result is PromiseRejectedResult => result.status === "rejected");
+  if (failedSandboxOp !== undefined) throw failedSandboxOp.reason;
+  const homeDirectory = (sandboxResults[0] as PromiseFulfilledResult<string>).value;
+  const configDirectory = (sandboxResults[1] as PromiseFulfilledResult<string>).value;
+  const dataDirectory = (sandboxResults[2] as PromiseFulfilledResult<string>).value;
+  const cacheDirectory = (sandboxResults[3] as PromiseFulfilledResult<string>).value;
+  const agentHomeDirectory = (sandboxResults[4] as PromiseFulfilledResult<string>).value;
+  const protectedPaths = Object.freeze([...new Set([...runtimeProtectedPaths, ...(preparedHome ? [preparedHome] : []), ...policy.protectedPaths])]);
   if (input.agent === "kimi") {
     await writePrivateFile(join(agentHomeDirectory, "config.toml"), kimiManagedConfiguration(input.binding.requestedModel));
   }
@@ -454,7 +459,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
         },
       })}\n`,
     );
-  } : input.agent === "antigravity" ? async () => {
+  } : input.agent === "antigravity" && !agyHome ? async () => {
     await writeAntigravityOwnedConfiguration(agentHomeDirectory, input.environment);
   } : undefined;
   if (input.agent === "grok") {
@@ -470,7 +475,7 @@ export async function prepareAcpxRuntimeSandbox(input: {
       "[managed_mcps]", "enabled = false", "gateway_tools_enabled = false",
       "[toolset.bash]", "login_shell_capture = false",
       "[shell_environment_policy]", 'exclude = ["XAI_API_KEY"]',
-      "[subagents]", "enabled = false",
+      "[subagents]", "enabled = true",
       "[workflows]", "enabled = false",
       "[goal]", "enabled = false", "",
     ].join("\n"));
@@ -542,18 +547,17 @@ export async function prepareAcpxRuntimeSandbox(input: {
   };
   Object.assign(launchEnvironment, {
     ...(preparedIdentity ?? {}),
-    HOME: homeDirectory,
-    XDG_CONFIG_HOME: configDirectory,
-    XDG_DATA_HOME: dataDirectory,
-    XDG_CACHE_HOME: cacheDirectory,
+    HOME: agyHome ?? homeDirectory,
+    XDG_CONFIG_HOME: agyHome ? join(agyHome, ".config") : configDirectory,
+    XDG_DATA_HOME: agyHome ? join(agyHome, ".local/share") : dataDirectory,
+    XDG_CACHE_HOME: agyHome ? join(agyHome, ".cache") : cacheDirectory,
     PAPERCLIP_ACPX_PROFILE: input.agent,
     PAPERCLIP_ACPX_ISOLATED_CONTEXT: "1",
     ...(input.agent === "kimi" ? { KIMI_CODE_HOME: agentHomeDirectory, PAPERCLIP_KIMI_INSTRUCTIONS: kimiInstructionBinding(policy.systemInstructions).payload } : {}),
     ...(input.agent === "antigravity" ? {
-      GEMINI_HOME: agentHomeDirectory,
-      AGY_ACP_FORCE_FILE_STORAGE: "1",
-      AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
-      AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      GEMINI_HOME: agyHome ?? agentHomeDirectory,
+      ...(agyHome ? {} : { AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1" }),
+      AGY_CLI_DISABLE_AUTO_UPDATE: "true",
     } : {}),
     ...(input.agent === "grok" ? { GROK_HOME: agentHomeDirectory, NO_BROWSER: "1", GROK_DISABLE_AUTOUPDATER: "1" } : {}),
     ...(input.agent === "pi"
@@ -603,6 +607,9 @@ export async function prepareAcpxRuntimeSandbox(input: {
         }
       : {}),
   });
+  delete launchEnvironment[AGY_OS_USER];
+  delete launchEnvironment[AGY_OS_HOME];
+  delete launchEnvironment.PAPERCLIP_ACPX_ANTIGRAVITY_CLI_PATH;
   validateEnvironmentSize(launchEnvironment);
   const persistedEnvironment = Object.fromEntries(
     Object.entries(launchEnvironment).filter(

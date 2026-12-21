@@ -25,8 +25,12 @@ import {
 import {
   createToolGatewayService,
   invalidateToolDiscoveryScope,
+  shortStableId,
   withToolDiscoveryScope,
 } from "../services/tool-gateway.js";
+import { createAssignedMcpTools, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "../services/assigned-mcp-invalidation-guard.js";
+import { revokeHeartbeatRunGatewayTokens } from "../services/heartbeat/run-preparation.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { githubBotToolsForSession, syncGitHubBotTools } from "../services/chat-github-tools.js";
 import {
@@ -35,6 +39,9 @@ import {
   syncSpekoVoiceTools,
 } from "../services/voice/speko-agent-tools.js";
 import { slackToolsForSession } from "../services/connectors/slack-catalog.js";
+import * as policyModule from "../services/tool-access-policy.js";
+import { createToolDiscoveryScheduler, toolDiscoveryScheduler } from "../services/tool-discovery-scheduler.js";
+import { captureClientQueries, captureTransactionQueries } from "./helpers/query-plan.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -325,6 +332,19 @@ async function createMcpConnectionWithTools(
       expect(allGh.length).toBeGreaterThan(0);
       expect(allSpeko.map((t) => t.upstreamToolName)).toEqual(["call_my_phone"]);
 
+      const gateway = createToolGatewayService(db, { toolActionSigningSecret: "scope-test" });
+      const sessionToken = (await gateway.createSession(session)).token;
+      const search = (query: string) => gateway.searchRunTools({ ...session, sessionToken, query, limit: 20 });
+      const companion = allGh.find(t => t.upstreamToolName === "publish_artifact")!;
+      await db.delete(toolCatalogEntries).where(eq(toolCatalogEntries.id, companion.catalogEntryId!));
+      expect((await search("publish_artifact")).tools.map(t => t.name)).toEqual([companion.name]);
+      const github = await search("GitHub");
+      expect(github.tools.map(tool => tool.name).sort()).toEqual(allGh.map(tool => tool.name).sort());
+      const voice = await search("Speko");
+      expect(voice.tools.map(tool => tool.name)).toEqual(allSpeko.map(tool => tool.name));
+      await expect(gateway.readRunToolSchema({ ...session, sessionToken, ref: voice.tools[0]!.ref, schemaOffset: 0 }))
+        .resolves.toMatchObject({ name: allSpeko[0]!.name });
+
       // Filtered to only the MCP connection: neither GitHub nor Speko returns tools.
       const onlyMcp = new Set([mcp.connection.id]);
       const selectSpy = vi.spyOn(db, "select");
@@ -354,7 +374,7 @@ async function createMcpConnectionWithTools(
       }
 
       // Filtered to matching connection IDs: returns identical descriptors to unfiltered.
-      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(allGh);
+      expect(await githubBotToolsForSession(db, session, new Set([ghConn.id]))).toEqual(await githubBotToolsForSession(db, session));
       expect(await spekoToolsForSession(db, session, new Set([spekoConn.id]))).toEqual(allSpeko);
     } finally {
       unregisterVoice();
@@ -379,28 +399,65 @@ async function createMcpConnectionWithTools(
     const binding = { companyId: f.company.id, agentId: f.agent.id, runId: f.run.id };
     const session = await gateway.createSession(binding);
 
+    // Only overlapping work may share reads. Align the two full listings and
+    // all three policy holders, not the arrival times of unrelated SQL calls.
+    function rendezvous(participants: number) {
+      const ready = Promise.withResolvers<void>();
+      return () => {
+        if (--participants === 0) ready.resolve();
+        return ready.promise;
+      };
+    }
+    const guidancePrefix = shortStableId(connections[0]!.connection.id);
     const measureThreePhases = async (scoped: boolean) => {
+      const listings = rendezvous(2);
+      const policies = rendezvous(3);
+      const scheduler = createToolDiscoveryScheduler(2);
+      const admission = vi.spyOn(toolDiscoveryScheduler, "run").mockImplementation(async (work, ...args) => {
+        await listings();
+        return scheduler.run(work, ...args);
+      });
+      const createPolicy = policyModule.toolAccessPolicyService;
+      const policy = vi.spyOn(policyModule, "toolAccessPolicyService").mockImplementation((...args) => {
+        const service = createPolicy(...args);
+        return { ...service, async prefetchForListing(input, cache) {
+          await policies();
+          return service.prefetchForListing(input, cache);
+        } };
+      });
       const selectSpy = vi.spyOn(db, "select");
       const executeSpy = vi.spyOn(db, "execute");
       const txSpy = vi.spyOn(db, "transaction");
-      const runPhases = async () => {
-        // Concurrent startup phases within the same run scope coalesce onto
-        // single-flight DB reads and policy decisions, then evict on settle.
-        const [tools1, instructions, tools2] = await Promise.all([
-          gateway.listToolsForSession(session.token),
-          gateway.resolveConnectionInstructionsForRun(binding),
-          gateway.listToolsForSession(session.token),
-        ]);
-        return { tools1, instructions, tools2 };
-      };
       const started = performance.now();
       try {
-        const result = scoped
-          ? await withToolDiscoveryScope(db, binding, runPhases)
-          : await runPhases();
+        const catalog = await captureTransactionQueries(db, measuredDb => captureClientQueries(measuredDb, () => {
+          const reader = createToolGatewayService(measuredDb);
+          const runPhases = async () => {
+            const [tools1, instructions, tools2] = await Promise.all([
+              reader.listToolsForSession(session.token),
+              reader.resolveConnectionInstructionsForRun(binding),
+              reader.listToolsForSession(session.token),
+            ]);
+            return { tools1, instructions, tools2 };
+          };
+          return scoped ? withToolDiscoveryScope(measuredDb, binding, runPhases) : runPhases();
+        }));
         const elapsedMs = performance.now() - started;
         return {
-          result,
+          result: catalog.result.result,
+          catalogKeys: catalog.queries.filter(q => q.query.includes('from "tool_catalog_entries"'))
+            .map(q => {
+              // A scoped catalog read can bind a prefix array or inclusive UUID bounds.
+              const prefixes = [...q.query.matchAll(/"tool_connections"\."id" >= \$(\d+) and "tool_connections"\."id" <= \$(\d+)/g)]
+                .map(([, lo, hi]) => {
+                  const low = q.params[Number(lo) - 1];
+                  const prefix = typeof low === "string" && /^([0-9a-f]{8})-0000-0000-0000-000000000000$/.exec(low)?.[1];
+                  return prefix && q.params[Number(hi) - 1] === `${prefix}-ffff-ffff-ffff-ffffffffffff` ? prefix : "invalid range";
+                });
+              return prefixes.length ? prefixes : q.params.find(Array.isArray) ?? "*";
+            }).sort(),
+          policyKeys: catalog.result.queries.filter(q => q.query.includes('from "tool_policies"'))
+            .map(q => q.params[0]),
           elapsedMs,
           selectCalls: selectSpy.mock.calls.length,
           executeCalls: executeSpy.mock.calls.length,
@@ -411,6 +468,8 @@ async function createMcpConnectionWithTools(
         selectSpy.mockRestore();
         executeSpy.mockRestore();
         txSpy.mockRestore();
+        policy.mockRestore();
+        admission.mockRestore();
       }
     };
 
@@ -423,6 +482,12 @@ async function createMcpConnectionWithTools(
     expect(scoped.result.tools2.map((t) => t.name)).toEqual(baseline.result.tools2.map((t) => t.name));
     expect(scoped.result.instructions).toEqual(baseline.result.instructions);
     expect(scoped.result.instructions?.text).toContain(standingInstructionText);
+
+    // Instructions include unhealthy candidates and must use their own catalog key.
+    expect(baseline.catalogKeys).toEqual(["*", "*", [guidancePrefix]]);
+    expect(scoped.catalogKeys).toEqual(["*", [guidancePrefix]]);
+    expect(baseline.policyKeys).toEqual([binding.companyId, binding.companyId, binding.companyId]);
+    expect(scoped.policyKeys).toEqual([binding.companyId]);
 
     // Substantial DB query and transaction reduction via single-flight coalescing.
     expect(baseline.txCalls).toBeGreaterThanOrEqual(3);
@@ -579,6 +644,7 @@ async function createMcpConnectionWithTools(
     expect(profile).toBeDefined();
 
     const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
     const named = await gateway.createNamedGateway({
       companyId: f.company.id,
       body: {
@@ -664,5 +730,310 @@ async function createMcpConnectionWithTools(
         expectedAssignmentDigest: digest,
       }),
     ).rejects.toMatchObject({ status: expect.any(Number) });
+  });
+
+  it("skips full 120-tool discovery across fresh runs with rotated tokens via digest-indexed assigned-MCP catalog cache", async () => {
+    const f = await createCompanyAgentRun(db, "AssignedMcpDigestCache");
+    const connections = [];
+    for (let i = 0; i < 6; i += 1) {
+      connections.push(
+        await createMcpConnectionWithTools(db, {
+          companyId: f.company.id,
+          agentId: f.agent.id,
+          index: i,
+          toolCount: 20,
+        }),
+      );
+    }
+    const [profile] = await db
+      .select()
+      .from(toolProfiles)
+      .where(eq(toolProfiles.profileKey, `app:${connections[0]!.connection.id}`));
+    expect(profile).toBeDefined();
+    const digest = "b".repeat(64);
+    await db
+      .update(toolProfiles)
+      .set({
+        metadata: {
+          source: "paperclip_runner",
+          agentId: f.agent.id,
+          assignmentDigest: digest,
+        },
+      })
+      .where(eq(toolProfiles.id, profile!.id));
+
+    const gateway = createToolGatewayService(db);
+    registerAssignedMcpGateway(db, gateway);
+    const named = await gateway.createNamedGateway({
+      companyId: f.company.id,
+      body: {
+        name: "Digest Cache Gateway",
+        profileId: profile!.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+      },
+    });
+    await db
+      .update(toolMcpGateways)
+      .set({ metadata: { agentId: f.agent.id, nativeRuntimeAssignmentDigest: digest } })
+      .where(eq(toolMcpGateways.id, named.id));
+
+    const [run2] = await db
+      .insert(heartbeatRuns)
+      .values({
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        invocationSource: "assignment",
+        status: "running",
+        responsibleUserId: f.userId,
+        contextSnapshot: { issueId: f.issue.id },
+      })
+      .returning();
+
+    const tok1 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 1 Token",
+        subjectType: "heartbeat_run",
+        subjectId: f.run.id,
+        clientLabel: "Run 1",
+        ownerNote: "",
+      },
+    });
+    const tok2 = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Run 2 Token",
+        subjectType: "heartbeat_run",
+        subjectId: run2!.id,
+        clientLabel: "Run 2",
+        ownerNote: "",
+      },
+    });
+
+    const coldStart = performance.now();
+    const first = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok1.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    const coldMs = performance.now() - coldStart;
+    expect(first.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
+    const firstDefs = first.definitions();
+    expect(firstDefs.length).toBeGreaterThan(0);
+    first.close();
+
+    // Run real run-end cleanup revoking Run 1's ephemeral heartbeat-run gateway token.
+    // Ephemeral heartbeat-run token cleanup must NOT evict the catalog cache for Run 2,
+    // while revoked tok1 still fails closed 401.
+    await revokeHeartbeatRunGatewayTokens({
+      db,
+      companyId: f.company.id,
+      runId: f.run.id,
+    });
+
+    // Background connection health telemetry (unchanged healthStatus omitted) and guarded
+    // OAuth refresh / lease writes must NOT evict the warm digest catalog cache across runs.
+    const now = new Date();
+    await db
+      .update(toolConnections)
+      .set({
+        healthMessage: null,
+        healthCheckedAt: now,
+        lastHealthAt: now,
+        lastError: null,
+        updatedAt: now,
+      })
+      .where(eq(toolConnections.companyId, f.company.id));
+
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(toolConnections)
+        .set({
+          config: { refreshed: true },
+          transportConfig: { refreshed: true },
+          updatedAt: now,
+        })
+        .where(eq(toolConnections.companyId, f.company.id));
+      await db
+        .update(connectionGrants)
+        .set({
+          providerTenant: { oauth: { refreshedAt: now.toISOString() } },
+          status: "active",
+          updatedAt: now,
+        })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+
+    // Expired-token garbage collection (`cleanupExpiredSessions`) deleting already-expired
+    // gateway tokens must NOT wipe the warm digest catalog cache across runs.
+    const expiredTok = await gateway.createNamedGatewayToken({
+      companyId: f.company.id,
+      gatewayId: named.id,
+      body: {
+        name: "Expired Token",
+        subjectType: "heartbeat_run",
+        subjectId: randomUUID(),
+        clientLabel: "Expired",
+        ownerNote: "",
+        expiresAt: new Date(Date.now() - 60_000),
+      },
+    });
+    expect(expiredTok.id).toBeTruthy();
+    await gateway.cleanupExpiredSessions({ now: new Date() });
+
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok1.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
+
+    // Fresh runner (after first.close() + Run 1 token revocation) with rotated tok2 hits the digest-indexed cache.
+    const warmStart = performance.now();
+    const second = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    const warmMs = performance.now() - warmStart;
+    expect(second.cacheMeta).toEqual({ cacheHit: true });
+    expect(second.definitions().length).toBe(firstDefs.length);
+    second.close();
+
+    // Different issueId with same company + gateway + digest must NOT reuse f.issue.id's catalog.
+    const otherIssue = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: randomUUID(),
+      expectedAssignmentDigest: digest,
+    });
+    expect(otherIssue.cacheMeta).toMatchObject({ cacheHit: false, missReason: "no_digest_entry" });
+    otherIssue.close();
+
+    // Fail-closed: changing healthStatus (e.g. ok -> missing_secret or back) MUST invalidate
+    // because connectedMcpConnectionFilter excludes unhealthy shared connections.
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "missing_secret", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthDrop = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthDrop.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
+    afterHealthDrop.close();
+    await db
+      .update(toolConnections)
+      .set({ healthStatus: "ok", updatedAt: new Date() })
+      .where(eq(toolConnections.companyId, f.company.id));
+    const afterHealthRecover = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterHealthRecover.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:tool_connections",
+    });
+    afterHealthRecover.close();
+
+    // Fail-closed: setting revokedAt != null inside the guard MUST still invalidate.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "active", revokedAt: new Date(), updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterGuardedRevokedAt = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterGuardedRevokedAt.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
+    afterGuardedRevokedAt.close();
+
+    // Fail-closed: a grant transitioning to needs_reauthorization MUST invalidate the
+    // digest cache even if called inside the background-refresh guard.
+    await withIgnoredAssignedMcpBackgroundRefreshInvalidation(async () => {
+      await db
+        .update(connectionGrants)
+        .set({ status: "needs_reauthorization", updatedAt: new Date() })
+        .where(eq(connectionGrants.companyId, f.company.id));
+    });
+    const afterReauthRequired = await createAssignedMcpTools({
+      gateway,
+      gatewayPublicId: named.gatewayPublicId,
+      bearerToken: tok2.token,
+      companyId: f.company.id,
+      agentId: f.agent.id,
+      issueId: f.issue.id,
+      expectedAssignmentDigest: digest,
+    });
+    expect(afterReauthRequired.cacheMeta).toMatchObject({
+      cacheHit: false,
+      missReason: "no_digest_entry",
+      lastInvalidatedBy: "local:update:connection_grants",
+    });
+    afterReauthRequired.close();
+
+    console.log(`[assigned-mcp-digest-cache-bench] cold=${coldMs.toFixed(1)}ms -> warm=${warmMs.toFixed(1)}ms`);
+
+    // Revoking tok2 fails closed even when the catalog is warm in cache.
+    await db
+      .update(toolMcpGatewayTokens)
+      .set({ revokedAt: new Date() })
+      .where(eq(toolMcpGatewayTokens.id, tok2.id));
+    await expect(
+      createAssignedMcpTools({
+        gateway,
+        gatewayPublicId: named.gatewayPublicId,
+        bearerToken: tok2.token,
+        companyId: f.company.id,
+        agentId: f.agent.id,
+        issueId: f.issue.id,
+        expectedAssignmentDigest: digest,
+      }),
+    ).rejects.toMatchObject({ status: 401 });
   });
 });

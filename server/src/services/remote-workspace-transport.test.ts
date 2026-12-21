@@ -790,9 +790,20 @@ require('node:module').syncBuiltinESMExports();`);
       const used = async () => {
         let total = 0;
         const walk = async (directory: string): Promise<void> => {
-          for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+          const entries = await fs.readdir(directory, { withFileTypes: true });
+          for (const entry of entries) {
             if (entry.isDirectory()) await walk(path.join(directory, entry.name));
-            else if (entry.isFile()) total += (await fs.lstat(path.join(directory, entry.name))).size;
+            else if (entry.isFile()) {
+              // The helper install runs beside the upload. If it renamed its temporary file
+              // after readdir, count the published helper once instead of losing its bytes.
+              const file = await fs.lstat(path.join(directory, entry.name)).catch((error: NodeJS.ErrnoException) => {
+                if (error.code !== "ENOENT" || path.dirname(directory) !== path.join(disk, ".paperclip-runtime", "workspace-snapshots")
+                  || !/^archive\.cjs\.[a-f0-9-]{36}\.tmp$/.test(entry.name)) throw error;
+                if (entries.some(item => item.isFile() && item.name === "archive.cjs")) return null;
+                return fs.lstat(path.join(directory, "archive.cjs"));
+              });
+              total += file?.size ?? 0;
+            }
           }
         };
         await walk(disk);
@@ -1547,8 +1558,8 @@ return result};`);
         return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
           timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
       }
-      // Call 2 is the initial read-only inspect; call 3 is the post-transfer verify inspect.
-      if (call === 3) {
+      // Call 2 is the initial read-only inspect; calls >= 3 are the post-transfer verify inspect attempts.
+      if (call >= 3) {
         return { exitCode: null as unknown as number, stdout: "", stderr: "",
           timedOut: true, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
       }
@@ -1572,8 +1583,8 @@ return result};`);
           return { exitCode: 1, stdout: "", stderr: REMOTE_WORKSPACE_SANDBOX_DISK_FULL,
             timedOut: false, signal: null, pid: process.pid, startedAt: new Date().toISOString() };
         }
-        // Call 3 is the post-transfer verify inspect failing with a rejected provider timeout.
-        if (call === 3) {
+        // Calls >= 3 are the post-transfer verify inspect attempts failing with a rejected provider timeout.
+        if (call >= 3) {
           throw Object.assign(new Error("Daytona connection timed out"), { code: "ETIMEDOUT" });
         }
         return realExecute(input);

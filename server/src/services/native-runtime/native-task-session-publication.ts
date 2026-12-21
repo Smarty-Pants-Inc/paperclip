@@ -5,12 +5,16 @@ import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { nativeCheckpointRunFailed } from "./native-accepted-outcome.js";
+import { sharedAudienceSessionParams, type SharedAudienceCarry } from "../managed-ai-session-personal-use.js";
 
 /** Prepared once by heartbeat; never copied into recovery metadata or receipts. */
 export interface NativeTaskSessionPublicationContext {
   taskKey: string;
   adapterType: string;
   sessionParamsJson: Record<string, unknown> | null;
+  /** An organization AI grant's conversation: the publication writes this run's audience record with the row. */
+  sharedAudience?: SharedAudienceCarry;
 }
 
 export const NATIVE_TASK_SESSION_PUBLICATION_KEY = "nativeTaskSessionPublication";
@@ -58,9 +62,15 @@ export function nativeTaskSessionPublicationHandled(profile: unknown, binding: {
     && receipt.adapterType === binding.adapterType && ["published", "suppressed_reset", "suppressed_newer", "suppressed_authority", "missing_stub"].includes(receipt.outcome);
 }
 
+/**
+ * An accepted failed result keeps its session as completeRun saves it. The status decision may schedule the task's
+ * retry from the same commit, and completeRun can run long after it (a remote sandbox's teardown comes first): publish
+ * the pointer here, before any retry can select a session.
+ */
 export function eligibleNativeTaskSessionPublication(snapshot: PersistedNativeSession): boolean {
+  if (snapshot.activeTurnId != null || snapshot.pendingRuntimeRequests?.length) return false;
   return snapshot.goal == null && snapshot.semanticResult != null && snapshot.terminal?.runTerminalState === "succeeded"
-    && snapshot.activeTurnId == null && !(snapshot.pendingRuntimeRequests?.length);
+    || snapshot.goal == null && snapshot.semanticResult != null && nativeCheckpointRunFailed(snapshot.terminal);
 }
 
 export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSelect,
@@ -146,7 +156,8 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
   if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
     issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
   await tx.update(agentTaskSessions).set({
-    sessionParamsJson: { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
+    sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
+      context.sharedAudience, { companyId: binding.companyId, runId: binding.runId }),
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,
     lastError: null, updatedAt: new Date(),
   }).where(eq(agentTaskSessions.id, session.id));

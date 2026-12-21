@@ -1,4 +1,5 @@
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
+import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -7,6 +8,7 @@ import {
   activityLog,
   chatPublications,
   heartbeatRuns,
+  heartbeatRunEvents,
   issueComments,
   issueQuestionResponseDeliveries,
   issues,
@@ -18,12 +20,14 @@ import type {
 } from "@paperclipai/shared";
 import type { PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isUniqueViolation } from "../db-errors.js";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { logger } from "../middleware/logger.js";
-import { logActivity } from "./activity-log.js";
+import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import type { heartbeatService } from "./heartbeat.js";
 import { nativeSha256 } from "./native-runtime/canonical.js";
 import { crossProcessWorkEnabled } from "./cross-process-work.js";
+import { heldInputCarriedByAnswer, ownCardTookUpSteer, settleHeldOnAnswer } from "./steered-wake-release.js";
 import { DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import type { createDeliveryWorkCoordinator } from "./delivery-work-coordinator.js";
 
@@ -432,6 +436,91 @@ function actorForInteraction(interaction: QuestionInteractionRow) {
   return { actorType: "system" as const, actorId: "question-response-outbox" };
 }
 
+/**
+ * Ours: an answer that went to the agent by a wake is read and masked again by the run that wake starts, in its preparation
+ * (the task's continuation and the wake payload) or at its runtime selection. When that run refuses it (a question or
+ * choice id that holds a registered value, or values that cannot be read), the answer was never sent. Every answer that
+ * run carried is then failed, bounded as a failed native delivery is, and the person is told once that it was not sent:
+ * - a wake-fallback delivery that names the run;
+ * - one whose wake was deferred while a turn held the task, so it named no run, and whose wake the run took when it was
+ *   promoted (that wake's idempotency key is the interaction's, question-response:ID). It is bound to the run here;
+ * - one coalesced into the run, while it was queued.
+ * Returns how many it failed.
+ */
+/**
+ * The answer's committed wake wins over a stale coalescing target. Admission can start preparation before
+ * wakeup returns to the claimant: only that exact wake can identify a still-delivering fallback.
+ */
+function carriedByRunCondition(runId: string) {
+  const d = issueQuestionResponseDeliveries, w = agentWakeupRequests;
+  const answerWake = sql`${w.companyId} = ${d.companyId} and ${w.idempotencyKey} = 'question-response:' || ${d.interactionId}::text`;
+  const boundHere = sql`exists (select 1 from ${w} where ${answerWake} and ${w.runId} = ${runId})`;
+  const target = or(boundHere, and(eq(d.targetRunId, runId),
+    sql`not exists (select 1 from ${w} where ${answerWake} and ${w.runId} is not null and ${w.runId} <> ${runId})`));
+  return and(or(
+    and(eq(d.status, "delivering"), isNull(d.deliveryMode), boundHere),
+    and(eq(d.status, "fallback_queued"), eq(d.deliveryMode, "wake_fallback"), target),
+    and(eq(d.status, "delivered"), eq(d.deliveryMode, "coalesced"), target)),
+    // Reattachment rebuilds today's continuation but reuses the original native input. A later
+    // refusal cannot undo an admitted answer or assert non-delivery after a provider turn began.
+    sql`exists (select 1 from ${heartbeatRuns} r where r.id = ${runId} and r.company_id = ${d.companyId}
+      and not coalesce(r.runner_profile_json #> '{nativeOpeningHumanResponses,bootstrap}' ? ${d.interactionId}::text, false)
+      and not coalesce(r.runner_profile_json #> '{nativeOpeningHumanResponses,resume}' ? ${d.interactionId}::text, false)
+      and not coalesce(r.runner_profile_json #> '{nativeExecutionInput,interactionResponses}'
+        @> jsonb_build_array(jsonb_build_object('interactionId', ${d.interactionId}::text)), false)
+      and not exists (select 1 from ${heartbeatRunEvents} e where e.company_id = r.company_id and e.run_id = r.id
+        and e.agent_id = r.agent_id and e.source_event_id is not null
+        and e.event_type in ('turn.submitted', 'turn.started', 'turn.accepted', 'turn.completed')))`);
+}
+
+/** The cards whose answers a run carries (carriedByRunCondition). */
+export async function carriedAnswerInteractionIds(db: Db, input: { companyId: string; runId: string }) {
+  const d = issueQuestionResponseDeliveries;
+  const rows = await db.selectDistinct({ interactionId: d.interactionId }).from(d)
+    .where(and(eq(d.companyId, input.companyId), carriedByRunCondition(input.runId)));
+  return rows.map(row => row.interactionId);
+}
+
+export async function failRefusedWakeAnswers(db: Db, input: { companyId: string; runId: string; errorCode: string;
+  /** Only the answers to these cards (a continuation that left them out, withheld-answers.ts); otherwise all it carried. */
+  interactionIds?: string[] }) {
+  const publications: ActivityPublication[] = [];
+  const at = new Date();
+  const d = issueQuestionResponseDeliveries;
+  const carriedByRun = carriedByRunCondition(input.runId);
+  const cards = input.interactionIds ? inArray(d.interactionId, input.interactionIds) : undefined;
+  const failed = await db.transaction(async (tx) => {
+    const candidates = await tx.select({ id: d.id, issueId: d.issueId, status: d.status }).from(d)
+      .where(and(eq(d.companyId, input.companyId), carriedByRun, cards));
+    if (candidates.length === 0) return 0;
+    // The notice writes a comment, which locks the issue: take it first, as recordTerminal does.
+    for (const issueId of [...new Set(candidates.map(row => row.issueId))].sort()) {
+      await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, input.companyId))).for("update");
+    }
+    // A failed claim is terminal too: the claimant's status/generation fence will read back this result.
+    for (const issueId of new Set(candidates.filter(row => row.status === "delivering").map(row => row.issueId))) {
+      await notifyChatRunMilestones(tx, { companyId: input.companyId, issueId });
+    }
+    const rows = await tx.update(d).set({ status: "failed", targetRunId: input.runId, lastErrorCode: input.errorCode,
+      deliveryMode: sql`case when ${d.status} = 'delivering' or ${d.targetRunId} <> ${input.runId} then 'wake_fallback' else ${d.deliveryMode} end`,
+      acknowledgedAt: null, errorCount: sql`${d.errorCount} + 1`, updatedAt: at })
+      .where(and(eq(d.companyId, input.companyId), inArray(d.id, candidates.map(row => row.id)), carriedByRun, cards))
+      .returning();
+    for (const row of rows) {
+      await logActivity(tx as unknown as Db, { companyId: input.companyId, actorType: "system", actorId: "question-response-delivery",
+        runId: input.runId, action: "issue.question_response_delivery_failed", entityType: "issue", entityId: row.issueId,
+        details: { deliveryId: row.id, interactionId: row.interactionId, targetRunId: input.runId, deliveryStatus: "failed",
+          deliveryMode: row.deliveryMode, errorCode: input.errorCode } }, publications);
+      await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.companyId, issueId: row.issueId,
+        interactionId: row.interactionId, reason: input.errorCode }, publications);
+    }
+    return rows.length;
+  });
+  for (const publication of publications) publishActivity(publication);
+  return failed;
+}
+
 export function questionResponseDeliveryService(
   db: Db,
   options: QuestionResponseDeliveryServiceOptions,
@@ -522,9 +611,17 @@ export function questionResponseDeliveryService(
     adapter: string;
     errorCode?: string | null;
     ordinaryFallback?: boolean;
+    /** A deterministic failure still counts as this claim's one failed attempt. */
+    countError?: boolean;
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
+    const noticePublications: ActivityPublication[] = [];
+    const tellsNotSent = input.status === "failed" && input.errorCode != null && PROVIDER_INPUT_NOT_SENT_CODES.includes(input.errorCode);
     const updated = await db.transaction(async (tx) => {
+      // The notice writes a comment, which locks the issue: take it FIRST, before the delivery row's run references,
+      // the order a Stop takes them (issue, then run), so the two never wait on each other.
+      if (tellsNotSent) await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.id, input.interaction.issueId), eq(issues.companyId, input.interaction.companyId))).for("update");
       await notifyChatRunMilestones(tx, { companyId: input.delivery.companyId, issueId: input.delivery.issueId });
       const row = await tx
         .update(issueQuestionResponseDeliveries)
@@ -535,6 +632,7 @@ export function questionResponseDeliveryService(
           targetTurnId: input.targetTurnId ?? null,
           acknowledgedAt: input.status === "failed" ? null : at,
           lastErrorCode: input.errorCode ?? null,
+          ...(input.countError ? { errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1` } : {}),
           updatedAt: at,
         })
         .where(
@@ -550,6 +648,13 @@ export function questionResponseDeliveryService(
         .returning()
         .then((rows) => rows[0] ?? null);
       if (!row) return null;
+      // What the card's own turn held on it: carried by the answer's wake, or, with no such wake, given back once.
+      if (input.interaction.sourceRunId) {
+        await settleHeldOnAnswer(tx as unknown as Db, { companyId: input.interaction.companyId, cardId: input.interaction.id,
+          runId: input.interaction.sourceRunId, now: at,
+          wakeKey: input.status !== "failed" && (input.mode === "wake_fallback" || input.mode === "coalesced")
+            ? `question-response:${input.interaction.id}` : null });
+      }
       await logActivity(tx as unknown as Db, {
         companyId: input.interaction.companyId,
         actorType: "system",
@@ -576,8 +681,20 @@ export function questionResponseDeliveryService(
           errorCode: input.errorCode ?? null,
         },
       });
+      // Ours: an answer that could not be masked is never sent; the person learns it was not, in this same commit.
+      if (tellsNotSent) {
+        // A plain message cannot resolve a provider's open question. Release the waiting run through the same
+        // durable cancellation path as a withdrawn question, atomically with the refusal. Never invent an answer.
+        const { requestNativeQuestionRunCancellation } = await import("./native-runtime/native-question-bridge.js");
+        await requestNativeQuestionRunCancellation(tx, input.interaction, {
+          kind: "interaction_cancelled", interactionId: input.interaction.id,
+        }, { onlyIfPending: true });
+        await writeUnmaskableAnswerNotice(tx as unknown as Db, { companyId: input.interaction.companyId,
+          issueId: input.interaction.issueId, interactionId: input.interaction.id, reason: input.errorCode ?? undefined }, noticePublications);
+      }
       return row;
     });
+    for (const publication of noticePublications) publishActivity(publication);
 
     const persisted =
       updated ??
@@ -908,6 +1025,14 @@ export function questionResponseDeliveryService(
           .then((rows) => rows[0]?.id ?? null)
       : null;
 
+    // A steered message this card took up (the model read it, then asked) is not fresh input to the answer's run: the
+    // answer stays bound to it (sourceCommentId), as the answer to a card asked during the turn does once its run ends.
+    const freshSourceCommentId = continuationSourceCommentId && interaction.sourceRunId
+      && ["ask_user_questions", "request_confirmation", "request_checkbox_confirmation"].includes(interaction.kind)
+      && await ownCardTookUpSteer(db, { companyId: interaction.companyId, runId: interaction.sourceRunId, cardId: interaction.id,
+        commentId: continuationSourceCommentId })
+      ? null : continuationSourceCommentId;
+
     const liveRuns = await db
       .select()
       .from(heartbeatRuns)
@@ -1033,7 +1158,9 @@ export function questionResponseDeliveryService(
             run.status === "running" && run.id !== interaction.sourceRunId,
         ) ??
       null;
-    const queuedSuccessor =
+    // Conversation admission never coalesces. A deferred answer belongs to its own future run,
+    // including when a concurrent claimant already saved its wake.
+    const queuedSuccessor = isConversation(issue) ? null :
       issueRuns.find(
         (run) =>
           (run.status === "queued" || run.status === "scheduled_retry") &&
@@ -1147,6 +1274,23 @@ export function questionResponseDeliveryService(
           error instanceof Error && compactLine(error.message)
             ? compactLine(error.message)!.slice(0, 160)
             : "native_question_delivery_failed";
+        if (errorCode === PROVIDER_INPUT_ANSWER_TOO_LARGE) {
+          // These answers will never fit one runner command: settle the delivery once instead of retrying it.
+          logger.warn(
+            { deliveryId: claimed.id, interactionId, reason: errorCode },
+            "native question response not sent: the combined answers exceed one runner command",
+          );
+          return recordTerminal({
+            delivery: claimed,
+            interaction,
+            status: "failed",
+            mode: null,
+            targetRunId: interaction.sourceRunId,
+            adapter,
+            errorCode,
+            countError: true,
+          });
+        }
         const exhausted = await releaseForRetry(claimed, errorCode);
         logger.warn(
           {
@@ -1178,6 +1322,10 @@ export function questionResponseDeliveryService(
       ? "steering_external_chat_context_incompatible" : null;
 
     const actor = actorForInteraction(interaction);
+    // Input the card's own turn held on it that the card was not bound to: the answer's run carries it (received, not presented again).
+    const carriedHeld = interaction.sourceRunId
+      ? await heldInputCarriedByAnswer(db, { companyId: interaction.companyId, cardId: interaction.id, runId: interaction.sourceRunId })
+      : [];
     // This is a new, migration-fenced namespace. The partial unique index on
     // agent_wakeup_requests makes the wake transaction itself idempotent, so a
     // reclaimed stale worker cannot create a second continuation run.
@@ -1204,10 +1352,11 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   mutation: "interaction",
@@ -1226,10 +1375,11 @@ export function questionResponseDeliveryService(
                   sourceCommentId: continuationSourceCommentId,
                   sourceRunId: interaction.sourceRunId,
                   externalChatContinuation: externalChatBoundary,
-                  ...(continuationSourceCommentId
+                  ...(carriedHeld.length ? { carriedQuestionCommentIds: carriedHeld } : {}),
+                  ...(freshSourceCommentId
                     ? {
-                        wakeCommentId: continuationSourceCommentId,
-                        wakeCommentIds: [continuationSourceCommentId],
+                        wakeCommentId: freshSourceCommentId,
+                        wakeCommentIds: [freshSourceCommentId],
                       }
                     : {}),
                   wakeReason: "issue_commented",

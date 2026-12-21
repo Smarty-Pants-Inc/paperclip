@@ -286,6 +286,7 @@ export const ISSUE_THREAD_INTERACTION_KINDS = [
   "request_confirmation",
   "request_checkbox_confirmation",
   "request_item_verdicts",
+  "request_decision_view",
   "connection_intent",
   // Server-authored offer to repeat a finished task as a routine
   // (experimental `enableResponsibilities`). Not creatable through the generic
@@ -370,6 +371,15 @@ export function legacyIssueThreadInteractionResolverPolicyAlias(
 
 export const REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT = 200;
 export const REQUEST_ITEM_VERDICTS_ITEM_LIMIT = REQUEST_CHECKBOX_CONFIRMATION_OPTION_LIMIT;
+export const REQUEST_DECISION_VIEW_MAX_HTML_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_DATA_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_COUNT = 24;
+export const REQUEST_DECISION_VIEW_MAX_MEDIA_VALUE_BYTES = 256 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_TOTAL_MEDIA_BYTES = 1024 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_RESULT_VALUE_BYTES = 128 * 1024;
+export const REQUEST_DECISION_VIEW_MAX_SUMMARY_CHARS = 2000;
+export const REQUEST_DECISION_VIEW_MIN_HEIGHT = 160;
+export const REQUEST_DECISION_VIEW_MAX_HEIGHT = 640;
 
 export const ISSUE_THREAD_INTERACTION_STATUSES = [
   "pending",
@@ -1246,6 +1256,9 @@ export const PERMISSION_KEYS = [
   "tools:use",
   "tools:manage_runtime",
   "inbox:manage",
+  // Fork: read (never change) another person's Mine inbox. Granted as data, never by default; only a
+  // board user grants it. Unscoped (every member) or exactly { userId }; see inbox-read-grant-scope.ts.
+  "inbox:read",
   "users:invite",
   "users:manage_permissions",
   "tasks:assign",
@@ -1554,6 +1567,7 @@ export type PluginCategory = (typeof PLUGIN_CATEGORIES)[number];
  */
 export const PLUGIN_CAPABILITIES = [
   "ai.connections.route",
+  "ai.providers.provide",
   // Data Read
   "companies.read",
   "projects.read",
@@ -1724,6 +1738,9 @@ export const PLUGIN_UI_SLOT_TYPES = [
   "globalToolbarButton",
   "appShellOverlay",
   "organizationSwitcher",
+  "companyMembersHeaderAction",
+  "sidebarFooterAction",
+  "sidebarAccountMenuAction",
   "toolbarButton",
   "contextMenuItem",
   "commentAnnotation",
@@ -1937,6 +1954,8 @@ export const PLUGIN_EVENT_TYPES = [
   "issue.document.updated",
   "issue.document.deleted",
   "issue.relations.updated",
+  // A recovery action was created for, or handed to, the board or a specific person.
+  "issue.recovery.assigned",
   "issue.checked_out",
   "issue.released",
   "issue.assignment_wakeup_requested",
@@ -1971,5 +1990,7 @@ export const PLUGIN_BRIDGE_ERROR_CODES = [
   "WORKER_ERROR",
   "TIMEOUT",
   "UNKNOWN",
+  /** The person may not do this: Core refused a host call the action or data handler made for them. */
+  "ACCESS_DENIED",
 ] as const;
 export type PluginBridgeErrorCode = (typeof PLUGIN_BRIDGE_ERROR_CODES)[number];

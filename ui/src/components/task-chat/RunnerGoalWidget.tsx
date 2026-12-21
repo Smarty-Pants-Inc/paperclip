@@ -10,6 +10,7 @@ import type {
 } from "@paperclipai/shared";
 import { issuesApi } from "@/api/issues";
 import { useCompanyLiveEvent, useHasCompanyLiveConnection } from "@/context/LiveUpdatesProvider";
+import { resolveCanonicalIssueId } from "@/lib/issue-chat-bootstrap";
 import { queryKeys } from "@/lib/queryKeys";
 import { invalidateAfterInFlightRead } from "@/lib/reread-after-joined-invalidation";
 import { cn } from "@/lib/utils";
@@ -109,9 +110,11 @@ export function useRunnerGoalControl(
   agentId: string | null,
   agent?: Pick<Agent, "adapterType" | "adapterConfig"> | null,
   companyId?: string | null,
+  enabled = true,
 ) {
   const queryClient = useQueryClient();
   const connected = useHasCompanyLiveConnection(companyId);
+  const canonicalIssueId = resolveCanonicalIssueId(queryClient, issueId);
   const [expanded, setExpanded] = useState(false);
   const [dialog, setDialog] = useState<{
     action: "edit" | "replace";
@@ -123,14 +126,14 @@ export function useRunnerGoalControl(
     setExpanded(false);
     setDialog(null);
     setActionError(null);
-  }, [issueId, agentId]);
+  }, [canonicalIssueId, agentId]);
   const unsupportedCapability = passiveUnsupportedGoalCapability(agent, agentId);
-  const savedIssue = Boolean(issueId) && !issueId?.startsWith("chat:");
-  const key = queryKeys.issues.runnerGoal(issueId ?? "__none__", agentId);
+  const savedIssue = Boolean(canonicalIssueId) && !canonicalIssueId?.startsWith("chat:");
+  const key = queryKeys.issues.runnerGoal(canonicalIssueId ?? "__none__", agentId);
   const query = useQuery({
     queryKey: key,
-    queryFn: () => issuesApi.getRunnerGoal(issueId!, agentId),
-    enabled: savedIssue && Boolean(agentId) && unsupportedCapability === null,
+    queryFn: () => issuesApi.getRunnerGoal(canonicalIssueId!, agentId),
+    enabled: enabled && savedIssue && Boolean(agentId) && unsupportedCapability === null,
     staleTime: 30_000,
     refetchOnReconnect: true,
     refetchOnWindowFocus: (state) => state.state.data?.goal != null,
@@ -141,10 +144,10 @@ export function useRunnerGoalControl(
   });
   const fallbackProjection =
     savedIssue && unsupportedCapability
-      ? unsupportedGoalProjection(issueId!, agentId, agent?.adapterType ?? null, unsupportedCapability)
+      ? unsupportedGoalProjection(canonicalIssueId!, agentId, agent?.adapterType ?? null, unsupportedCapability)
       : undefined;
   const mutation = useMutation({
-    mutationFn: (request: RunnerGoalActionRequest) => issuesApi.actOnRunnerGoal(issueId!, request),
+    mutationFn: (request: RunnerGoalActionRequest) => issuesApi.actOnRunnerGoal(canonicalIssueId!, request),
     onSuccess: (accepted) => {
       queryClient.setQueryData(key, accepted.projection);
       setExpanded(accepted.projection.goal != null);
@@ -171,7 +174,7 @@ export function useRunnerGoalControl(
     }
     if (event.type !== "agent.session.goal.changed") return;
     const next = event.payload as unknown as RunnerGoalProjection;
-    if (next.issueId !== issueId || (agentId && next.agentId !== agentId)) return;
+    if (next.issueId !== canonicalIssueId || (agentId && next.agentId !== agentId)) return;
     const current = queryClient.getQueryData<RunnerGoalProjection>(key);
     if (current && next.revision > current.revision + 1) {
       void query.refetch();

@@ -17,6 +17,7 @@ import { getStorageService } from "../storage/index.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { isPendingCleanupInFlight } from "./environment-cleanup-state.js";
 import type { EnvironmentRuntimeService } from "./environment-runtime.js";
 import { resolveEnvironmentExecutionTarget } from "./environment-execution-target.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
@@ -24,6 +25,8 @@ import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
 import { hasStopOnlyCleanup, prepareHistoricalSandboxStopVerification, prepareSandboxStopAndRetain, restoreSandboxStopAfterFailedRestart, settleStopOnlyCleanup } from "./sandbox-stop-and-retain.js";
+import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 import { withNativeWorkspaceFinalizationOwnership } from "./native-runtime/native-workspace-finalization-ownership.js";
 import { NATIVE_NO_REPLAY_HOLD_CAUSE, PERMANENT_SOURCE_RETRY_CLASSES, RETAINED_SOURCE_FALLBACK_CHECK_KEY, UNVERIFIABLE_SOURCE_CODES, isRetainedFileHold,
@@ -66,8 +69,9 @@ export function isUnverifiableSourceFailure(failure: SystemRecoveryState["failur
 }
 
 /** Text the agent receives with its continuation. It names no person who must act. */
-export function retainedSourceFallbackNote(input: { runId: string; snapshotId: string | null; quarantine: Quarantine }) {
-  const from = input.snapshotId ? `the last saved version of the workspace (snapshot ${input.snapshotId})` : "the workspace's original source";
+export function retainedSourceFallbackNote(input: { runId: string; snapshotId: string | null; quarantine: Quarantine; fromRecipe?: boolean }) {
+  const from = input.snapshotId ? `the last saved version of the workspace (snapshot ${input.snapshotId})`
+    : input.fromRecipe ? "the exact original repository commits, not the current branch tips" : "the workspace's original source";
   const files = input.quarantine.state === "captured"
     ? `They are attached to this task as ${input.quarantine.filename} (attachment ${input.quarantine.attachmentId}), without secrets, repository metadata or dependency directories. Inspect them and re-apply anything still needed deliberately.`
     : "They could not be read, so they are not available.";
@@ -277,12 +281,12 @@ async function confirmSourceAllocationStopped(db: Db, input: Source & { environm
   const pending = await db.transaction(async tx => {
     const [fresh] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.companyId, input.companyId),
       eq(environmentLeases.id, lease.id))).for("update");
-    if (!fresh || fresh.metadata?.pendingCleanupInFlight === true) return null;
+    if (!fresh || isPendingCleanupInFlight(fresh.metadata)) return null;
     const prepared = hasStopOnlyCleanup(fresh) ? fresh : fresh.status === "released"
       ? await prepareHistoricalSandboxStopVerification(tx as unknown as Db, fresh)
       : await prepareSandboxStopAndRetain(tx as unknown as Db, fresh);
     if (!prepared) return null;
-    const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`${environmentLeases.metadata} ||
+    const [claimed] = await tx.update(environmentLeases).set({ metadata: sql`(${environmentLeases.metadata} - 'pendingCleanupController') ||
       ${JSON.stringify({ pendingCleanupAttemptId: input.ownership.token, pendingCleanupInFlight: true,
         pendingCleanupLeaseExpiresAtMs: Date.now() + 15 * 60_000 })}::jsonb` }).where(eq(environmentLeases.id, lease.id)).returning();
     return claimed ?? null;
@@ -344,12 +348,12 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       outcome: RETAINED_SOURCE_FALLBACK_OUTCOME, workspaceId: reference.workspaceId, abandonedEpoch: reference.epoch,
       epoch: abandoned.authority.epoch, snapshotId: reference.snapshotId, quarantine };
     const decision: ExecutionReconciliation = { runId: run.id, providerStopped: true, actionOutcome: "completed",
-      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine }),
+      outcomeEvidence: retainedSourceFallbackNote({ runId: run.id, snapshotId: reference.snapshotId, quarantine, fromRecipe: abandoned.fromRecipe }),
       // The workspace repair that a restore failure requires before continuing:
       // the unverified epoch is abandoned and the next writer restores the last
       // committed save into a new root.
       workspaceRepairEvidence: `Paperclip abandoned unverified workspace epoch ${reference.epoch} of run ${run.id}; `
-        + `the continuation restores ${reference.snapshotId ? `committed snapshot ${reference.snapshotId}` : "the workspace source"} into a new root.`,
+        + `the continuation restores ${reference.snapshotId ? `committed snapshot ${reference.snapshotId}` : abandoned.fromRecipe ? "the pinned initial commits" : "the workspace source"} into a new root.`,
       retainedSourceFallback: fallback };
     const now = new Date();
     // A Blocked status belongs to this hold only while its own receipt (or, for
@@ -364,13 +368,18 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     // A person's Stop is kept the same way: its files are settled, and nothing restarts the task by itself.
     const stopped = isStoppedOnRequest(run);
     const heldForPerson = supersededReview || stopped;
-    const dispatchable = !heldForPerson && (issue.status !== "blocked" || ownsBlock);
+    // Settling the files cannot turn a withdrawn cap attempt into a new
+    // instruction, even when the legacy timing rule attributes the block to it.
+    const withdrawn = !heldForPerson && await refuseCapRetry(tx as unknown as Db, run);
+    const dispatchable = !heldForPerson && !withdrawn && (issue.status !== "blocked" || ownsBlock);
     // A superseded export's files were not unverifiable: saving them kept failing.
     const could = isSupersededWorkspaceExportHold(action.evidence) ? "could not save" : "could not verify";
     const continues = stopped
       ? `Paperclip ${could} the stopped run's unsaved files. You stopped it, so the task does not continue by itself; a message continues it from the last saved version.`
       : supersededReview
       ? `Paperclip ${could} the stopped review's unsaved files. A newer review replaced this one, so it does not continue by itself; a message continues the task from the last saved version.`
+      : withdrawn
+      ? `Paperclip ${could} the previous run's unsaved files. Recovery kept the last save without starting another run.`
       : `Paperclip ${could} the previous run's unsaved files, so the task continues from the last saved version.`;
     const userText = quarantine.state === "captured"
       ? `${continues} Those files are attached to the task, unapplied.`
@@ -381,6 +390,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
       executionReconciliation: { ...decision, actorId: "workspace-recovery", recordedAt: now.toISOString() },
       // Saved user input continues the task through normal admission.
       continuationDelivery: waitingInput || !dispatchable ? "not_requested" : "pending",
+      ...(withdrawn ? { continuationInvalidatedReason: CAP_START_REFUSED } : {}),
       // A person's Stop with no message waiting: the hold itself says the person's message is the route, so the run
       // ledger needs nothing from the run row (its loader drops the actor and the native receipt).
       stopRoute: stopped && !waitingInput ? "message" : undefined };
@@ -392,7 +402,7 @@ export async function continueFromLastSavedWorkspace(input: Source & {
     await tx.update(nativeRunFinalizations).set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb)
       || ${JSON.stringify({ replacementDenied: RETAINED_SOURCE_FALLBACK_OUTCOME })}::jsonb` }).where(and(
       eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, run.id)));
-    if (ownsBlock && !heldForPerson) {
+    if (ownsBlock && dispatchable) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
     }
@@ -531,7 +541,7 @@ export async function settleSiblingRecoveredHold(db: Db, input: Source) {
     // so saved input and normal wakes continue the task. An export hold's
     // status stays with its own result finalization. A newer decision's
     // Blocked status is kept.
-    if (noReplayHold && holdOwnsBlockedStatus(action, issue, run)) {
+    if (noReplayHold && !await refuseCapRetry(tx as unknown as Db, run) && holdOwnsBlockedStatus(action, issue, run)) {
       await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
         blockedOwnerNotifiedAt: null, updatedAt: now }).where(eq(issues.id, issue.id));
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);

@@ -94,6 +94,7 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "issue.thread_interaction_dismissed": "deferred the request on",
   "issue.thread_interaction_expired": "expired the request on",
   "issue.thread_interaction_item_verdicts_submitted": "submitted verdicts on",
+  "issue.thread_interaction_decision_submitted": "submitted a decision on",
   "issue.stalled_review_decided": "recorded a review verdict on",
   "project.created": "created",
   "project.updated": "updated",
@@ -131,6 +132,8 @@ const ACTIVITY_ROW_VERBS: Record<string, string> = {
   "tool_connection.grant_delegated": "delegated credentials for",
   "tool_connection.grant_delegation_revoked": "revoked credential delegation for",
   "tool_connection.content_deletion_requested": "asked to delete stored content from",
+  "tool_connection.content_deletion_queued": "queued deletion of stored content from",
+  "tool_connection.content_deletion_case_raised": "raised a stored content deletion case for",
   "tool_connection.content_deletion_started": "started deleting stored content from",
   "tool_connection.content_deleted": "deleted stored content from",
   "issue.connection_content_deleted": "deleted connected app content from",
@@ -203,6 +206,7 @@ const ISSUE_ACTIVITY_LABELS: Record<string, string> = {
   "issue.thread_interaction_dismissed": "deferred the request",
   "issue.thread_interaction_expired": "expired the request",
   "issue.thread_interaction_item_verdicts_submitted": "submitted verdicts on the request",
+  "issue.thread_interaction_decision_submitted": "submitted a decision on the interactive review",
   "issue.stalled_review_decided": "recorded a review verdict",
   "issue.connection_content_deleted": "deleted connected app content",
   "issue.connection_content_deletion_incomplete": "partly deleted connected app content; some is still in use",
@@ -424,18 +428,28 @@ function formatAssigneeName(details: ActivityDetails, options: ActivityFormatOpt
   return null;
 }
 
+/** " (reason: …; a board member unblocks it)" for a status row that names who unblocks the task. */
+function formatUnblockReason(reason: unknown, unblockOwner: string): string {
+  const owner = unblockOwner === "board" ? "a board member" : humanizeValue(unblockOwner);
+  const because = typeof reason === "string" && reason ? `reason: ${humanizeValue(reason)}; ` : "";
+  return ` (${because}${owner} unblocks it)`;
+}
+
 function formatIssueUpdatedAction(details: ActivityDetails, options: ActivityFormatOptions = {}): string | null {
   if (!details) return null;
   const previous = asRecord(details._previous) ?? {};
   const parts: string[] = [];
 
   if (details.status !== undefined) {
-    const from = previous.status;
+    // The executor's block row (the only issue.updated row with an unblock owner) also says why, and who unblocks it.
+    const unblockOwner = typeof details.unblockOwner === "string" ? details.unblockOwner : null;
+    const from = previous.status ?? (unblockOwner ? details.previousStatus : undefined);
     const to = humanizeValue(details.status === "in_review" && details.externalConversationState === "waiting" ? "idle" : details.status);
+    const why = unblockOwner ? formatUnblockReason(details.reason, unblockOwner) : "";
     parts.push(
       from
-        ? `changed the status from ${humanizeValue(from)} to ${to}`
-        : `changed the status to ${to}`,
+        ? `changed the status from ${humanizeValue(from)} to ${to}${why}`
+        : `changed the status to ${to}${why}`,
     );
   }
   if (details.priority !== undefined) {

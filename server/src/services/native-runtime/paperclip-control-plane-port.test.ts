@@ -345,7 +345,7 @@ describe("PaperclipControlPlanePort conformance", () => {
       kind: "ask_user_questions", title: "Choose the format", resolverPolicy: "human_only", continuationPolicy: "none",
       sourceRunId: identity.runId, payload: { version: 1, title: "Choose the format", questions: [{ id: "format",
         prompt: "Which format?", required: true, selectionMode: "single", options: [{ id: "onsite", label: "On site" }] }] },
-    }, { agentId: identity.agentId, runId: identity.runId });
+    }, { agentId: identity.agentId, runId: identity.runId }, { allowAgentHumanOnlyQuestion: true });
     let releaseObserver!: () => void;
     const observerGate = new Promise<void>(resolve => { releaseObserver = resolve; });
     let terminalWasRecorded = false;
@@ -1062,7 +1062,10 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(await readTaskPanelActivations(db, randomUUID(), identity.runId)).toEqual([]);
   });
 
-  it("persists each streamed event in one statement and rejects the receipt of a writer revoked while it commits", async () => {
+  it("persists each streamed event in one statement and rejects the receipt of a writer revoked while it commits", async ({ onTestFinished }) => {
+    // The debug hook counts the whole pool, including steering reads still running from earlier tests.
+    const db = createDb(external ?? temporary!.connectionString);
+    onTestFinished(() => db.$client.end());
     const identity = { ...CONTROL_PLANE_CONFORMANCE_OPEN.identity, runId: randomUUID(), sessionId: randomUUID() };
     const runnerId = randomUUID();
     await db.insert(heartbeatRuns).values({

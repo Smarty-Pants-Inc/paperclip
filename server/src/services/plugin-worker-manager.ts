@@ -1,5 +1,5 @@
 import { isPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
-import { withPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { withPluginActingUser, withPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { pluginIdleManifestGeneration, type IdlePluginCatalogEntry } from "./plugin-idle-catalog.js";
 import { createHash, randomUUID } from "node:crypto";
 import { PluginWorkerUnavailableError } from "./plugin-worker-unavailable-error.js";
@@ -48,6 +48,7 @@ import {
   DUPLEX_CHANNEL_EXIT_NOTIFICATION,
   encodeChannelBytes,
   decodeChannelBytes,
+  hostCallPolicyRefusalErrorData,
   hostCallRefusalErrorData,
 } from "@paperclipai/plugin-sdk";
 import type {
@@ -567,6 +568,8 @@ interface ActiveInvocation {
   startupContextId?: string;
   providerSpanBudget: {remaining:number};
   scope: PluginInvocationScope;
+  /** Host-only: the signed-in person a board user's performAction serves (never sent to the worker). */
+  actingUserId?: string;
   timer?: ReturnType<typeof setTimeout>;
   // The host-minted W3C `traceparent` for the active startup span, or undefined
   // when no startup span is active. The span host handler reads it to mint the
@@ -1320,7 +1323,13 @@ export function createPluginWorkerHandle(
     return null;
   }
 
-  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number): PluginInvocationContext {
+  /** The signed-in person a board user's action is performed for; host calls made within it act for them. */
+  function deriveActingUserId(method: HostToWorkerMethodName | string, params: unknown): string | undefined {
+    if (method !== "performAction" || !isRecord(params) || !isRecord(params.actorContext)) return undefined;
+    return params.actorContext.type === "user" ? readNonEmptyString(params.actorContext.userId) ?? undefined : undefined;
+  }
+
+  function registerInvocation(scope: PluginInvocationScope, ttlMs?: number, actingUserId?: string): PluginInvocationContext {
     // Keep the owning operation's parent host-side; workspace/runtime operations
     // use the same per-invocation contract as measured provider startup.
     const activeStep = getActiveStepContext();
@@ -1332,7 +1341,7 @@ export function createPluginWorkerHandle(
       scope,
       ...(traceparent ? { traceparent } : {}),
     };
-    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256} };
+    const entry: ActiveInvocation = { scope, traceparent, providerSpanBudget:{remaining:256}, ...(actingUserId ? { actingUserId } : {}) };
     if (ttlMs !== undefined) {
       entry.timer = setTimeout(() => {
         activeInvocations.delete(invocation.id);
@@ -2946,7 +2955,11 @@ export function createPluginWorkerHandle(
       });
       const source = context.invocationScope?.agentOrigin;
       const origin = source && context.invocationScope ? { ...source, companyId: context.invocationScope.companyId } : undefined;
-      const result = await withPluginInteractionOrigin(origin, () => handler(request.params, context));
+      const echoedInvocationId = readNonEmptyString((request as { paperclipInvocationId?: unknown }).paperclipInvocationId);
+      const actingUserId = echoedInvocationId ? activeInvocations.get(echoedInvocationId)?.actingUserId : undefined;
+      const actingUser = actingUserId && context.invocationScope
+        ? { companyId: context.invocationScope.companyId, userId: actingUserId } : undefined;
+      const result = await withPluginInteractionOrigin(origin, () => withPluginActingUser(actingUser, () => handler(request.params, context)));
       sendMessage({
         jsonrpc: JSONRPC_VERSION,
         id: request.id,
@@ -2954,7 +2967,10 @@ export function createPluginWorkerHandle(
       });
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
-      log.error({ method, err: errorMessage }, "host handler error");
+      const refusal = hostCallPolicyRefusalErrorData(err)?.refusal;
+      // A policy refusal is not a host fault, and its wording names whose agent or conversation it concerned.
+      if (refusal === "primary_agent_owner") log.warn({ method, refusal }, "host call refused");
+      else log.error({ method, err: errorMessage }, "host handler error");
       try {
         sendMessage(
           createErrorResponse(
@@ -2963,7 +2979,7 @@ export function createPluginWorkerHandle(
             errorMessage,
             // Only a closed refusal reason crosses the bridge, so a plugin can
             // classify the refusal without reading Core's message text.
-            hostCallRefusalErrorData(err),
+            hostCallRefusalErrorData(err) ?? hostCallPolicyRefusalErrorData(err),
           ),
         );
       } catch {
@@ -3603,7 +3619,11 @@ export function createPluginWorkerHandle(
     startupContextId?: string,
     observeResult?: (result: HostToWorkerMethods[M][1]) => Promise<void>,
   ): Promise<HostToWorkerMethods[M][1]> {
-    const dispatched = measureRunPhase("execution.plugin_dispatch", () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult));
+    const dispatched = measureRunPhase(
+      "execution.plugin_dispatch",
+      () => callInternalRaw(method, params, timeoutMs, executeLogSink, onWorkerSettled, startupContextId, observeResult),
+      { method },
+    );
     // Tracing wraps the RPC in a new promise. Guard the promise handed to the
     // caller as well, without swallowing its eventual rejection for that caller.
     void dispatched.catch(() => undefined);
@@ -3688,7 +3708,7 @@ export function createPluginWorkerHandle(
       }
       const timeout = resolveRpcCallTimeoutMs(timeoutMs, rpcTimeoutMs);
       const invocationScope = deriveInvocationScope(method, params);
-      const invocation = invocationScope ? registerInvocation(invocationScope) : null;
+      const invocation = invocationScope ? registerInvocation(invocationScope, undefined, deriveActingUserId(method, params)) : null;
       if (invocation && startupContextId) activeInvocations.get(invocation.id)!.startupContextId = startupContextId;
       // Register the host-owned execute route only for an execute call that
       // carries a log sink. The company id comes from the host-derived
@@ -3914,7 +3934,7 @@ export function createPluginWorkerHandle(
       // Notifications have no response to settle on, so the invocation scope
       // is GC'd by TTL. Call-path invocations are registered without a TTL and
       // cleared on settlement, so they survive arbitrarily long call timeouts.
-      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS) : null;
+      const invocation = invocationScope ? registerInvocation(invocationScope, MAX_RPC_TIMEOUT_MS, deriveActingUserId(method, params)) : null;
       try {
         sendMessage({
           jsonrpc: JSONRPC_VERSION,

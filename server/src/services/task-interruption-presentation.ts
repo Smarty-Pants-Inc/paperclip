@@ -1,3 +1,4 @@
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND } from "./native-runtime/native-turn-budget.js";
 import { isPiChatStartupModelRejection, type PiChatTerminalAttempt } from "./native-runtime/pi-chat-model-retry.js";
 import { ENVIRONMENT_PROVIDER_WAIT_RETRY_REASON, environmentProviderWaitMessage } from "./environment-provider-wait.js";
@@ -36,8 +37,15 @@ import { logger } from "../middleware/logger.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { chatActionDeadline } from "./chat-action-work.js";
 import { NATIVE_CLEANUP_SETTLING_MESSAGE, NATIVE_SESSION_CLEANUP_QUARANTINED } from "./native-runtime/completed-turn-cleanup.js";
+import {
+  NATIVE_RUN_PAYLOAD_TOO_LARGE,
+  describeNativeRunConfigurationLimit,
+  isNativeRunPayloadTooLarge,
+} from "./native-runtime/native-run-payload-too-large.js";
 import { isAcknowledgedLegacyUserStop, isQueuedDependencyWait } from "./run-cancellation.js";
 import {
+  GITHUB_REVIEW_REQUESTER_MISMATCH,
+  GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   heldRetryOffersRetry,
   isSuppressedDispositionRepairRun,
 } from "./task-retry-eligibility.js";
@@ -295,6 +303,8 @@ const retryWaitMessages: Record<string, string> = {
   // fresh attempt under the clicker's access, so Retry stays available.
   retry_authority_denied: "Retry could not start with the requesting user's access. Press Retry to start it with yours.",
   previous_execution_unverified: "Retry can't continue because Paperclip can't confirm that the previous attempt stopped before it started work. Your message is saved.",
+  github_review_requester_mismatch: GITHUB_REVIEW_REQUESTER_MISMATCH,
+  github_review_source_unavailable: GITHUB_REVIEW_SOURCE_UNAVAILABLE,
   // An edited saved message can never be replayed; only new input continues.
   retry_source_changed: "Retry cannot continue because its saved message changed. Send a new message to continue from saved work.",
 };
@@ -321,12 +331,17 @@ const admissionWaitMessages: Record<string, string> = {
   [UNPRICED_USAGE_WAIT]: "Waiting because recorded usage has no price. Check Costs, or allow unpriced usage in the budget policy.",
 };
 
+const SAVED_COMMITS_NOT_RESTORED_MESSAGE = "Paperclip could not restore the saved commits of this task, so the agent did not start. Paperclip keeps the save.";
+
 /** Recognize old persisted failures without displaying arbitrary run error text. */
 function deniedProjectId(issue: ProjectionIssue, run?: ProjectionRun): string | null | undefined {
   const historical = run?.errorCode === "setup_failed" && run.error === "Project is outside this low-trust boundary.";
   if (!run || run.status !== "failed" || run.agentId !== issue.assigneeAgentId
       || (run.errorCode !== PROJECT_ACCESS_DENIED && !historical)) return undefined;
   const detail = run.resultJson?.projectAccessDenied;
+  if (detail && typeof detail === "object" && "reason" in detail && detail.reason === "private_project") {
+    return undefined;
+  }
   return detail && typeof detail === "object" && "projectId" in detail && typeof detail.projectId === "string"
     ? detail.projectId : null;
 }
@@ -365,6 +380,9 @@ export function projectTaskInterruption(issue: ProjectionIssue, input: Projectio
     return { intentId: input.wait?.id ?? null, responsibility: "user", state: "waiting_for_user", userAction: "question",
       canRetry: presentation?.canRetry === true && presentation.retryAction !== "move_forward" && !input.wait && !input.retryWait && !input.paused,
       nextRetryAt: null, sourceRunIds: input.run ? [input.run.id] : [], observedRunId: input.run?.id ?? null };
+  if (presentation?.canRetry && input.run?.errorCode === "low_trust_boundary_mismatch" && input.run.agentId === issue.assigneeAgentId &&
+      (!input.projectAccessAllowed || !input.workspaceSelectionAvailable))
+    presentation = { ...presentation, canRetry: false };
   if (presentation?.canRetry && input.run?.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED && input.cleanupSettling)
     presentation = { ...presentation, canRetry: false };
   // An unchanged retry cannot make the same known input smaller. Carry a
@@ -425,6 +443,9 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
     run.agentId === issue.assigneeAgentId &&
     noBlockingWaitForAcceptedCard,
   );
+  if (run.status === "cancelled" && run.errorCode === CAP_START_REFUSED && issue.status === "blocked" &&
+      run.agentId === issue.assigneeAgentId && !hasOwnRetryWait)
+    return { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" };
   if (run.status === "succeeded" && !wait && !run.nativeFinalizationRetry && !livePiStoppedAcceptedCard)
     return issue.status === "blocked" && input.agentBlockerNeedsPerson
       ? { ...base, responsibility: "user", state: "waiting_for_user", canRetry: true, userAction: "unblock" } : base;
@@ -434,9 +455,13 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
   if (providerFailure) base.providerFailure = providerFailure;
   if (["failed", "scheduled_retry"].includes(run.status) && run.errorCode === "workspace_validation_failed"
       && typeof run.error === "string" && run.error.trim()) base.workspaceFailure = { message: run.error };
+  if (run.status === "failed" && run.resultJson?.savedCommitsNotRestored === true) base.workspaceFailure = { message: SAVED_COMMITS_NOT_RESTORED_MESSAGE };
   if (!aiAuthRepaired && run.status === "failed" && run.errorCode === "configuration_incomplete") {
     const unavailable = describeUnavailableCompanySecret(run.resultJson?.configurationIncomplete);
     if (unavailable) base.runtimeSecretFailure = unavailable;
+  }
+  if (run.status === "failed" && (run.errorCode === NATIVE_RUN_PAYLOAD_TOO_LARGE || isNativeRunPayloadTooLarge(run.error))) {
+    base.configurationLimitFailure = describeNativeRunConfigurationLimit(run.error);
   }
   // A scheduled retry carries its setup_failed predecessor's cause; it has no error code of its own.
   const setupFailure = run.status === "failed" && run.errorCode === "setup_failed" ? readSetupCommandFailure(run.resultJson, run.error)
@@ -1067,8 +1092,8 @@ export async function taskInterruptionPresentations(
   const settledIssueIds = activeRuns.filter(run => run.completedTurnCleanup).map(run => run.issueId);
   const parentIds = activeIssues.filter(issue => issue.status === "blocked" && runMap.get(issue.id)?.status === "succeeded"
     && queuedCommentIssueIds.has(issue.id)).map(issue => issue.id);
-  const deniedIssues = activeIssues.filter(issue => issue.assigneeAgentId
-    && deniedProjectId(issue, runMap.get(issue.id)) !== undefined);
+  const deniedIssues = activeIssues.filter(issue => issue.assigneeAgentId &&
+    (deniedProjectId(issue, runMap.get(issue.id)) !== undefined || runMap.get(issue.id)?.errorCode === "low_trust_boundary_mismatch"));
   const resumeCandidates = activeRuns.filter(run => run.nativeResumeAt);
   const cleanupEntries = activeRuns.flatMap(run => run.errorCode === NATIVE_SESSION_CLEANUP_QUARANTINED ? [{ issueId: run.issueId, run }] : []);
   const recoveryRuns = activeRuns.filter(run => {
@@ -1312,7 +1337,8 @@ export async function taskInterruptionPresentations(
   const projectionInputs = new Map<string, ProjectionState>();
   for (const issue of selected) {
     const required = requirements.get(issue.id);
-    const denied = required?.projectIds.filter(projectId => currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
+    const denied = required?.projectIds.filter(projectId => required.outsideBoundary.includes(projectId) ||
+      currentAccess.get(`${issue.assigneeAgentId}:${projectId}`) !== true);
     const facts = { run: runMap.get(issue.id), action: actionMap.get(issue.id), wait: waitMap.get(issue.id),
       retryWait: retryWaitMap.get(issue.id) };
     const projectionInput: ProjectionState = { ...facts,
@@ -1484,6 +1510,8 @@ export async function taskRetryRefusal(db: Pick<Db, "select">, companyId: string
   const shown = presentation?.retryWait?.reason === wake.reason ? presentation : null;
   // A quarantined session that is still cleaning up is a refusal only while
   // the task view hides Retry for it; every other reason has a fixed verdict.
-  if (heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
+  // Decline this person's click without removing Retry for the review owner.
+  if (wake.reason !== "github_review_requester_mismatch" &&
+      heldRetryOffersRetry(wake.reason, wake.reason === "cleanup_quarantined" && shown?.canRetry === false)) return null;
   return { reason: wake.reason, message: shown?.retryWait?.message ?? taskRetryWaitMessage(wake.reason) };
 }

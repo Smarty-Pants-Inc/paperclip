@@ -9,10 +9,14 @@ import { hasWorkspaceRestoreFailure } from "@paperclipai/shared";
 import { randomUUID } from "node:crypto";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { conversationRecoveryActionPredicate, getConversationOwnershipBlocker } from "./conversation-continuation.js";
+import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isInterruptedNativePreparationCandidate } from "./cancelled-native-startup.js";
 import { persistActivity } from "./activity-log.js";
+import { issueRecoveryActionService, logRecoveryAssignment, SOURCE_TERMINAL_RESOLUTION } from "./issue-recovery-actions.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { foldWaitingRetriesIntoContinuation } from "./fresh-continuation-retry-fold.js";
+import { endedBeforeStartingWorkSql } from "./fresh-continuation-eligibility.js";
 import { logger } from "../middleware/logger.js";
 import { and, asc, eq, exists, inArray, isNull, not, or, sql } from "drizzle-orm";
 import {
@@ -27,7 +31,7 @@ import {
   nativeRunFinalizations,
   type Db,
 } from "@paperclipai/db";
-import { conflict } from "../errors.js";
+import { conflict, HttpError } from "../errors.js";
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import {
   EXECUTION_RECONCILIATION_CAUSES,
@@ -40,11 +44,22 @@ import { hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import { readSystemRecovery } from "./system-recovery-state.js";
 import { isReattachPhaseActive } from "./heartbeat/run-admission.js";
 import { provenGoneLegacyControllerBootId } from "./legacy-controller-lease.js";
+import { isLegacyPreparationWait } from "./legacy-execution-recovery.js";
 import { reserveAutomaticRunCreation } from "./recovery/automatic-run-brake.js";
-import { continuationDeliveryDue, deferForUnwakeableAssignee, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
-import { continueFreshInTransaction, continueHeldExecutions, freshContinuationCheckDue, recordFreshContinuationCheck,
-  settleCoalescedFreshContinuationHolds } from "./fresh-continuation-fallback.js";
-import { continueNativeInterruption, nativeInterruptionHold } from "./native-interruption-continuation.js";
+import { automaticFollowUpPacing } from "./recovery/automatic-follow-up-pacing.js";
+import { personInputAwaitsContinuation } from "./recovery/person-input-awaiting-continuation.js";
+import { continuationDeliveryDue, deferContinuationDelivery, deferForUnwakeableAssignee, followsFailedSameRunRetry, recordContinuationDeliveryAttempt } from "./recovery/continuation-delivery-attempt.js";
+import {
+  FRESH_CONTINUATION_CHECK_KEY,
+  FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+  continueFreshInTransaction,
+  continueHeldExecutions,
+  freshContinuationKeepsSession,
+  freshContinuationCheckDue,
+  recordFreshContinuationCheck,
+  settleCoalescedFreshContinuationHolds,
+} from "./fresh-continuation-fallback.js";
+import { continueNativeInterruption, handOffProviderCrash, nativeInterruptionHold } from "./native-interruption-continuation.js";
 import { alias } from "drizzle-orm/pg-core";
 import { RECOVERY_BACKLOG_AGE_MS, RECOVERY_WAKE_REASONS } from "./heartbeat/queued-run-dispatch-order.js";
 import { agentRecoveryQueueIsFull } from "./recovery-queue-admission.js";
@@ -56,6 +71,18 @@ import { emitSystemTaskBlockedAfterCommit } from "./product-telemetry.js";
 import { parseObject } from "../adapters/utils.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { evaluatePluginRpcRecoveryBackoff } from "./recovery/plugin-rpc-recovery-backoff.js";
+export {
+  PLUGIN_RPC_RECOVERY_BACKOFF_BASE_MS,
+  PLUGIN_RPC_RECOVERY_BACKOFF_MAX_MS,
+  PLUGIN_RPC_RECOVERY_MAX_ATTEMPTS,
+} from "./recovery/plugin-rpc-recovery-backoff.js";
+import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
+import {
+  NATIVE_HANDOFF_CAUSES, NATIVE_PROVIDER_CRASH_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_CAUSE, NATIVE_TERMINAL_HOLD_HANDOFF_MS,
+  runOnlyCancellationCondition, systemHeldNativeTerminalHoldCondition,
+} from "./native-runtime/native-terminal-hold.js";
+import { holdOwnsBlockedStatus } from "./recovery-hold-blocked-status.js";
 
 export { RECOVERY_CONTINUATIONS_PER_COMPANY_PER_PASS, RECOVERY_CONTINUATION_DELIVERY_BOUND_MS,
   RECOVERY_CONTINUATION_MAX_HOLD_MS } from "./recovery-continuation-pacing.js";
@@ -302,6 +329,11 @@ export async function markExecutionReconciliation(
   deliveryOwner?: { kind: "chat_failed_run_retry"; actionId: string },
   options?: { workspaceRepairOnly?: boolean; controllerContainmentOnly?: boolean },
 ) {
+  // Reconciling a turn's effects (even with a free-text file note) cannot
+  // certify or set aside the original SSH writer and its conversation.
+  if (action.evidence.sshWorkspaceRepair) {
+    throw conflict("The stopped SSH workspace still needs repair. Your saved messages remain on hold.");
+  }
   if (options?.controllerContainmentOnly && (!decision.controllerStopped || !decision.controllerAuthorityDigest || deliveryOwner))
     throw conflict("Controller containment records no automatic continuation.");
   if (options?.workspaceRepairOnly && (deliveryOwner || !hasRequiredWorkspaceRecovery(action.evidence))) {
@@ -352,6 +384,10 @@ export async function markExecutionReconciliation(
           automaticRecovery: undefined,
           executionReconciliation: {
             ...decision,
+            // Only this validated operator decision can authorize its own
+            // successor, not a file settlement on the same run.
+            ...(!options?.workspaceRepairOnly && !options?.controllerContainmentOnly && !deliveryOwner
+              ? { operatorActionId: action.id } : {}),
             actorId,
             recordedAt: new Date().toISOString(),
           },
@@ -538,6 +574,7 @@ export async function deliverReconciledExecutions(
     for (const action of pending) {
       if ((admittedByCompany.get(action.companyId) ?? 0) >= companyLimit) continue;
       seenActionIds.add(action.id);
+      let releasePace: (() => void) | null = null;
       if (action.returnOwnerAgentId && seenAgents.has(action.returnOwnerAgentId)) continue;
       try {
         const decision = action.evidence.executionReconciliation as
@@ -576,12 +613,15 @@ export async function deliverReconciledExecutions(
         // A fresh continuation is the task's next run only while nothing else
         // started one: a person's Retry or saved input that ran since it was
         // recorded already continues the task, so it is never a second run.
+        // A run stood down before any work (a dispatch refusal or a
+        // pre-dispatch resource wait) never continued it.
         const fresh = action.evidence.freshContinuation as { recordedAt?: unknown } | undefined;
         if (fresh && typeof fresh.recordedAt === "string") {
           const [newer] = await db.select({ id: heartbeatRuns.id, contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns).where(and(
             eq(heartbeatRuns.companyId, action.companyId), sql`${heartbeatRuns.id}::text <> ${decision.runId}`,
             or(eq(heartbeatRuns.nativeIssueId, task.id), eq(heartbeatRuns.issueId, task.id),
               sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${task.id}::text`),
+            sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
             sql`${heartbeatRuns.createdAt} >= ${fresh.recordedAt}::timestamptz`)).limit(1);
           if (newer) {
             await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
@@ -612,6 +652,14 @@ export async function deliverReconciledExecutions(
           task.conversationAgentId ? sql`${heartbeatRuns.contextSnapshot}->>'conversationSessionGeneration'
             = ${String(task.conversationSessionGeneration)}` : undefined,
         ));
+        // Revalidate a previously recorded automatic continuation as well.
+        // A separate operator reconciliation has its own authority.
+        if (retried && await refuseCapRetry(db, retried, action.id)) {
+          await db.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+            continuationDelivery: "invalidated", continuationInvalidatedReason: CAP_START_REFUSED })}::jsonb` }).where(pendingDecision);
+          await settleCoalescedFreshContinuationHolds(db, { companyId: action.companyId, primaryId: action.id, delivery: "invalidated" });
+          continue;
+        }
         const result = parseObject(retried?.resultJson);
         const answered = new Set(Object.values(parseObject(result.continuousReplies)).flatMap(reply => {
           const ids = parseObject(reply).questionCommentIds;
@@ -636,8 +684,106 @@ export async function deliverReconciledExecutions(
           eq(issueThreadInteractions.companyId, action.companyId), eq(issueThreadInteractions.issueId, task.id),
           inArray(issueThreadInteractions.id, uuids)))).map(row => row.id) : []);
         const inputIds = owedIds.filter(id => !cardIds.has(id));
+        const now = new Date();
+        const pluginRpcBackoff = await evaluatePluginRpcRecoveryBackoff(db, {
+          companyId: action.companyId,
+          issueId: task.id,
+          sourceRunId: decision.runId,
+          now,
+        });
+        if (pluginRpcBackoff.kind === "backoff") {
+          await deferContinuationDelivery(db, action, pluginRpcBackoff.retryAt, now);
+          continue;
+        }
+        if (pluginRpcBackoff.kind === "stop") {
+          const stopNote = pluginRpcBackoff.reason === "non_retryable_plugin_rpc"
+            ? "Automatic retry stopped because the plugin Runner operation failed with a non-retryable error. Inspect the plugin environment before retrying."
+            : `Automatic retry stopped after ${pluginRpcBackoff.consecutiveFailures} consecutive plugin Runner RPC failures. Inspect the plugin environment before retrying.`;
+          await db.transaction(async (tx) => {
+            const [currentTask] = await tx
+              .select()
+              .from(issues)
+              .where(and(eq(issues.companyId, action.companyId), eq(issues.id, task.id)))
+              .for("update");
+            const ownsTask =
+              currentTask != null &&
+              currentTask.assigneeAgentId === action.returnOwnerAgentId &&
+              !["done", "cancelled"].includes(currentTask.status) &&
+              (!currentTask.executionRunId || currentTask.executionRunId === decision.runId) &&
+              (!currentTask.checkoutRunId || currentTask.checkoutRunId === decision.runId);
+            const [updated] = await tx
+              .update(issueRecoveryActions)
+              .set({
+                outcome: ownsTask ? "blocked" : "cancelled",
+                updatedAt: now,
+                nextAction: stopNote,
+                resolutionNote: stopNote,
+                evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify({
+                  continuationDelivery: ownsTask ? "exhausted" : "invalidated",
+                  pluginRpcRecoveryStopped: {
+                    reason: pluginRpcBackoff.reason,
+                    consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
+                    maxAttempts: pluginRpcBackoff.maxAttempts,
+                    ...(pluginRpcBackoff.pluginTaskError
+                      ? { pluginTaskError: pluginRpcBackoff.pluginTaskError }
+                      : {}),
+                    recordedAt: now.toISOString(),
+                  },
+                })}::jsonb`,
+              })
+              .where(pendingDecision)
+              .returning({ id: issueRecoveryActions.id });
+            if (!updated) return;
+            await settleCoalescedFreshContinuationHolds(tx as unknown as Db, {
+              companyId: action.companyId,
+              primaryId: action.id,
+              delivery: "invalidated",
+            });
+            if (ownsTask && currentTask.status !== "blocked") {
+              await notifyNativeStatusReassessment(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyChatResponseAvailability(tx, { companyId: action.companyId, issueId: currentTask.id });
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
+              await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+              await notifyRoutineExecutionStatus(tx, currentTask.id, action.companyId);
+              const [projected] = await tx
+                .update(issues)
+                .set({
+                  status: "blocked",
+                  executionRunId: null,
+                  checkoutRunId: null,
+                  updatedAt: now,
+                })
+                .where(and(eq(issues.companyId, action.companyId), eq(issues.id, currentTask.id)))
+                .returning();
+              if (projected) await emitSystemTaskBlockedAfterCommit(tx, projected, currentTask.status);
+            }
+            await notifyExecutionRunWork(tx, { companyId: action.companyId, runId: decision.runId });
+            await persistActivity(tx as unknown as Db, {
+              companyId: action.companyId,
+              actorType: "system",
+              actorId: "execution-recovery",
+              action: "issue.execution_recovery_settled",
+              entityType: "issue",
+              entityId: task.id,
+              runId: decision.runId,
+              details: {
+                recoveryActionId: action.id,
+                outcome: ownsTask ? "blocked" : "cancelled",
+                reason: pluginRpcBackoff.reason,
+                consecutiveFailures: pluginRpcBackoff.consecutiveFailures,
+              },
+            });
+          });
+          continue;
+        }
+        const pace = await followsFailedSameRunRetry(db, action.companyId, decision.runId)
+          && !await personInputAwaitsContinuation(db, { companyId: action.companyId, issueId: task.id,
+            agentId: action.returnOwnerAgentId, sourceRunId: decision.runId })
+          ? automaticFollowUpPacing(db).reserve(new Date()) : null;
+        if (pace?.heldUntil) { await deferContinuationDelivery(db, action, pace.heldUntil); continue; }
+        releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
-        if (slot.heldUntil) { await deferRefusedContinuation(action); continue; }
+        if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -652,7 +798,8 @@ export async function deliverReconciledExecutions(
             recoveryActionId: action.id,
             previousRunId: decision.runId,
             retryOfRunId: decision.runId,
-            forceFreshSession: true,
+            // A continuation of a run that ran no turn of the task's session resumes it; any other starts fresh.
+            ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
@@ -661,10 +808,12 @@ export async function deliverReconciledExecutions(
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
         if (!run) {
+          releasePace?.();
           await slot.release();
           await deferRefusedContinuation(action);
           continue;
         }
+        releasePace = null;
         admittedByCompany.set(action.companyId, (admittedByCompany.get(action.companyId) ?? 0) + 1);
         await db.transaction(async (tx) => {
           await tx
@@ -696,16 +845,24 @@ export async function deliverReconciledExecutions(
             await foldWaitingRetriesIntoContinuation(tx as unknown as Db, { companyId: action.companyId, issueId: task.id, runId: run.id,
               sourceRunId: decision.runId });
         });
-      } catch {
+      } catch (error) {
+        releasePace?.();
         if (action.returnOwnerAgentId) seenAgents.add(action.returnOwnerAgentId);
         await deferRefusedContinuation(action).catch(() => undefined);
         logger.warn(
-          { recoveryActionId: action.id },
+          { recoveryActionId: action.id, issueId: action.sourceIssueId, ...refusalReason(error) },
           "Reconciled execution continuation remains pending for retry",
         );
       }
     }
   }
+}
+
+function refusalReason(error: unknown): { refusalType: string; refusalCode: string | null } {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
+  const details = error instanceof HttpError ? error.details as { code?: unknown } | undefined : undefined;
+  const code = details?.code ?? (cause as { code?: unknown } | null)?.code;
+  return { refusalType: cause instanceof Error ? cause.constructor.name : typeof cause, refusalCode: typeof code === "string" ? code : null };
 }
 
 type ContinuationClass = "fresh" | "backlog";
@@ -801,6 +958,135 @@ export function unresolvedExecutionDispositions(db: Db, limit: number) {
     .limit(limit);
 }
 
+function recoveryStillCurrent(task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
+  action: typeof issueRecoveryActions.$inferSelect) {
+  return !isSupersededConversationRun(task, run) && !isSupersededGitHubReviewRun(run) &&
+    action.returnOwnerAgentId !== null && task.assigneeAgentId === action.returnOwnerAgentId &&
+    !["done", "cancelled"].includes(task.status) &&
+    (!task.executionRunId || task.executionRunId === run.id) && (!task.checkoutRunId || task.checkoutRunId === run.id);
+}
+
+/** Backoff cannot postpone a handoff past the bound, but the task can change while the system waits. */
+export async function handOffAgedNativeTerminalHolds(db: Db, now: Date) {
+  const due = and(systemHeldNativeTerminalHoldCondition(),
+    sql`date_trunc('milliseconds', ${issueRecoveryActions.createdAt})
+      <= ${new Date(now.getTime() - NATIVE_TERMINAL_HOLD_HANDOFF_MS).toISOString()}::timestamptz`);
+  const candidates = await db.select({ id: issueRecoveryActions.id, companyId: issueRecoveryActions.companyId,
+    sourceIssueId: issueRecoveryActions.sourceIssueId, runId: canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`) })
+    .from(issueRecoveryActions).where(due);
+  for (const { id, companyId, sourceIssueId, runId } of candidates) {
+    if (!runId) continue;
+    await db.transaction(async tx => {
+      // Match the disposition pass's lock order. A competing settlement or adoption wins before the last read.
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, sourceIssueId))).for("update");
+      // The committer locks the coordinator before the issue. Never wait for it here.
+      // runId is the primary key. A plain read distinguishes a skipped row (defer)
+      // from a run that never had a coordinator (the ordinary handoff still applies).
+      const coordinatorKey = and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId));
+      const [coordinator] = await tx.select({ phase: nativeRunFinalizations.phase, leaseOwner: nativeRunFinalizations.leaseOwner,
+        runOnly: runOnlyCancellationCondition(tx as unknown as Db) }).from(nativeRunFinalizations)
+        .where(coordinatorKey).for("update", { skipLocked: true });
+      if (!coordinator && (await tx.select({ id: nativeRunFinalizations.runId }).from(nativeRunFinalizations)
+        .where(coordinatorKey)).length) return;
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).for("update");
+      const [action] = await tx.select().from(issueRecoveryActions).where(and(due, eq(issueRecoveryActions.id, id),
+        eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, sourceIssueId),
+        sql`${issueRecoveryActions.evidence}->>'runId' = ${runId}`)).for("update");
+      if (!task || !run || !action || (run.nativeIssueId ?? run.contextSnapshot?.issueId) !== task.id) return;
+      if (coordinator?.phase === "committed" && !coordinator.runOnly) {
+        if (!coordinator.leaseOwner) await settleLockedCommittedHold(tx as unknown as Db, task, run, action, now);
+        return;
+      }
+      if (!recoveryStillCurrent(task, run, action)) {
+        const sourceTerminal = ["done", "cancelled"].includes(task.status);
+        const settled = await issueRecoveryActionService(tx).resolveActiveForIssue({ companyId, sourceIssueId, actionId: id,
+          status: "resolved", outcome: "cancelled", sourceTerminal,
+          resolutionNote: sourceTerminal ? SOURCE_TERMINAL_RESOLUTION : "The stopped run no longer owns this task." });
+        if (settled) await persistActivity(tx, {
+          companyId, actorType: "system", actorId: "execution-recovery", runId,
+          action: "issue.execution_recovery_settled", entityType: "issue", entityId: sourceIssueId,
+          details: { recoveryActionId: id, outcome: settled.outcome, reason: "recovery_no_longer_current" },
+        });
+        return;
+      }
+      if (action.cause === NATIVE_PROVIDER_CRASH_HOLD_CAUSE) {
+        // A crash left the task in progress. Block only if the original task decision still stands.
+        return handOffProviderCrash(tx as unknown as Db, action, "recovery_time_bound", now);
+      }
+      await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now }).where(eq(issueRecoveryActions.id, id));
+      await notifyIssueGraphRecovery(tx, { companyId, issueId: sourceIssueId });
+      await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_time_bound");
+    });
+  }
+}
+
+/** Open native terminal holds whose run's status decision the finalizer has since committed and let go of. */
+export function committedResultNativeTerminalHolds(db: Db, limit: number) {
+  return db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
+      eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${issueRecoveryActions.evidence}->>'runId'`))))
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, heartbeatRuns.companyId),
+      eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .where(and(
+      inArray(issueRecoveryActions.status, ["active", "escalated"]),
+      eq(issueRecoveryActions.kind, "active_run_watchdog"),
+      eq(issueRecoveryActions.cause, NATIVE_TERMINAL_HOLD_CAUSE),
+      // A settled task decision, not just a committed record of the cancellation.
+      eq(nativeRunFinalizations.phase, "committed"),
+      isNull(nativeRunFinalizations.leaseOwner),
+      not(runOnlyCancellationCondition(db)),
+    ))
+    .limit(limit);
+}
+
+/**
+ * The finalizer committed the stopped run's status decision after the release held the task: that
+ * decision owns the task, and nothing is left to reconcile. Settle the hold; a Blocked status this failure set
+ * goes back to todo, so the task continues through its normal path, as when the result commits first.
+ */
+export async function settleCommittedResultNativeTerminalHolds(db: Db, now: Date) {
+  for (const { id } of await committedResultNativeTerminalHolds(db, 25)) {
+    await db.transaction(async tx => {
+      const [action] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id));
+      if (!action || !["active", "escalated"].includes(action.status) || typeof action.evidence.runId !== "string") return;
+      // Same issue -> coordinator -> run order as the disposition pass.
+      const [task] = await tx.select().from(issues).where(and(eq(issues.companyId, action.companyId),
+        eq(issues.id, action.sourceIssueId))).for("update");
+      const [coordinator] = await tx.select().from(nativeRunFinalizations).where(and(
+        eq(nativeRunFinalizations.companyId, action.companyId), eq(nativeRunFinalizations.runId, action.evidence.runId),
+        not(runOnlyCancellationCondition(tx as unknown as Db))))
+        .for("update");
+      const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, action.companyId),
+        eq(heartbeatRuns.id, action.evidence.runId))).for("update");
+      const [held] = await tx.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, id)).for("update");
+      if (!task || !run || !held || !["active", "escalated"].includes(held.status)
+        || coordinator?.phase !== "committed" || coordinator.leaseOwner) return;
+      await settleLockedCommittedHold(tx as unknown as Db, task, run, held, now);
+    });
+  }
+}
+
+async function settleLockedCommittedHold(tx: Db, task: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
+  held: typeof issueRecoveryActions.$inferSelect, now: Date) {
+  const note = "The run's result was committed; its status decision stands.";
+  await tx.update(issueRecoveryActions).set({ status: "resolved", outcome: "false_positive", resolvedAt: now,
+    updatedAt: now, nextAction: note, resolutionNote: note, wakePolicy: null, monitorPolicy: null })
+    .where(eq(issueRecoveryActions.id, held.id));
+  // A Blocked status a newer decision owns (for example the arbiter's own block) stays.
+  if (holdOwnsBlockedStatus(held, task, run)) {
+    await tx.update(issues).set({ status: "todo", blockedTransitionAt: null, blockedOwnerNotifiedAt: null, updatedAt: now })
+      .where(and(eq(issues.companyId, task.companyId), eq(issues.id, task.id)));
+    await persistActivity(tx, { companyId: task.companyId, actorType: "system",
+      actorId: "execution-recovery", action: "issue.updated", entityType: "issue", entityId: task.id, runId: run.id,
+      details: { status: "todo", previousStatus: "blocked", reason: "native_result_committed",
+        _previous: { status: "blocked" } } });
+  }
+  await persistActivity(tx, { companyId: task.companyId, actorType: "system",
+    actorId: "execution-recovery", action: "issue.execution_recovery_settled", entityType: "issue",
+    entityId: task.id, runId: run.id,
+    details: { recoveryActionId: held.id, outcome: "false_positive", reason: "native_result_committed" } });
+}
+
 export function obsoleteExecutionConversationHold() {
   return and(
     conversationRecoveryActionPredicate(),
@@ -859,6 +1145,8 @@ export async function settleUnrecoverableExecutions(
       });
     }
   });
+  await settleCommittedResultNativeTerminalHolds(db, now);
+  await handOffAgedNativeTerminalHolds(db, now);
   // Filter eligibility before applying the batch limit. A queue of sessions
   // awaiting replacement must not starve settled incidents behind it.
   const candidates = await unresolvedExecutionDispositions(db, 25);
@@ -930,7 +1218,9 @@ export async function settleUnrecoverableExecutions(
           const [hold] = resumeHold ? await supersedingNativeWorkspaceHold(tx as unknown as Db, {
             companyId: run.companyId, issueId: task.id, runId: run.id,
           }).limit(1).for("update") : [];
-          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, { action, run, coordinator, now });
+          if (!hold) return void await continueNativeInterruption(tx as unknown as Db, {
+            action, run, coordinator, now, current: recoveryStillCurrent(task, run, action),
+          });
           await notifyExecutionRunWork(tx, { companyId: run.companyId, runId: run.id });
           const note = "Exact session recovery stopped. The recorded workspace recovery holds this execution without replaying its actions.";
           await tx.update(issueRecoveryActions).set({ status: "cancelled", outcome: "cancelled",
@@ -975,14 +1265,7 @@ export async function settleUnrecoverableExecutions(
           return;
         // A GitHub review the system stopped as superseded is never continued automatically: a continuation would
         // carry the old review's GitHub delivery to an old head. Its hold is settled under the no-replay policy.
-        const current =
-          !isSupersededConversationRun(task, run) &&
-          !isSupersededGitHubReviewRun(run) &&
-          action.returnOwnerAgentId !== null &&
-          task.assigneeAgentId === action.returnOwnerAgentId &&
-          !["done", "cancelled"].includes(task.status) &&
-          (!task.executionRunId || task.executionRunId === run.id) &&
-          (!task.checkoutRunId || task.checkoutRunId === run.id);
+        const current = recoveryStillCurrent(task, run, action);
         // A completed save is decided here only when that leaves a route: the run continues from its saved work.
         // Settling any other completed save would only trade the hold for a Blocked task that nothing continues, so it
         // stays with its owner.
@@ -992,13 +1275,18 @@ export async function settleUnrecoverableExecutions(
         // waiting for a person.
         // A preparation that never started provider work keeps its own replay
         // lane, which takes over the settled hold; the held sweep follows it.
+        let freshLimitReached = false;
         if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
-          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending") {
+          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
+              (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
+          }
+          if (fresh.kind === "person_owned" && fresh.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
+            freshLimitReached = true;
           }
         }
         const note = executionRecoverySettlementNote({ current, cause: action.cause,
@@ -1017,6 +1305,7 @@ export async function settleUnrecoverableExecutions(
             .update(issues)
             .set({
               status: "blocked",
+              ...(task.status !== "blocked" ? { blockedTransitionAt: now, blockedOwnerNotifiedAt: null } : {}),
               executionRunId: null,
               checkoutRunId: null,
               updatedAt: now,
@@ -1035,9 +1324,14 @@ export async function settleUnrecoverableExecutions(
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
         }
+        // A legacy preparation that outlived its controller or lease reached
+        // this refusal without cleanup proof. Hand it off, never acknowledge it.
+        const abandonedStop = run.runtimeMode === "legacy" && isLegacyPreparationWait(action);
+        const handOff = current && action.ownerType === "system" && (abandonedStop || NATIVE_HANDOFF_CAUSES.includes(action.cause));
         await tx
           .update(issueRecoveryActions)
           .set({
+            ...(handOff ? { ownerType: "board" as const } : {}),
             status: "resolved",
             outcome: current ? "blocked" : "cancelled",
             resolvedAt: now,
@@ -1051,6 +1345,17 @@ export async function settleUnrecoverableExecutions(
               ...(nativeFailureBlock ? { nativeFailureBlock } : {}),
               ...(nativeBootstrapFailureBlock ? { nativeBootstrapFailureBlock } : {}),
               ...(legacyCancellationBlock ? { legacyCancellationBlock } : {}),
+              ...(freshLimitReached
+                ? {
+                    [FRESH_CONTINUATION_CHECK_KEY]: {
+                      kind: "person_owned",
+                      reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON,
+                      checks: 1,
+                      checkedAt: now.getTime(),
+                      nextCheckAt: null,
+                    },
+                  }
+                : {}),
               automaticRecovery: {
                 policy: "preserve_without_replay_v1",
                 runId: run.id,
@@ -1061,6 +1366,11 @@ export async function settleUnrecoverableExecutions(
             },
           })
           .where(eq(issueRecoveryActions.id, action.id));
+        // A superseded or cancelled task has no work for a person, even though the hold is retired.
+        if (handOff) {
+          if (abandonedStop) await notifyIssueGraphRecovery(tx, { companyId: task.companyId, issueId: task.id });
+          await logRecoveryAssignment(tx, { ...action, ownerType: "board" }, action, "recovery_refused");
+        }
         await persistActivity(tx as unknown as Db, {
           companyId: run.companyId,
           actorType: "system",

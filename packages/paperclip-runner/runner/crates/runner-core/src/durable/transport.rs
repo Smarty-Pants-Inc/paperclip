@@ -1219,7 +1219,10 @@ impl AuthenticatedTransport {
     ) -> Result<Option<Value>, DurableRunnerError> {
         use rustix::event::{poll, PollFd, PollFlags, Timespec};
 
-        let deadline = Instant::now() + RUNTIME_READ_TIMEOUT;
+        let read_deadline = Instant::now() + RUNTIME_READ_TIMEOUT;
+        let deadline = source
+            .wake_at
+            .map_or(read_deadline, |wake| wake.min(read_deadline));
         // Read tungstenite/rustls buffers as well as the kernel socket before
         // considering provider readiness. Never let both-ready select provider.
         if let Some(message) = self.receive_queued_json()? {
@@ -1866,6 +1869,7 @@ mod tests {
     #[cfg(unix)]
     include!("tests/acpx_park_relaunch.rs");
     include!("tests/ack_release_poll.rs");
+    include!("tests/exit_reason.rs");
     include!("tests/indeterminate_terminal_ack.rs");
     include!("tests/listener_silent_controller.rs");
     include!("tests/loopback_nodelay.rs");

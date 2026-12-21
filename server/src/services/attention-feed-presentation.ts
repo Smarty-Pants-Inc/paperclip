@@ -24,10 +24,12 @@ import {
   type AttentionDetailImage,
   type AttentionItem,
   type AttentionProjectRef,
+  type AttentionSubject,
   type AttentionWorkspaceRef,
   type IssueReviewPolicy,
 } from "@paperclipai/shared";
 import { firstApprovalIssueId } from "./approval-visibility.js";
+import { issueStatusProjectionFields } from "./issue-display-status.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { groupedSourcePredicate } from "./attention-summary-enrichment.js";
 import { pullRequestSeedProductCondition } from "./decision-queue-seed-rules.js";
@@ -51,6 +53,8 @@ export type IssueSummaryRow = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   conversationAgentId?: string | null;
+  executionWorkspaceId?: string | null;
+  statusProjection?: Pick<AttentionSubject, "displayStatus" | "unblockDescriptor">;
   createdAt: Date;
   updatedAt: Date;
   project: AttentionProjectRef | null;
@@ -455,6 +459,9 @@ export async function materializeAndReadQueueAndTriage(
   readDb: Db,
   companyId: string,
   items: AttentionItem[],
+  options?: {
+    preloadedTriageRows?: Array<typeof decisionTriage.$inferSelect>;
+  },
 ): Promise<{
   queueRows: QueueMembershipRow[];
   triageRows: Array<typeof decisionTriage.$inferSelect>;
@@ -469,11 +476,13 @@ export async function materializeAndReadQueueAndTriage(
     decisionQueueItems.sourceId,
     items,
   );
-  const triagePredicate = groupedSourcePredicate(
-    decisionTriage.sourceKind,
-    decisionTriage.sourceId,
-    items,
-  );
+  const triagePredicate = options?.preloadedTriageRows
+    ? undefined
+    : groupedSourcePredicate(
+        decisionTriage.sourceKind,
+        decisionTriage.sourceId,
+        items,
+      );
   const prCandidateIssueIds = [
     ...new Set(items.map(attentionSeedIssueId).filter((id): id is string => Boolean(id))),
   ];
@@ -492,27 +501,36 @@ export async function materializeAndReadQueueAndTriage(
       )),
     (async () => {
       if (prCandidateIssueIds.length === 0) return new Set<string>();
-      const found = new Set<string>();
+      const chunks: string[][] = [];
       for (let start = 0; start < prCandidateIssueIds.length; start += WORK_PRODUCT_ISSUE_CHUNK_SIZE) {
-        const chunk = prCandidateIssueIds.slice(start, start + WORK_PRODUCT_ISSUE_CHUNK_SIZE);
-        const rows = await readDb
-          .select({ issueId: issueWorkProducts.issueId })
-          .from(issueWorkProducts)
-          .where(and(
-            pullRequestSeedProductCondition(companyId),
-            sql`${issueWorkProducts.issueId} = any(${sql.param(chunk)}::uuid[])`,
-          ));
+        chunks.push(prCandidateIssueIds.slice(start, start + WORK_PRODUCT_ISSUE_CHUNK_SIZE));
+      }
+      const chunkRows = await Promise.all(
+        chunks.map((chunk) =>
+          readDb
+            .select({ issueId: issueWorkProducts.issueId })
+            .from(issueWorkProducts)
+            .where(and(
+              pullRequestSeedProductCondition(companyId),
+              sql`${issueWorkProducts.issueId} = any(${sql.param(chunk)}::uuid[])`,
+            )),
+        ),
+      );
+      const found = new Set<string>();
+      for (const rows of chunkRows) {
         for (const row of rows) found.add(row.issueId);
       }
       return found;
     })(),
     queryQueueMemberships(readDb, companyId, queuePredicate),
-    triagePredicate
-      ? readDb
-          .select()
-          .from(decisionTriage)
-          .where(and(eq(decisionTriage.companyId, companyId), triagePredicate))
-      : Promise.resolve([]),
+    options?.preloadedTriageRows
+      ? Promise.resolve(options.preloadedTriageRows)
+      : triagePredicate
+        ? readDb
+            .select()
+            .from(decisionTriage)
+            .where(and(eq(decisionTriage.companyId, companyId), triagePredicate))
+        : Promise.resolve([]),
   ]);
 
   const queueByKey = new Map(seededQueues.map((row) => [row.key, row]));
@@ -594,6 +612,7 @@ export async function issueSummaryMap(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId,
+        executionWorkspaceId: issues.executionWorkspaceId,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
       })
@@ -618,6 +637,8 @@ export async function issueSummaryMap(
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
+      executionWorkspaceId: issues.executionWorkspaceId,
+      ...issueStatusProjectionFields(),
       createdAt: issues.createdAt,
       updatedAt: issues.updatedAt,
       projectId: projects.id,
@@ -645,6 +666,8 @@ export async function issueSummaryMap(
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     conversationAgentId: row.conversationAgentId,
+    executionWorkspaceId: row.executionWorkspaceId,
+    statusProjection: { displayStatus: row.displayStatus, unblockDescriptor: row.unblockDescriptor },
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     project: row.projectId && row.projectName ? {
@@ -669,11 +692,12 @@ export async function issueImageMap(
 ) {
   const ids = [...new Set(issueIds.filter((value): value is string => Boolean(value)))];
   if (ids.length === 0) return new Map<string, AttentionDetailImage[]>();
-  const rows = await db
+  const rankedImages = db
     .select({
       issueId: issueAttachments.issueId,
       assetId: issueAttachments.assetId,
       originalFilename: assets.originalFilename,
+      rn: sql<number>`row_number() over (partition by ${issueAttachments.issueId} order by ${issueAttachments.createdAt} asc, ${issueAttachments.id} asc)`.as("rn"),
     })
     .from(issueAttachments)
     .innerJoin(assets, eq(issueAttachments.assetId, assets.id))
@@ -683,12 +707,21 @@ export async function issueImageMap(
       inUuidArray(issueAttachments.issueId, ids),
       sql`${assets.contentType} like 'image/%'`,
     ))
-    .orderBy(asc(issueAttachments.issueId), asc(issueAttachments.createdAt), asc(issueAttachments.id));
+    .as("ranked_images");
+
+  const rows = await db
+    .select({
+      issueId: rankedImages.issueId,
+      assetId: rankedImages.assetId,
+      originalFilename: rankedImages.originalFilename,
+    })
+    .from(rankedImages)
+    .where(sql`${rankedImages.rn} <= ${DETAIL_IMAGE_LIMIT}`)
+    .orderBy(asc(rankedImages.issueId), asc(rankedImages.rn));
 
   const map = new Map<string, AttentionDetailImage[]>();
   for (const row of rows) {
     const images = map.get(row.issueId) ?? [];
-    if (images.length >= DETAIL_IMAGE_LIMIT) continue;
     images.push({ assetId: row.assetId, alt: row.originalFilename ?? null });
     map.set(row.issueId, images);
   }
@@ -737,7 +770,7 @@ export async function blockingIssueMap(
   const ids = [...new Set(blockedIssueIds.filter((value): value is string => Boolean(value)))];
   if (ids.length === 0) return new Map<string, BlockingIssueSummary>();
   const rows = await db
-    .select({
+    .selectDistinctOn([issueRelations.relatedIssueId], {
       blockedIssueId: issueRelations.relatedIssueId,
       id: issues.id,
       identifier: issues.identifier,
@@ -754,11 +787,7 @@ export async function blockingIssueMap(
       readCondition,
     ))
     .orderBy(asc(issueRelations.relatedIssueId), asc(issueRelations.createdAt), asc(issueRelations.id));
-  const map = new Map<string, BlockingIssueSummary>();
-  for (const row of rows) {
-    if (!map.has(row.blockedIssueId)) {
-      map.set(row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title });
-    }
-  }
-  return map;
+  return new Map<string, BlockingIssueSummary>(
+    rows.map((row) => [row.blockedIssueId, { id: row.id, identifier: row.identifier, title: row.title }]),
+  );
 }

@@ -3,9 +3,9 @@ import request from "supertest";
 import { execFileSync } from "node:child_process";
 import { rmSync, mkdirSync, writeFileSync, cpSync, readFileSync, existsSync, mkdtempSync } from "node:fs";
 import path from "node:path";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
-import { eq } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { activityLog, applyPendingMigrations, closeRegisteredClients, companies, createDb, plugins } from "@paperclipai/db";
+import { eq, inArray } from "drizzle-orm";
 import type { PluginRecord } from "@paperclipai/shared";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { pluginLoader, type PluginRuntimeServices } from "../services/plugin-loader.js";
@@ -47,7 +47,18 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     db = createDb(database.connectionString);
     peer = createDb(database.connectionString);
   }, 90_000);
+  const companiesBeforeTest = new Set<string>();
+  beforeEach(async () => {
+    companiesBeforeTest.clear();
+    for (const row of await db.select({ id: companies.id }).from(companies)) companiesBeforeTest.add(row.id);
+  });
   afterEach(async () => {
+    // Delete only the activity of companies this test created. A database given by
+    // PAPERCLIP_BUNDLED_PLUGIN_TEST_DATABASE_URL may hold run and session activity.
+    const created = (await db.select({ id: companies.id }).from(companies))
+      .map((row) => row.id)
+      .filter((id) => !companiesBeforeTest.has(id));
+    if (created.length > 0) await db.delete(activityLog).where(inArray(activityLog.companyId, created));
     await db.delete(plugins);
     await db.delete(companies);
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
@@ -336,5 +347,61 @@ describePostgres("bundled image registration in PostgreSQL", () => {
     const row = (await pluginRegistryService(db).getByKey(image.manifest.id))!;
     expect(row.packagePath).toBe(image.packageRoot);
     await expect(loader.installPlugin({ localPath: image.packageRoot })).rejects.toThrow(/already installed/);
+  });
+
+  it("keeps upgrade_pending plugins guarded against forged plugin.enabled activity rows after an operator disable", async () => {
+    const image = fixture();
+    await loaderFor(image).installPlugin({ localPath: image.packageRoot });
+    const registry = pluginRegistryService(db);
+    const row = (await registry.getByKey(image.manifest.id))!;
+    const [company] = await db.insert(companies).values({ name: "Audit Co", issuePrefix: "AUD" }).returning();
+
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "plugin",
+      actorId: row.id,
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(false);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "operator-1",
+      action: "plugin.disabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:01:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.insert(activityLog).values({
+      companyId: company!.id,
+      actorType: "user",
+      actorId: "board-member-2",
+      action: "plugin.enabled",
+      entityType: "plugin",
+      entityId: row.id,
+      createdAt: new Date("2026-01-01T00:02:00Z"),
+    });
+    expect(await registry.wasOperatorDisabled(row.id)).toBe(true);
+
+    await db.update(plugins).set({ status: "upgrade_pending" }).where(eq(plugins.id, row.id));
+    await ensureBundledPlugins(
+      image.installs,
+      { registry, loader: loaderFor(image), lifecycle: { load: vi.fn() }, logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } },
+      {
+        reinstallUninstalled: true,
+        preservePackagePath: true,
+        autoApproveDistributionCapabilities: true,
+        recoverUpgradePendingDistributionPlugins: true,
+      },
+    );
+    expect((await registry.getById(row.id))?.status).toBe("upgrade_pending");
   });
 });

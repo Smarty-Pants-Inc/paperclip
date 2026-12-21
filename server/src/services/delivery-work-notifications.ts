@@ -37,10 +37,13 @@ export const DELIVERY_QUEUES = {
   scheduledRetryDispatch: "scheduled-retry-dispatch",
   queuedRunDispatch: "queued-run-dispatch",
   runStartHandover: "run-start-handover",
+  /** A run waits on a warm session another controller holds: that controller hands it over now. */
+  nativeWarmOwnerHandover: "native-warm-owner-handover",
   reattachPhase: "reattach-phase",
   statusCardEvaluation: "status-card-evaluation",
   runEvidenceMigration: "run-evidence-migration",
   providerTraceRetention: "provider-trace-retention",
+  obsoleteStallTraceSeal: "obsolete-stall-trace-seal",
   nativeRunnerEvidenceRetention: "native-runner-evidence-retention",
   skillVersionRetention: "skill-version-retention",
   externalObjectRefresh: "external-object-refresh",
@@ -86,6 +89,8 @@ export const DELIVERY_QUEUES = {
   decisionContinuation: "decision-continuation",
 
   decisionArchiveDelivery: "decision-archive-delivery",
+  decisionPrioritization: "decision-prioritization",
+  decisionProfileDistillation: "decision-profile-distillation",
   toolConnectionHealth: "tool-connection-health",
   toolConnectionContentDeletion: "tool-connection-content-deletion",
   googlePendingRevocation: "google-pending-revocation",

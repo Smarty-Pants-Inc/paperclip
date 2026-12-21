@@ -8,9 +8,10 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  useLayoutEffect,
   useId,
   useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -24,7 +25,7 @@ import { cn } from "@/lib/utils";
 import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
-import { isSelectionInsideList } from "@/lib/list-editing";
+import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
   DRAFT_DEBOUNCE_MS,
@@ -77,10 +78,7 @@ import {
   AttachmentTitle,
 } from "@/components/ui/attachment";
 import { fileKindForName, formatFileSize, isImageAttachment } from "./task-chat-attachments";
-import {
-  MarkdownEditor,
-  type MarkdownEditorRef,
-} from "@/components/MarkdownEditor";
+import { MarkdownEditor, type MarkdownEditorRef, type MentionOption } from "@/components/MarkdownEditor";
 import { nextWorkMode } from "@/lib/work-mode-meta";
 import { trackRecentAssigneeSelection } from "@/lib/recent-assignees";
 import {
@@ -88,7 +86,6 @@ import {
   type InlineEntityOption,
 } from "@/components/InlineEntitySelector";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import type { MentionOption } from "@/components/MarkdownEditor";
 import type { IssueAttachment, IssueComment, IssueWorkMode } from "@paperclipai/shared";
 import type { RunnerGoalCapability } from "@paperclipai/shared";
 import { antigravitySwarmAvailable, SWARM_REQUEST_MAX_CHARS, taskRetryModelCorrectionSchema, type TaskRetryModelCorrection } from "@paperclipai/shared";
@@ -177,7 +174,13 @@ interface TaskChatComposerProps {
     runSettings: ComposerRunSettings | null;
     onRunSettingsChange: (settings: ComposerRunSettings | null) => void;
   };
-  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean };
+  deliveryRun?: { id: string; canSteer: boolean; waitsForReply: boolean; hasBacklog: boolean; steersByDefault?: boolean;
+    /** The agent's own default for a plain Send while it works (Queue or Interrupt); absent keeps Steer as today. */
+    defaultMode?: Exclude<ChatSendMode, "steer">;
+    /** The server would take a Steer into this reply now; absent falls back to canSteer. */
+    offersSteer?: boolean;
+    /** The server would apply a saved default the page holds back: a plain Send and a picked Steer post Steer explicitly. */
+    postSteer?: boolean; };
   confirmedSubmissionIds?: ReadonlySet<string>;
   onRetainedSubmissionChange?: (requestId: string | null) => void;
   onRestoreReady?: () => void;
@@ -190,6 +193,7 @@ interface TaskChatComposerProps {
   onWorkModeChange?: (mode: IssueWorkMode) => Promise<void> | void;
   disabled?: boolean;
   disabledReason?: string | null;
+  resendHeld?: boolean; // keep a waiting send, but send nothing by itself
   placeholder?: string;
   /** Preferred upload path: attaches the file to the task (mirrors legacy). */
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
@@ -402,6 +406,7 @@ export function TaskChatComposer({
   onWorkModeChange,
   disabled = false,
   disabledReason,
+  resendHeld = false,
   placeholder,
   onAttachImage,
   onImageUpload,
@@ -472,6 +477,7 @@ export function TaskChatComposer({
   const [actionError, setActionError] = useState<string | null>(null);
   const [interruptNoticeDraftKey, setInterruptNoticeDraftKey] = useState<string | undefined | null>(null);
   const showInterruptNotice = interruptNoticeDraftKey === draftKey;
+  const attachmentDescriptionId = useId();
   const [attachments, setAttachmentState] = useState<ComposerAttachment[]>(
     () =>
       draftKey
@@ -793,38 +799,82 @@ export function TaskChatComposer({
   const showSwarmHint = !creation && !queuedEdit && !conversationMode && assigneeValue.startsWith("agent:") &&
     antigravitySwarmAvailable(modelAgents?.get(assigneeValue.slice(6)), swarmSetting, pendingMode) &&
     Boolean(parseSwarmCommand(body)?.request);
+  const assigneeAgentId = assigneeValue.startsWith("agent:")
+    ? assigneeValue.slice("agent:".length)
+    : null;
+  const assigneeAgentName = assigneeAgentId
+    ? (agentMap?.get(assigneeAgentId)?.name ?? modelAgents?.get(assigneeAgentId)?.name)
+    : undefined;
   const assigneeLabel =
-    reassignOptions?.find((o) => o.id === assigneeValue)?.label ?? "Unassigned";
+    reassignOptions?.find((o) => o.id === assigneeValue)?.label
+    ?? assigneeAgentName
+    ?? "Unassigned";
   const assigneeName =
     assigneeLabel === "Unassigned" ? "the agent" : assigneeLabel;
   const phoneRow = mobile && !creation && !queuedEdit;
   const effectivePlaceholder = queuedEdit
     ? "Edit queued message…"
     : (placeholder ?? (phoneRow && pendingMode === "standard" ? "Message…" : modePlaceholder(pendingMode, assigneeName, mobile)));
-  const planCommandOption: ActionCommandOption = {
-    id: "action:plan",
-    kind: "action",
-    command: "plan",
-    name: "Plan",
-    description: "Plan before acting. Nothing changes until you accept the plan.",
-    aliases: ["plan", "planning"],
-  };
   const goalUnavailable = runnerGoalCapability?.availability !== "available";
-  const goalCommandOption: ActionCommandOption = {
-    id: "action:goal",
-    kind: "action",
-    command: "goal",
-    name: "Goal",
-    description:
-      !runnerGoalCapability || runnerGoalCapability.verified === false
-        ? "Support will be verified when the session starts."
-        : "Pursue work across turns.",
-    aliases: ["goal", "pursue", "continue"],
-    disabled: goalUnavailable && runnerGoalCapability !== null,
-    disabledReason:
-      runnerGoalCapability?.reason ??
-      "Session goals are unsupported by this agent.",
-  };
+  const hasRunnerGoalCapability = runnerGoalCapability !== null;
+  const runnerGoalVerified = runnerGoalCapability?.verified;
+  const runnerGoalReason = runnerGoalCapability?.reason;
+  const hasCreation = Boolean(creation);
+  const hasWorkModeChange = Boolean(onWorkModeChange);
+  const hasQueuedEdit = Boolean(queuedEdit);
+  const editorActionCommands = useMemo<ActionCommandOption[]>(() => {
+    if (conversationMode) {
+      return [{
+        id: "action:new",
+        kind: "action",
+        command: "new",
+        name: "New session",
+        description: "Start fresh context here, preserving conversation history.",
+        aliases: ["new"],
+        disabled,
+      }];
+    }
+    const planCommandOption: ActionCommandOption = {
+      id: "action:plan",
+      kind: "action",
+      command: "plan",
+      name: "Plan",
+      description: "Plan before acting. Nothing changes until you accept the plan.",
+      aliases: ["plan", "planning"],
+    };
+    if (hasCreation) {
+      return hasWorkModeChange ? [planCommandOption] : [];
+    }
+    const goalCommandOption: ActionCommandOption = {
+      id: "action:goal",
+      kind: "action",
+      command: "goal",
+      name: "Goal",
+      description:
+        !hasRunnerGoalCapability || runnerGoalVerified === false
+          ? "Support will be verified when the session starts."
+          : "Pursue work across turns.",
+      aliases: ["goal", "pursue", "continue"],
+      disabled: goalUnavailable && hasRunnerGoalCapability,
+      disabledReason:
+        runnerGoalReason ??
+        "Session goals are unsupported by this agent.",
+    };
+    // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
+    return hasWorkModeChange && !hasQueuedEdit
+      ? [planCommandOption, goalCommandOption]
+      : [goalCommandOption];
+  }, [
+    conversationMode,
+    disabled,
+    goalUnavailable,
+    hasCreation,
+    hasQueuedEdit,
+    hasRunnerGoalCapability,
+    hasWorkModeChange,
+    runnerGoalReason,
+    runnerGoalVerified,
+  ]);
 
   function updatePendingAssignee(value: string | null) {
     setPendingAssignee(value);
@@ -1108,7 +1158,8 @@ export function TaskChatComposer({
   const noteOnly = !conversationMode && !creation && !queuedEdit && issueStatus === "cancelled";
   const offerReopen = noteOnly && !showStop && assigneeValue.startsWith("agent:");
   const splitSend = Boolean(offerDelivery || offerReopen);
-  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.waitsForReply ? "Send, after this reply" : "Send";
+  const defaultSendLabel = noteOnly ? "Add note" : offerDelivery?.defaultMode === "interrupt" ? "Send now, stop this reply"
+    : offerDelivery?.waitsForReply || offerDelivery?.defaultMode === "queue" ? "Send, after this reply" : "Send";
   const SendControlGroup = splitSend ? "div" : Fragment;
   const sendDisabled = disabled || (Boolean(pause) && !canResetPausedConversation) || submitting || !!uncertainSubmission ||
     uploadPending || uploadFailed || Boolean(creation?.submitDisabled) || (body.trim().length === 0 && attachedRefs.length === 0 && !creation?.canSubmitWithoutBody);
@@ -1365,7 +1416,14 @@ export function TaskChatComposer({
       ];
       // The exact request is stored before it is sent, so a lost response or
       // an outage can resend it with the same ID instead of losing it.
-      const deliveryMode = mode ?? (offerDelivery?.canSteer || offerDelivery?.steersByDefault ? "steer" : undefined);
+      // A person's choice for this message wins; then the agent's default; then Steer where the reply takes it.
+      const deliveryMode = mode ?? offerDelivery?.defaultMode ??
+        (offerDelivery?.canSteer || offerDelivery?.steersByDefault || offerDelivery?.postSteer ? "steer" : undefined);
+      // Only a person's pick goes to the server; a plain Send lets the server apply the agent's default. Steer is
+      // sent only against a Queue or Interrupt default, where leaving it out would let the default win, and always
+      // where the server would apply a saved default the page holds back (postSteer), plain Send included.
+      const posted = offerDelivery?.postSteer && deliveryMode === "steer" ? true
+        : mode !== undefined && (mode !== "steer" || offerDelivery?.defaultMode !== undefined);
       request = {
         body: fullBody,
         ...(reopen === undefined ? {} : { reopen }),
@@ -1373,7 +1431,7 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
-        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id } } : {}),
+        ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted } } : {}),
       };
       if (draftKey) {
         saveDraft(draftKey, submittedBody);
@@ -1540,7 +1598,7 @@ export function TaskChatComposer({
     // Only Interrupt depends on the reply still being live. Keep the saved
     // payload and key; this choice affects delivery only if it hasn't saved yet.
     const chatDelivery: ChatSendDelivery | undefined = request.chatDelivery?.mode === "interrupt"
-      ? deliveryRun ? { mode: "interrupt", runId: deliveryRun.id } : undefined
+      ? deliveryRun ? { ...request.chatDelivery, runId: deliveryRun.id } : undefined
       : request.chatDelivery;
     let savedComment: IssueComment | void;
     try {
@@ -1574,6 +1632,7 @@ export function TaskChatComposer({
     sourceId: `task-chat-composer:${resendSourceId}`,
     active: !retainedSendConfirmed && Boolean(replayableRequest(uncertainSubmission, draftOwner)) && !submitting,
     resend: resendUncertainSubmission,
+    auto: !resendHeld,
   });
 
   /** Stop resending; the text stays in the editor to edit or send again. */
@@ -1613,10 +1672,13 @@ export function TaskChatComposer({
     </Button>
   ) : null;
 
+  // Swapping editors can lose a new task's draft. Stop also needs synchronous setValue and caret restore.
+  const ComposerEditor = MarkdownEditor;
   // Share the editor instance/handlers between the legacy layout and the phone row.
   const composerInput = (
     <div
       data-testid="task-chat-composer-input"
+      className={phoneRow ? undefined : "min-h-(--sz-48px)"}
       onScrollEndCapture={phoneRow ? (event) => {
         const field = event.target;
         if (!(field instanceof HTMLElement) || !field.classList.contains("task-chat-phone-editor")) return;
@@ -1631,7 +1693,7 @@ export function TaskChatComposer({
         }
       } : undefined}
     >
-      <MarkdownEditor
+      <ComposerEditor
         ref={editorRef}
         value={body}
         // A message is the agent's prompt: stored as typed, shown as Markdown in
@@ -1649,13 +1711,7 @@ export function TaskChatComposer({
         }
         readOnly={disabled || !!uncertainSubmission || Boolean(creation && (submitting || creation.readOnly))}
         mentions={mentions}
-        actionCommands={conversationMode ? [{
-          id: "action:new", kind: "action", command: "new", name: "New session",
-          description: "Start fresh context here, preserving conversation history.", aliases: ["new"],
-          disabled,
-        }] : creation ? (onWorkModeChange ? [planCommandOption] : [])
-          // A queued edit keeps its exact text, so /plan cannot select Plan mode there.
-          : onWorkModeChange && !queuedEdit ? [planCommandOption, goalCommandOption] : [goalCommandOption]}
+        actionCommands={editorActionCommands}
         onSubmit={() => void submit()}
         submitKey={submitKey}
         fileDropTarget="parent"
@@ -1703,6 +1759,7 @@ export function TaskChatComposer({
         <section
           id={takeover.anchoredInteractionId ? `interaction-${takeover.anchoredInteractionId}` : undefined}
           data-interaction-id={takeover.anchoredInteractionId}
+          data-decision-card
           data-testid="task-chat-composer-takeover"
           data-scrubbed-compact={scrubbedCompact ? "true" : undefined}
           className={cn(
@@ -1736,7 +1793,7 @@ export function TaskChatComposer({
             )}
             data-testid="task-chat-composer-takeover-header"
           >
-            {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
+            {(mobileSummary || scrubbedCompact) && <CircleHelp aria-hidden className={cn("tc-question-icon shrink-0 text-muted-foreground", mobileSummary ? "size-5" : "size-4")} />}
             <div className="min-w-0 flex-1">
               {mobileSummary && <div className="text-xs text-muted-foreground">Pending decision</div>}
               {mobileSummary ? (
@@ -1889,7 +1946,7 @@ export function TaskChatComposer({
           onClick={pendingTakeover?.onOpen}
           data-testid="task-chat-pending-input-indicator"
         >
-          <CircleHelp className="h-4 w-4 shrink-0" aria-hidden />
+          <CircleHelp className="tc-question-icon h-4 w-4 shrink-0" aria-hidden />
           <span className="min-w-0 flex-1 truncate">
             {pendingTakeover?.label ?? takeover?.label ?? "Pending input"}
           </span>
@@ -1953,13 +2010,15 @@ export function TaskChatComposer({
 
           {visibleAttachments.length > 0 ? (
             <AttachmentGroup
-              className="mb-1 px-1"
+              className={cn("mb-1 px-1", visibleAttachments.some((item) => item.status === "error") && "flex-wrap")}
               data-testid="task-chat-composer-attachments"
             >
-              {visibleAttachments.map((attachment) => {
+              {visibleAttachments.map((attachment, index) => {
                 const kind = fileKindForName(attachment.name);
                 const KindIcon = kind.icon;
                 const sizeLabel = formatFileSize(attachment.size);
+                const failed = attachment.status === "error";
+                const errorId = failed ? `${attachmentDescriptionId}-${index}` : undefined;
                 return (
                   <Attachment
                     key={attachment.id}
@@ -1983,10 +2042,14 @@ export function TaskChatComposer({
                       <AttachmentTitle className="max-w-48">
                         {attachment.name}
                       </AttachmentTitle>
-                      <AttachmentDescription className="max-w-48">
+                      <AttachmentDescription
+                        id={errorId}
+                        role={failed ? "alert" : undefined}
+                        className={failed ? "overflow-visible text-clip whitespace-normal wrap-anywhere" : "max-w-48"}
+                      >
                         {attachment.status === "uploading"
                           ? "Uploading…"
-                          : attachment.status === "error"
+                          : failed
                             ? (attachment.error ?? "Upload failed")
                             : [kind.label, sizeLabel]
                                 .filter(Boolean)
@@ -1994,9 +2057,10 @@ export function TaskChatComposer({
                       </AttachmentDescription>
                     </AttachmentContent>
                     <AttachmentActions>
-                      {attachment.status === "error" && attachment.file ? (
+                      {failed && attachment.file ? (
                         <AttachmentAction
                           aria-label={`Retry ${attachment.name}`}
+                          aria-describedby={errorId}
                           disabled={!!uncertainSubmission}
                           onClick={() => retryUpload(attachment)}
                         >
@@ -2005,6 +2069,7 @@ export function TaskChatComposer({
                       ) : null}
                       <AttachmentAction
                         aria-label={`Remove ${attachment.name}`}
+                        aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
                         onClick={() =>
                           setAttachments((prev) =>
@@ -2078,7 +2143,8 @@ export function TaskChatComposer({
                 onAssigneeChange={updatePendingAssignee}
                 allowAssigneeChange={showAssignee && !conversationMode}
                 triggerLayout={phoneRow ? "stacked" : "inline"}
-                replyRunning={showStop}
+                showDeliveryDefault={conversationMode}
+                steerUnavailable={deliveryRun?.waitsForReply === true}
                 renderAssigneeIdentity={(value, label, placement) => (
                   <AssigneeIdentityAvatar
                     assigneeValue={value}
@@ -2234,7 +2300,11 @@ export function TaskChatComposer({
                   <DropdownMenuItem onSelect={() => void submit(undefined, true)}>Reopen and send</DropdownMenuItem>
                 ) : null}
                 {offerDelivery ? [
-                  ...(offerDelivery.canSteer ? [["steer", "Steer", "After the current tool calls", defaultKey]] : []),
+                  // Steer is offered only where the server would take it into this reply (offersSteer); otherwise the
+                  // menu offers Queue ("After this reply finishes") and Interrupt. The send key shows beside Steer only
+                  // when a plain Send steers (no Queue or Interrupt default).
+                  ...((offerDelivery.offersSteer ?? offerDelivery.canSteer)
+                    ? [["steer", "Steer", "Joins this reply at its next step, or the next turn if it can't", offerDelivery.defaultMode ? "" : defaultKey]] : []),
                   ["queue", "Queue", "After this reply finishes", queueKey],
                   ["interrupt", offerDelivery.hasBacklog ? "Interrupt and send waiting messages in order" : "Interrupt", "Stop this reply and send now", interruptKey],
                 ]

@@ -174,6 +174,11 @@ async function runReleaseDrain(
     }
     processedWakeIds.add(candidate.id);
 
+    if (candidate.authorizedRunRetryId === null) {
+      await ports.transaction.cancelDeferredWake({ companyId: run.companyId, wakeId: candidate.id, agentId: candidate.agentId,
+        reason: "The selected failed run can no longer be retried on this task.", now: input.now });
+      continue;
+    }
     if (locked.handoffAssigneeAgentId && candidate.agentId !== locked.handoffAssigneeAgentId) {
       preservedWakeIds.push(candidate.id);
       continue;
@@ -363,6 +368,15 @@ async function runReleaseDrain(
       workingCandidate = normalized;
     }
 
+    // Input a run handed back unsent is offered only while the task's current authority admits it. A refusal keeps
+    // it saved for the next pass: neither promoted nor cancelled.
+    if (await ports.transaction.handedBackInputRefusal?.({ companyId: run.companyId, issueId: issue.id,
+      agentId: workingCandidate.agentId, wakeId: workingCandidate.id, payload: workingCandidate.payload,
+      activePauseHold: pauseHold.activePauseHold })) {
+      preservedWakeIds.push(workingCandidate.id);
+      continue;
+    }
+
     // A comment-id rewrite cannot change the agent or pause-hold facts already fetched above, so one decision covers both the rewritten and un-rewritten cases.
     const wakeOutcome = decideWakeOutcome({
       agent: { agentFound: deferredAgent !== null, invokable: deferredAgent?.invokable ?? false, paused: deferredAgent?.paused === true },
@@ -471,7 +485,8 @@ async function promoteDeferredWake(
     workingCandidate.requestedByActorType === "user" &&
     workingCandidate.agentId === currentIssue.assigneeAgentId
   ) {
-    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id, payload: workingCandidate.payload });
+    const owed = await ports.transaction.owedInteractionAnswer({ companyId: run.companyId, issueId: currentIssue.id,
+      wakeId: workingCandidate.id, actorId: workingCandidate.requestedByActorId, payload: workingCandidate.payload });
     if (owed === "blocked") {
       await ports.transaction.cancelDeferredWake({
         companyId: run.companyId, wakeId: workingCandidate.id, agentId: workingCandidate.agentId,
@@ -480,6 +495,7 @@ async function promoteDeferredWake(
       return null;
     }
     if (owed === "deliver") shouldReopen = reopenForAnswer = true;
+    if (owed === "question") shouldReopen = true;
   }
 
   // Agent continuations can outlive the work they addressed. Live,
@@ -610,6 +626,7 @@ async function promoteDeferredWake(
     responsibleUserId,
     sessionBefore,
     authorizedFailedChatRetry: workingCandidate.authorizedFailedChatRetry,
+    authorizedRunRetryId: workingCandidate.authorizedRunRetryId,
     now: input.now,
   });
 
@@ -631,7 +648,7 @@ async function runReleaseRecoveryTail(
   // and for a paused agent escalated the issue to `blocked`. The periodic sweep
   // already stands down for operator cancels; this keeps release consistent.
   const operatorStopped = run.status === "cancelled" && run.operatorStopped === true;
-  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || operatorStopped || Boolean(
+  const suppressImmediateRecovery = input.suppressImmediateRecovery === true || run.automaticRecoveryRefused || operatorStopped || Boolean(
     issue.conversationAgentId && issue.conversationUserId &&
     issue.conversationState === "waiting" && issue.status === "in_review"
   );

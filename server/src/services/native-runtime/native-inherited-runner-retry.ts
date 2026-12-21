@@ -148,6 +148,7 @@ export async function retireInheritedRemoteRunnerIdentity(db: Db, runId: string)
       .from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).limit(1);
     if (!candidate?.issueId) return "not_applicable";
     // Same lock order as same-run resumption: issue, coordinator, run.
+    // Workspace retry admission already holds the run, so it takes the coordinator only with NOWAIT.
     const [issue] = await tx.select({ id: issues.id }).from(issues).where(and(
       eq(issues.companyId, candidate.companyId), eq(issues.id, candidate.issueId))).for("update").limit(1);
     if (!issue) return "not_applicable";

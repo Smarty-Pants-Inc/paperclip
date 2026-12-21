@@ -8,7 +8,7 @@ import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { deliverOwnedPersonStops, type PersonStopRunCancellation } from "./native-person-stop-delivery.js";
 import { currentNativeControllerIdentity } from "./native-restart-recovery.js";
 import { currentControllerBootId } from "../controller-process-identity.js";
-import { CONTROLLER_LEASE_FENCE_GRACE_MS, CONTROLLER_LEASE_TTL_MS, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
+import { effectiveControllerLeaseFenceGraceMs, effectiveControllerLeaseTtlMs, fenceBootWithoutInstanceRow } from "../controller-instance-lease.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export const notifyNativeCancellation = (tx: object, runId?: string) => notifyNativeCommand(tx, DELIVERY_QUEUES.nativeCancellation, runId);
@@ -20,6 +20,9 @@ export function nativeCancellationOwnerCondition(bootId: string) {
     or not exists (select 1 from ${controllerInstances} where ${controllerInstances.bootId} = ${nativeRunFinalizations.controllerBootId}
       and (${controllerInstances.fencedAt} is not null or ${controllerInstances.stoppedAt} is not null)))`;
 }
+// Mirrors HEARTBEAT_RUN_TERMINAL_STATUSES without loading heartbeat recovery.
+const TERMINAL_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
+const FINAL_CHECK_LEAD_MS = 2_000;
 
 /** Called only when this process has neither an active handle nor a startup.
  * In volume-free mode, expiry/release authorizes recovery, not a no-op
@@ -62,7 +65,7 @@ async function fenceUnregisteredClaimOwner(db: Db, runId: string, bootId: string
     if (!(await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(named).for("update")).length) return false;
     return (await tx.select({ runId: nativeRunFinalizations.runId }).from(nativeRunFinalizations).where(and(named,
       sql`${nativeRunFinalizations.updatedAt} < clock_timestamp()
-        - (${CONTROLLER_LEASE_TTL_MS + CONTROLLER_LEASE_FENCE_GRACE_MS} * interval '1 millisecond')`))).length > 0;
+        - (${effectiveControllerLeaseTtlMs() + effectiveControllerLeaseFenceGraceMs()} * interval '1 millisecond')`))).length > 0;
   });
 }
 
@@ -79,10 +82,17 @@ export const NATIVE_STOP_ACK_WAIT_MS = 20_000;
 export function waitForNativeCancellation(db: Db, input: { companyId: string; runId: string; intentId: string }, timeoutMs = NATIVE_STOP_ACK_WAIT_MS) {
   const pending = () => new Error("native_cancellation_pending_recovery");
   const read = async () => {
-    const [run] = await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns)
+    const [run] = await db.select({ status: heartbeatRuns.status, result: heartbeatRuns.resultJson }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).limit(1);
     const intent = object(run?.result?.nativeCancellation);
-    if (intent.intentId !== input.intentId) throw new Error("native_cancellation_intent_conflict");
+    if (intent.intentId !== input.intentId) {
+      // The owner can finish the run with a result read before this
+      // intent committed, which drops it. That run ended before Stop
+      // reached it; a live run that lost its intent is still a conflict.
+      if (intent.intentId === undefined && run && TERMINAL_RUN_STATUSES.has(run.status))
+        throw new Error("native_cancellation_run_settled");
+      throw new Error("native_cancellation_intent_conflict");
+    }
     if (intent.dispatchState === "acknowledged" && (intent.dispatched === true || intent.beforeProviderTurn === true)
       && typeof intent.acknowledgementAuditId === "string") {
       return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
@@ -90,7 +100,8 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
     }
   };
   if (timeoutMs <= 0) return read().then(result => { if (!result) throw pending(); return result; });
-  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs, pending, read);
+  // Run completion does not notify this queue, so read once more shortly before the deadline.
+  return waitForNativeCommandAck(db, DELIVERY_QUEUES.nativeCancellation, input.runId, timeoutMs, pending, read, FINAL_CHECK_LEAD_MS);
 }
 
 /** Wait, at most timeoutMs, for the owner to acknowledge the Stop intent already

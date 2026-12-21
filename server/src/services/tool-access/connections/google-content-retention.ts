@@ -11,6 +11,8 @@ import type { ActorInfo } from "../types.js";
 import { toolSourceTemplateKeySql } from "../source-template-key.js";
 import { requestConnectionContentDeletion, type ContentDeletionActor } from "./content-deletion.js";
 import { googleConnectionIdsSql } from "./google-technical-information.js";
+import { connectionContentDeletionDisabled } from "./content-deletion-policy.js";
+import { recordContentDeletionCase } from "./content-deletion-case.js";
 
 export type GoogleAccessEndReason = Exclude<ToolConnectionContentDeletionReason, "requested">;
 
@@ -39,6 +41,12 @@ export async function deleteGoogleContentWhenAccessEnds(
 ) {
   if (!(await isGoogleWorkspaceConnection(db, connection))) return null;
   await notifyDeliveryWork(db, DELIVERY_QUEUES.googleTechnicalInformation);
+  // Switched off (the default): delete nothing, queue no deletion, and record the case owed in this same
+  // transaction; its task is written by the queue's worker. See content-deletion-policy.ts.
+  if (connectionContentDeletionDisabled()) {
+    await recordContentDeletionCase(db, connection, reason, actor);
+    return null;
+  }
   const { deletion } = await requestConnectionContentDeletion(db, connection, actor, reason);
   await logActivity(db, {
     companyId: connection.companyId,

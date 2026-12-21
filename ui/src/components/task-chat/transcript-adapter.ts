@@ -20,6 +20,7 @@ import type {
   TaskChatTurnChildItem,
   TaskChatTurnItem,
   TaskChatProviderActivityItem,
+  TaskChatProtocolChild,
   TaskChatProtocolDetail,
   TaskChatProtocolItem,
   TaskChatProtocolStep,
@@ -772,10 +773,48 @@ function meaningfulProviderToolSummary(value: string | undefined): boolean {
  * output, while earlier identity/progress fields survive when later frames
  * omit them or carry ACPX's literal `tool call` placeholder.
  */
+function mergeDelegationChildren(
+  previous: readonly TaskChatProtocolChild[],
+  incoming: readonly TaskChatProtocolChild[],
+): TaskChatProtocolChild[] {
+  if (incoming.length === 0) return [...previous];
+  const previousById = new Map(previous.map((child) => [child.id, child]));
+  const singleFallback =
+    previous.length === 1 && incoming.length === 1 ? previous[0] : undefined;
+  return incoming.map((child) => {
+    const prev = previousById.get(child.id) ?? singleFallback;
+    if (!prev) return child;
+    const role = child.role ?? prev.role;
+    const model = child.model ?? prev.model;
+    const summary = child.summary ?? prev.summary;
+    const prompt = child.prompt ?? prev.prompt;
+    const result = child.result ?? prev.result;
+    return {
+      ...child,
+      title: role ?? (child.title !== "Subagent" ? child.title : prev.title),
+      role,
+      model,
+      summary,
+      prompt,
+      result,
+      metadata: [model, child.progress].filter(Boolean).join(" · ") || undefined,
+    };
+  });
+}
+
 function mergeProviderActivityItem(
   previous: TaskChatProviderActivityItem,
   incoming: TaskChatProviderActivityItem,
 ): TaskChatProviderActivityItem {
+  if (previous.family === "delegation" && incoming.family === "delegation") {
+    return {
+      ...incoming,
+      id: previous.id,
+      startedAt: previous.startedAt ?? incoming.startedAt,
+      ...(previous.startedAtMs != null ? { startedAtMs: previous.startedAtMs } : {}),
+      children: mergeDelegationChildren(previous.children, incoming.children),
+    };
+  }
   if (
     previous.family !== "tool_execution" ||
     incoming.family !== "tool_execution"
@@ -933,6 +972,15 @@ export function transcriptToTaskChatItems(
   let messageIndex = -1;
   let messageChannel: "progress" | "final" | "unknown" | undefined;
   let messageItemId: string | undefined;
+  // How many messages this provider item has already drawn: its n-th message keeps one id for as long as the
+  // run is drawn, whichever source (native events or the run log) supplied the entries.
+  const messagesOfItem = new Map<string, number>();
+
+  const nthMessageOfItem = (itemId: string) => {
+    const n = messagesOfItem.get(itemId) ?? 0;
+    messagesOfItem.set(itemId, n + 1);
+    return n;
+  };
 
   const finishThinking = () => {
     if (thinkingIndex >= 0) {
@@ -1042,7 +1090,10 @@ export function transcriptToTaskChatItems(
           finishThinking();
           const atMs = Date.parse(entry.completedAt ?? entry.ts);
           items.push({
-            id: `${runId}:msg:${entry.itemId ?? "anonymous"}:${entry.eventSeq ?? i}`,
+            // Only the native events carry an event sequence, and the run's drawn source can change while it
+            // runs: an id built from it (or from the entry's position) would change under the reader.
+            id: entry.itemId ? `${runId}:msg:${entry.itemId}:${nthMessageOfItem(entry.itemId)}`
+              : `${runId}:msg:anonymous:${entry.eventSeq ?? i}`,
             kind: "message",
             author: "agent",
             authorName: agentName,
@@ -2647,6 +2698,11 @@ export interface ThreadBackboneEntry {
   /** Stable entry id — the anchor key settled turns attach after. */
   id: string;
   item: TaskChatItem;
+  /**
+   * Explicit order within one instant: a turn starting at this entry's `ms` comes before it only if the turn's rank
+   * is lower. Unset is 0, so a turn at the same instant follows the entry, as before.
+   */
+  rank?: number;
 }
 
 /**
@@ -2661,7 +2717,7 @@ export interface ThreadBackboneEntry {
 export function assembleThreadItems(
   entries: readonly ThreadBackboneEntry[],
   turnsByAnchor: ReadonlyMap<string, readonly TaskChatTurnItem[]>,
-  unanchored: readonly { turn: TaskChatTurnItem; startMs: number }[],
+  unanchored: readonly { turn: TaskChatTurnItem; startMs: number; rank?: number }[],
 ): TaskChatItem[] {
   const out: TaskChatItem[] = [];
   // A turn is normally placed at its opening, but its answer can be much later.
@@ -2673,17 +2729,19 @@ export function assembleThreadItems(
     const answerMs = response?.createdAtIso ? new Date(response.createdAtIso).getTime() : response?.atMs;
     return notices.reduce((at, notice) => answerMs != null && notice.ms >= at && notice.ms <= answerMs ? notice.ms : at, startMs);
   };
-  const pending = unanchored.map(({ turn, startMs }) => ({ turn, startMs: placement(turn, startMs) }));
+  const pending: { turn: TaskChatTurnItem; startMs: number; rank?: number }[] =
+    unanchored.map(({ turn, startMs, rank }) => ({ turn, startMs: placement(turn, startMs), rank }));
   const anchored = new Map<string, TaskChatTurnItem[]>();
   for (const entry of entries) for (const turn of turnsByAnchor.get(entry.id) ?? []) {
     const startMs = placement(turn, entry.ms);
     if (startMs > entry.ms) pending.push({ turn, startMs });
     else anchored.set(entry.id, [...(anchored.get(entry.id) ?? []), turn]);
   }
-  pending.sort((a, b) => a.startMs - b.startMs);
+  pending.sort((a, b) => a.startMs - b.startMs || (a.rank ?? 0) - (b.rank ?? 0));
   let next = 0;
   for (const entry of entries) {
-    while (next < pending.length && pending[next].startMs < entry.ms) {
+    while (next < pending.length && (pending[next].startMs < entry.ms ||
+      (pending[next].startMs === entry.ms && (pending[next].rank ?? 0) < (entry.rank ?? 0)))) {
       out.push(pending[next++].turn);
     }
     out.push(entry.item);
@@ -2800,6 +2858,7 @@ export function coalesceSettledTurns(
         const merged: TaskChatTurnItem = {
           ...held,
           historical: latest.historical,
+          sourceRunId: latest.sourceRunId ?? held.sourceRunId ?? item.sourceRunId,
           continuedAfterSteering: held.continuedAfterSteering || item.continuedAfterSteering,
           items: [...held.items, ...(meta.chainId && held.finalResponse ? [held.finalResponse] : []), ...item.items],
           ...(mcpStartupFailures ? { mcpStartupFailures } : {}),

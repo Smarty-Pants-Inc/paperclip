@@ -2,7 +2,11 @@ import { importProviderDailyCosts } from "../services/provider-billing-import.js
 import { subscriptionPriceSchema, mergeSubscriptionsSchema } from "@paperclipai/shared";
 import { subscriptionService } from "../services/subscriptions.js";
 import { subscriptionCostReport } from "../services/subscription-report.js";
-import { refreshCompanySubscriptions } from "../services/subscription-refresh.js";
+import {
+  clearSubscriptionRefreshCooldown,
+  isCompanySubscriptionRefreshCoolingDown,
+  refreshCompanySubscriptions,
+} from "../services/subscription-refresh.js";
 import { canManageAiConnections } from "./ai-connections.js";
 import { importProviderCostsSchema } from "@paperclipai/shared";
 import { accountingIntegrityService } from "../services/accounting-integrity.js";
@@ -11,28 +15,22 @@ import { billingReconciliationService } from "../services/billing-reconciliation
 import { adjustCostSchema, importBillingInvoiceSchema, repairAccountingSchema, retryAccountingSchema } from "@paperclipai/shared";
 import { Router } from "express";
 import { z } from "zod";
-import { budgetPolicies, type Db } from "@paperclipai/db";
+import { budgetIncidents, budgetPolicies, type Db } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import {
   createCostEventSchema,
   createFinanceEventSchema,
+  isUuidLike,
   normalizeIssueIdentifier,
   resolveBudgetIncidentSchema,
   updateBudgetSchema,
   upsertBudgetPolicySchema,
 } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import {
-  budgetService,
-  costService,
-  financeService,
-  companyService,
-  agentService,
-  issueService,
-  heartbeatService,
-  accessService,
-} from "../services/index.js";
+import { budgetService, costService, financeService, companyService, agentService, issueService, heartbeatService, accessService } from "../services/index.js";
+import { tryEmptyBudgetOverviewFastPath } from "../services/budget-overview-fast-path.js";
 import { assertBoard, assertCompanyAccess, getAccessibleResource, getActorInfo } from "./authz.js";
+import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { attentionHandledDetails, attentionHandledFor } from "../services/attention-receipts.js";
 import { badRequest, forbidden } from "../errors.js";
@@ -102,6 +100,41 @@ export function costRoutes(
   const issues = issueService(db);
   const access = accessService(db);
 
+  const costReadInFlight = new Map<string, Promise<unknown>>();
+
+  function costReadActorKey(req: Parameters<typeof assertCompanyAccess>[0]) {
+    if (req.actor.type === "agent") {
+      return `agent:${req.actor.agentId ?? "unknown"}`;
+    }
+    return `board:${getActorInfo(req).actorId}`;
+  }
+
+  function costReadRangeKey(range: ReturnType<typeof parseCostDateRange>) {
+    if (!range) return "default";
+    if ("allTime" in range && range.allTime) return "all";
+    return `${range.from?.toISOString() ?? ""}:${range.to?.toISOString() ?? ""}`;
+  }
+
+  function coalesceCostRead<T>(
+    endpoint: "by-provider" | "by-biller" | "subscriptions",
+    companyId: string,
+    req: Parameters<typeof assertCompanyAccess>[0],
+    range: ReturnType<typeof parseCostDateRange>,
+    load: () => Promise<T>,
+    variant = "",
+  ): Promise<T> {
+    const key = `${endpoint}\0${companyId}\0${costReadActorKey(req)}\0${costReadRangeKey(range)}\0${variant}`;
+    const existing = costReadInFlight.get(key);
+    if (existing) return existing as Promise<T>;
+    const pending = load().finally(() => {
+      if (costReadInFlight.get(key) === pending) {
+        costReadInFlight.delete(key);
+      }
+    });
+    costReadInFlight.set(key, pending);
+    return pending;
+  }
+
   function costReaderActor(req: Parameters<typeof assertCompanyAccess>[0], companyId: string) {
     assertBoard(req);
     assertCompanyAccess(req, companyId);
@@ -135,7 +168,15 @@ export function costRoutes(
       assertCompanyCostReadAllowed(req, res, companyId),
     ]);
     if (!allowed) return;
-    res.json(await subscriptionCostReport(db, companyId, { ...reader, canManage }, parseCostDateRange(req.query)));
+    const range = parseCostDateRange(req.query);
+    res.json(await coalesceCostRead(
+      "subscriptions",
+      companyId,
+      req,
+      range,
+      () => subscriptionCostReport(db, companyId, { ...reader, canManage }, range),
+      `${canManage ? "1" : "0"}:${reader.readOnly ? "1" : "0"}`,
+    ));
   });
   router.post("/companies/:companyId/costs/subscriptions/refresh", async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -147,7 +188,14 @@ export function costRoutes(
     if (!allowed) return;
     const actor = { ...reader, canManage };
     if (actor.readOnly) throw forbidden("Viewers cannot refresh subscription accounts");
-    void refreshCompanySubscriptions(db, companyId, actor.userId);
+    const force = req.body?.force === true || req.body?.manual === true;
+    if (!force && isCompanySubscriptionRefreshCoolingDown(db, companyId, actor.userId)) {
+      res.status(202).json({ status: "skipped" });
+      return;
+    }
+    void (force
+      ? refreshCompanySubscriptions(db, companyId, actor.userId, { force: true })
+      : refreshCompanySubscriptions(db, companyId, actor.userId));
     res.status(202).json({ status: "accepted" });
   });
   router.patch("/companies/:companyId/costs/subscriptions/:subscriptionId", validate(subscriptionPriceSchema), async (req, res) => {
@@ -156,7 +204,9 @@ export function costRoutes(
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const id = z.string().uuid().safeParse(req.params.subscriptionId);
     if (!id.success) throw badRequest("Invalid subscription ID");
-    res.json(await subscriptionService(db).updatePrice(companyId, id.data, req.body, actor));
+    const updated = await subscriptionService(db).updatePrice(companyId, id.data, req.body, actor);
+    clearSubscriptionRefreshCooldown(db, companyId);
+    res.json(updated);
   });
   router.post("/companies/:companyId/costs/subscriptions/:subscriptionId/link", validate(mergeSubscriptionsSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
@@ -164,7 +214,9 @@ export function costRoutes(
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const id = z.string().uuid().safeParse(req.params.subscriptionId);
     if (!id.success) throw badRequest("Invalid subscription ID");
-    res.json(await subscriptionService(db).merge(companyId, id.data, req.body.targetId, req.body.expectedRevision, req.body.targetRevision, actor));
+    const merged = await subscriptionService(db).merge(companyId, id.data, req.body.targetId, req.body.expectedRevision, req.body.targetRevision, actor);
+    clearSubscriptionRefreshCooldown(db, companyId);
+    res.json(merged);
   });
 
   async function resolveIssueByRef(rawId: string) {
@@ -296,7 +348,7 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const range = parseCostDateRange(req.query);
-    const rows = await costs.byProvider(companyId, range);
+    const rows = await coalesceCostRead("by-provider", companyId, req, range, () => costs.byProvider(companyId, range));
     res.json(rows);
   });
 
@@ -305,7 +357,7 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const range = parseCostDateRange(req.query);
-    const rows = await costs.byBiller(companyId, range);
+    const rows = await coalesceCostRead("by-biller", companyId, req, range, () => costs.byBiller(companyId, range));
     res.json(rows);
   });
 
@@ -374,7 +426,9 @@ export function costRoutes(
     assertCompanyAccess(req, companyId);
     if (!(await assertCompanyCostReadAllowed(req, res, companyId))) return;
     const scope = parseBudgetOverviewScope(req.query);
-    const overview = await budgets.overview(companyId, scope);
+    const overview =
+      (await tryEmptyBudgetOverviewFastPath(db, companyId, scope)) ??
+      (await budgets.overview(companyId, scope));
     res.json(overview);
   });
 
@@ -385,6 +439,8 @@ export function costRoutes(
       assertBoard(req);
       const companyId = req.params.companyId as string;
       assertCompanyAccess(req, companyId);
+      // An agent's budget can hard-stop it: another person's primary agent's is theirs to set.
+      if (req.body.scopeType === "agent") await assertMayControlPrimaryAgent(db, req, { companyId, agentId: req.body.scopeId });
       const summary = await budgets.upsertPolicy(companyId, req.body, req.actor.userId ?? "board");
       res.json(summary);
     },
@@ -398,6 +454,10 @@ export function costRoutes(
       const companyId = req.params.companyId as string;
       const incidentId = req.params.incidentId as string;
       assertCompanyAccess(req, companyId);
+      // Keeping another person's primary agent stopped, or raising its limit and resuming it, is theirs to decide.
+      const [scope] = isUuidLike(incidentId) ? await db.select({ scopeType: budgetIncidents.scopeType, scopeId: budgetIncidents.scopeId })
+        .from(budgetIncidents).where(and(eq(budgetIncidents.id, incidentId), eq(budgetIncidents.companyId, companyId))) : [];
+      if (scope?.scopeType === "agent") await assertMayControlPrimaryAgent(db, req, { companyId, agentId: scope.scopeId });
       const actorUserId = req.actor.userId ?? "board";
       // A hard stop is the budget owner's card. When someone else raises or
       // keeps the limit, read that before the incident closes, so the owner
@@ -450,6 +510,8 @@ export function costRoutes(
     // budget, never above its own: 0 (no limit) only when it has none itself.
     const manager = await isHiringManagerOf(db, req.actor, agent) ? getActorInfo(req) : null;
     if (!manager) assertBoard(req);
+    // A tiny budget hard-stops the agent: another person's primary agent's budget is theirs to set.
+    await assertMayControlPrimaryAgent(db, req, { companyId: agent.companyId, agentId: agent.id });
     if (manager) {
       // A person's interaction settings (canConfigureOtherAgents) still bind a manager.
       await assertAgentInteraction(db, { companyId: agent.companyId, actorAgentId: manager.agentId, operation: "configure", targetAgentId: agent.id });

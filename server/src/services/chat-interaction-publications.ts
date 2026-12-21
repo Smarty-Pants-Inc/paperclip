@@ -18,6 +18,7 @@ import { nativePhotonInteraction } from "./photon/interactions.js";
 import { randomBytes } from "node:crypto";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+import { cardReturnsHeldInput, restoreHeldOnClosedCards } from "./steered-wake-release.js";
 import {
   chatActions,
   chatConversations,
@@ -94,6 +95,10 @@ function terminalNativeInteractionCopy(
       const result = interaction.result?.items.find(result => result.id === item.id);
       return `${item.label}: ${result?.verdict ?? "pending"}${result?.reason ? ` — ${result.reason}` : ""}`;
     }).join("\n\n");
+    return { body, text: body };
+  }
+  if (interaction.kind === "request_decision_view" && interaction.status === "answered") {
+    const body = interaction.result?.summary?.trim() || "Decision submitted in Paperclip.";
     return { body, text: body };
   }
   if (interaction.kind === "suggest_tasks" && (interaction.status === "accepted" || interaction.status === "rejected")) {
@@ -436,11 +441,13 @@ export async function enqueueIssueInteractionChatPublications(
                 {
                   type: "link" as const,
                   label:
-                    interaction.kind === "request_item_verdicts"
-                      ? "Review decisions in Paperclip"
-                      : interaction.kind === "request_confirmation"
-                        ? "Review in Paperclip"
-                        : "Open in Paperclip",
+                    interaction.kind === "request_decision_view"
+                      ? "Open interactive review in Paperclip"
+                      : interaction.kind === "request_item_verdicts"
+                        ? "Review decisions in Paperclip"
+                        : interaction.kind === "request_confirmation"
+                          ? "Review in Paperclip"
+                          : "Open in Paperclip",
                   url: taskUrl,
                 },
               ]
@@ -629,6 +636,10 @@ export async function enqueueTerminalIssueInteractionChatPublications(
   interaction: IssueThreadInteraction,
 ) {
   if (interaction.status === "pending") return [];
+  // Every writer that gives a card its final status calls this in its own transaction. A chat turn's own card can hold the
+  // person's input it took up (steered-wake-release.ts): a question closed unanswered, or a confirmation closed any way, gives that
+  // input back here, once.
+  if (cardReturnsHeldInput(interaction)) await restoreHeldOnClosedCards(db as Db, { companyId: interaction.companyId, cardId: interaction.id });
   const originals = (
     await db
       .select()

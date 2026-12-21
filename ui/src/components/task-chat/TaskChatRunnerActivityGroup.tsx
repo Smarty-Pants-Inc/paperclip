@@ -10,8 +10,9 @@ import {
   Gauge,
   ShieldX,
 } from "lucide-react";
-import { useReducedMotion } from "motion/react";
+import { usePrefersReducedMotion } from "@/hooks/usePrefersReducedMotion";
 import { TaskChatMessageBody } from "./TaskChatBubble";
+import { MarkdownWordStreaming } from "../MarkdownWordStreaming";
 import { cn } from "@/lib/utils";
 import { ToolDisplayContext, useTaskChatExpansion } from "./expansion-state";
 import type { TaskChatActivityPhaseItem, TaskChatAutoReview } from "./task-chat-model";
@@ -354,7 +355,7 @@ function RollingActivity({
   item: Activity;
   active: boolean;
 }) {
-  const reducedMotion = useReducedMotion();
+  const reducedMotion = usePrefersReducedMotion();
   const [frame, setFrame] = useState({
     current: item,
     previous: null as Activity | null,
@@ -623,7 +624,9 @@ export function TaskChatRunnerActivityGroup(props: {
   if (!inline) return <FoldedActivityGroup {...foldedProps} item={item} />;
   // Keep the inline tree's shape when the first reasoning line arrives: same wrapper, same key as flush() gives.
   if (!item.items.some(activity => activity.kind === "thinking" && activity.lines.some(line => line.trim()))) {
-    const id = `${item.id}:${item.items[0]?.id ?? "commentary"}`;
+    // The first group keeps one id for the phase's life: an id from its first tool would change when that tool
+    // arrives, and the group (with the text being read) would be mounted again.
+    const id = `${item.id}:commentary`;
     return <div className="flex min-w-0 flex-col gap-2"><FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id }} /></div>;
   }
   const rows: ReactNode[] = [];
@@ -631,7 +634,7 @@ export function TaskChatRunnerActivityGroup(props: {
   let interstitial = item.interstitial;
   const flush = () => {
     if (!pending.length && !interstitial) return;
-    const id = `${item.id}:${pending[0]?.id ?? "commentary"}`;
+    const id = rows.length === 0 ? `${item.id}:commentary` : `${item.id}:${pending[0]?.id ?? "commentary"}`;
     rows.push(<FoldedActivityGroup key={id} {...foldedProps} item={{ ...item, id, interstitial, items: pending,
       active: item.active && pending.at(-1) === item.items.at(-1) }} />);
     pending = [];
@@ -751,7 +754,9 @@ function FoldedActivityGroup({
     >
       {item.interstitial ? (
         <TaskChatPlacedAnswer itemId={item.interstitial.id} atMs={taskChatAuthoredAt(item.interstitial)}>
-          <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+          <MarkdownWordStreaming.Provider value={Boolean(item.interstitial.streaming)}>
+            <TaskChatMessageBody item={item.interstitial} testId="task-chat-phase-interstitial" />
+          </MarkdownWordStreaming.Provider>
         </TaskChatPlacedAnswer>
       ) : null}
       <TaskChatAnswerSlot atMs={item.items.map(taskChatAuthoredAt).find(time => time !== undefined) ?? -Infinity} />
