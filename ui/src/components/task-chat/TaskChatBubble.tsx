@@ -315,11 +315,12 @@ function TaskChatBubbleContent({
   );
   // Non-image file references ("[name](/api/attachments/…/content)") render as
   // attachment chips under the bubble; link-only lines leave the body text.
-  // A plain message is drawn from its stored text untouched; only the file
-  // lines the composer wrote after it show as files instead.
+  // A plain message is drawn from its stored text untouched; its trailing file
+  // block and any references woven into its prose both show as files/chips.
   const plainParts = item.bodyFormat === "plain" ? splitPlainMessage(item.text) : null;
+  const plainInlineRefs = plainParts ? extractAttachmentRefs(plainParts.text).refs : [];
   const { refs: linkedRefs, text: bodyWithoutAttachmentLinks } = plainParts
-    ? { refs: plainParts.files, text: plainParts.text }
+    ? { refs: [...plainParts.files, ...plainInlineRefs], text: plainParts.text }
     : item.questionReceipt ? { refs: [], text: item.text } : extractAttachmentRefs(item.text);
   const embeddedImageRefs = plainParts ? plainParts.images : item.questionReceipt ? [] : extractImageRefs(bodyWithoutAttachmentLinks);
   const bodyText = plainParts ? plainParts.text : stripStandaloneImageEmbeds(bodyWithoutAttachmentLinks);

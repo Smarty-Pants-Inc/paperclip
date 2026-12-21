@@ -289,3 +289,36 @@ test("a plain message links task references in every supported form to their tas
     await message.screenshot({ path: testInfo.outputPath("plain-task-references.png") });
   } finally { await f.restore(); }
 });
+
+test("a plain message file reference in prose keeps its file chip and opens the file", async ({ page, request }, testInfo) => {
+  const f = await setup(request);
+  try {
+    const task = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
+      title: "File reference in prose", status: "todo", assigneeUserId: null,
+    } }));
+    const attachment = await json(await request.post(`/api/companies/${f.company.id}/issues/${task.id}/attachments`, {
+      multipart: { file: { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("Notes from the uploaded file.\n") } },
+    }));
+    expect(attachment.contentPath).toBe(`/api/attachments/${attachment.id}/content`);
+    await page.goto(`/${f.company.issuePrefix}/issues/${task.identifier}`);
+    await expect(page.getByTestId("task-chat-composer-input").last()).toBeVisible({ timeout: 20_000 });
+    const body = `See [notes.txt](${attachment.contentPath}) for details.`;
+    await send(page, body);
+    const row = page.locator('[data-conversation-message="human"]').last();
+    const message = row.getByTestId("task-chat-human-bubble").last().locator('[data-body-format="plain"]');
+    await expect(message).toBeVisible({ timeout: 30_000 });
+    await expect(message).toHaveText(body);
+    await expect(message.locator("a")).toHaveCount(0);
+    const comments = (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === body);
+    expect(comments).toHaveLength(1);
+    expect(comments[0].metadata?.bodyFormat).toBe("plain");
+    const chip = row.getByRole("link", { name: "Open notes.txt", exact: true });
+    await expect(chip).toBeVisible();
+    await expect(chip).toHaveAttribute("href", attachment.openPath ?? attachment.contentPath);
+    await row.screenshot({ path: testInfo.outputPath("plain-prose-file-chip.png") });
+    await chip.click();
+    await expect(page.getByRole("tab", { name: "notes.txt", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByLabel("notes.txt raw text")).toContainText("Notes from the uploaded file.");
+    await page.screenshot({ path: testInfo.outputPath("plain-prose-file-open.png"), fullPage: true });
+  } finally { await f.restore(); }
+});
