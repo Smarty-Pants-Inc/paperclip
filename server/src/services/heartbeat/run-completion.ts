@@ -877,6 +877,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
     const cacheAdjustedCostUsd = adapterResult.costUsdExact != null && adapterResult.cacheAdjustedCostUsd == null
       ? null : resolveCacheAdjustedCostUsd(adapterResult);
+    const checkpointRejectedSession = parseObject(configFreshnessResultMetadata?.session).checkpointRejected === true;
     const usageJson: Record<string, unknown> = {
       accountingReceiptReady: adapterResult.usageComplete !== false,
       costUsdExact: adapterResult.costUsdExact ?? null,
@@ -904,13 +905,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               nextSessionState.legacySessionId,
           }
         : {}),
-      sessionReused:
+      sessionReused: !checkpointRejectedSession && (
         runtimeForAdapter.sessionId != null ||
-        runtimeForAdapter.sessionDisplayId != null,
-      taskSessionReused: taskSessionForRun != null,
-      freshSession:
+        runtimeForAdapter.sessionDisplayId != null),
+      taskSessionReused: !checkpointRejectedSession && taskSessionForRun != null,
+      freshSession: checkpointRejectedSession || (
         runtimeForAdapter.sessionId == null &&
-        runtimeForAdapter.sessionDisplayId == null,
+        runtimeForAdapter.sessionDisplayId == null),
       sessionRotated: sessionCompaction.rotate,
       sessionRotationReason: sessionCompaction.reason,
       configFreshness: configFreshnessResultMetadata,

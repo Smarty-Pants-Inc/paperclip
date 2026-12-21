@@ -968,6 +968,8 @@ export function buildNativeExecutionWithCheckpoint(input: {
   vetoPiPromptComposition?: boolean;
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
+  /** The check that refused the kept checkpoint, when the native layer started fresh anyway. */
+  onCheckpointRefused?: (check: string) => void;
   buildExecution: (options: {
     normalizedSessionId: string;
     resumedSession: boolean;
@@ -1004,6 +1006,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        onCheckpointRefused: input.onCheckpointRefused,
       });
       if (retainedCheckpoint) return { execution: retainedFormat, checkpoint: retainedCheckpoint, normalizedSessionId: input.normalizedSessionId };
     }
@@ -1024,6 +1027,7 @@ export function buildNativeExecutionWithCheckpoint(input: {
         requireSameSession: input.requireSameSession,
         keptPiCrash: input.keptPiCrash,
         codeModeEnabled: input.codeModeEnabled,
+        onCheckpointRefused: input.onCheckpointRefused,
       })
     : null;
   if (checkpoint)
@@ -1292,9 +1296,17 @@ export function rebindNativeSessionCheckpoint(input: {
   piLegacyMcpDigest?: string;
   codeModeEnabled?: boolean;
   lockedCurrentToolContractFingerprint?: unknown;
+  /** The check that refused the kept checkpoint, when the native layer started fresh anyway. */
+  onCheckpointRefused?: (check: string) => void;
 }): PersistedNativeSession | null {
+  let refusalCheck: string | null = null;
+  const noteRefusal = (check: string): void => {
+    refusalCheck = check;
+    try { input.onCheckpointRefused?.(check); } catch { /* reporting only */ }
+  };
   // TEST build only (smarty-dev#4605): diagnostic helper never returns a rejection.
   const warnRefusal = (check: string, expected: unknown, found: unknown): void => {
+    noteRefusal(check);
     try {
       warnNativeCheckpointNotAccepted(check, input.currentExecution.binding.runId,
         input.previousRun.nativeSessionId ?? input.currentExecution.session.normalizedSessionId, expected, found);
@@ -1326,8 +1338,14 @@ export function rebindNativeSessionCheckpoint(input: {
     try { warnRefusal("provider_terminal_failed", false, true); } catch { /* measuring only */ }
     return null;
   }
-  if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) return null;
-  if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) return null;
+  if (input.previousRun.errorCode === GITHUB_REVIEW_SUPERSEDED) {
+    noteRefusal("github_review_superseded");
+    return null;
+  }
+  if (input.previousRun.errorCode === NATIVE_RESTART_RECOVERY_BLOCKED) {
+    noteRefusal("native_restart_recovery_blocked");
+    return null;
+  }
   const previousProfile = record(input.previousRun.runnerProfileJson);
   // Preserve the superseded writer fence. Only the exact successor named by the system's
   // kept Pi crash decision may read that failed start's checkpoint; all ordinary checks still apply.
@@ -1339,7 +1357,10 @@ export function rebindNativeSessionCheckpoint(input: {
       || input.previousRun.errorCode !== NATIVE_PROVIDER_PROCESS_CRASHED || input.previousRun.id !== crash.sourceRunId
       || binding.companyId !== crash.companyId || binding.issueId !== crash.issueId || binding.agentId !== crash.agentId
       || binding.runId !== crash.runId || provider.kind !== "pi_rpc" || session.normalizedSessionId !== crash.nativeSessionId
-      || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) return null;
+      || saved.sessionId !== crash.sessionId || saved.providerSessionId !== crash.providerSessionId) {
+      noteRefusal("kept_pi_crash_continuation");
+      return null;
+    }
   }
   // The source's result was accepted, but its provider state was never saved
   // and its sandbox is gone. Resuming would only fail, so start fresh now.
@@ -1395,7 +1416,9 @@ export function rebindNativeSessionCheckpoint(input: {
       else if (checkpointIdentity.issueId !== current.binding.issueId) warnRefusal("checkpoint_issue_id", current.binding.issueId, checkpointIdentity.issueId);
       else if (checkpointIdentity.agentId !== current.binding.agentId) warnRefusal("checkpoint_agent_id", current.binding.agentId, checkpointIdentity.agentId);
       else if (checkpointIdentity.sessionId !== normalizedSessionId) warnRefusal("checkpoint_identity_session_id", normalizedSessionId, checkpointIdentity.sessionId);
+      else noteRefusal("checkpoint_identity");
     } catch { /* measuring only */ }
+    if (refusalCheck === null) noteRefusal("checkpoint_identity");
     return null;
   }
 
@@ -1453,12 +1476,17 @@ export function rebindNativeSessionCheckpoint(input: {
           !rebindRuntimeContextsMatch(previousExecution, current, input)) {
         warnRefusal("runtime_context_digest", current.runtimeContext.aggregateDigest, previousExecution.runtimeContext.aggregateDigest);
       }
+      else noteRefusal("execution_identity");
     } catch { /* measuring only */ }
+    if (refusalCheck === null) noteRefusal("execution_identity");
     return null;
   }
 
   const priorSemanticResult = record(rawCheckpoint.semanticResult);
-  if (hasRetiredCaseHandoffContinuation(priorSemanticResult)) return null;
+  if (hasRetiredCaseHandoffContinuation(priorSemanticResult)) {
+    noteRefusal("retired_case_handoff_continuation");
+    return null;
+  }
   const priorContinuation = record(priorSemanticResult.continuation);
   const rawGoal = rawCheckpoint.goal;
   const hasUnfinishedGoal =
