@@ -15,6 +15,8 @@ import { toolAccessService } from "../services/tool-access.js";
 // Built by 8b07c495 buildNativeRuntimeContext for the agent below. The
 // machine-local rootPath is replaced; it is not part of the aggregate.
 import savedContext from "./fixtures/pi-v8-context.fork.json" with { type: "json" };
+// Written by the updated buildNativeRuntimeContext, with only the local root replaced as above.
+import liveContext from "./fixtures/pi-live-app-context.fork.json" with { type: "json" };
 
 const agentId = "20000000-0000-4000-8000-000000000002";
 const prior = savedContext as NativeRuntimeContextSnapshot;
@@ -67,7 +69,8 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
       const old = execution(savedId, options.from ?? prior, options.pi ?? true);
       const next = execution(runId, options.to ?? current, options.pi ?? true);
       // Selection binds the comparison to the saved assignment, not the next run's grants.
-      const authority = { toolRefreshOnResume: options.refresh ?? refresh, piLegacyMcpDigest: prior.mcp.digest };
+      const authority = { toolRefreshOnResume: options.refresh ?? refresh,
+        piLegacyMcpDigest: (options.from ?? prior).prompt.revision === "paperclip-execution.v8" ? prior.mcp.digest : undefined };
       const previousRun = { id: savedId, companyId, agentId, nativeSessionId: sessionId, runnerProfileJson: {
         nativeExecutionInput: old, nativeToolContractFingerprint: options.tool ?? remoteV20,
         sessionCheckpoint: { backendKind: "runner", driverKind: old.session.driverKind, sessionId: options.thread ?? "kept", providerSessionId: options.thread ?? "kept",
@@ -80,6 +83,19 @@ describeToolGatewayEmbeddedPostgres("Pi moves from assigned tools to live discov
     }
     return { compare, current, savedId, runId, sessionId };
   }
+
+  it("reads the new writer's live checkpoint without changing the original live digest", async () => {
+    const { current, compare } = await prepare();
+    const written = liveContext as NativeRuntimeContextSnapshot;
+    const expected = "fae90c96463a63b1c7a4dd8560cf7b9398c40f3304521cfb2e610784b4cbc3a4";
+    for (const context of [current, written]) {
+      expect(context.aggregateDigest).toBe(expected);
+      expect(canonicalNativeRuntimeContextDigest(context)).toBe(expected);
+    }
+    expect(compare({ from: written }).checkpoint?.sessionId).toBe("kept");
+    expect(compare({ from: written, pi: false }).checkpoint?.sessionId).toBe("kept");
+    expect(compare({ pi: false }).checkpoint).toBeNull();
+  });
 
   it("selects the old Pi checkpoint and verifies its warm predecessor under the same tool set", async () => {
     const { compare } = await prepare();
