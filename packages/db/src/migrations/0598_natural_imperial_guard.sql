@@ -1,0 +1,1 @@
+ALTER TABLE "chat_completion_deliveries" ADD COLUMN "cancel_requeues" integer DEFAULT 0 NOT NULL;

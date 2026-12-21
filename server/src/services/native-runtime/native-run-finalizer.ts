@@ -1241,8 +1241,8 @@ async function recoverCommittedNativeChatResponseInScope(
         !coordinator.assessmentId
       )
         return false;
-      const [issue] = await tx
-        .select()
+      const [lockedIssue] = await tx
+        .select({ id: issues.id })
         .from(issues)
         .where(
           and(
@@ -1251,6 +1251,16 @@ async function recoverCommittedNativeChatResponseInScope(
           ),
         )
         .for("update");
+      if (!lockedIssue) return false;
+      const [issue] = await tx
+        .select()
+        .from(issues)
+        .where(
+          and(
+            eq(issues.id, input.issueId),
+            eq(issues.companyId, input.companyId),
+          ),
+        );
       if (!issue) return false;
       const [run] = await tx
         .select({

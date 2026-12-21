@@ -1725,6 +1725,7 @@ async function startServerWithDatabaseTeardown(
     run: () => service.sweepPending(),
     hasPending: () => service.hasPending(),
     ...(queue === DELIVERY_QUEUES.connection ? { nextRunAt: connectionDeliveries.nextRunAt, pausePassiveMaintenance: true } : {}),
+    ...(queue === DELIVERY_QUEUES.chatCompletion ? { nextRunAt: () => chatCompletionDeliveries.nextRunAt() } : {}),
   }));
   deliveryWorkers.push(registerQuestionResponseDeliveryWork(deliveryWork, questionResponseDeliveries,
     deploymentListenUrl ? undefined : config.heartbeatSchedulerIntervalMs));
