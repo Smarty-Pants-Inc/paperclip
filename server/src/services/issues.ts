@@ -5,7 +5,7 @@ import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/s
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
 import { notifyStrandedAgentStatus, notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { finishedIdleWake } from "./idle-work-proof.js";
-import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
+import { isStopRelayDelivery, notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -14802,6 +14802,9 @@ export function issueService(db: Db) {
           companyId, actorAgentId: agentId, operation: "assign",
           issueId: id, targetAgentId: agentId, lock: true,
         });
+        if (checkoutRunId && expectedStatuses.includes("blocked") && await isStopRelayDelivery(tx as unknown as Db, {
+          companyId, issueId: id, agentId, runId: checkoutRunId,
+        })) throw conflict("A stop notice cannot release a blocked task", { issueId: id });
         if (options.savedRun && !await savedRunCurrent(tx as unknown as Db, options.savedRun, "checkout")) {
           throw conflict("Issue checkout conflict", { issueId: id });
         }

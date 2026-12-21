@@ -1,5 +1,6 @@
-import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, heartbeatRuns, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
@@ -25,6 +26,36 @@ const NATIVE_REVIEW_REPAIR_KEY_PREFIX = "native-review:";
 const NATIVE_REVIEW_REPAIR_KEY_SUFFIX = ":repair";
 export const nativeReviewRepairKey = (interactionId: string) =>
   `${NATIVE_REVIEW_REPAIR_KEY_PREFIX}${interactionId}${NATIVE_REVIEW_REPAIR_KEY_SUFFIX}`;
+
+const relayContext = sql`${agentWakeupRequests.payload}->'_paperclipWakeContext'`;
+const nativeStatusWakeSourceSql = eq(agentWakeupRequests.requestedByActorId, "native-status-committer");
+
+/** A pure notice cannot lift a board block. Re-read the actual run and its
+ * dispatch: neither a supplied intent id nor a mixed comment turn suffices. */
+export async function isStopRelayDelivery(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string;
+}) {
+  const context = heartbeatRuns.contextSnapshot;
+  const [run] = await db.select({ wakeId: heartbeatRuns.wakeupRequestId,
+    intentId: sql<string>`${context}->>'nativeStatusWakeIntentId'`, commentId: sql<string>`${context}->>'wakeCommentId'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId),
+    eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.issueId, input.issueId),
+    sql`${context}->'stopRelay' = 'true'::jsonb and ${context}->>'wakeReason' = 'issue_commented'`,
+    sql`coalesce(${context}->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${context}->>'wakeCommentId')`));
+  if (!run?.wakeId || !run.intentId || !isUuidLike(run.intentId) || !run.commentId) return false;
+  const w = agentWakeupRequests;
+  const [intent] = await db.select({ id: w.id }).from(w).where(and(
+    eq(w.id, run.intentId), eq(w.companyId, input.companyId), eq(w.agentId, input.agentId), eq(w.requestedByActorType, "system"),
+    eq(w.reason, "issue_commented"), nativeStatusWakeSourceSql,
+    sql`${w.payload}->>'issueId' = ${input.issueId} and ${relayContext}->'stopRelay' = 'true'::jsonb`,
+    sql`${w.payload}->>'commentId' = ${run.commentId}`,
+    sql`exists (select 1 from agent_wakeup_requests dispatch where dispatch.id = ${run.wakeId}
+      and dispatch.company_id = ${w.companyId} and dispatch.agent_id = ${w.agentId} and dispatch.run_id = ${input.runId}
+      and dispatch.requested_by_actor_type = 'system' and dispatch.requested_by_actor_id = 'native-status-wake-dispatch:' || ${w.id}::text
+      and dispatch.payload->>'issueId' = ${input.issueId} and dispatch.payload->>'commentId' = ${w.payload}->>'commentId')`,
+  )).limit(1);
+  return Boolean(intent);
+}
 
 const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;
 export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(

@@ -1,5 +1,5 @@
 import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
-import { activityLog, agentWakeupRequests, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
+import { activityLog, agentWakeupRequests, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { canReceiveDependencyStop, dependencyStopKey } from "./dependency-stop.fork.js";
 import { logActivityAfterCommit } from "../activity-log.js";
 import { issueRecoveryActionService } from "../issue-recovery-actions.js";
@@ -23,14 +23,16 @@ export function refusalEpisode(issue: Task, source: AssignedWorkFacts["latestRun
 
 /** A dependency edit locks the recipient before its prerequisites. Never wait
  * in the reverse order: roll back the whole stop and re-read the edges. */
-export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "companyId" | "id">) {
+export function lockStopDependents(tx: Db, { companyId, id }: Pick<Task, "companyId" | "id">, onlyRecipient?: string) {
   return tx.select({ id: issues.id, companyId: issues.companyId, assigneeAgentId: issues.assigneeAgentId,
     assigneeUserId: issues.assigneeUserId, responsibleUserId: issues.responsibleUserId, status: issues.status,
     projectId: issues.projectId, parentId: issues.parentId })
     .from(issueRelations).innerJoin(issues, eq(issues.id, issueRelations.relatedIssueId))
     .where(and(eq(issueRelations.companyId, companyId), eq(issueRelations.issueId, id), eq(issueRelations.type, "blocks"),
-      eq(issues.companyId, companyId), ne(issues.id, id), isNotNull(issues.assigneeAgentId),
-      notInArray(issues.status, ["done", "cancelled"])))
+      eq(issues.companyId, companyId), ne(issues.id, id),
+      // A specific parent can be on the edge even when nobody may receive a wake.
+      onlyRecipient ? eq(issueRelations.relatedIssueId, onlyRecipient)
+        : and(isNotNull(issues.assigneeAgentId), notInArray(issues.status, ["done", "cancelled"]))))
     .orderBy(asc(issues.id)).for("update", { of: issues, noWait: true });
 }
 
@@ -53,10 +55,39 @@ export async function relayDependentStops(tx: Db,
     await logActivityAfterCommit(tx, { companyId, actorType: "system", actorId: "issue_stop_relay",
       action: "issue.comment_added", entityType: "issue", entityId: issueId,
       details: { commentId, source: "dependency_stop_relay" } });
-    await enqueueWake({ tx, companyId, issueId, agentId, reason: "issue_commented",
-      idempotencyKey: relay.relayKey, payload: { mutation: "comment", commentId },
-      contextSnapshot: { commentId, wakeCommentId: commentId, stopRelay: true, dependencyStop: true } });
+    await enqueueDependencyStop(tx, { companyId, issueId, agentId, commentId, idempotencyKey: relay.relayKey });
   }
+}
+
+function enqueueDependencyStop(tx: Db, input: { companyId: string; issueId: string; agentId: string; commentId: string; idempotencyKey: string }) {
+  const { commentId, ...recipient } = input;
+  return enqueueWake({ tx, ...recipient, reason: "issue_commented", payload: { mutation: "comment", commentId },
+    contextSnapshot: { commentId, wakeCommentId: commentId, stopRelay: true, dependencyStop: true } });
+}
+
+/** A refused cap dispatch gets a new outbox attempt for the same generic
+ * comment. The recipient lock serializes sweeps and orders dependency edits. */
+export async function retryDependencyStop(db: Db, input: {
+  companyId: string; blockerId: string; issueId: string; agentId: string; idempotencyKey: string; dueBefore: Date;
+}) {
+  const { companyId, blockerId, issueId, agentId, idempotencyKey } = input;
+  return db.transaction(async transaction => {
+    const tx = transaction as unknown as Db;
+    // No blocker lock is held here. Take the waiting task first, like an edge edit.
+    await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+    const [task] = await lockStopDependents(tx, { companyId, id: blockerId }, issueId);
+    if (!task || !await canReceiveDependencyStop(tx, task, agentId)) return false;
+    const [newer] = await tx.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, idempotencyKey),
+      gte(agentWakeupRequests.requestedAt, input.dueBefore))).limit(1);
+    if (newer) return false;
+    const [comment] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "system"),
+      eq(issueComments.clientRequestId, idempotencyKey), isNull(issueComments.deletedAt)));
+    if (!comment) return false;
+    await enqueueDependencyStop(tx, { companyId, issueId, agentId, commentId: comment.id, idempotencyKey });
+    return true;
+  });
 }
 
 /** The caller holds the task lock. The comment and its durable wake, or the
@@ -102,11 +133,10 @@ export async function relayContinuationRefusal(tx: Db, issue: Task, source: Assi
   const [recipient] = current.parentId ? await tx.select({ agentId: issues.assigneeAgentId, status: issues.status })
     .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, current.parentId))).for("update", { noWait: true }) : [];
   if (recipient?.agentId && recipient.status !== "done" && recipient.status !== "cancelled") {
-    if (attempt === CONTINUATION_CAP) {
-      const recipients = await lockStopDependents(tx, current);
-      await relayDependentStops(tx, current, recipients, { episode, band, attempt });
-      if (recipients.some(task => task.id === current.parentId)) return;
-    }
+    // At two only the parent hears. Its blocking edge still forbids a detailed report.
+    const recipients = await lockStopDependents(tx, current, attempt === CONTINUATION_CAP ? undefined : current.parentId!);
+    await relayDependentStops(tx, current, recipients, { episode, band, attempt });
+    if (recipients.some(task => task.id === current.parentId)) return;
     const relay = await issueService(tx).addStopRelayCommentIfNeeded(current, tx, { episode, band, attempt });
     if (!relay?.parent.assigneeAgentId) return;
     const { parent, comment, relayKey } = relay;
