@@ -25,8 +25,8 @@ export interface AgentConversationSidebarProps {
   agents: Agent[];
   compact?: boolean;
   mobileSwitcher?: boolean;
-  /** Agents with a saved conversation; defaults to every listed agent. */
-  existingChatAgentIds?: readonly string[];
+  /** Agents with a saved conversation; null while the chat list is still loading (no label); defaults to every listed agent. */
+  existingChatAgentIds?: readonly string[] | null;
   availableAgents?: Agent[];
   activeId?: string;
   activeAgent?: Agent;
@@ -116,7 +116,7 @@ export function AgentConversationSidebar({ agents, compact = false, mobileSwitch
   const picker = <AgentChatPicker agents={compact || mobileSwitcher ? agents : availableAgents} open={pickerOpen} onOpenChange={setPickerOpen}
     trigger={pickerTrigger}
     unreadMessageCounts={unreadMessageCounts}
-    existingChatAgentIds={existingChatAgentIds ?? agents.map(agent => agent.id)} loading={loading} error={error} onRetry={onRetry}
+    existingChatAgentIds={existingChatAgentIds === undefined ? agents.map(agent => agent.id) : existingChatAgentIds} loading={loading} error={error} onRetry={onRetry}
     renderAgentIcon={agent => <AgentAvatar agent={agent} size={32} />}
     onSelect={async (agent, signal) => {
       if (onAddChat) await onAddChat(agent, signal);

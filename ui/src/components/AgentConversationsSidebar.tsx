@@ -103,6 +103,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     if (activeId && !chatByAgentId.has(activeId)) ids.unshift(activeId);
     return ids;
   }, [chats.data, chatByAgentId, activeId]);
+  const pickerExistingChatAgentIds = chats.data === undefined ? null : existingChatAgentIds;
   const unreadAgentIds = useMemo(() => (chats.data ?? [])
     .flatMap(chat => chat.isUnreadForMe && chat.conversationAgentId ? [chat.conversationAgentId] : []), [chats.data]);
   // Prefer the latest visible message; chats without messages retain their title/role fallback.
@@ -252,7 +253,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       <AgentConversationSidebar key={`${companyId}:${userId}`} agents={orderedAgents} availableAgents={roster}
         compact={compact}
         mobileSwitcher={mobileSwitcher}
-        existingChatAgentIds={existingChatAgentIds}
+        existingChatAgentIds={pickerExistingChatAgentIds}
         activeId={activeId}
         activeAgent={active}
         previews={previews}
@@ -283,7 +284,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       roster,
       compact,
       mobileSwitcher,
-      existingChatAgentIds,
+      pickerExistingChatAgentIds,
       activeId,
       active,
       previews,
