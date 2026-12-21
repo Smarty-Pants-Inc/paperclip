@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import request from "supertest";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentApiKeys, agentRuntimeState, agentTaskSessions, agentWakeupRequests, agents, approvals, authUsers,
   companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issueComments, issues, primaryAgentLinkActs,
@@ -36,7 +36,12 @@ const env = {
   PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex"),
 } as const;
 
-type TestServer = { name: string; db: Db; app: Awaited<ReturnType<typeof createApp>>; origin: string; stop(): Promise<void> };
+type TestServer = {
+  name: string; db: Db; app: Awaited<ReturnType<typeof createApp>>; origin: string; connectionString: string;
+  /** Starts another server process's app on the same database, as a restart does; returns how to stop it. */
+  restart(): Promise<() => Promise<void>>;
+  stop(): Promise<void>;
+};
 
 /** A pass-through proxy at server B's public address; `dropNextActAnswer` lets B answer one act, then cuts the reply. */
 type Proxy = { origin: string; dropNextActAnswer(): void; dropped(): number; close(): Promise<void> };
@@ -106,7 +111,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const http = createServer();
     const port = await listen(http);
     const origin = publicOrigin ?? `http://127.0.0.1:${port}`;
-    const app = await createApp(db, {
+    const options = {
       uiMode: "none", serverPort: port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
       deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
       authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
@@ -116,11 +121,21 @@ const support = await getEmbeddedPostgresTestSupport();
         const userId = req.header(SESSION_HEADER);
         return userId ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: names.get(userId) ?? "Made-up person", email: `${userId}@example.test` } } as never : null;
       },
-    } as Parameters<typeof createApp>[1]);
+    } as Parameters<typeof createApp>[1];
+    const app = await createApp(db, options);
     await app.locals.bundledPluginsStartup;
     http.on("request", app);
     return {
-      name, db, app, origin, port,
+      name, db, app, origin, port, connectionString: database.connectionString,
+      async restart() {
+        const again = createDb(database.connectionString);
+        const second = await createApp(again, options);
+        await second.locals.bundledPluginsStartup;
+        return async () => {
+          await second.locals.paperclipShutdown?.();
+          await again.$client.end({ timeout: 5 });
+        };
+      },
       async stop() {
         http.closeAllConnections();
         await new Promise<void>((resolve) => http.close(() => resolve()));
@@ -294,6 +309,17 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(res.status, JSON.stringify(res.body)).toBe(200);
     return res.body as { configurationRevision: string; adapterConfig: { model?: string }; status: string };
   }
+  /**
+   * The receiving half keeps each act statement's id for about 91 seconds and takes at most 20 at once. Before a test
+   * that sends many acts on Pat's link, wait until the earlier tests' ids have expired from the receiving half's store.
+   */
+  async function quietLink(need: number, s: TestServer = b, half: string = w.pLinkB) {
+    await vi.waitFor(async () => {
+      const rows = await s.db.execute(sql`select count(*)::int as held from primary_agent_link_seen_statements
+        where link_id = ${half} and kind = 'act' and expires_at > now()`) as unknown as Array<{ held: number }>;
+      expect((rows[0]?.held ?? 0) + need).toBeLessThanOrEqual(18);
+    }, { timeout: 120_000, interval: 1_000 });
+  }
   const patOrigin = () => `Pat's Smarty on Acorn, over the link (${new URL(a.origin).host})`;
   const list = (s: TestServer, run: Run) => request(s.origin).get("/api/agents/me/primary-agent-links").set(run.headers);
   const act = (s: TestServer, run: Run, linkId: string, input: { operation: string; arguments?: Record<string, unknown>; idempotencyKey: string }) =>
@@ -314,6 +340,7 @@ const support = await getEmbeddedPostgresTestSupport();
     saP: string; saQ: string; saCy: string; worker: string;
     sbP: string; sbQ: string; unowned: string;
     pLinkA: string; pLinkB: string; qLinkA: string; qLinkB: string;
+    oa2: string; sa2P: string; localLinkA: string; localLinkA2: string;
   };
 
   beforeAll(async () => {
@@ -367,8 +394,17 @@ const support = await getEmbeddedPostgresTestSupport();
     w.pLinkB = await makeLink(b, w.adminB, w.ob, w.pB, { server: a.origin, companyId: w.oa, userId: w.pA, companyName: "Acorn" });
     w.qLinkA = await makeLink(a, w.adminA, w.oa, w.qA, { server: b.origin, companyId: w.ob, userId: w.qB, companyName: "Bluebird" });
     w.qLinkB = await makeLink(b, w.adminB, w.ob, w.qB, { server: a.origin, companyId: w.oa, userId: w.qA, companyName: "Acorn" });
+    // Pat's link between two companies on server A: the same exchange, in process.
+    w.oa2 = await company(a, "Aspen");
+    await member(a, w.oa2, w.pA);
+    await member(a, w.oa2, w.adminA, "owner");
+    await grantConfigure(a, w.adminA, w.oa2, w.pA, "owner");
+    w.sa2P = await agent(a, w.oa2, "Pat's primary agent in Aspen", w.pA, true);
+    w.localLinkA = await makeLink(a, w.adminA, w.oa, w.pA, { server: a.origin, companyId: w.oa2, userId: w.pA, companyName: "Aspen" });
+    w.localLinkA2 = await makeLink(a, w.adminA, w.oa2, w.pA, { server: a.origin, companyId: w.oa, userId: w.pA, companyName: "Acorn" });
     for (const [s, admin, companyId, linkId] of [
       [a, w.adminA, w.oa, w.pLinkA], [b, w.adminB, w.ob, w.pLinkB], [a, w.adminA, w.oa, w.qLinkA], [b, w.adminB, w.ob, w.qLinkB],
+      [a, w.adminA, w.oa, w.localLinkA], [a, w.adminA, w.oa2, w.localLinkA2],
     ] as const) {
       expect((await adminLink(s, admin, companyId, linkId)).state).toBe("open");
     }
@@ -383,6 +419,30 @@ const support = await getEmbeddedPostgresTestSupport();
       else process.env[name] = value;
     }
   }, 120_000);
+
+  it("starts from two confirmed halves for each person, with the keys trusted at the make and the grants read back", async () => {
+    const halves = [] as unknown[];
+    for (const [s, admin, companyId, linkId] of [
+      [a, w.adminA, w.oa, w.pLinkA], [b, w.adminB, w.ob, w.pLinkB], [a, w.adminA, w.oa, w.qLinkA], [b, w.adminB, w.ob, w.qLinkB],
+    ] as const) {
+      const half = await adminLink(s, admin, companyId, linkId) as any;
+      halves.push([half.state, half.pairConfirmed, [...new Set((half.trustedKeys ?? []).map((key: any) => key.via))]]);
+    }
+    const grants = await b.db.execute(sql`select principal_type, principal_id from principal_permission_grants
+      where company_id = ${w.ob} and permission_key = 'agents:configure'`) as unknown as Array<{ principal_type: string; principal_id: string }>;
+    const holders = new Set(grants.map((row) => `${row.principal_type}:${row.principal_id}`));
+    expect({
+      halves,
+      patGrant: holders.has(`user:${w.pB}`), quinnGrant: holders.has(`user:${w.qB}`), sbqGrant: holders.has(`agent:${w.sbQ}`),
+      // The person's own ceiling is enforced on both test servers (no shadow mode set).
+      ceilingMode: process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE ?? process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_SHADOW ?? "enforce",
+    }).toEqual({
+      // The first half made (Pat's on A) could read no key of the other company at its make, which had signed nothing
+      // yet: it recorded the key of the first statement it verified (the first pairing). Every later half read them at its make.
+      halves: [["open", true, ["first_pairing"]], ["open", true, ["make"]], ["open", true, ["make"]], ["open", true, ["make"]]],
+      patGrant: true, quinnGrant: true, sbqGrant: true, ceilingMode: "enforce",
+    });
+  }, 60_000);
 
   it("refuses Quinn's act on Pat's agent on server B by B's own primary-agent rule, and lets Quinn's agent change an unowned agent", async () => {
     const before = await configuration(b, w.adminB, w.sbP);
@@ -423,6 +483,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it("reads Pat's agent on server B from Pat's own chat, and changes its model, recorded on both servers", async () => {
+    await quietLink(6);
     // SB-P has a task session and runtime session state that a model change ends, and one earlier run on M1.
     const earlier = randomUUID();
     await b.db.insert(heartbeatRuns).values({ id: earlier, companyId: w.ob, agentId: w.sbP, status: "succeeded", invocationSource: "on_demand",
@@ -434,7 +495,10 @@ const support = await getEmbeddedPostgresTestSupport();
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
     const listed = await list(a, pat);
     expect(listed.status).toBe(200);
-    expect(listed.body.links).toEqual([{ linkId: w.pLinkA, peerCompanyLabel: "Bluebird", state: "open", threadIssueId: null }]);
+    expect(listed.body.links).toEqual([
+      { linkId: w.pLinkA, peerCompanyLabel: "Bluebird", state: "open", threadIssueId: null },
+      { linkId: w.localLinkA, peerCompanyLabel: "Aspen", state: "open", threadIssueId: null },
+    ]);
 
     const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-1" });
     expect(read.status, JSON.stringify(read.body)).toBe(201);
@@ -485,6 +549,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 180_000);
 
   it("runs a repeated act once, settles a lost answer from B's receipt, and refuses another request under the same key", async () => {
+    await quietLink(9);
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
     const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "p-read-3" });
     const first = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "p-change-2",
@@ -527,6 +592,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 60_000);
 
   it("acts only from a run the person's own chat message started; each other start is refused with its own code", async () => {
+    await quietLink(3);
     const cy = await personMessageRun(a, w.oa, w.saCy, w.cyA);
     expect((await list(a, cy)).body).toEqual({ links: [] });
     const countBefore = (await inboundActs(w.pLinkB)).length;
@@ -590,6 +656,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 180_000);
 
   it("stops at every stop, tells A's own refusal from B's, and lets only a model change through while SB-P is paused", async () => {
+    await quietLink(12);
     let n = 0;
     const readNow = async () => act(a, await personMessageRun(a, w.oa, w.saP, w.pA), w.pLinkA, { operation: "agent.model.read", idempotencyKey: `stop-${n += 1}` });
     // Where the refusal came from: A's own (a code on A's answer, nothing reaches B) or B's at the exchange (a settled refusal).
@@ -662,7 +729,175 @@ const support = await getEmbeddedPostgresTestSupport();
     expect((await request(b.origin).post(`/api/agents/${w.sbP}/resume`).set(asPerson(w.adminB)).send({})).status).toBe(200);
   }, 300_000);
 
+  it("lets a steer the person sent into the run their message started count as theirs", async () => {
+    const quinn = await personMessageRun(a, w.oa, w.saQ, w.qA);
+    // Quinn writes again while the run is running, steering the message into that run.
+    const steer = await request(a.origin).post(`/api/issues/${quinn.issueId}/comments`).set(asPerson(w.qA))
+      .send({ body: "And read its model first.", clientRequestId: randomUUID(), chatDelivery: { mode: "steer", runId: quinn.runId } });
+    expect(steer.status, JSON.stringify(steer.body)).toBe(201);
+    // The server keeps the steered message's own request, asked for by Quinn.
+    const [joined] = await a.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.agentId, w.saQ),
+      eq(agentWakeupRequests.idempotencyKey, `conversation-comment:${steer.body.id}`)));
+    const res = await act(a, quinn, w.qLinkA, { operation: "agent.model.read", idempotencyKey: "steered-read" });
+    expect({ joined: [joined?.requestedByActorType, joined?.requestedByActorId === w.qA], state: res.body.state, status: res.body.status,
+      agent: res.body.result?.agentId === w.sbQ })
+      .toEqual({ joined: ["user", true], state: "settled", status: 200, agent: true });
+  }, 60_000);
+
+  it("answers the same on both paths: two servers over HTTP, and two companies on one server in process", async () => {
+    await quietLink(7);
+    type Path = { name: string; link: string; target: string; receiving: TestServer; receivingHalf: string };
+    const paths: Path[] = [
+      { name: "http", link: w.pLinkA, target: w.sbP, receiving: b, receivingHalf: w.pLinkB },
+      { name: "in_process", link: w.localLinkA, target: w.sa2P, receiving: a, receivingHalf: w.localLinkA2 },
+    ];
+    const outcomes: Record<string, unknown> = {};
+    for (const path of paths) {
+      const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+      const key = (name: string) => `both-${path.name}-${name}`;
+      const read = await act(a, pat, path.link, { operation: "agent.model.read", idempotencyKey: key("read") });
+      // A refusal by the receiving route itself: a configuration revision that is no longer the saved one.
+      const stale = await act(a, pat, path.link, { operation: "agent.model.update", idempotencyKey: key("stale"),
+        arguments: { model: M3, expectedConfigurationRevision: "0".repeat(64) } });
+      // A receiving handler that runs out of time: the receiving half is held for longer than the exchange waits.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      let held!: () => void;
+      const holding = new Promise<void>((resolve) => { held = resolve; });
+      const holder = path.receiving.db.transaction(async (tx) => {
+        await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks).where(eq(primaryAgentLinks.id, path.receivingHalf)).for("update");
+        held();
+        await released;
+      });
+      await holding;
+      const started = Date.now();
+      const slow = await act(a, pat, path.link, { operation: "agent.model.read", idempotencyKey: key("slow") });
+      const waited = Date.now() - started;
+      release();
+      await holder;
+      // Once the half is free the receiving side runs and settles it; the sender learns it from a status query.
+      await vi.waitFor(async () => {
+        const [row] = await path.receiving.db.select().from(primaryAgentLinkActs).where(and(
+          eq(primaryAgentLinkActs.actId, slow.body.actId), eq(primaryAgentLinkActs.direction, "inbound")));
+        expect(row?.state).toBe("settled");
+      }, { timeout: 30_000, interval: 250 });
+      const settled = await act(a, pat, path.link, { operation: "agent.model.read", idempotencyKey: key("slow") });
+      outcomes[path.name] = {
+        read: [read.status, read.body.state, read.body.status, Object.keys(read.body.result ?? {}).sort(), read.body.result?.agentId === path.target],
+        routeRefusal: [stale.status, stale.body.state, stale.body.status, stale.body.result],
+        outOfTime: [slow.status, slow.body.state, slow.body.status, waited >= 14_000 && waited < 30_000],
+        afterStatusQuery: [settled.status, settled.body.state, settled.body.status, settled.body.actId === slow.body.actId],
+      };
+    }
+    expect(outcomes.in_process).toEqual(outcomes.http);
+    expect(outcomes.http).toEqual({
+      read: [201, "settled", 200, ["agentId", "configurationRevision", "model", "status", "updatedAt"], true],
+      routeRefusal: [201, "settled", 409, null],
+      outOfTime: [201, "outcome_unknown", null, true],
+      afterStatusQuery: [200, "settled", 200, true],
+    });
+  }, 180_000);
+
+  it("leaves B's act outcome_unknown when B stopped between the change and the settlement, and never applies it twice", async () => {
+    await quietLink(12);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const crashed = async (key: string, model: string) => {
+      const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: `${key}-read` });
+      expect(read.body.state, JSON.stringify(read.body)).toBe("settled");
+      proxy.dropNextActAnswer();
+      const sent = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: key,
+        arguments: { model, expectedConfigurationRevision: read.body.result.configurationRevision } });
+      expect(sent.body.state).toBe("outcome_unknown");
+      // B's process stopped after the change committed and before the act settled: the state that leaves behind.
+      const startedLongAgo = new Date(Date.now() - 2 * 60_000);
+      await b.db.update(primaryAgentLinkActs).set({ state: "in_progress", httpStatus: null, projection: null, settledAt: null, lastAttemptAt: startedLongAgo })
+        .where(and(eq(primaryAgentLinkActs.actId, sent.body.actId), eq(primaryAgentLinkActs.direction, "inbound")));
+      return { sent, args: { model, expectedConfigurationRevision: read.body.result.configurationRevision } };
+    };
+    // At the next repeat: past the bound, B reads it as outcome_unknown and runs nothing.
+    const first = await crashed("crash-1", M3);
+    const repeat = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "crash-1", arguments: first.args });
+    const [onB] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, first.sent.body.actId),
+      eq(primaryAgentLinkActs.direction, "inbound")));
+    const recordB = (await audit(b, w.adminB, w.ob, w.pLinkB)).events.find((event) => event.actId === first.sent.body.actId);
+    // At server start: a restarted process finds the second one past its bound and records it as outcome_unknown.
+    const second = await crashed("crash-2", M1);
+    const stopRestarted = await b.restart();
+    try {
+      await vi.waitFor(async () => {
+        const [row] = await b.db.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.actId, second.sent.body.actId),
+          eq(primaryAgentLinkActs.direction, "inbound")));
+        expect(row?.state).toBe("outcome_unknown");
+      }, { timeout: 30_000, interval: 250 });
+    } finally {
+      await stopRestarted();
+    }
+    const repeatSecond = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "crash-2", arguments: second.args });
+    // The agent shows where it stands: each change applied once.
+    const now = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "crash-read-after" });
+    expect({
+      repeat: [repeat.status, repeat.body.state, repeat.body.status],
+      onB: onB!.state, recordB: recordB?.result,
+      repeatSecond: [repeatSecond.body.state, repeatSecond.body.status],
+      changes: [(await activityOf(first.sent.body.actId)).filter((row) => row.action === "agent.updated").length,
+        (await activityOf(second.sent.body.actId)).filter((row) => row.action === "agent.updated").length],
+      model: now.body.result.model,
+    }).toEqual({
+      repeat: [200, "outcome_unknown", null], onB: "outcome_unknown", recordB: "outcome_unknown",
+      repeatSecond: ["outcome_unknown", null], changes: [1, 1], model: M1,
+    });
+  }, 180_000);
+
+  it("keeps acts going across a planned rotation of A's link keys with no admin, and needs a re-issue after an emergency one", async () => {
+    await quietLink(5);
+    const trustedOnB = async () => (await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, w.pLinkB)))[0]!.trustedKeys ?? [];
+    const rotate = (step: string) => request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/key-rotation`).set(asPerson(w.adminA)).send({ step });
+    const readNow = async (key: string) => act(a, await personMessageRun(a, w.oa, w.saP, w.pA), w.pLinkA, { operation: "agent.model.read", idempotencyKey: key });
+    const before = (await trustedOnB()).map((key) => key.kid);
+    // Begin: the next key is published, and A says hello on the link at once, naming it.
+    const begun = await rotate("begin");
+    expect(begun.status, JSON.stringify(begun.body)).toBe(200);
+    const vouched = (await trustedOnB()).find((key) => key.kid === begun.body.keyId);
+    // The next key may sign only after 24 hours: refused now. The test then dates the next key's publication a day back.
+    const early = await rotate("complete");
+    await a.db.execute(sql`update primary_agent_link_signing_keys set created_at = now() - interval '25 hours'
+      where company_id = ${w.oa} and status = 'next'`);
+    const completed = await rotate("complete");
+    const afterPlanned = await readNow("rotation-planned");
+    // An emergency rotation: no trusted key vouched for the new one. Acts wait for a re-issue on B; then they pass.
+    const emergency = await rotate("emergency");
+    // B's admin stops and restarts its half, which drops B's cached copy of A's key set at once.
+    await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${w.pLinkB}/admin-stop`).set(asPerson(w.adminB)).send({});
+    await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${w.pLinkB}/admin-restart`).set(asPerson(w.adminB)).send({});
+    const refusedAct = await readNow("rotation-emergency");
+    const halfB = await adminLink(b, w.adminB, w.ob, w.pLinkB) as any;
+    const reissued = await request(b.origin).post(`/api/companies/${w.ob}/primary-agent-links/${w.pLinkB}/reissue`).set(asPerson(w.adminB)).send({});
+    // A confirms again with B after the re-issue, then acts.
+    await request(a.origin).post(`/api/companies/${w.oa}/primary-agent-links/${w.pLinkA}/reissue`).set(asPerson(w.adminA)).send({});
+    const afterReissue = await readNow("rotation-reissued");
+    expect({
+      vouched: vouched ? [vouched.via, before.includes(vouched.vouchedBy ?? "")] : null,
+      early: [early.status, early.body.code],
+      completed: [completed.status, completed.body.keyId === begun.body.keyId],
+      afterPlanned: [afterPlanned.body.state, afterPlanned.body.status],
+      emergency: emergency.status,
+      refused: [refusedAct.body.state, refusedAct.body.refusal?.code, halfB.actsNeedReissue],
+      reissued: [reissued.status, [...new Set((await trustedOnB()).map((key) => key.via))]],
+      afterReissue: [afterReissue.body.state, afterReissue.body.status],
+    }).toEqual({
+      vouched: ["succession", true],
+      early: [409, "workload_identity_rotation_not_ready"],
+      completed: [200, true],
+      afterPlanned: ["settled", 200],
+      emergency: 200,
+      refused: ["settled", "acts_need_reissue", true],
+      reissued: [200, ["reissue"]],
+      afterReissue: ["settled", 200],
+    });
+  }, 180_000);
+
   it("never answers a card or an approval on B: such an act is refused by the act's own rule, and B's state is unchanged", async () => {
+    await quietLink(2);
     const [approval] = await b.db.insert(approvals).values({ companyId: w.ob, type: "hire_agent", requestedByAgentId: w.sbP, status: "pending",
       payload: { name: "Made-up hire" } }).returning();
     const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
@@ -862,6 +1097,7 @@ const support = await getEmbeddedPostgresTestSupport();
   }, 180_000);
 
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
+    await quietLink(3);
     const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);
     const set = await request(b.origin).put(`/api/companies/${w.ob}/primary-agents/${w.pB}`).set(asPerson(w.adminB)).send({ primaryAgentId: next });
     expect(set.status, JSON.stringify(set.body)).toBe(200);
