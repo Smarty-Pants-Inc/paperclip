@@ -412,19 +412,21 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
   }, [followViewportResize, hidePill, reconcileContent, navigation.ready]);
 
   // Follow new content only when already pinned; otherwise hold position.
-  // History status can insert or remove a row without changing contentKey.
-  // Reconcile that layout in this commit, before the browser paints it.
+  // The observer above reports every size change before paint, so a commit that
+  // changes no size reads no layout here: only a position to open, a hash target
+  // to reach and the reader's own send do.
   useLayoutEffect(() => {
     if (!navigation.ready) return;
     const el = ref.current;
+    let reconcile = false;
     if (appliedNavigation.current.key !== navigation.key || appliedNavigation.current.hash !== navigation.hash) {
       appliedNavigation.current = { key: navigation.key, hash: navigation.hash };
       initialPositionApplied.current = false;
       pendingHashTarget.current = taskChatHashAnchor(navigation.hash ?? "");
+      reconcile = true;
     }
     const target = pendingHashTarget.current ? document.getElementById(pendingHashTarget.current) : null;
-    if (el && el.clientHeight > 0 && navigation.ready &&
-      (!initialPositionApplied.current || (target && el.contains(target)))) {
+    if (el && (!initialPositionApplied.current || (target && el.contains(target))) && el.clientHeight > 0) {
       const top = navigation.initialPosition(el, el.getBoundingClientRect().top, el.scrollTop, { restore: !initialPositionApplied.current });
       if (top !== null) {
         el.scrollTop = top;
@@ -433,19 +435,24 @@ export function TaskMessageScroller({ children, contentKey, followKey, className
         pendingHashTarget.current = null;
       }
       initialPositionApplied.current = true;
+      reconcile = true;
     }
     if (followKey && followedKey.current !== followKey) {
       followedKey.current = followKey;
       // Near latest (measured before it was added), the reader's own send is still followed.
       if (previousScrollHeight.current - readerBottom.current <= PIN_THRESHOLD_PX) setPinned(true);
+      reconcile = true;
     }
-    reconcileContent();
-  }, [contentKey, followKey, scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error,
-    reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+    if (reconcile) reconcileContent();
+  }, [contentKey, followKey, reconcileContent, navigation.key, navigation.hash, navigation.ready]);
+
+  // History status can insert or remove a row that the observer above does not watch.
+  useLayoutEffect(reconcileContent, [scrollingHistory?.hasMore, scrollingHistory?.loading, scrollingHistory?.error]);
 
   useLayoutEffect(() => {
     const el = ref.current;
-    if (keyboardTranscript && el && el.clientHeight > 0 && navigation.ready && navigation.pathname) {
+    // The viewport height is the observer's last report: no layout is read here.
+    if (keyboardTranscript && el && (clientHeightRef.current ?? 0) > 0 && navigation.ready && navigation.pathname) {
       return detailEntry?.register(el, navigation.pathname, entryFocusBlocked);
     }
   }, [contentKey, detailEntry, entryFocusBlocked, navigation.pathname, navigation.ready, keyboardTranscript]);

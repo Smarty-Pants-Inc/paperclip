@@ -4,6 +4,7 @@ import { AgentAvatar } from "./AgentAvatar";
 import { deriveInitials } from "./Identity";
 import { Avatar, AvatarFallback, AvatarImage } from "./ui/avatar";
 import { useEffect, useLayoutEffect, useState, type CSSProperties } from "react";
+import { flushSync } from "react-dom";
 import { Link } from "@/lib/router";
 import { X } from "lucide-react";
 import {
@@ -148,8 +149,13 @@ function usePhoneHeaderToastTop(active: boolean): CSSProperties | undefined {
       setTop(`calc(max(${edge}px, var(--sz-safe-top)) + var(--toast-header-gap))`);
     };
     const schedule = () => { if (!frame) frame = window.requestAnimationFrame(measure); };
-    measure();
-    const observer = typeof ResizeObserver === "undefined" || !header ? null : new ResizeObserver(schedule);
+    // The observer's first report comes after layout and before paint: read the header there, so
+    // showing a toast forces no layout from this effect and the toast is first drawn in place.
+    let first = true;
+    const observer = typeof ResizeObserver === "undefined" || !header ? null : new ResizeObserver(() => {
+      if (first) { first = false; flushSync(measure); } else schedule();
+    });
+    if (!observer) measure();
     if (header) observer?.observe(header);
     window.addEventListener("resize", schedule);
     window.addEventListener("scroll", schedule, { passive: true, capture: true });
