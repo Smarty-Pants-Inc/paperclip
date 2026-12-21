@@ -1023,6 +1023,30 @@ const support = await getEmbeddedPostgresTestSupport();
       // An operation that is not on the act list (answering an approval, in this cut): refused by the list, and recorded.
       const notListed = await sendAct(k1, await envelope("approval.approve"));
       results.notListed = [notListed.status, notListed.body?.status, notListed.body?.refusal?.code];
+      // An operation off the list that carries the marker: refused by the list as before, and kept only as `unlisted`. The
+      // same envelope again is answered from the receipt, and no receipt or audit row is added.
+      const markedBody = await envelope(marker);
+      const markedActId = JSON.parse(markedBody).actId as string;
+      const marked = await sendAct(k1, markedBody);
+      const kept = async () => {
+        const receipts = await inboundActs(linkId);
+        const events = (await audit(b, w.adminB, w.ob, linkId)).events;
+        return {
+          receipt: receipts.filter((row) => row.actId === markedActId).map((row) => row.operation),
+          audit: events.filter((event) => event.actId === markedActId).map((event) => [event.event, event.operation]),
+          counts: [receipts.length, events.length],
+        };
+      };
+      const keptFirst = await kept();
+      const markedAgain = await sendAct(k1, markedBody);
+      const keptAgain = await kept();
+      results.unlistedOperation = {
+        first: [marked.status, marked.body?.result, marked.body?.status, marked.body?.refusal?.code, marked.body?.operation],
+        stored: { receipt: keptFirst.receipt, audit: keptFirst.audit },
+        again: [markedAgain.status, markedAgain.body?.result, markedAgain.body?.status, markedAgain.body?.refusal?.code,
+          markedAgain.body?.operation, markedAgain.body?.replayed],
+        nothingAdded: JSON.stringify(keptAgain) === JSON.stringify(keptFirst),
+      };
 
       // A planned rotation, on a quiet link: the next key is published, the active key vouches for it by signature in a
       // hello, and acts continue on it after the switch with no admin.
@@ -1057,28 +1081,6 @@ const support = await getEmbeddedPostgresTestSupport();
       const oldKey = await sendAct(k3, await envelope("agent.model.read"));
       results.afterReissue = [afterReissue.status, afterReissue.body?.result, oldKey.status, oldKey.body?.code];
 
-      expect(results).toEqual({
-        firstPairing: [[true, "make", true]],
-        trusted: [200, "settled", 200, true],
-        statusQueries: ["settled", "not_found"],
-        usedTwice: [409, "statement_replayed"],
-        bodyChanged: [401, "assertion_invalid"],
-        named: [422, "envelope_invalid"],
-        notListed: [200, 422, "operation_not_allowed"],
-        plannedRotation: [200, "settled"],
-        vouched: true,
-        helloNewKey: 200,
-        untrustedKey: [401, "acts_need_reissue", true],
-        waitsForReissue: "acts_need_reissue",
-        reissuedTrust: [[true, "reissue"]],
-        afterReissue: [200, "settled", 401, "acts_need_reissue"],
-      });
-      const recorded = await audit(b, w.adminB, w.ob, linkId);
-      const acts = recorded.events.filter((event) => event.event === "act_received");
-      const raeOrigin = `Rae's Smarty on Juniper, over the link (${new URL(peer.base).host})`;
-      expect(acts.every((event) => event.originLabel === raeOrigin)).toBe(true);
-      expect(acts.some((event) => "peerClaimedName" in event)).toBe(false);
-      expect(acts.map((event) => event.result).sort()).toEqual(["refused", "settled", "settled", "settled"]);
       // Every table of B's database, every row read as text: the marker is in none of them.
       const tables = await b.db.execute(sql`select table_schema, table_name from information_schema.tables
         where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`) as unknown as
@@ -1090,7 +1092,36 @@ const support = await getEmbeddedPostgresTestSupport();
           where strpos(t::text, ${marker}) > 0`) as unknown as Array<{ n: number }>;
         if ((rows[0]?.n ?? 0) > 0) holding.push(`${table.table_schema}.${table.table_name}`);
       }
-      expect(holding).toEqual([]);
+      results.markerHeldIn = holding;
+      expect(results).toEqual({
+        firstPairing: [[true, "make", true]],
+        trusted: [200, "settled", 200, true],
+        statusQueries: ["settled", "not_found"],
+        usedTwice: [409, "statement_replayed"],
+        bodyChanged: [401, "assertion_invalid"],
+        named: [422, "envelope_invalid"],
+        notListed: [200, 422, "operation_not_allowed"],
+        unlistedOperation: {
+          first: [200, "settled", 422, "operation_not_allowed", "unlisted"],
+          stored: { receipt: ["unlisted"], audit: [["act_received", "unlisted"]] },
+          again: [200, "settled", 422, "operation_not_allowed", "unlisted", true],
+          nothingAdded: true,
+        },
+        plannedRotation: [200, "settled"],
+        vouched: true,
+        helloNewKey: 200,
+        untrustedKey: [401, "acts_need_reissue", true],
+        waitsForReissue: "acts_need_reissue",
+        reissuedTrust: [[true, "reissue"]],
+        afterReissue: [200, "settled", 401, "acts_need_reissue"],
+        markerHeldIn: [],
+      });
+      const recorded = await audit(b, w.adminB, w.ob, linkId);
+      const acts = recorded.events.filter((event) => event.event === "act_received");
+      const raeOrigin = `Rae's Smarty on Juniper, over the link (${new URL(peer.base).host})`;
+      expect(acts.every((event) => event.originLabel === raeOrigin)).toBe(true);
+      expect(acts.some((event) => "peerClaimedName" in event)).toBe(false);
+      expect(acts.map((event) => event.result).sort()).toEqual(["refused", "refused", "settled", "settled", "settled"]);
       // One row when the emergency key was refused, and one when the old key was refused after the re-issue.
       expect(recorded.events.filter((event) => event.event === "acts_reissue_needed")).toHaveLength(2);
 

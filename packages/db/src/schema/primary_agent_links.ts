@@ -127,7 +127,10 @@ export const primaryAgentLinkAuditEvents = pgTable("primary_agent_link_audit_eve
   claimedMessageId: uuid("claimed_message_id"),
   wakeRequestId: uuid("wake_request_id"),
   stopKind: text("stop_kind"),
-  /** For an act: its id on both servers, the operation's listed name, the status it settled with and its answer's size. */
+  /**
+   * For an act: its id on both servers; the operation's listed name, or `unlisted` for an operation that is not on this
+   * server's list; the status it settled with and its answer's size.
+   */
   actId: uuid("act_id"),
   operation: text("operation"),
   httpStatus: integer("http_status"),

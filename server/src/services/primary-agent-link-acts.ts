@@ -80,6 +80,8 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
 const IN_FLIGHT_STALE_MS = 5 * 60_000;
 const SEND_ATTEMPTS = 3;
 const SAFE_CODE = /^[A-Za-z0-9_.:-]{1,100}$/;
+/** What an inbound receipt and its audit row keep for an operation not on this server's list: never the sender's own text. */
+const UNLISTED_OPERATION = "unlisted";
 
 /** A name-based UUID (version 5 layout) derived from text, so the same inputs always give the same id. */
 function uuidFrom(text: string) {
@@ -798,10 +800,12 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     const actingAgentId = evaluation.primaryAgentId;
     const label = await originLabel(tx, link);
     const listed = isListed(operation!) ? operation as PrimaryAgentLinkActOperation : null;
+    // Only a listed name is kept; anything else the sender wrote is stored nowhere.
+    const storedOperation = listed ?? UNLISTED_OPERATION;
     const targetAgentId = listed ? targetOf(args, actingAgentId) : null;
     const now = new Date();
     const [row] = await tx.insert(primaryAgentLinkActs).values({
-      companyId: link.companyId, linkId: link.id, direction: "inbound", actId, requestSha256, operation: operation!.slice(0, 64),
+      companyId: link.companyId, linkId: link.id, direction: "inbound", actId, requestSha256, operation: storedOperation,
       state: "in_progress", targetAgentId, agentId: actingAgentId, localGeneration: link.stopGeneration,
       peerGeneration: envelope.generation, attempts: 1, lastAttemptAt: now,
       expiresAt: new Date(now.getTime() + PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS),
@@ -809,7 +813,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     // Every access is recorded here, reads included, before it runs, with the name of where it came from.
     await recordPrimaryAgentLinkAudit(tx, {
       companyId: link.companyId, linkId: link.id, event: "act_received", direction: "inbound", userId: link.userId,
-      primaryAgentId: actingAgentId, actId, operation: operation!.slice(0, 64), requestSha256, attempt: "run", result: "in_progress",
+      primaryAgentId: actingAgentId, actId, operation: storedOperation, requestSha256, attempt: "run", result: "in_progress",
       originLabel: label,
       localGeneration: link.stopGeneration, peerGeneration: envelope.generation, actorType: "agent", actorId: actingAgentId,
     });

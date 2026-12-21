@@ -20,6 +20,7 @@ export const primaryAgentLinkActs = pgTable("primary_agent_link_acts", {
   actId: uuid("act_id").notNull(),
   /** SHA-256 of the canonical operation and arguments: the same act id with another request is a conflict. */
   requestSha256: text("request_sha256").notNull(),
+  /** The operation's listed name, or `unlisted` for an operation that is not on this server's list. */
   operation: text("operation").notNull(),
   state: text("state").$type<PrimaryAgentLinkActRowState>().notNull(),
   /** The status of the call the receiving server ran, or of the act's refusal there. */
