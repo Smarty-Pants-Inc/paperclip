@@ -5,6 +5,8 @@ import {
   aiRuntimeConnectionBindingSchema, createProjectSchema, updateProjectSchema,
   companySkillCreateSchema, companySkillUpdateSchema, companySkillFileUpdateSchema,
   createIssueWorkProductSchema, updateIssueWorkProductSchema, schemaBlockSchema, MAX_ISSUE_SCHEMA_BLOCKS,
+  // Fork: schemas for the operator operations added below (runs, agent lifecycle, invites, members, secrets, environments,
+  // instance settings), each a thin call to an existing board route.
   createCompanyInviteSchema, updateEnvironmentSchema, patchInstanceSettingsSchema,
   SECRET_PROVIDERS, HUMAN_COMPANY_MEMBERSHIP_ROLES,
 } from "@paperclipai/shared";
@@ -297,6 +299,8 @@ export const expandedMcpCapabilities: Capability[] = [
     schema: z.object({ ...skill, requestId, file: companySkillFileUpdateSchema.omit({ idempotencyKey: true }).extend({ path: filePath, content: z.string().max(524288), expectedVersionId: z.uuid().nullable() }).strict() }).strict(),
     run: async (p, a, api) => ({ file: await api(p, "PATCH", `${skillPath(a)}/files`, { ...object(a.file), idempotencyKey: `mcp:${a.requestId}` }) }),
   },
+  // Fork: operator operations for a connected admin (EL-73). Each calls an existing board route, which keeps its own actor,
+  // company, permission, redaction and audit checks; no new authority. Writes are receipted per (grant, user, operation, requestId).
   {
     name: "paperclip_list_runs", description: "List recent agent runs in the authorized company, newest first, optionally filtered by agent or status. Use a returned run id with paperclip_get_run, paperclip_list_run_events or paperclip_read_run_log.",
     schema: z.object({ ...company, status: z.string().trim().min(1).max(64).optional(), agentId: z.uuid().optional(), limit: z.number().int().min(1).max(100).default(30), offset: z.number().int().min(0).optional() }).strict(),
