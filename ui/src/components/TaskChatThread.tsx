@@ -6483,7 +6483,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     readyForImmediateReveal ? historyKey : undefined,
   );
   const sessionUnverified = useUnverifiedSession(queryClient);
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId ?? draftKey);
   // Revealing the cached header also exposes the thread and stays latched
   // after reconnect. A failed health probe cannot verify the saved viewer.
   const revealCachedHeader = connectionStatus !== "online" && !sessionUnverified && Boolean(threadHeader || pinnedThreadHeader);

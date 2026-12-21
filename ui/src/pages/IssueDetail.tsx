@@ -7575,7 +7575,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
 
   // Restored task content stays held until the session is verified (see the hold below);
   // a task held that way is not marked read, since the person has not seen it.
-  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient, issueId);
   useEffect(() => {
     if (!issueId || !issue?.id || !postPaintReady || holdSavedPaint) return;
     if (issue.conversationAgentId) return;
