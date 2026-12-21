@@ -860,6 +860,15 @@ export function normalizeSecretKey(input: string) {
     .slice(0, 120);
 }
 
+const ONEPASSWORD_OUTPUT_MASK = "<concealed by 1Password>";
+
+export function assertNotOnePasswordOutputMask(value: string | null | undefined) {
+  if (value !== ONEPASSWORD_OUTPUT_MASK) return;
+  throw unprocessable("value is the 1Password output mask; write the secret from op read on stdin", {
+    valueLength: Buffer.byteLength(value, "utf8"),
+  });
+}
+
 function deriveSecretNameFromExternalRef(externalRef: string) {
   const trimmed = externalRef.trim();
   const arnMatch = /^arn:[^:]+:secretsmanager:[^:]*:[^:]*:secret:(.+)$/i.exec(trimmed);
@@ -2582,6 +2591,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const existing = await getByName(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key);
@@ -2712,6 +2722,7 @@ function createSecretService(db: Db | DbTransaction) {
     instanceOwner?: InstanceSecretOwner,
     systemPurpose?: SecretSystemPurpose,
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const existing = instanceOwner ? null : await getByName(companyId, input.name);
     if (existing) throw conflict(`Secret already exists: ${input.name}`);
     const key = normalizeSecretKey(input.key ?? input.name);
@@ -2934,6 +2945,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const secret = await getById(secretId);
     if (!secret) throw notFound("Secret not found");
     if (secret.status !== "active") throw unprocessable("Cannot rotate a non-active secret");
@@ -3531,6 +3543,7 @@ function createSecretService(db: Db | DbTransaction) {
     },
     actor?: { userId?: string | null; agentId?: string | null },
   ) {
+    assertNotOnePasswordOutputMask(input.value);
     const definition = await resolveUserSecretDefinition(companyId, input);
     if (definition.status !== "active") {
       throw unprocessable("User secret definition is not active");
