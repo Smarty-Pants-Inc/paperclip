@@ -181,6 +181,11 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
         failure: { code: "agent_stop_unconfirmed" } });
     }
     await settleUnrecoverableExecutions(db);
+    // A linked user's later input is already due on the settlement pass.
+    // The later sweep must not issue a second continuation for it.
+    const releases = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`));
+    if (afterStop) expect.soft(await releases()).toMatchObject([{ evidence: { freshContinuation: { delivery: "saved_input" } } }]);
     const now = new Date(Date.now() + 21 * 60_000);
     async function refuseAssignment() {
       const [queued] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, invocationSource: "automation",
@@ -261,11 +266,10 @@ describeEmbeddedPostgres("a branch moved while the pull request was closed", () 
       expect((await workspace()).metadata?.remoteWorkspace).toMatchObject({ epoch: 1, writerRunId: runId, dirty: true });
       return;
     }
-    expect.soft(candidates.some(row => row.runId === runId)).toBe(true);
-    expect.soft(outcome.continued).toBe(1);
+    expect.soft(candidates.some(row => row.runId === runId)).toBe(!afterStop);
+    expect.soft(outcome.continued).toBe(afterStop ? 0 : 1);
     expect.soft((await hold()).outcome).toBe("restored");
-    const [settled] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
-      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`));
+    const [settled] = await releases();
     expect.soft(settled?.evidence).toMatchObject({ continuationDelivery: "not_requested",
       freshContinuation: { delivery: "saved_input", isolation: "remote_epoch", stopProof: "unproven_epoch_abandoned" } });
     expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
