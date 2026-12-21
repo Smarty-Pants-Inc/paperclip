@@ -1516,7 +1516,8 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 // These operations require a board connection manager, not delegated agent access.
-const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
+  reason: z.enum(["session_bus", "status_unanswered"]).optional() }).strict();
 const agyBoardOperations = [
   ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
     z.array(z.object({
