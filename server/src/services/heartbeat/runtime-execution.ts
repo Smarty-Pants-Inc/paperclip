@@ -1,4 +1,5 @@
 import type { ConnectionReplay } from "../connection-instructions.js";
+import type { NativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { needsLegacyGateway } from "../native-runtime/app-tool-contract.js";
 import { withRemoteCommandAdapter } from "@paperclipai/adapter-utils/remote-command-environment";
 import type { NativeTaskSessionPublicationContext } from "../native-runtime/native-task-session-publication.js";
@@ -159,12 +160,22 @@ type NativeSessionInput = Parameters<typeof executePaperclipNativeSession>[0];
 type RunState = ReturnType<typeof createHeartbeatRunState>;
 type Lifecycle = ReturnType<typeof createHeartbeatLifecycle>;
 
+export type NativeSessionBackendFactory = (
+  execution: NativeExecutionInput,
+  context?: {
+    recoveryPurpose: "execution" | "stop_cleanup";
+    /** Read at launch, as for the built-in Runner. */
+    runnerEnvironment?: () => Readonly<Record<string, string>>;
+    getFreshSessionHandoff?: NativeSessionHandoffLoader;
+  },
+) => NativeSessionBackend;
+
 /** Dispatches a prepared run; admission and terminal run status remain owned by the executor. */
 export interface HeartbeatRuntimeExecutionInput {
   run: typeof heartbeatRuns.$inferSelect;
   agent: typeof agents.$inferSelect;
   options: {
-    nativeSessionBackendFactory?: (execution: NativeExecutionInput, context?: { recoveryPurpose: "execution" | "stop_cleanup"; runnerEnvironment?: () => Readonly<Record<string, string>> }) => NativeSessionBackend;
+    nativeSessionBackendFactory?: NativeSessionBackendFactory;
     pluginWorkerManager?: PluginWorkerManager;
   };
   task: Pick<Selection["task"], "issueContext" | "context" | "executionContinuation"> & {
@@ -906,8 +917,10 @@ export async function executeHeartbeatRuntime(db: Db, input: HeartbeatRuntimeExe
               backend:
                 stopCleanup
                   ? options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "stop_cleanup" })
-                  // A test backend stands in for the Runner: it sees the environment the Runner is launched with.
-                  : options.nativeSessionBackendFactory?.(nativeExecution, { recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment }),
+                  : options.nativeSessionBackendFactory?.(nativeExecution, {
+                      recoveryPurpose: "execution", runnerEnvironment: () => nativeRunnerEnvironment,
+                      getFreshSessionHandoff: getNativeFreshSessionHandoff,
+                    }),
               useRunnerd: agent.adapterType === "paperclip_runner",
               adapterType: agent.adapterType,
               sessionGoalControl,

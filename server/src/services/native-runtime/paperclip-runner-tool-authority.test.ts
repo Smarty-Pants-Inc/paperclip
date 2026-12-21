@@ -295,7 +295,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       issueId,
       runId,
     });
-    expect(authority.definitions()).toHaveLength(71);
+    expect(authority.definitions()).toHaveLength(70);
     expect(authority.definitions().map(tool => tool.name)).not.toContain("run_paperclip_script");
     await expect(
       authority.execute({
@@ -316,7 +316,7 @@ describe("PaperclipRunnerToolAuthority", () => {
       runId,
       codeModeEnabled: true,
     });
-    expect(codeModeOn.definitions()).toHaveLength(72);
+    expect(codeModeOn.definitions()).toHaveLength(71);
     expect(codeModeOn.definitions().map(tool => tool.name)).toContain("run_paperclip_script");
     expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([
       "get_workspace", "list_workspaces", "select_workspace", "prepare_repository",

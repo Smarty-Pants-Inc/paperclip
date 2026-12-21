@@ -14,6 +14,7 @@ import { heartbeatService } from "../heartbeat.js";
 import { createRunSecretRedactionRegistry } from "../run-secret-redaction.js";
 import { persistNativeHarnessBackup } from "./native-harness-backup-storage.js";
 import { buildNativeHarnessBackupManifest } from "./native-session-executor.js";
+import type { NativeSessionHandoffLoader } from "./native-session-handoff.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
 // The real heartbeat, native executor (with its fresh-session handoff), runnerd with its Pi driver, PRP, the
@@ -37,7 +38,7 @@ const run = process.env.PAPERCLIP_RUN_ID ?? null;
 const record = value => appendFileSync(log, JSON.stringify({ run, ...value }) + '\\n');
 const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
 const pending = new Map();
-let threadId = null, turnId = null, sequence = 0, contract = { revision: '1', criterionIds: ['objective'] };
+let tools = [], threadId = null, turnId = null, sequence = 0, contract = { revision: '1', criterionIds: ['objective'] };
 const transcript = entry => appendFileSync(transcripts + '/' + threadId + '.jsonl', JSON.stringify(entry) + '\\n');
 const said = (role, text) => transcript({ type: 'message', message: { role, content: [{ type: 'text', text }] } });
 const call = (name, args) => new Promise(resolve => {
@@ -60,12 +61,14 @@ function prompt(input) {
 }
 async function turn(input) {
   const text = prompt(input), raw = JSON.stringify(input);
-  record({ kind: 'input', threadId, text });
+  record({ kind: 'input', threadId, text, tools });
   said('user', raw);
   const clean = /CLEAN=([a-z0-9-]+)/.exec(raw)?.[1], canary = /CANARY=([a-z0-9-]+)/.exec(raw)?.[1];
-  // The server decides; the stand-in always asks, as a model told about its previous session would.
-  for (const args of [{}, { limit: 1 }, { offset: 2 }, { runId: ${JSON.stringify(randomUUID())} }]) {
-    record({ kind: 'read', threadId, args, result: await call('read_previous_session', args) });
+  // Ask only when the Runner actually offered the read to the provider.
+  if (tools.includes('read_previous_session')) {
+    for (const args of [{}, { limit: 1 }, { offset: 2 }, { runId: ${JSON.stringify(randomUUID())} }]) {
+      record({ kind: 'read', threadId, args, result: await call('read_previous_session', args) });
+    }
   }
   const replies = [clean && 'Clean phrase: ' + clean, canary && 'Bridge code: ' + canary].filter(Boolean);
   if (!replies.length) replies.push('Read done.');
@@ -90,6 +93,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'initialize') send({ id, result: { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'stand-in' } } });
   else if (method === 'thread/start' || method === 'thread/resume') {
     threadId = method === 'thread/resume' && params?.threadId ? params.threadId : randomUUID();
+    tools = (params?.dynamicTools ?? []).map(tool => tool.name);
     record({ kind: 'open', method, threadId });
     if (!existsSync(transcripts + '/' + threadId + '.jsonl')) transcript({ type: 'session', id: threadId });
     send({ id, result: { thread: { id: threadId, sessionId: threadId, cwd: params?.cwd }, model: params?.model ?? 'stand-in', modelProvider: 'stand-in' } });
@@ -161,7 +165,7 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
     await db.insert(agents).values({ id: agentId, companyId, name: "Bridge worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
-    async function runner(execution: NativeExecutionInput) {
+    async function runner(execution: NativeExecutionInput, handoff?: NativeSessionHandoffLoader) {
       const { runId } = execution.binding;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       // A supplied backend replaces the executor's own runnerd backend, so this wires the run's tool authority
@@ -169,7 +173,8 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
       const authority = new PaperclipRunnerToolAuthority(db, { apiUrl: fixture.current.apiUrl, companyId,
         issueId: execution.binding.issueId, runId, agentId: execution.binding.agentId,
         normalizedSessionId: execution.session.normalizedSessionId!, workMode: execution.task.workMode });
-      const dynamicTools = await authority.definitions();
+      if (handoff) await authority.prepareFreshSessionTools(handoff);
+      const dynamicTools = authority.definitions();
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, dynamicTools,
         dynamicToolHandler: call => authority.execute(call), codexTransportFactory: recovery => {
         // The same stand-in answers behind the Pi command, or as the Codex command for a Codex turn.
@@ -178,7 +183,7 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
           : { provider: "codex" as const }),
           runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: pi ? fakeCodexAppServer : proxy, codexArgs: [],
           stateDirectory: join(root, execution.session.normalizedSessionId!), lifecyclePolicy: execution.session.lifecyclePolicy,
-          resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+          resumeDynamicTools: dynamicTools, resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
           controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
@@ -187,10 +192,15 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
         return bundle.transport;
       } });
     }
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
-      const backend = runner(execution);
-      return { descriptor: async () => (await backend).descriptor(), openSession: async input => (await backend).openSession(input),
-        recoverSession: async (session, options) => (await backend).recoverSession!(session, options) };
+    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: (execution, context) => {
+      let backend: ReturnType<typeof runner> | undefined;
+      const current = () => backend ??= runner(execution);
+      return { descriptor: async () => (await current()).descriptor(),
+        openSession: async input => {
+          backend = runner(execution, context?.getFreshSessionHandoff);
+          return (await backend).openSession(input);
+        },
+        recoverSession: async (session, options) => (await current()).recoverSession!(session, options) };
     } });
     const runs = (issueId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.issueId, issueId))).orderBy(asc(heartbeatRuns.createdAt));
@@ -220,7 +230,7 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
     }
     async function provider() {
       return (await readFile(join(root, "provider.jsonl"), "utf8")).trim().split("\n").filter(Boolean)
-        .map(line => JSON.parse(line) as { run: string | null; kind: string; threadId: string; method?: string; text?: string; args?: unknown; result?: unknown });
+        .map(line => JSON.parse(line) as { run: string | null; kind: string; threadId: string; method?: string; text?: string; tools?: string[]; args?: unknown; result?: unknown });
     }
     /** What the stand-in saw and was told on the provider conversation of this run. */
     async function turnOf(run: typeof heartbeatRuns.$inferSelect) {
@@ -231,7 +241,7 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
       expect(records.every(entry => entry.threadId === threadId)).toBe(true);
       const inputs = records.filter(entry => entry.kind === "input");
       return { threadId: threadId!, opens: records.filter(entry => entry.kind === "open").map(entry => entry.method),
-        input: inputs.at(-1)!.text!, reads: records.filter(entry => entry.kind === "read").slice(-4).map(entry => ({ args: entry.args, result: value(entry.result) })) };
+        input: inputs.at(-1)!.text!, tools: inputs.at(-1)!.tools!, reads: records.filter(entry => entry.kind === "read").slice(-4).map(entry => ({ args: entry.args, result: value(entry.result) })) };
     }
     /** Seal the earlier turn's own transcript, as the remote checkpoint does, with the product's writer. */
     async function seal(run: typeof heartbeatRuns.$inferSelect) {
@@ -288,7 +298,9 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
     expect(first.driverKind).toBe("pi_rpc");
     const opening = await t.turnOf(first);
     expect(opening.input).not.toContain("previous session");
-    expect(opening.reads[0]!.result).toMatchObject({ outcome: "failed", code: "no_previous_session" });
+    expect(opening.tools).toContain("paperclip_finish");
+    expect(opening.tools).not.toContain(tool);
+    expect(opening.reads).toHaveLength(0);
     const sealed = await t.seal(first);
     // The value becomes a registered company value after it reached the earlier conversation.
     await createRunSecretRedactionRegistry(t.db).register(t.companyId, first.id, canary);
@@ -301,6 +313,7 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
     expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
     const turn = await t.turnOf(next);
     expect(turn.opens).toEqual(["thread/start"]);
+    expect(turn.tools).toContain(tool);
     expect(turn.input).toContain(`Read your previous session (runs: ${first.id}) with ${tool} to pick up where you left off.`);
     const [all, one, rest, chosen] = turn.reads;
     // The first input and the message that carried the registered value are withheld, not masked in place.
@@ -331,7 +344,11 @@ describeEmbeddedPostgres("a fresh Pi turn reads its previous session through the
     // Another person's comment continues the same conversation; a later fresh turn may not read that mixed history.
     const other = await t.comment(issueId, t.pat, "Here is the second inspection sheet.");
     expect(other).toMatchObject({ responsibleUserId: t.pat, nativeSessionId: next.nativeSessionId });
-    expect((await t.turnOf(other)).input).not.toContain(tool);
+    const continued = await t.turnOf(other);
+    expect(continued.opens).toEqual(["thread/resume"]);
+    expect(continued.input).not.toContain(tool);
+    expect(continued.tools).toContain("paperclip_finish");
+    expect(continued.tools).not.toContain(tool);
     await t.fresh(issueId);
     const fresh = await t.comment(issueId, t.sally, "Continue the inspection again.");
     const mixed = await t.turnOf(fresh);
