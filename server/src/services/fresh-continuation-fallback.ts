@@ -226,7 +226,7 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean }) {
+  sessionKept: boolean; decision: { status: string; statusVersion: number; lastStatusDecisionId: string | null } }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
@@ -238,12 +238,17 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     )).orderBy(...wakeDispatchOrder).for("update");
   const undelivered = new Set(await undeliveredLegacyUserCommentIds(tx, input.companyId, input.issueId, input.agentId,
     saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
-  const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+  const commentHead = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
+  // A saved Retry with no message still continues the task; bind its promoted run too.
+  const head = commentHead ?? saved.find(wake => object(object(wake.payload).taskRetry).schema === "paperclip.task-retry.v1");
   if (!head) return;
   const payload = object(head.payload);
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
-    previousRunId: input.sourceRunId,
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
+  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]),
+    ...(commentHead ? { ...(input.sessionKept ? {} : { forceFreshSession: true }), previousRunId: input.sourceRunId,
+      [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } } : {}),
+    freshContinuationDecision: { kind: "continuation", wakeId: head.id, sourceRunId: input.sourceRunId,
+      status: input.decision.status, statusVersion: input.decision.statusVersion,
+      lastStatusDecisionId: input.decision.lastStatusDecisionId } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
 }
@@ -1003,8 +1008,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
-    sourceRunId: run.id, sessionKept });
   if (delivery === "saved_input") {
     // The recovery hold these saved wakes waited on is settled here. The wait
     // stays as it was; it is marked due now, so the person's input resumes at
@@ -1091,19 +1094,34 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     await tx.update(issues).set({ executionWorkspaceId: null, workspaceBindingRevision: sql`${issues.workspaceBindingRevision} + 1`,
       updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   }
+  let released = { status: issue.status, statusVersion: Number(issue.statusVersion),
+    lastStatusDecisionId: issue.lastStatusDecisionId ?? null };
   if (delivery === "restore_only") {
     // The task waits for the person's next message in the restored workspace; it stays
     // Blocked so no sweep starts a turn that would repeat the refused run's actions.
     await issueService(tx).addComment(issue.id, GIT_STATE_RESTORED_TEXT, {}, { authorType: "system",
       presentation: systemNoticePresentation({ tone: "info", title: "Last saved files restored" }) });
   } else if (issue.status === "blocked") {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-      blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
+    const [updated] = await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+      blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)))
+      .returning({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId });
+    if (updated) released = { status: updated.status, statusVersion: Number(updated.statusVersion),
+      lastStatusDecisionId: updated.lastStatusDecisionId ?? null };
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: primaryId,
         _previous: { status: "blocked" } } });
   }
+  // Bind every delivery of this continuation to the status decision that released it.
+  // A later board re-block changes the status, version or decision stamp and wins.
+  const releaseDecision = { kind: "continuation" as const, wakeId: null as string | null, sourceRunId: run.id,
+    recoveryActionId: primaryId, status: released.status, statusVersion: released.statusVersion,
+    lastStatusDecisionId: released.lastStatusDecisionId };
+  await tx.update(issueRecoveryActions).set({ evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb)
+    || jsonb_build_object('freshContinuationDecision', ${JSON.stringify(releaseDecision)}::jsonb)` })
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, primaryId)));
+  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
+    sourceRunId: run.id, sessionKept, decision: released });
   await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR,
     action: "issue.continued_from_saved_work", entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
     details: { recoveryActionId: primaryId, sourceRunId: run.id, failureCode: run.errorCode ?? null, trigger: input.trigger,
@@ -1164,8 +1182,17 @@ async function settleLateHolds(tx: Db, input: { companyId: string; issue: typeof
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
   if (ownsBlock) {
-    await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
-      blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
+    const [updated] = await tx.update(issues).set({ status: "todo", unblockDescriptor: null, blockedTransitionAt: null,
+      blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)))
+      .returning({ status: issues.status, statusVersion: issues.statusVersion, lastStatusDecisionId: issues.lastStatusDecisionId });
+    if (updated) {
+      const releaseDecision = { kind: "continuation", wakeId: null, sourceRunId: run.id, recoveryActionId: prior.id,
+        status: updated.status, statusVersion: Number(updated.statusVersion),
+        lastStatusDecisionId: updated.lastStatusDecisionId ?? null };
+      await tx.update(issueRecoveryActions).set({ evidence: sql`coalesce(${issueRecoveryActions.evidence}, '{}'::jsonb)
+        || jsonb_build_object('freshContinuationDecision', ${JSON.stringify(releaseDecision)}::jsonb)` })
+        .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, prior.id)));
+    }
     await logActivity(tx, { companyId, actorType: "system", actorId: FRESH_CONTINUATION_ACTOR, action: "issue.updated",
       entityType: "issue", entityId: issue.id, agentId: run.agentId, runId: run.id,
       details: { status: "todo", previousStatus: "blocked", reason: "fresh_continuation", recoveryActionId: prior.id,

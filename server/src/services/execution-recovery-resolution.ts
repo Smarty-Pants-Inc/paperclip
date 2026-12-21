@@ -784,6 +784,7 @@ export async function deliverReconciledExecutions(
         releasePace = pace?.release ?? null;
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
+        const releaseDecision = parseObject(action.evidence.freshContinuationDecision);
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -804,6 +805,7 @@ export async function deliverReconciledExecutions(
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"
               ? { freshContinuationIsolation: action.id } : {}),
+            ...(releaseDecision.kind === "continuation" ? { freshContinuationDecision: releaseDecision } : {}),
           }, inputIds),
         }).catch(async error => { await slot.release(); throw error; });
         seenAgents.add(action.returnOwnerAgentId);
@@ -828,6 +830,11 @@ export async function deliverReconciledExecutions(
                 sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${decision.runId}`,
               ),
             );
+          if (run.wakeupRequestId && releaseDecision.kind === "continuation") {
+            await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb),
+              '{freshContinuationDecision,wakeId}', to_jsonb(${run.wakeupRequestId}::text))` })
+              .where(and(eq(heartbeatRuns.companyId, action.companyId), eq(heartbeatRuns.id, run.id)));
+          }
           await tx
             .update(issueRecoveryActions)
             .set({
