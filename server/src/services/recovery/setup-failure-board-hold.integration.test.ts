@@ -9,7 +9,7 @@ import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
-  heartbeatRuns, issueRecoveryActions, issues, projects, projectWorkspaces,
+  heartbeatRuns, issueComments, issueRecoveryActions, issues, projects, projectWorkspaces,
 } from "@paperclipai/db";
 import { startRecoveryPostgres, recoveryPostgresSupport } from "../../__tests__/helpers/recovery-postgres.js";
 import { issueRoutes } from "../../routes/issues.js";
@@ -19,6 +19,8 @@ import { heartbeatService } from "../heartbeat.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../heartbeat/run-admission.js";
 import { PROVIDER_INPUT_ID_HOLDS_VALUE, PROVIDER_INPUT_NOT_SENT_CODES } from "../provider-input-redaction.js";
 import { createRunOutputSecretStore } from "../run-secret-redaction.js";
+import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
+import { recoveryService } from "./service.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "./assigned-work-sweep.js";
 
@@ -370,6 +372,103 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
       }
     },
   );
+
+  async function parkedSetup(reason: "aged" | "refused", handoffFirst = false) {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { companyId, agentId, userId } = f;
+    const { issueId, run } = await createTask(f);
+    const failed = await finishQueuedRun(hb, companyId, run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    // Restore the pre-dispatch state at a restart. Pi's release hook, not
+    // the fixture, must decide whether this person's input is still owed.
+    const age = reason === "aged" ? 8 * 86_400_000 : 600_000;
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+      body: "Please check the report.", createdAt: new Date(Date.now() - age - 1_000) }).returning();
+    await db.update(agents).set({ adapterConfig: sql`${agents.adapterConfig} || '{"provider":"pi_rpc"}'::jsonb` }).where(eq(agents.id, agentId));
+    await db.update(heartbeatRuns).set({ responsibleUserId: userId,
+      ...(reason === "refused" ? { error: PROVIDER_INPUT_ID_HOLDS_VALUE } : {}),
+      contextSnapshot: { ...failed.contextSnapshot, wakeCommentId: comment.id, wakeCommentIds: [comment.id] },
+    }).where(eq(heartbeatRuns.id, run.id));
+    await ageIssueIntoRecovery(companyId, issueId, age);
+    const stranded = () => hb.reconcileStrandedAssignedIssues({ companyId, issueId,
+      skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+    if (handoffFirst) expect((await stranded()).escalated).toBe(1);
+    await requeueNativePreDispatchInput(db, { companyId, id: run.id });
+    const [wake] = await db.update(agentWakeupRequests).set({ createdAt: new Date(Date.now() - age) }).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.idempotencyKey, `continuous-unanswered:${run.id}`),
+    )).returning();
+    expect(wake).toMatchObject({ status: "deferred_issue_execution", runId: null, requestedByActorId: userId,
+      payload: { preDispatchInputOnly: true, preDispatchSourceRunId: run.id, _paperclipWakeContext: { wakeCommentIds: [comment.id] } } });
+    const recovery = recoveryService(db, { enqueueWakeup: hb.wakeup });
+    return { ...f, issueId, run, wake, hb, comment, stranded,
+      assigned: () => hb.checkAssignedWorkInvariant({ companyId, issueId }),
+      actions: () => recovery.reconcileActiveRecoveryActions({ companyId }),
+      holds: () => activeBoardHolds(companyId, issueId),
+      runs: () => issueRuns(companyId, issueId),
+    };
+  }
+
+  it.each(["aged", "refused"] as const)("keeps parked input for one explicit Retry after %s setup", async reason => {
+    const f = await parkedSetup(reason);
+    await f.assigned();
+    await f.stranded();
+    expect(await f.holds()).toHaveLength(1);
+    await f.actions();
+    await f.stranded();
+    await f.assigned();
+    expect(await f.holds()).toHaveLength(1);
+    expect((await f.runs()).map(row => row.id)).toEqual([f.run.id]);
+    const retried = await request(f.app).post(`/api/issues/${f.issueId}/retry`).send({
+      idempotencyKey: randomUUID(), observedRunId: f.run.id,
+    }).expect(202);
+    await expect.poll(f.runs, { timeout: 10_000 }).toHaveLength(2);
+    const successor = (await f.runs()).find(row => row.id !== f.run.id)!;
+    const finished = await finishQueuedRun(f.hb, f.companyId, successor.id);
+    expect(finished.contextSnapshot).toMatchObject({ taskRetryRequestId: retried.body.requestId,
+      wakeCommentIds: [f.comment.id], parkedInputTaken: { runId: successor.id, commentIds: [f.comment.id] } });
+    expect((await f.runs()).filter(row => row.contextSnapshot?.taskRetryRequestId === retried.body.requestId)).toHaveLength(1);
+  }, 60_000);
+
+  it("does not resolve an existing refusal action because its input is parked", async () => {
+    const f = await parkedSetup("refused", true);
+    const [original] = await f.holds();
+    await f.actions();
+    expect.soft((await f.holds()).map(row => row.id)).toEqual([original.id]);
+    await f.assigned();
+    await f.hb.drainActiveRunExecutions();
+    expect((await f.runs()).map(row => row.id)).toEqual([f.run.id]);
+  });
+
+  it("does not replay a refused opening after its old hold was resolved", async () => {
+    const f = await parkedSetup("refused", true);
+    const [hold] = await f.holds();
+    await db.update(issueRecoveryActions).set({ status: "resolved", outcome: "restored", resolvedAt: new Date(),
+      resolutionNote: "new_source_execution_path" }).where(eq(issueRecoveryActions.id, hold.id));
+    await f.assigned();
+    await f.hb.drainActiveRunExecutions();
+    expect((await f.runs()).map(row => row.id)).toEqual([f.run.id]);
+  });
+
+  it("still resolves the action for a real wake alongside parked input", async () => {
+    const f = await parkedSetup("refused", true);
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, source: "automation",
+      status: "deferred_issue_execution", reason: "issue_execution_deferred", payload: { issueId: f.issueId } });
+    await f.actions();
+    expect(await f.holds()).toHaveLength(0);
+  });
+
+  it.each(["genuine wake", "wrong source"])("keeps a real path ahead of a setup handoff: %s", async kind => {
+    const f = await parkedSetup("aged");
+    if (kind === "genuine wake") await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      source: "automation", status: "deferred_issue_execution", reason: "issue_execution_deferred", payload: { issueId: f.issueId } });
+    else await db.update(agentWakeupRequests).set({ idempotencyKey: `continuous-unanswered:${randomUUID()}` })
+      .where(eq(agentWakeupRequests.id, f.wake.id));
+    await f.stranded();
+    expect(await f.holds()).toHaveLength(0);
+    expect(await f.runs()).toHaveLength(1);
+  });
 
   it("keeps the board card for a setup failure after provider work started", async () => {
     const f = await seed();
