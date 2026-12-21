@@ -7814,7 +7814,10 @@ export function issueRoutes(
     req: Request,
     res: Response,
     issue: Parameters<typeof decideIssueAccess>[1],
-    options: { resumeIntent?: boolean } = {},
+    options: {
+      resumeIntent?: boolean;
+      leavingBlockedToClosedStatus?: boolean;
+    } = {},
   ) {
     if (
       await assertLowTrustControlPlaneDenied(req, res, issue.companyId, issue)
@@ -7861,7 +7864,10 @@ export function issueRoutes(
       return false;
     }
 
-    if (issue.status === "blocked") {
+    if (
+      issue.status === "blocked" &&
+      options.leavingBlockedToClosedStatus !== true
+    ) {
       const readiness = await svc.getDependencyReadiness(issue.id);
       if (readiness.unresolvedBlockerCount > 0) {
         res.status(409).json({
@@ -17037,6 +17043,13 @@ export function issueRoutes(
         }))
       )
         return;
+      // Moving from blocked to a closed status (done or cancelled) is not a
+      // follow-up. Keep the ownership check, but skip the unresolved-blocker
+      // resume gate that belongs to reopening blocked work.
+      const agentBlockedExitToClosedStatus =
+        isBlocked &&
+        typeof updateFields.status === "string" &&
+        isClosedIssueStatus(updateFields.status);
       const agentStatusTransitionRequiresResumeAuthority =
         req.actor.type === "agent" &&
         typeof updateFields.status === "string" &&
@@ -17097,7 +17110,9 @@ export function issueRoutes(
       if (
         resumeRequested !== true &&
         agentStatusTransitionRequiresResumeAuthority &&
-        !(await assertExplicitResumeIntentAllowed(req, res, existing))
+        !(await assertExplicitResumeIntentAllowed(req, res, existing, {
+          leavingBlockedToClosedStatus: agentBlockedExitToClosedStatus,
+        }))
       ) {
         return;
       }
