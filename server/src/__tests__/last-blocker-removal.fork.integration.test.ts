@@ -135,10 +135,12 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     return { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, wakes, blockerCards, completeBlocker, childCompletion, patch, boardApp };
   }
 
-  it.each(["native", "no check marker", "no hold", "reblocked", "failure owns block", "paced", "reblocked after queue"] as const)(
+  it.each(["native", "no check marker", "no hold", "reblocked", "failure owns block", "paced", "reblocked after queue",
+    "reblocked while paced", "approval before claim", "approval before checkout", "approval before dispatch",
+    "confirmation before claim", "claim takeover", "ordinary takeover", "approval while paced"] as const)(
     "dispatches a last-blocker completion once (settled dependency wait: %s)", async scenario => {
     const { companyId, agentId, reviewerId, issueId, blockerId, heartbeat, blockerCards, boardApp, patch } = await fixture("native");
-    const held = scenario !== "no hold";
+    const held = scenario !== "no hold" && scenario !== "ordinary takeover";
     // Leave the worker's slot occupied to see admission independently of provider turn follow-ups.
     await h.db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1, wakeOnDemand: true } } })
       .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
@@ -197,11 +199,43 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     expect(await blockerCards()).toHaveLength(0);
     const boardBlock = { owner: "board", action: "Wait for approval." };
     if (scenario === "reblocked") await patch({ status: "blocked", unblockDescriptor: boardBlock });
-    if (scenario === "paced") await h.db.insert(heartbeatRuns).values(Array.from({ length: QUEUED_RECOVERY_RUNS_PER_AGENT },
+    async function linkApproval() {
+      const [approval] = await h.db.insert(approvals).values({ companyId, type: "request_board_approval", status: "pending",
+        requestedByAgentId: agentId, payload: { title: "Proceed?" } }).returning();
+      await issueApprovalService(h.db).link(issueId, approval!.id, { userId });
+    }
+    const paced = scenario === "paced" || scenario === "reblocked while paced" || scenario === "approval while paced";
+    if (paced) await h.db.insert(heartbeatRuns).values(Array.from({ length: QUEUED_RECOVERY_RUNS_PER_AGENT },
       () => ({ companyId, agentId, issueId: other, status: "queued", contextSnapshot: { issueId: other, wakeReason: "issue_recovery_action_restored" } })));
     await commitNativeStatusDecision(completion);
     const dependencyReceipts = async () => (await receipts()).filter(r => r.reason === reason);
     expect(await dependencyReceipts()).toMatchObject([{ reason, status: "queued", payload: { resolvedBlockerIssueId: blockerId } }]);
+    if (scenario === "claim takeover" || scenario === "ordinary takeover") {
+      const [intent] = await dependencyReceipts();
+      const scope = { companyId, requestId: intent!.id, onError: (e: unknown) => { throw e; } };
+      let first: Promise<unknown> | undefined;
+      // The slow dispatcher has committed its claim but is waiting for this task.
+      // The lock holder ages the claim past the lease and performs the takeover.
+      await h.db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId))).for("update");
+        first = heartbeat.dispatchPendingNativeStatusWakeups(scope);
+        await waitForRowWaiter(tx as unknown as Db);
+        const aged = await tx.update(agentWakeupRequests).set({ claimedAt: new Date(Date.now() - 61_000) }).where(and(
+          eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, intent!.id), eq(agentWakeupRequests.status, "claimed"),
+        )).returning({ id: agentWakeupRequests.id });
+        expect(aged).toHaveLength(1);
+        expect(await heartbeatService(tx as unknown as Db).dispatchPendingNativeStatusWakeups(scope)).toMatchObject({ dispatched: 1 });
+      });
+      await first;
+      await heartbeat.drainActiveRunExecutions();
+      const runs = await successors();
+      expect.soft(runs).toHaveLength(1);
+      const completed = await dependencyReceipts();
+      expect.soft(completed.find(r => r.id === intent!.id)).toMatchObject({ status: "coalesced", runId: runs[0]!.id });
+      expect(completed.filter(r => r.id !== intent!.id).map(r => [r.status, r.runId])).toEqual(held ? [] : [["queued", runs[0]!.id]]);
+      expect((await receipts()).filter(r => r.status === "deferred_issue_execution")).toHaveLength(0);
+      return;
+    }
     const dispatch = await heartbeat.dispatchPendingNativeStatusWakeups({ companyId, onError: e => { throw e; } });
     await heartbeat.drainActiveRunExecutions();
     if (scenario === "reblocked") {
@@ -211,15 +245,34 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     }
     expect.soft((await readTask()).blockerAttention?.state).not.toBe("needs_attention");
     expect.soft(await blockerCards()).toHaveLength(0);
-    if (scenario === "failure owns block" || scenario === "paced") {
+    if (scenario === "failure owns block" || paced) {
       expect(await successors()).toHaveLength(0);
       expect(await holds()).toMatchObject([{ outcome: "restored", evidence: { continuationDelivery: "pending" } }]);
-      if (scenario === "paced") {
+      if (paced) {
         expect(await dependencyReceipts()).toMatchObject([{ status: "coalesced" }]);
+        if (scenario === "approval while paced") await linkApproval();
+        if (scenario === "reblocked while paced") {
+          await patch({ status: "blocked", unblockDescriptor: boardBlock });
+          await heartbeat.drainActiveRunExecutions();
+        }
         await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(
           eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, other), eq(heartbeatRuns.status, "queued")));
       }
       await deliverReconciledExecutions(h.db, heartbeat.wakeup);
+      if (scenario === "approval while paced") {
+        expect(await successors()).toHaveLength(0);
+        return;
+      }
+      if (scenario === "reblocked while paced") {
+        expect.soft(await successors()).toHaveLength(0);
+        expect.soft(await holds()).toMatchObject([{ evidence: { continuationDelivery: "invalidated" } }]);
+        await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(
+          eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, holder!.id)));
+        await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
+        await heartbeat.drainActiveRunExecutions();
+        expect(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
+        return;
+      }
     } else expect.soft(dispatch).toMatchObject({ dispatched: 1, deferred: 0 });
     const runs = await successors();
     expect(runs).toMatchObject([{ status: "queued", context: held
@@ -236,19 +289,41 @@ describeAttentionEmbeddedPostgres("removing the last dependency of a blocked tas
     await heartbeat.dispatchPendingNativeStatusWakeups({ companyId });
     await heartbeat.drainActiveRunExecutions();
     expect(await successors()).toHaveLength(1);
-    if (scenario === "native" || scenario === "reblocked after queue") {
-      // Apply the board decision without dispatching the route's independent
-      // wake for moving todo → blocked with every prerequisite already done.
-      if (scenario === "reblocked after queue") await issueService(h.db).update(issueId, {
-        status: "blocked", unblockDescriptor: { owner: "board", action: boardBlock.action }, actorUserId: userId,
+    const lateWait = scenario.includes("before");
+    if (scenario === "native" || scenario === "reblocked after queue" || lateWait) {
+      if (scenario === "reblocked after queue") {
+        await patch({ status: "blocked", unblockDescriptor: boardBlock });
+        await heartbeat.drainActiveRunExecutions();
+      }
+      let linked = false;
+      const link = async () => {
+        if (linked) return;
+        if (scenario === "confirmation before claim") {
+          await confirmOnIssue(h.db, issueId, { companyId, companyName: "DEP Co", companyPrefix: "DEP", agentIdentityPolicy: "strict_agent_keys",
+            principalType: "user", userId, agentId: null, agentName: null, agentRole: null, actorProfile: null,
+            scopes: null, isInstanceAdmin: false, responsibleUserId: userId,
+          }, { prompt: "Proceed?", humanOnly: true, continuationPolicy: "wake_assignee" });
+        } else await linkApproval();
+        linked = true;
+      };
+      if (scenario.endsWith("before claim")) await link();
+      const worker = heartbeatService(h.db, {
+        beforeRunAttempt: async id => { if (id === runs[0]!.id && scenario === "approval before checkout") await link(); },
+        beforeChatControlRecoveryCheck: async ({ stage, runId: id }) => {
+          if (id === runs[0]!.id && stage === "dispatch" && scenario === "approval before dispatch") await link();
+        },
       });
       await h.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(and(
         eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, holder!.id)));
-      await heartbeat.resumeQueuedRunsForAgent(companyId, agentId);
-      await heartbeat.drainActiveRunExecutions();
+      await worker.resumeQueuedRunsForAgent(companyId, agentId);
+      await worker.drainActiveRunExecutions();
       const delivered = await h.db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.retryOfRunId, runId!)));
-      if (scenario === "reblocked after queue") {
+      if (lateWait) {
+        expect(linked).toBe(true);
+        expect.soft(delivered).toMatchObject([{ id: runs[0]!.id, status: "cancelled" }]);
+        expect(delivered[0]?.stdoutExcerpt ?? "").not.toContain("dependency-ready");
+      } else if (scenario === "reblocked after queue") {
         expect.soft(await readTask()).toMatchObject({ status: "blocked", unblockDescriptor: boardBlock });
         expect(delivered).toMatchObject([{ id: runs[0]!.id, startedAt: null }]);
       } else expect(delivered).toMatchObject([{ id: runs[0]!.id, status: "succeeded", stdoutExcerpt: expect.stringContaining("dependency-ready") }]);
