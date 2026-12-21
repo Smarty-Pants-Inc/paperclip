@@ -96,13 +96,15 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
     return rows.map((row) => row.secretId).sort();
   }
 
-  async function projectEnv(projectId: string) {
-    const [row] = await db.select({ env: projects.env }).from(projects).where(eq(projects.id, projectId));
+  async function projectEnv(companyId: string, projectId: string) {
+    const [row] = await db.select({ env: projects.env }).from(projects)
+      .where(and(eq(projects.companyId, companyId), eq(projects.id, projectId)));
     return row?.env ?? null;
   }
 
-  async function routineEnv(routineId: string) {
-    const [row] = await db.select({ env: routines.env }).from(routines).where(eq(routines.id, routineId));
+  async function routineEnv(companyId: string, routineId: string) {
+    const [row] = await db.select({ env: routines.env }).from(routines)
+      .where(and(eq(routines.companyId, companyId), eq(routines.id, routineId)));
     return row?.env ?? null;
   }
 
@@ -113,7 +115,7 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
     expect(res.status).toBe(403);
     expect(res.body.error).toContain("env.LTP_ADMIN_KEY");
     expect(res.body.error).toContain("A board user sets this binding on the project");
-    expect(await projectEnv(project.id)).toBeNull();
+    expect(await projectEnv(companyId, project.id)).toBeNull();
     expect(await bound(companyId, "project", project.id)).toEqual([]);
   });
 
@@ -152,23 +154,29 @@ describeEmbeddedPostgres("an agent binding a company secret into a project's or 
       .where(and(eq(projects.companyId, companyId), eq(projects.name, "Project With Writer Key")))).toEqual([]);
   });
 
-  it("refuses an agent's own routine binding another agent's secret, on create and on change", async () => {
-    const { companyId, writerSecret, ownSecret, caller, project, asCaller } = await seed();
-    const routine = { projectId: project.id, title: "Own routine", assigneeAgentId: caller.id, status: "paused" };
-    const refusedCreate = await request(asCaller).post(`/api/companies/${companyId}/routines`)
-      .send({ ...routine, title: "Routine With Writer Key", env: { LTP_ADMIN_KEY: ref(writerSecret.id) } });
-    expect(refusedCreate.status).toBe(403);
-    expect(refusedCreate.body.error).toContain("env.LTP_ADMIN_KEY");
+  it("refuses an agent creating its own routine whose env binds another agent's secret, and creates none", async () => {
+    const { companyId, writerSecret, caller, project, asCaller } = await seed();
+    const res = await request(asCaller).post(`/api/companies/${companyId}/routines`).send({
+      projectId: project.id, title: "Routine With Writer Key", assigneeAgentId: caller.id, status: "paused",
+      env: { LTP_ADMIN_KEY: ref(writerSecret.id) },
+    });
+    expect(res.status).toBe(403);
+    expect(res.body.error).toContain("env.LTP_ADMIN_KEY");
     expect(await db.select({ id: routines.id }).from(routines)
       .where(and(eq(routines.companyId, companyId), eq(routines.title, "Routine With Writer Key")))).toEqual([]);
+  });
 
-    const created = await request(asCaller).post(`/api/companies/${companyId}/routines`)
-      .send({ ...routine, env: { OWN_KEY: ref(ownSecret.id) } });
+  it("refuses an agent's change of its own routine that binds another agent's secret, and keeps the routine's env", async () => {
+    const { companyId, writerSecret, ownSecret, caller, project, asCaller } = await seed();
+    const created = await request(asCaller).post(`/api/companies/${companyId}/routines`).send({
+      projectId: project.id, title: "Own routine", assigneeAgentId: caller.id, status: "paused",
+      env: { OWN_KEY: ref(ownSecret.id) },
+    });
     expect(created.status).toBe(201);
-    const refusedChange = await request(asCaller).patch(`/api/routines/${created.body.id}`)
+    const res = await request(asCaller).patch(`/api/routines/${created.body.id}`)
       .send({ env: { OWN_KEY: ref(ownSecret.id), LTP_ADMIN_KEY: ref(writerSecret.id) } });
-    expect(refusedChange.status).toBe(403);
-    expect(Object.keys(await routineEnv(created.body.id) ?? {})).toEqual(["OWN_KEY"]);
+    expect(res.status).toBe(403);
+    expect(Object.keys(await routineEnv(companyId, created.body.id) ?? {})).toEqual(["OWN_KEY"]);
     expect(await bound(companyId, "routine", created.body.id)).toEqual([ownSecret.id]);
   });
 
