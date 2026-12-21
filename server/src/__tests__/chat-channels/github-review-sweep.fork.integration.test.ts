@@ -129,7 +129,10 @@ describeEmbeddedPostgres("chat channels: github review sweep", () => {
       event: "synchronize", headSha: head, deliveryId: `review-sweep:97531:81:${head}:1` }) });
     const [check] = await f.checkActionsOf(head);
     expect(check).toMatchObject({ status: "received", payload: expect.objectContaining({ admitted: true }) });
-    await githubReviewCheckService(db, f.providerFetch).processPending();
+    // The check shares the pull request's publication lease with the request's working comment, so its
+    // worker may find the lease held; the worker runs again until it writes.
+    const checks = githubReviewCheckService(db, f.providerFetch);
+    await expect.poll(async () => { await checks.processPending(); return f.checkWrites.length; }, { timeout: 10_000 }).toBe(1);
     expect(f.checkWrites).toEqual([expect.objectContaining({ name: "Paperclip Review", head_sha: head,
       status: "in_progress", output: expect.objectContaining({ title: "Queued for agent" }) })]);
     expect((await db.select().from(chatActions).where(eq(chatActions.id, check!.id)))[0]!.result)
