@@ -724,6 +724,66 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       }
     });
 
+    // An edit that names another secret at a token path would take the
+    // sign-in's token off its path while it names the new one there. A new
+    // sign-in's token is the connection's own: such an edit is refused, and
+    // a reconnect is the way to change it. An older sign-in's unmarked token
+    // can be replaced; it is kept, restricted.
+    it.each(["new", "older"] as const)("(shared, %s sign-in) an edit whose credentialSecretRefs name another secret at oauth.refresh_token, then Remove", async (made) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const other = await createSecretThroughRoute(companyId, synthetic());
+        const read = await readConnection(connectionId);
+        const patch = await patchConnection(connectionId, {
+          credentialSecretRefs: read.credentialSecretRefs.map((ref) => ref.configPath === "oauth.refresh_token" ? { ...ref, secretId: other.id } : ref),
+        });
+        if (made === "new") {
+          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(422);
+          expect(patch.body?.details?.code).toBe("sign_in_token_replaced");
+          for (const path of TOKEN_PATHS) expect(await markedAt(connectionId, path, tokens[path]!)).toEqual([true, true]);
+          expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ ...NOTHING_LEFT, left: [other.id] });
+        } else {
+          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+          const after = await removeAndCount(connectionId, Object.values(tokens));
+          // Retained: the access token and the other secret, which Remove
+          // sees; the replaced refresh token was named by nothing then.
+          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
+          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+        }
+      } finally {
+        await service.close();
+      }
+    });
+
+    it.each(["new", "older"] as const)("(shared, %s sign-in) an edit whose credentialRefs name another secret on the oauth.access_token header, then Remove", async (made) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens, port } = await signIn("shared", made, service);
+        const other = await createSecretThroughRoute(companyId, synthetic());
+        const read = await readConnection(connectionId);
+        const patch = await patchConnection(connectionId, {
+          credentialRefs: read.credentialRefs.map((ref) => ref.name === "oauth.access_token" ? { ...ref, secretId: other.id } : ref),
+        });
+        if (made === "new") {
+          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(422);
+          expect(patch.body?.details?.code).toBe("sign_in_token_replaced");
+          for (const path of TOKEN_PATHS) expect(await markedAt(connectionId, path, tokens[path]!)).toEqual([true, true]);
+          await expectAgentCallReachesService(companyId, connectionId, service);
+          expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ ...NOTHING_LEFT, left: [other.id] });
+        } else {
+          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+          const after = await removeAndCount(connectionId, Object.values(tokens));
+          // Retained: the refresh token and the other secret, which Remove
+          // sees; the replaced access token was named by nothing then.
+          expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
+          expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+        }
+      } finally {
+        await service.close();
+      }
+    });
+
     it("(shared) the start-up backfill of an older release's tokens, then Remove: they carry no mark, so both are kept and restricted", async () => {
       const company = await createCompany();
       const port = await closedPort();
