@@ -308,9 +308,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["replaced", "callback lost on legacy wait"], ["replaced", "callback lost then withdrawn"],
     ["replaced", "callback lost then discarded"], ["replaced", "reset command"],
     ["replaced", "task Retry"], ["resume", "task Retry"], ["replaced", "handed-back task Retry"],
+    ["replaced", "task message"], ["resume", "task message"], ["replaced", "task reassigned"], ["replaced", "task unowned"],
   ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
-    const t = await open("chat", carrier.endsWith("task Retry"));
+    const ordinary = ["task message", "task reassigned", "task unowned"].includes(carrier);
+    const t = await open(ordinary ? undefined : "chat", carrier.endsWith("task Retry") || ordinary);
     const { db, issueId, companyId, agentId, heartbeat } = t;
     t.edits.beforeResume = async execution => {
       delete t.edits.beforeResume;
@@ -332,6 +334,50 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const [pointer] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
     if (mode !== "resume") expect((await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId }))?.clearedTaskSessions).toBe(1);
     if (mode === "replaced") await db.insert(agentTaskSessions).values({ ...pointer!, id: randomUUID(), createdAt: new Date(), updatedAt: new Date() });
+    if (ordinary) {
+      const send = async (person: string, body: string) => {
+        const comment = await issueService(db).addComment(issueId, body, { userId: person });
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+          requestedByActorType: "user", requestedByActorId: person, payload: { issueId, commentId: comment.id, mutation: "comment" },
+          contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } });
+        return t.drain();
+      };
+      const sent = await send(t.owner, "Check May too.");
+      const [original] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
+      if (mode === "resume") {
+        expect(sent.at(-1)?.status).toBe("succeeded");
+        expect(sent.at(-1)?.nativeSessionId).toBe(t.first.nativeSessionId);
+        expect(sent.at(-1)?.contextSnapshot?.preTurnRetrySession).toMatchObject({ id: pointer!.id, receivingRunId: sent.at(-1)!.id });
+        expect(original?.runId).toBe(sent.at(-1)?.id);
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      } else {
+        expect.soft(await t.opens()).toEqual(["thread/start:-"]);
+        expect(original).toMatchObject({ status: "deferred_issue_execution", runId: null });
+        expect(sent).toHaveLength(2);
+        const [held] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, old!.id));
+        expect(held?.outcome).toBe("blocked");
+        expect(held?.nextAction).toMatch(/responsible/i);
+        let person = t.owner;
+        if (carrier !== "task message") {
+          person = randomUUID();
+          await db.insert(authUsers).values({ id: person, name: "Next", email: `${person}@example.test`,
+            createdAt: new Date(), updatedAt: new Date() });
+          await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person,
+            membershipRole: "operator", status: "active" });
+          await db.update(issues).set({ responsibleUserId: carrier === "task unowned" ? null : person }).where(eq(issues.id, issueId));
+          expect(await send(t.owner, "From the previous person.")).toHaveLength(2);
+          expect(await t.opens()).toEqual(["thread/start:-"]);
+          if (carrier === "task unowned") return;
+        }
+        const released = await send(person, "Continue on a new thread.");
+        expect(released[2]?.status).toBe("succeeded");
+        expect(released[2]?.nativeSessionId).not.toBe(t.first.nativeSessionId);
+        expect((await t.opens())[1]).toBe("thread/start:-");
+        const [delivered] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
+        expect(delivered?.runId).toBe(released[2]?.id);
+      }
+      return;
+    }
     if (carrier.endsWith("task Retry")) {
       if (carrier === "handed-back task Retry") {
         expect(await t.drain()).toHaveLength(2);
