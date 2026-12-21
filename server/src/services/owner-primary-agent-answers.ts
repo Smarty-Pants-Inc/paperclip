@@ -16,6 +16,7 @@ import {
 } from "@paperclipai/shared";
 import { resolveAttentionCardAudience } from "./attention-receipts.js";
 import { primaryAgentOwners } from "./authorization.js";
+import { connectedAppQuestionLink } from "./connected-app-questions.js";
 import {
   conversationInteractionResponderAllowed,
   evaluateIssueThreadInteractionResolverAudience,
@@ -35,7 +36,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  *   (low trust is refused by the routes' containment check before this runs);
  * - the binding: the agent is the current primary agent of the run's responsible person P in this company, and P's
  *   membership is active;
- * - the kind is on the first list (below);
+ * - the kind is on the first list (below), and the card is not a connected app's question (its answer is the server's
+ *   answer to that app, so it stays the person's; told apart by the gateway's stored link, connected-app-questions.ts);
  * - the card is P's: addressed to P, or unaddressed with the fresh audience naming P for one of the listed reasons,
  *   never `requester`, never a stale or unowned escalation, the pool, the company or a budget owner; and P himself,
  *   signed in, could answer it now by the ordinary rules;
@@ -61,7 +63,10 @@ export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
   "escalation_owner",
 ] as const;
 
-/** Interaction kinds on the first list. A confirmation that carries a governed action is never on it. */
+/**
+ * Interaction kinds on the first list. A confirmation that carries a governed action is never on it, and neither is a
+ * question that a connected app asks through the tool gateway (refused with `app_question_his_own`).
+ */
 export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteractionKind[] = [
   "ask_user_questions",
   "request_confirmation",
@@ -99,7 +104,8 @@ export type OwnerPrimaryAgentRefusalCode =
   | "interaction_creator_excluded"
   | "approval_requester_excluded"
   | "card_raised_by_owner_agent"
-  | "own_click_required";
+  | "own_click_required"
+  | "app_question_his_own";
 
 export type OwnerPrimaryAgentAnswerOutcome =
   | { kind: "not_applicable" }
@@ -167,6 +173,8 @@ const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessa
   card_raised_by_owner_agent:
     "This agent or another primary agent of this person raised this card, so it waits for the person's own answer: they answer it on the card, or tell the agent that raised it in its own chat so it can record their reply.",
   own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
+  app_question_his_own:
+    "A connected app asked this question, and its answer goes back to the app as the person's own. Only the person answers it, on the card.",
 };
 
 function refused(
@@ -299,6 +307,11 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     });
     if (!personDecision.allowed) return NOT_APPLICABLE;
     if (!conversationInteractionResponderAllowed(card.issue, forUserId)) return NOT_APPLICABLE;
+    // A connected app's question is off the first list whatever the switch says: it stays the person's.
+    const appQuestion = await connectedAppQuestionLink(db, { companyId, issueId: card.issue.id, id: interaction.id });
+    if (appQuestion) {
+      return refused("app_question_his_own", { forUserId, audienceReason, appQuestionSource: appQuestion.source });
+    }
   } else {
     const fresh = await resolveAttentionCardAudience(db, companyId,
       { sourceKind: "approval", sourceId: card.approval.id }, Date.now(), { fresh: true });

@@ -27,6 +27,7 @@ export const ISSUE_THREAD_INTERACTION_RESOLUTION_DENIAL_CODES = [
   "card_raised_by_owner_agent",
   "approval_requester_excluded",
   "own_click_required",
+  "app_question_his_own",
   "origin_not_person",
   "origin_mixed",
   "origin_unproven",
