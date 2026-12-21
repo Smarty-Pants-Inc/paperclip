@@ -1132,9 +1132,10 @@ jobs:
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.verify_paperclip_runner.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
     # Hosted runners run the native server suites as one lane (two on AWS):
-    # about 6-7 minutes of setup plus 9-14 minutes of tests, which reached
-    # the 20-minute limit mid-test. The limit still stops a hung lane.
-    timeout-minutes: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 30 || 20 }}
+    # about 7 min of setup plus 14-25 min of tests, within 2 min of a 30 min
+    # limit, so that hosted lane alone gets 45. Every other hosted lane keeps 30
+    # and AWS keeps 20. The limit still stops a hung lane.
+    timeout-minutes: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && (matrix.lane_label == 'vitest native server' && 45 || 30) || 20 }}
     strategy:
       fail-fast: false
       max-parallel: ${{ needs.gate.outputs.runner == 'ubuntu-latest' && 12 || 256 }}
