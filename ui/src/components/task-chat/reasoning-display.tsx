@@ -43,8 +43,8 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
   const mutation = useAccountBoundMutation({
     mutationKey,
     scope: { id: "reasoning-display" },
-    mutationFn: async ({ companyId, id, display, owner }: { companyId: string; id: string; display: ReasoningDisplay; owner: string }) => {
-      const result = await workspacePreferencesApi.update(companyId, { reasoningDisplay: { agentId: id, display } });
+    mutationFn: async ({ companyId, id, display, owner, onlyIfUnset }: { companyId: string; id: string; display: ReasoningDisplay; owner: string; onlyIfUnset?: true }) => {
+      const result = await workspacePreferencesApi.update(companyId, { reasoningDisplay: { agentId: id, display, onlyIfUnset } });
       if (result.userId !== owner) throw new Error("Your account changed. Reload and try again.");
       try { localStorage.removeItem(legacyReasoningKeyPrefix(owner) + id); } catch { /* The server holds it now. */ }
       return result;
@@ -61,8 +61,8 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
       if (client.isMutating({ mutationKey }) === 1) client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
     },
   }, client);
-  const save = (display: ReasoningDisplay) => {
-    if (companyId && userId && agent) mutation.mutate({ companyId, id: agent, display, owner: userId });
+  const save = (display: ReasoningDisplay, onlyIfUnset?: true) => {
+    if (companyId && userId && agent) mutation.mutate({ companyId, id: agent, display, owner: userId, onlyIfUnset });
   };
   // Once: the choice an earlier build kept only in this browser.
   const legacyKey = userId && agent ? legacyReasoningKeyPrefix(userId) + agent : null;
@@ -72,9 +72,10 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
     try { value = localStorage.getItem(legacyKey); } catch { /* Storage can be denied. */ }
     if (value !== "inline" && value !== "folded") return;
     imported.add(legacyKey);
-    save(value);
+    // This page's copy of the preference can be older than the server's: a choice saved since then wins.
+    save(value, true);
   });
-  return { ...shown, canSave: Boolean(companyId && userId && agent), error: mutation.variables?.owner === userId ? mutation.error : null, setDisplay: save };
+  return { ...shown, canSave: Boolean(companyId && userId && agent), error: mutation.variables?.owner === userId ? mutation.error : null, setDisplay: (display: ReasoningDisplay) => save(display) };
 }
 
 export function RunnerReasoningDisplay({ children }: { children: ReactNode }) {

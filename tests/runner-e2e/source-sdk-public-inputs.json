@@ -862,7 +862,7 @@
     "packages/shared/src/workspace-commands.test.ts": "ee609120591e981c679cf50f84ff020ab8c9fde1",
     "packages/shared/src/workspace-commands.ts": "c567b4f8d934dc13f9081cd8ce03656a08471e20",
     "packages/shared/src/workspace-file-resource.test.ts": "1a64f06528356e9695eab61faeeb4bfaafd9989d",
-    "packages/shared/src/workspace-preferences.ts": "18747dbc4048718ae6172ec74dbe6e021e2c85fe",
+    "packages/shared/src/workspace-preferences.ts": "eab9637780afe0a34188d8477912920aebb3fe1d",
     "packages/shared/src/workspace-provider.ts": "d1451e2b5caf2bd41baf3464bc2ed0515231d7a2",
     "packages/shared/src/workspace-restore.ts": "26e32555e2016ea761a88f03286caf69dfd195e1",
     "packages/shared/src/worktree-port-registry.test.ts": "ad52c4b3e552378929b56448b216144b00c44c9f",

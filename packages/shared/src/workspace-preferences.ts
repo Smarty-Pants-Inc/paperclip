@@ -32,8 +32,10 @@ export const updateWorkspacePreferenceSchema = z.object({
   timeZone: z.string().trim().min(1).max(WORKSPACE_PREFERENCE_TIME_ZONE_MAX_LENGTH)
     .refine(isValidIanaTimeZone, { message: "Use an IANA time zone such as America/Chicago" })
     .optional(),
-  /** Sets one agent's entry; the other agents' entries stay as saved. */
-  reasoningDisplay: z.object({ agentId: z.string().uuid(), display: z.enum(["inline", "folded"]) }).strict().optional(),
+  /** Sets one agent's entry; the other agents' entries stay as saved. With onlyIfUnset, an entry already saved wins. */
+  reasoningDisplay: z.object({
+    agentId: z.string().uuid(), display: z.enum(["inline", "folded"]), onlyIfUnset: z.literal(true).optional(),
+  }).strict().optional(),
 }).strict().refine(
   value => value.coordinatorWorkspaceEnabled !== undefined || value.timeZone !== undefined || value.reasoningDisplay !== undefined,
   { message: "Provide coordinatorWorkspaceEnabled, timeZone or reasoningDisplay" },

@@ -145,7 +145,7 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
   });
-  const [first, second, earlier] = [await agent("First"), await agent("Second"), await agent("Earlier")];
+  const [first, second, earlier, newer] = [await agent("First"), await agent("Second"), await agent("Earlier"), await agent("Newer")];
   const userId = (await api<{ user: { id: string } }>(page, "/api/auth/get-session")).user.id;
 
   try {
@@ -171,10 +171,11 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await soft(await showReasoning(page), "after a server restart").toHaveValue("folded");
     });
 
+    let secondTab: Page | undefined;
     await test.step("(c) a second browser", async () => {
       const other = await browserAt(browser, info);
       contexts.push(other);
-      const tab = await other.newPage();
+      const tab = secondTab = await other.newPage();
       await signIn(tab);
       await soft(await openChat(tab, first.id), "in a second browser").toHaveValue("folded");
     });
@@ -206,6 +207,25 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await soft(await openChat(page, earlier.id), "the earlier build's choice").toHaveValue("folded");
       await soft.poll(async () => (await api<{ reasoningDisplay?: Record<string, string> }>(page, "/api/workspace-preferences/me")).reasoningDisplay?.[earlier.id]).toBe("folded");
       await soft.poll(() => page.evaluate(choice => localStorage.getItem(choice), key)).toBeNull();
+    });
+
+    await test.step("an earlier build's choice in another browser does not replace a newer one", async () => {
+      // The second browser read the preference before the choice below, and holds an earlier build's Inline.
+      const tab = secondTab!;
+      const key = `paperclip.reasoning-display.${userId}.${newer.id}`;
+      await tab.evaluate(choice => localStorage.setItem(choice, "inline"), key);
+      await tab.keyboard.press("Escape");
+      await (await openChat(page, newer.id)).selectOption("folded");
+      await soft.poll(async () => (await api<{ reasoningDisplay?: Record<string, string> }>(page, "/api/workspace-preferences/me")).reasoningDisplay?.[newer.id], "the first browser's choice").toBe("folded");
+      // Opened inside the page, without a reload, the chat starts from the page's earlier read and imports.
+      const imported = tab.waitForResponse(r => r.url().endsWith("/workspace-preferences/me") && r.request().method() === "PUT", { timeout: 15_000 }).catch(() => null);
+      await tab.evaluate(path => { history.pushState({}, "", path); dispatchEvent(new PopStateEvent("popstate")); }, chat(newer.id));
+      await imported;
+      await soft(await showReasoning(tab), "the other browser after its import").toHaveValue("folded");
+      soft((await api<{ reasoningDisplay?: Record<string, string> }>(page, "/api/workspace-preferences/me")).reasoningDisplay?.[newer.id], "the saved choice after the other browser's import").toBe("folded");
+      await soft.poll(() => tab.evaluate(choice => localStorage.getItem(choice), key), "the other browser's earlier key").toBeNull();
+      await page.reload();
+      await soft(await showReasoning(page), "the browser that chose, after the other one opened the chat").toHaveValue("folded");
     });
 
     await test.step("(f) a sign-out and sign-in", async () => {

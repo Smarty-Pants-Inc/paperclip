@@ -36,7 +36,10 @@ export function workspacePreferenceService(db: Db) {
           .onConflictDoUpdate({
             target: userWorkspacePreferences.userId,
             // Merge one agent's entry: another browser's choice for another agent stays.
-            set: { ...changes, ...(entry && { reasoningDisplay: sql`${userWorkspacePreferences.reasoningDisplay} || ${JSON.stringify(entry)}::jsonb` }), updatedAt: new Date() },
+            // An import from browser storage goes first, so a choice already saved wins.
+            set: { ...changes, ...(entry && { reasoningDisplay: update.reasoningDisplay?.onlyIfUnset
+              ? sql`${JSON.stringify(entry)}::jsonb || ${userWorkspacePreferences.reasoningDisplay}`
+              : sql`${userWorkspacePreferences.reasoningDisplay} || ${JSON.stringify(entry)}::jsonb` }), updatedAt: new Date() },
           });
         const { publication } = await persistActivity(txDb, {
           companyId, actorType: "user", actorId: userId,
