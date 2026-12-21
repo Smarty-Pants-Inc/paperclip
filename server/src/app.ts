@@ -89,6 +89,7 @@ import type { StorageService } from "./storage/types.js";
 import { httpLogger, errorHandler } from "./middleware/index.js";
 import { skillAccessRequestContext } from "./services/skill-access.js";
 import { actorMiddleware } from "./middleware/auth.js";
+import { activityOriginContext } from "./services/activity-origin.js";
 import { supportSessionAnswers } from "./middleware/support-session-answers.js";
 import { localOperatorCredential } from "./middleware/local-operator-credential.js";
 import { liveRunCallLastBoundary } from "./http/live-run-call-admission.js";
@@ -858,6 +859,9 @@ export async function createApp(
   const api = Router();
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
+  // Each activity row a person's API key or assistant connection writes names the key or the assistant. Mounted on
+  // this router, after the body is parsed, so the in-process assistant dispatch (which mounts it too) is covered.
+  api.use(activityOriginContext());
   // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
   api.use(primaryConversationWriteGate(db));
   const primaryPolicy = primaryAgentPolicy(db);

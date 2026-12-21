@@ -169,9 +169,12 @@ export const SHOWN_RUN_FIELDS: ReadonlySet<string> = new Set([
 export const SHOWN_EXECUTION_FIELDS: ReadonlySet<string> = new Set(["canStop", "phase", "label", "cause", "lastConfirmedActivityAt",
   "retryAt", "attempt", "maxAttempts", "recoveryOwner", "permittedActions", "predecessorRunId", "successorRunId", "agentQueue"]);
 
-/** The same for an activity or audit entry. */
+/**
+ * The same for an activity or audit entry. `actedVia` (the key or assistant a person acted through, from the row's
+ * server-only column) is set only from the person's verified request, so it can never quote what a run read.
+ */
 export const SHOWN_ACTIVITY_FIELDS: ReadonlySet<string> = new Set(["id", "companyId", "actorType", "actorId", "actorName", "action",
-  "entityType", "entityId", "agentId", "runId", "responsibleUserId", "createdAt"]);
+  "entityType", "entityId", "agentId", "runId", "responsibleUserId", "createdAt", "actedVia"]);
 
 function onlyFields<T extends object>(row: T, shown: ReadonlySet<string>): Partial<T> {
   return Object.fromEntries(Object.entries(row).filter(([field]) => shown.has(field))) as Partial<T>;

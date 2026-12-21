@@ -1,4 +1,5 @@
 import { isCloudSupportSession, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../cloud-support-session.js";
+import { withActedVia } from "../activity-origin.js";
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
 import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
@@ -133,7 +134,11 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     await dotRunnerBroker(db).revoke(grant.companyId, grant.agentId, grant.userId, grant.id);
   }
 
-  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db): Promise<Request["actor"]> {
+  /**
+   * `readClientName`: only where the actor reaches a dispatch, outside any caller's transaction. A validation inside
+   * a transaction never reads it, so a failed read there cannot abort that transaction.
+   */
+  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db, readClientName = false): Promise<Request["actor"]> {
     if (grant.revokedAt || grant.resource !== config.resource) throw invalidGrant();
     const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
     const membership = access.memberships.find((m) => m.companyId === grant.companyId && m.status === "active");
@@ -159,9 +164,15 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
+    // The client's own registered name, for the activity log only. A failed read leaves it unknown, never the call.
+    const clientName = readClientName
+      ? await queryDb.select({ name: mcpOauthClients.name }).from(mcpOauthClients)
+        .where(eq(mcpOauthClients.id, grant.clientId)).then(([client]) => client?.name ?? null, () => null)
+      : null;
     return {
       type: "board", source: "mcp_oauth", userId: grant.userId,
       userName: access.user.name, userEmail: access.user.email,
+      grantId: grant.id, clientId: grant.clientId, clientName,
       // Even instance administrators get only the explicitly consented company.
       companyIds: [grant.companyId], memberships: [membership], isInstanceAdmin: false,
     };
@@ -290,8 +301,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpIngressHandoffs);
     await notifyDeliveryWork(tx, DELIVERY_QUEUES.mcpRevocationIndex, grantId);
     const [grant] = await tx.insert(mcpOauthGrants).values({ id:grantId, companyId: input.companyId!, userId: actor.userId, clientId: request.clientId, resource: request.resource, scopes, purpose: agentConnection ? "agent" : "personal" }).returning();
-    await tx.insert(activityLog).values({ companyId: grant!.companyId, actorType: "user", actorId: actor.userId,
-      action: "mcp.connection_authorized", entityType: "mcp_connection", entityId: grant!.id, details: { clientId: grant!.clientId, scopes } });
+    await tx.insert(activityLog).values(withActedVia({ companyId: grant!.companyId, actorType: "user", actorId: actor.userId,
+      action: "mcp.connection_authorized", entityType: "mcp_connection", entityId: grant!.id, details: { clientId: grant!.clientId, scopes } }));
     return grant!;
   }
 
@@ -426,7 +437,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
-      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
+      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant, db, true), accessTokenId: row.token.id }; }
       catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
   }
 
@@ -742,7 +753,8 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         .from(mcpOauthGrants).innerJoin(companies, eq(mcpOauthGrants.companyId, companies.id))
         .where(eq(mcpOauthGrants.id, grantId));
       if (!row || !row.grant.scopes.includes(requiredScope)) throw invalidGrant();
-      return { ...row, actor: await actorForGrant(row.grant, queryDb) };
+      // A caller's transaction (`queryDb` other than the root handle) gets no client-name read.
+      return { ...row, actor: await actorForGrant(row.grant, queryDb, queryDb === db) };
     },
     authenticateAccess,
     /** This authenticates only a Muse token; the Muse boundary must independently

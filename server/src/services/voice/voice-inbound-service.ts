@@ -1,4 +1,5 @@
 import { voiceInboundRetention } from "./voice-inbound-retention.js";
+import { withActedVia } from "../activity-origin.js";
 import { voiceInboundCleanup } from "./voice-inbound-cleanup.js";
 import { notifyVoiceInbound } from "./voice-inbound-notifications.js";
 import { notifyVoiceChange } from "./voice-recovery-notifications.js";
@@ -118,7 +119,7 @@ export function voiceInboundService(db: Db, options: {
           .where(and(eq(chatVoicePhoneLines.companyId, companyId), eq(chatVoicePhoneLines.endpointId, owner.endpointId), eq(chatVoicePhoneLines.providerNumberId, number.id), eq(chatVoicePhoneLines.enabled, false)));
       }
       await tx.insert(chatVoicePhoneLines).values({companyId, endpointId, providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, lowTrustEnvironmentId: input.lowTrustEnvironmentId ?? null, callerAllowlistEnabled, allowedCallerNumbers, configuredByUserId: caller.id, configuredByAuthority: caller.authority}).onConflictDoUpdate({target: chatVoicePhoneLines.endpointId, set: {providerNumberId: number.id, phoneNumber: number.e164, enabled: input.enabled, guestIntake: input.guestIntake ?? false, ...(input.lowTrustEnvironmentId !== undefined ? {lowTrustEnvironmentId: input.lowTrustEnvironmentId} : {}), callerAllowlistEnabled, allowedCallerNumbers, configuredByUserId: caller.id, configuredByAuthority: caller.authority, updatedAt: new Date()}});
-      await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false, callerAllowlistEnabled, allowedCallerCount: allowedCallerNumbers.length}});
+      await tx.insert(activityLog).values(withActedVia({companyId, actorType: "user", actorId: caller.id, action: "voice.phone_line.configured", entityType: "chat_endpoint", entityId: endpointId, details: {enabled: input.enabled, guestIntake: input.guestIntake ?? false, callerAllowlistEnabled, allowedCallerCount: allowedCallerNumbers.length}}));
     });
     return configuration(companyId, endpointId, caller);
   }
@@ -410,7 +411,7 @@ export function voiceInboundService(db: Db, options: {
       if (input.issueId) await boardStore.authorizeTask(tx, companyId, input.issueId, caller);
       await notifyVoiceInbound(tx, { kind: "admission", id: row.id });
       const [changed] = await tx.update(chatVoiceInboundCalls).set({state: input.approve ? "approving" : row.state === "guest_intake" ? "ended" : "denied", approvedByUserId: caller.id, callerAuthority: caller.authority, requestedIssueId: input.issueId ?? row.intakeIssueId ?? null, updatedAt: new Date()}).where(eq(chatVoiceInboundCalls.id, row.id)).returning();
-      await tx.insert(activityLog).values({companyId, actorType: "user", actorId: caller.id, action: input.approve ? "voice.inbound.approval_started" : row.state === "guest_intake" ? "voice.low_trust_call.ended" : "voice.inbound.denied", entityType: "voice_inbound_call", entityId: row.id});
+      await tx.insert(activityLog).values(withActedVia({companyId, actorType: "user", actorId: caller.id, action: input.approve ? "voice.inbound.approval_started" : row.state === "guest_intake" ? "voice.low_trust_call.ended" : "voice.inbound.denied", entityType: "voice_inbound_call", entityId: row.id}));
       if (!input.approve && row.state === "guest_intake" && row.sessionId) {
         await notifyVoiceChange(tx, { kind: "session", id: row.sessionId });
         await tx.update(chatVoiceSessions).set({state: "ending", updatedAt: new Date()}).where(and(eq(chatVoiceSessions.companyId, companyId), eq(chatVoiceSessions.id, row.sessionId)));

@@ -18,6 +18,10 @@ export const activityLog = pgTable(
     runId: uuid("run_id").references(() => heartbeatRuns.id),
     responsibleUserId: text("responsible_user_id"),
     details: jsonb("details").$type<Record<string, unknown>>(),
+    // How a person's change reached the server (one of their API keys, or an assistant they connected). Only the server
+    // writes it, from the verified request; no caller can set it, so a row's origin is shown only from here, never from
+    // `details`. Null when the origin is not known for certain, and on every row written before this column existed.
+    actedVia: jsonb("acted_via").$type<Record<string, unknown>>(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => ({

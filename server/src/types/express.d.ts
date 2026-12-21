@@ -34,6 +34,12 @@ declare global {
          */
         supportSession?: boolean;
         keyId?: string;
+        /** A person's API key: the name its owner gave it. A label for the activity log, never authority. */
+        keyName?: string | null;
+        /** A person's assistant connection: the grant, its client and the name the client registered for itself. */
+        grantId?: string;
+        clientId?: string;
+        clientName?: string | null;
         keyScope?: AgentApiKeyScope;
         keyCompanyId?: string | null;
         keyLockedProfile?: string | null;

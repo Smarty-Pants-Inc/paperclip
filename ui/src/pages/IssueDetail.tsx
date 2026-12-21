@@ -345,7 +345,7 @@ import { ScrollToBottom } from "../components/ScrollToBottom";
 import { StatusIcon } from "../components/StatusIcon";
 import { PriorityIcon } from "../components/PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
-import { Identity } from "../components/Identity";
+import { Identity, deriveInitials } from "../components/Identity";
 import {
   PluginSlotMount,
   PluginSlotOutlet,
@@ -393,7 +393,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatIssueActivityAction } from "@/lib/activity-format";
+import { formatActivityActedVia, formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
@@ -943,9 +943,13 @@ function ActorIdentity({
   if (evt.actorType === "system") return <Identity name="System" size="sm" />;
   if (evt.actorType === "user") {
     const profile = userProfileMap?.get(id);
+    const name = profile?.label ?? "User";
+    // A change through one of the person's API keys or a connected assistant names it beside them.
+    const actedVia = formatActivityActedVia(evt.actedVia);
     return (
       <Identity
-        name={profile?.label ?? "User"}
+        name={actedVia ? `${name} ${actedVia}` : name}
+        initials={deriveInitials(name)}
         avatarUrl={profile?.image}
         size="sm"
       />
