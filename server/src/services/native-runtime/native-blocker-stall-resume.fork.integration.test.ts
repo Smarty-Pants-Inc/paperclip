@@ -171,7 +171,7 @@ describe("same-run handover for a blocked task's stall notification", () => {
   it.each(["blocker", "co-blocker"] as const)("denies a promoted stalled-blocker receipt at claim when access to the %s is revoked", target => withWaiter(async tx => {
     await promote(tx);
     const before = await read(tx);
-    expect(before.run.runnerProfileJson?.nativeExecutionInput?.task.prompt).toBe(savedPrompt);
+    expect(before.run.runnerProfileJson?.nativeExecutionInput).toMatchObject({ task: { prompt: savedPrompt } });
     expect(await preparedRunInteractionDeliveryDenied(tx, before.run)).toBe(false);
     await revokeAccess(tx, target);
     expect(await preparedRunInteractionDeliveryDenied(tx, before.run)).toBe(true);
