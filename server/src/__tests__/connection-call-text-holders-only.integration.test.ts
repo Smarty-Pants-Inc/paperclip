@@ -9,6 +9,8 @@ import {
 import { agentService } from "../services/agents.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
 import { toolActionDeliveryService } from "../services/tool-action-delivery.js";
+import { CALL_TOOL, SEARCH_TOOL, getAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { createLiveAssignedMcpTools } from "../services/native-runtime/live-assigned-mcp-tools.js";
 
 // As in every test on this harness: a new agent's activation would verify a Paperclip Runner binary, which this test does
 // not build. Activation is not on the path under test; the agents' grants are the production defaults all the same.
@@ -308,6 +310,67 @@ describe("a connection's call text is read only by the agents that hold it", () 
     } finally {
       client.server.close();
       own.server.close();
+    }
+  }, 180_000);
+
+  it("keeps a result put back by a refused collection only until its first hold ends", async () => {
+    const { server, f, cookie, connect } = await setUp();
+    const client = await startMcpServer("/mcp/paperclip", CLIENT_TEXT);
+    // The holder's run calls the tool as its Runner does: through the run's app tools, which check its access again on a repeat.
+    const apps = createLiveAssignedMcpTools({ db: server.db, binding: { companyId: f.companyId, agentId: f.agentId, issueId: f.issueId, runId: f.runId },
+      gateway: getAssignedMcpGateway(server.db), budget: { toolCatalog: undefined } });
+    const findTool = async () => {
+      const page = await apps.execute({ tool: SEARCH_TOOL, arguments: { query: "" } }) as { tools: Array<{ name: string; ref: string }> };
+      expect(page.tools, JSON.stringify(page)).toHaveLength(1);
+      return page.tools[0]!;
+    };
+    const runCall = async (note: string, found?: { name: string; ref: string }) => {
+      const tool = found ?? await findTool();
+      return apps.execute({ tool: CALL_TOOL, arguments: { name: tool.name, ref: tool.ref, arguments: { note } } });
+    };
+    try {
+      const clientConnection = await connect("Client org", client.url);
+      await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: "Ask first", policyType: "require_approval",
+        selectors: { connectionId: clientConnection.id, agentId: f.agentId }, priority: 0 });
+      const approve = async (note: string) => {
+        const asked = await runCall(note).then(() => null, (error: unknown) => error);
+        expect(asked).toMatchObject({ reasonCode: "approval_required" });
+        const actionRequestId = (asked as { details: { actionRequestId: string } }).details.actionRequestId;
+        const approved = await fetch(`${server.apiUrl}/api/tool-gateway/action-requests/${actionRequestId}/approve`, {
+          method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" }, body: JSON.stringify({ companyId: f.companyId }) });
+        expect(approved.status, await approved.text()).toBe(200);
+      };
+      const [early, late] = [`early ${randomUUID()}`, `late ${randomUUID()}`];
+      await approve(early);
+      await approve(late);
+      const approvedAt = Date.now();
+      expect(client.calls()).toBe(2);
+      // While a block stands on the connection, the run's repeat is refused; the result is put back for it.
+      const blocked = async (note: string) => {
+        const tool = await findTool();
+        const [block] = await server.db.insert(toolPolicies).values({ companyId: f.companyId, name: "Paused", policyType: "block",
+          selectors: { connectionId: clientConnection.id, agentId: f.agentId }, priority: -1 }).returning();
+        const refused = await runCall(note, tool).then(() => null, (error: unknown) => error);
+        expect(refused).toMatchObject({ status: 403, reasonCode: "deny_policy_block" });
+        await server.db.delete(toolPolicies).where(eq(toolPolicies.id, block!.id));
+      };
+      vi.useFakeTimers({ toFake: ["Date"], now: approvedAt + 2 * 60_000, shouldAdvanceTime: true });
+      try {
+        // Inside the hold, the next allowed repeat gets the result once.
+        await blocked(early);
+        expect(JSON.stringify(await runCall(early))).toContain(CLIENT_TEXT);
+        // Put back ten minutes in, a result is gone when the first hold ends, fifteen minutes after the approval.
+        vi.setSystemTime(approvedAt + 10 * 60_000);
+        await blocked(late);
+        vi.setSystemTime(approvedAt + 16 * 60_000);
+        expect(JSON.stringify(await runCall(late))).not.toContain(CLIENT_TEXT);
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(client.calls()).toBe(2);
+    } finally {
+      apps.close?.();
+      client.server.close();
     }
   }, 180_000);
 });

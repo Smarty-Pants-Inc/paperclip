@@ -662,6 +662,8 @@ export interface RunToolBinding {
 }
 
 type RunCatalogCandidate = { id: string; connectionId: string; toolName: string };
+/** An approved result that nothing keeps, held in memory for its agent until `expiresAt` (epoch ms). */
+type UnkeptResult = { value: unknown; expiresAt: number };
 
 type ExecuteGatewayToolInput = (
   | { runTarget: RunToolBinding & { ref: string; deliveredInstructions?: string; onResolved?: (tool: ToolGatewayDescriptor) => void }; tool?: string }
@@ -1865,19 +1867,26 @@ export function createToolGatewayService(
   // An approved call runs when a person approves it, so its result has no caller then. On a connection that holds another
   // party's data nothing keeps that result's text: it waits here, in memory only and briefly, for the agent that made
   // the call, which collects it once by making the same call again (deliveredInvocationResult).
-  const unkeptResults = new McpResultCache<unknown>(256, Date.now, 32 * 1024 * 1024, 2 * 1024 * 1024);
+  const unkeptResults = new McpResultCache<unknown>(256, () => Date.now(), 32 * 1024 * 1024, 2 * 1024 * 1024);
   const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
-  const unkeptResultTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** Holds a result for its agent, and lets it go when the hold ends, collected or not: no later read is needed to drop it. */
-  function holdUnkeptResult(invocationId: string, value: unknown) {
-    clearTimeout(unkeptResultTimers.get(invocationId));
-    unkeptResults.set(invocationId, value, UNKEPT_RESULT_TTL_MS);
-    const timer = setTimeout(() => {
-      unkeptResultTimers.delete(invocationId);
+  const unkeptResultHolds = new Map<string, { timer: ReturnType<typeof setTimeout>; expiresAt: number }>();
+  /** Holds a result for its agent until `expiresAt`, and lets it go then, collected or not: no later read is needed to drop it.
+   *  A result put back after a refused collection keeps the end of its first hold. */
+  function holdUnkeptResult(invocationId: string, value: unknown, expiresAt = Date.now() + UNKEPT_RESULT_TTL_MS) {
+    clearTimeout(unkeptResultHolds.get(invocationId)?.timer);
+    unkeptResultHolds.delete(invocationId);
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs <= 0) {
       unkeptResults.delete(invocationId);
-    }, UNKEPT_RESULT_TTL_MS);
+      return;
+    }
+    unkeptResults.set(invocationId, value, remainingMs);
+    const timer = setTimeout(() => {
+      unkeptResultHolds.delete(invocationId);
+      unkeptResults.delete(invocationId);
+    }, remainingMs);
     timer.unref?.();
-    unkeptResultTimers.set(invocationId, timer);
+    unkeptResultHolds.set(invocationId, { timer, expiresAt });
   }
   // A server's "try again" state, returned on the next identical call. It is
   // in memory: after a restart the server simply asks again.
@@ -12386,15 +12395,15 @@ export function createToolGatewayService(
   /**
    * What a repeated approved call returns: the live result held for it (unkeptResults), or else the stored one. Only the
    * call's own run, or the run woken to take its run's outcomes, gets the held result, and it gets it once: `held` is set
-   * when the caller took it, and a caller that then fails its own checks puts it back (`holdUnkeptResult`).
+   * when the caller took it, and a caller that then fails its own checks puts it back until the same end (`holdUnkeptResult`).
    */
   async function deliveredInvocationResult(session: ToolGatewaySession, invocation: typeof toolInvocations.$inferSelect,
-    actionRequestId: string): Promise<{ result: unknown; held?: unknown }> {
+    actionRequestId: string): Promise<{ result: unknown; held?: UnkeptResult }> {
     if (unkeptResults.get(invocation.id) === undefined || !(await runMayTakeHeldResult(session, invocation, actionRequestId))) {
       return { result: storedInvocationResult(invocation) };
     }
     const held = takeUnkeptResult(invocation.id);
-    return held === undefined ? { result: storedInvocationResult(invocation) } : { result: held, held };
+    return held === undefined ? { result: storedInvocationResult(invocation) } : { result: held.value, held };
   }
 
   /** The call's own run, or a run woken for its outcome: by the outcome delivery of that run (tool-action-delivery.ts,
@@ -12415,12 +12424,14 @@ export function createToolGatewayService(
     return Boolean(wake);
   }
 
-  function takeUnkeptResult(invocationId: string): unknown {
-    const live = unkeptResults.get(invocationId);
+  /** The held result and the end of its hold, taken out of the hold. */
+  function takeUnkeptResult(invocationId: string): UnkeptResult | undefined {
+    const value = unkeptResults.get(invocationId);
+    const hold = unkeptResultHolds.get(invocationId);
     unkeptResults.delete(invocationId);
-    clearTimeout(unkeptResultTimers.get(invocationId));
-    unkeptResultTimers.delete(invocationId);
-    return live;
+    clearTimeout(hold?.timer);
+    unkeptResultHolds.delete(invocationId);
+    return value === undefined ? undefined : { value, expiresAt: hold?.expiresAt ?? Date.now() };
   }
 
   function storedInvocationResult(
@@ -15683,7 +15694,7 @@ export function createToolGatewayService(
               });
             } catch (error) {
               // This caller may not have the result after all: a held result stays for its run.
-              if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held);
+              if ("held" in replay && replay.held !== undefined) holdUnkeptResult(replay.invocationId, replay.held.value, replay.held.expiresAt);
               throw error;
             }
           }
