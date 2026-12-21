@@ -252,7 +252,6 @@ export async function openAntigravityAcpRuntime(
     ? { credentialFenceFds: options.credentialFenceFds, activateCredentialFenceOwner: options.activateCredentialFenceOwner }
     : undefined;
   const child = command.spawn([], { cwd: options.cwd, env: { ...options.launchEnvironment } }, lifetime) as ChildProcessWithoutNullStreams;
-  options.onProviderSpawned?.();
   const connection = new AntigravityAcpConnection(child, {
     createProcessLostError: () => new ProcessLostError(),
     createTimeoutError: method => new AntigravityAcpError("ANTIGRAVITY_RPC_TIMEOUT", `Antigravity did not answer ${method} in time.`),
@@ -341,6 +340,8 @@ export async function openAntigravityAcpRuntime(
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: "paperclip-runner", version: "1" },
     }, requestTimeoutMs);
+    // The native process answered, so it started: the launcher did not refuse it.
+    options.onProviderStarted?.();
     options.signal?.throwIfAborted();
     const info = jsonRecord(initialized.agentInfo);
     if (info.name !== ANTIGRAVITY_CLI_AGENT_NAME || info.version !== version) {

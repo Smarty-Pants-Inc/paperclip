@@ -413,8 +413,8 @@ async function dispatch(
           // session.goal.get publishes that snapshot after session.open instead.
           if (host) emit("runtime.goal", observedGoalProjection(host.goalCapability(), goal, turnId !== null));
         },
-        // An operator-owned agy launch is recorded when its process starts, so a launch whose session is refused
-        // is recorded too.
+        // An operator-owned agy launch is recorded once agy answers, so a launch whose session is refused is
+        // recorded too.
         onAgyLaunch: (record) => diagnostic("acpx_agy_launch", JSON.stringify(record)),
       },
       {

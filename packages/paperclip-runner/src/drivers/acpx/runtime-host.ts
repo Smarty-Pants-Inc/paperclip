@@ -217,21 +217,12 @@ export interface AcpxBootstrapTiming {
 }
 
 export interface AcpxAgyLaunchRecord {
-  /** Sealed executable basename followed by the fixed agy arguments, with account-home paths reduced to their basenames. */
+  /** The fixed label `agy` followed by the sealed agy arguments, with account-home paths reduced to their basenames. */
   argv: readonly string[];
   /** The single update switch that prevents the operator-owned CLI from self-updating during the launch. */
   updateSwitch: Readonly<{ AGY_CLI_DISABLE_AUTO_UPDATE: string | null }>;
   /** SHA-256 of the operator-owned agy binary admitted for this launch. */
   binarySha256: string;
-}
-
-/**
- * The operator names the executable. Keep only characters that no text redaction or JSON reader treats specially, so
- * the record's JSON message survives the diagnostic redaction intact (a name such as `agy token=1` would otherwise
- * lose the closing quote to a `key=value` redaction).
- */
-function safeAgyExecutableName(name: string): string {
-  return name.replace(/[^A-Za-z0-9._+-]/g, "_").slice(0, 128) || "agy";
 }
 
 /** Remove any path beneath the account home from launch arguments, keeping only basenames. */
@@ -264,7 +255,9 @@ function createAcpxAgyLaunchRecord(
   const value = launchEnvironment.AGY_CLI_DISABLE_AUTO_UPDATE;
   return Object.freeze({
     argv: Object.freeze([
-      safeAgyExecutableName(basename(agy.path)),
+      // The operator names the executable file, and a name can hold anything, a credential included. The record
+      // names it by a fixed label; binarySha256 identifies the binary.
+      "agy",
       ...fixedArguments.map(argument => redactAgyLaunchArgument(argument, agy.home)),
     ]),
     updateSwitch: Object.freeze({
@@ -316,8 +309,11 @@ export interface AcpxRuntimePortOpenOptions {
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
   /** Record numeric bootstrap sub-spans (e.g. acpx.spawn, acpx.initialize, acpx.session_open). */
   onBootstrapSpan?: (span: AcpxBootstrapSpan) => void;
-  /** Called once, right after the provider process is spawned and before its session is created. */
-  onProviderSpawned?: () => void;
+  /**
+   * Called once, when the provider process answers its first protocol request (so it has started) and before its
+   * session is created. A process the launcher refused never calls it.
+   */
+  onProviderStarted?: () => void;
   /**
    * Transfer the provider cleanup proof before a failed open settles. The host
    * keeps credentials fenced until this exact cleanup succeeds.
@@ -397,7 +393,7 @@ export interface OpenAcpxRuntimeHostOptions {
   semanticTools?: AcpxSemanticToolSession;
   assignedMcpTransport?: "prp";
   onGoalUpdate?: (goal: AcpxRuntimeGoalSnapshot | null) => void;
-  /** Receives the launch facts of an operator-owned agy once, when its process is spawned, even if the open then fails. */
+  /** Receives the launch facts of an operator-owned agy once, when its process has started, even if the open then fails. */
   onAgyLaunch?: (record: AcpxAgyLaunchRecord) => void;
 }
 
@@ -934,7 +930,7 @@ export class AcpxRuntimeHost {
       const agyLaunchRecord = agy
         ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
         : null;
-      // One record per launch, at spawn: a launch whose session is then refused is recorded too.
+      // One record per launch, once agy answers: a launch whose session is then refused is recorded too.
       let agyLaunchRecorded = false;
       const recordAgyLaunch = agyLaunchRecord && options.onAgyLaunch
         ? () => {
@@ -1008,7 +1004,7 @@ export class AcpxRuntimeHost {
               startOffsetMs: (runtimeOpenStartedAtMs - bootstrapStartedAtMs) + span.startOffsetMs,
               durationMs: span.durationMs,
             }),
-            ...(recordAgyLaunch ? { onProviderSpawned: recordAgyLaunch } : {}),
+            ...(recordAgyLaunch ? { onProviderStarted: recordAgyLaunch } : {}),
             retainFailedAdmissionCleanup,
           });
         },
