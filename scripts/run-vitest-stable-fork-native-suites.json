@@ -13,6 +13,7 @@
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-lease.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts",
+  "server/src/__tests__/native-github-launchers-grant-gating.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts",
@@ -35,6 +36,5 @@
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts",
-  "server/src/__tests__/native-github-launchers-grant-gating.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts"
 ]
