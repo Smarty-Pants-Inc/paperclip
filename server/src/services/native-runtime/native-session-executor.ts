@@ -20915,6 +20915,7 @@ async function livePiProviderPackDigestsOnBox(input: {
   return [...digests];
 }
 
+// Fork: remove only 64-hex digest directories that no live lease names; never follow symlinks.
 async function pruneStagedPiProviderPacks(input: {
   runner: CommandManagedRuntimeRunner;
   cwd: string;
@@ -25023,6 +25024,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
       const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
       const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+      // Fork: the live leases on this box name the staged packs that pruning must keep.
       const livePackBox = remoteTarget.transport === "sandbox"
         ? (() => {
             const providerLeaseId = remoteTarget.sandboxLeaseAcquisition?.providerLeaseId ?? remoteTarget.leaseId;

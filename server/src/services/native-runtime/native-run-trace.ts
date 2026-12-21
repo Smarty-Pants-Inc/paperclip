@@ -253,6 +253,7 @@ const SAFE_NATIVE_RUN_SPAN_ATTRIBUTE_KEYS = new Set([
   "operation",
   "provider",
   "reason",
+  // Fork: the provider_pack.prune span counts removed digests.
   "removedDigests",
   "runtime",
   "skipReason",
