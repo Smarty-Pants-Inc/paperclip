@@ -193,13 +193,23 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
   return evidence.crashSession !== undefined || object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
+// Fork: the sandbox provider's refusal of the Runner stage upload, recorded whole as the run's error under
+// 'native_session_interrupted'. It ends the run before the Runner starts, so before any turn of the task's session.
+const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed|private staging upload failed\.)$/;
+
+/** Fork: a native run that ended at the Runner stage upload, before the Runner started. */
+export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
+  return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
+}
+
 /**
  * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
- * before any provider turn: no turn of the task's session ran in it, so nothing in that session can be replayed.
+ * or (Fork) at the Runner stage upload (`failedAtRunnerStageUpload`), before any provider turn: no turn of the task's
+ * session ran in it, so nothing in that session can be replayed.
  */
 export async function nativeSessionUntouchedByRun(tx: Pick<Db, "select">,
   run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "runtimeMode" | "errorCode" | "error" | "contextSnapshot" | "resultJson">): Promise<boolean> {
-  if (run.runtimeMode !== "native" || !failedOnlyOnControllerLease(run)) return false;
+  if (run.runtimeMode !== "native" || !(failedOnlyOnControllerLease(run) || failedAtRunnerStageUpload(run))) return false;
   return await readProviderAttemptOutcome(tx, { runId: run.id, sinceSeq: 0 }) === "provider_not_started";
 }
 
