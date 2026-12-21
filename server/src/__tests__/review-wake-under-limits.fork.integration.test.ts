@@ -15,6 +15,7 @@ import {
   createDb,
   environmentLeases,
   heartbeatRuns,
+  issueRelations,
   issues,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
@@ -25,6 +26,8 @@ import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 import { budgetService, deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { PersistedExecutionWaitRefusal } from "../services/deferred-execution-wait.js";
+import { parseIssueExecutionState } from "../services/issue-execution-policy.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
@@ -364,6 +367,7 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await heartbeat.drainActiveRunExecutions();
     const runs = await reviewerRunsOnIssue(f.reviewerId, f.issueId);
     expect(runs).toHaveLength(1);
+    expect(runs.filter((run) => run.startedAt !== null)).toHaveLength(1);
     expect(runs[0]!.status).toBe("succeeded");
     expect(runs[0]!.stdoutExcerpt).toContain("review-proof");
     expect(workerErrors).toEqual([]);
@@ -378,7 +382,9 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
       (await reviewerWakes(f.reviewerId, f.issueId)).some((wake) => wake.payload?.executionWait));
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
 
-    expect(executedReviewRuns(await reviewerRunsOnIssue(f.reviewerId, f.issueId))).toHaveLength(0);
+    const beforeLiftRuns = await reviewerRunsOnIssue(f.reviewerId, f.issueId);
+    expect(executedReviewRuns(beforeLiftRuns)).toHaveLength(0);
+    expect(beforeLiftRuns.filter((run) => run.startedAt !== null)).toHaveLength(0);
     const beforeLift = await reviewerWakes(f.reviewerId, f.issueId);
     expect(beforeLift.filter((wake) => wake.payload?.executionWait)).toHaveLength(1);
     expect(beforeLift[0]).toMatchObject({ status: "deferred_issue_execution", reason: "budget.blocked", runId: null,
@@ -386,6 +392,7 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
 
     await liftBudget(f, incident);
     await finishLifecycle(f);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
     await expectOneReview(f);
   }, 60_000);
 
@@ -422,7 +429,8 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await workerFinishes(f);
     await waitFor("the budget-held review receipt", async () => {
       const wakes = await reviewerWakes(f.reviewerId, f.issueId);
-      return wakes.length === 1 && wakes[0]!.payload?.executionWait?.deferredWake === "budget_hard_stop_review";
+      const wait = wakes[0]?.payload?.executionWait as { deferredWake?: string } | undefined;
+      return wakes.length === 1 && wait?.deferredWake === "budget_hard_stop_review";
     });
     const [saved] = await reviewerWakes(f.reviewerId, f.issueId);
     expect(saved).toMatchObject({
@@ -446,7 +454,8 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
     await waitFor("the recovery refusal to keep the review waiting", async () => {
       const [row] = await reviewerWakes(f.reviewerId, f.issueId);
-      return row?.payload?.executionWait?.reason === "execution_recovery";
+      const wait = row?.payload?.executionWait as { reason?: string } | undefined;
+      return wait?.reason === "execution_recovery";
     });
     expect(await reviewerRunsOnIssue(f.reviewerId, f.issueId)).toHaveLength(0);
 
@@ -475,6 +484,119 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await liftBudget(f, second, 300);
     await finishLifecycle(f);
     await expectOneReview(f);
+  }, 60_000);
+
+
+  it("retires a budget-held review wake when a board override clears the review", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
+    await startProductWorkers();
+    await workerFinishes(f);
+    await waitFor("the budget-held review receipt", async () => {
+      const wakes = await reviewerWakes(f.reviewerId, f.issueId);
+      const wait = wakes[0]?.payload?.executionWait as { deferredWake?: string } | undefined;
+      return wakes.length === 1 && wait?.deferredWake === "budget_hard_stop_review";
+    });
+    const [saved] = await reviewerWakes(f.reviewerId, f.issueId);
+    const [reviewing] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const attemptId = parseIssueExecutionState(reviewing?.executionState)?.currentStageAttemptId;
+    expect(attemptId).toBeTruthy();
+    expect(saved!.payload).toMatchObject({
+      _paperclipWakeContext: { executionStage: { currentStageAttemptId: attemptId } },
+    });
+
+    const override = await request(appFor(boardActor(f.companyId)))
+      .patch(`/api/issues/${f.issueId}`).send({ status: "in_progress" });
+    expect(override.status, JSON.stringify(override.body)).toBe(200);
+    const [afterOverride] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(afterOverride).toMatchObject({
+      status: "in_progress", assigneeAgentId: f.reviewerId, executionState: null,
+    });
+
+    await liftBudget(f, incident);
+    await finishLifecycle(f);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await waitFor("the obsolete review receipt to retire", async () =>
+      (await reviewerWakes(f.reviewerId, f.issueId)).some((wake) => wake.id === saved!.id && wake.status === "cancelled"));
+    await heartbeat.drainActiveRunExecutions();
+    expect(await reviewerRunsOnIssue(f.reviewerId, f.issueId)).toHaveLength(0);
+    expect(workerErrors).toEqual([]);
+  }, 60_000);
+
+  it("dependency rechecks write one skipped row per blocker state and agent-requested reviews coalesce", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
+    await startProductWorkers();
+    await workerFinishes(f);
+    await waitFor("the budget-held review receipt", async () => {
+      const wakes = await reviewerWakes(f.reviewerId, f.issueId);
+      const wait = wakes[0]?.payload?.executionWait as { deferredWake?: string } | undefined;
+      return wakes.length === 1 && wait?.deferredWake === "budget_hard_stop_review";
+    });
+    const [reviewing] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    const state = parseIssueExecutionState(reviewing?.executionState);
+    const executionStage = {
+      wakeRole: "reviewer", stageId: state?.currentStageId ?? null,
+      currentStageAttemptId: state?.currentStageAttemptId ?? null,
+      stageType: state?.currentStageType ?? null, currentParticipant: state?.currentParticipant ?? null,
+      returnAssignee: state?.returnAssignee ?? null, reviewRequest: state?.reviewRequest ?? null,
+      lastDecisionOutcome: state?.lastDecisionOutcome ?? null, allowedActions: ["approve", "request_changes"],
+    };
+    const duplicateReview = heartbeat.wakeup(f.reviewerId, {
+      source: "assignment", triggerDetail: "system", reason: "execution_review_requested",
+      payload: { issueId: f.issueId, mutation: "update", executionStage },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
+        wakeReason: "execution_review_requested", source: "issue.execution_stage", executionStage },
+      requestedByActorType: "agent", requestedByActorId: f.workerId,
+    }).catch((error: unknown) => {
+      if (!(error instanceof PersistedExecutionWaitRefusal) && (error as { status?: number }).status !== 409) throw error;
+    });
+    await duplicateReview;
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).toMatchObject([
+      { status: "deferred_issue_execution", coalescedCount: 1, runId: null },
+    ]);
+
+    const [blocker] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Open blocker", status: "in_progress", assigneeAgentId: f.workerId,
+    }).returning();
+    await db.insert(issueRelations).values({
+      companyId: f.companyId, issueId: blocker!.id, relatedIssueId: f.issueId, type: "blocks",
+    });
+    await liftBudget(f, incident);
+    await finishLifecycle(f);
+    const pass = () => heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await pass();
+    await pass();
+    await pass();
+    const dependencyRows = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId),
+      eq(agentWakeupRequests.reason, "issue_dependencies_blocked"),
+    ));
+    expect(await dependencyRows()).toMatchObject([{
+      status: "skipped", payload: { issueId: f.issueId, unresolvedBlockerIssueIds: [blocker!.id] },
+    }]);
+    expect((await dependencyRows())[0]!.coalescedCount).toBeGreaterThanOrEqual(1);
+    expect(executedReviewRuns(await reviewerRunsOnIssue(f.reviewerId, f.issueId))).toHaveLength(0);
+
+    const [secondBlocker] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Second blocker", status: "in_progress", assigneeAgentId: f.workerId,
+    }).returning();
+    await db.insert(issueRelations).values({
+      companyId: f.companyId, issueId: secondBlocker!.id, relatedIssueId: f.issueId, type: "blocks",
+    });
+    await pass();
+    await pass();
+    const changedRows = await dependencyRows();
+    expect(changedRows).toHaveLength(2);
+    expect(changedRows.map((row) => row.payload?.unresolvedBlockerIssueIds)).toEqual(expect.arrayContaining([
+      expect.arrayContaining([blocker!.id]),
+      expect.arrayContaining([blocker!.id, secondBlocker!.id]),
+    ]));
+    expect((await reviewerWakes(f.reviewerId, f.issueId))
+      .filter((wake) => wake.status === "deferred_issue_execution")).toMatchObject([
+      { status: "deferred_issue_execution", runId: null, reason: "budget.blocked" },
+    ]);
+    expect(workerErrors).toEqual([]);
   }, 60_000);
 
   it("rechecking a busy task keeps the same review receipt until the holder leaves", async () => {
