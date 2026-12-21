@@ -532,6 +532,7 @@ export async function resolveManagedGitHubIdentitySelection(
   let candidates = servingDedicated.length > 0 ? servingDedicated : dedicated.length > 0 && shared.length === 0 ? dedicated
     : disabledDedicated || dedicated.length > 0 ? shared : personal.length > 0 ? personal : delegated.length > 0 ? delegated : shared;
   const identitySource = dedicated.length > 0 || (shared.length > 0 && candidates === shared) ? "dedicated" as const : "personal" as const;
+  // Fork: presence check for lazy native GitHub bridge startup; any one active grant counts.
   if (context.anyLive) {
     const live = candidates.filter(grant => grant.id !== context.excludeGrantId && grant.status === "active"
       && connectionsById.has(grant.connectionId)

@@ -198,6 +198,7 @@ import { createNativeDeliverableTextObservation } from "./native-deliverable-tex
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
 import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
+// Fork: presence check for lazy GitHub transport setup.
 import { resolveGitHubOperationCredentials, runHasLiveGitHubGrant } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
 import { prepareNativeCredentialWriteback } from "./native-credential-writeback.js";
@@ -14326,9 +14327,8 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
       const environment = { ...resolveNativeProviderEnvironment(input.execution.provider, input.runnerEnvironment, input.runnerExecutionTarget) };
       applyObservabilityEnvironment(environment, input.observability);
       if (input.execution.provider.kind === "acpx" && input.observability.kind === "codex") environment.PAPERCLIP_OBSERVABILITY_CODEX_CONFIG = JSON.stringify(input.observability.otelConfig);
-      input.runnerEnvironment ??= {};
-      for (const key of Object.keys(input.runnerEnvironment)) delete input.runnerEnvironment[key];
-      Object.assign(input.runnerEnvironment, environment);
+      // Fork: copy-on-write keeps the caller-owned runnerEnvironment object unchanged.
+      input = { ...input, runnerEnvironment: environment };
     }
   }
   const runId = input.execution.binding.runId;
@@ -16949,9 +16949,8 @@ async function executePaperclipNativeSessionAttempt(
         }));
         executionContext?.assertOpen();
         releaseGitHubRun = githubAccess.activate(input.execution.binding);
-        // Preserve the object reference so a test Runner backend observes the environment the real Runner receives.
-        if (input.runnerEnvironment) Object.assign(input.runnerEnvironment, githubAccess.env);
-        else input.runnerEnvironment = { ...githubAccess.env };
+        // Fork: copy-on-write keeps the caller-owned runnerEnvironment object unchanged.
+        input = { ...input, runnerEnvironment: { ...input.runnerEnvironment, ...githubAccess.env } };
       }
       return input.runnerEnvironment;
     };

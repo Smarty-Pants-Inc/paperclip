@@ -183,6 +183,7 @@ async function saveGitHubSummary(
     .where(eq(runIdentityContexts.id, context.id));
 }
 
+// Fork: presence check for lazy native GitHub bridge startup.
 /** Presence check for bridge startup: any active managed GitHub grant for the live run identity counts. */
 export async function runHasLiveGitHubGrant(
   db: Db,

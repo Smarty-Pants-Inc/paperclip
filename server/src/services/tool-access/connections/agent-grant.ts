@@ -1,6 +1,8 @@
 import { lockGrantsThenConnection } from "../../connection-credential-destination.js";
 import { and, desc, eq, exists, inArray, ne, or, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
+// Fork: active native GitHub access notices grant activation after commit.
+import { notifyGitHubGrantActivated } from "../../github-access-identity-events.js";
 import { agents, connectionGrantDelegations, connectionGrants, toolAccessAuditEvents, toolConnections } from "@paperclipai/db";
 import type { CreateToolConnection } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../../../errors.js";
@@ -94,7 +96,7 @@ export function createAgentGrantStore(db: Db) {
     actor?: ActorInfo;
   }): Promise<{ previous: ConnectionGrant | null; current: ConnectionGrant }> {
     const connectionId = input.connection.id;
-    return db.transaction(async (tx) => {
+    const result = await db.transaction(async (tx) => {
       // With no grant rows yet, locking grants alone would let two concurrent
       // connects each add a different agent. This locks the connection too.
       const { grants } = await lockGrantsThenConnection(tx, input.connection, "agent");
@@ -153,6 +155,10 @@ export function createAgentGrantStore(db: Db) {
       });
       return { previous, current };
     });
+    if (input.connection.config?.sourceTemplateKey === "github") {
+      notifyGitHubGrantActivated({ companyId: input.companyId });
+    }
+    return result;
   }
 
   /** The connection's single active agent grant, or null when there is none or more than one. */

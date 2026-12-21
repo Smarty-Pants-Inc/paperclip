@@ -11,7 +11,8 @@ import {
 } from "@paperclipai/adapter-utils/execution-target";
 import { githubBrokerEnvironment } from "@paperclipai/adapter-utils/github-launcher";
 import { gitHubRepositoryHint } from "../git-credentials.js";
-import { subscribeRunIdentityAccepted } from "../github-access-identity-events.js";
+// Fork: re-evaluate lazy GitHub transport when a run identity or grant changes.
+import { subscribeGitHubGrantActivated, subscribeRunIdentityAccepted } from "../github-access-identity-events.js";
 
 type Binding = { companyId: string; agentId: string; issueId: string; runId: string };
 type LauncherInput = Parameters<typeof prepareGitHubOperationLaunchers>[0];
@@ -67,6 +68,7 @@ export async function createNativeGitHubAccess(input: {
   let stopping: Promise<void> | undefined;
   let bridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
   let unsubscribeIdentityAccepted: (() => void) | undefined;
+  let unsubscribeGrantActivated: (() => void) | undefined;
   let reconcileTransport: ((responsibleUserId?: string | null) => Promise<void>) | undefined;
   let lazyTransport: Promise<void> | undefined;
   const stopBridge = async () => {
@@ -135,6 +137,8 @@ export async function createNativeGitHubAccess(input: {
     active = null;
     unsubscribeIdentityAccepted?.();
     unsubscribeIdentityAccepted = undefined;
+    unsubscribeGrantActivated?.();
+    unsubscribeGrantActivated = undefined;
     server.closeAllConnections();
     // A deferred check or lazy start may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
@@ -231,6 +235,12 @@ export async function createNativeGitHubAccess(input: {
           unsubscribeIdentityAccepted = subscribeRunIdentityAccepted(binding.runId, (event) => {
             void reconcileTransport?.(event.responsibleUserId).catch(() => undefined);
           });
+          unsubscribeGrantActivated?.();
+          if (reconcileTransport) {
+            unsubscribeGrantActivated = subscribeGitHubGrantActivated(input.scope.companyId, () => {
+              void reconcileTransport?.().catch(() => undefined);
+            });
+          }
           // A reused session may move to a run whose grant appeared since session creation.
           void reconcileTransport?.().catch(() => undefined);
         }
@@ -238,6 +248,8 @@ export async function createNativeGitHubAccess(input: {
           if (active === owner) active = null;
           unsubscribeIdentityAccepted?.();
           unsubscribeIdentityAccepted = undefined;
+          unsubscribeGrantActivated?.();
+          unsubscribeGrantActivated = undefined;
         };
       },
       stop,
@@ -255,15 +267,19 @@ export async function createNativeGitHubAccess(input: {
 
     const initialBinding = { ...input.scope, runId: input.scope.runId ?? "" } as Binding;
     let grantLive = true;
+    let stagedWhileCheckingPresence: Promise<Awaited<ReturnType<typeof stageLaunchers>>> | undefined;
     if (input.target?.kind === "remote" && input.hasLiveGitHubGrant) {
-      grantLive = await input.hasLiveGitHubGrant(initialBinding).catch(() => true);
+      // Fork: overlap the presence query with launcher staging instead of adding its latency to transport setup.
+      const presence = input.hasLiveGitHubGrant(initialBinding).catch(() => true);
+      stagedWhileCheckingPresence = stageLaunchers({ url: "", token: "" });
+      stagedWhileCheckingPresence.catch(() => undefined);
+      grantLive = await presence;
     }
     if (!grantLive) {
       // No live grant: keep the host listener and staged launcher isolation, but do not start
       // the sandbox bridge transport or poll its queue. A credential request or an accepted
-      // steering identity that brings a live grant starts the transport on demand.
-      const emptyBroker = { url: "", token: "" };
-      const staged = await stageLaunchers(emptyBroker);
+      // steering identity or grant activation that brings a live grant starts the transport.
+      const staged = await stagedWhileCheckingPresence!;
       reconcileTransport = async (responsibleUserId) => {
         if (stopped || bridge) return;
         if (lazyTransport) return lazyTransport;
@@ -271,6 +287,8 @@ export async function createNativeGitHubAccess(input: {
           const binding = active ?? initialBinding;
           const live = await input.hasLiveGitHubGrant!(binding, responsibleUserId).catch(() => false);
           if (!live || stopped || bridge) return;
+          // Until the lazy transport passes its check, the listener serves no credential.
+          verified = false;
           let started: Awaited<ReturnType<typeof startTransport>> = null;
           try {
             started = await (async () => {
@@ -295,11 +313,13 @@ export async function createNativeGitHubAccess(input: {
             await stopBridge();
             return;
           }
+          verified = true;
           await stageLaunchers({
             url: started.env.PAPERCLIP_API_URL ?? url,
             token: started.env.PAPERCLIP_API_KEY ?? token,
           });
         })().catch(async (error) => {
+          verified = false;
           await input.onLog?.("stderr", "[paperclip] GitHub runtime transport unavailable; continuing without managed GitHub access.\n").catch(() => undefined);
           await stopBridge().catch(() => undefined);
           throw error;
@@ -308,6 +328,12 @@ export async function createNativeGitHubAccess(input: {
       };
       return handle(staged);
     }
+    // A granted run may stage the winning broker while it is still starting,
+    // after the anonymous staging overlapped the presence check has drained.
+    const stageAfterPresence = async (broker: { url: string; token: string }) => {
+      if (stagedWhileCheckingPresence) await stagedWhileCheckingPresence.catch(() => undefined);
+      return stageLaunchers(broker);
+    };
     if (!input.deferTransportCheck) {
       // Awaited check (upstream): probe the bridge in parallel with launcher
       // staging before publishing the endpoint. Promise.allSettled ensures
@@ -325,7 +351,7 @@ export async function createNativeGitHubAccess(input: {
         };
         const [probeResult, launchersResult] = await Promise.allSettled([
           checkTransport(started),
-          stageLaunchers(candidateBroker),
+          stageAfterPresence(candidateBroker),
         ]);
         if (probeResult.status === "rejected") throw probeResult.reason;
         if (launchersResult.status === "rejected") {
@@ -392,7 +418,7 @@ export async function createNativeGitHubAccess(input: {
     const check = deferred.check;
     // Refuse credentials before the launchers can name this unchecked bridge.
     if (check) verified = false;
-    const staging = stageLaunchers(broker);
+    const staging = stageAfterPresence(broker);
     if (check) {
       verification = (async () => {
         await settleTransport(check);
