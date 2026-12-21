@@ -476,6 +476,7 @@ export async function dispatchManagedChannelPool(
             )})`
           : sql``;
 
+      // Fork: pick candidates first, then lock their issue rows in ascending id order to avoid issue-row deadlocks.
       const candidates = await tx.execute<{
         id: string;
         project_id: string | null;

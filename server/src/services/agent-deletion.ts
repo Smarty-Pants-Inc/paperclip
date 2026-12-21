@@ -77,6 +77,7 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   const reports = await tx.update(agents).set({ reportsTo: null }).where(eq(agents.reportsTo, id)).returning({ id: agents.id });
   // Their chain no longer passes the deleted agent; see prepareAgentConfiguration.
   if (reports.length > 0) await notifyIssueRecovery(tx, { companyId, everyTask: true });
+  // Fork: pre-lock affected agent issues in ascending id order so deletion and issue writes take rows in the same order.
   const agentIssueRows = await tx
     .select({
       id: issues.id,
@@ -92,6 +93,7 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
   const reassignedIssueIds = agentIssueRows
     .filter((row) => row.assigneeAgentId === id || row.createdByAgentId === id).map((row) => row.id);
   if (conversationIssueIds.length > 0) {
+    // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
     await tx
       .update(issues)
       .set({
@@ -103,6 +105,7 @@ export async function deleteAgentDependencies(tx: Db, companyId: string, id: str
       .where(inArray(issues.id, conversationIssueIds));
   }
   if (reassignedIssueIds.length > 0) {
+    // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
     await tx
       .update(issues)
       .set({ assigneeAgentId: null, createdByAgentId: null })

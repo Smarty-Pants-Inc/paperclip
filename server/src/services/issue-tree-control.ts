@@ -1113,6 +1113,7 @@ export function issueTreeControlService(db: Db) {
       await notifyDeferredExecutionEligibility(tx, { companyId });
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
+      // Fork: pre-lock all restored issues in ascending id order before status updates so concurrent tree-control and issue writes cannot deadlock.
       if (restoreIssueIds.length > 0) {
         await tx.select({ id: issues.id }).from(issues)
           .where(and(eq(issues.companyId, companyId), inArray(issues.id, restoreIssueIds)))

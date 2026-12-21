@@ -3051,6 +3051,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await db.transaction(async tx => {
           await notifyStatusCardIssueChange(tx, workspace.companyId);
+          // Fork: pre-lock workspace issues in ascending id order so concurrent workspace cleanup and issue writes cannot deadlock.
           const workspaceIssueIds = (await tx
             .select({ id: issues.id })
             .from(issues)

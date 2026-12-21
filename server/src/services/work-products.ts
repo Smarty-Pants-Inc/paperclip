@@ -540,6 +540,7 @@ export function workProductService(
       // prefix behind (which a retry would then duplicate). Mirrors the
       // per-writer transaction the batched issue/document writers use.
       await db.transaction(async (tx) => {
+        // Fork: lock work-product issue rows in ascending id order so concurrent imports and issue writes take rows in the same order.
         for (const row of [...rows].sort((a, b) => a.issueId.localeCompare(b.issueId))) await assertAgentInteraction(tx, { companyId: row.companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined,
           operation: "mention", issueId: row.issueId, texts: [row.title, row.summary ?? ""], lock: true });
         for (const scope of new Map(values.map(value => [value.issueId, { companyId: value.companyId, issueId: value.issueId }])).values()) {

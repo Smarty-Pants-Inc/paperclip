@@ -809,6 +809,7 @@ export function accessService(db: Db) {
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.issueMonitors);
       await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
       await notifyStatusCardIssueChange(tx, companyId);
+      // Fork: pre-lock assigned open issues in ascending id order so member archive and issue writes take rows in the same order.
       const assignedOpenIssues = await tx
         .select({ id: issues.id, status: issues.status })
         .from(issues)
@@ -817,6 +818,7 @@ export function accessService(db: Db) {
         .for("update");
       const inProgressIssueIds = assignedOpenIssues.filter((row) => row.status === "in_progress").map((row) => row.id);
       const remainingIssueIds = assignedOpenIssues.filter((row) => row.status !== "in_progress").map((row) => row.id);
+      // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
       const resetInProgress = inProgressIssueIds.length > 0 ? await tx
         .update(issues)
         .set({
@@ -830,6 +832,7 @@ export function accessService(db: Db) {
         .where(and(assignedOpenIssueWhere, inArray(issues.id, inProgressIssueIds)))
         .returning({ id: issues.id }) : [];
       if (assignmentPatch.assigneeAgentId) await notifyUnsafeWorkspaceExportRecovery(tx, { companyId });
+      // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
       const reassigned = remainingIssueIds.length > 0 ? await tx
         .update(issues)
         .set(assignmentPatch)

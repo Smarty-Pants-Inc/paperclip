@@ -1957,6 +1957,7 @@ export async function commitNativeStatusDecision(input: {
       throw forbidden("This native interaction was permanently refused by agent permissions.",
         record(record(coordinator.failureDetail).interactionDenial));
     }
+    // Fork: pre-lock the target and parent issue rows in ascending id order before committing status so child and parent locks cannot deadlock.
     const issueCandidate = await tx
       .select()
       .from(issues)

@@ -127,9 +127,11 @@ export async function rekeyCompanyIssueIdentifiers(
   const tailStart = sql`${fromPrefix.length + 1}::int`;
 
   await notifyStatusCardIssueChange(tx, companyId);
+  // Fork: pre-lock legacy-head issues in ascending id order before rekeying so concurrent issue writes cannot deadlock.
   const rekeyWhere = and(eq(issues.companyId, companyId), matchesLegacyHead(issues.identifier));
   const rekeyIds = (await tx.select({ id: issues.id }).from(issues).where(rekeyWhere)
     .orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+  // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
   const rekeyedIssues = rekeyIds.length > 0 ? await tx
     .update(issues)
     .set({ identifier: sql`${toPrefix} || substring(${issues.identifier} from ${tailStart})` })

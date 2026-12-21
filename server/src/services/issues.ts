@@ -12961,6 +12961,7 @@ export function issueService(db: Db) {
           await lockAgentWork(tx as unknown as Db, companyId, agentId);
         }
         const newIssueIds = new Set(rows.map(row => row.id));
+        // Fork: sort imported rows by parent issue id before locking issues so concurrent imports and issue writes take rows in the same order.
         for (const row of [...rows].sort((a, b) => (a.parentId ?? "").localeCompare(b.parentId ?? ""))) await assertAgentInteraction(tx, {
           companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined, operation: "assign", targetAgentId: row.assigneeAgentId,
           parentIssueId: row.parentId && !newIssueIds.has(row.parentId) ? row.parentId : undefined,
@@ -13177,6 +13178,7 @@ export function issueService(db: Db) {
       const censorUsernameInLogs = (await instanceSettings.getGeneral())
         .censorUsernameInLogs;
       await db.transaction(async (tx) => {
+        // Fork: pre-lock imported comment issues in ascending id order so concurrent import and issue writes cannot deadlock.
         const importedIssueIds = [...new Set(rows.map(row => row.issueId))].sort();
         if (importedIssueIds.length > 0) {
           await tx.select({ id: issues.id }).from(issues)
@@ -13184,6 +13186,7 @@ export function issueService(db: Db) {
             .orderBy(asc(issues.id))
             .for("no key update");
         }
+        // Fork: lock imported comment issues in ascending id order to keep the transaction lock order.
         for (const row of [...rows].sort((a, b) => a.issueId.localeCompare(b.issueId))) await assertAgentInteraction(tx, { companyId: row.companyId, actorAgentId, actorCompanyId: actorCompanyId ?? undefined,
           operation: "mention", issueId: row.issueId, texts: [row.body], lock: true });
         for (const companyId of new Set(rows.map(row => row.companyId))) await notifyStatusCardIssueChange(tx, companyId);
@@ -13657,6 +13660,7 @@ export function issueService(db: Db) {
       const runUpdate = async (tx: any) => {
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
+        // Fork: pre-lock the issue and its parent links in ascending id order before parent changes so concurrent issue writes cannot deadlock.
         const relatedIssueIds = [...new Set([id, existing.parentId, issueData.parentId ?? null, privacySourceParentId]
           .filter((issueId): issueId is string => Boolean(issueId)))].sort();
         if (relatedIssueIds.length > 1) {
@@ -13716,6 +13720,7 @@ export function issueService(db: Db) {
           }
         }
         if (issueData.parentId !== undefined && issueData.parentId !== receiptExisting.parentId) {
+          // Fork: lock parent issues in ascending id order to keep the PATCH transaction lock order.
           for (const parentId of [...new Set([receiptExisting.parentId, issueData.parentId, privacySourceParentId])]
             .filter((parentId): parentId is string => Boolean(parentId))
             .sort()) {
@@ -14162,6 +14167,7 @@ export function issueService(db: Db) {
         if (changesPrivacy && updated.visibility === "private") {
           // Creation and tree changes hold the same company lock. No child can
           // slip into the tree between discovering descendants and protecting them.
+          // Fork: lock descendant issues in ascending id order before the recursive privacy update so concurrent privacy and issue writes cannot deadlock.
           const protectedRows = await tx.execute(sql`with recursive descendants as (
             select i.id, i.parent_id, i.privacy_parent_issue_id from issues i
               where i.id = ${updated.id} and i.company_id = ${updated.companyId}
@@ -15559,6 +15565,7 @@ export function issueService(db: Db) {
       if (!label) return null;
       if (!label.labelValue || label.labelValue === "") {
         const tagKey = effectiveLabelCatalogKey(label);
+        // Fork: pre-lock labeled issues in ascending id order before removing the label so concurrent label and issue writes cannot deadlock.
         const labelIssueWhere = and(
           eq(issues.companyId, label.companyId),
           sql`jsonb_exists(${issues.kvLabels}, ${tagKey})`,
@@ -15567,6 +15574,7 @@ export function issueService(db: Db) {
         const labelIssueIds = (await tx.select({ id: issues.id }).from(issues)
           .where(labelIssueWhere).orderBy(asc(issues.id)).for("update")).map((row) => row.id);
         if (labelIssueIds.length > 0) {
+          // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
           await tx
             .update(issues)
             .set({ kvLabels: sql`${issues.kvLabels} - ${tagKey}` })

@@ -1314,6 +1314,7 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       if (existing.mode === "shared_workspace") {
         await db.transaction(async tx => {
           await notifyStatusCardIssueChange(tx, existing.companyId);
+          // Fork: pre-lock workspace issues in ascending id order so concurrent workspace archive and issue writes cannot deadlock.
           const workspaceIssueIds = (await tx
             .select({ id: issues.id })
             .from(issues)

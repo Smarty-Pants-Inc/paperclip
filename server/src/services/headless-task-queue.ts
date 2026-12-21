@@ -1870,6 +1870,7 @@ export function createClaimLeaseExpiryWorker(db: Db) {
 
     while (!signal?.aborted) {
       const committed = await db.transaction(async (tx) => {
+        // Fork: pick due leases first, then lock their issue rows in ascending id order to avoid issue-row deadlocks.
         const dueResult = await tx.execute<{ id: string }>(sql`
           WITH picked AS MATERIALIZED (
             SELECT id

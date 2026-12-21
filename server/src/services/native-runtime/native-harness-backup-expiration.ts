@@ -217,6 +217,7 @@ async function sessionRetentionBlocker(
   if (input.checkpoint && runs.some(run => run.finishedAt! >= input.closedBefore)) return { reason: "recent_run" };
   const issueIds = [...new Set(runs.map((run) => run.issueId).filter((id): id is string => Boolean(id)))];
   if (issueIds.length === 0) return { reason: "issue_unknown" };
+  // Fork: order issue locks by ascending id so backup expiration and issue writes take rows in the same order.
   const issueQuery = tx
     .select({
       id: issues.id,

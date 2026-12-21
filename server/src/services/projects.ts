@@ -1096,6 +1096,7 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
         }
         const [updated] = await tx.update(projects).set(updates).where(eq(projects.id, id)).returning();
         if (updated?.visibility === "private" && updates.visibility === "private") {
+          // Fork: lock project issues in ascending id order before the recursive privacy update so concurrent privacy and issue writes cannot deadlock.
           const protectedRows = await tx.execute(sql`with recursive protected_tasks as (
             select i.id from issues i where i.project_id = ${id} and i.company_id = ${updated.companyId}
             union

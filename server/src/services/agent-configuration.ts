@@ -171,12 +171,14 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
     companyId: updated.companyId, agentId: id, before: existing.permissions, after: updated.permissions, source: "agent_configuration",
   });
   if (existing.name !== updated.name) {
+    // Fork: pre-lock chat issue rows in ascending id order before renaming them so concurrent configuration and issue writes cannot deadlock.
     const renameWhere = and(
       eq(issues.companyId, updated.companyId), eq(issues.conversationAgentId, id),
       eq(issues.title, `Chat with ${existing.name}`),
     );
     const renameIds = (await txDb.select({ id: issues.id }).from(issues).where(renameWhere)
       .orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+    // Fork: update only the previously locked issue ids in ascending id order to keep the lock order.
     const renamed = renameIds.length ? await txDb.update(issues)
       .set({ title: `Chat with ${updated.name}`, updatedAt: updated.updatedAt })
       .where(inArray(issues.id, renameIds))

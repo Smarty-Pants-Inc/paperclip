@@ -2804,6 +2804,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
 
     const retryRun = await db.transaction(async (tx) => {
       await tx.execute(
+        // Fork: lock issue rows in ascending id order so concurrent retry and issue writes cannot deadlock.
         sql`select id from issues where company_id = ${run.companyId} and execution_run_id = ${run.id} order by id for update`,
       );
 

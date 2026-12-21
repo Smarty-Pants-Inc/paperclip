@@ -577,6 +577,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           return finish("failed", "invalid_signed_cancellation_scope", { reason: "invalid_signed_cancellation_scope" });
         }
         const referencedIds = new Set([...directReferencedIds, ...(cancellationDescendantIds ?? [])]);
+        // Fork: read and pre-lock all referenced issues in ascending id order so decision effects and issue writes cannot deadlock.
         const referencedIssues = await tx.select().from(issues).where(and(eq(issues.companyId, decision.companyId), inArray(issues.id, [...referencedIds]))).orderBy(asc(issues.id));
         if (referencedIssues.length !== referencedIds.size) return finish("failed", "invalid_effect_reference", { reason: "invalid_effect_reference" });
         const target = referencedIssues.find((item) => item.id === effect.targetIssueId)!;
@@ -619,6 +620,7 @@ export function decisionService(db: Db, options: DecisionServiceOptions) {
           operation: "comment", issueId: target.id, texts: [interpolate(effectComment, decision.inputValues ?? {})], lock: true,
         });
         if (effect.type === "cancel_issue_tree") {
+          // Fork: lock referenced child issues in ascending id order to keep the decision transaction lock order.
           for (const child of referencedIssues.filter(item => item.id !== target.id).sort((a, b) => a.id.localeCompare(b.id))) {
             await assertAgentInteraction(tx, { companyId: decision.companyId, actorAgentId: decision.originAgentId,
               operation: "edit", issueId: child.id, lock: true });

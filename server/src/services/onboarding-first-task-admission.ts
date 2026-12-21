@@ -46,6 +46,7 @@ async function readAuthenticatedFirstTaskSources(tx: Db, input: FirstTaskMutatio
   const isRequestedBlocker = input.blockedByIssueIds?.length
     ? sql<boolean>`${inArray(issues.id, [...input.blockedByIssueIds])}`
     : sql<boolean>`false`;
+  // Fork: order source issue locks by ascending id so onboarding admission and issue writes take rows in the same order.
   const query = tx.select({ id: issues.id, isRequestedBlocker }).from(issues).where(and(
     inArray(issues.id, sourceIssueIds), eq(issues.companyId, input.companyId),
     eq(issues.originKind, ONBOARDING_FIRST_TASK_ORIGIN_KIND),

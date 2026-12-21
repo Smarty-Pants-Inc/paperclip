@@ -290,6 +290,7 @@ async function scrubRunTaskTitles(
   // Longest first, so a value containing another is replaced whole. Lock the
   // affected task rows in id order; these updates take no run lock, so they
   // keep the task-before-run order.
+  // Fork: pre-lock affected task rows in ascending id order before title redaction so concurrent redaction and issue writes cannot deadlock.
   await db.transaction(async (tx) => {
     const lockedIssueIds = (await tx.select({ id: issues.id }).from(issues)
       .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
