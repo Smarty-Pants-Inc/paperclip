@@ -606,6 +606,11 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     await sql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
     // Read inside the transaction, so a pooler that serves each transaction on its own backend compares one backend.
     const snapshotSession = await sessionProcessId();
+    // COPY reads run on a client of their own per table, joined to this transaction's snapshot: COPY output read through
+    // the driver can end with that client's socket paused, so it is never reused for another query.
+    const copySnapshot = effectiveBackupEngine === "javascript"
+      ? null
+      : (await sql<{ snapshot: string }[]>`SELECT pg_export_snapshot() AS snapshot`)[0]?.snapshot ?? null;
     await (async () => {
 
       const emit = (line: string) => writer.emit(line);
@@ -977,8 +982,45 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         const currentTableKey = tableKey(schema_name, tablename);
         const qualifiedTableName = quoteQualifiedName(schema_name, tablename);
         const overrideIdentity = identitySequences.some(seq => seq.owner_schema === schema_name && seq.owner_table === tablename);
+        if (excludedTableNames.has(currentTableKey)) continue;
+        const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
+        if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
+          if (!copySnapshot) throw new Error("The backup's snapshot was not exported, so a table cannot be copied in it");
+          // The table is counted and copied only on this client, in the backup's snapshot. The backup's own transaction
+          // takes no lock on it, so a lock request queued on the table waits for this client alone, which ends here.
+          const copySql = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout, max_lifetime: null });
+          try {
+            await copySql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+            await copySql.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`);
+            const copyCount = await copySql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
+            if ((copyCount[0]?.n ?? 0) === 0) continue;
+            const copyCols = await sql<{ column_name: string }[]>`
+              SELECT column_name
+              FROM information_schema.columns
+              WHERE table_schema = ${schema_name} AND table_name = ${tablename}
+              ORDER BY ordinal_position
+            `;
+            const copyColNames = copyCols.map((c) => `"${c.column_name}"`).join(", ");
+            emit(`-- Data for: ${schema_name}.${tablename} (${copyCount[0]!.n} rows)`);
+            emit(`COPY ${qualifiedTableName} (${copyColNames}) FROM stdin;`);
+            await writer.writeRaw("\n");
+            const copyStream = await copySql
+              .unsafe(`COPY ${qualifiedTableName} (${copyColNames}) TO STDOUT`)
+              .readable();
+            for await (const chunk of copyStream) {
+              await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+            }
+            await writer.writeRaw("\\.\n");
+            emitStatementBoundary();
+            emit("");
+          } finally {
+            // Bounded, and no further query on this client: its read-only transaction ends with it.
+            await copySql.end({ timeout: 5 });
+          }
+          continue;
+        }
         const count = await sql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
-        if (excludedTableNames.has(currentTableKey) || (count[0]?.n ?? 0) === 0) continue;
+        if ((count[0]?.n ?? 0) === 0) continue;
 
         // Get column info for this table
         const cols = await sql<{ column_name: string; data_type: string; udt_schema: string; udt_name: string }[]>`
@@ -990,23 +1032,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
         const colNames = cols.map((c) => `"${c.column_name}"`).join(", ");
 
         emit(`-- Data for: ${schema_name}.${tablename} (${count[0]!.n} rows)`);
-
-        const nullifiedColumns = nullifiedColumnsByTable.get(currentTableKey) ?? new Set<string>();
-        if (effectiveBackupEngine !== "javascript" && nullifiedColumns.size === 0) {
-          emit(`COPY ${qualifiedTableName} (${colNames}) FROM stdin;`);
-          await writer.writeRaw("\n");
-          // On the transaction's own connection, in its snapshot: no second session waits for a lock this one holds.
-          const copyStream = await sql
-            .unsafe(`COPY ${qualifiedTableName} (${colNames}) TO STDOUT`)
-            .readable();
-          for await (const chunk of copyStream) {
-            await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
-          }
-          await writer.writeRaw("\\.\n");
-          emitStatementBoundary();
-          emit("");
-          continue;
-        }
 
         const binaryArray = (column: (typeof cols)[number]) => column.data_type === "ARRAY"
           && column.udt_schema === "pg_catalog" && column.udt_name === "_bytea";
