@@ -117,8 +117,9 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
-    const socket = new WebSocket(`ws://127.0.0.1:${(server.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`,
-      { headers: { "x-fixture-session": viewer } });
+    const host = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const socket = new WebSocket(`ws://${host}/api/companies/${companyId}/events/ws`,
+      { origin: `http://${host}`, headers: { "x-fixture-session": viewer } });
     const received: LiveEvent[] = [];
     socket.on("message", bytes => received.push(JSON.parse(bytes.toString())));
     await once(socket, "open");
