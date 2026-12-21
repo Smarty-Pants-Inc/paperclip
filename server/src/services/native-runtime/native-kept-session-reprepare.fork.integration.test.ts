@@ -6,17 +6,23 @@
  * The unmodified migration treated the predecessor's suspended backup identity as an
  * indeterminate authority and refused with runner_state_identity_mismatch: authority_indeterminate.
  *
- * Real embedded Postgres and real migration checks on real files. The backup is intact and
+ * How a run gets here: its first preparation's Runner never answered within the start bound, the run retried itself,
+ * and because its sandbox had been resumed from its archive the retry's claim is `resume_dead_runner`. The first
+ * Runner may still be alive on the sandbox, so accepting the save must first stop it.
+ *
+ * Real embedded Postgres and real migration checks on real files; the sandbox's commands run in a real shell in the
+ * sandbox directory, against a real process that stands for the first preparation's Runner. The backup is intact and
  * belongs to a terminal predecessor of the same session scope; missing, unequal or foreign
  * backups still fail closed.
  */
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID as uuid, randomBytes, createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { and, eq } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   agents, companies, completionContracts, createDb, environmentLeases, environments, heartbeatRuns, issues,
   nativeHarnessBackups, type Db,
@@ -40,11 +46,15 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
     database = await startEmbeddedPostgresTestDatabase("kept-session-");
     db = createDb(database.connectionString);
   }, 60_000);
+  const boxRunners: ChildProcess[] = [];
   afterAll(async () => {
+    for (const child of boxRunners) if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await db?.$client.end(); await database?.cleanup();
   });
 
-  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope" | "live_predecessor" | "newer_run" | "queued_earlier_started_later" | "queued_never_started";
+  type Scenario = "intact" | "missing" | "unequal" | "foreign" | "current_run_lease" | "foreign_scope" | "live_predecessor" | "newer_run" | "queued_earlier_started_later" | "queued_never_started"
+    | "claimed" | "claimed_runner_gone" | "claimed_own_identity" | "claim_of_another_run" | "own_turn" | "own_turn_unclaimed" | "own_connection"
+    | "runner_unverifiable" | "no_command_channel";
 
   async function runScenario(scenario: Scenario) {
     // Each scenario gets fresh controller state, as the second controller had.
@@ -184,24 +194,66 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
       writeFileSync(join(backupRoot, "runner", "codex-provider-state.json"),
         JSON.stringify({ ...providerState, completedProviderTurnId: uuid() }));
     }
+    if (scenario.startsWith("own_")) {
+      const control = JSON.parse(readFileSync(controlPath, "utf8")) as Record<string, unknown>;
+      if (scenario === "own_connection") control.connectionCount = 1;
+      else control.commands = [{ schema: "paperclip.prp.command.v1", commandId: "command_prp_00000001", controllerSeq: 1, type: "turn.start",
+        issuedAt: new Date().toISOString(), payload: { text: "Second" }, status: "completed", result: null }];
+      writeFileSync(controlPath, JSON.stringify(control));
+    }
+
+    // The sandbox: its Runner state, the identity marker the Runner writes, and the first preparation's Runner itself.
+    const boxRunnerDir = join(remoteCwd, ".paperclip-runtime", "paperclip-runner", "sessions",
+      createHash("sha256").update(normalizedSessionId).digest("hex"), "runner");
+    await sole(join(boxRunnerDir, "runner-state.json"), { ...runnerState,
+      ...(scenario === "claimed_own_identity" ? { ...identityB, lifecycle: "connecting" } : identityA) });
+    // The process check matches a live Runner by its `--runner-id` argument.
+    const boxRunner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", "--runner-id", runnerInstanceId], { stdio: "ignore" });
+    boxRunners.push(boxRunner);
+    const exited = new Promise<void>(done => boxRunner.once("exit", () => done()));
+    const stat = readFileSync(`/proc/${boxRunner.pid}/stat`, "utf8");
+    const ticks = stat.slice(stat.lastIndexOf(") ") + 2).trim().split(/\s+/)[19];
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    if (scenario !== "runner_unverifiable") {
+      await writeFile(join(boxRunnerDir, "runner-process.identity"), [`nonce${uuid().replaceAll("-", "")}`, String(boxRunner.pid),
+        new Date().toISOString(), runnerInstanceId, `linux:${bootId}:${ticks}`].join("\n") + "\n", { mode: 0o600 });
+    }
+    if (scenario === "claimed_runner_gone") { boxRunner.kill("SIGKILL"); await exited; }
+    const runner = { execute: async ({ command, args = [], timeoutMs }: { command: string; args?: string[]; timeoutMs?: number }) => {
+      const startedAt = new Date().toISOString();
+      const result = spawnSync(command, args, { cwd: remoteCwd, timeout: timeoutMs, encoding: "utf8" });
+      // Let this process reap a Runner the shell just signalled, as the sandbox's init does.
+      await new Promise(done => setImmediate(done));
+      return { pid: result.pid, startedAt, exitCode: result.status, signal: result.signal, timedOut: false,
+        stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+    } };
+    const claimed = !["intact", "queued_never_started", "own_turn_unclaimed"].includes(scenario);
+    const claim = claimed ? { kind: "resume_dead_runner", runId: scenario === "claim_of_another_run" ? a : b, leaseOwner: "test",
+      controllerGeneration: 2, providerAttempt: 2, restartKind: "hard", recoveryRequestId: null } : undefined;
     const controlBefore = readFileSync(controlPath);
     const manifestBefore = existsSync(manifestPath) ? readFileSync(manifestPath) : null;
     let error: string | null = null, errorName: string | null = null, passed = false;
     try {
       await ex.migrateRunnerdStateRootForExecution({
         db, execution, allowVerifiedBackup: true, allowLocalRecovery: false, codeModeEnabled: false,
+        ...(claim ? { restartRecovery: claim as never } : {}),
         runnerExecutionTarget: { kind: "remote", transport: "sandbox", environmentId, leaseId: leaseB, remoteCwd, providerKey: "boat",
+          ...(scenario === "no_command_channel" ? {} : { runner }),
           sandboxLeaseAcquisition: { outcome: "resumed", providerLeaseId: box } } as never,
       });
       passed = true;
     } catch (failure) { error = String((failure as Error).message).split("\n")[0]!; errorName = (failure as Error).name; }
+    // Every accepted save must leave the sandbox with no Runner of this session.
+    const alive = () => boxRunner.exitCode === null && boxRunner.signalCode === null;
+    if (passed) await vi.waitFor(() => { if (alive()) throw new Error("the first Runner is still running"); }, { timeout: 5_000 }).catch(() => undefined);
+    const boxRunnerAlive = alive();
     const quarantine = join(dirname(root), "quarantine");
     const copies = existsSync(quarantine) ? readdirSync(quarantine).filter(item => item.startsWith(`${basename(root)}.identity_indeterminate.`)) : [];
     const survivingRoot = existsSync(controlPath) ? root : copies.length ? join(quarantine, copies[0]!) : root;
     const survivingControl = join(survivingRoot, "control-plane", "control-plane-state.json");
     const survivingManifest = join(survivingRoot, "failover-backups", "current", "manifest.json");
     const survivingIdentity = join(survivingRoot, "failover-backups", "current", "runner", "runner-state.json");
-    return { error, errorName, passed, quarantined: copies.length > 0,
+    return { error, errorName, passed, boxRunnerAlive, quarantined: copies.length > 0,
       controlUnchanged: existsSync(survivingControl) && readFileSync(survivingControl).equals(controlBefore),
       manifestUnchanged: manifestBefore === null ? !existsSync(survivingManifest) : existsSync(survivingManifest) && readFileSync(survivingManifest).equals(manifestBefore),
       backupStillThere: existsSync(survivingIdentity), backupState: existsSync(survivingIdentity) ? JSON.parse(readFileSync(survivingIdentity, "utf8")) as Record<string, unknown> : null };
@@ -213,6 +265,21 @@ describe.skipIf(!support.supported)("kept session re-prepared on a second contro
       backupStillThere: true });
     expect(o.backupState).toMatchObject({ lifecycle: "suspended" });
   }, 120_000);
+
+  it.each(["claimed", "claimed_runner_gone", "claimed_own_identity"] as const)(
+    "accepts the save for the run's own hard retry and leaves no Runner on the sandbox (%s)", async scenario => {
+      const o = await runScenario(scenario);
+      expect(o).toMatchObject({ error: null, passed: true, quarantined: false, controlUnchanged: true, manifestUnchanged: true,
+        backupStillThere: true, boxRunnerAlive: false });
+      expect(o.backupState).toMatchObject({ lifecycle: "suspended" });
+    }, 120_000);
+
+  it.each(["own_turn", "own_turn_unclaimed", "own_connection", "claim_of_another_run", "runner_unverifiable", "no_command_channel"] as const)(
+    "still fails closed and stops nothing when this run may have worked or a second writer cannot be ruled out (%s)", async scenario => {
+      const o = await runScenario(scenario);
+      expect(o).toMatchObject({ error: "runner_state_identity_mismatch: authority_indeterminate", passed: false, quarantined: true,
+        boxRunnerAlive: true });
+    }, 120_000);
 
   it("still accepts the save when a later run of the session never started", async () => {
     const o = await runScenario("queued_never_started");
