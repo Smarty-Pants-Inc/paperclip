@@ -144,6 +144,15 @@ request resumes through normal admission and current repository access checks.
 Unknown execution, operator Stop, changed ownership and missing receipts keep
 the request held. Preservation alone does not authorize automatic replay.
 
+A person's Stop that the native startup owner fenced before any provider
+turn leaves no provider to dispatch the Stop to; its acknowledgement is the
+Stop's receipt. A new message from a person, saved while that run's files are
+still being saved, waits because the task's workspace repair is unverified.
+When the save is verified, the message gets the reopening the comment would
+have had: if the run's own no-replay hold, resolved before the message, still
+owns the Blocked status, Paperclip lifts it and the saved request enters
+ordinary admission. The hold keeps refusing replay of the stopped work.
+
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with
 the no-output proof when its reference binds the exact company, agent and run.

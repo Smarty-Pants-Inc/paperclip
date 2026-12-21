@@ -57,7 +57,9 @@ import {
   isAcknowledgedNativeStop,
   acknowledgedNativeApiStopExecutionHasStopped,
   acknowledgedNativeStopExecutionHasStopped,
+  hasAcknowledgedNativeRunStopRequest,
 } from "../acknowledged-native-stop.js";
+import { liftInterruptionBlock } from "../interruption-block-release.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
   environmentLeaseReleased,
@@ -1276,9 +1278,15 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         and ${heartbeatRunEvents.runId} = ${run.id} and ${heartbeatRunEvents.eventType} like 'turn.%')` })
       .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id))) : [];
     const stoppedBeforeFirstTurn = startup?.beforeFirstTurn && !coordinator?.resultId;
+    // The startup owner fenced this person's Stop before any provider turn, so
+    // it had nothing to dispatch the Stop to: its acknowledgement is the receipt.
+    const fencedBeforeProviderTurn = Boolean(stoppedBeforeFirstTurn && currentRun &&
+      currentRun.status === "cancelled" && hasAcknowledgedNativeRunStopRequest(currentRun) &&
+      parseObject(currentRun.resultJson?.nativeCancellation).beforeProviderTurn === true &&
+      currentRun.resultJson?.cancelledByActorType === "user" && Boolean(currentRun.resultJson?.cancelledByUserId));
     // Ordinary admission still enforces task holds, ownership and session
     // cleanup. Neither branch may promote while the old executor owns work.
-    const stoppedNativeExecution = currentRun && isAcknowledgedNativeStop(currentRun) &&
+    const stoppedNativeExecution = currentRun && (isAcknowledgedNativeStop(currentRun) || fencedBeforeProviderTurn) &&
       !activeRunExecutions.has(run.id) && !coordinator?.leaseOwner &&
       ["terminal_failure", "applied"].includes(coordinator?.phase ?? "") &&
       (stoppedBeforeFirstTurn || await acknowledgedNativeStopExecutionHasStopped(db, currentRun));
@@ -1373,6 +1381,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
+        if (stoppedNativeContinuation) await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
@@ -1406,6 +1415,26 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
+  }
+
+  /** A person's new message saved while the stopped run's files were being saved waited only for that
+   * save: the comment route does not reopen a task whose workspace repair is unverified. Once the save is
+   * verified, lift the block that the run's own no-replay hold still owns, as the route would have, so
+   * ordinary admission takes the message with every gate. Only a message written after the Stop and after
+   * that hold was resolved; the hold keeps refusing replay of the stopped work. */
+  async function liftSavedStopBlock(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "finishedAt">,
+    issueId: string, payload: Record<string, unknown>, commentAt: Date, requestId: string) {
+    const holdId = readNonEmptyString(parseObject(payload.executionWait).recoveryActionId);
+    if (!holdId || !isUuidLike(holdId)) return;
+    const [task] = await db.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
+    if (task?.status !== "blocked" || task.assigneeAgentId !== run.agentId || task.assigneeUserId) return;
+    const [hold] = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.id, holdId), eq(issueRecoveryActions.status, "resolved"),
+      eq(issueRecoveryActions.outcome, "blocked"), lt(issueRecoveryActions.resolvedAt, commentAt),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
+    if (!hold) return;
+    await liftInterruptionBlock(db, task, [hold], [run], null, { reason: "saved_message_after_workspace_save", requestId });
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

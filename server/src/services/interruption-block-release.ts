@@ -29,7 +29,8 @@ export function attributeBlock(entry: BlockEntry | undefined,
 type SourceRun = Pick<typeof heartbeatRuns.$inferSelect, "id" | "finishedAt">;
 
 export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSelect,
-  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string) {
+  actions: Array<typeof issueRecoveryActions.$inferSelect>, sources: SourceRun[], successorRunId: string | null,
+  details: { reason: string; requestId: string } | null = null) {
   if (task.status !== "blocked" || task.unblockDescriptor) return;
   const sourceFor = (action: typeof issueRecoveryActions.$inferSelect) =>
     sources.find(run => run.id === String(action.evidence.runId ?? action.evidence.sourceRunId));
@@ -59,6 +60,6 @@ export async function liftInterruptionBlock(db: Db, task: typeof issues.$inferSe
   if (!lifted.length) return;
   await persistActivity(db, { companyId: task.companyId, actorType: "system", actorId: "task-recovery",
     action: "issue.updated", entityType: "issue", entityId: task.id,
-    details: { status: "todo", previousStatus: "blocked", reason: "continuation_queued", successorRunId,
-      _previous: { status: "blocked" } } });
+    details: { status: "todo", previousStatus: "blocked", reason: "continuation_queued",
+      ...(successorRunId ? { successorRunId } : {}), ...details, _previous: { status: "blocked" } } });
 }
