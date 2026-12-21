@@ -1217,9 +1217,8 @@ export function piConnectionNoticeMoved(
   return { ...moved, aggregateDigest: canonicalNativeRuntimeContextDigest(moved) } as NativeRuntimeContextSnapshot;
 }
 
-// Fork: compare the old assigned MCP set to THIS run's authorized set,
-// not to the constant live contract. Project only the MCP field, only in
-// the comparison copy. Pi must refresh declarations before its next turn.
+// Verify the selected legacy assignment and its owner. Only the comparison
+// copy gets the live contract; no old tool declarations are carried forward.
 export function piLiveAppComparison(previous: NativeExecutionInput, current: NativeExecutionInput,
   options: { toolRefreshOnResume?: boolean; piLegacyMcpDigest?: string }): NativeExecutionInput {
   const digest = options.piLegacyMcpDigest;
