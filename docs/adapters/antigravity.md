@@ -47,7 +47,7 @@ Google Antigravity plugs into Paperclip's standard control plane: one assignee p
 
 ### Warm session and recovery lifecycle
 
-Google Antigravity can reuse a warm session on a plugin environment that supports it. A follow-up within the warm window (30 minutes by default) reuses the live Antigravity session. After the window closes, the next turn starts a new Antigravity process and resumes the saved conversation. Everywhere else, Paperclip keeps Antigravity on one turn at a time, even if a warm session is configured.
+Google Antigravity can reuse a warm session on a plugin environment that supports it. A follow-up within the warm window (half an hour by default) reuses the live Antigravity session. After the window closes, the next turn starts a new Antigravity process and resumes the saved conversation. Everywhere else, Paperclip keeps Antigravity on one turn at a time, even if a warm session is configured.
 
 Paperclip can resume the saved Antigravity conversation in a new process after an idle close, a Stop, or a crash, so an interrupted turn can continue on the same conversation instead of starting fresh. If the saved conversation cannot be resumed, Paperclip reports the saved state as incompatible and **Retry** starts a replacement conversation in the same workspace.
 
