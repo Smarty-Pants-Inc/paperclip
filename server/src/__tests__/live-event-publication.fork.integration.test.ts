@@ -27,6 +27,8 @@ async function startRelay(databaseUrl: string) {
   const statements: string[] = [];
   // Bind messages that carry live event packets: one for each statement that sends a batch, however many packets it holds.
   let liveEventSends = 0;
+  // Bind messages that carry the publisher's announcement (startup, heartbeat, departure): one for each statement that sends one.
+  let presenceSends = 0;
   let cutNext = false;
   let cuts = 0;
   const cutWaiters: Array<() => void> = [];
@@ -44,6 +46,7 @@ async function startRelay(databaseUrl: string) {
         const total = offset + framed.readInt32BE(starting ? 0 : 1);
         if (framed.length < total) return;
         if (!starting && framed[0] === 0x42 && framed.subarray(0, total).includes("live-events")) liveEventSends++;
+        if (!starting && framed[0] === 0x42 && framed.subarray(0, total).includes("live-event-publishers")) presenceSends++;
         framed = framed.subarray(total);
         starting = false;
       }
@@ -75,6 +78,7 @@ async function startRelay(databaseUrl: string) {
     url: url.toString(),
     get cuts() { return cuts; },
     get liveEventSends() { return liveEventSends; },
+    get presenceSends() { return presenceSends; },
     statements,
     cutNextLiveEventSend() { cutNext = true; return new Promise<void>(resolve => { cutWaiters.push(resolve); }); },
     async stop() {
@@ -135,8 +139,10 @@ const support = await getEmbeddedPostgresTestSupport();
       await relay.stop();
     });
     await bus.ready;
+    // Everything the publisher sent from its first connection until its startup announcement was confirmed.
+    const startup = { statements: [...relay.statements], presenceSends: relay.presenceSends };
     const log = (type: LiveEvent["type"], payload: Record<string, unknown>) => publishLiveEvent({ companyId, type, payload });
-    return { relay, packets, events, seen, log, resyncs: () => resyncs };
+    return { relay, bus, startup, packets, events, seen, log, resyncs: () => resyncs };
   }
 
   // What the publisher sent while `action` ran. A flush, and the announcement, must each be one pg_notify statement:
@@ -165,6 +171,25 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(page.packets).toHaveLength(1);
     expect(page.events.map(event => event.id)).toEqual([sent.id]);
     expect(page.resyncs()).toBe(0);
+  }, 60_000);
+
+  it("sends the startup announcement as one statement", async () => {
+    const page = await publisher();
+    // One announcement, and nothing in the startup wraps a statement in BEGIN and COMMIT.
+    expect(page.startup.presenceSends).toBe(1);
+    expect(page.startup.statements.filter(statement => /^(begin|commit)\b/i.test(statement))).toEqual([]);
+    expect(page.startup.statements.filter(statement => statement.includes("pg_notify"))).toHaveLength(1);
+  }, 60_000);
+
+  it("sends the departure announcement as one statement", async () => {
+    const page = await publisher();
+    const presenceBefore = page.relay.presenceSends;
+    const wire = await sentDuring(page, () => page.bus.stop());
+    // Stopping sends one departure announcement: one pg_notify statement, with no BEGIN before it and no COMMIT after it.
+    expect(page.relay.presenceSends - presenceBefore).toBe(1);
+    expect(wire.statements).toHaveLength(1);
+    expect(wire.statements[0]).toContain("pg_notify");
+    expect(wire.liveEventSends).toBe(0);
   }, 60_000);
 
   it("keeps a batch that splits into several packets in one statement, delivered whole and in order", async () => {
