@@ -8389,6 +8389,7 @@ export async function assertPublicPeerCommentSource(tx: Db | DbTransaction, comp
   }
 }
 
+// Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
 /**
  * A person's unsent draft upload is unbound (no comment yet) and not task-level.
  * It stays visible only to that uploader until sending the comment binds it.
@@ -17007,6 +17008,7 @@ export function issueService(db: Db) {
       });
     },
 
+    // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
     listAttachments: async (
       issueId: string,
       companyId?: string,
@@ -17042,6 +17044,7 @@ export function issueService(db: Db) {
         .orderBy(desc(issueAttachments.createdAt));
     },
 
+    // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
     listAttachmentsForIssues: async (
       companyId: string,
       issueIds: readonly string[],
@@ -17069,6 +17072,7 @@ export function issueService(db: Db) {
       if (uniqueIds.length === 0) return byIssue;
       const conditions: SQL[] = [
         eq(issueAttachments.companyId, companyId),
+        // Fork: an unsent draft upload (unbound, not task-level) is listed only to its uploader (draft attachments).
         inArray(issueAttachments.issueId, uniqueIds),
       ];
       if (!options.includeUnboundDrafts) {
