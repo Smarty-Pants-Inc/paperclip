@@ -10,7 +10,10 @@ import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 // Anything the Markdown renderer could read as syntax, a link, a mention or an
 // image keeps the rich path so its rendering stays unchanged. Plain answers are
 // rendered as their exact text without asking the Markdown parser to do work.
-const RICH_ANSWER_CONTENT = /[\r\n\t\\`*_~\[\]]|<\/?[A-Za-z!]|&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);|\b[a-z][a-z0-9+.-]*:\/\/|\bwww\.|[\w.+-]+@[\w-]+\.[\w.-]+\b|\b[A-Z][A-Z0-9]*-\d+\b/i;
+// Every alternative is linear in the answer's length: any '@' (a possible email
+// or mention) and any '://' (a possible link) take the rich path, so a long
+// pasted token can't make the check rescan each suffix.
+const RICH_ANSWER_CONTENT = /[\r\n\t\\`*_~\[\]@]|<\/?[A-Za-z!]|&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);|:\/\/|\bwww\.|\b[A-Z][A-Z0-9]*-\d+\b/i;
 const RICH_ANSWER_LINE_START = /^(?: {0,3}(?:#{1,6}(?:\s|$)|>|[-+](?:\s|$)|\d+[.)](?:\s|$)|-{3,}\s*$|=+\s*$)| {4}|\t)/m;
 
 export function isPlainQuestionAnswerText(text: string): boolean {
