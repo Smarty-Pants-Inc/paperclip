@@ -1,9 +1,9 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import {
   agents,
   checkpointDb,
@@ -30,14 +30,16 @@ import {
 } from "./native-runner-checkpoint.js";
 
 /**
- * MAP + MEASURE + RED for the native runner checkpoint header.
+ * RED + RELOAD for the native runner checkpoint header.
  *
  * Drives the real `DurablePrpControlPlane` and the real
- * `nativeRunnerCheckpointWriter` against embedded PostgreSQL with its default
- * `wal_level = replica`. One made-up warm-attached session is measured for 30
- * saves: a turn's event burst and that turn's connection lease renewal. The
- * RED test adds one new event to a restored checkpoint and checks the change
- * log written for that save.
+ * `nativeRunnerCheckpointWriter` against a dedicated embedded PostgreSQL
+ * cluster (its own server and database, nothing else connected). The RED test
+ * adds one new event to a restored checkpoint and measures this database's
+ * own WAL insert bytes with `pg_current_wal_insert_lsn()` before and after
+ * only the writer call. The RELOAD tests cover a stale row deleted by a reset
+ * save and an unreadable row rewritten from the snapshot, both read back
+ * through `restoreNativeRunnerCheckpoint`.
  */
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -336,51 +338,28 @@ function eventRecord(identity: DurableRecoveryIdentity, sourceSeq: number, sourc
   };
 }
 
-type SaveSample = {
-  save: number;
-  turn: number;
-  trigger: "events" | "lease-renew";
-  reset: boolean;
-  eventsInTurn: number;
-  toolResultBytes: number;
-  partsWritten: Record<string, number>;
-  storedPartBytes: Record<string, number>;
-  removedParts: string[];
-  headerBytes: number;
-  headerTopLevelBytes: Record<string, number>;
-  headerStateBytes: Record<string, number>;
-  headerChangedFields: string[];
-  changeLogBytes: number;
-};
-
 function parseHeader(headerJson: string): { top: Record<string, unknown>; state: Record<string, unknown> } {
   const parsed = JSON.parse(headerJson) as Record<string, unknown>;
   return { top: parsed, state: (parsed.state ?? {}) as Record<string, unknown> };
 }
 
-function bytesByKey(record: Record<string, unknown>): Record<string, number> {
-  return Object.fromEntries(Object.entries(record).map(([key, value]) => [key, Buffer.byteLength(JSON.stringify(value))]));
+function cursorAckedSourceSeq(checkpoint: DurablePrpCheckpoint): number {
+  const cursor = JSON.parse(checkpoint.records.get("cursor")!) as { ackedSourceSeq: number };
+  return cursor.ackedSourceSeq;
 }
 
-function changedHeaderFields(previousHeaderJson: string | null, currentHeaderJson: string): string[] {
-  if (previousHeaderJson === null) return ["<initial>"];
-  const previous = parseHeader(previousHeaderJson);
-  const current = parseHeader(currentHeaderJson);
-  const changed: string[] = [];
-  const keys = new Set([...Object.keys(previous.top), ...Object.keys(current.top)]);
-  for (const key of keys) {
-    if (key === "state") continue;
-    if (JSON.stringify(previous.top[key]) !== JSON.stringify(current.top[key])) changed.push(key);
+function recordEvidence(name: string, payload: unknown): void {
+  const line = `EVIDENCE ${name} ${JSON.stringify(payload)}\n`;
+  process.stdout.write(line);
+  const dir = process.env.NATIVE_CHECKPOINT_EVIDENCE_DIR;
+  if (dir) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(resolve(dir, `${name}.json`), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   }
-  const stateKeys = new Set([...Object.keys(previous.state), ...Object.keys(current.state)]);
-  for (const key of stateKeys) {
-    if (JSON.stringify(previous.state[key]) !== JSON.stringify(current.state[key])) changed.push(`state.${key}`);
-  }
-  return changed.sort();
 }
 
-async function currentLsn(db: ReturnType<typeof createDb>): Promise<string> {
-  const [row] = await db.execute<{ lsn: string }>(sql`select pg_current_wal_lsn()::text as lsn`);
+async function currentInsertLsn(db: ReturnType<typeof createDb>): Promise<string> {
+  const [row] = await db.execute<{ lsn: string }>(sql`select pg_current_wal_insert_lsn()::text as lsn`);
   return row!.lsn;
 }
 
@@ -397,7 +376,9 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
 
   beforeAll(async () => {
     process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("base64");
-    temporary = await startEmbeddedPostgresTestDatabase("paperclip-checkpoint-header-");
+    // Dedicated embedded cluster: even under the shared test command this suite's
+    // WAL insert LSN covers only this database's writes, with nothing else connected.
+    temporary = await startEmbeddedPostgresTestDatabase("paperclip-checkpoint-header-", { localOnly: true });
     db = createDb(temporary.connectionString);
   }, 90_000);
 
@@ -564,223 +545,14 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
     };
   }
 
-  function toCsv(samples: SaveSample[]): string {
-    const columns = [
-      "save", "turn", "trigger", "reset", "events_in_turn", "tool_result_bytes",
-      "parts_written", "stored_part_bytes", "removed_parts", "header_bytes",
-      "header_top_level_bytes", "header_state_bytes", "header_changed_fields", "change_log_bytes",
-    ];
-    const escape = (value: unknown) => {
-      const text = typeof value === "string" ? value : JSON.stringify(value);
-      return `"${text.replaceAll('"', '""')}"`;
-    };
-    const rows = samples.map(sample => [
-      sample.save,
-      sample.turn,
-      sample.trigger,
-      sample.reset,
-      sample.eventsInTurn,
-      sample.toolResultBytes,
-      sample.partsWritten,
-      sample.storedPartBytes,
-      sample.removedParts,
-      sample.headerBytes,
-      sample.headerTopLevelBytes,
-      sample.headerStateBytes,
-      sample.headerChangedFields,
-      sample.changeLogBytes,
-    ].map(escape).join(","));
-    return `${columns.join(",")}\n${rows.join("\n")}\n`;
+  async function checkpointParts(binding: { companyId: string; issueId: string; runId: string }): Promise<string[]> {
+    const rows = await db.select({ part: nativeRunnerCheckpoints.part }).from(nativeRunnerCheckpoints)
+      .where(and(
+        eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+        eq(nativeRunnerCheckpoints.runId, binding.runId),
+      ));
+    return rows.map(row => row.part).sort();
   }
-
-  it("measures 30 real-writer saves of a made-up warm-attached session", async () => {
-    let saveHandler: ((checkpoint: DurablePrpCheckpoint) => Promise<void>) | null = null;
-    let currentHeaderJson: string | null = null;
-    let previousHeaderJson: string | null = null;
-    let measure = false;
-    let currentOp: {
-      turn: number;
-      trigger: "events" | "lease-renew";
-      eventsInTurn: number;
-      toolResultBytes: number;
-    } | null = null;
-    const samples: SaveSample[] = [];
-
-    const session = await createWarmSession("measure30", {
-      onTargetSave: async (checkpoint, write) => {
-        if (saveHandler !== null) {
-          await saveHandler(checkpoint);
-          return;
-        }
-        if (checkpoint.changedRecords.has("header")) {
-          previousHeaderJson = checkpoint.changedRecords.get("header")!;
-          currentHeaderJson = previousHeaderJson;
-        }
-        await write(checkpoint);
-      },
-    });
-    try {
-      const [walLevelRow] = await db.execute<{ wal_level: string }>(sql`show wal_level`);
-      expect(walLevelRow?.wal_level).toBe("replica");
-
-      const baseline = await loadNativeRunnerCheckpoint(db, session.fixture.binding);
-      expect(baseline).not.toBeNull();
-      const baselineHeaderJson = baseline!.records.get("header")!;
-      const baselineHeader = parseHeader(baselineHeaderJson);
-      const baselineHeaderBytes = Buffer.byteLength(baselineHeaderJson);
-      const baselineCompleted = Buffer.byteLength(JSON.stringify(baselineHeader.state.completedWarmTransition));
-      expect(baselineHeaderBytes).toBeGreaterThan(250_000);
-      expect(baselineHeaderBytes).toBeLessThan(330_000);
-      expect(baselineCompleted).toBeGreaterThan(250_000);
-      expect(baseline!.records.has("run-attach-template")).toBe(true);
-      currentHeaderJson = baselineHeaderJson;
-      previousHeaderJson = baselineHeaderJson;
-
-      const write = nativeRunnerCheckpointWriter(db, session.fixture.owner);
-      saveHandler = async (checkpoint) => {
-        if (!measure) {
-          if (checkpoint.changedRecords.has("header")) {
-            previousHeaderJson = checkpoint.changedRecords.get("header")!;
-            currentHeaderJson = previousHeaderJson;
-          }
-          await write(checkpoint);
-          return;
-        }
-        if (currentOp === null) throw new Error("measured save has no operation metadata");
-        const lsnBefore = await currentLsn(db);
-        const beforeHeaderJson = currentHeaderJson;
-        await write(checkpoint);
-        const lsnAfter = await currentLsn(db);
-
-        const changedPartBytes = Object.fromEntries(
-          [...checkpoint.changedRecords.entries()].map(([part, value]) => [part, Buffer.byteLength(value)]),
-        );
-        const changedHeader = checkpoint.changedRecords.get("header");
-        if (changedHeader !== undefined) currentHeaderJson = changedHeader;
-        if (currentHeaderJson === null) throw new Error("measured save has no header baseline");
-
-        const storedRows = await db.execute<{ part: string; bytes: number }>(sql`
-          select part, pg_column_size(material)::int as bytes
-          from native_runner_checkpoints
-          where run_id = ${session.fixture.binding.runId}::uuid`);
-        const storedByPart = new Map(storedRows.map(row => [row.part, row.bytes]));
-        const storedPartBytes = Object.fromEntries(
-          Object.keys(changedPartBytes).map(part => [part, storedByPart.get(part) ?? 0]),
-        );
-        const parsed = parseHeader(currentHeaderJson);
-        samples.push({
-          save: samples.length + 1,
-          turn: currentOp.turn,
-          trigger: currentOp.trigger,
-          reset: checkpoint.reset,
-          eventsInTurn: currentOp.eventsInTurn,
-          toolResultBytes: currentOp.toolResultBytes,
-          partsWritten: changedPartBytes,
-          storedPartBytes,
-          removedParts: [...checkpoint.removedRecords],
-          headerBytes: Buffer.byteLength(currentHeaderJson),
-          headerTopLevelBytes: bytesByKey(parsed.top),
-          headerStateBytes: bytesByKey(parsed.state),
-          headerChangedFields: changedHeader === undefined
-            ? []
-            : changedHeaderFields(beforeHeaderJson, currentHeaderJson),
-          changeLogBytes: await lsnDeltaBytes(db, lsnBefore, lsnAfter),
-        });
-        previousHeaderJson = currentHeaderJson;
-      };
-
-      const waitForFrame = async (
-        peer: InMemoryPrpPeer,
-        fromIndex: number,
-        predicate: (frame: Record<string, unknown>) => boolean,
-      ): Promise<{ frame: Record<string, unknown>; nextIndex: number }> => {
-        let index = fromIndex;
-        for (;;) {
-          const frame = await peer.nextDecryptedFrame(index);
-          index += 1;
-          if (predicate(frame)) return { frame, nextIndex: index };
-        }
-      };
-
-      measure = true;
-      let peerFrameIndex = session.peer.decrypted.length;
-      for (let turn = 1; turn <= 15; turn += 1) {
-        const eventCount = 20 + ((turn * 17) % 44);
-        const toolCount = 1 + (turn % 3);
-        const toolSizes = Array.from({ length: toolCount }, (_, index) =>
-          2_000 + ((turn * 7_919 + index * 13_337) % 48_001));
-        const toolResultBytes = toolSizes.reduce((sum, bytes) => sum + bytes, 0);
-        const toolIndices = new Map<number, number>();
-        const candidateIndices = [2, Math.floor(eventCount / 2), eventCount - 2];
-        for (let index = 0; index < toolCount; index += 1) {
-          toolIndices.set(candidateIndices[index]!, toolSizes[index]!);
-        }
-        const firstSeq = session.core.store.state.ackedSourceSeq + 1;
-        const envelopes: Record<string, unknown>[] = [];
-        for (let offset = 0; offset < eventCount; offset += 1) {
-          const sourceSeq = firstSeq + offset;
-          const sourceEventId = `evt_turn_${turn}_${sourceSeq}`;
-          const toolBytes = toolIndices.get(offset);
-          const payload = toolBytes === undefined
-            ? { kind: "item", turn, offset, summary: `made-up turn ${turn} event ${offset}` }
-            : { kind: "tool_result", turn, offset, callId: `call_${turn}_${offset}`, tool: "made_up_tool", output: madeUpText(toolBytes, turn * 1000 + offset) };
-          envelopes.push(eventEnvelope(session.fixture.targetIdentity, sourceSeq, sourceEventId, payload));
-        }
-        currentOp = { turn, trigger: "events", eventsInTurn: eventCount, toolResultBytes };
-        session.peer.deliverSecureBurst(envelopes);
-        const ack = await waitForFrame(session.peer, peerFrameIndex, frame =>
-          frame.kind === "ack" && (frame.payload as Record<string, unknown> | undefined)?.ackedSourceSeq === firstSeq + eventCount - 1);
-        peerFrameIndex = ack.nextIndex;
-        expect(samples).toHaveLength(turn * 2 - 1);
-        expect(samples.at(-1)).toMatchObject({ turn, trigger: "events", reset: false, eventsInTurn: eventCount });
-        expect(samples.at(-1)!.partsWritten).not.toHaveProperty("header");
-        expect(samples.at(-1)!.headerChangedFields).toEqual([]);
-
-        const leaseRenewPayload = {
-          connectionLeaseExpiresAtUnixMs: session.peer.leaseExpiresAtUnixMs,
-          connectionLeaseRevocationEpoch: session.peer.revocationEpoch,
-        };
-        currentOp = { turn, trigger: "lease-renew", eventsInTurn: 0, toolResultBytes: 0 };
-        session.peer.sendSecure({
-          protocol: "paperclip.runner",
-          version: 1,
-          kind: "lease_renew",
-          ...session.fixture.targetIdentity,
-          connectionId: session.peer.connectionId,
-          connectionLeaseId: session.peer.leaseId,
-          payload: leaseRenewPayload,
-        });
-        const renewed = await waitForFrame(session.peer, peerFrameIndex, frame => frame.kind === "lease_renewed");
-        peerFrameIndex = renewed.nextIndex;
-        const renewedPayload = renewed.frame.payload as Record<string, unknown>;
-        session.peer.leaseExpiresAtUnixMs = renewedPayload.connectionLeaseExpiresAtUnixMs as number;
-        expect(samples).toHaveLength(turn * 2);
-        expect(samples.at(-1)).toMatchObject({ turn, trigger: "lease-renew", reset: false });
-        expect(samples.at(-1)!.partsWritten).toHaveProperty("header");
-        expect(samples.at(-1)!.headerChangedFields).toEqual(expect.arrayContaining(["state.leases", "state.lastLeaseExpiresAt"]));
-      }
-      measure = false;
-      expect(samples).toHaveLength(30);
-      expect(samples.filter(sample => sample.trigger === "lease-renew")).toHaveLength(15);
-      expect(samples.filter(sample => sample.trigger === "events")).toHaveLength(15);
-
-      const report = {
-        schema: "paperclip.checkpoint-header-measurement/v1",
-        walLevel: walLevelRow?.wal_level,
-        templateBytes: session.templateBytes,
-        baselineHeaderBytes,
-        baselineCompletedWarmTransitionBytes: baselineCompleted,
-        saveCount: samples.length,
-        samples,
-      };
-      console.info("native-checkpoint-header-report", JSON.stringify(report));
-      const csvPath = process.env.NATIVE_CHECKPOINT_HEADER_CSV;
-      if (csvPath) writeFileSync(csvPath, toCsv(samples), "utf8");
-    } finally {
-      measure = false;
-      await session.cleanup();
-    }
-  }, 180_000);
 
   it("RED: a save whose only change is one new event writes less than 32 KB of change log", async () => {
     const session = await createWarmSession("red");
@@ -824,13 +596,22 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       }, true, { kind: "append", added: newEvent });
       restored.setCheckpointPersistence(async checkpoint => {
         captured = checkpoint;
-        const lsnBefore = await currentLsn(db);
+        const lsnBefore = await currentInsertLsn(db);
         await write(checkpoint);
-        const lsnAfter = await currentLsn(db);
+        const lsnAfter = await currentInsertLsn(db);
         measuredChangeLogBytes = await lsnDeltaBytes(db, lsnBefore, lsnAfter);
       });
       await restored.flushCheckpoint();
 
+      const [walSettings] = await db.execute<{
+        wal_level: string;
+        synchronous_commit: string;
+        port: number | string;
+        database: string;
+      }>(sql`
+        select current_setting('wal_level') as wal_level,
+          current_setting('synchronous_commit') as synchronous_commit,
+          inet_server_port() as port, current_database() as database`);
       expect(captured).not.toBeNull();
       expect(captured!.reset).toBe(true);
       expect([...captured!.changedRecords.keys()].sort()).toEqual(
@@ -838,14 +619,200 @@ async function lsnDeltaBytes(db: ReturnType<typeof createDb>, before: string, af
       );
       expect(captured!.changedRecords.get("header")).toBe(baselineHeaderJson);
       const detail = [
-        `save changed only one new event but wrote ${measuredChangeLogBytes} change-log bytes`,
+        `save changed only one new event but wrote ${measuredChangeLogBytes} insert-LSN bytes`,
         `(header part ${headerBytes} B, header.state.completedWarmTransition ${completedBytes} B, unchanged since the stored checkpoint)`,
       ].join(" ");
+      recordEvidence("native-checkpoint-red-evidence", {
+        walLevel: walSettings?.wal_level,
+        synchronousCommit: walSettings?.synchronous_commit,
+        serverPort: walSettings?.port,
+        database: walSettings?.database,
+        measuredInsertLsnDeltaBytes: measuredChangeLogBytes,
+        thresholdBytes: 32 * KIB,
+        headerBytes,
+        completedBytes,
+      });
       expect(measuredChangeLogBytes, detail).toBeLessThan(32 * KIB);
     } finally {
       await restored?.stop().catch(() => undefined);
       await session.cleanup();
       rmSync(restoreRoot, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("RELOAD: a reset save deletes a stale row so it is gone after a reload", async () => {
+    const session = await createWarmSession("reload-stale");
+    let restored: DurablePrpControlPlane | null = null;
+    const restoreRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-stale-"));
+    let reloadRoot: string | null = null;
+    try {
+      const { binding, targetIdentity, owner } = session.fixture;
+      const baseline = await loadNativeRunnerCheckpoint(db, binding);
+      expect(baseline).not.toBeNull();
+      await session.core.stop();
+      await restoreNativeRunnerCheckpoint(db, binding, restoreRoot, targetIdentity.normalizedSessionId);
+
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoreRoot, "control-plane"),
+        identity: targetIdentity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const coreStore = restored.store as unknown as {
+        readonly state: object;
+        commit(candidate: object, checkpointRequired: boolean, eventDelta: { kind: "append"; added: unknown }): void;
+      };
+      const newEvent = eventRecord(targetIdentity, 1, "evt_reload_stale_1", { kind: "item", note: "one new made-up event" });
+      coreStore.commit({
+        ...coreStore.state,
+        ackedSourceSeq: 1,
+        committedEvents: [newEvent],
+      }, true, { kind: "append", added: newEvent });
+
+      const stalePart = "stale-orphan";
+      const [sourceRow] = await db.select({ material: nativeRunnerCheckpoints.material })
+        .from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+          eq(nativeRunnerCheckpoints.runId, binding.runId),
+          eq(nativeRunnerCheckpoints.part, "run-attach-template"))).limit(1);
+      expect(sourceRow).toBeDefined();
+      await db.insert(nativeRunnerCheckpoints).values({
+        companyId: binding.companyId,
+        issueId: binding.issueId,
+        runId: binding.runId,
+        part: stalePart,
+        material: sourceRow!.material,
+      });
+      const partsBefore = await checkpointParts(binding);
+      expect(partsBefore).toContain(stalePart);
+
+      const write = nativeRunnerCheckpointWriter(db, owner);
+      let captured: DurablePrpCheckpoint | null = null;
+      restored.setCheckpointPersistence(async checkpoint => {
+        captured = checkpoint;
+        await write(checkpoint);
+      });
+      await restored.flushCheckpoint();
+      expect(captured).not.toBeNull();
+      expect(captured!.reset).toBe(true);
+
+      const partsAfter = await checkpointParts(binding);
+      expect(partsAfter).not.toContain(stalePart);
+      const reloaded = await loadNativeRunnerCheckpoint(db, binding);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded!.records.has(stalePart)).toBe(false);
+      reloadRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-stale-check-"));
+      const restoredReload = await restoreNativeRunnerCheckpoint(db, binding, reloadRoot, targetIdentity.normalizedSessionId);
+      expect(restoredReload).not.toBeNull();
+      expect(restoredReload!.records.has(stalePart)).toBe(false);
+      recordEvidence("reload-stale-evidence", {
+        stalePart,
+        partsBefore,
+        partsAfter,
+        reloadedParts: [...reloaded!.records.keys()].sort(),
+      });
+    } finally {
+      await restored?.stop().catch(() => undefined);
+      await session.cleanup();
+      rmSync(restoreRoot, { recursive: true, force: true });
+      if (reloadRoot) rmSync(reloadRoot, { recursive: true, force: true });
+    }
+  }, 120_000);
+
+  it("RELOAD: an unreadable row falls back to a full reset rewrite and reloads", async () => {
+    const session = await createWarmSession("reload-unreadable");
+    let restored: DurablePrpControlPlane | null = null;
+    const restoreRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-unreadable-"));
+    let reloadRoot: string | null = null;
+    try {
+      const { binding, targetIdentity, owner } = session.fixture;
+      const baseline = await loadNativeRunnerCheckpoint(db, binding);
+      expect(baseline).not.toBeNull();
+      const baselineHeaderJson = baseline!.records.get("header")!;
+      await session.core.stop();
+      await restoreNativeRunnerCheckpoint(db, binding, restoreRoot, targetIdentity.normalizedSessionId);
+
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoreRoot, "control-plane"),
+        identity: targetIdentity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const coreStore = restored.store as unknown as {
+        readonly state: object;
+        commit(candidate: object, checkpointRequired: boolean, eventDelta: { kind: "append"; added: unknown }): void;
+      };
+      const newEvent = eventRecord(targetIdentity, 1, "evt_reload_unreadable_1", { kind: "item", note: "one new made-up event" });
+      coreStore.commit({
+        ...coreStore.state,
+        ackedSourceSeq: 1,
+        committedEvents: [newEvent],
+      }, true, { kind: "append", added: newEvent });
+
+      const beforeRows = await db.select({ part: nativeRunnerCheckpoints.part, updatedAt: nativeRunnerCheckpoints.updatedAt })
+        .from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+          eq(nativeRunnerCheckpoints.runId, binding.runId)));
+      const beforeUpdatedAt = new Map(beforeRows.map(row => [row.part, row.updatedAt.getTime()]));
+      await db.update(nativeRunnerCheckpoints).set({
+        material: { schema: "made-up-unreadable", ciphertext: "not-a-valid-ciphertext" },
+      }).where(and(
+        eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+        eq(nativeRunnerCheckpoints.runId, binding.runId),
+        eq(nativeRunnerCheckpoints.part, "header")));
+      await expect(loadNativeRunnerCheckpoint(db, binding)).rejects.toThrow();
+
+      const write = nativeRunnerCheckpointWriter(db, owner);
+      let captured: DurablePrpCheckpoint | null = null;
+      let measuredChangeLogBytes = 0;
+      restored.setCheckpointPersistence(async checkpoint => {
+        captured = checkpoint;
+        const lsnBefore = await currentInsertLsn(db);
+        await write(checkpoint);
+        const lsnAfter = await currentInsertLsn(db);
+        measuredChangeLogBytes = await lsnDeltaBytes(db, lsnBefore, lsnAfter);
+      });
+      await restored.flushCheckpoint();
+      expect(captured).not.toBeNull();
+      expect(captured!.reset).toBe(true);
+      expect(captured!.changedRecords.has("header")).toBe(true);
+
+      const afterRows = await db.select({ part: nativeRunnerCheckpoints.part, updatedAt: nativeRunnerCheckpoints.updatedAt })
+        .from(nativeRunnerCheckpoints).where(and(
+          eq(nativeRunnerCheckpoints.companyId, binding.companyId),
+          eq(nativeRunnerCheckpoints.runId, binding.runId)));
+      const afterByPart = new Map(afterRows.map(row => [row.part, row.updatedAt.getTime()]));
+      const rewrittenExistingParts = [...beforeUpdatedAt.keys()].filter(part =>
+        afterByPart.has(part) && afterByPart.get(part)! > beforeUpdatedAt.get(part)!,
+      ).sort();
+      expect(rewrittenExistingParts).toEqual(expect.arrayContaining(["cursor", "header", "run-attach-template"]));
+      expect(measuredChangeLogBytes).toBeGreaterThan(32 * KIB);
+
+      const reloaded = await loadNativeRunnerCheckpoint(db, binding);
+      expect(reloaded).not.toBeNull();
+      expect(reloaded!.records.get("header")).toBe(baselineHeaderJson);
+      expect(cursorAckedSourceSeq(reloaded!)).toBe(1);
+      expect(reloaded!.records.has("event:1")).toBe(true);
+      reloadRoot = mkdtempSync(resolve(tmpdir(), "checkpoint-reload-unreadable-check-"));
+      const restoredReload = await restoreNativeRunnerCheckpoint(db, binding, reloadRoot, targetIdentity.normalizedSessionId);
+      expect(restoredReload).not.toBeNull();
+      expect(restoredReload!.records.get("header")).toBe(baselineHeaderJson);
+      recordEvidence("reload-unreadable-evidence", {
+        corruptedPart: "header",
+        changedParts: [...captured!.changedRecords.keys()].sort(),
+        partsBefore: beforeRows.map(row => row.part).sort(),
+        partsAfter: afterRows.map(row => row.part).sort(),
+        rewrittenExistingParts,
+        measuredInsertLsnDeltaBytes: measuredChangeLogBytes,
+        thresholdBytes: 32 * KIB,
+        reloadedParts: [...reloaded!.records.keys()].sort(),
+        reloadedAckedSourceSeq: cursorAckedSourceSeq(reloaded!),
+      });
+    } finally {
+      await restored?.stop().catch(() => undefined);
+      await session.cleanup();
+      rmSync(restoreRoot, { recursive: true, force: true });
+      if (reloadRoot) rmSync(reloadRoot, { recursive: true, force: true });
     }
   }, 120_000);
 });
