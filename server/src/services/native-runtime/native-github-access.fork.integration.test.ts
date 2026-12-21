@@ -18,7 +18,9 @@ describe("warm managed GitHub file bridge (fork)", () => {
     vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_POLL_INTERVAL_MS", "50");
     vi.stubEnv("PAPERCLIP_SANDBOX_BRIDGE_IDLE_MAX_MS", "50");
     const directory = await mkdtemp(join(tmpdir(), "paperclip-fork-github-bridge-"));
-    const callTimes: number[] = [];
+    let calls = 0;
+    let lastCompleted = 0;
+    let lastScan = 0;
     const runner = {
       execute: async (command: {
         command: string;
@@ -27,7 +29,7 @@ describe("warm managed GitHub file bridge (fork)", () => {
         env?: Record<string, string>;
         stdin?: string;
       }) => {
-        callTimes.push(Date.now());
+        const number = ++calls;
         const startedAt = new Date().toISOString();
         const child = promisify(execFile)(command.command, command.args ?? [], {
           cwd: command.cwd ?? directory,
@@ -38,6 +40,8 @@ describe("warm managed GitHub file bridge (fork)", () => {
         child.child.stdin?.on("error", () => undefined);
         child.child.stdin?.end(command.stdin ?? "");
         const result = await child;
+        lastCompleted = Math.max(lastCompleted, number);
+        if (command.args?.[1]?.includes("/requests'/*.json")) lastScan = number;
         return { ...result, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
       },
     };
@@ -62,23 +66,21 @@ describe("warm managed GitHub file bridge (fork)", () => {
         target,
         cwd: directory,
         env: { PATH: process.env.PATH },
-        resolveCredentials: async () => ({ status: "available", env: { GH_TOKEN: "fixture-token" } }),
+        resolveCredentials: async () => ({ status: "unavailable" }),
       });
-      expect(broker).not.toBeNull();
-      const release = broker!.activate({ ...scope, runId: randomUUID() });
-      // Let the bridge worker perform at least one active scan through the fake Boat.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      expect(callTimes.length).toBeGreaterThan(0);
+      expect(broker.ready).toBe(true);
+      const beforeRun = calls;
+      const release = broker.activate({ ...scope, runId: randomUUID() });
+      await vi.waitFor(() => expect(lastScan).toBeGreaterThan(beforeRun), { timeout: 5_000 });
 
-      // The last run deactivates while the warm session (and its bridge) stays alive.
+      // Wait for the release command to complete (on an unpatched worker the
+      // next command is another poll). Do not count a scan already in flight.
+      const beforeRelease = calls;
       release();
-      // Give any scan that was already in flight at release a moment to settle.
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      const deactivatedAt = Date.now();
-
-      await new Promise((resolve) => setTimeout(resolve, 10_000));
-      const callsWhileInactive = callTimes.filter((at) => at >= deactivatedAt);
-      expect(callsWhileInactive.length, "Boat calls made by the warm file bridge after the last run deactivated").toBe(0);
+      await vi.waitFor(() => expect(lastCompleted).toBeGreaterThan(beforeRelease), { timeout: 5_000 });
+      const pausedAt = calls;
+      await new Promise((resolve) => setTimeout(resolve, 10_000)); // test-budget:allow-sleep: ten-second traffic measurement.
+      expect(calls - pausedAt, "Boat calls made by the warm file bridge after the last run deactivated").toBe(0);
     } finally {
       await broker?.stop();
       vi.unstubAllEnvs();
