@@ -7,19 +7,48 @@ import { agentWakeupRequests, completionContracts, heartbeatRuns, issues, native
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { heartbeatService } from "../../services/heartbeat.js";
+import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
 import { finalizeNativeRun } from "../../services/native-runtime/native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "../../services/native-runtime/paperclip-control-plane-port.js";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
 
+/** Supply only the pre-provider gate result; let the retry writer create
+ * the linked system receipt and the real dispatch adapter promote it. */
+export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: string, reason: string) {
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
+  const now = new Date();
+  const directory = reason === "agent_directory_busy";
+  const kind = directory ? "agent_directory_wait" : reason === "workspace_busy" ? "workspace_wait" : "ai_connection_wait";
+  const marker = directory ? "preparationWaitDeferredWhileAssignee" : reason === "workspace_busy"
+    ? "workspaceBusyDeferredWhileAssignee" : "aiConnectionBusyDeferredWhileAssignee";
+  await db.update(issues).set({ executionRunId: run!.id }).where(eq(issues.id, issueId));
+  await db.update(heartbeatRuns).set({ status: "cancelled", startedAt: now, finishedAt: now, errorCode: reason,
+    contextSnapshot: { ...run!.contextSnapshot, [marker]: true },
+    resultJson: { executionRecovery: { kind, providerWorkStarted: false }, cancellation: { source: "control_plane", expected: true,
+      initiator: { type: "system" }, reason: "Waiting for a resource", recordedAt: now.toISOString() } },
+  }).where(eq(heartbeatRuns.id, run!.id));
+  await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: now }).where(eq(agentWakeupRequests.id, run!.wakeupRequestId!));
+  const retry = await heartbeatService(db).scheduleBoundedRetry(run!.id, { now, retryReason: reason,
+    wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
+  expect(retry.outcome).toBe("scheduled");
+  if (retry.outcome !== "scheduled") throw new Error("Expected scheduled resource retry");
+  expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: retry.run.id,
+    now: retry.run.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
+  return retry.run;
+}
+
 /** Start from a real outbox delivery with process admission closed. Supply
  * the recipient's runtime binding, not a manufactured stop marker or intent. */
-export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueId: string, path: string) {
+export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueId: string, path: string, wait?: string) {
   const read = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
   const before = await read();
   expect(before.status).toBe("blocked");
   expect(before.unblockDescriptor).toBeTruthy();
   await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId });
-  const turns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.issueId, issueId)));
+  if (wait) await scheduleNoticeRetry(db, companyId, issueId, wait);
+  const turns = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.status, "queued")));
   expect(turns).toMatchObject([{ status: "queued", contextSnapshot: { stopRelay: true } }]);
   const { id: runId, agentId, wakeupRequestId } = turns[0]!;
   await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, runId));

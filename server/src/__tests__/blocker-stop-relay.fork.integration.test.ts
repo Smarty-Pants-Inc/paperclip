@@ -16,7 +16,8 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
-import { acknowledgeBlockedNotice } from "./helpers/stop-relay.fork.js";
+import { acknowledgeBlockedNotice, scheduleNoticeRetry } from "./helpers/stop-relay.fork.js";
+import { issueTreeControlService } from "../services/issue-tree-control.js";
 
 const HOUR = 60 * 60_000;
 const opaqueKey = /^dependency-stop:[0-9a-f]{64}$/;
@@ -381,13 +382,130 @@ describe("blocker stop relay for dependents", () => {
       .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
   });
 
-  it.each(["checkout", "response_wake"])("preserves the board's replacement instruction through %s", async path => {
+  it.each(["workspace_busy", "agent_directory_busy", "ai_connection_busy", "successive waits", "ready todo", "person", "wrong source"])("checks the stop's receipt chain: %s", async path => {
+    const f = await seed();
+    const db = ctx.db;
+    const app = routeApp(db, f.actor, issueRoutes);
+    await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    const unblockDescriptor = { owner: "board", action: "Wait for signature" };
+    await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [], unblockDescriptor }).expect(200);
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + HOUR),
+      ...(path === "ready todo" && { status: "todo", unblockDescriptor: null }) }).where(eq(issues.id, f.cId));
+    await heartbeatService(db).dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    const before = await f.issue(f.cId);
+    if (path !== "ready todo") {
+      const retry = await scheduleNoticeRetry(db, f.companyId, f.cId, path.endsWith("_busy") ? path : "workspace_busy");
+      if (path === "successive waits") await scheduleNoticeRetry(db, f.companyId, f.cId, "agent_directory_busy");
+      if (path === "person") await db.update(agentWakeupRequests).set({ requestedByActorType: "user",
+        requestedByActorId: f.userId, reason: "task_retry" }).where(eq(agentWakeupRequests.id, retry.wakeupRequestId!));
+      if (path === "wrong source") await db.update(agentWakeupRequests).set({ requestedByActorId: "independent" })
+        .where(eq(agentWakeupRequests.runId, retry.retryOfRunId!));
+    }
+    await drain(f, f.cAgentId);
+    const [comment] = await f.comments(f.cId);
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs.filter(r => r.status === "succeeded").map(r => r.contextSnapshot?.wakeCommentId)).toEqual([comment!.id]);
+    expect(await f.issue(f.cId)).toMatchObject(["ready todo", "person", "wrong source"].includes(path)
+      ? { status: "in_progress" } : { status: "blocked", unblockDescriptor, blockedTransitionAt: before!.blockedTransitionAt });
+  });
+
+  it.each(["checkout", "response_wake", "retry checkout", "retry response_wake"])("preserves the board's replacement instruction through %s", async path => {
     const f = await seed();
     const app = routeApp(ctx.db, f.actor, issueRoutes);
     await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
     await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [],
       unblockDescriptor: { owner: "board", action: "Wait for signature" } }).expect(200);
-    await acknowledgeBlockedNotice(ctx.db, f.companyId, f.cId, path);
+    await acknowledgeBlockedNotice(ctx.db, f.companyId, f.cId, path.replace("retry ", ""), path.startsWith("retry ") ? "workspace_busy" : undefined);
+  });
+
+  it("keeps the parent-only second refusal private even if a dependency is added before the cap", async () => {
+    const f = await seed({ parent: true, withRefusalRun: true });
+    await ctx.db.update(issues).set({ visibility: "private", privacyRootIssueId: f.wId }).where(eq(issues.id, f.wId));
+    await ctx.db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + HOUR) }).where(eq(issues.id, f.parentId!));
+    await f.priorAttempts(1, 20 * 60_000);
+    await f.check();
+    await drain(f, f.parentAgentId);
+    await ctx.db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.wId, relatedIssueId: f.parentId!, type: "blocks" });
+    await f.priorAttempts(CONTINUATION_CAP - 2, 30 * 60_000);
+    await f.check(new Date(Date.now() + 6 * 60_000));
+    await drain(f, f.parentAgentId);
+    const comments = await f.comments(f.parentId!);
+    const turns = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId!));
+    expect(comments).toHaveLength(2);
+    expect(turns.map(r => r.contextSnapshot?.wakeCommentId).sort()).toEqual(comments.map(c => c.id).sort());
+    const visible = JSON.stringify([comments, await f.wakes(f.parentAgentId), turns,
+      await ctx.db.select().from(activityLog).where(eq(activityLog.entityId, f.parentId!))]);
+    for (const field of [f.wIdentifier, f.wId, f.wAgentId, raw, "childStatus", "band "]) expect(visible.includes(field), field).toBe(false);
+  });
+
+  it.each(["unassigned", "denied"])("creates the first generic cap notice when a waiter becomes eligible: %s", async path => {
+    const f = await seed({ withRefusalRun: true, dependents: [{ assigned: path !== "unassigned" }] });
+    const membership = and(eq(companyMemberships.companyId, f.companyId), eq(companyMemberships.principalId, f.userId));
+    if (path === "denied") await ctx.db.update(companyMemberships).set({ status: "suspended" }).where(membership);
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    expect(await f.wakes(f.cAgentId)).toEqual([]);
+    await ctx.db.update(issues).set({ assigneeAgentId: f.cAgentId }).where(eq(issues.id, f.cId));
+    await ctx.db.update(companyMemberships).set({ status: "active" }).where(membership);
+    const sweep = () => wakeWaitersOfStalledIssues(ctx.db, heartbeatService(ctx.db).wakeup, { companyId: f.companyId });
+    await Promise.all([sweep(), sweep()]);
+    await drain(f, f.cAgentId);
+    const comments = await f.comments(f.cId);
+    const turns = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(comments).toMatchObject([{ body: lockedNotice, clientRequestId: expect.stringMatching(opaqueKey) }]);
+    expect(turns.map(r => r.contextSnapshot?.wakeCommentId)).toEqual([comments[0]!.id]);
+    const visible = JSON.stringify([turns, await f.wakes(f.cAgentId), await ctx.db.select().from(activityLog).where(eq(activityLog.entityId, f.cId))]);
+    for (const field of [f.wId, f.wAgentId, f.wIdentifier, raw]) expect(visible).not.toContain(field);
+  });
+
+  it("parks a paused subtree's cap notice until release without creating more skipped receipts", async () => {
+    const f = await seed({ withRefusalRun: true });
+    const trees = issueTreeControlService(ctx.db);
+    const actor = { actorType: "user" as const, actorId: f.userId, userId: f.userId };
+    const { hold } = await trees.createHold(f.companyId, f.cId, { mode: "pause", reason: "Wait", actor });
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    const sweep = () => wakeWaitersOfStalledIssues(ctx.db, heartbeatService(ctx.db).wakeup, { companyId: f.companyId });
+    await drain(f, f.cAgentId);
+    const attempts = (await f.wakes(f.cAgentId)).length;
+    for (let index = 0; index < 3; index++) {
+      await ctx.db.update(agentWakeupRequests).set({ requestedAt: new Date(Date.now() - HOUR) }).where(eq(agentWakeupRequests.agentId, f.cAgentId));
+      await sweep();
+      await drain(f, f.cAgentId);
+    }
+    expect((await f.wakes(f.cAgentId)).length).toBe(attempts);
+    await trees.releaseHold(f.companyId, f.cId, hold.id, { actor });
+    await sweep();
+    await drain(f, f.cAgentId);
+    const [comment] = await f.comments(f.cId);
+    expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId)))
+      .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
+  });
+
+  it.each(["timed_out", "failed"])("bounds and reports %s cap deliveries once", async status => {
+    const f = await seed({ withRefusalRun: true });
+    const db = ctx.db, worker = heartbeatService(db);
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    const sweep = () => wakeWaitersOfStalledIssues(db, worker.wakeup, { companyId: f.companyId });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+      const past = new Date(Date.now() - HOUR);
+      const [turn] = await db.update(heartbeatRuns).set({ status, startedAt: past, finishedAt: past }).where(and(
+        eq(heartbeatRuns.issueId, f.cId), eq(heartbeatRuns.status, "queued"))).returning();
+      expect(turn?.contextSnapshot?.stopRelay).toBe(true);
+      await db.update(agentWakeupRequests).set({ status, finishedAt: past }).where(eq(agentWakeupRequests.id, turn!.wakeupRequestId!));
+      await db.update(agentWakeupRequests).set({ requestedAt: past }).where(eq(agentWakeupRequests.agentId, f.cAgentId));
+      await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.cId));
+      await Promise.all([sweep(), sweep()]);
+    }
+    await sweep();
+    await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId))).toHaveLength(3);
+    const reports = await db.select().from(activityLog).where(and(eq(activityLog.entityId, f.cId),
+      eq(activityLog.action, "issue.stop_notice_delivery_exhausted")));
+    expect(reports).toHaveLength(1);
+    expect(JSON.stringify(reports)).not.toContain(f.wId);
   });
 
   it.each(["failed setup", "skipped"])("retries only the generic cap comment after %s", async failure => {
