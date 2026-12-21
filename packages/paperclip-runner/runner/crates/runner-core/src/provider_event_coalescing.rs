@@ -26,7 +26,7 @@ impl CodexProviderState {
             .delta_stream
             .until
             .is_some_and(|until| Instant::now() < until);
-        self.pending_events.len() - usize::from(held)
+        self.pending_events.len().saturating_sub(usize::from(held))
     }
 
     /// Map a merged provider frame to the existing executor id for tracing.

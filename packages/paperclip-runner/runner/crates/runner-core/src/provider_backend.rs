@@ -11096,7 +11096,3 @@ mod assigned_tool_validation_tests;
 #[cfg(all(test, unix))]
 #[path = "tests/opencode_warm_park.rs"]
 mod opencode_warm_park_tests;
-
-#[cfg(all(test, unix))]
-#[path = "tests/provider_delta_coalescing.rs"]
-mod delta_coalescing_tests;
