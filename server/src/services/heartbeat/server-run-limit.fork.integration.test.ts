@@ -1,5 +1,5 @@
 import type { Db } from "@paperclipai/db";
-import { agents, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, heartbeatRuns, issues } from "@paperclipai/db";
 import type { PatchInstanceGeneralSettings } from "@paperclipai/shared";
 import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -45,6 +45,22 @@ describe.skipIf(!support.supported)("one runtime setting for the server-wide run
 
   it("applies a runtime change to controller admission and board projection without restart, and lowering only stops new starts", async () => {
     const [company] = await db.insert(companies).values({ name: "Runtime limit", issuePrefix: "RL" }).returning();
+    const ownerId = "runtime-limit-owner";
+    await db.insert(authUsers).values({
+      id: ownerId,
+      name: "Owner",
+      email: "runtime-limit-owner@paperclip.test",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    }).onConflictDoNothing();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: ownerId,
+      status: "active",
+      membershipRole: "operator",
+    });
+    await db.update(companies).set({ defaultResponsibleUserId: ownerId }).where(eq(companies.id, company!.id));
     const makeAgent = async (name: string) => (await db.insert(agents).values({
       companyId: company!.id,
       name,

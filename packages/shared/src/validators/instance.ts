@@ -31,6 +31,9 @@ export const instanceGeneralSettingsSchema = z.object({
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
+  // Fork: stored server-wide running-runs limit. Null falls back to the
+  // PAPERCLIP_SERVER_MAX_RUNNING_RUNS environment value (or unlimited).
+  serverMaxRunningRuns: z.number().int().positive().nullable().default(null),
 }).strict();
 
 export const patchInstanceGeneralSettingsSchema = z

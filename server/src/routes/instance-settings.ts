@@ -231,6 +231,9 @@ export function instanceSettingsRoutes(
         () => svc.getGeneral(),
         (field) => hidden.has(`instance.general.${field}`),
       );
+      // Fork: log the server-wide running-runs limit change with the actor and old/new value.
+      const serverLimitTouched = Object.prototype.hasOwnProperty.call(req.body, "serverMaxRunningRuns");
+      const previousGeneral = serverLimitTouched ? await svc.getGeneral() : null;
       const updated = await svc.updateGeneral(req.body);
       const actor = getActorInfo(req);
       const companyIds = await svc.listCompanyIds();
@@ -249,6 +252,11 @@ export function instanceSettingsRoutes(
             details: {
               general: updated.general,
               changedKeys: Object.keys(req.body).sort(),
+              ...(serverLimitTouched ? {
+                setting: "serverMaxRunningRuns",
+                oldValue: previousGeneral?.serverMaxRunningRuns ?? null,
+                newValue: updated.general.serverMaxRunningRuns ?? null,
+              } : {}),
             },
           }),
         ),

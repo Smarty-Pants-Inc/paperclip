@@ -37,6 +37,12 @@ export interface InstanceGeneralSettings {
    * Kubernetes sandbox provider and denies local/ssh execution.
    */
   executionMode?: InstanceExecutionMode;
+  /**
+   * Fork: server-wide limit on running runs, shared by every server role.
+   * Null uses the `PAPERCLIP_SERVER_MAX_RUNNING_RUNS` environment value as the
+   * default (unset means unlimited).
+   */
+  serverMaxRunningRuns: number | null;
 }
 
 export interface InstanceExperimentalSettings {

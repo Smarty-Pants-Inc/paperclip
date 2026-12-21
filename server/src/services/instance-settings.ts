@@ -237,12 +237,14 @@ function normalizeGeneralSettings(raw: unknown): InstanceGeneralSettings {
       backupRetention: parsed.data.backupRetention ?? DEFAULT_BACKUP_RETENTION,
       // Absent => unrestricted; only carry through an explicit policy.
       ...(parsed.data.executionMode ? { executionMode: parsed.data.executionMode } : {}),
+      serverMaxRunningRuns: parsed.data.serverMaxRunningRuns ?? null,
     };
   }
   return {
     censorUsernameInLogs: false,
     feedbackDataSharingPreference: DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
     backupRetention: DEFAULT_BACKUP_RETENTION,
+    serverMaxRunningRuns: null,
   };
 }
 
@@ -695,6 +697,8 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         normalizeGeneralSettings({ ...storedGeneral, ...patch }),
         operatorDefaults,
       );
+      // Fork: a changed server-wide running-runs limit invalidates the settings cache and wakes dispatch.
+      const serverLimitChanged = nextGeneral.serverMaxRunningRuns !== storedGeneral.serverMaxRunningRuns;
       const now = new Date();
       const [updated] = await runner
         .update(instanceSettings)
@@ -705,6 +709,14 @@ export function instanceSettingsService(db: Pick<Db, "select" | "insert" | "upda
         .where(eq(instanceSettings.id, current.id))
         .returning();
       await announceInstanceSettingsChange(runner);
+      // A changed server-wide running-runs limit may free or fill slots, so let
+      // controllers re-check queued runs without waiting for another wake.
+      if (serverLimitChanged) {
+        publishDatabaseWorkSettled(runner, DELIVERY_QUEUES.queuedRunDispatch);
+        if (!is(runner, PgTransaction)) {
+          await publishDatabaseWorkHint(runner, DELIVERY_QUEUES.queuedRunDispatch).catch(() => undefined);
+        }
+      }
       // Feedback held while sharing was not allowed resumes once it is, without a new vote. Compared as the effective
       // values the feedback export reads (operator defaults applied), so a change back to the default wakes it too.
       if (toGeneralView(nextGeneral).feedbackDataSharingPreference === "allowed"
