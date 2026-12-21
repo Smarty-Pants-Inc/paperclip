@@ -10,7 +10,13 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { heartbeatService } from "../heartbeat.js";
-import { issueService } from "../issues.js";
+import express from "express";
+import request from "supertest";
+import { errorHandler } from "../../middleware/index.js";
+import { agentRoutes } from "../../routes/agents.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
@@ -182,22 +188,33 @@ child.on('exit', code => process.exit(code ?? 0));
       const successorsOfTimeout = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.retryOfRunId, next.id)));
       if (fault !== "no answer" && fault !== "repeat") {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, done) => {
+          req.actor = { type: "board", source: "local_implicit", userId: owner, companyIds: [companyId] };
+          done();
+        });
+        app.use("/api", agentRoutes(db));
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(root))));
+        app.use(errorHandler);
         let edited = false;
         const change = async () => {
           if (edited) return;
           edited = true;
           if (fault.startsWith("reset")) {
-            const reset = await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId });
-            expect(reset?.clearedTaskSessions).toBe(1);
+            const response = await request(app).post(`/api/agents/${agentId}/runtime-state/reset-session`).send({ taskKey: issueId });
+            expect(response.status, response.body.error).toBe(200);
+            expect(response.body.clearedTaskSessions).toBe(1);
           } else if (fault === "provider" || fault === "direct adapter") {
-            await db.update(agents).set(fault === "provider"
+            const response = await request(app).patch(`/api/agents/${agentId}`).send(fault === "provider"
               ? { adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } }
               : { adapterType: "process", adapterConfig: { command: process.execPath, cwd: root,
-                  args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'direct\\n')`] } })
-              .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+                  args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'direct\\n')`] } });
+            expect(response.status, response.body.error).toBe(200);
           } else {
-            await issueService(db).update(issueId, { actorUserId: owner, status: fault === "backlog" ? "backlog" : "blocked",
+            const response = await request(app).patch(`/api/issues/${issueId}`).send({ status: fault === "backlog" ? "backlog" : "blocked",
               ...(fault === "backlog" ? {} : { unblockDescriptor: { owner: { userId: owner }, action: "Wait for a decision." } }) });
+            expect(response.status, response.body.error).toBe(200);
           }
         };
         if (fault === "blocked before checkout") beforeCheckout = change;
