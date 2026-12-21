@@ -205,16 +205,15 @@ async function runsCarryingComment(
   });
 }
 
-async function advanceUntil(
-  server: Awaited<ReturnType<typeof startMaintenanceServer>>,
-  seconds: number,
-  done: () => Promise<boolean>,
-) {
-  for (let elapsed = 0; elapsed < seconds; elapsed += 1) {
-    await server.advance(1_000);
-    if (await done()) return true;
-  }
-  return done();
+async function reachDeadline(server: Awaited<ReturnType<typeof startMaintenanceServer>>, due: number) {
+  let remaining = due - (await server.snapshot()).now;
+  while (remaining > 0) remaining = due - (await server.advance(Math.min(remaining, 10_000))).now;
+}
+
+function cooldownEnd(wake: Awaited<ReturnType<typeof waitForWake>>) {
+  const deadline = Date.parse((wake.payload!.heartbeatSkip as { nextAllowedAt: string }).nextAllowedAt);
+  expect(Number.isFinite(deadline)).toBe(true);
+  return deadline;
 }
 
 describeDatabase("issue comment rewake cooldown delivery", () => {
@@ -238,24 +237,11 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
       const comment = await postAgentComment(server, token, commenterRunId, task.id);
       expect(comment.id).toBeTruthy();
       const wake = await waitForWake(fixture, assignee.id, comment.id);
-      expect(wake).not.toBeNull();
-      const nextAllowedAt = Date.parse(String((wake!.payload as Record<string, unknown> | null)?.heartbeatSkip
-        ? ((wake!.payload as Record<string, unknown>).heartbeatSkip as Record<string, unknown>).nextAllowedAt
-        : ""));
-      expect(Number.isFinite(nextAllowedAt)).toBe(true);
-
-      // Nothing before the cooldown ends; the cooldown itself is unchanged.
-      const snapshot = await server.snapshot();
-      const beforeDueSeconds = Math.max(0, Math.floor((nextAllowedAt - snapshot.now - 2_000) / 1_000));
-      if (beforeDueSeconds > 0) {
-        await advanceUntil(server, beforeDueSeconds, async () =>
-          (await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).length > 0);
-      }
+      const nextAllowedAt = cooldownEnd(wake);
+      await reachDeadline(server, nextAllowedAt - 2_000);
       expect(await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).toHaveLength(0);
 
-      const delivered = await advanceUntil(server, 120, async () =>
-        (await runsCarryingComment(fixture, company.id, assignee.id, [comment.id])).length > 0);
-      expect(delivered).toBe(true);
+      await reachDeadline(server, nextAllowedAt);
       await server.realtime();
       await vi.waitFor(async () => {
         const runs = await runsCarryingComment(fixture, company.id, assignee.id, [comment.id]);
@@ -285,13 +271,8 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
       const second = await postAgentComment(server, token, commenterRunId, task.id, "Second comment while cooled.");
       const firstWake = await waitForWake(fixture, assignee.id, first.id);
       const secondWake = await waitForWake(fixture, assignee.id, second.id);
-      expect(firstWake).not.toBeNull();
-      expect(secondWake).not.toBeNull();
-
-      await server.freeze();
-      const delivered = await advanceUntil(server, 180, async () =>
-        (await runsCarryingComment(fixture, company.id, assignee.id, [first.id, second.id])).length > 0);
-      expect(delivered).toBe(true);
+      expect(cooldownEnd(firstWake)).toBe(cooldownEnd(secondWake));
+      await reachDeadline(server, cooldownEnd(firstWake));
       await server.realtime();
       await vi.waitFor(async () => {
         const runs = await runsCarryingComment(fixture, company.id, assignee.id, [first.id, second.id]);
@@ -364,7 +345,7 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
       expect(empty).toMatchObject({ reason: "issue_rewake_throttled", status: "skipped", runId: null });
       const held = await postAgentComment(server, token, commenterRunId, task.id);
       const receipt = await waitForWake(fixture, assignee.id, held.id);
-      const due = Date.parse((receipt.payload!.heartbeatSkip as { nextAllowedAt: string }).nextAllowedAt);
+      const due = cooldownEnd(receipt);
       const person = await server.api<{ id: string }>("POST", `/issues/${task.id}/comments`, { body: "Please reply now." });
       await server.realtime();
       await vi.waitFor(async () => expect(await runsCarryingComment(fixture, company.id, assignee.id, [person.id]))
