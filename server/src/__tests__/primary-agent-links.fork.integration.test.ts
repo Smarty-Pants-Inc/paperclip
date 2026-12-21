@@ -696,4 +696,40 @@ type Answer = { status: number; body: any };
     expect(await dogwoodState()).toEqual(before);
     expect(before.halves.map((half: any) => half[0])).toEqual(["open", "open"]);
   }, 180_000);
+  it("switch cycles keep the exchange's own events as counts on each half and add no audit rows", async () => {
+    const elm = randomUUID();
+    await one.db.insert(companies).values({ id: elm, name: "Elm", issuePrefix: `EL${elm.slice(0, 4).toUpperCase()}` });
+    const count = 12;
+    const remote = new Set<string>();
+    for (let index = 0; index < count; index += 1) remote.add((await linkedPerson(`Elm person ${index}`, elm, "Elm")).two);
+    const halvesOne = async () => (await call(one, "GET", links(elm), asSession(ids.admin1))).body.links as any[];
+    const halvesTwo = async () => ((await call(two, "GET", links(ids.bluebird), asSession(ids.admin2))).body.links as any[])
+      .filter((link) => remote.has(link.userId));
+    const auditRows = async (server: Started, admin: string, companyId: string, halves: any[]) => {
+      let total = 0;
+      for (const half of halves) {
+        total += (await call(server, "GET", `${links(companyId)}/audit?linkId=${half.id}&limit=500`, asSession(admin))).body.events.length;
+      }
+      return total;
+    };
+    const measure = async () => {
+      const [h1, h2] = [await halvesOne(), await halvesTwo()];
+      return {
+        audit: [await auditRows(one, ids.admin1, elm, h1), await auditRows(two, ids.admin2, ids.bluebird, h2)],
+        confirmations: [h1, h2].map((halves) => halves.reduce((sum, half) => sum + (half.exchange?.confirmations ?? 0), 0)),
+      };
+    };
+    const setting = (enabled: boolean) => call(one, "PUT", `/api/companies/${elm}/primary-agents-cross-company`, asSession(ids.admin1), { enabled });
+    const before = await measure();
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      expect([(await setting(false)).status, (await setting(true)).status]).toEqual([200, 200]);
+      await vi.waitFor(async () => expect((await halvesOne()).filter((half) => half.pairConfirmed)).toHaveLength(count), { timeout: 30_000, interval: 250 });
+    }
+    const after = await measure();
+    // Three Off and On cycles of twelve links: no new audit row on either server; each half counts three more confirmations.
+    expect({
+      audit: [after.audit[0] - before.audit[0], after.audit[1] - before.audit[1]],
+      confirmations: [after.confirmations[0] - before.confirmations[0], after.confirmations[1] - before.confirmations[1]],
+    }).toEqual({ audit: [0, 0], confirmations: [3 * count, 3 * count] });
+  }, 240_000);
 });
