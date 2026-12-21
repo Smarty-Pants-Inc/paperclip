@@ -111,6 +111,8 @@ import { logger } from "../../middleware/logger.js";
 import { normalizeResponsibleUserDenialCode } from "../responsible-user-denial-run-outcomes.js";
 import { parseObject } from "../../adapters/utils.js";
 import { CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON, isChatOriginPublicationCandidate, isExternalChatPresentationContext, mergeHeartbeatRunResultJson, resolveHeartbeatRunResponse, type RunPresentationDecision } from "../heartbeat-run-summary.js";
+// Fork: the run's heard steering slots; a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+import { readRunSteeringSlots } from "../heartbeat-run-steering.js";
 import { normalizeMaxTurnStopReason } from "../heartbeat-stop-metadata.js";
 import { CHAT_CONTROL_RECOVERY_UNRESOLVED_CODE } from "../chat-control-recovery-stop.js";
 import { logActivity } from "../activity-log.js";
@@ -587,13 +589,18 @@ function controllerLeaseLossResultJson(signal: AbortSignal) {
     : {};
 }
 
-type RunPresentationWrite = { companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision };
+type RunPresentationWrite = {
+  companyId: string; runId: string; issueId?: string; decision: RunPresentationDecision;
+  /** The finals a reused reply holds (resolver-proven, ids only); saved only for that same reply. */
+  heldFinal?: { commentId: string; sourceEventId: string; sourceEventIds?: string[] };
+};
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 async function writeRunPresentationDecision(tx: DbTransaction, input: RunPresentationWrite) {
   await notifyChatRunMilestones(tx, { companyId: input.companyId, runId: input.runId, issueId: input.issueId });
   await tx.update(heartbeatRuns).set({
-    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision })}::jsonb
+    resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) || ${JSON.stringify({ presentationDecision: input.decision,
+      ...(input.heldFinal && input.heldFinal.commentId === input.decision.commentId ? { presentationHeldFinal: input.heldFinal } : {}) })}::jsonb
       || ${typeof input.decision.commentId === "string" ? settledResponsePublicationSql() : sql`'{}'::jsonb`}`,
     updatedAt: new Date(),
   }).where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
@@ -1209,6 +1216,12 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               livenessRun.id, livenessRun.companyId, issueId, persistedResultJson, finalAgentMessage?.replyKey,
             ))
           : null;
+        // Fork: read the run's heard steering slots; a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+        const steeringSlots = issueId && livenessRun.runtimeMode === "native"
+          ? await measureRunPhase("response.resolve", () => readRunSteeringSlots(db, {
+              companyId: livenessRun.companyId, runId: livenessRun.id, resultJson: responseResultJson,
+            }))
+          : undefined;
         const resolved = resolveHeartbeatRunResponse({
           resultJson: responseResultJson,
           interactionOwnsResponse: Boolean(issueId && readAcceptedTaskContinuationSummary(persistedResultJson) &&
@@ -1230,14 +1243,22 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           chatProseBesideCard: livenessRun.runtimeMode === "native" && isConversation(issueContext)
             && chatProseBesideCardEnabled(),
           nativeFinalAnswer: livenessRun.runtimeMode === "native",
+          // Fork: the run's comments carry createdAt for their steering slot (split reply).
           runComments: issueId && existingRunComment && finalAgentMessage && livenessRun.runtimeMode === "native"
             ? await db.select({ id: issueComments.id, body: issueComments.body, presentation: issueComments.presentation,
-              clientRequestId: issueComments.clientRequestId }).from(issueComments).where(and(
+              clientRequestId: issueComments.clientRequestId, createdAt: issueComments.createdAt }).from(issueComments).where(and(
               eq(issueComments.companyId, livenessRun.companyId), eq(issueComments.issueId, issueId),
               eq(issueComments.createdByRunId, livenessRun.id))).orderBy(sql`${issueComments.createdAt} desc`, sql`${issueComments.id} desc`)
             : null,
           existingComment: existingRunComment,
           finalAgentMessage,
+          runFinalMessages: finalAgentMessage?.completedFinalCandidates,
+          // Fork: a reused reply holds an inferred final only in the comment's own heard steering slot (split reply).
+          steeringSlots,
+          inventedHostLinkContext: {
+            companyPrefix: issueRef?.identifier?.replace(/-[^-]+$/, "") ?? null,
+            ownOrigin: null,
+          },
           preferFinalResponseOverExistingComment:
             externalChatPresentationContext,
           externalChatReviewResponseSummaryAuthorized:
@@ -1429,7 +1450,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
 
         if (!presentationDecisionRecorded) {
           await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
-            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
+            runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision, heldFinal: resolved.heldFinal });
         }
         await appendRunEvent(livenessRun, {
           eventType: "run.presentation.resolved",

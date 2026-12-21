@@ -77,6 +77,7 @@ const summarizedUsageJson = sql<Record<string, unknown> | null>`
 // Single-pass `jsonb_to_record` detoasts `result_json` once per row instead
 // of 30+ times across separate JSONB operators and execution-projection reads.
 function summarizedResultBundle(viewerUserId: string | null) {
+  // Fork: presentationSource keeps reused: true for a reuse decision saved before held-final metadata (commentAction reuse or chosenSource existing_issue_comment), so a deleted reused reply stays closed after a reload.
   return sql<ActivityRunResultBundle | null>`
     case
       when ${heartbeatRuns.resultJson} is null then null
@@ -141,6 +142,43 @@ function summarizedResultBundle(viewerUserId: string | null) {
                 and r."presentationDecision"->>'sourceEventId' ~ '[^[:space:]]'
               then jsonb_build_object('commentId', r."presentationDecision"->'commentId',
                 'sourceEventId', r."presentationDecision"->'sourceEventId') end,
+            -- The saved reply and the final event it came from (ids only). It stays after the comment is
+            -- deleted, so the thread still knows which final that comment carried.
+            'presentationSource', case
+              -- A reused reply records the decision's own final source and every
+              -- final it holds. Project reuse and the full held list first, even
+              -- when the decision already has a single source event of its own.
+              -- A record saved before held-final metadata still says reuse in its
+              -- decision: keep reused true so the client fails closed on that
+              -- carrier's slot rather than treating it as a create decision.
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and (r."presentationDecision"->>'commentAction' = 'reuse'
+                  or r."presentationDecision"->>'chosenSource' = 'existing_issue_comment')
+                and r."presentationHeldFinal"->'commentId' = r."presentationDecision"->'commentId'
+                and (jsonb_typeof(r."presentationHeldFinal"->'sourceEventId') = 'string'
+                  or jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array')
+              then jsonb_build_object(
+                'commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', r."presentationHeldFinal"->'sourceEventId',
+                'sourceEventIds', case when jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array'
+                  then r."presentationHeldFinal"->'sourceEventIds' end,
+                'reused', true)
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and (r."presentationDecision"->>'commentAction' = 'reuse'
+                  or r."presentationDecision"->>'chosenSource' = 'existing_issue_comment')
+              then jsonb_build_object(
+                'commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', case when jsonb_typeof(r."presentationDecision"->'sourceEventId') = 'string'
+                  then r."presentationDecision"->'sourceEventId' end,
+                'reused', true)
+              when r."presentationDecision" @> '{"schema":"paperclip.run_presentation_decision.v1"}'::jsonb
+                and jsonb_typeof(r."presentationDecision"->'commentId') = 'string'
+                and jsonb_typeof(r."presentationDecision"->'sourceEventId') = 'string'
+              then jsonb_build_object(
+                'commentId', r."presentationDecision"->'commentId',
+                'sourceEventId', r."presentationDecision"->'sourceEventId') end,
             'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
               and r.cancellation->>'source' = 'operator' and r.cancellation#>>'{initiator,type}' = 'user'
               then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,
@@ -189,6 +227,7 @@ function summarizedResultBundle(viewerUserId: string | null) {
           "stopReason" jsonb,
           "personStop" jsonb,
           "presentationDecision" jsonb,
+          "presentationHeldFinal" jsonb,
           "continuousReplies" jsonb,
           "effectiveTimeoutSec" jsonb,
           "effectiveTimeoutMs" jsonb,
