@@ -7,7 +7,7 @@ import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { and, desc, eq, inArray, isNull, isNotNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
-import { heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
+import { companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { isUuidLike } from "@paperclipai/shared";
 import type {
   IssueRecoveryAction,
@@ -443,15 +443,33 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
         if (settled) return toReadModel(settled);
       }
     }
-    // A chat task's person is its only human owner: a hold that would go to the
-    // board belongs to the chat's person (or stays with the system if requested).
-    const chatOwnerUserId = source?.conversationAgentId != null && source.conversationUserId
-      ? source.conversationUserId : null;
-    const requestedOwnerType = input.ownerType ?? (input.ownerAgentId ? "agent" : "board");
-    const ownerType = requestedOwnerType === "board" && chatOwnerUserId ? "user" : requestedOwnerType;
-    const ownerUserId = ownerType === "user"
-      ? (requestedOwnerType === "board" && chatOwnerUserId ? chatOwnerUserId : input.ownerUserId ?? null)
-      : null;
+    // On a chat task, a person-owned hold must name an active member. An
+    // archived member's explicit hold falls back to the board instead of
+    // creating a card in a dead inbox. Board holds always stay board-owned.
+    const resolveWriteOwner = async (
+      requestedType: IssueRecoveryActionOwnerType,
+      requestedUserId: string | null,
+    ): Promise<{ ownerType: IssueRecoveryActionOwnerType; ownerUserId: string | null }> => {
+      if (requestedType !== "user" || source?.conversationAgentId == null || !requestedUserId) {
+        return { ownerType: requestedType, ownerUserId: requestedType === "user" ? requestedUserId : null };
+      }
+      const [membership] = await db.select({ status: companyMemberships.status }).from(companyMemberships)
+        .where(and(
+          eq(companyMemberships.companyId, input.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, requestedUserId),
+        )).limit(1);
+      if (membership && membership.status !== "active") {
+        return { ownerType: "board", ownerUserId: null };
+      }
+      return { ownerType: "user", ownerUserId: requestedUserId };
+    };
+    const writeOwner = await resolveWriteOwner(
+      input.ownerType ?? (input.ownerAgentId ? "agent" : "board"),
+      input.ownerUserId ?? null,
+    );
+    const ownerType = writeOwner.ownerType;
+    const ownerUserId = writeOwner.ownerUserId;
     if (existing) {
       // A distinct failure identity must not overwrite the active action of a
       // prior identity. Resolve the prior action and insert a new one, so the
@@ -517,12 +535,9 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
             .update(issueRecoveryActions)
             .set({
               status: "escalated",
-              ownerType: existing.ownerType === "system" || input.ownerType === "system"
-                ? "system"
-                : chatOwnerUserId ? "user" : "board",
+              ownerType: existing.ownerType === "system" || input.ownerType === "system" ? "system" : "board",
               ownerAgentId: null,
-              ownerUserId: chatOwnerUserId && existing.ownerType !== "system" && input.ownerType !== "system"
-                ? chatOwnerUserId : null,
+              ownerUserId: null,
               previousOwnerAgentId:
                 existing.ownerAgentId ?? existing.previousOwnerAgentId,
               returnOwnerAgentId:
@@ -589,14 +604,12 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
               : input.recoveryIssueId ?? null,
             kind: input.preserveExistingOwner ? existing.kind : input.kind,
             status: input.preserveExistingOwner ? existing.status : "active",
-            ownerType: input.preserveExistingOwner
-              ? (existing.ownerType === "board" && chatOwnerUserId ? "user" : existing.ownerType)
-              : ownerType,
+            ownerType: input.preserveExistingOwner ? existing.ownerType : ownerType,
             ownerAgentId: input.preserveExistingOwner
               ? existing.ownerAgentId
               : input.ownerAgentId ?? null,
             ownerUserId: input.preserveExistingOwner
-              ? (existing.ownerType === "board" && chatOwnerUserId ? chatOwnerUserId : existing.ownerUserId)
+              ? existing.ownerUserId
               : ownerUserId,
             previousOwnerAgentId: input.preserveExistingOwner
               ? existing.previousOwnerAgentId
