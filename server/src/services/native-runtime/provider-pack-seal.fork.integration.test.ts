@@ -161,4 +161,57 @@ describe("provider pack seal", () => {
       await rm(sandbox, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it("refuses a same-size in-place edit behind a symlinked dist directory", async () => {
+    clearSealedProviderPacksForTest();
+    const sandbox = await mkdtemp(join(tmpdir(), "provider-pack-seal-symlink-"));
+    try {
+      const home = join(sandbox, "home"), workspace = join(sandbox, "workspace");
+      await mkdir(workspace, { recursive: true });
+      const image = join(home, ".local/share/paperclip-runner/provider-pack");
+      const { manifest } = await writePack(image);
+      const outsideDist = join(sandbox, "outside-dist");
+      await cp(join(image, "dist"), outsideDist, { recursive: true });
+      await rm(join(image, "dist"), { recursive: true, force: true });
+      await symlink(outsideDist, join(image, "dist"));
+      const staged = join(workspace, ".paperclip-runtime/paperclip-runner/provider-pack");
+      await mkdir(dirname(staged), { recursive: true });
+      await symlink(image, staged);
+      const { runner, calls } = sandboxRunner(home);
+      const seal = { targetKey: "sandbox:env-symlink:lease-symlink" };
+      const provider = { kind: "opencode" as const };
+
+      // First start fully verifies the pack (including the directory behind the dist symlink) and seals it.
+      await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: image, manifest, provider, seal })).resolves.toEqual(manifest);
+      expect(calls).toEqual(["full", "version"]);
+
+      // Control: the unchanged staged link reuses the seal with the single metadata command.
+      calls.length = 0;
+      await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: staged, manifest, provider, seal })).resolves.toEqual(manifest);
+      expect(calls).toEqual(["identity"]);
+
+      // Change one file's bytes behind the same staged real root: same size, inode and exact mtime via touch -r.
+      const sidecar = join(outsideDist, "cli/acpx-runtime-sidecar.cjs");
+      const before = await stat(sidecar, { bigint: true });
+      const mtimeRef = join(sandbox, "mtime-ref");
+      await exec("touch", ["-r", sidecar, mtimeRef]);
+      expect(await readFile(sidecar, "utf8")).toBe("sidecar\n");
+      await writeFile(sidecar, "sidecaX\n");
+      await exec("touch", ["-r", mtimeRef, sidecar]);
+      const after = await stat(sidecar, { bigint: true });
+      expect(after.ino).toBe(before.ino);
+      expect(after.size).toBe(before.size);
+      expect(after.mtimeNs).toBe(before.mtimeNs);
+      expect(after.ctimeNs).not.toBe(before.ctimeNs);
+      expect(await readFile(join(staged, "dist/cli/acpx-runtime-sidecar.cjs"), "utf8")).toBe("sidecaX\n");
+
+      // The next verification must not reuse the seal for changed bytes: full verification must run and refuse them.
+      calls.length = 0;
+      await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: staged, manifest, provider, seal }))
+        .rejects.toMatchObject({ failureCheck: "artifact_digest:acpxSidecar" });
+      expect(calls).toEqual(["identity", "full"]);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 60_000);
 });
