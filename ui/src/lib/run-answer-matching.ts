@@ -65,7 +65,7 @@ function looseText(text: string): string {
  * render the same link destinations as the final it carries: a link to a
  * different destination is a different answer, not a longer copy of this one.
  */
-function holdsWholeLines(text: string, part: string, companyPrefix?: string | null): boolean {
+function holdsWholeLines(text: string, part: string, companyPrefix?: string | null, linkScope: "whole" | "span" = "whole"): boolean {
   const normalizeLine = (line: string) => line.trim().replace(/\s+/g, " ");
   const partLines = part.split(/\r?\n/).map(normalizeLine).filter(Boolean);
   if (partLines.length === 0) return false;
@@ -81,10 +81,15 @@ function holdsWholeLines(text: string, part: string, companyPrefix?: string | nu
     }
     return found;
   };
-  // Compare link destinations only of the span that matches `part`, not of
-  // the whole comment: a combined comment carrying another answer's links is
-  // still the same answer for this part.
+  // A combined comment carrying another answer's links is still the same
+  // answer for this part: compare destinations of the matched answer span.
+  // A comment holding only this final keeps the whole-comment link check so
+  // appended prose with a different link does not join it.
   const expected = destinations(part);
+  if (linkScope === "whole") {
+    const actual = destinations(text);
+    return expected.length === actual.length && expected.every((destination, index) => destination === actual[index]);
+  }
   for (let start = 0; start + partLines.length <= textLines.length; start += 1) {
     if (!partLines.every((line, index) => normalizeLine(textLines[start + index]!) === line)) continue;
     const actual = destinations(textLines.slice(start, start + partLines.length).join("\n"));
@@ -148,8 +153,11 @@ export function matchRunAnswers(
   const heldByComment = new Map<string, string[]>();
   for (const comment of comments) {
     if (textOwned.has(comment.id) || !exactText(comment.body)) continue;
-    const held = finals.filter(final => open(final) &&
-      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix));
+    const lineHeld = finals.filter(final =>
+      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix, "span"));
+    const scope = lineHeld.length > 1 ? "span" : "whole";
+    const held = lineHeld.filter(final => open(final) &&
+      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix, scope));
     if (held.length) heldByComment.set(comment.id, held.map(final => final.key));
   }
   for (const final of finals) {
