@@ -260,7 +260,12 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
           await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
         }
       };
-      // Promotion: the chat's own owner admits the older push first, on its own run with its own request and source.
+      // Promotion. Each released receipt is hinted on its own, in no set order: B's hint can be served first. It waits
+      // while A, saved before it and released by the same Stop, still waits.
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: f.b.action.id });
+      expect(await carrying(f.b.comment.id), "push B does not take the turn ahead of push A").toEqual([]);
+      expect(await receipt(f.b.action.id)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+      // The chat's own owner admits the older push first, on its own run with its own request and source.
       await promote();
       const first = await carrying(f.a.comment.id);
       expect(first, "push A gets one run").toHaveLength(1);
