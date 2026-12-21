@@ -5,9 +5,20 @@ import { crossProcessWorkEnabled } from "./cross-process-work.js";
 
 export type QueuedRunAgentScope = { companyId: string; agentId?: string };
 /** `everyTask` re-checks every task of the company; see IssueRecoveryScope. */
-export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; everyTask?: boolean };
+export type RunDispatchScope = QueuedRunAgentScope & { issueId?: string | null; runId?: string | null; leaseId?: string; everyTask?: boolean };
 
 export async function notifyQueuedRunDispatch(transaction: object, scope?: RunDispatchScope) {
+  // Release and cleanup can unblock another agent on the same workspace.
+  // Merely saving a queued run (agent only) does not open a gate.
+  if (scope?.runId || scope?.issueId || scope?.leaseId) {
+    const stallGate = { runId: scope.runId ?? undefined, issueId: scope.issueId ?? undefined, leaseId: scope.leaseId };
+    await notifyDeliveryWork(transaction, DELIVERY_QUEUES.activeRecoveryActions,
+      JSON.stringify({ companyId: scope.companyId, stallGate }));
+  }
+  await signalQueuedDispatch(transaction, scope);
+}
+
+async function signalQueuedDispatch(transaction: object, scope?: RunDispatchScope) {
   const unlimited = serverRunLimit() === null;
   if (crossProcessWorkEnabled() && unlimited && scope && !scope.everyTask && (scope.agentId || scope.runId)) {
     const hint = scope.agentId ? { companyId: scope.companyId, agentId: scope.agentId } : { companyId: scope.companyId, runId: scope.runId };
@@ -37,13 +48,13 @@ export async function notifyRunDispatch(transaction: object, scope?: RunDispatch
   await notifyDispatchQueues(transaction, scope);
 }
 
-export async function notifyAgentConfigurationDispatch(transaction: object, scope: { companyId: string }) {
-  await notifyCompanyRecovery(transaction, scope.companyId);
-  await notifyDispatchQueues(transaction, scope);
+export async function notifyAgentConfigurationDispatch(transaction: object, scope: QueuedRunAgentScope) {
+  await notifyCompanyRecovery(transaction, scope.companyId, scope.agentId ? { agentId: scope.agentId } : undefined);
+  await notifyDispatchQueues(transaction, { companyId: scope.companyId });
 }
 
 /** An agent status change re-checks that agent's tasks, not the whole company. */
-export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string }) {
+export async function notifyAgentStatusDispatch(transaction: object, scope: { companyId: string; agentId: string; becameInvokable?: boolean }) {
   await notifyAgentRecovery(transaction, scope);
   await notifyDispatchQueues(transaction, scope);
 }
@@ -52,7 +63,7 @@ async function notifyDispatchQueues(transaction: object, scope?: RunDispatchScop
   const hint = scope ? JSON.stringify({ companyId: scope.companyId }) : "*";
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.nativeProcessSessions, hint);
   await notifyDeliveryWork(transaction, DELIVERY_QUEUES.executionReplacement, hint);
-  await notifyQueuedRunDispatch(transaction, scope);
+  await signalQueuedDispatch(transaction, scope);
 }
 
 /** Only a retry row or deadline change needs to re-read the saved retry schedule. */

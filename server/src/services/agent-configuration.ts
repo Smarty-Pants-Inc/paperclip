@@ -151,7 +151,8 @@ export async function prepareAgentConfiguration(db: Db, existing: AgentConfigura
     await notifyDeliveryWork(db, DELIVERY_QUEUES.connection, existing.companyId);
   }
   await notifyStrandedAgentStatus(db, { companyId: existing.companyId, agentId: existing.id });
-  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId });
+  await notifyAgentConfigurationDispatch(db, { companyId: existing.companyId,
+    agentId: normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined ? existing.id : undefined });
   await notifyDeferredExecutionEligibility(db, { companyId: existing.companyId });
   if (normalizedPatch.runtimeConfig !== undefined || normalizedPatch.reportsTo !== undefined) {
     await notifyDeliveryWork(db, DELIVERY_QUEUES.agentTimers);

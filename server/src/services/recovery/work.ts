@@ -4,7 +4,7 @@ import { issueRecoveryActions, issueRelations, issues, type Db } from "@papercli
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
 import { DELIVERY_QUEUES, type DeliveryQueue } from "../delivery-work-notifications.js";
 import { decodeIssueRecoveryHint, ISSUE_RECOVERY_BACKSTOP_MS, ISSUE_RECOVERY_FULL_BACKSTOP_MS, ISSUE_RECOVERY_RELOAD_HINT, issueRecoveryBackstopHint,
-  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope } from "../issue-recovery-notifications.js";
+  issueRecoveryScopeMatches, resolveAgentIssues, resolveIssueGraph, type IssueRecoveryScope, type RecoveryActionScope } from "../issue-recovery-notifications.js";
 import { setDatabaseWorkReconnectHint } from "@paperclipai/db/work-signals";
 import { registerScopedDeadlineWork } from "../scoped-deadline-work.js";
 import { workSignalDebug } from "@paperclipai/db/work-signal-debug";
@@ -39,7 +39,7 @@ export function registerIssueRecoveryWork(
   owner: {
     stranded(scope: Scope): Promise<unknown>;
     orphanBlockers(scope: { companyId: string }): Promise<unknown>;
-    recoveryActions(scope: { companyId: string }): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
+    recoveryActions(scope: RecoveryActionScope): Promise<{ blockerStallWakeFailures?: number; blockerStallRetryAt?: number | null } | unknown>;
     dependencies(scope: Scope): Promise<{ enqueueFailed: number }>;
     locks(scope: Scope): Promise<unknown>;
     watchdogs(scope: { companyId: string; watchdogId: string; onDeferredDeadline: (at: number) => void }): Promise<{ incomplete: number; failed?: number }>;
@@ -406,12 +406,20 @@ export function registerIssueRecoveryWork(
     }, canRun);
     return worker;
   }
-  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: { companyId: string }) => Promise<number | null | void>) {
+  function registerCompany(queue: DeliveryQueue, kind: "blockers" | "actions", check: (scope: RecoveryActionScope) => Promise<number | null | void>) {
+    type CompanyEntry = Entry & RecoveryActionScope & { priorDeadline?: number };
     const cursors = new Map<string, string>();
     let enabled = false;
-    return registerScopedDeadlineWork<Entry, IssueRecoveryScope>(coordinator, {
+    return registerScopedDeadlineWork<CompanyEntry, IssueRecoveryScope>(coordinator, {
       queue,
-      reconstructionIntervalMs: 30_000,
+      // The same gate may reopen just after it closed. Keep the normal
+      // company scan limit, but act on that change in the next pass.
+      reconstructionIntervalMs: scope => scope?.stallGate ? 0 : 30_000,
+      mergeEntry: (pending, loaded) => {
+        if (!pending.stallGates && !loaded.stallGates) return loaded;
+        return { ...loaded, priorDeadline: pending.priorDeadline ?? pending.dueAt,
+          stallGates: [...(pending.stallGates ?? []), ...(loaded.stallGates ?? [])] };
+      },
       beforePass: async () => { enabled = !(await owner.schedulingSuppressed()); },
       decodeScope: hint => hint === "*" ? undefined : JSON.parse(hint) as IssueRecoveryScope,
       matches: (entry, scope) => !scope || entry.companyId === scope.companyId,
@@ -514,12 +522,19 @@ export function registerIssueRecoveryWork(
             )).orderBy(asc(issues.companyId)).limit(PAGE_SIZE);
         const complete = rows.length < PAGE_SIZE;
         if (complete) cursors.delete(key); else cursors.set(key, rows.at(-1)!.id);
-        return { rows: rows.map(row => ({ ...row, dueAt: Date.now() })), complete };
+        return { rows: rows.map(row => ({ ...row, dueAt: Date.now(),
+          ...(scope?.stallGate ? { stallGates: [scope.stallGate] } : {}) })), complete };
       },
       check: async entry => {
         if (!enabled) return null;
-        const next = await check({ companyId: entry.companyId });
-        return typeof next === "number" ? { ...entry, dueAt: next } : null;
+        const next = await check({ companyId: entry.companyId, ...(entry.stallGates ? { stallGates: entry.stallGates } : {}) });
+        if (typeof next !== "number") return null;
+        // Keep hints across immediate continuation pages only. A later timer
+        // must not bypass backoff or postpone an earlier outstanding check.
+        const now = Date.now();
+        if (next <= now) return { ...entry, dueAt: next };
+        return { id: entry.id, companyId: entry.companyId, dueAt: entry.priorDeadline && entry.priorDeadline > now
+          ? Math.min(entry.priorDeadline, next) : next };
       },
     }, canRun);
   }
