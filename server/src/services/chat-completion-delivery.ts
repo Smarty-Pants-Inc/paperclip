@@ -18,6 +18,7 @@ import { PROSE_BESIDE_CARD_REPLY_KEY_PREFIX } from "./chat-prose-beside-card.js"
 import { readRunCancellation } from "./run-cancellation.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { chatCompletionExhaustedNoticeKey } from "./chat-completion-notice.js";
+import { preparedStatement } from "./prepared-statements.js";
 import type { ActivityPublication } from "./activity-log.js";
 import { logger } from "../middleware/logger.js";
 
@@ -107,12 +108,17 @@ function isNonAgentCancelledRun(run: Run): boolean {
   return run.errorCode === "operator_interrupted" || run.errorCode === "agent_paused";
 }
 
+const endedRunStatusStatement = preparedStatement((db: Db) =>
+  db.select().from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, sql.placeholder("endedRunId")),
+      eq(heartbeatRuns.companyId, sql.placeholder("companyId"))))
+    .prepare("chat_completion_release_ended_run"));
+
 /** A parked report is released by independent chat activity (a person's message or a completed turn),
  * not by every run end; another completion report's guard cancellation must keep the park. */
 async function runReleasesParkedReport(db: Db, companyId: string, endedRunId: string | undefined): Promise<boolean> {
   if (!endedRunId) return false;
-  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, endedRunId),
-    eq(heartbeatRuns.companyId, companyId)));
+  const [run] = await endedRunStatusStatement(db).execute({ endedRunId, companyId });
   if (!run) return false;
   // A turn in this conversation that is not a completion report is a person's message or another turn settling.
   if (ids(run).length === 0) return true;
