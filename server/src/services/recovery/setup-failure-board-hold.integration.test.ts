@@ -420,16 +420,27 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     await f.assigned();
     expect(await f.holds()).toHaveLength(1);
     expect((await f.runs()).map(row => row.id)).toEqual([f.run.id]);
+    await retryParkedSetup(f);
+  }, 60_000);
+
+  it("takes the parked comment on Retry even without a recovery pass", async () => {
+    await retryParkedSetup(await parkedSetup("refused", true));
+  }, 60_000);
+
+  async function retryParkedSetup(f: Awaited<ReturnType<typeof parkedSetup>>) {
+    const [waiting] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.wake.id));
+    expect(waiting).toMatchObject({ status: "deferred_issue_execution", runId: null });
     const retried = await request(f.app).post(`/api/issues/${f.issueId}/retry`).send({
       idempotencyKey: randomUUID(), observedRunId: f.run.id,
     }).expect(202);
     await expect.poll(f.runs, { timeout: 10_000 }).toHaveLength(2);
     const successor = (await f.runs()).find(row => row.id !== f.run.id)!;
     const finished = await finishQueuedRun(f.hb, f.companyId, successor.id);
+    expect({ status: finished.status, person: finished.responsibleUserId }).toEqual({ status: "succeeded", person: f.userId });
     expect(finished.contextSnapshot).toMatchObject({ taskRetryRequestId: retried.body.requestId,
       wakeCommentIds: [f.comment.id], parkedInputTaken: { runId: successor.id, commentIds: [f.comment.id] } });
     expect((await f.runs()).filter(row => row.contextSnapshot?.taskRetryRequestId === retried.body.requestId)).toHaveLength(1);
-  }, 60_000);
+  }
 
   it("does not resolve an existing refusal action because its input is parked", async () => {
     const f = await parkedSetup("refused", true);
