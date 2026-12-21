@@ -1,4 +1,4 @@
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { agentWakeupRequests, issues, type Db } from "@paperclipai/db";
 import { notifyNativeStatusWakeWork } from "./deferred-execution-notifications.js";
 
@@ -27,6 +27,7 @@ export type ChildCompletionWakeObligation = {
   assigneeAgentId: string;
   childIssueIds: string[];
   onboardingCompletion: boolean;
+  claimedAt: Date;
 };
 
 /**
@@ -38,6 +39,8 @@ export async function recordChildCompletionWakeObligation(
   tx: Db,
   input: { companyId: string; parentIssueId: string; completedChildIssueId: string },
 ): Promise<ChildCompletionWakeObligation | null> {
+  // Serialize with a concurrent parent reassignment (which rebinds pending obligations under
+  // the same row lock), so the obligation cannot keep the previous assignee.
   const [parent] = await tx
     .select({
       id: issues.id,
@@ -48,7 +51,7 @@ export async function recordChildCompletionWakeObligation(
     })
     .from(issues)
     .where(and(eq(issues.id, input.parentIssueId), eq(issues.companyId, input.companyId)))
-    .limit(1);
+    .for("update");
   if (
     !parent ||
     parent.conversationAgentId ||
@@ -73,6 +76,7 @@ export async function recordChildCompletionWakeObligation(
 
   const childIssueIds = children.map((child) => child.id);
   const onboardingCompletion = parent.originKind === "onboarding_first_task";
+  const claimedAt = new Date();
   const [row] = await tx
     .insert(agentWakeupRequests)
     .values({
@@ -84,7 +88,7 @@ export async function recordChildCompletionWakeObligation(
       // Claimed by the request that wrote it, so a sweeper waits out the stale-claim
       // window while the post-commit wake closes the obligation normally.
       status: "claimed",
-      claimedAt: new Date(),
+      claimedAt,
       payload: {
         issueId: parent.id,
         taskId: parent.id,
@@ -111,5 +115,90 @@ export async function recordChildCompletionWakeObligation(
     assigneeAgentId: parent.assigneeAgentId,
     childIssueIds,
     onboardingCompletion,
+    claimedAt,
   };
+}
+
+/** Follow a reassignment: every pending child-completion obligation of the parent targets the new assignee. */
+export async function rebindChildCompletionWakeObligations(
+  tx: Db,
+  input: { companyId: string; parentIssueId: string; assigneeAgentId: string },
+): Promise<void> {
+  await tx
+    .update(agentWakeupRequests)
+    .set({ agentId: input.assigneeAgentId, updatedAt: new Date() })
+    .where(and(
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.requestedByActorType, "system"),
+      eq(agentWakeupRequests.requestedByActorId, ISSUE_CHILDREN_COMPLETED_COMMITTER),
+      inArray(agentWakeupRequests.status, ["claimed", "queued"]),
+      isNull(agentWakeupRequests.runId),
+      sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.parentIssueId}`,
+    ));
+}
+
+/**
+ * Re-read the parent under its row lock and rebind one still-pending obligation before a
+ * direct post-commit wake is attempted. Returns null when the obligation is already settled.
+ */
+export async function rebindChildCompletionWakeObligation(
+  db: Db,
+  input: { companyId: string; obligationId: string; parentId: string },
+): Promise<{ assigneeAgentId: string; claimedAt: Date; status: "claimed" | "queued" } | null> {
+  return db.transaction(async (tx) => {
+    const [parent] = await tx
+      .select({ assigneeAgentId: issues.assigneeAgentId })
+      .from(issues)
+      .where(and(eq(issues.id, input.parentId), eq(issues.companyId, input.companyId)))
+      .for("update");
+    if (!parent?.assigneeAgentId) return null;
+    const [row] = await tx
+      .update(agentWakeupRequests)
+      .set({ agentId: parent.assigneeAgentId, updatedAt: new Date() })
+      .where(and(
+        eq(agentWakeupRequests.id, input.obligationId),
+        eq(agentWakeupRequests.companyId, input.companyId),
+        eq(agentWakeupRequests.requestedByActorType, "system"),
+        eq(agentWakeupRequests.requestedByActorId, ISSUE_CHILDREN_COMPLETED_COMMITTER),
+        inArray(agentWakeupRequests.status, ["claimed", "queued"]),
+        isNull(agentWakeupRequests.runId),
+        sql`${agentWakeupRequests.payload} ->> 'issueId' = ${input.parentId}`,
+      ))
+      .returning({
+        assigneeAgentId: agentWakeupRequests.agentId,
+        claimedAt: agentWakeupRequests.claimedAt,
+        status: agentWakeupRequests.status,
+      });
+    if (!row?.claimedAt) return null;
+    return {
+      assigneeAgentId: row.assigneeAgentId,
+      claimedAt: row.claimedAt,
+      status: row.status === "queued" ? "queued" : "claimed",
+    };
+  });
+}
+
+/**
+ * Admit one obligation for one wake attempt. The claimedAt compare-and-swap makes the
+ * direct route wake and recovery dispatchers mutually exclusive, even after the 60 s stale
+ * window, so each obligation is sent at most once.
+ */
+export async function claimChildCompletionWakeObligationForDispatch(
+  db: Db,
+  input: { companyId: string; obligationId: string; expectedClaimedAt: Date; assigneeAgentId: string },
+): Promise<boolean> {
+  const now = new Date();
+  const rows = await db
+    .update(agentWakeupRequests)
+    .set({ claimedAt: now, updatedAt: now })
+    .where(and(
+      eq(agentWakeupRequests.id, input.obligationId),
+      eq(agentWakeupRequests.companyId, input.companyId),
+      eq(agentWakeupRequests.agentId, input.assigneeAgentId),
+      eq(agentWakeupRequests.status, "claimed"),
+      isNull(agentWakeupRequests.runId),
+      eq(agentWakeupRequests.claimedAt, input.expectedClaimedAt),
+    ))
+    .returning({ id: agentWakeupRequests.id });
+  return rows.length > 0;
 }

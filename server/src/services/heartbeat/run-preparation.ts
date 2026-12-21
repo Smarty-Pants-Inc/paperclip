@@ -127,7 +127,7 @@ import {
   sanitizeQuarantinedCommentForHigherTrust,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
-import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, type ProviderExcerptInput } from "../provider-input-redaction.js";
+import { bindProviderField, maskProviderCredentials, providerExcerpt, providerInputRedactor, providerTextPrefix, setProviderChildReportScope, type ProviderExcerptInput } from "../provider-input-redaction.js";
 import {
   readPaperclipSkillSyncPreference,
   writePaperclipSkillSyncPreference,
@@ -2555,20 +2555,38 @@ export async function readAddressedInteractionWake(input: ProviderExcerptInput &
 
 // The saved completion can outlive the parent link and the reader's access.
 // Check IDs, not current parentage. Never fetch a new body in place of a saved report.
-async function visibleChildCompletions(input: {
+type VisibleChildCompletionSelection = {
+  reports: Record<string, unknown>[];
+  omittedChildIssueIds: string[];
+};
+
+function childReportSourceRunIds(reports: readonly unknown[]) {
+  return reports.flatMap((report) => {
+    const saved = parseObject(report);
+    const runs = Array.isArray(saved.sourceRunIds)
+      ? saved.sourceRunIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+    return typeof saved.sourceRunId === "string" && saved.sourceRunId.length > 0
+      ? [...runs, saved.sourceRunId]
+      : runs;
+  });
+}
+
+// The saved completion can outlive the parent link and the reader's access.
+// Check IDs, not current parentage. Never fetch a new body in place of a saved report.
+async function selectVisibleChildCompletions(input: {
   db: Db; companyId: string; agentId?: string | null; runId?: string | null; contextSnapshot: Record<string, unknown>;
-}, issueId: string | null, workMode?: string, maskForProvider: <T>(value: T) => T = <T>(value: T): T => value) {
+}, issueId: string | null, workMode?: string): Promise<VisibleChildCompletionSelection | null> {
   const { db, companyId, agentId, runId, contextSnapshot } = input;
   const reports = Array.isArray(contextSnapshot.childIssueSummaries) ? contextSnapshot.childIssueSummaries : [];
   // Check the current reader whenever any saved report exists, not only after a cap overflow.
-  if (reports.length === 0 && contextSnapshot.childIssueSummaryTruncated !== true) return { childIssueSummaries: reports };
-  const none = { childIssueSummaries: [] };
-  if (!issueId || !agentId || !runId || nativeRunKeyScope({ issueId, workMode, contextSnapshot }).kind !== "standard") return none;
+  if (reports.length === 0 && contextSnapshot.childIssueSummaryTruncated !== true) return null;
+  if (!issueId || !agentId || !runId || nativeRunKeyScope({ issueId, workMode, contextSnapshot }).kind !== "standard") return null;
   const ids = [...new Set<string>([
     ...(Array.isArray(contextSnapshot.childIssueIds) ? contextSnapshot.childIssueIds : []),
     ...reports.map(report => parseObject(report).id),
   ].filter(id => isUuidLike(id)))];
-  if (!ids.length) return none;
+  if (!ids.length) return null;
   const [run] = await db.select({ responsible: heartbeatRuns.responsibleUserId, name: agents.name, role: agents.role,
     provider: sql<string>`${agents.adapterConfig}->>'provider'`, operator: museAgentBindings.operatorId,
   }).from(heartbeatRuns)
@@ -2577,7 +2595,7 @@ async function visibleChildCompletions(input: {
       sql`${museAgentBindings.id}::text = ${agents.adapterConfig}->>'museBindingId'`, isNull(museAgentBindings.revokedAt)))
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.id, runId), eq(boundRunIssueIdSql(), issueId)));
-  if (!run || (run.provider === "muse" && !run.operator)) return none;
+  if (!run || (run.provider === "muse" && !run.operator)) return null;
   const authorizingUserId = run.provider === "muse" ? run.operator! : undefined;
   // Open tasks may still lie outside the retained run's trust boundary.
   const visible = await readableNativeTaskContextIssueIds(db, {
@@ -2587,9 +2605,19 @@ async function visibleChildCompletions(input: {
     channelActor: buildRunnerChannelActor({ companyId, agentId, agentName: run.name, agentRole: run.role,
       responsibleUserId: run.responsible, museRuntime: run.provider === "muse", externalAuthorizingUserId: authorizingUserId }),
   }, ids);
-  const visibleReports = reports.filter(report => visible.has(parseObject(report).id as string));
-  const childIssueSummaries = visibleReports.map((report) => {
-    const saved = parseObject(report);
+  const visibleReports = reports
+    .map(report => parseObject(report))
+    .filter(report => typeof report.id === "string" && visible.has(report.id));
+  const shown = new Set(visibleReports.map(report => report.id));
+  return { reports: visibleReports, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
+}
+
+function projectVisibleChildCompletions(
+  selection: VisibleChildCompletionSelection | null,
+  maskForProvider: <T>(value: T) => T,
+) {
+  if (!selection) return { childIssueSummaries: [] };
+  const childIssueSummaries = selection.reports.map((saved) => {
     const id = typeof saved.id === "string" ? saved.id : null;
     const identifier = typeof saved.identifier === "string" ? maskForProvider(saved.identifier) : null;
     const status = typeof saved.status === "string" ? maskForProvider(saved.status) : "unknown";
@@ -2608,8 +2636,7 @@ async function visibleChildCompletions(input: {
       summary: typeof saved.summary === "string" ? maskForProvider(saved.summary) : null,
     };
   });
-  const shown = new Set(childIssueSummaries.map(report => report.id));
-  return { childIssueSummaries, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
+  return { childIssueSummaries, omittedChildIssueIds: selection.omittedChildIssueIds };
 }
 
 export async function buildPaperclipWakePayload(input: {
@@ -2667,31 +2694,42 @@ export async function buildPaperclipWakePayload(input: {
     ? { type: "user", id: annotationReactionUserId }
     : null;
   const issueId = readNonEmptyString(input.contextSnapshot.issueId);
+  const issueSummary =
+    input.issueSummary ??
+    (issueId
+      ? await input.db
+          .select({
+            id: issues.id,
+            identifier: issues.identifier,
+            title: issues.title,
+            description: issues.description,
+            status: issues.status,
+            priority: issues.priority,
+            workMode: issues.workMode,
+            originKind: issues.originKind,
+          })
+          .from(issues)
+          .where(
+            and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)),
+          )
+          .then((rows) => rows[0] ?? null)
+      : null);
   // Ours: the union of both registries of the issue's runs and this run (provider-input-redaction.ts), read strictly. Full
   // texts are masked BEFORE they are clipped, so a value cut by a preview's edge leaves none of its characters, and a
   // clipped preview stays a prefix of the masked full copy (runtime-execution.ts readClippedChatWakeComment).
   const providerExcerpts = input.providerExcerpts ?? new WeakMap();
-  const savedChildReports = Array.isArray(input.contextSnapshot.childIssueSummaries)
-    ? input.contextSnapshot.childIssueSummaries
-    : [];
-  const savedChildSourceRunIds = savedChildReports.flatMap((report) => {
-      const saved = parseObject(report);
-      const runs = Array.isArray(saved.sourceRunIds)
-        ? saved.sourceRunIds.filter((id): id is string => typeof id === "string" && id.length > 0)
-        : [];
-      return typeof saved.sourceRunId === "string" && saved.sourceRunId.length > 0
-        ? [...runs, saved.sourceRunId]
-        : runs;
-    });
+  const childCompletionSelection = await selectVisibleChildCompletions(input, issueId, issueSummary?.workMode);
+  const deliveredChildSourceRunIds = childReportSourceRunIds(childCompletionSelection?.reports ?? []);
+  // Mask only the child reports this turn will deliver. The same scope rides on the provider
+  // excerpts into the task context and runtime selection after this payload is built.
+  setProviderChildReportScope(providerExcerpts, { deliveredRunIds: deliveredChildSourceRunIds });
   const maskForProvider = issueId || input.runId
     ? await providerInputRedactor(input.db, {
         companyId: input.companyId,
         issueId,
         runId: input.runId ?? null,
-        relatedRunIds: savedChildSourceRunIds,
-        // ID-only wakes have no child free text, so they must not read any
-        // attached child's secret registry. Reports keep the read fail-closed.
-        includeChildIssueRuns: savedChildReports.length > 0,
+        relatedRunIds: deliveredChildSourceRunIds,
+        includeChildIssueRuns: false,
         providerExcerpts,
       })
     : <T>(value: T): T => value;
@@ -2738,26 +2776,6 @@ export async function buildPaperclipWakePayload(input: {
     return message;
   };
   const session = sessionMessage();
-  const issueSummary =
-    input.issueSummary ??
-    (issueId
-      ? await input.db
-          .select({
-            id: issues.id,
-            identifier: issues.identifier,
-            title: issues.title,
-            description: issues.description,
-            status: issues.status,
-            priority: issues.priority,
-            workMode: issues.workMode,
-            originKind: issues.originKind,
-          })
-          .from(issues)
-          .where(
-            and(eq(issues.id, issueId), eq(issues.companyId, input.companyId)),
-          )
-          .then((rows) => rows[0] ?? null)
-      : null);
   if (
     commentIds.length === 0 &&
     Object.keys(executionStage).length === 0 &&
@@ -3267,7 +3285,7 @@ export async function buildPaperclipWakePayload(input: {
         }
       : null,
     agentMessage: session,
-    ...await visibleChildCompletions(input, issueId, issueSummary?.workMode, maskForProvider),
+    ...projectVisibleChildCompletions(childCompletionSelection, maskForProvider),
     childIssueSummaryTruncated:
       input.contextSnapshot.childIssueSummaryTruncated === true,
     blockerStall: await currentBlockerStall(input.db, input.companyId, issueId, input.agentId, input.contextSnapshot.blockerStall, input.runId),

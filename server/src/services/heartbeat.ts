@@ -3553,7 +3553,7 @@ export function heartbeatService(
         // Ours: an answer whose id holds a value this environment just resolved to is left out now (withheld-answers.ts),
         // as the task context leaves out one registered before, rather than refusing the run here.
         ({ continuation: executionContinuation, wakePayload: paperclipWakePayload } = await withholdAfterEnvironment(db,
-          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id },
+          { companyId: agent.companyId, issueId: issueRef.id, runId: run.id, providerExcerpts },
           { continuation: executionContinuation, context, wakePayload: paperclipWakePayload }));
         ({ paperclipWakePayload, safeWakeComments, safeWakeCommentContext } = await maskProviderInputAfterEnvironment(db,
           { companyId: agent.companyId, issueId: issueRef.id, runId: run.id }, context,

@@ -2,6 +2,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { CHILD_COMPLETION_REPORT_PROJECTION_VERSION, cappedChildReports } from "./child-completion-summary-limits.js";
 import {
+  rebindChildCompletionWakeObligations,
   recordChildCompletionWakeObligation,
   type ChildCompletionWakeObligation,
 } from "./child-completion-wake-obligation.js";
@@ -11598,7 +11599,12 @@ export function issueService(db: Db) {
         .map(comment => comment.createdByRunId)
         .filter((id): id is string => typeof id === "string" && id.length > 0))];
       const maskForProvider = reportedChildren.length > 0
-        ? await providerInputRedactor(db, { companyId: parent.companyId, issueId: parent.id, relatedRunIds })
+        ? await providerInputRedactor(db, {
+            companyId: parent.companyId,
+            issueId: parent.id,
+            relatedRunIds,
+            includeChildIssueRuns: false,
+          })
         : <T>(value: T): T => value;
       const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren
         .map(({ sourceTrust, ...child }) => {
@@ -13474,7 +13480,11 @@ export function issueService(db: Db) {
       dbOrTx: any = db,
       postCommitActivityPublications?: ActivityPublication[],
       postCommitActions?: IssuePostCommitAction[],
-      options: { bindRuntimeSharedWorkspace?: boolean; recordChildCompletionWakeObligation?: boolean } = {},
+      options: {
+        bindRuntimeSharedWorkspace?: boolean;
+        recordChildCompletionWakeObligation?: boolean;
+        onChildCompletionWakeObligation?: (obligation: ChildCompletionWakeObligation) => void;
+      } = {},
     ) => {
       const ownedActivityPublications: ActivityPublication[] = [];
       const activityPublications =
@@ -13803,7 +13813,9 @@ export function issueService(db: Db) {
         patch.executionLockedAt = null;
       }
 
+      let recordedChildCompletionWakeObligation: ChildCompletionWakeObligation | null = null;
       const runUpdate = async (tx: any) => {
+        recordedChildCompletionWakeObligation = null;
         let childCompletionWakeObligation: ChildCompletionWakeObligation | null = null;
         const changesPrivacy = issueData.visibility !== undefined || issueData.parentId !== undefined || issueData.projectId !== undefined || issueData.channelId !== undefined;
         if (changesPrivacy) await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`issue-privacy-tree:${existing.companyId}`}, 0))`);
@@ -14299,11 +14311,19 @@ export function issueService(db: Db) {
             parentIssueId: updated.parentId,
             completedChildIssueId: updated.id,
           });
+          recordedChildCompletionWakeObligation = childCompletionWakeObligation;
         }
         // A hiring manager's retirement of the new assignee cannot interleave (see the helper). It runs after
         // the write, so a caller that locked the task row first (an agent's PATCH with a comment) keeps one order.
         if (updated.assigneeAgentId && updated.assigneeAgentId !== receiptExisting.assigneeAgentId) {
           await assertAssigneesNotRetired(tx, updated.companyId, [updated.assigneeAgentId]);
+          // Pending child-completion wakes follow the parent to its new assignee in the
+          // same transaction as the reassignment.
+          await rebindChildCompletionWakeObligations(tx as unknown as Db, {
+            companyId: updated.companyId,
+            parentIssueId: updated.id,
+            assigneeAgentId: updated.assigneeAgentId,
+          });
         }
         if (explicitWorkspaceFieldsChanged && workspaceSelectionActor && updated.workspaceBindingRevision !== receiptExisting.workspaceBindingRevision) {
           await executionWorkspaceService(tx as unknown as Db).assertTaskWorkspaceUpdateAccess({
@@ -14699,7 +14719,6 @@ export function issueService(db: Db) {
           ...(nextBlockedByIssueIds !== undefined
             ? { blockedByIssueIds: nextBlockedByIssueIds }
             : {}),
-          ...(childCompletionWakeObligation ? { childCompletionWakeObligation } : {}),
           changes,
         };
       };
@@ -14728,6 +14747,9 @@ export function issueService(db: Db) {
       }
       if (dbOrTx === db && !postCommitActions) {
         await executeIssuePostCommitActions(db, ownedPostCommitActions);
+      }
+      if (result && recordedChildCompletionWakeObligation) {
+        options.onChildCompletionWakeObligation?.(recordedChildCompletionWakeObligation);
       }
       return result ? withParentAdjustment(result, parentAdjustment) : result;
     },
