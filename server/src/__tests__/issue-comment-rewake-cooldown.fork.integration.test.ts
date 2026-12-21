@@ -127,7 +127,9 @@ async function seedNoProgressRuns(
 ) {
   const snapshot = await server.snapshot();
   const base = new Date(snapshot.now);
-  const rows = [30_000, 40_000].map((offset, index) => ({
+  // Leave 15 s of the real 120 s cooldown. Advancing the app clock by
+  // more than 60 s would also expire a new lease stamped by PostgreSQL.
+  const rows = [105_000, 115_000].map((offset, index) => ({
     companyId,
     agentId,
     issueId,
