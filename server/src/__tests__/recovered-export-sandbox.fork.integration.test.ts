@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, eq } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { getStorageService } from "../storage/index.js";
-import { completionContracts, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults, plugins } from "@paperclipai/db";
+import { completionContracts, environmentLeases, environments, heartbeatRuns, issueRecoveryActions, issues, nativeHarnessBackups, nativeRunFinalizations, nativeRunResults, plugins, sandboxCreationOperations } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { DurablePrpControlPlane } from "../vendor/paperclip-runner/index.js";
 import { CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../vendor/paperclip-runner/testing.js";
@@ -37,12 +37,23 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const { db, runId, issueId, native } = seeded;
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
     vi.stubEnv("DATABASE_URL", temporary.connectionString);
-    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
-    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(runtimeRoot, "objects"));
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
     onTestFinished(() => { vi.unstubAllEnvs(); });
-    // As in the workspace suite, store real snapshot bytes on the private disk.
-    const storage = { ...getStorageService(), provider: "s3" as const };
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
+    if (endpoint) {
+      if (new URL(endpoint).hostname !== "127.0.0.1" || !process.env.PAPERCLIP_TEST_S3_BUCKET) throw new Error("Isolated bucket required");
+      vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", process.env.PAPERCLIP_TEST_S3_BUCKET);
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
+    } else {
+      vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
+      vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(runtimeRoot, "objects"));
+    }
+    // The isolated bucket exercises durable harness verification. CI without
+    // one uses the workspace suite's private disk for the real snapshot bytes.
+    const storage = endpoint ? getStorageService() : { ...getStorageService(), provider: "s3" as const };
     const pluginId = randomUUID(), provider = `test-${pluginId}`, worker = "stopped-box-copyback-provider.fork.mjs";
     const manifest: PaperclipPluginManifestV1 = {
       id: `test.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Directory sandbox",
@@ -100,11 +111,11 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     }
     await writeFile(join(first.remoteRoot, "answer.txt"), "previous work\n");
     const resultJson = {
-      terminal: { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, ...(monitor ? { reportedWorkDisposition: "yielded" } : {}) },
+      terminal: CONTROL_PLANE_CONFORMANCE_TERMINAL,
       result: { ...CONTROL_PLANE_CONFORMANCE_RESULT, completionClaim: {
         ...CONTROL_PLANE_CONFORMANCE_RESULT.completionClaim, contractRevision: native.completionContract.revision,
         criteria: native.completionContract.criterionIds.map(criterionId => ({ criterionId, status: "satisfied", evidenceRefs: ["event:2"] })),
-      }, ...(monitor ? { reportedWorkDisposition: "yielded", continuation: { kind: "monitor", summary: "Wait for the next check", idempotencyKey: "check" } } : {}) },
+      } },
     };
     const canonicalSha256 = `sha256:${nativeSha256({ ...resultJson, turnId: null })}`;
     const serverFingerprint = `sha256:${nativeSha256({ runId, completionContractSha256: contract.canonicalSha256, canonicalSha256 })}`;
@@ -184,7 +195,8 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     "resumes the same provider thread with the saved file and preserves the accepted result: %s", async phase => {
     const f = await setup(phase !== "terminal_failure", true);
     const { db, companyId, agentId, issueId, runId, first, native } = f;
-    const result = async (id: string) => (await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId, id)))[0];
+    const result = async (id: string) => (await db.select().from(nativeRunResults).where(and(eq(nativeRunResults.companyId, companyId),
+      eq(nativeRunResults.issueId, issueId), eq(nativeRunResults.runId, id))))[0];
     const accepted = await result(runId);
     expect(accepted.schemaStatus).toBe("accepted");
     await finishSource(f, phase);
@@ -192,8 +204,14 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     expect(stopped.metadata?.nativeHarnessBackup).toMatchObject({ authorizedProviderLeaseId: first.lease.providerLeaseId,
       normalizedSessionId: native.normalizedSessionId, runnerInstanceId: native.runnerInstanceId });
     expect(stopped.expiresAt?.getTime()).toBeGreaterThan(Date.now());
-    const stamp = stopped.metadata?.nativeHarnessBackup as { completedAt: string };
+    const stamp = stopped.metadata?.nativeHarnessBackup as { completedAt: string; manifestSha256: string };
     expect(Date.parse(stamp.completedAt)).toBeGreaterThanOrEqual(accepted.createdAt.getTime());
+    if (process.env.PAPERCLIP_TEST_S3_ENDPOINT) {
+      const backups = await db.select({ manifest: nativeHarnessBackups.manifestSha256 }).from(nativeHarnessBackups).where(and(
+        eq(nativeHarnessBackups.companyId, companyId), eq(nativeHarnessBackups.issueId, issueId),
+        eq(nativeHarnessBackups.runId, runId), eq(nativeHarnessBackups.status, "current")));
+      expect(backups).toEqual([{ manifest: stamp.manifestSha256 }]);
+    }
     const [next] = await db.insert(heartbeatRuns).values({ companyId, agentId, issueId, nativeIssueId: issueId,
       invocationSource: "assignment", runtimeMode: "native", status: "running", contextSnapshot: { issueId, wakeReason: "issue_commented" } }).returning();
     const [issue] = await db.update(issues).set({ status: "in_progress", executionRunId: next.id, executionWorkspaceId: first.workspace.id })
@@ -254,6 +272,13 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const error = await attempt().then(() => null, (failure: unknown) => failure);
     expect.soft(error).toMatchObject({ code: "reusable_sandbox_resume_failed" });
     expect(await f.state()).toMatchObject({ acquireCalls: fault === "lost reply" ? 2 : 1 });
+    if (fault === "lost reply") {
+      const reservation = (await prior()).metadata?.savedExportReplacement as { operationId: string; runId: string };
+      expect(reservation).toMatchObject({ sourceRunId: f.runId, operationId: expect.any(String), runId: expect.any(String) });
+      const attempts = await db.select({ operationId: sandboxCreationOperations.id, runId: sandboxCreationOperations.runId })
+        .from(sandboxCreationOperations).where(and(eq(sandboxCreationOperations.companyId, companyId), eq(sandboxCreationOperations.issueId, issueId)));
+      expect(attempts.filter(row => row.runId !== f.runId)).toEqual([{ operationId: reservation.operationId, runId: reservation.runId }]);
+    }
     expect(await prior()).toMatchObject({ status: "released", expiresAt: stopped.expiresAt,
       metadata: { sandboxStopAndRetainReceipt: stopped.metadata!.sandboxStopAndRetainReceipt } });
   }, 90_000);
