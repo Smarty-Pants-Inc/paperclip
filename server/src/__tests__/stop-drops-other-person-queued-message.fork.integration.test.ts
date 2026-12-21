@@ -120,6 +120,63 @@ describeAttentionEmbeddedPostgres("a person's Stop keeps another person's queued
     }
   });
 
+  it.each(["primary first", "rider first", "natural"])("keeps alternating authors in Send order, not UUID order (%s)", async order => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const a1 = await f.send("a", "Start with the list.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1));
+      const [run] = await f.queuedTurns();
+      const join = async (person: Person, text: string) => {
+        const id = await f.send(person, text);
+        await waitForReal(async () => expect(await f.receipt(id)).toMatchObject({ runId: run!.id, status: "coalesced" }));
+        return id;
+      };
+      const c1 = await join("c", "Use the second column.");
+      const a2 = await join("a", "Correction: use the first column instead.");
+      const b1 = await join("b", "Wait.");
+      // Only vary the rider's lock position; keep the real receipt's author,
+      // comment, binding and request timestamp and the original primary id.
+      if (order !== "natural") {
+        const receipt = (await f.receipt(a2))!;
+        const key = order === "primary first" ? "ffffffff-ffff-ffff-ffff-ffffffffffff" : "00000000-0000-0000-0000-000000000001";
+        await h.db.update(agentWakeupRequests).set({ id: key }).where(and(
+          eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.id, receipt.id)));
+      }
+      const original = (await f.receipt(a2))!.id;
+      await f.stopRun(f.people.b, run!.id);
+      const next = await f.send("c", "Now finish.");
+      const { fresh, openings } = await deliverNext(f, [a1, c1, a2, next]);
+      expect(openings.some(comment => comment.id === b1)).toBe(false);
+      expect((await f.wakes()).find(w => w.id === original)).toMatchObject({ runId: fresh.id, requestedByActorId: f.people.a });
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it("a stale Stop cannot return the old primary once another Send has taken it", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const a = await f.send("a", "Keep this.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1));
+      const [old] = await f.queuedTurns();
+      const b = await f.send("b", "Withdraw this.");
+      await waitForReal(async () => expect(await f.receipt(b)).toMatchObject({ status: "coalesced" }));
+      await f.stopRun(f.people.b, old!.id);
+      const c = await f.send("c", "Continue.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toMatchObject([{ contextSnapshot: { wakeCommentIds: [a, c] } }]));
+      const [next] = await f.queuedTurns();
+      await f.stopRun(f.people.a, old!.id);
+      const ended = (await f.runs()).find(r => r.id === old!.id)!;
+      expect(ended.resultJson?.personStop).toMatchObject({ userId: f.people.b, returned: [b] });
+      expect(await f.receipt(a)).toMatchObject({ runId: next!.id, status: "coalesced" });
+      await deliverNext(f, [a, c]);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
   it("control: A's own Stop keeps B's queued message and drops A's", async () => {
     const f = await fixture();
     closeProcessRunAdmission();
