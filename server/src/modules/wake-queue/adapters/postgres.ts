@@ -1522,6 +1522,11 @@ export function createWakeAdmissionReader(rawTx: IssueAdmissionDbTransaction, ad
             // wake instead of starting another one behind the receipt.
             sql`${agentWakeupRequests.payload} ->> 'interactionId' is null`,
             sql`${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> 'interactionId' is null`,
+            // A chat receipt a run gave back (a person's Stop, or a run's end: steered-wake-release.ts) never absorbs
+            // another request: the chat's own owner admits it again with only its own message, so a request merged into
+            // it would be left behind.
+            sql`(${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'
+              and ${agentWakeupRequests.payload} ->> 'steeredWakeReleasedFromRun' is not null) is not true`,
             ...(chatConversationId
               ? [
                   sql`coalesce(${agentWakeupRequests.payload} -> ${DEFERRED_WAKE_CONTEXT_KEY}::text ->> ${CHAT_CONVERSATION_ID_KEY}::text, ${chatConversationId}) = ${chatConversationId}`,
