@@ -16,7 +16,7 @@ import { agentChatOwnerId, useAgentChatViewer, type AgentChatViewer } from "@/ho
 import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/SidebarPrimaryAgents";
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
-import { useUnverifiedSession } from "@/hooks/useUnverifiedSession";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
 import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
@@ -8921,11 +8921,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       ) ?? null
     );
   }, [activePauseHold, issue]);
-  const sessionUnverified = useUnverifiedSession(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
 
-  // Saved task data, titles and editors stay behind the loading shell until
-  // the restored session is verified by the live identity read.
-  if (sessionUnverified)
+  // Saved task data, titles and editors stay behind the loading shell while the
+  // server is reachable and the live identity read has not yet verified the restored
+  // session. In a declared outage they show as before.
+  if (holdSavedPaint)
     return <IssueDetailLoadingState headerSeed={null} />;
 
   // The loaded task stays on screen while a refetch fails (the connection

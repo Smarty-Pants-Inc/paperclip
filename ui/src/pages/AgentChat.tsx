@@ -18,7 +18,7 @@ import {
 } from "@/lib/issue-chat-bootstrap";
 import { isColdIssueChat } from "@/lib/issueDetailCache";
 import { isRestoredSavedRead } from "@/lib/persisted-query-cache";
-import { useUnverifiedSession } from "@/hooks/useUnverifiedSession";
+import { useHoldUnverifiedSavedPaint } from "@/hooks/useUnverifiedSession";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation, useParams } from "@/lib/router";
 import { agentRouteRef } from "@/lib/utils";
@@ -87,7 +87,7 @@ export function AgentChat() {
     refetchOnWindowFocus: false,
   });
   const session = useQuery(accountSessionQueryOptions);
-  const sessionUnverified = useUnverifiedSession(client);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(client);
   const userId =
     session.data?.user?.id ?? session.data?.session?.userId ?? null;
   const rawEarlyPayload =
@@ -380,7 +380,7 @@ export function AgentChat() {
   const canRenderEarly = Boolean(enabled && validEarlyPayload && effectiveAgent && effectiveCompanyId);
   const reconnecting = agentsView.kind === "reconnecting" || sessionView.kind === "reconnecting"
     || chatView.kind === "reconnecting" || (!rosterAgent && historyView.kind === "reconnecting");
-  if (sessionUnverified)
+  if (holdSavedPaint)
     return (
       <div data-testid="task-chat-history-loading" role="status" className="flex h-full min-h-0 w-full flex-1 flex-col items-center justify-center">
         <p className="text-sm text-muted-foreground">Loading conversation…</p>
