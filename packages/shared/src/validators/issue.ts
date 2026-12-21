@@ -2,6 +2,7 @@ import { CHAT_PROVIDERS } from "../types/chat-channels.js";
 import { taskWorkspaceSelectionSchema } from "./task-workspace.js";
 import { z } from "zod";
 import { maxStringLength } from "./text.js";
+import { aiConnectionBindingSchema } from "../ai-connections.js";
 import { ISSUE_CHAT_BOOTSTRAP_MAX_IDS, ISSUE_DOCUMENT_BATCH_MAX_IDS, ISSUE_SUMMARIES_MAX_IDS } from "../constants.js";
 import { normalizeIssueIdentifier } from "../issue-references.js";
 import { UNRECOVERED_FILES_NOTICE_KIND } from "../unrecovered-files-notice.js";
@@ -408,8 +409,28 @@ export const issueExecutionWorkspaceSettingsSchema = z
     }
   });
 
+/** A person's choice of a company-shared AI connection for one task or chat. */
+export const issueAssigneeAiConnectionSchema = aiConnectionBindingSchema.refine(
+  (binding) => binding.mode === "shared",
+  "A task's AI connection choice must name a company-shared connection",
+);
+
+/**
+ * The record of the last person who set or cleared a task's model choice. The
+ * server writes it; a request cannot supply it.
+ */
+export const issueAssigneePersonPickSchema = z
+  .object({
+    act: z.enum(["pick", "reset"]),
+    userId: z.string().min(1),
+    at: z.string().datetime(),
+  })
+  .strict();
+
 export const issueAssigneeAdapterOverridesSchema = z
   .object({
+    aiConnection: issueAssigneeAiConnectionSchema.optional(),
+    personPick: issueAssigneePersonPickSchema.optional(),
     adapterConfig: z.record(z.string(), z.unknown())
       .refine(config => !Object.prototype.hasOwnProperty.call(config, "homeMode"), "homeMode must be set by an operator on the agent, not on a task")
       .refine(config => !config.env || typeof config.env !== "object" || !Object.keys(config.env).some(key => key.toUpperCase() === "PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME"), "Prepared harness homes must be provisioned by the execution environment, not on a task")
@@ -418,6 +439,11 @@ export const issueAssigneeAdapterOverridesSchema = z
     useProjectWorkspace: z.boolean().optional(),
   })
   .strict();
+
+const chatSelectionSchema = issueAssigneeAdapterOverridesSchema.pick({
+  adapterConfig: true,
+  aiConnection: true,
+}).nullable();
 
 const issueExecutionStagePrincipalBaseSchema = z.object({
   type: z.enum(["agent", "user"]),
@@ -725,10 +751,18 @@ export const retryWorkspaceExportSchema = z.object({
 }).strict();
 
 export const taskRetryModelCorrectionSchema = z.object({
+  aiConnection: issueAssigneeAiConnectionSchema.nullish(),
   model: z.string().min(1).max(200).regex(/^[^/\s]+(?:\/\S+)?$/),
   effort: z.enum(["off", "minimal", "low", "medium", "high", "xhigh", "max"]).nullable(),
 }).strict();
 export type TaskRetryModelCorrection = z.infer<typeof taskRetryModelCorrectionSchema>;
+
+/** A different route to the same model is a different click, not an idempotent replay. */
+export function sameRetryConnection(a: TaskRetryModelCorrection["aiConnection"], b: TaskRetryModelCorrection["aiConnection"]) {
+  if (a == null || b == null) return a === b;
+  return a.connectionId === b.connectionId && a.grantId === b.grantId &&
+    a.provider === b.provider && a.method === b.method && a.mode === b.mode;
+}
 
 export const taskRetrySchema = z.object({
   idempotencyKey: z.string().guid(),
@@ -1142,6 +1176,8 @@ export const updateIssueSchema = objectWithoutDefaults(
   .partial()
   .extend({
     expectedStatusVersion: z.number().int().nonnegative().optional(),
+    /** The saved choice the chat composer saw before applying new settings. */
+    expectedChatSelection: chatSelectionSchema.optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
@@ -1397,6 +1433,7 @@ export const addIssueCommentSchema = z.object({
    */
   nativeCommand: z.literal("swarm").optional(),
   chatDelivery: chatDeliveryChoiceSchema.optional(),
+  chatSelection: chatSelectionSchema.optional(),
   /**
    * The body is exactly what the person entered in the board composer. The
    * route stores it as sent, without the legacy recovery that turns a literal

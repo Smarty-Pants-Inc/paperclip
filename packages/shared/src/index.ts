@@ -1,3 +1,4 @@
+export { issueChatSelection, type IssueChatSelection } from "./issue-chat-selection.js";
 export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,
@@ -1259,6 +1260,9 @@ export type {
   IssueChangeReceiptEntry,
   IssueChanges,
   IssueAssigneeAdapterOverrides,
+  IssueAssigneePersonPick,
+  IssuePiSelectionRow,
+  IssueRunModel,
   IssueBlockerDiagnosticFlag,
   IssueBlockerDiagnosticIssueSummary,
   IssueBlockerDiagnosticNode,
@@ -2254,6 +2258,8 @@ export {
   issueBlockedInboxSeveritySchema,
   issueBlockedInboxStateSchema,
   updateIssueSchema,
+  issueAssigneeAiConnectionSchema,
+  issueAssigneePersonPickSchema,
   updateIssueRequestSchema,
   stalledReviewDecisionSchema,
   issueExecutionPolicySchema,
@@ -2266,6 +2272,7 @@ export {
   recoverWorkspaceSchema,
   taskRetrySchema,
   taskRetryModelCorrectionSchema,
+  sameRetryConnection,
   type TaskRetryModelCorrection,
   reconstructWorkspaceSchema,
   resumeWorkspaceFinalizationSchema,

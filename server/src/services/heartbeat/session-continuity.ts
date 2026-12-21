@@ -3,6 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { isUuidLike } from "@paperclipai/shared";
 import { agentTaskSessions, heartbeatRunEvents, heartbeatRuns, issues, type Db } from "@paperclipai/db";
 import { publishActivity, type ActivityPublication } from "../activity-log.js";
+import { PI_NEW_SESSION_REASON } from "../pi-session-carry.js";
 import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
@@ -74,16 +75,18 @@ export async function describeFreshSessionSelection(db: Db, input: {
   const reasons: unknown = admission.resetReasons;
   const reportedResetReason = !input.persistedInput && admission.reset === true && Array.isArray(reasons)
     ? reasons.find((reason): reason is string => typeof reason === "string" && (
-        reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
+        reason === PI_NEW_SESSION_REASON || reason === WORKSPACE_SELECTION_RESET_REASON || reason === DELETED_RUN_CONTENT_RESET_REASON ||
         admission.taskSessionAvailable === false
       ))
     : undefined;
   const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
-  // A credential reset names its own reason. A record without one (an older run) stays unnamed.
+  // A rejected pick explains the switch even if it also changed accounts.
+  // Other credential resets use their own reason; older unnamed ones stay unnamed.
   const credentialResetReason = recorded.flatMap(session => session.credentialIdentityResetRunId === run.id
     && typeof session.credentialIdentityResetReason === "string" ? [session.credentialIdentityResetReason] : [])[0];
   const resetRecorded = recorded.some(session => session.credentialIdentityResetRunId === run.id
-    ? credentialResetReason === undefined : (session.reset === true && !reportedResetReason));
+    ? credentialResetReason === undefined && reportedResetReason !== PI_NEW_SESSION_REASON
+    : (session.reset === true && !reportedResetReason));
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
       profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
@@ -180,7 +183,8 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: reportedResetReason ?? credentialResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  const resetReason = reportedResetReason === PI_NEW_SESSION_REASON ? reportedResetReason : credentialResetReason ?? reportedResetReason;
+  return { freshWithPriorConversation: true, reason: resetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 

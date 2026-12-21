@@ -30,6 +30,7 @@ export interface RunLivenessClassificationInput {
   runStatus: HeartbeatRunStatus | string;
   issue: RunLivenessIssueInput | null;
   resultJson?: Record<string, unknown> | null;
+  contextSnapshot?: Record<string, unknown> | null;
   issueCommentBodies?: string[] | null;
   continuationSummaryBody?: string | null;
   stdoutExcerpt?: string | null;

@@ -13,6 +13,7 @@ export type RunWorkMark = { at: string } & (
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
+  admittedModel?: import("@paperclipai/shared").IssueRunModel;
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
   execution?: ExecutionProjection | null;

@@ -18,6 +18,7 @@ import {
 function quotaScopeLabel(scope: string): string {
   return scope === ANTIGRAVITY_CLI_QUOTA_SCOPE ? "Swarms" : "Some requests for this agent";
 }
+import { taskAiAccount, type TaskOverrides } from "./task-ai-account.js";
 import { aiConnectionService } from "../ai-connections.js";
 import { ANTIGRAVITY_CLI_QUOTA_SCOPE } from "../antigravity-swarm-refusal.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -137,6 +138,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
     agent: Agent,
     options: {
       resumingAdmittedRun: boolean; conversation: boolean;
+      overrides?: TaskOverrides;
       /** Set once dispatch has chosen the run's environment. */
       sshAuthentication?: SshAuthentication;
     },
@@ -164,7 +166,7 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
       if (ssh === "undecided") return null;
       const known = limited ? await agentProviderLimitCooldown(db, {
         companyId: run.companyId, agentId: run.agentId, runId: run.id, now,
-        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh),
+        credential: await agentProviderLimitCredential(db, agent, run.responsibleUserId, ssh, options.overrides),
         quotaScope,
       }) : null;
       if (known || !probeBinding || quotaScope || ssh === "host" || (ssh !== "managed" && agent.adapterConfig?.homeMode === "preconfigured")) return known;
@@ -294,24 +296,25 @@ export function createProviderLimitWait(db: Db, deps: ProviderLimitWaitDependenc
  */
 async function agentProviderLimitCredential(
   db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication,
+  overrides: TaskOverrides = null,
 ): Promise<ProviderLimitCredential> {
-  const saved = parseObject(agent.runtimeConfig).aiConnection;
-  if (saved === undefined || saved === null) return { kind: "host" };
+  const { binding, model, pick } = taskAiAccount(agent, overrides);
+  if (!binding) return { kind: "host" };
   // Run admission ignores the saved account when the harness uses the host's
   // own sign-in: an SSH host that keeps its login, or a preconfigured home.
   if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner"
     && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return { kind: "host" };
-  const parsed = aiRuntimeConnectionBindingSchema.safeParse(saved);
-  if (!parsed.success || parsed.data.mode === "router") return { kind: "unresolved" };
-  const binding = parsed.data;
+  if (binding.mode === "router") return { kind: "unresolved" };
   const config = parseObject(agent.adapterConfig);
   try {
     const selection = await aiConnectionService(db).select({
       companyId: agent.companyId, agentId: agent.id, userId: responsibleUserId, adapterType: agent.adapterType,
-      model: config.model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding,
+      model, runnerProvider: config.provider, acpxAgent: config.acpxAgent, binding,
     });
     return { kind: "grants", grantIds: [selection.grant.id] };
   } catch {
+    // Do not hide a revoked pick behind the old account's cooldown.
+    if (pick) return { kind: "grants", grantIds: [] };
     // A run that cannot select an account fails on its own setup check. An
     // explicit binding still names the account that check would use.
     return binding.mode === "responsible_user" ? { kind: "unresolved" } : { kind: "grants", grantIds: [binding.grantId] };
@@ -336,6 +339,8 @@ export async function releaseProviderLimitWaits(db: Db, input: {
   companyId: string;
   reason: ProviderLimitWaitRelease;
   agentId?: string;
+  /** A settings edit must not release the same agent's other tasks. */
+  issueId?: string;
   /** A specific waiting retry. */
   runId?: string;
   /** Only waits whose limit was reported on one of these grants. */
@@ -366,6 +371,7 @@ export async function releaseProviderLimitWaits(db: Db, input: {
       waiting,
       ...(input.agentId ? [eq(heartbeatRuns.agentId, input.agentId)] : []),
       ...(input.runId ? [eq(heartbeatRuns.id, input.runId)] : []),
+      ...(input.issueId ? [eq(sql<string>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`, input.issueId)] : []),
       // A pool wait rechecks only on a reply; an account change cannot free a pool.
       input.reason === "user_reply"
         ? inArray(waitRun.errorCode, ["provider_limit_wait", "ai_connection_pool_exhausted"])

@@ -2,7 +2,7 @@ import { constants } from "node:fs";
 import { access, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { redactSensitiveText } from "../../redaction.js";
-import type { AdmittedProviderPackReceipt } from "./provider-pack-compatibility.js";
+import type { AdmittedProviderPackReceipt, PiChatModelLimits, PiChatProvider } from "./provider-pack-compatibility.js";
 import { providerPackPathForEnvironment } from "./provider-pack-path.js";
 import { nativeRunFailureCheck, type NativeRunTrace } from "./native-run-trace.js";
 import { ANTIGRAVITY_DISTRIBUTION_PINS, COPILOT_CLOSURE_SHA256, type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
@@ -38,19 +38,50 @@ export async function installedNativePiDriverAvailable(): Promise<boolean> {
   return true;
 }
 
-export async function readPinnedPiChatModels(provider: "openai" | "anthropic", environmentId: string) {
+function validModels(models?: Record<string, readonly string[]>) {
+  if (!models || typeof models !== "object" || Array.isArray(models)) return null;
+  const rows = Object.entries(models);
+  if (!rows.length || rows.some(([id, levels]) => !id || !Array.isArray(levels) || !levels.length
+    || levels.some(level => typeof level !== "string" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level)))) return null;
+  return new Map(rows);
+}
+
+function validLimits(limits?: Record<string, PiChatModelLimits>) {
+  if (!limits || typeof limits !== "object" || Array.isArray(limits)) return null;
+  const rows = Object.entries(limits);
+  for (const [id, row] of rows) {
+    if (!id.trim() || !row || typeof row !== "object" || Array.isArray(row) || Object.keys(row).length !== 3) return null;
+    const { contextWindow, compactAbove, input } = row;
+    if (!Number.isSafeInteger(contextWindow) || !Number.isSafeInteger(compactAbove)
+      || compactAbove <= 0 || compactAbove >= contextWindow || !Array.isArray(input) || !input.length
+      || input.some(item => item !== "text" && item !== "image") || new Set(input).size !== input.length) return null;
+  }
+  return rows.length ? new Map(rows) : null;
+}
+
+/** Read one verified manifest per selection. Damage to limits must not erase a protocol's levels. */
+export async function readPinnedPiChatCatalog(environmentId: string) {
   if (!environmentId) return null;
   try {
     const root = providerPackPathForEnvironment(environmentId);
     if (!root || !isAbsolute(root) || root === "/opt/paperclip-runner/provider-pack") return null;
     const { resolveRemoteProviderPackSource } = await import("./native-session-executor.js");
-    const models = resolveRemoteProviderPackSource(root, "pi_rpc").manifest.payload.pi_rpc?.chatModels?.[provider];
-    if (!models || typeof models !== "object" || Array.isArray(models)) return null;
-    const rows = Object.entries(models);
-    if (!rows.length || rows.some(([id, levels]) => !id || !Array.isArray(levels) || !levels.length
-      || levels.some(level => typeof level !== "string" || !["off", "minimal", "low", "medium", "high", "xhigh", "max"].includes(level)))) return null;
-    return new Map(rows);
+    const pi = resolveRemoteProviderPackSource(root, "pi_rpc").manifest.payload.pi_rpc;
+    if (!pi) return null;
+    const providers = ["openai", "anthropic", "paperclip-chat"] as const;
+    return new Map(providers.map(provider => [provider, {
+      models: validModels(pi.chatModels?.[provider]),
+      limits: validLimits(pi.chatModelLimits?.[provider]),
+    }]));
   } catch { return null; }
+}
+
+export async function readPinnedPiChatModels(provider: PiChatProvider, environmentId: string) {
+  return (await readPinnedPiChatCatalog(environmentId))?.get(provider)?.models ?? null;
+}
+
+export async function readPinnedPiChatModelLimits(provider: PiChatProvider, environmentId: string) {
+  return (await readPinnedPiChatCatalog(environmentId))?.get(provider)?.limits ?? null;
 }
 
 /** Qualified ACPX releases carry their Linux image manifest and daemon. */

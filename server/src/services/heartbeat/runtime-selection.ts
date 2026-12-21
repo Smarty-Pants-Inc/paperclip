@@ -74,6 +74,7 @@ import {
   prepareNativeSessionBootstrapPersistence,
   prepareNativeWorkspaceSync,
   type NativeRestartRecoveryClaim,
+  type PiBackupSource,
   rebindNativeSessionCheckpoint,
   type resolveHeartbeatNativeRuntimeMode,
 } from "../native-runtime/index.js";
@@ -235,6 +236,7 @@ export interface HeartbeatRuntimeSelectionInput {
     persistedNativeExecutionInput: NativeExecutionInput | null;
     persistedRunnerProfile: Record<string, unknown>;
     taskResumeSessionId: string | null;
+    piResumeSourceRunId?: string | null;
     configFreshness?: Record<string, unknown>;
     /** Skill versions whose replay kept the saved session at the fingerprint (tracker #25608). */
     skillVersionsReplayed?: ReadonlyArray<{ key: string; from: string; to: string }>;
@@ -300,6 +302,7 @@ export type HeartbeatRuntimeSelectionResult = { selected: false } | {
   pluginTaskDescription?: PluginTaskDescription;
   toolRefreshOnResume?: boolean;
   piLegacyMcpDigest?: string;
+  piBackupSource?: PiBackupSource;
   /** The checkpoint selection's verified change in available connections or notice composition. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's authorization for an edited instructions entry (the update notice was built for this turn). */
@@ -577,6 +580,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
   const openingResponsesByPrompt = new Map<string, Record<"bootstrap" | "resume", Record<string, string>>>();
   let toolRefreshOnResume: boolean | undefined;
   let piLegacyMcpDigest: string | undefined;
+  let piBackupSource: PiBackupSource | undefined;
   let allowPiConnectionNotice: ReadonlyArray<ConnectionReplay> | undefined;
   let allowPiInstructionRecovery: boolean | undefined;
   let allowPiSkillRecovery: boolean | undefined;
@@ -843,6 +847,11 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
               currentRunId: run.id,
               beforeCreatedAt: run.createdAt,
             }));
+      // A decision for one checkpoint never authorizes a different writer.
+      if (input.session.piResumeSourceRunId && resumableTaskSessionId && !run.nativeSessionId &&
+          previousNativeRun?.id !== input.session.piResumeSourceRunId) {
+        return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId: null, previousNativeRun: null };
+      }
       return { portable, nativeBootstrapHasProviderEvidence, resumableTaskSessionId, previousNativeRun };
     };
     const executionMode =
@@ -1424,9 +1433,20 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
         nativeExecution = selectedNativeExecution.execution;
         nativeResumeCheckpoint = selectedNativeExecution.checkpoint;
       }
+      if (!nativeResumeCheckpoint) piLegacyMcpDigest = undefined;
+      // Only the checkpoint chosen after the account check can name a backup.
+      // Keep this proof local to the new turn, never in the persisted input.
+      if (nativeResumeCheckpoint?.providerSessionId && previousNativeRun &&
+          previousNativeRun.id === input.session.piResumeSourceRunId &&
+          selectedNativeExecution.normalizedSessionId === taskResumeSessionId &&
+          savedExecution.binding.runId === previousNativeRun.id &&
+          savedExecution.provider.kind === "pi_rpc" && nativeExecution.provider.kind === "pi_rpc" &&
+          savedExecution.provider.model !== nativeExecution.provider.model) {
+        piBackupSource = { runId: previousNativeRun.id, provider: savedExecution.provider,
+          providerSessionId: nativeResumeCheckpoint.providerSessionId };
+      }
       // Fork (pi_rpc): a kept session that takes a changed runtime prompt from this launch (a release) is recorded on the run, once its
       // checkpoint was selected: the run it came from and the two prompt revisions, never the text.
-      if (!nativeResumeCheckpoint) piLegacyMcpDigest = undefined;
       if (nativeResumeCheckpoint && previousNativeRun && "runtimeContext" in savedExecution && "runtimeContext" in nativeExecution
         && piRuntimePromptRefreshMatches(piLiveAppComparison(savedExecution, nativeExecution, { toolRefreshOnResume, piLegacyMcpDigest }),
           nativeExecution, { toolRefreshOnResume, allowPiSkillVersionChange, allowPiInstructionChange })) {
@@ -1784,7 +1804,7 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
       })
       .where(eq(heartbeatRuns.id, run.id)));
   }
-  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, allowPiConnectionNotice,
+  return { selected: true, nativeExecution, nativeRunnerInstanceId, pluginTaskDescription, toolRefreshOnResume, piLegacyMcpDigest, piBackupSource, allowPiConnectionNotice,
     allowPiInstructionChange: allowPiInstructionRecovery, allowPiSkillVersionChange: allowPiSkillRecovery, getNativeFreshSessionHandoff, nativeWorkspaceSync };
 }
 
@@ -1794,12 +1814,14 @@ async function selectHeartbeatRuntimeOnce(db: Db, input: HeartbeatRuntimeSelecti
  */
 export function resumeAuthorizationsFor(selection: {
   piLegacyMcpDigest?: string;
+  piBackupSource?: PiBackupSource;
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
 }) {
   return {
     piLegacyMcpDigest: selection.piLegacyMcpDigest,
+    piBackupSource: selection.piBackupSource,
     allowPiConnectionNotice: selection.allowPiConnectionNotice,
     allowPiInstructionChange: selection.allowPiInstructionChange,
     allowPiSkillVersionChange: selection.allowPiSkillVersionChange,

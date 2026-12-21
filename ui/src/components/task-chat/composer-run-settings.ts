@@ -9,9 +9,11 @@ export interface ComposerRunSettings {
   model: string | null;
   effort: string | null;
   fast: boolean;
+  aiConnection?: IssueAssigneeAdapterOverrides["aiConnection"] | null;
 }
 
 export const DEFAULT_COMPOSER_RUN_SETTINGS: ComposerRunSettings = { model: null, effort: null, fast: false };
+export const piModelName = (id: string) => id.replace(/^paperclip\//, "");
 export const EFFORT_LABELS: Record<string, string> = {
   off: "Off", minimal: "Minimal", low: "Low", medium: "Medium", high: "High",
   xhigh: "Extra High", max: "Max", ultra: "Ultra",
@@ -136,6 +138,7 @@ export function readComposerRunSettings(overrides: IssueAssigneeAdapterOverrides
   return {
     model: typeof config.model === "string" ? config.model : null,
     effort: typeof effortValue === "string" ? effortValue : null,
+    ...(overrides?.aiConnection ? { aiConnection: overrides.aiConnection } : {}),
     fast: adapterType === "codex_local" && config.fastMode === true,
   };
 }
@@ -171,7 +174,10 @@ export function mergeComposerRunSettings(
   if (settings.effort && effortKey) config[effortKey] = settings.effort;
   if (settings.fast && adapterType === "codex_local") config.fastMode = true;
   const useProjectWorkspace = reassigned ? undefined : previous?.useProjectWorkspace;
-  return Object.keys(config).length || useProjectWorkspace !== undefined
-    ? { ...(Object.keys(config).length ? { adapterConfig: config } : {}), ...(useProjectWorkspace !== undefined ? { useProjectWorkspace } : {}) }
+  // Only the server writes the person record. Never carry an old connection into a reset or reassignment.
+  const aiConnection = !reassigned && settings.model && effortKey === "piRpcThinkingLevel" ? settings.aiConnection : null;
+  return Object.keys(config).length || useProjectWorkspace !== undefined || aiConnection
+    ? { ...(Object.keys(config).length ? { adapterConfig: config } : {}),
+        ...(aiConnection ? { aiConnection } : {}), ...(useProjectWorkspace !== undefined ? { useProjectWorkspace } : {}) }
     : null;
 }

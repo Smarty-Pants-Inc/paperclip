@@ -117,7 +117,8 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { bindRefusedPiSession } from "./pi-checkpoint.js";
+import { guardPiRecovery, PI_CHECKPOINT_IDENTITY_REFUSED, findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -7062,7 +7063,16 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
     const sameScope = priorExecution.binding.runId === input.identity.runId &&
       nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution);
     if (!sameScope) return "scope_mismatch";
-    const lifecycle = await runnerdAuthorityLifecycleWithVerifiedBackup(input);
+    // The suspended backup belongs to the terminal owner, whose Pi model can
+    // differ from the new turn's. Rebuild its exact provider input only; all
+    // current workspace, session, contract and directory checks still apply.
+    const changedPiModel = priorExecution.binding.runId !== input.execution.binding.runId &&
+      priorExecution.provider.kind === "pi_rpc" && input.execution.provider.kind === "pi_rpc" &&
+      priorExecution.provider.model !== input.execution.provider.model &&
+      nativeSessionProvidersMatchAcrossPiSelections(priorExecution.provider, input.execution.provider);
+    const lifecycle = await runnerdAuthorityLifecycleWithVerifiedBackup(changedPiModel
+      ? { ...input, execution: { ...input.execution, provider: priorExecution.provider } as NativeExecutionInput }
+      : input);
     if (lifecycle === "suspended") return "verified";
     const directLifecycle = runnerdAuthorityLifecycle(
       input.root,
@@ -8703,6 +8713,7 @@ export async function migrateRunnerdStateRootForExecution(
 }
 
 async function migrateRunnerdStateRoot(input: {
+  piBackupSource?: PiBackupSource;
   db: Db;
   execution: NativeExecutionInput;
   preparedExecutionAdmission?: NativePreparedExecutionAdmission;
@@ -8801,6 +8812,7 @@ async function migrateRunnerdStateRoot(input: {
       const backupIdentity = readRunnerdDurableIdentity(scoped);
       if (typeof backupIdentity?.runnerInstanceId === "string") await recordedCompatibleNativeHarnessBackupManifests({
         db: input.db, root: scoped, execution: input.execution, runnerInstanceId: backupIdentity.runnerInstanceId,
+        piBackup: !input.restartRecovery ? bindPiBackup(input.execution, input.piBackupSource, backupIdentity) : undefined,
       });
     }
     await assertCleanupActivationCommitted(input.db, scoped, input.execution);
@@ -11561,7 +11573,23 @@ export function shouldRestoreNativeHarnessBackupIntoSandbox(input: {
   );
 }
 
+export type PiBackupSource = {
+  runId: string;
+  provider: NativeExecutionInput["provider"];
+  providerSessionId: string;
+};
+
+function bindPiBackup(execution: NativeExecutionInput, source?: PiBackupSource, identity?: Record<string, unknown>) {
+  if (!source || !identity || !durableIdentityMatchesSession(identity, execution) ||
+      source.runId !== identity.runId || source.runId === execution.binding.runId ||
+      !nativeSessionProvidersMatchAcrossPiSelections(source.provider, execution.provider)) return undefined;
+  return { ...source, identity };
+}
+
+type BoundPiBackup = ReturnType<typeof bindPiBackup>;
+
 function compatibleNativeHarnessBackupManifests(input: {
+  piBackup?: BoundPiBackup;
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
@@ -11588,14 +11616,21 @@ function compatibleNativeHarnessBackupManifests(input: {
       continue;
     }
     if (!manifest || manifest.normalizedSessionId !== nativeSessionKey(input.execution)) continue;
+    // A model switch restores only the selected thread of the suspended writer.
+    // In particular, an older backup may match the destination on a return.
+    const source = input.piBackup;
+    if (source && (record(manifest.providerSessionIdentity).providerSessionId !== source.providerSessionId ||
+        runnerdAuthorityLifecycle(candidateRoot, source.identity) !== "suspended")) continue;
     const mismatches = [
       ["schema", manifest.schema !== "paperclip.native-harness-backup.v1"],
       ["runnerInstanceId", manifest.runnerInstanceId !== input.runnerInstanceId],
       ["providerKind", manifest.providerKind !== profile.providerKind],
       ["driverKind", manifest.driverKind !== profile.driverKind],
-      ["environmentFingerprint", manifest.environmentFingerprint !== (expectedFingerprint ??= nativeHarnessEnvironmentFingerprint(input.execution)) &&
-        !matchesNativeSessionProviderLevelVariant(input.execution.provider, provider =>
-          manifest.environmentFingerprint === nativeHarnessEnvironmentFingerprint({ ...input.execution, provider } as NativeExecutionInput))],
+      ["environmentFingerprint", source
+        ? manifest.environmentFingerprint !== nativeHarnessEnvironmentFingerprint({ ...input.execution, provider: source.provider } as NativeExecutionInput)
+        : manifest.environmentFingerprint !== (expectedFingerprint ??= nativeHarnessEnvironmentFingerprint(input.execution)) &&
+          !matchesNativeSessionProviderLevelVariant(input.execution.provider, provider =>
+            manifest.environmentFingerprint === nativeHarnessEnvironmentFingerprint({ ...input.execution, provider } as NativeExecutionInput))],
       ["runnerContractVersion", manifest.runnerContractVersion !== RUNNERD_BINARY_CONTRACT_VERSION],
       ["providerSessionIdentity", !providerSessionIdentityIsPresent(manifest.providerSessionIdentity)],
       ["directories", !Array.isArray(manifest.directories) || canonicalJson(expectedNames) !==
@@ -11613,6 +11648,7 @@ function compatibleNativeHarnessBackupManifests(input: {
 
 /** Await the run warning before state classification can archive this backup. */
 async function recordedCompatibleNativeHarnessBackupManifests(input: {
+  piBackup?: BoundPiBackup;
   db: Db; root: string; execution: NativeExecutionInput; runnerInstanceId: string;
 }) {
   const mismatchedFields = new Set<string>();
@@ -11693,6 +11729,7 @@ function nativeHarnessBackupManifest(
 
 /** `verifyNativeHarnessBackup` for run paths: the same checks, streamed. */
 export async function verifyNativeHarnessBackupStreamed(input: {
+  piBackup?: BoundPiBackup;
   root: string;
   execution: NativeExecutionInput;
   runnerInstanceId: string;
@@ -14236,6 +14273,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   piLegacyMcpDigest?: string;
+  piBackupSource?: PiBackupSource;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -15464,6 +15502,7 @@ async function executePaperclipNativeSessionAttempt(
       db: input.db,
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
+      piBackupSource: input.piBackupSource,
       allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
       retainedWarmOwnerRunId: idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) ?? remoteWarmRecovery?.identity.runId,
       allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
@@ -15950,6 +15989,7 @@ async function executePaperclipNativeSessionAttempt(
       db: input.db,
       execution: input.execution,
       preparedExecutionAdmission: input.preparedExecutionAdmission,
+      piBackupSource: input.piBackupSource,
       allowVerifiedBackup: true,
       retainedWarmOwnerRunId: undefined,
       allowLocalRecovery: false,
@@ -17928,7 +17968,7 @@ async function executePaperclipNativeSessionAttempt(
               && input.restartRecovery.runId === input.execution.binding.runId,
             turnTimeoutMs: input.turnTimeoutMs,
             backend:
-              input.backend ??
+              (input.backend && input.execution.provider.kind === "pi_rpc" ? guardPiRecovery(input.backend) : input.backend) ??
               runnerdBackend ??
               createNativeSessionBackend(input.execution, {
                 runnerInstanceId: input.runnerInstanceId,
@@ -19007,8 +19047,12 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
-      const message = nativeStartupFailureMessage(sourceFailureCode,
-        redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+      const checkpointStop = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED && input.execution.provider.kind === "pi_rpc"
+        ? findNativeCheckpointResumeRefusal(error) : null;
+      const identityRefused = checkpointStop?.reason === PI_CHECKPOINT_IDENTITY_REFUSED;
+      const message = identityRefused ? redactOutputText(checkpointStop.message).slice(0, 2_000)
+        : nativeStartupFailureMessage(sourceFailureCode, redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+      const checkpointAction = identityRefused ? message : NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION;
       // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
@@ -19199,6 +19243,10 @@ async function executePaperclipNativeSessionAttempt(
           if (!stillWritable) rejectStaleFailureOwner();
           throw unsettledFailure;
         }
+        if (identityRefused && executionStatusDeliveryId && updatedRun.nativeSessionId && updatedRun.nativeIssueId) {
+          await bindRefusedPiSession(tx, { companyId: updatedRun.companyId, agentId: updatedRun.agentId,
+            issueId: updatedRun.nativeIssueId, sessionId: updatedRun.nativeSessionId, runId: updatedRun.id });
+        }
         // A run that left running wakes its workspace-busy waiters once this
         // transaction commits, never under its run lock.
         if (runBeforeWrite?.status === "running" && executionStatusDeliveryId !== null)
@@ -19317,7 +19365,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                    ? checkpointAction
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -19544,7 +19592,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                ? checkpointAction
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"
@@ -23208,6 +23256,7 @@ export async function createRunnerdBackend(input: {
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   piLegacyMcpDigest?: string;
+  piBackupSource?: PiBackupSource;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -23333,6 +23382,7 @@ export async function createRunnerdBackend(input: {
         db: input.db,
         execution: input.execution,
         preparedExecutionAdmission: input.preparedExecutionAdmission,
+        piBackupSource: input.piBackupSource,
         allowVerifiedBackup: input.runnerExecutionTarget?.kind === "remote",
         retainedWarmOwnerRunId: undefined,
         allowLocalRecovery: input.runnerExecutionTarget?.kind !== "remote",
@@ -24608,6 +24658,7 @@ async function createRunnerdBackendWithinSessionClaim(
     (!input.remoteWarmRecovery || (!input.remoteWarmRecovery.reuseProcess &&
       REMOTE_RUNNER_IDENTITY_FIELDS.every(field => durableIdentity[field] === input.remoteWarmRecovery!.identity[field])))
     ? durableIdentity : undefined;
+  const piBackup = bindPiBackup(input.execution, input.piBackupSource, piPackPredecessor);
   const predecessorProviderDigest = piPackPredecessor
     ? await recordedPiPredecessorProviderDigest({ db: input.db, execution: input.execution,
         identity: piPackPredecessor, warmPreviousExecution: input.remoteWarmRecovery?.previousExecution,
@@ -25261,6 +25312,7 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new Error(`runner_harness_state_mismatch: provider_identity_incomplete (${durableProviderCheckpointFailureReason(input.execution, providerState)}${restartRefusal})`);
     }
     const previousManifest = (await recordedCompatibleNativeHarnessBackupManifests({
+      piBackup,
       db: input.db,
       root,
       execution: input.execution,
@@ -25679,7 +25731,7 @@ async function createRunnerdBackendWithinSessionClaim(
   // hashed once.
   let retiredSourceBackup: VerifiedHarnessBackup | null = null;
   const retiredSourceBackupAuthorized = async (): Promise<boolean> => {
-    const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId });
+    const backup = await verifyNativeHarnessBackupStreamed({ db: input.db, root, execution: input.execution, runnerInstanceId: input.runnerInstanceId, piBackup });
     const sessionId = nativeSessionKey(input.execution);
     if (!backup || !sessionId) return false;
     retiredSourceBackup = backup;
@@ -25696,6 +25748,7 @@ async function createRunnerdBackendWithinSessionClaim(
       throw new Error("runner_harness_backup_unavailable");
     }
     const backup = retiredSourceBackup ?? interruptedStart ?? await verifyNativeHarnessBackupStreamed({
+      piBackup,
       db: input.db,
       root,
       execution: input.execution,

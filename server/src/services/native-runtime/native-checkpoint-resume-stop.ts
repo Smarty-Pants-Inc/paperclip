@@ -1,4 +1,7 @@
 import { readProviderFailure } from "@paperclipai/shared";
+import type { NativeSessionBackend } from "../../vendor/paperclip-runner/index.js";
+
+export const PI_CHECKPOINT_IDENTITY_REFUSED = "pi_native_checkpoint_identity_unverified";
 
 /**
  * Ours (smarty-dev#22286, T11c). An exact resume refused because the saved checkpoint is proven
@@ -20,7 +23,7 @@ export const NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION =
   "Paperclip stopped instead of starting a new conversation: the saved conversation could not be resumed exactly, because its checkpoint is older than (or missing beside) what was already saved. Nothing was re-sent and the conversation was not replaced. Repair the saved checkpoint before you retry: a Retry that cannot resume it may start a new conversation.";
 
 export type NativeCheckpointResumeRefusalReason =
-  | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused";
+  | typeof PI_CHECKPOINT_IDENTITY_REFUSED | "stale_backup" | "pi_history_checkpoint_stale" | "pi_history_checkpoint_missing" | "pi_crash_resume_refused";
 
 /** The refusal keeps its original message, so its existing readers still find its words. */
 export class NativeCheckpointResumeRefusedError extends Error {
@@ -32,7 +35,7 @@ export class NativeCheckpointResumeRefusedError extends Error {
 }
 
 /** The Pi proxy names the driver's refusal by this providerCode (paperclip-pi-driver, Store 2026-12-14). */
-const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>(["pi_history_checkpoint_stale", "pi_history_checkpoint_missing"]);
+const PI_REFUSAL_CODES = new Set<NativeCheckpointResumeRefusalReason>([PI_CHECKPOINT_IDENTITY_REFUSED, "pi_history_checkpoint_stale", "pi_history_checkpoint_missing"]);
 
 /** The stable start of each refusal's own words. A wrapper may stringify the error, and the Pi
  * driver appends diagnostics after its prefix, so only these prefixes are matched. */
@@ -72,6 +75,11 @@ export function findNativeCheckpointResumeRefusal(error: unknown, depth = 0): Na
     ?? piCheckpointRefusalInProviderFailure(value.recoveryProviderFailure)
     ?? piCheckpointRefusalInProviderFailure(detail?.providerFailure)
     ?? nativeCheckpointRefusalInText(message);
+  if (reason === PI_CHECKPOINT_IDENTITY_REFUSED) {
+    const failure = [value.providerFailure, value.recoveryProviderFailure, detail?.providerFailure]
+      .map(item => readProviderFailure(item)).find(item => item?.provider === "pi_rpc" && item.providerCode === reason);
+    return new NativeCheckpointResumeRefusedError(reason, failure?.message || reason, { cause: error });
+  }
   if (reason) return new NativeCheckpointResumeRefusedError(reason, message || reason, { cause: error });
   const nested = findNativeCheckpointResumeRefusal(value.cause, depth + 1);
   if (nested) return nested;
@@ -87,7 +95,8 @@ export function nativeCheckpointRefusalInRecovery(result: {
   if (result.recovered) return null;
   const refusal = findNativeCheckpointResumeRefusal(result.cause) ?? (() => {
     const reason = piCheckpointRefusalInProviderFailure(result.providerFailure) ?? nativeCheckpointRefusalInText(result.reason);
-    return reason ? new NativeCheckpointResumeRefusedError(reason, result.reason || reason,
+    const message = reason === PI_CHECKPOINT_IDENTITY_REFUSED ? readProviderFailure(result.providerFailure)?.message : null;
+    return reason ? new NativeCheckpointResumeRefusedError(reason, message || result.reason || reason,
       result.cause !== undefined ? { cause: result.cause } : undefined) : null;
   })();
   // Keep the typed provider evidence as the runtime does for a refused resume (evidence only, not discoverable as a startup failure).
@@ -96,4 +105,23 @@ export function nativeCheckpointRefusalInRecovery(result: {
   if (refusal && result.providerFailedStage !== undefined)
     Object.defineProperty(refusal, "providerFailedStage", { value: result.providerFailedStage, enumerable: false, configurable: true });
   return refusal;
+}
+
+/** Direct backends do not pass through the managed Runner's recovery guard.
+ * Do not let the runtime replace a refused checkpoint and submit the turn. */
+export function guardPiRecovery(backend: NativeSessionBackend): NativeSessionBackend {
+  if (!backend.recoverSession) return backend;
+  return {
+    preparedTaskConstraints: backend.preparedTaskConstraints,
+    descriptor: () => backend.descriptor(),
+    openSession: input => backend.openSession(input),
+    openReplacementSession: backend.openReplacementSession?.bind(backend),
+    stopSandboxAfterProviderCrash: backend.stopSandboxAfterProviderCrash?.bind(backend),
+    async recoverSession(snapshot, options) {
+      const result = await backend.recoverSession!(snapshot, options);
+      const refusal = nativeCheckpointRefusalInRecovery(result);
+      if (refusal) throw refusal;
+      return result;
+    },
+  };
 }

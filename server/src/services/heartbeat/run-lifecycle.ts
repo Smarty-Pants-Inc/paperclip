@@ -3424,6 +3424,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       : null;
     const classification = classifyRunLiveness({
       ...await buildRunLivenessInput(run, resultJson),
+      contextSnapshot: run.contextSnapshot,
       authenticationRepairRequested: Boolean(authRepair?.interactionId),
       githubConnectionRequested: Boolean(githubConnectionRequest?.interactionId),
     });

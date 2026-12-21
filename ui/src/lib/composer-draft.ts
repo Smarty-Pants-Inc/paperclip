@@ -388,6 +388,8 @@ export interface ComposerSendRequest {
   nativeCommand?: "swarm";
   /** Preserve explicit choices across retries; Steer only controls local presentation. */
   chatDelivery?: ChatSendDelivery;
+  /** Retain the original choice, including an explicit default, on a lost response. */
+  chatSelection?: import("@paperclipai/shared").IssueChatSelection;
 }
 
 export interface ComposerDraftSubmission {
@@ -422,7 +424,8 @@ function isNullableString(value: unknown): value is string | null {
 export function isComposerSendRequest(value: unknown): value is ComposerSendRequest {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
-  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "chatDelivery"].includes(key))) return false;
+  if (!Object.keys(row).every((key) => ["body", "reopen", "reassignment", "attachmentIds", "runSettings", "nativeCommand", "chatDelivery", "chatSelection"].includes(key))) return false;
+  if (row.chatSelection != null && (typeof row.chatSelection !== "object" || Array.isArray(row.chatSelection))) return false;
   if (row.chatDelivery !== undefined) {
     const delivery = row.chatDelivery as Partial<ChatSendDelivery> | null;
     if (!delivery || typeof delivery.runId !== "string" || !["steer", "queue", "interrupt"].some(mode => mode === delivery.mode)

@@ -27,6 +27,7 @@ type AgentJourney = Exclude<keyof typeof agentJourneyRuns,
   | "question-answer-resume"
   | "followup-while-running"
   | "chat-continuity"
+  | "chat-model-switch"
   | "file-input-answer"
   | "routine-scheduled-run"
   | "agent-settings-persistence"

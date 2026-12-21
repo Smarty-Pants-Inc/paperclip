@@ -27,7 +27,8 @@ import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { beforeCapTurn, refuseCapRetry, withdrawCapForRetry } from "./native-runtime/cap-start.fork.js";
 import { liveExecutionOwnerCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { personRetryOwedQuestionIds, undeliveredContinuation } from "./fresh-continuation-retry-fold.js";
-import { type TaskRetryModelCorrection } from "@paperclipai/shared";
+import { assertPersonMayPick } from "./person-pick.js";
+import { sameRetryConnection, type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
 import { applyPiChatModelCorrection, isPiChatStartupModelRejection, piChatModelRetrySelectionSchema, readPiChatTerminalAttempt,
   resolvePiChatModelCorrection, type PiChatModelRetrySelection } from "./native-runtime/pi-chat-model-retry.js";
@@ -372,7 +373,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
         throw conflict("This retry request belongs to a different task or user.");
       const intent = readTaskRetryIntent(sameRequest.payload);
       if ((input.modelCorrection || intent?.modelCorrection) && (intent?.sourceRunId !== input.observedRunId ||
-          input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort))
+          input.modelCorrection?.model !== intent?.modelCorrection?.model || input.modelCorrection?.effort !== intent?.modelCorrection?.effort ||
+          !sameRetryConnection(input.modelCorrection?.aiConnection, intent?.modelCorrection?.aiConnection)))
         throw conflict("This Retry request already names a different model choice or run.");
       const [coalescedRun] = sameRequest.status === "coalesced" && sameRequest.runId
         ? await tx.select({ id: heartbeatRuns.id, status: heartbeatRuns.status }).from(heartbeatRuns)
@@ -408,6 +410,7 @@ function admitTaskRetry(input: TaskRetryRequest) {
         await readPiChatTerminalAttempt(tx as unknown as Db, latest));
     let modelCorrection: PiChatModelRetrySelection | undefined;
     if (input.modelCorrection) {
+      assertPersonMayPick(issue, input.actorId);
       if (!startupModelRefused || issue.conversationUserId !== input.actorId || input.initiatedBy || input.retryAction ||
           typeof provider.model !== "string" || latest.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration ||
           !(await personRetryOwedQuestionIds(db, { companyId: issue.companyId, issueId: issue.id, agentId: latest.agentId,
@@ -418,12 +421,21 @@ function admitTaskRetry(input: TaskRetryRequest) {
       if (agent?.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")
         throw conflict("This agent no longer uses the provider that refused the model.");
       const resolvedModel = resolvePiChatModelCorrection(agent, issue.assigneeAdapterOverrides, input.modelCorrection);
-      if (resolvedModel === provider.model) throw conflict("Choose a different model before retrying this message.");
+      const reset = input.modelCorrection.aiConnection === null && input.modelCorrection.effort === null;
+      if (reset && resolvedModel !== agent.adapterConfig.model)
+        throw conflict("The agent default changed. Choose a model again before retrying.");
+      const previous = parseObject(latest.contextSnapshot?.aiSelection);
+      const next = input.modelCorrection.aiConnection ?? parseObject(agent.runtimeConfig.aiConnection);
+      if (resolvedModel === provider.model && (!previous.grantId || previous.grantId === next.grantId))
+        throw conflict("Choose a different model or account before retrying this message.");
       // The level the run will use: the chosen one, or the agent's own when the choice leaves it unset.
       await input.validateModelCorrection?.(tx as unknown as Db, agent, normalizePiIssueModelSelection(agent,
-        applyPiChatModelCorrection(issue.assigneeAdapterOverrides, input.modelCorrection.model, input.modelCorrection.effort)));
+        applyPiChatModelCorrection(issue.assigneeAdapterOverrides, input.modelCorrection)));
       modelCorrection = piChatModelRetrySelectionSchema.safeParse({
         ...input.modelCorrection, resolvedModel, sessionGeneration: issue.conversationSessionGeneration,
+        ...(input.modelCorrection.aiConnection || reset ? {
+          personPick: { act: reset ? "reset" : "pick", userId: input.actorId, at: new Date().toISOString() },
+        } : {}),
       }).data;
       if (!modelCorrection) throw unprocessable("Choose a valid provider/model before retrying this message.");
     }
@@ -550,7 +562,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       active = undefined;
     }
     if (active && modelCorrection && (activeIntent?.modelCorrection?.resolvedModel !== modelCorrection.resolvedModel ||
-        activeIntent.modelCorrection.effort !== modelCorrection.effort))
+        activeIntent.modelCorrection.effort !== modelCorrection.effort ||
+        !sameRetryConnection(activeIntent.modelCorrection.aiConnection, modelCorrection.aiConnection)))
       throw conflict("A Retry is already waiting for this message with another model selection.");
     const id = randomUUID();
     const intent: TaskRetryIntent = { schema: "paperclip.task-retry.v1", generationId: active?.id ?? id,
@@ -686,7 +699,8 @@ function admitTaskRetry(input: TaskRetryRequest) {
       action: "issue.retry_requested", entityType: "issue", entityId: issue.id, runId: latest.id,
       details: { requestId: active?.id ?? id, sourceRunId: latest.id, attachedToExistingWork: Boolean(active || busy),
         ...(replacedRequestId ? { replacedRequestId } : {}),
-        ...(modelCorrection ? { modelCorrection: { model: modelCorrection.resolvedModel, effort: modelCorrection.effort } } : {}),
+        ...(modelCorrection ? { modelCorrection: { model: modelCorrection.resolvedModel, effort: modelCorrection.effort,
+          aiConnection: modelCorrection.aiConnection } } : {}),
         ...(input.initiatedBy ? { initiatedBy: input.initiatedBy, onBehalfOfUserId: input.actorId } : {}) } });
     return { requestId: active?.id ?? id, accepted: true, stale: false, observedRunId: latest.id,
       chatActionId: intent.chatActionId,

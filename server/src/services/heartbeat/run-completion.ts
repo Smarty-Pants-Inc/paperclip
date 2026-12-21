@@ -76,7 +76,7 @@ import { isStorageUnavailableError, STORAGE_CREDENTIALS_REJECTED_MESSAGE, STORAG
 import { type RunSessionOutcome, resolveNextSessionState, normalizeUsageTotals, resolveCacheAdjustedCostUsd, resolveLedgerBiller, resolveLedgerCostStatus, normalizeLedgerBillingType, shouldResetTaskSessionForWake } from "./run-state.js";
 import { expediteFreshContinuationChecks, nativeSessionUntouchedByRun } from "../fresh-continuation-fallback.js";
 import { NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "../native-runtime/native-terminal-hold.js";
-import { NATIVE_CHECKPOINT_RESUME_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
+import { NATIVE_CHECKPOINT_RESUME_REFUSED, findNativeCheckpointResumeRefusal, PI_CHECKPOINT_IDENTITY_REFUSED } from "../native-runtime/native-checkpoint-resume-stop.js";
 import { SESSION_CANNOT_CONTINUE_CODES } from "../native-runtime/retry-keeps-session.js";
 import { readGitConnectionFailure } from "../git-connection-failure.js";
 import { CONFIGURATION_INCOMPLETE_FAILURE_CODE, ConfigurationIncompleteFailure } from "./run-preparation.js";
@@ -2359,8 +2359,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           // run's own wake asked for a fresh session.
           // A refused crash resume never opened a turn. Re-publishing the pointer
           // from preparation would undo a concurrent Reset Sessions or a new writer.
-          const sessionUntouched = (livenessRun.contextSnapshot?.requireSameSession === true &&
-            nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED) || (taskKey && !goalCheckpointSession.current
+          const sessionUntouched = (nativeTerminalFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED &&
+            (livenessRun.contextSnapshot?.requireSameSession === true ||
+              findNativeCheckpointResumeRefusal(err)?.reason === PI_CHECKPOINT_IDENTITY_REFUSED)) || (taskKey && !goalCheckpointSession.current
             && !shouldResetTaskSessionForWake(livenessRun.contextSnapshot)
             && await nativeSessionUntouchedByRun(db, { ...livenessRun, errorCode: failureErrorCode }).catch(() => false));
           // A native run that opened a session keeps that session for the task even when it fails, as completeRun

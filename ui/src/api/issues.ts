@@ -4,7 +4,7 @@ import type { RunForIssue } from "./activity";
 import type { ActiveRunForIssue, LiveRunForIssue } from "./heartbeats";
 import type { IssueSummary } from "@paperclipai/shared";
 import type { ExecutionReconciliation } from "@paperclipai/shared";
-import type { IssueContextUsage } from "@paperclipai/shared";
+import type { IssueContextUsage, IssuePiSelectionRow } from "@paperclipai/shared";
 import type {
   AcceptedPlanDecompositionSummary,
   AskUserQuestionsAnswer,
@@ -443,6 +443,8 @@ export const issuesApi = {
     options
       ? api.get<Issue>(`/issues/${id}`, options)
       : api.get<Issue>(`/issues/${id}`),
+  piSelectionRows: (id: string, agentId: string) =>
+    api.get<IssuePiSelectionRow[]>(`/issues/${encodeURIComponent(id)}/pi-selection-rows?${new URLSearchParams({ agentId })}`),
   getContextUsage: (id: string) => api.get<IssueContextUsage | null>(`/issues/${id}/context-usage`),
   compactContext: (id: string) =>
     api.post<{ requestId: string; runId: string }>(`/issues/${id}/context/compact`, {}),
@@ -812,6 +814,7 @@ export const issuesApi = {
     literalBody?: boolean,
     resubmittedCommentIds?: readonly string[],
     bodyFormat?: "plain",
+    chatSelection?: import("@paperclipai/shared").IssueChatSelection,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
@@ -820,6 +823,7 @@ export const issuesApi = {
         ...(bodyFormat ? { bodyFormat } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
+        ...(chatSelection !== undefined ? { chatSelection } : {}),
         ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),

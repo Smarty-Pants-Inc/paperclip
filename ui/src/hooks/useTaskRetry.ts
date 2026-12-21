@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import type { Issue, TaskRetryModelCorrection } from "@paperclipai/shared";
+import { sameRetryConnection, type Issue, type TaskRetryModelCorrection } from "@paperclipai/shared";
 import { ApiError } from "../api/client";
 import { issuesApi } from "../api/issues";
 import { queryKeys } from "../lib/queryKeys";
@@ -121,7 +121,8 @@ export function useTaskRetry(issue: Issue | undefined) {
     // An unanswered request keeps its key only for the same task, run, action and model choice.
     const kept = request.current;
     if (kept?.issueId !== issue.id || kept.observedRunId !== observedRunId || kept.retryAction !== retryAction ||
-        kept.modelCorrection?.model !== modelCorrection?.model || kept.modelCorrection?.effort !== modelCorrection?.effort) request.current = null;
+        kept.modelCorrection?.model !== modelCorrection?.model || kept.modelCorrection?.effort !== modelCorrection?.effort ||
+        !sameRetryConnection(kept.modelCorrection?.aiConnection, modelCorrection?.aiConnection)) request.current = null;
     if (!request.current) requestIssue.current = issue;
     mutation.reset();
     request.current ??= { issueId: issue.id, identifier: issue.identifier, idempotencyKey: createUuid(), observedRunId,

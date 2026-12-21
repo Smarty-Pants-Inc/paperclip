@@ -16,6 +16,7 @@ import { deriveTaskKey } from "./run-preparation.js";
 import { isCanonicalUuid, sqlPositiveIntLiteral } from "../../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { isConversation } from "../agent-conversations.js";
+import { withPiCheckpoint } from "../native-runtime/pi-checkpoint.js";
 import { taskSessionLinkReplaceable } from "../native-runtime/native-task-session-publication.js";
 import fs from "node:fs/promises";
 import {
@@ -1998,11 +1999,13 @@ export function createHeartbeatRunState(db: Db) {
     // `agentSessions.close` deletes it. A run that finalizes after the plugin
     // closed its session must not re-create the row.
     if (!existing && PLUGIN_SESSION_TASK_KEY.test(input.taskKey)) return null;
+    const sessionParamsJson = input.adapterType === "paperclip_runner" && isCanonicalUuid(input.taskKey)
+      ? await withPiCheckpoint(tx, input, existing?.sessionParamsJson ?? null) : input.sessionParamsJson;
     if (existing) {
       return tx
         .update(agentTaskSessions)
         .set({
-          sessionParamsJson: input.sessionParamsJson,
+          sessionParamsJson,
           sessionDisplayId: input.sessionDisplayId,
           lastRunId: input.lastRunId,
           lastError: input.lastError,
@@ -2020,7 +2023,7 @@ export function createHeartbeatRunState(db: Db) {
         agentId: input.agentId,
         adapterType: input.adapterType,
         taskKey: input.taskKey,
-        sessionParamsJson: input.sessionParamsJson,
+        sessionParamsJson,
         sessionDisplayId: input.sessionDisplayId,
         lastRunId: input.lastRunId,
         lastError: input.lastError,

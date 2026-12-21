@@ -426,6 +426,9 @@ export function aiConnectionService(db: Db) {
     return {
       connection,
       grant,
+      grantScope: grant.kind === "organization"
+        ? (selection.audience.length ? "named_people" as const : "company" as const)
+        : "personal" as const,
       agySignIn,
       attribution: {
         connectionId: connection.id,

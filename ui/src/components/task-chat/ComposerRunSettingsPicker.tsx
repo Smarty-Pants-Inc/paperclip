@@ -22,12 +22,14 @@ import {
   EFFORT_LABELS, readComposerRunSettings, supportsComposerModel,
   type ComposerRunSettings,
 } from "./composer-run-settings";
+import { PiModelChoices, piPick, selectedPiRow, usePiModelChoices } from "./PiModelChoices";
 import "./composer-run-settings.css";
 import { ToolDisplayContext } from "./expansion-state";
 import { useReasoningDisplay, type ReasoningDisplay } from "./reasoning-display";
 import { AgentChatDeliverySetting } from "./agent-chat-delivery";
 
 interface Props {
+  issueId?: string | null;
   companyId: string;
   assigneeValue: string;
   currentAssigneeValue: string;
@@ -104,7 +106,7 @@ function AnimatedBody({ children }: { children: ReactNode }) {
 }
 
 export function ComposerRunSettingsPicker({
-  companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
+  issueId, companyId, assigneeValue, currentAssigneeValue, options, agents, overrides,
   settings, rememberTaskSettings = false, onSettingsChange, onAssigneeChange, allowAssigneeChange = true, disabled = false, mobile: mobileProp, triggerRef, modelOptionsOverride, renderAssigneeIdentity,
   triggerLayout = "inline",
   initialOpen = false, initialView = "settings", initialModelSearch = "", initialAssigneeSearch = "", steerUnavailable = false, showDeliveryDefault = false,
@@ -143,8 +145,11 @@ export function ComposerRunSettingsPicker({
   const poolId = binding?.mode === "router" ? binding.connectionId : undefined;
   const nativeCatalog = nativeTaskModelCatalogOptions(agent);
   const acpxAgent = agent?.adapterType === "paperclip_runner" && provider === "acpx" && typeof agent.adapterConfig.acpxAgent === "string" ? agent.adapterConfig.acpxAgent : undefined;
-  const connectionModels = useConnectionModels(agent && modelSupported && !modelOptionsOverride ? companyId : null, aiConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data, aiRoutingHarness(agent?.adapterType ?? "", provider, acpxAgent));
-  const preferenceScope = rememberTaskSettings && agent && modelSupported
+  // Only a saved task has a responsible person and an installed assignee to check.
+  const piIssue = provider === "pi_rpc" && !modelOptionsOverride && assigneeValue === currentAssigneeValue ? issueId : null;
+  const piChoices = usePiModelChoices(piIssue, agentId, open && modelSupported && view !== "agents");
+  const connectionModels = useConnectionModels(agent && modelSupported && !modelOptionsOverride && !piIssue ? companyId : null, aiConnectionBindingSchema.safeParse(agent?.runtimeConfig?.aiConnection).data, aiRoutingHarness(agent?.adapterType ?? "", provider, acpxAgent));
+  const preferenceScope = rememberTaskSettings && !piIssue && agent && modelSupported
     ? JSON.stringify([companyId, agentId, agent.adapterType, provider, acpxAgent, poolId])
     : null;
   const hasTaskOverrides = Boolean(rememberTaskSettings && overrides);
@@ -163,20 +168,20 @@ export function ComposerRunSettingsPicker({
     }),
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
     // Pi still reads the server list for each model's pack levels when its connection names the models.
-    enabled: Boolean(agent && modelSupported && !modelOptionsOverride && (!connectionModels || provider === "pi_rpc") && (!nativeCatalog || requestNativeModels)),
+    enabled: Boolean(!piIssue && agent && modelSupported && !modelOptionsOverride && (!connectionModels || provider === "pi_rpc") && (!nativeCatalog || requestNativeModels)),
   });
   useEffect(() => {
     if (requestNativeModels) void refreshModels();
   }, [requestNativeModels, nativeCatalogScope, companyId, agent?.defaultEnvironmentId, refreshModels]);
   const fetchedModels = fetchedData ?? [];
   // Pi levels are unknown until discovery answers once; a failed discovery retries when the picker opens.
-  const piLevelsFailed = provider === "pi_rpc" && !modelOptionsOverride && modelsError && fetchedData === undefined;
+  const piLevelsFailed = !piIssue && provider === "pi_rpc" && !modelOptionsOverride && modelsError && fetchedData === undefined;
   useEffect(() => {
     if (open && piLevelsFailed) void refreshModels();
   }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
-  const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
+  const models: readonly (AdapterModel & { detail?: string })[] = piIssue ? [] : modelOptionsOverride
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
   // undefined: not known yet (discovery pending or failed); null: the server lists no pinned catalog.
@@ -200,7 +205,11 @@ export function ComposerRunSettingsPicker({
   const knownEffortModels = effortValidatedForModel
     ? [...catalogIds, model]
     : catalogIds;
-  const choices = composerEfforts(agent, model, knownEffortModels, piLevels);
+  const activeRow = selectedPiRow(piChoices.data, selected);
+  const defaultRow = piChoices.data?.find(row => row.isAgentDefault);
+  const listReady = piChoices.isSuccess && !piChoices.isFetching;
+  const choices = piIssue ? listReady && activeRow?.available ? activeRow.levels : []
+    : composerEfforts(agent, model, knownEffortModels, piLevels);
   const effort = selected.effort && choices.includes(selected.effort) ? selected.effort : null;
   const effortIndex = effort ? choices.indexOf(effort) + 1 : 0;
   const piLevel = agent?.adapterType === "pi_local" || provider === "pi_rpc";
@@ -241,7 +250,8 @@ export function ComposerRunSettingsPicker({
       : null;
     onSettingsChange(next);
   }, [settings, modelSupported, piLevel, hasTaskOverrides, base.effort, rememberedModel, restoredEffort, catalogPending, preferredEffort, preferenceScope, remembered, model, selected.model, selected.fast, onSettingsChange]);
-  const changed = Boolean(selected.model || selected.effort || selected.fast);
+  const changed = Boolean(selected.model || selected.effort || selected.fast || selected.aiConnection);
+  const resetDisabled = !changed || Boolean(piIssue && (!listReady || !defaultRow?.available));
   const assigneeOptions = useMemo(() => {
     if (!open || view !== "agents") return [];
     const agentOptions: InlineEntityOption[] = [];
@@ -299,6 +309,12 @@ export function ComposerRunSettingsPicker({
     onSettingsChange(next);
   };
   const chooseModel = (value: string | null) => {
+    if (value === null && provider === "pi_rpc") {
+      reset();
+      setView("settings");
+      setModelSearch("");
+      return;
+    }
     const effortModel = value ?? configuredModel;
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels, piLevels);
     const preferred = selected.effort ?? (piLevel ? null : preferredEffort);
@@ -315,6 +331,10 @@ export function ComposerRunSettingsPicker({
     }
     setView("settings");
     setModelSearch("");
+  };
+  const choosePiSettings = (next: ComposerRunSettings) => {
+    onSettingsChange(next);
+    setView("settings");
   };
   const reset = () => {
     rememberComposerEffort(companyId, null);
@@ -375,7 +395,7 @@ export function ComposerRunSettingsPicker({
         <span className="min-w-0 flex-1"><span className="block truncate text-sm font-medium">{agent?.name ?? options.find((item) => item.id === assigneeValue)?.label ?? "Unassigned"}</span><span className="block truncate text-xs text-muted-foreground">{harnessLabel(agent)}</span></span>
         {allowAssigneeChange ? <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden /> : null}
       </AssigneeHeader>
-      {!choices.length && modelSupported ? <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button> : null}
+      {!choices.length && modelSupported ? <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={resetDisabled} onClick={reset} className="grid size-8 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button> : null}
       {closeButton}
     </div>
     {modelSupported ? <div className="mt-2">
@@ -384,13 +404,16 @@ export function ComposerRunSettingsPicker({
         <span className="min-w-0 flex-1 truncate text-right font-medium">{modelName || "Default"}</span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
+      {piIssue && changed && defaultRow?.notice ? (
+        <p className="px-2 text-xs text-muted-foreground">Reset: {defaultRow.notice}</p>
+      ) : null}
       {choices.length ? <div className="px-2 pt-1">
         <div className="flex items-center gap-1">
           <label htmlFor="composer-run-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
             <span className="text-muted-foreground">Reasoning</span><strong data-testid="selected-effort" className="font-medium">{effortLabel}</strong>
           </label>
           {fastAvailable ? <button type="button" aria-label="Fast mode" aria-pressed={selected.fast} title="Fast mode" onClick={() => onSettingsChange({ ...selected, fast: !selected.fast })} className={cn("grid size-8 shrink-0 place-items-center rounded-md hover:bg-accent", selected.fast ? "composer-run-settings-accent bg-accent" : "text-muted-foreground")}><Zap className="size-4" /></button> : null}
-          <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={!changed} onClick={reset} className="-mr-2 grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>
+          <button type="button" aria-label="Reset to agent default" title="Reset to agent default" disabled={resetDisabled} onClick={reset} className="-mr-2 grid size-8 shrink-0 place-items-center rounded-md text-muted-foreground hover:bg-accent disabled:opacity-40"><RotateCcw className="size-4" /></button>
         </div>
         <div className="composer-run-effort-control" style={{ "--fill": `${effortIndex / choices.length * 100}%` } as CSSProperties}>
           <div className="composer-run-effort-rail" aria-hidden="true" />
@@ -402,6 +425,12 @@ export function ComposerRunSettingsPicker({
               const nextEffort = Number(event.target.value) === 0 ? null : choices[Number(event.target.value) - 1]!;
               // The Default position never silently drops a saved level the model does not offer; Reset does.
               if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
+              if (piIssue && activeRow) {
+                if (!nextEffort && (!defaultEffort || !choices.includes(defaultEffort))) return;
+                onSettingsChange(nextEffort === null && activeRow.isAgentDefault
+                  ? DEFAULT_COMPOSER_RUN_SETTINGS : piPick(activeRow, nextEffort));
+                return;
+              }
               rememberComposerEffort(companyId, nextEffort);
               saveSelection({ ...selected, effort: nextEffort }, model);
             }}
@@ -413,7 +442,10 @@ export function ComposerRunSettingsPicker({
           {unsupportedEffort ? <span data-testid="composer-run-effort-unsupported" className="text-destructive">This model does not offer {levelName(unsupportedEffort)}. Choose a level{changed ? " or reset to the agent default" : ""} before you send.</span>
             : "Applies from your next message."}
         </p>
-      </div> : provider === "pi_rpc" ? <div role="status" data-testid="composer-run-effort-unknown" className="mt-1 flex items-center gap-2 px-2 text-xs text-muted-foreground">
+      </div> : piIssue ? <p className="p-2 text-xs text-muted-foreground" role="status">
+        {piChoices.isError ? piChoices.error.message : !listReady ? "Loading models…"
+          : activeRow?.unavailableReason ?? "This choice is unavailable. Choose a model."}
+      </p> : provider === "pi_rpc" ? <div role="status" data-testid="composer-run-effort-unknown" className="mt-1 flex items-center gap-2 px-2 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1">{piLevelsFailed ? "Couldn't load this model's reasoning levels." : piLevels === undefined ? "Loading reasoning levels…" : "This model is not in this chat's model catalog."}</span>
         {piLevelsFailed ? <button type="button" onClick={() => void refreshModels()} className="rounded-md px-2 py-1 text-foreground hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">Retry</button> : null}
       </div> : null}
@@ -435,6 +467,7 @@ export function ComposerRunSettingsPicker({
     })}{!filteredAssignees.length ? <p className="px-2 py-2 text-xs text-muted-foreground">No matches.</p> : null}</div>
   </div> : <div className="composer-run-settings-list-view p-2">
     <div className="flex items-center gap-2 px-1 py-1.5"><button type="button" aria-label="Back to selection" onClick={() => setView("settings")} className="grid size-7 place-items-center rounded-md hover:bg-accent"><ArrowLeft className="size-4" /></button><span className="min-w-0 flex-1"><span className="block text-xs font-semibold">Choose model</span><span className="block truncate text-xs text-muted-foreground">{harnessLabel(agent)}</span></span>{closeButton}</div>
+    {piIssue ? <PiModelChoices choices={piChoices} selected={selected} onChange={choosePiSettings} /> : <>
     <div className="relative mt-2"><Search className="pointer-events-none absolute left-2.5 top-2.5 size-4 text-muted-foreground" aria-hidden /><input autoFocus type="search" aria-label="Search or paste a model ID" placeholder="Search or paste a model ID" value={modelSearch} onChange={(event) => setModelSearch(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter" && manualValid && !exactMatch) chooseModel(query); }} className={`h-9 w-full rounded-md border ${uiStyle("border-border bg-background pl-8 pr-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring", "field-outline bg-background pl-8 pr-2 text-sm")}`} /></div>
     <div className="mt-2 min-h-0 max-h-60 overflow-y-auto overscroll-contain touch-pan-y" role="listbox" aria-label="Models">
       {!query ? <button type="button" role="option" aria-selected={selected.model === null} onClick={() => chooseModel(null)} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left hover:bg-accent"><span className="min-w-0 flex-1"><span className="block text-sm font-medium">Use agent default</span><span className="block truncate text-xs text-muted-foreground">{models.find((item) => item.id === configuredModel)?.label || configuredModel || "Default"}</span></span>{selected.model === null ? <Check className="composer-run-settings-accent size-4" /> : null}</button> : null}
@@ -444,6 +477,7 @@ export function ComposerRunSettingsPicker({
     </div>
     {query && !exactMatch ? <div className="mt-2 border-t border-border pt-2"><button type="button" disabled={!manualValid} onClick={() => chooseModel(query)} className="flex w-full items-center gap-2 rounded-md px-2.5 py-2 text-left text-sm hover:bg-accent disabled:opacity-40"><Plus className="size-4 shrink-0" aria-hidden /><span className="min-w-0 flex-1 truncate">Use exact ID <span className="font-mono font-semibold">{query}</span></span></button>{!manualValid ? <p className="px-2.5 text-xs text-destructive">{provider === "openrouter" ? "Use openrouter/provider/model with no spaces." : "Model IDs cannot contain spaces."}</p> : null}</div> : null}
     <p className="px-2.5 pb-1 pt-2 text-xs text-muted-foreground">{provider === "openrouter" ? "Custom IDs: openrouter/provider/model. Provider access is checked when the run starts." : "Custom model IDs can be pasted here. Provider access is checked when the run starts."}</p>
+    </>}
   </div>;
 
   const onOpenChange = (next: boolean) => { setOpen(next); if (!next) { setView("settings"); setModelSearch(""); setAssigneeSearch(""); } };

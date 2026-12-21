@@ -21,6 +21,7 @@ export type ActivityRunResultBundle = {
 };
 
 export type ActivityRunContextBundle = {
+  admittedModel: import("@paperclipai/shared").IssueRunModel | null;
   wakeCommentIds: string[] | null;
   firstTurnCommentIds: string[] | null;
   queuedCommentSourceWakeIds: string[] | null;
@@ -240,6 +241,15 @@ const summarizedContextBundle = sql<ActivityRunContextBundle | null>`
         'contextCommentId', c."commentId",
         'contextIssueId', c."issueId" #>> '{}',
         'taskRetryRequestId', c."taskRetryRequestId",
+        'admittedModel', case when jsonb_typeof(c."aiSelection" -> 'model') = 'string'
+          and c."aiSelection" ->> 'source' in ('agent_default', 'person_pick', 'pool')
+          then jsonb_build_object(
+            'model', c."aiSelection" ->> 'model',
+            'level', c."aiSelection" ->> 'level',
+            'defaultModel', c."aiSelection" ->> 'defaultModel',
+            'source', c."aiSelection" ->> 'source',
+            'nativeSessionId', ${heartbeatRuns.nativeSessionId}
+          ) end,
         'execCtx', jsonb_build_object(
           'issueId', c."issueId",
           'wakeReason', c."wakeReason",
@@ -261,6 +271,7 @@ const summarizedContextBundle = sql<ActivityRunContextBundle | null>`
         "commentId" text,
         "issueId" jsonb,
         "taskRetryRequestId" text,
+        "aiSelection" jsonb,
         "failureRetriesBeforeAiConnectionWait" jsonb,
         "failureRetriesBeforeWorkspaceWait" jsonb,
         "executionRetryAccounting" jsonb

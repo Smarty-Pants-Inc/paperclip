@@ -174,9 +174,47 @@ export interface IssueParentAdjustment {
   effectiveParent: { id: string; identifier: string | null } | null;
 }
 
+/** The record of the last person who set or cleared a task's model choice. */
+export interface IssueAssigneePersonPick {
+  act: "pick" | "reset";
+  userId: string;
+  at: string;
+}
+
 export interface IssueAssigneeAdapterOverrides {
+  /** A person's choice of a company-shared AI connection for this task or chat. */
+  aiConnection?: Extract<import("../ai-connections.js").AiConnectionBinding, { mode: "shared" }>;
+  /** Written by the server when a person sets or clears the choice. */
+  personPick?: IssueAssigneePersonPick;
   adapterConfig?: Record<string, unknown>;
   useProjectWorkspace?: boolean;
+}
+
+/** The list for an existing Pi task or conversation. The server selects one route per model. */
+export interface IssuePiSelectionRow {
+  model: string;
+  family: "anthropic" | "openai" | "deepseek" | "gemini" | null;
+  aiConnection: NonNullable<IssueAssigneeAdapterOverrides["aiConnection"]> | null;
+  harness: "pi_rpc";
+  levels: readonly string[];
+  level: string | null;
+  isAgentDefault: boolean;
+  available: boolean;
+  unavailableReason: string | null;
+  notice?: string | null;
+  carries: boolean;
+  contextWindow?: number;
+  compactAbove?: number;
+  input?: readonly string[];
+}
+
+/** Only the display fields of the choice recorded when this run started. */
+export interface IssueRunModel {
+  model: string;
+  level: string | null;
+  defaultModel: string | null;
+  source: "agent_default" | "person_pick" | "pool";
+  nativeSessionId: string | null;
 }
 
 export type DocumentFormat = "markdown";

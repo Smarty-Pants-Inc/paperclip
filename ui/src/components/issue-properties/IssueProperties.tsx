@@ -150,7 +150,8 @@ import {
 import { issueReviewPolicyBadge } from "../../lib/review-policy";
 import { ExpandRelationListButton, RemovableIssueReferencePill } from "./relation-controls";
 import { RoutineOriginRow } from "./routine-origin-row";
-import { readComposerRunSettings } from "@/components/task-chat/composer-run-settings";
+import { piModelName, EFFORT_LABELS, mergeComposerRunSettings, readComposerRunSettings, type ComposerRunSettings } from "@/components/task-chat/composer-run-settings";
+import { PiModelChoices, piPick, selectedPiRow, usePiModelChoices } from "@/components/task-chat/PiModelChoices";
 import { Badge } from "@/components/ui/badge";
 import {
   TaskDetailReferencesPanel,
@@ -808,13 +809,22 @@ export function IssueProperties({
   const nativeCatalog = nativeTaskModelCatalogOptions(assignee);
   const assigneeAdapterType = assignee?.adapterType ?? null;
   const assigneeAdapterOverrides = issue.assigneeAdapterOverrides ?? null;
-  const showAssigneeAdapterOptions = assigneeAdapterOverrides !== null;
+  const piAgent = assigneeAdapterType === "paperclip_runner" && assignee?.adapterConfig.provider === "pi_rpc";
   const cloud = Boolean(useCloudInstance());
   const harnessPolicy = useCloudHarnessPolicy();
   const supportsAssigneeOverrides = Boolean(
     assigneeAdapterType && (!cloud || harnessPolicy.isCloudHarnessAllowed(assigneeAdapterType, assignee?.adapterConfig))
-      && (ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
+      && (piAgent || ISSUE_OVERRIDE_ADAPTER_TYPES.has(assigneeAdapterType) || nativeCatalog),
   );
+  const showAssigneeAdapterOptions = piAgent ? supportsAssigneeOverrides : assigneeAdapterOverrides !== null;
+  const piChoices = usePiModelChoices(piAgent ? issue.id : null, assignee?.id ?? "", assigneeOptionsOpen && supportsAssigneeOverrides);
+  const piSelection = readComposerRunSettings(assigneeAdapterOverrides, assignee?.adapterType, assignee?.adapterConfig);
+  const piRow = selectedPiRow(piChoices.data, piSelection);
+  const piLevel = piSelection.effort ?? piChoices.data?.find(row => row.isAgentDefault)?.level ?? "";
+  const savePiSelection = (settings: ComposerRunSettings) => onUpdate({
+    assigneeAdapterOverrides: mergeComposerRunSettings(assigneeAdapterOverrides, assignee?.adapterType,
+      settings, false, assignee?.adapterConfig),
+  });
   const assigneeOverrideLane = overrideLane(assigneeAdapterOverrides);
   const assigneeOverrideAdapterConfig = asRecord(assigneeAdapterOverrides?.adapterConfig);
   const assigneeOverrideModel =
@@ -824,8 +834,8 @@ export function IssueProperties({
     typeof assigneePrimaryAdapterConfig.model === "string" ? assigneePrimaryAdapterConfig.model : "";
   const effectiveAssigneeModel = assigneeOverrideModel || assigneePrimaryModel;
   // A native Pi task level reads as the run and the task composer read it: unchosen values show as Default.
-  const assigneeOverrideThinkingEffort = assigneeAdapterType === "paperclip_runner" && assigneePrimaryAdapterConfig.provider === "pi_rpc"
-    ? readComposerRunSettings(assigneeAdapterOverrides, assigneeAdapterType, assignee?.adapterConfig).effort ?? ""
+  const assigneeOverrideThinkingEffort = piAgent
+    ? piSelection.effort ?? ""
     : thinkingEffortValueFor(assigneeAdapterType, assigneeOverrideAdapterConfig);
   const assigneeOverrideChrome = assigneeAdapterType === "claude_local"
     && assigneeOverrideAdapterConfig.chrome === true;
@@ -833,7 +843,7 @@ export function IssueProperties({
   const catalogAcpxAgent = catalogProvider === "acpx" ? String(assigneePrimaryAdapterConfig.acpxAgent ?? "claude") : undefined;
   const catalogEnvironmentId = nativeCatalog ? assignee?.defaultEnvironmentId ?? null : null;
   const nativeCatalogScope = JSON.stringify(nativeCatalog ?? null);
-  const requestNativeModels = Boolean(nativeCatalog && assigneeOptionsOpen && showAssigneeAdapterOptions && supportsAssigneeOverrides);
+  const requestNativeModels = Boolean(!piAgent && nativeCatalog && assigneeOptionsOpen && showAssigneeAdapterOptions && supportsAssigneeOverrides);
   const { data: assigneeAdapterModels, refetch: refreshAssigneeModels } = useQuery({
     queryKey:
       companyId && assigneeAdapterType
@@ -845,7 +855,7 @@ export function IssueProperties({
       ...(nativeCatalog ? { environmentId: catalogEnvironmentId, ...nativeCatalog } : {}),
     }),
     ...(nativeCatalog ? ACCOUNT_BOUND_MODEL_DISCOVERY_QUERY_OPTIONS : {}),
-    enabled: Boolean(companyId) && showAssigneeAdapterOptions && supportsAssigneeOverrides && (!nativeCatalog || requestNativeModels),
+    enabled: !piAgent && Boolean(companyId) && showAssigneeAdapterOptions && supportsAssigneeOverrides && (!nativeCatalog || requestNativeModels),
   });
   useEffect(() => {
     if (requestNativeModels) void refreshAssigneeModels();
@@ -922,6 +932,9 @@ export function IssueProperties({
     updateAssigneeAdapterOverrides(buildAssigneeOverrideWithConfig(assigneeOverrideAdapterConfig) ?? { adapterConfig: {} });
   };
   const assigneeOptionsTrigger = (() => {
+    if (piAgent) return <span className="min-w-0 truncate text-sm" data-testid="task-properties-model">
+      {piModelName(effectiveAssigneeModel) || "Agent default"}{piSelection.effort ? ` · ${EFFORT_LABELS[piSelection.effort] ?? piSelection.effort}` : ""}
+    </span>;
     if (assigneeOverrideLane === "custom") {
       const details = [
         assigneeOverrideModel,
@@ -940,7 +953,22 @@ export function IssueProperties({
     }
     return <span className="text-sm text-muted-foreground">Primary model</span>;
   })();
-  const assigneeOptionsContent = supportsAssigneeOverrides ? (
+  const assigneeOptionsContent = piAgent ? (
+    <div className="flex min-h-0 w-full flex-col p-2">
+      <PiModelChoices choices={piChoices} selected={piSelection} onChange={savePiSelection} />
+      {piChoices.isSuccess && !piChoices.isFetching && piRow?.available ? (
+        <label className="mt-2 flex items-center justify-between gap-2 text-sm">
+          Reasoning level
+          <select className="rounded-md border border-border bg-background p-1"
+            value={piLevel}
+            onChange={event => savePiSelection(piPick(piRow, event.target.value))}>
+            {!piRow.levels.includes(piLevel) ? <option value={piLevel} disabled>Choose a level</option> : null}
+            {piRow.levels.map(level => <option key={level} value={level}>{EFFORT_LABELS[level] ?? level}</option>)}
+          </select>
+        </label>
+      ) : null}
+    </div>
+  ) : supportsAssigneeOverrides ? (
     <div className="w-full space-y-3 p-2">
       <div className="space-y-1.5">
         <div className="text-xs text-muted-foreground">Model lane</div>

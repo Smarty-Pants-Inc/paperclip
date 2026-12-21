@@ -11,6 +11,8 @@ function readNonEmptyString(value: unknown): string | null {
 export type ClaimedRunRow = typeof heartbeatRuns.$inferSelect;
 export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
+  assigneeAgentId: string | null;
+  assigneeAdapterOverrides: typeof issues.$inferSelect.assigneeAdapterOverrides;
   conversationAgentId: string | null;
   conversationUserId: string | null;
 };
@@ -87,6 +89,8 @@ export async function readIssueConversationIdentity(
 ): Promise<ConversationIdentityRow | null> {
   return db
     .select({
+      assigneeAgentId: issues.assigneeAgentId,
+      assigneeAdapterOverrides: issues.assigneeAdapterOverrides,
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
     })

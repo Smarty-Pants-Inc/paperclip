@@ -91,6 +91,8 @@ export interface ConnectionIntentSetupOptions {
   aiConnection?: import("../ai-connections.js").AiConnectionBinding;
   /** Legacy authentication stays unchanged until the normal validated agent update succeeds. */
   aiConnectionRequiresAdoption?: boolean;
+  /** A task selection can be reconnected, never installed as the agent's default. */
+  aiConnectionFromTask?: boolean;
   /** Selected account, including an unavailable default. Reconnect must preserve its identity. */
   aiRepair?: {
     connection: import("../ai-connections.js").AiManagedConnectionSummary;

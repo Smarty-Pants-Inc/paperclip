@@ -1,4 +1,5 @@
-import { normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
+import { admitTaskAiSelection, taskAiAccount } from "./heartbeat/task-ai-account.js";
+import { isNativePiAgent, normalizePiIssueModelSelection, validatePiRunSelection } from "../adapters/pi-model-selection.js";
 import { applyPiChatModelCorrection, readRunPiChatModelCorrection } from "./native-runtime/pi-chat-model-retry.js";
 import { harnessCheckoutStatuses } from "./native-runtime/native-tool-call-limit.js";
 import { registerHeldPreparationResumer } from "./interrupted-preparation-hold-settlement.js";
@@ -2533,7 +2534,14 @@ export function heartbeatService(
         throw new Error("Agent adapter changed during startup; start a new turn with the updated agent.");
       }
 
+      // Admission reads the complete Pi task choice with the initial issue identity.
+      // A later checkout refresh must not combine a new model with the old account.
+      const taskPick = dispatchIssueId && conversationIdentity && !isConversation(conversationIdentity) &&
+        isNativePiAgent(agent) && conversationIdentity.assigneeAgentId === agent.id
+        ? parseIssueAssigneeAdapterOverrides(normalizePiIssueModelSelection(agent, conversationIdentity.assigneeAdapterOverrides))
+        : undefined;
       if (await deferRunForProviderLimit(run, agent, {
+        overrides: taskPick,
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
       })) return;
@@ -2913,15 +2921,23 @@ export function heartbeatService(
       if (modelCorrection && (!issueContext || issueContext.conversationUserId !== modelCorrection.actorId ||
           issueContext.conversationAgentId !== agent.id || issueContext.assigneeAgentId !== agent.id ||
           issueContext.conversationSessionGeneration !== modelCorrection.sessionGeneration ||
+          (modelCorrection.personPick?.act === "reset" && agent.adapterConfig.model !== modelCorrection.resolvedModel) ||
           agent.adapterType !== "paperclip_runner" || agent.adapterConfig?.provider !== "pi_rpc")) {
         throw conflict("The chat or its provider changed before Retry could start.");
       }
-      let issueAssigneeOverrides =
-        issueContext && issueContext.assigneeAgentId === agent.id
-          ? parseIssueAssigneeAdapterOverrides(normalizePiIssueModelSelection(agent, modelCorrection
-              ? applyPiChatModelCorrection(issueContext.assigneeAdapterOverrides, modelCorrection.resolvedModel, modelCorrection.effort)
-              : issueContext.assigneeAdapterOverrides))
-          : null;
+      let issueAssigneeOverrides: ReturnType<typeof parseIssueAssigneeAdapterOverrides> = null;
+      if (issueContext?.assigneeAgentId === agent.id) {
+        if (taskPick !== undefined && dispatchIssueId === issueId && conversationIdentity) {
+          issueAssigneeOverrides = taskPick;
+          // The configuration fence must see the same environment overrides used for this launch.
+          issueContext = { ...issueContext, assigneeAdapterOverrides: conversationIdentity.assigneeAdapterOverrides };
+        } else {
+          const overrides = modelCorrection
+            ? { ...applyPiChatModelCorrection(issueContext.assigneeAdapterOverrides, modelCorrection), personPick: modelCorrection.personPick }
+            : issueContext.assigneeAdapterOverrides;
+          issueAssigneeOverrides = parseIssueAssigneeAdapterOverrides(normalizePiIssueModelSelection(agent, overrides));
+        }
+      }
       validatePiRunSelection(agent, issueAssigneeOverrides);
       const isolatedWorkspacesEnabled =
         experimentalInstanceSettings.enableIsolatedWorkspaces;
@@ -2977,6 +2993,7 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
+      const recoveringAdmittedRun = routerHasPersistedInput || !!run.nativeSessionId || !!run.contextSnapshot?.aiSelection;
       const taskEnvironmentId = parseIssueExecutionWorkspaceSettings(issueContext?.executionWorkspaceSettings, { includeEnvironmentId: true })?.environmentId ?? null;
       const applyPlanWakeDecisionToContext = (
         decision: Awaited<ReturnType<typeof resolveAcceptedPlanWakeRoutingDecision>>,
@@ -3281,6 +3298,7 @@ export function heartbeatService(
       // A task that names its own environment left the usage-limit check
       // undecided before workspace preparation. Its account is known now.
       if (taskEnvironmentId && !routerHasPersistedInput && await deferRunForProviderLimit(run, agent, {
+        overrides: issueAssigneeOverrides,
         resumingAdmittedRun: !!runOptions.nativeLeaseOwner,
         conversation: isConversation(conversationIdentity),
         sshAuthentication,
@@ -3289,7 +3307,9 @@ export function heartbeatService(
         config = { ...config, homeMode: sshAuthentication === "host" ? "preconfigured" : "isolated" };
       }
       const preconfiguredHome = agent.adapterType === "paperclip_runner" && config.homeMode === "preconfigured";
-      const requestedAiBinding = preconfiguredHome || sshAuthentication === "host" ? undefined : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId } : agent.runtimeConfig?.aiConnection ? aiRuntimeConnectionBindingSchema.parse(agent.runtimeConfig.aiConnection) : undefined;
+      const requestedAiBinding = preconfiguredHome || sshAuthentication === "host" ? undefined
+        : persistedRouterPoolId ? { mode: "router" as const, connectionId: persistedRouterPoolId }
+        : taskAiAccount(agent, issueAssigneeOverrides).binding;
       let aiBinding = requestedAiBinding?.mode === "router" ? undefined : requestedAiBinding;
       const originalAiIssueOverrides = issueAssigneeOverrides;
       if (requestedAiBinding?.mode === "router") {
@@ -3445,6 +3465,15 @@ export function heartbeatService(
       let prefetchedWarm: WarmPrepareSpeculation | null = null;
       const selectWorkspaceWithWarmPrefetch = async () => {
         const selection = await selectWorkspace();
+        const admitted = await admitTaskAiSelection(db, {
+          run, agent, issueId, responsibleUserId, environmentId: selection.selectedEnvironmentId,
+          binding: aiBinding, overrides: issueAssigneeOverrides, pool: requestedAiBinding?.mode === "router",
+          resuming: routerHasPersistedInput,
+        });
+        if (admitted) {
+          context.aiSelection = admitted;
+          run = { ...run, contextSnapshot: { ...run.contextSnapshot, aiSelection: admitted } };
+        }
         // Speculation itself excludes managed runtime acquisition for secret-bearing snapshots.
         if (issueRef?.workMode !== "skill_test") {
           const effectiveRequestedMode = selection.detachedCrossStorageReview
@@ -3575,7 +3604,7 @@ export function heartbeatService(
       const prepareSession = () => timePreparation("session", () => prepareHeartbeatSession(db, {
         run, agent,
         task: { context, issueRef, issueContext, taskProjectContext, workspaceProjectContext, wakeCommentId, acceptedPlanContinuationWake, acceptedPlanWakeRoutingDecision },
-        session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec },
+        session: { taskSession, taskSessionDecodedParams, explicitResumeSessionParams, explicitResumeSessionDisplayId, sessionCodec, recoveringAdmittedRun },
         config: {
           runtimeConfig, agentIdentity, issueAssigneeOverrides, originalAiIssueOverrides,
           managedAiRuntime, responsibleUserId, aiBinding, requestedAiBinding, secretManifest, runtimeSkillEntries, routineEnvContext,
@@ -4390,6 +4419,7 @@ export function heartbeatService(
             persistedNativeExecutionInput,
             persistedRunnerProfile,
             taskResumeSessionId: preparedSession.taskResumeSessionId,
+            piResumeSourceRunId: preparedSession.piResumeSourceRunId,
             configFreshness: configFreshnessResultMetadata,
             skillVersionsReplayed: preparedSession.skillVersionsReplayed,
             instructionsReplayed: preparedSession.instructionsReplayed,
