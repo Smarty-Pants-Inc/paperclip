@@ -103,6 +103,15 @@ export function nativeRetainsWarmSession(input: {
     && input.continuationKind !== "case_handoff";
 }
 
+/**
+ * A runner session checkpoint whose run ended failed, read at the checkpoint that follows an accepted result. It is the
+ * runner's own terminal, not a stored result: a failed result whose report was accepted keeps the session its turn used,
+ * as run completion saves it, whatever outcome the accepted result settles.
+ */
+export function nativeCheckpointRunFailed(terminal: { runTerminalState?: unknown } | null | undefined): boolean {
+  return terminal?.runTerminalState === "failed";
+}
+
 /** A person's Stop asks whether the run already ended well. Neither read is a stored result: the saved
  * prpRunTerminalState is written effective at acceptance, and the other is the control plane's own terminal event. */
 export const nativeRunSavedSucceeded = (resultJson: unknown) => record(resultJson).prpRunTerminalState === "succeeded";
