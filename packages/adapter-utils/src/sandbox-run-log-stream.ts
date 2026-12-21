@@ -3,6 +3,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { CommandManagedRuntimeRunner } from "./command-managed-runtime.js";
 import { preferredShellForSandbox, shellCommandArgs } from "./sandbox-shell.js";
 import { shellQuote } from "./ssh.js";
+// Fork: the sandbox run-log tail backs off when quiet and drains a finished log to EOF in chunks of 64 KiB or less, keeping producer order.
 
 // Sandbox providers execute commands through batch RPCs, so agent CLI output
 // normally only reaches the host when the process exits. This module streams
