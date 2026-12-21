@@ -416,6 +416,9 @@ exec ${shellQuote(join(bins, "fake-codex-app-server"))} --state-file-in-codex-ho
             expect(view.executionBlocker).toMatchObject(repairView);
             await expect.poll(async () => [...await db.$client`select status,run_id from agent_wakeup_requests where agent_id=${agentId}
               and payload->>'commentId'=${followUp.id}`], { timeout: 5_000 }).toEqual([{ status: "deferred_issue_execution", run_id: null }]);
+            const queued = await api.api<{ executionWait?: { message?: string } }>("GET", `/issues/${issueId}/queued-comments`);
+            expect(queued.executionWait?.message).toContain("Changes on the SSH host could not be saved.");
+            expect(queued.executionWait?.message).not.toMatch(/start automatically/i);
             expect(await runs()).toMatchObject([{ id: first!.id, status: "cancelled", workspace: "prepared" }]);
             if (writesNote) expect(await readFile(join(first!.cwd, "note.txt"), "utf8")).toBe(note);
             const [authority] = await db.$client`select metadata#>>'{remoteWorkspace,writerRunId}' as writer,
