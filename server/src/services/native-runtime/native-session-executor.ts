@@ -18011,7 +18011,7 @@ async function executePaperclipNativeSessionAttempt(
                 endedAtMs: atMs,
                 outcome: "failed",
                 attributes: {
-                  reason: continuity.reason,
+                  reason: continuity.reasonCode ?? continuity.reason,
                   previousDriverSessionId: continuity.previousDriverSessionId,
                   previousProviderSessionId:
                     continuity.previousProviderSessionId ?? "unavailable",

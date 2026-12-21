@@ -447,6 +447,8 @@ export interface ExecuteNativeSessionOptions {
   /** Called when exact provider recovery failed and policy opened a new provider session. */
   onContinuityBreak?: (input: {
     reason: string;
+    /** Short controlled value for the persisted span. Never derive it from provider text. */
+    reasonCode?: string;
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     replacementDriverSessionId: string;
@@ -2855,6 +2857,7 @@ export async function executeNativeSession(
   let session: NativeSession | null = null;
   let continuityBreak: {
     reason: string;
+    reasonCode?: string;
     previousDriverSessionId: string;
     previousProviderSessionId: string | null;
     providerFailure?: NativeSessionRecoveryResult["providerFailure"];
@@ -3067,6 +3070,11 @@ export async function executeNativeSession(
         throw withProviderFailure(failure);
       }
       continuityBreak = {
+        ...(input.provider.kind === "pi_rpc" ? { reasonCode:
+          recovery.resumeStateUnavailable ? "saved_state_unavailable" :
+          recovery.failureClass === PROVIDER_PROCESS_CRASHED ? "provider_process_crashed" :
+          recovery.failureClass === PROVIDER_STATE_INCOMPATIBLE ? "provider_state_incompatible" :
+          failedProviderSession ? "provider_terminal_failed" : "provider_resume_failed" } : {}),
         reason: governedWaitFollowUpLostState || confirmedStateLoss
           ? `saved provider state is unavailable, so the follow-up continues in a fresh provider session without the earlier conversation context (${recovery.reason ?? "unknown"})`
           : recovery.reason ?? "provider session is no longer recoverable",
