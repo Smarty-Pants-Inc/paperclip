@@ -2,38 +2,92 @@
 // board approval AS that person. Real routes and a real database: PATCH /api/agents/:id/permission-grants
 // stores the grant, POST /api/approvals/:id/approve and /reject decide it, and the stored decision and
 // activity row name the person and the agent. The controls hold on the base and after the fix.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq, sql } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   activityLog,
   agentApiKeys,
   agents,
   approvals,
-  authUsers,
+  budgetPolicies,
   companies,
   companyMemberships,
   heartbeatRuns,
   principalPermissionGrants,
   userCompanyPreferences,
 } from "@paperclipai/db";
+import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { approvalRoutes } from "../routes/approvals.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("an agent decides approvals as the granting person (fork)", () => {
   const ctx = useEmbeddedPostgres("agent-approval-decide-");
+  const ORIGIN = "http://127.0.0.1:41999";
+  const browsers = new Map<string, ReturnType<typeof request.agent>>();
+  let app!: express.Express;
+  const originalEnv = {
+    secret: process.env.BETTER_AUTH_SECRET,
+    rateLimit: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
+  };
+
+  beforeAll(() => {
+    process.env.BETTER_AUTH_SECRET = originalEnv.secret ?? randomBytes(32).toString("hex");
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
+    const auth = createBetterAuthInstance(ctx.db, {
+      deploymentMode: "authenticated",
+      deploymentExposure: "private",
+      authBaseUrlMode: "explicit",
+      authPublicBaseUrl: ORIGIN,
+      authDisableSignUp: false,
+      allowedHostnames: ["127.0.0.1"],
+      port: 41999,
+    } as Config, [ORIGIN]);
+    app = express();
+    app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
+    app.use(express.json());
+    app.use(actorMiddleware(ctx.db, {
+      deploymentMode: "authenticated",
+      resolveSession: (req) => resolveBetterAuthSession(auth, req),
+    }));
+    app.use("/api", agentPermissionGrantRoutes(ctx.db));
+    app.use("/api", approvalRoutes(ctx.db));
+    app.use(errorHandler);
+  });
+
+  afterAll(() => {
+    if (originalEnv.secret === undefined) delete process.env.BETTER_AUTH_SECRET;
+    else process.env.BETTER_AUTH_SECRET = originalEnv.secret;
+    if (originalEnv.rateLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+    else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = originalEnv.rateLimit;
+  });
+
+  async function signUpPerson(name: string) {
+    const browser = request.agent(app).set("Origin", ORIGIN);
+    const res = await browser.post("/api/auth/sign-up/email").send({
+      name, email: `${randomUUID()}@example.test`, password: randomUUID(),
+    });
+    expect(res.status, res.text).toBe(200);
+    const userId = res.body.user.id as string;
+    browsers.set(userId, browser);
+    return userId;
+  }
+
+  function personBrowser(userId: string) {
+    const browser = browsers.get(userId);
+    if (!browser) throw new Error(`No signed-in browser for ${userId}`);
+    return browser;
+  }
 
   async function addPerson(companyId: string, name: string, role: "owner" | "member" | "viewer" = "member") {
-    const userId = `user-${randomUUID()}`;
-    await ctx.db.insert(authUsers).values({
-      id: userId, name, email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
-    });
+    const userId = await signUpPerson(name);
     await ctx.db.insert(companyMemberships).values({
       companyId, principalType: "user", principalId: userId, status: "active", membershipRole: role, updatedAt: new Date(),
     });
@@ -61,33 +115,24 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
   }
 
   async function seed() {
-    const seeded = await seedCompanyWithBoardAccess(ctx.db, "Approval decide");
-    await ctx.db.insert(authUsers).values({
-      id: seeded.userId, name: "Person P", email: `${seeded.userId}@example.test`, emailVerified: true,
-      createdAt: new Date(), updatedAt: new Date(),
+    const companyId = randomUUID();
+    const personId = await signUpPerson("Person P");
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: `Approval decide ${companyId}`,
+      issuePrefix: `T${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
     });
-    const agent = await addAgent(seeded.companyId, seeded.userId, "Person P's main agent");
-    await makeMainAgent(seeded.companyId, seeded.userId, agent.id);
-    return { ...seeded, personId: seeded.userId, agent };
-  }
-  type Fixture = Awaited<ReturnType<typeof seed>>;
-
-  const boardActor = (companyId: string, userId: string, role = "owner"): Express.Request["actor"] => ({
-    type: "board", source: "session", userId, companyIds: [companyId],
-    memberships: [{ companyId, membershipRole: role, status: "active" }], isInstanceAdmin: false,
-  });
-  const agentActor = (companyId: string, agentId: string): Express.Request["actor"] => ({
-    type: "agent", source: "agent_key", agentId, companyId,
-  });
-
-  function appFor(actor: Express.Request["actor"]) {
-    const app = express();
-    app.use(express.json());
-    app.use((req, _res, next) => { req.actor = { ...actor }; next(); });
-    app.use("/api", agentPermissionGrantRoutes(ctx.db));
-    app.use("/api", approvalRoutes(ctx.db));
-    app.use(errorHandler);
-    return app;
+    await ctx.db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: personId, status: "active",
+      membershipRole: "owner", updatedAt: new Date(),
+    });
+    await ensureHumanRoleDefaultGrants(ctx.db, {
+      companyId, principalId: personId, membershipRole: "owner", grantedByUserId: null,
+    });
+    const agent = await addAgent(companyId, personId, "Person P's main agent");
+    await makeMainAgent(companyId, personId, agent.id);
+    return { companyId, personId, agent };
   }
 
   async function pendingApproval(
@@ -102,16 +147,6 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
       ...overrides,
     }).returning();
     return approval!;
-  }
-
-  function realAgentApp() {
-    const app = express();
-    app.use(express.json());
-    app.use(actorMiddleware(ctx.db, { deploymentMode: "authenticated", resolveSession: async () => null }));
-    app.use("/api", agentPermissionGrantRoutes(ctx.db));
-    app.use("/api", approvalRoutes(ctx.db));
-    app.use(errorHandler);
-    return app;
   }
 
   async function agentKey(companyId: string, agentId: string, responsibleUserId: string) {
@@ -144,10 +179,11 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     const approval = await pendingApproval(f.companyId, { userId: f.personId });
 
-    const granted = await request(appFor(boardActor(f.companyId, f.personId)))
+    const granted = await personBrowser(f.personId)
       .patch(`/api/agents/${f.agent.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(granted.status, granted.text).toBe(200);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
     const grants = await ctx.db.select().from(principalPermissionGrants).where(and(
       eq(principalPermissionGrants.companyId, f.companyId),
       eq(principalPermissionGrants.principalId, f.agent.id),
@@ -155,8 +191,9 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     ));
     expect(grants).toEqual([expect.objectContaining({ grantedByUserId: f.personId, scope: null })]);
 
-    const decided = await request(appFor(agentActor(f.companyId, f.agent.id)))
+    const decided = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
+      .set(authHeaders(token))
       .send({ decisionNote: "Approved by my agent" });
     expect(decided.status, decided.text).toBe(200);
     expect(decided.body).toMatchObject({ id: approval.id, status: "approved", decidedByUserId: f.personId });
@@ -186,13 +223,15 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     const approval = await pendingApproval(f.companyId, { userId: f.personId });
 
-    const granted = await request(appFor(boardActor(f.companyId, f.personId)))
+    const granted = await personBrowser(f.personId)
       .patch(`/api/agents/${f.agent.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(granted.status, granted.text).toBe(200);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
-    const decided = await request(appFor(agentActor(f.companyId, f.agent.id)))
+    const decided = await request(app)
       .post(`/api/approvals/${approval.id}/reject`)
+      .set(authHeaders(token))
       .send({ decisionNote: "Not this one" });
     expect(decided.status, decided.text).toBe(200);
     expect(decided.body).toMatchObject({ id: approval.id, status: "rejected", decidedByUserId: f.personId });
@@ -218,10 +257,10 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
   it("control: without the grant the agent is refused for approve and reject", async () => {
     const f = await seed();
     const approval = await pendingApproval(f.companyId, { userId: f.personId });
-    const agentApp = appFor(agentActor(f.companyId, f.agent.id));
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
-    const approve = await request(agentApp).post(`/api/approvals/${approval.id}/approve`).send({});
-    const reject = await request(agentApp).post(`/api/approvals/${approval.id}/reject`).send({});
+    const approve = await request(app).post(`/api/approvals/${approval.id}/approve`).set(authHeaders(token)).send({});
+    const reject = await request(app).post(`/api/approvals/${approval.id}/reject`).set(authHeaders(token)).send({});
 
     expect(approve.status, approve.text).toBe(403);
     expect(reject.status, reject.text).toBe(403);
@@ -242,8 +281,10 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
       action: "agent.hire_created", entityType: "agent", entityId: hire.id, details: {},
     });
 
-    const res = await request(appFor(agentActor(f.companyId, lead.id)))
+    const token = await agentKey(f.companyId, lead.id, f.personId);
+    const res = await request(app)
       .patch(`/api/agents/${hire.id}/permission-grants`)
+      .set(authHeaders(token))
       .send({ permissionKey: "approvals:decide", enabled: true });
 
     expect([400, 403], res.text).toContain(res.status);
@@ -264,11 +305,13 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const approval = await pendingApproval(f.companyId, { agentId: f.agent.id });
     await insertGrant(f.companyId, otherAgent.id, otherPersonId);
 
-    const byPerson = await request(appFor(boardActor(f.companyId, otherPersonId)))
+    const otherToken = await agentKey(f.companyId, otherAgent.id, otherPersonId);
+    const byPerson = await personBrowser(otherPersonId)
       .post(`/api/approvals/${approval.id}/approve`)
       .send({});
-    const byAgent = await request(appFor(agentActor(f.companyId, otherAgent.id)))
+    const byAgent = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
+      .set(authHeaders(otherToken))
       .send({});
 
     expect(byPerson.status, byPerson.text).toBe(403);
@@ -283,10 +326,10 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     const approval = await pendingApproval(f.companyId, { agentId: f.agent.id });
     await insertGrant(f.companyId, f.agent.id, f.personId);
-    const agentApp = appFor(agentActor(f.companyId, f.agent.id));
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
-    const approve = await request(agentApp).post(`/api/approvals/${approval.id}/approve`).send({});
-    const reject = await request(agentApp).post(`/api/approvals/${approval.id}/reject`).send({});
+    const approve = await request(app).post(`/api/approvals/${approval.id}/approve`).set(authHeaders(token)).send({});
+    const reject = await request(app).post(`/api/approvals/${approval.id}/reject`).set(authHeaders(token)).send({});
 
     expect(approve.status, approve.text).toBe(403);
     expect(reject.status, reject.text).toBe(403);
@@ -301,7 +344,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     const approval = await pendingApproval(f.companyId, { userId: f.personId });
 
-    const res = await request(appFor(boardActor(f.companyId, f.personId)))
+    const res = await personBrowser(f.personId)
       .post(`/api/approvals/${approval.id}/approve`)
       .send({ decisionNote: "Approved by the person" });
 
@@ -328,7 +371,6 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const approval = await pendingApproval(f.companyId, { userId: otherPersonId, agentId: otherAgent.id });
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
-    const app = realAgentApp();
 
     const approve = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
@@ -352,7 +394,6 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     const otherAgent = await addAgent(f.companyId, f.personId, "Sibling worker agent");
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
-    const app = realAgentApp();
 
     const created = await request(app)
       .post(`/api/companies/${f.companyId}/approvals`)
@@ -385,7 +426,6 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
   it("RED: blocker 3 applies the original agent's write restrictions and status-only guard before the swap", async () => {
     const f = await seed();
     await insertGrant(f.companyId, f.agent.id, f.personId);
-    const app = realAgentApp();
 
     // The key's responsible user is a viewer: the original agent actor cannot write,
     // even though the granting person is an owner.
@@ -452,7 +492,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
 
     try {
       await lockedPromise;
-      const decisionPromise = request(realAgentApp())
+      const decisionPromise = request(app)
         .post(`/api/approvals/${approval.id}/approve`)
         .set(authHeaders(token))
         .send({ decisionNote: "Raced approval" })
@@ -486,6 +526,94 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     }
   });
 
+  it("RED: a grant revocation starting after revalidation waits on the decision transaction's grant lock", async () => {
+    const f = await seed();
+    const approval = await pendingApproval(f.companyId, { userId: f.personId });
+    await insertGrant(f.companyId, f.agent.id, f.personId);
+    const token = await agentKey(f.companyId, f.agent.id, f.personId);
+    const suffix = randomUUID().replaceAll("-", "");
+    const functionName = `pause_decision_${suffix}`;
+    const triggerName = `pause_decision_${suffix}`;
+    const pauseKey = parseInt(randomUUID().slice(0, 8), 16) & 0x7fffffff;
+    await ctx.db.execute(sql.raw(`create function ${functionName}() returns trigger language plpgsql as $$
+      begin
+        if new.id = '${approval.id}' and new.status = 'approved' then
+          perform pg_advisory_xact_lock(${pauseKey});
+        end if;
+        return new;
+      end $$`));
+    await ctx.db.execute(sql.raw(
+      `create trigger ${triggerName} before update on approvals for each row execute function ${functionName}()`,
+    ));
+    let paused!: () => void;
+    let release!: () => void;
+    const pausedPromise = new Promise<void>((resolve) => { paused = resolve; });
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    const holder = ctx.db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(${pauseKey})`);
+      paused();
+      await releasePromise;
+    });
+    try {
+      await pausedPromise;
+      const decisionPromise = request(app)
+        .post(`/api/approvals/${approval.id}/approve`)
+        .set(authHeaders(token))
+        .send({ decisionNote: "Raced with revocation after revalidation" })
+        .then((res) => res);
+      const waitForLockWaiters = async (minimum: number) => {
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          const rows = await ctx.db.execute(sql`
+            select pid from pg_stat_activity
+            where datname = current_database() and wait_event_type = 'Lock'
+          `);
+          if (rows.length >= minimum) return true;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        return false;
+      };
+      expect(await waitForLockWaiters(1), "the decision paused after its grant validation").toBe(true);
+
+      let revocationSettled = false;
+      const revocationPromise = personBrowser(f.personId)
+        .patch(`/api/agents/${f.agent.id}/permission-grants`)
+        .send({ permissionKey: "approvals:decide", enabled: false })
+        .then((res) => { revocationSettled = true; return res; });
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline && !revocationSettled) {
+        const rows = await ctx.db.execute(sql`
+          select pid from pg_stat_activity
+          where datname = current_database() and wait_event_type = 'Lock'
+        `);
+        if (rows.length >= 2) break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      const revokedWhileDecisionHeld = revocationSettled;
+      release();
+      await holder;
+      const [decision, revocation] = await Promise.all([decisionPromise, revocationPromise]);
+
+      expect(revokedWhileDecisionHeld, "a revocation committed while the decision transaction held the grant lock").toBe(false);
+      expect(revocation.status, revocation.text).toBe(200);
+      expect(decision.status, decision.text).toBe(200);
+      expect(await storedApproval(approval.id)).toMatchObject({
+        status: "approved", decidedByUserId: f.personId,
+      });
+      expect(await ctx.db.select().from(principalPermissionGrants).where(and(
+        eq(principalPermissionGrants.companyId, f.companyId),
+        eq(principalPermissionGrants.principalType, "agent"),
+        eq(principalPermissionGrants.principalId, f.agent.id),
+        eq(principalPermissionGrants.permissionKey, "approvals:decide"),
+      ))).toEqual([]);
+    } finally {
+      release();
+      await holder.catch(() => {});
+      await ctx.db.execute(sql.raw(`drop trigger if exists ${triggerName} on approvals`));
+      await ctx.db.execute(sql.raw(`drop function if exists ${functionName}()`));
+    }
+  });
+
   it("RED: blocker 5 writes an agent decision and its activity row atomically", async () => {
     for (const [action, status] of [["approve", "approved"], ["reject", "rejected"]] as const) {
       const f = await seed();
@@ -506,7 +634,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
         `create trigger ${triggerName} before insert on activity_log for each row execute function ${functionName}()`,
       ));
       try {
-        const decision = await request(realAgentApp())
+        const decision = await request(app)
           .post(`/api/approvals/${approval.id}/${action}`)
           .set(authHeaders(token))
           .send({ decisionNote: "Atomic decision" });
@@ -533,7 +661,7 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
 
-    const decision = await request(realAgentApp())
+    const decision = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
       .set(authHeaders(token))
       .send({ decisionNote: "Delegated override" });
@@ -551,7 +679,6 @@ describeEmbeddedPostgres("an agent decides approvals as the granting person (for
     const f = await seed();
     await insertGrant(f.companyId, f.agent.id, f.personId);
     const token = await agentKey(f.companyId, f.agent.id, f.personId);
-    const app = realAgentApp();
     const approveApproval = await pendingApproval(f.companyId, { userId: f.personId });
     const rejectApproval = await pendingApproval(f.companyId, { userId: f.personId });
 

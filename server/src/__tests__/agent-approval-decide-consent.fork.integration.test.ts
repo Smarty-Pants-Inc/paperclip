@@ -2,18 +2,18 @@
 // Real database, real routes and the real auth middleware: people sign in through a session
 // and agents present their own API key, never an injected actor. One case per blocker, plus
 // controls that hold before and after the fix.
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
-import { expect, it } from "vitest";
+import { afterAll, beforeAll, expect, it } from "vitest";
 import {
   activityLog,
   agentApiKeys,
   agentWakeupRequests,
   agents,
   approvals,
-  authUsers,
+  budgetPolicies,
   companies,
   companyMemberships,
   heartbeatRuns,
@@ -24,6 +24,8 @@ import {
   principalPermissionGrants,
   userCompanyPreferences,
 } from "@paperclipai/db";
+import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { accessRoutes } from "../routes/access.js";
@@ -32,10 +34,69 @@ import { approvalRoutes } from "../routes/approvals.js";
 import { issueRoutes } from "../routes/issues.js";
 import { companyPortabilityService } from "../services/company-portability.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
-import { describeEmbeddedPostgres, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { describeEmbeddedPostgres, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
 
 describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => {
   const ctx = useEmbeddedPostgres("agent-approval-decide-consent-");
+  const ORIGIN = "http://127.0.0.1:41999";
+  const browsers = new Map<string, ReturnType<typeof request.agent>>();
+  let app!: express.Express;
+  const originalEnv = {
+    secret: process.env.BETTER_AUTH_SECRET,
+    rateLimit: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
+  };
+
+  beforeAll(() => {
+    process.env.BETTER_AUTH_SECRET = originalEnv.secret ?? randomBytes(32).toString("hex");
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
+    const auth = createBetterAuthInstance(ctx.db, {
+      deploymentMode: "authenticated",
+      deploymentExposure: "private",
+      authBaseUrlMode: "explicit",
+      authPublicBaseUrl: ORIGIN,
+      authDisableSignUp: false,
+      allowedHostnames: ["127.0.0.1"],
+      port: 41999,
+    } as Config, [ORIGIN]);
+    app = express();
+    app.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
+    app.use(express.json({ limit: "5mb" }));
+    app.use(actorMiddleware(ctx.db, {
+      deploymentMode: "authenticated",
+      resolveSession: (req) => resolveBetterAuthSession(auth, req),
+    }));
+    app.use("/api", agentPermissionGrantRoutes(ctx.db));
+    app.use("/api", approvalRoutes(ctx.db));
+    app.use("/api", accessRoutes(ctx.db, {
+      deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [],
+    }));
+    app.use("/api", issueRoutes(ctx.db, {} as never));
+    app.use(errorHandler);
+  });
+
+  afterAll(() => {
+    if (originalEnv.secret === undefined) delete process.env.BETTER_AUTH_SECRET;
+    else process.env.BETTER_AUTH_SECRET = originalEnv.secret;
+    if (originalEnv.rateLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+    else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = originalEnv.rateLimit;
+  });
+
+  async function signUpPerson(name: string) {
+    const browser = request.agent(app).set("Origin", ORIGIN);
+    const res = await browser.post("/api/auth/sign-up/email").send({
+      name, email: `${randomUUID()}@example.test`, password: randomUUID(),
+    });
+    expect(res.status, res.text).toBe(200);
+    const userId = res.body.user.id as string;
+    browsers.set(userId, browser);
+    return userId;
+  }
+
+  function personBrowser(userId: string) {
+    const browser = browsers.get(userId);
+    if (!browser) throw new Error(`No signed-in browser for ${userId}`);
+    return browser;
+  }
 
   async function addPerson(
     companyId: string,
@@ -43,10 +104,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     role: "owner" | "admin" | "operator" | "viewer" = "operator",
     options: { instanceAdmin?: boolean } = {},
   ) {
-    const userId = `user-${randomUUID()}`;
-    await ctx.db.insert(authUsers).values({
-      id: userId, name, email: `${userId}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date(),
-    });
+    const userId = await signUpPerson(name);
     await ctx.db.insert(companyMemberships).values({
       companyId, principalType: "user", principalId: userId, status: "active", membershipRole: role, updatedAt: new Date(),
     });
@@ -91,35 +149,24 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
   }
 
   async function seed() {
-    const seeded = await seedCompanyWithBoardAccess(ctx.db, "Approvals decide consent");
-    await ctx.db.insert(authUsers).values({
-      id: seeded.userId, name: "Owner Person", email: `${seeded.userId}@example.test`, emailVerified: true,
-      createdAt: new Date(), updatedAt: new Date(),
+    const companyId = randomUUID();
+    const ownerId = await signUpPerson("Owner Person");
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: `Approvals decide consent ${companyId}`,
+      issuePrefix: `T${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
     });
-    const main = await addAgent(seeded.companyId, seeded.userId, "Owner Person's main agent");
-    await bindMainAgent(seeded.companyId, seeded.userId, main.id);
-    return { ...seeded, ownerId: seeded.userId, main };
-  }
-  type Fixture = Awaited<ReturnType<typeof seed>>;
-
-  function appFor(sessionUserId: string | null = null) {
-    const app = express();
-    app.use(express.json({ limit: "5mb" }));
-    app.use(actorMiddleware(ctx.db, {
-      deploymentMode: "authenticated",
-      resolveSession: async () => sessionUserId ? {
-        session: { id: `session-${sessionUserId}`, userId: sessionUserId },
-        user: { id: sessionUserId, name: "Signed-in person", email: `${sessionUserId}@example.test` },
-      } : null,
-    }));
-    app.use("/api", agentPermissionGrantRoutes(ctx.db));
-    app.use("/api", approvalRoutes(ctx.db));
-    app.use("/api", accessRoutes(ctx.db, {
-      deploymentMode: "authenticated", deploymentExposure: "private", bindHost: "127.0.0.1", allowedHostnames: [],
-    }));
-    app.use("/api", issueRoutes(ctx.db, {} as never));
-    app.use(errorHandler);
-    return app;
+    await ctx.db.insert(companyMemberships).values({
+      companyId, principalType: "user", principalId: ownerId, status: "active",
+      membershipRole: "owner", updatedAt: new Date(),
+    });
+    await ensureHumanRoleDefaultGrants(ctx.db, {
+      companyId, principalId: ownerId, membershipRole: "owner", grantedByUserId: null,
+    });
+    const main = await addAgent(companyId, ownerId, "Owner Person's main agent");
+    await bindMainAgent(companyId, ownerId, main.id);
+    return { companyId, ownerId, main };
   }
 
   const approvalDecideGrants = (companyId: string, agentId: string) => ctx.db.select().from(principalPermissionGrants).where(and(
@@ -146,9 +193,9 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
   it("control: a person grants approvals:decide to their own current main agent, who decides as them", async () => {
     const f = await seed();
     const approval = await pendingApproval(f.companyId, f.ownerId);
-    const personApp = appFor(f.ownerId);
+    const personApp = personBrowser(f.ownerId);
 
-    const granted = await request(personApp)
+    const granted = await personApp
       .patch(`/api/agents/${f.main.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(granted.status, granted.text).toBe(200);
@@ -157,7 +204,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     ]);
 
     const token = await agentKey(f.companyId, f.main.id, f.ownerId);
-    const decided = await request(appFor(null))
+    const decided = await request(app)
       .post(`/api/approvals/${approval.id}/approve`)
       .set("Authorization", `Bearer ${token}`)
       .send({ decisionNote: "Approved by my main agent" });
@@ -171,9 +218,9 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
   it("control: a person can still grant tasks:retry to an agent that is not their main agent, and its Retry works", async () => {
     const f = await seed();
     const worker = await addAgent(f.companyId, f.ownerId, "Retry worker");
-    const personApp = appFor(f.ownerId);
+    const personApp = personBrowser(f.ownerId);
 
-    const granted = await request(personApp)
+    const granted = await personApp
       .patch(`/api/agents/${worker.id}/permission-grants`)
       .send({ permissionKey: "tasks:retry", enabled: true });
     expect(granted.status, granted.text).toBe(200);
@@ -230,7 +277,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
       .where(eq(heartbeatRuns.id, retryRunId));
 
     const token = await agentKey(f.companyId, worker.id, f.ownerId);
-    const retried = await request(appFor(null))
+    const retried = await request(app)
       .post(`/api/issues/${issueId}/retry`)
       .set("Authorization", `Bearer ${token}`)
       .set("x-paperclip-run-id", sourceRunId)
@@ -265,7 +312,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     for (const [label, agent] of [["worker", worker], ["former main agent", former]] as const) {
       const approval = await pendingApproval(f.companyId, f.ownerId);
       const token = await agentKey(f.companyId, agent.id, f.ownerId);
-      const res = await request(appFor(null))
+      const res = await request(app)
         .post(`/api/approvals/${approval.id}/approve`)
         .set("Authorization", `Bearer ${token}`)
         .send({ decisionNote: `Decided by ${label}` });
@@ -283,13 +330,13 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
 
   it("RED 2: invitations and company packages drop approvals:decide, and a package export never carries it", async () => {
     const f = await seed();
-    const inviterApp = appFor(f.ownerId);
+    const inviterApp = personBrowser(f.ownerId);
     const grants = [
       { permissionKey: "approvals:decide", scope: null },
       { permissionKey: "tasks:assign", scope: null },
     ];
 
-    const createdInvite = await request(inviterApp)
+    const createdInvite = await inviterApp
       .post(`/api/companies/${f.companyId}/invites`)
       .send({ allowedJoinTypes: "agent", defaultsPayload: { agent: { grants } } });
     expect(createdInvite.status, createdInvite.text).toBe(201);
@@ -311,7 +358,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
       companyId: f.companyId, inviteId: legacyInvite!.id, requestType: "agent",
       requestIp: "127.0.0.1", agentName: legacyName, adapterType: "process",
     }).returning();
-    const approved = await request(inviterApp)
+    const approved = await inviterApp
       .post(`/api/companies/${f.companyId}/join-requests/${legacyJoin!.id}/approve`)
       .send({});
     expect(approved.status, approved.text).toBeLessThan(300);
@@ -359,6 +406,63 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     ))).toHaveLength(1);
   }, 90_000);
 
+  // ---- finding 2: a budget-bearing hire is a person's decision, never the agent's ----
+
+  it("RED: a delegated hire decision refuses a positive monthly budget and allows a hire with none", async () => {
+    const f = await seed();
+    await ctx.db.insert(principalPermissionGrants).values({
+      companyId: f.companyId, principalType: "agent", principalId: f.main.id,
+      permissionKey: "approvals:decide", scope: null, grantedByUserId: f.ownerId,
+    });
+    const token = await agentKey(f.companyId, f.main.id, f.ownerId);
+    const [budgeted] = await ctx.db.insert(approvals).values({
+      companyId: f.companyId, type: "hire_agent", status: "pending",
+      requestedByUserId: f.ownerId, requestedByAgentId: null,
+      payload: { name: "Budgeted hire", role: "engineer", adapterType: "process", budgetMonthlyCents: 5000 },
+      decisionNote: null, decidedByUserId: null, decidedAt: null,
+    }).returning();
+    const [unbudgeted] = await ctx.db.insert(approvals).values({
+      companyId: f.companyId, type: "hire_agent", status: "pending",
+      requestedByUserId: f.ownerId, requestedByAgentId: null,
+      payload: { name: "Unbudgeted hire", role: "engineer", adapterType: "process" },
+      decisionNote: null, decidedByUserId: null, decidedAt: null,
+    }).returning();
+
+    const refused = await request(app)
+      .post(`/api/approvals/${budgeted!.id}/approve`)
+      .set("Authorization", `Bearer ${token}`)
+      .send({ decisionNote: "Delegated budgeted hire" });
+    expect(refused.status, refused.text).toBe(403);
+    expect(refused.body.error).toMatch(/budget/i);
+    expect(refused.body.error).toMatch(/person/i);
+    expect(refused.body.error).toMatch(/hire/i);
+    expect(await storedApproval(budgeted!.id)).toMatchObject({
+      status: "pending", decidedByUserId: null, decidedAt: null,
+    });
+    expect(await ctx.db.select().from(agents).where(and(
+      eq(agents.companyId, f.companyId), eq(agents.name, "Budgeted hire"),
+    ))).toEqual([]);
+
+    const allowed = await request(app)
+      .post(`/api/approvals/${unbudgeted!.id}/approve`)
+      .set("Authorization", `Bearer ${token}`)
+      .send({ decisionNote: "Delegated hire with no budget" });
+    expect(allowed.status, allowed.text).toBe(200);
+    expect(await storedApproval(unbudgeted!.id)).toMatchObject({
+      status: "approved", decidedByUserId: f.ownerId,
+    });
+    const [created] = await ctx.db.select().from(agents).where(and(
+      eq(agents.companyId, f.companyId), eq(agents.name, "Unbudgeted hire"),
+    ));
+    expect(created).toBeTruthy();
+    expect(created!.budgetMonthlyCents).toBe(0);
+    expect(await ctx.db.select().from(budgetPolicies).where(and(
+      eq(budgetPolicies.companyId, f.companyId),
+      eq(budgetPolicies.scopeType, "agent"),
+      eq(budgetPolicies.scopeId, created!.id),
+    ))).toEqual([]);
+  });
+
   // ---- blocker 3: only the person may grant approvals:decide, to their own current main agent ----
 
   it("RED 3: an ordinary member toggles approvals:decide only for their own main agent, and admins cannot grant it to someone else or to an unowned agent", async () => {
@@ -366,16 +470,16 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     const member = await addPerson(f.companyId, "Ordinary member", "operator");
     const memberMain = await addAgent(f.companyId, member, "Member's main agent");
     await bindMainAgent(f.companyId, member, memberMain.id);
-    const memberApp = appFor(member);
+    const memberApp = personBrowser(member);
 
-    const enabled = await request(memberApp)
+    const enabled = await memberApp
       .patch(`/api/agents/${memberMain.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(enabled.status, enabled.text).toBe(200);
     expect(await approvalDecideGrants(f.companyId, memberMain.id)).toEqual([
       expect.objectContaining({ grantedByUserId: member, scope: null }),
     ]);
-    const disabled = await request(memberApp)
+    const disabled = await memberApp
       .patch(`/api/agents/${memberMain.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: false });
     expect(disabled.status, disabled.text).toBe(200);
@@ -386,7 +490,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
     const otherPerson = await addPerson(f.companyId, "Other person", "operator");
     const otherMain = await addAgent(f.companyId, otherPerson, "Other person's main agent");
     await bindMainAgent(f.companyId, otherPerson, otherMain.id);
-    const byAdmin = await request(appFor(admin))
+    const byAdmin = await personBrowser(admin)
       .patch(`/api/agents/${otherMain.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(byAdmin.status, byAdmin.text).toBe(403);
@@ -394,7 +498,7 @@ describeEmbeddedPostgres("approvals:decide consent and ownership (fork)", () => 
 
     // A company owner cannot grant it to an agent nobody owns.
     const unowned = await addAgent(f.companyId, f.ownerId, "Unowned worker");
-    const byOwner = await request(appFor(f.ownerId))
+    const byOwner = await personBrowser(f.ownerId)
       .patch(`/api/agents/${unowned.id}/permission-grants`)
       .send({ permissionKey: "approvals:decide", enabled: true });
     expect(byOwner.status, byOwner.text).toBe(403);
