@@ -20726,6 +20726,7 @@ export function issueRoutes(
         "Issue not found",
       );
       if (!issue) return;
+      if (!(await assertIssueReadAllowed(req, res, issue))) return;
       if (req.body.kind === "request_decision_view") {
         const experimental = await instanceSettings.getExperimental();
         if (experimental.enableInteractiveDecisionViews !== true) {
@@ -20897,9 +20898,13 @@ export function issueRoutes(
         sourceId: interaction.id,
       })
         .then((resolved) => resolved?.audience ?? null)
-        .catch((err) => {
+        .catch((error) => {
           logger.warn(
-            { err, companyId: issue.companyId, interactionId: interaction.id },
+            {
+              companyId: issue.companyId,
+              interactionId: interaction.id,
+              errorClass: boundedErrorFields(error).errorClass,
+            },
             "could not resolve interaction audience for create response",
           );
           return null;
