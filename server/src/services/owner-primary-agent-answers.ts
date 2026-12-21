@@ -1,7 +1,8 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, ne } from "drizzle-orm";
 import {
   agents,
   companies,
+  companyMemberships,
   heartbeatRuns,
   userCompanyPreferences,
   userInboxAgentPolicies,
@@ -34,8 +35,8 @@ import { resolveCoreTrustPreset } from "./trust-preset-resolver.js";
  * The checks, all of which must hold (every check of today still runs in the routes and services as before):
  * - the actor: an agent with a standard credential, in its own live run, active, with no outside authorizer
  *   (low trust is refused by the routes' containment check before this runs);
- * - the binding: the agent is the current primary agent of the run's responsible person P in this company, and P's
- *   membership is active;
+ * - the binding: the agent is the current primary agent of the run's responsible person P in this company, and P
+ *   is an active member with a role other than viewer;
  * - the kind is on the first list (below), and the card is not a connected app's question (its answer is the server's
  *   answer to that app, so it stays the person's; told apart by the gateway's stored link, connected-app-questions.ts);
  * - the card is P's: addressed to P, or unaddressed with the fresh audience naming P for one of the listed reasons,
@@ -296,9 +297,25 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   });
   if (trust.kind !== "standard") return NOT_APPLICABLE;
 
-  // The binding: P's current primary agent here, with P's membership active.
-  const owners = await primaryAgentOwners(db, companyId, agentId);
-  if (!owners.some((owner) => owner.userId === forUserId)) return NOT_APPLICABLE;
+  // The company gate can be report-only. Require a current non-viewer membership here and hold it
+  // together with the primary-agent binding and switch during the locked recheck.
+  const preferenceQuery = db
+    .select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
+    .from(userCompanyPreferences)
+    .innerJoin(companyMemberships, and(
+      eq(companyMemberships.companyId, userCompanyPreferences.companyId),
+      eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, userCompanyPreferences.userId),
+      eq(companyMemberships.status, "active"),
+      ne(companyMemberships.membershipRole, "viewer"),
+    ))
+    .where(and(
+      eq(userCompanyPreferences.companyId, companyId),
+      eq(userCompanyPreferences.userId, forUserId),
+      eq(userCompanyPreferences.primaryAgentId, agentId),
+    ));
+  const [preference] = input.lock ? await preferenceQuery.for("share") : await preferenceQuery;
+  if (!preference) return NOT_APPLICABLE;
 
   // The card is P's, by the fresh audience, and P himself could answer it now.
   let audienceReason: string | null;
@@ -337,14 +354,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
     }
   }
 
-  // P's own switch, read under the lock when the caller holds the card's lock.
-  const preferenceQuery = db
-    .select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
-    .from(userCompanyPreferences)
-    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, forUserId)));
-  const [preference] = input.lock ? await preferenceQuery.for("share") : await preferenceQuery;
   const baseDetails = { forUserId, audienceReason };
-  if (!preference?.enabled) return refused("delegation_not_enabled", baseDetails);
+  if (!preference.enabled) return refused("delegation_not_enabled", baseDetails);
 
   // P's inbox agent policy is a further limit.
   const [policy] = await db

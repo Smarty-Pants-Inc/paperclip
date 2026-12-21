@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import {
@@ -71,7 +71,7 @@ describeEmbeddedPostgres("delegated approval decisions", () => {
     await db.update(heartbeatRuns).set({ activeIdentityContextId: identity!.id }).where(eq(heartbeatRuns.id, runId));
     const delegate = (membershipRole: string) => app({ type: "agent", source: "agent_jwt", companyId, agentId, runId,
       onBehalfOfUserId: userId, onBehalfOfMemberships: [{ companyId, membershipRole, status: "active" }] });
-    return { company, companyId, userId, agentId, requesterId, runId, person, delegate, id, path };
+    return { company, companyId, userId, agentId, requesterId, runId, person, requester, delegate, id, path };
   }
 
   it("credits the person withdrawing after a delegated revision and keeps the agent's revision event", async () => {
@@ -106,4 +106,27 @@ describeEmbeddedPostgres("delegated approval decisions", () => {
     expect(cancelled.body).toMatchObject({ status: "cancelled", decidedByUserId: userId,
       decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null });
   });
+
+  it.each(["approve", "reject", "request-revision"])(
+    "refuses a viewer's delegated %s even when company access only logs denials",
+    async (verb) => {
+      const { companyId, userId, requester, delegate, path } = await plainApproval();
+      await ctx.db.update(companyMemberships).set({ membershipRole: "viewer" }).where(and(
+        eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, userId),
+      ));
+      const previous = process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE;
+      try {
+        process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE = "shadow";
+        const decision = await request(delegate("viewer")).post(`${path}/${verb}`).send({ decisionNote: "Review the plan." });
+        const saved = await request(requester).get(path).expect(200);
+        expect.soft(decision.status).toBe(403);
+        expect(saved.body).toMatchObject({ status: "pending", decidedAt: null, decisionNote: null,
+          decidedByUserId: null, decidedByAgentId: null, decidedByRunId: null, decidedForUserId: null });
+      } finally {
+        if (previous === undefined) delete process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE;
+        else process.env.PAPERCLIP_RESPONSIBLE_USER_AUTHZ_MODE = previous;
+      }
+    },
+  );
 });
