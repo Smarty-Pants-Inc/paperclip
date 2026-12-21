@@ -48,14 +48,14 @@ async function placements(page: Page) {
   return frames;
 }
 
-async function openChat(page: Page, messages: Record<string, string>) {
+async function openChat(page: Page, messages: Record<string, string>, interrupt = false) {
   const dir = mkdtempSync(join(root, "case-"));
   writeFileSync(join(root, "current"), dir);
   const company = await json(await page.request.post("/api/companies", { data: { name: `Chat placement ${Date.now()}` } }));
   const agent = await json(await page.request.post(`/api/companies/${company.id}/agents`, { data: {
     name: "Planner", role: "engineer", adapterType: "paperclip_runner",
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
-    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, ...(interrupt ? { chatDelivery: "interrupt" } : {}) } },
   } }));
   await record(page, messages);
   await page.goto(`/${company.issuePrefix}/chats/${agent.id}`);
@@ -112,3 +112,61 @@ test("a text sent while the reply starts stays in the feed until steered", async
     await chat.stop();
   }
 });
+
+const file = "Use this checklist as well.";
+const queued = "Write the summary later.";
+const orders = ["file text queue", "file queue text", "queue file text", "queue text file", "text queue file", "text file queue", "file text queue (starting)"];
+
+for (const order of orders) {
+  test(`live reply: ${order}`, async ({ page }) => {
+    // Also cover a saved Interrupt: the page overrides it with Steer, never a new wire field.
+    const override = order === "queue file text";
+    const chat = await openChat(page, { file, text, queued }, override);
+    try {
+      const starting = order.endsWith("(starting)");
+      if (starting) writeFileSync(join(chat.dir, "hold"), "");
+      await chat.send("Please review the plan.");
+      if (starting) await chat.waitFor("starting");
+      else await expect(page.getByText("Checking the plan now.").first()).toBeVisible({ timeout: 60_000 });
+      for (const action of order.split(" ").slice(0, 3)) {
+        const body = action === "file" ? file : action === "queue" ? queued : text;
+        const posted = page.waitForResponse((response) => response.request().method() === "POST" &&
+          /\/comments$/.test(response.url()) && response.request().postDataJSON().body.startsWith(body));
+        if (action === "file") {
+          await page.getByTestId("task-chat-composer-actions").locator('input[type="file"]').setInputFiles({
+            name: "checklist.txt", mimeType: "text/plain", buffer: Buffer.from("Check the dates."),
+          });
+          await expect(page.getByTestId("task-chat-composer-attachments")).toContainText("checklist.txt");
+          await chat.editor.fill(file);
+          await expect(page.getByTestId("task-chat-composer-send")).toBeEnabled();
+          await chat.editor.press("Enter");
+        } else if (action === "queue") {
+          await chat.editor.fill(queued);
+          await page.getByTestId("task-chat-composer-send-menu").click();
+          await page.getByTestId("task-chat-send-mode-queue").click();
+        } else {
+          await chat.send(text);
+        }
+        const response = await posted;
+        expect(response.ok()).toBe(true);
+        const sent = response.request().postDataJSON();
+        if (action === "file") expect(sent.attachmentIds).toHaveLength(1);
+        if (action === "queue") expect(sent.chatDelivery.mode).toBe("queue");
+        else if (override) expect(sent.chatDelivery).toEqual({ mode: "steer", runId: expect.any(String) });
+      }
+      await expect.poll(() => page.evaluate(() => Object.values((window as unknown as { placements: Frames }).placements)
+        .filter((locations) => locations.length).length)).toBe(3);
+      const expected = { file: ["tray"], text: ["feed"], queued: ["tray"] };
+      expect(await placements(page)).toEqual(expected);
+      if (starting) rmSync(join(chat.dir, "hold"));
+      await chat.expectSteered();
+      const tray = page.getByTestId("task-chat-queued-messages");
+      await expect(tray).toContainText(file);
+      await expect(tray).toContainText(queued);
+      expect(await placements(page)).toEqual(expected);
+    } finally {
+      rmSync(join(chat.dir, "hold"), { force: true });
+      await chat.stop();
+    }
+  });
+}

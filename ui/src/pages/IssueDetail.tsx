@@ -3452,6 +3452,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
+            chatSendWouldSteer={authoritativeQueuedCommentQueue?.sendWouldSteer}
             chatDeliveryHeld={Boolean(authoritativeQueuedCommentQueue?.queueId || authoritativeQueuedCommentQueue?.executionWait ||
               authoritativeQueuedCommentQueue?.entries.some(entry => entry.automaticHold))}
             sentCommentIds={sentCommentIds}
@@ -6345,7 +6346,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       // literal `\n` in it (a single-line command or a Windows path).
       return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted, bodyFormat);
     },
-    onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery, bodyFormat }) => {
+    onMutate: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, chatDelivery, bodyFormat }) => {
       // Start cache cancellation immediately but do not put it in front of the
       // optimistic echo. The new-runner startup placeholder must paint in the
       // same frame as send, even when an in-flight comments query is slow to
@@ -6376,14 +6377,15 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           })
         : null;
 
-      // The composer chose steer (explicitly, or by default into this live reply): the server steers it. Keyed by the
-      // request id every copy carries (echo, live read, POST response), so none lands in the tray meanwhile.
-      const expectedSteer = chatDelivery?.mode === "steer" && Boolean(queuedComment) &&
+      // Steering is text only. The page still posts Steer to override a saved Interrupt, but
+      // a file waits in the tray from its first echo. Never change the request to Queue.
+      const preview = attachmentIds?.length && chatDelivery?.mode === "steer" ? "queue" : chatDelivery?.mode;
+      const expectedSteer = preview === "steer" && Boolean(queuedComment) &&
         instanceExperimentalSettings?.enableQueuedMessageSteerCountdown !== true;
       if (expectedSteer && clientRequestId) setExpectedSteerRequestRunIds(current => new Map(current).set(clientRequestId, queuedComment!.id));
       if (optimisticComment) {
         commentSubmissionTimes.current.set(optimisticComment.clientId, optimisticComment.createdAt);
-        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: chatDelivery?.mode }]);
+        setOptimisticComments((current) => [...current, { ...optimisticComment, clientRequestId, chatDeliveryPreview: preview }]);
       }
       if (previousIssue) {
         queryClient.setQueryData(

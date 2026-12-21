@@ -142,6 +142,7 @@ export function normalizeIssueQueuedCommentQueue(
   const wait = record(source?.executionWait);
 
   return {
+    ...(typeof source?.sendWouldSteer === "boolean" ? { sendWouldSteer: source.sendWouldSteer } : {}),
     issueId:
       typeof source?.issueId === "string" ? source.issueId : fallbackIssueId,
     queueId: typeof source?.queueId === "string" ? source.queueId : null,
