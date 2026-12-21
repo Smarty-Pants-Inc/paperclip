@@ -43,6 +43,7 @@ export interface AppendHeartbeatRunEventInput {
     protocolSchemaVersion: number;
     canonicalPayload: Record<string, unknown>;
     /** Hash of the full pre-compaction event, so a replay of an older stored row still deduplicates. */
+    // Fork: the pre-compaction hash, for replays of older full rows.
     originalSourcePayloadSha256?: string;
   };
   /**
@@ -173,6 +174,7 @@ function withAttemptOwner(input: AppendHeartbeatRunEventInput): AppendHeartbeatR
  * run's canonical object log. Keep the validated envelope, identity, digest,
  * byte count and sequence for ordering and readers; drop the duplicated text.
  */
+// Fork: tool progress rows are stored as pointers; the run's object log keeps the full event.
 export function compactRunEventPayloadForStorage(
   input: AppendHeartbeatRunEventInput,
 ): AppendHeartbeatRunEventInput {
