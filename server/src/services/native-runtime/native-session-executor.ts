@@ -21217,24 +21217,6 @@ export async function retryTransientRemoteCheckpointRead<T>(
   }
 }
 
-/**
- * Copy a remote runner directory into durable local state.
- *
- * Some provider homes contain process-local scratch trees (for example Codex's
- * `tmp/arg0` executable aliases). Those aliases can point outside the directory
- * and are neither portable nor required to resume a provider session. When a
- * provider supplies a native syncOut implementation, normally create a sibling
- * snapshot first. For a stopped writer the provider can take the snapshot
- * itself with literal root-relative exclusions and the same archive checks.
- *
- * The snapshot needs free sandbox disk. When the disk is full, the provider
- * applies the exclusions itself: its transfer can stream the directory without
- * writing an archive into the sandbox. Provider exclusions are not anchored to
- * the directory root, so this fallback also leaves out a nested entry that has
- * an excluded name (for example a nested `tmp`). It never copies more than the
- * snapshot would, and a checkpoint without those entries is more useful than
- * no checkpoint.
- */
 const REMOTE_CHECKPOINT_RESTORE_WAIT_MS = 120_000;
 
 /** In-box: wait for a moved box's lazy FUSE restore layer to leave this path's mount. */
@@ -21255,6 +21237,24 @@ function remoteCheckpointRestoreWaitScript(sourcePath: string): string {
   ].join("\n");
 }
 
+/**
+ * Copy a remote runner directory into durable local state.
+ *
+ * Some provider homes contain process-local scratch trees (for example Codex's
+ * `tmp/arg0` executable aliases). Those aliases can point outside the directory
+ * and are neither portable nor required to resume a provider session. When a
+ * provider supplies a native syncOut implementation, normally create a sibling
+ * snapshot first. For a stopped writer the provider can take the snapshot
+ * itself with literal root-relative exclusions and the same archive checks.
+ *
+ * The snapshot needs free sandbox disk. When the disk is full, the provider
+ * applies the exclusions itself: its transfer can stream the directory without
+ * writing an archive into the sandbox. Provider exclusions are not anchored to
+ * the directory root, so this fallback also leaves out a nested entry that has
+ * an excluded name (for example a nested `tmp`). It never copies more than the
+ * snapshot would, and a checkpoint without those entries is more useful than
+ * no checkpoint.
+ */
 export async function syncRemoteRunnerDirectoryOut(input: {
   onArchiveFailure?: (error: Error) => void;
   /** Defer a provider's file-mode mapping only for a private warm snapshot. */
