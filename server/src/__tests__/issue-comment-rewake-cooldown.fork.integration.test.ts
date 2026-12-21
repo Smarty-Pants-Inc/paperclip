@@ -347,6 +347,35 @@ describeDatabase("issue comment rewake cooldown delivery", () => {
     }
   }, 240_000);
 
+  rewakeTest("keeps a no-input request skipped and admits a person's later message without waiting", async ({ databaseUrl }) => {
+    const server = await startMaintenanceServer(databaseUrl, { clock: true });
+    const fixture = createDb(databaseUrl, { maxConnections: 2 });
+    try {
+      await settleClock(server);
+      const company = await seedCompany(server, fixture);
+      const { assignee, task, token, commenterRunId } = await seedAgentsAndTask(server, fixture, company.id);
+      await seedNoProgressRuns(server, fixture, company.id, assignee.id, task.id);
+      const key = randomUUID();
+      await server.api("POST", `/agents/${assignee.id}/wakeup`, {
+        source: "automation", triggerDetail: "system", reason: "issue_continuation_needed",
+        idempotencyKey: key, payload: { issueId: task.id },
+      });
+      const [empty] = await fixture.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.idempotencyKey, key));
+      expect(empty).toMatchObject({ reason: "issue_rewake_throttled", status: "skipped", runId: null });
+      const held = await postAgentComment(server, token, commenterRunId, task.id);
+      const receipt = await waitForWake(fixture, assignee.id, held.id);
+      const due = Date.parse((receipt.payload!.heartbeatSkip as { nextAllowedAt: string }).nextAllowedAt);
+      const person = await server.api<{ id: string }>("POST", `/issues/${task.id}/comments`, { body: "Please reply now." });
+      await server.realtime();
+      await vi.waitFor(async () => expect(await runsCarryingComment(fixture, company.id, assignee.id, [person.id]))
+        .toHaveLength(1), { timeout: 5_000 });
+      expect((await server.freeze()).now).toBeLessThan(due);
+    } finally {
+      await fixture.$client.end({ timeout: 5 });
+      await server.stop();
+    }
+  }, 240_000);
+
   rewakeTest("never throttles a person's comment", async ({ databaseUrl }) => {
     const server = await startMaintenanceServer(databaseUrl, { clock: true });
     const fixture = createDb(databaseUrl, { maxConnections: 2 });
