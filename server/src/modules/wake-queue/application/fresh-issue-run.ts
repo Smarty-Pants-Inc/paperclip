@@ -166,9 +166,12 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
+    // A saved-input carrier already has its opening. A recorded recovery has
+    // none yet: it must still collect input parked behind the original hold.
+    const collectParked = !input.retryOnlySource && !contextSnapshot.savedInputFreshContinuation;
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && !hasRecoveryOpening(contextSnapshot) && isOrdinaryBoardComment(wake))));
+      wake.id === input.boardRetryReceiptId || (collectParked && isOrdinaryBoardComment(wake))));
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId
