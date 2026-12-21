@@ -4488,6 +4488,14 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   scrollbar-gutter: stable;
 }
 
+/* Fork: stop the viewport's idle color change at the thread boundary. Give nested
+   scrollers a stable thumb even when a card has its own hover rule. */
+.task-chat-scroll-viewport.scrollbar-while-scrolling > .paperclip-mobile-thread,
+.task-chat-scroll-viewport.scrollbar-while-scrolling > .paperclip-mobile-thread * {
+  scrollbar-color: var(--muted-foreground) transparent;
+  scrollbar-width: thin;
+}
+
 .task-chat-loading-shell .animate-pulse {
   animation: none;
 }
