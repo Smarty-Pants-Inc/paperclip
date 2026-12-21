@@ -134,7 +134,7 @@ import { museRunnerBroker } from "../muse-runner-broker.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
 // Fork: refused Boat signed transfers on the checkpoint, restore and staging paths get a bounded retry.
-import { retryBoatSignedTransfer, signedTransferRetryLogLine } from "./boat-signed-transfer-retry.js";
+import { retryBoatSignedTransfer, signedTransferRetryLogLine, type BoatSignedTransferRetryEvent } from "./boat-signed-transfer-retry.js";
 import { READ_PROVIDER_CHECKPOINT_SCRIPT } from "./remote-file-checks.js";
 import {
   createRemoteRunnerDiskReserve,
@@ -231,7 +231,7 @@ import { scheduledResumeContinuationAllowed } from "./scheduled-resume-continuat
 import { readNativeLocalProcessStop, recordedLocalExecutionStopped, PRIOR_OWNER_FENCE_REFUSED, PROCESS_IDENTITY_RECORDED, PROCESS_START_REQUESTED, withReleasedNativeRunProcess } from "../native-local-process-stop.js";
 import { hasRemoteTerminationReceipt, remoteLeaseCleanupScope, resolveRemoteTerminationLease } from "../remote-execution-termination.js";
 import { connectorToolDefinitionsForSkills } from "../connector-runtime.js";
-import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, setNativeExecutionActive } from "./native-active-runs.js";
+import { NATIVE_PREPARATION_FENCING_VERSION, bindNativeExecutionLease, markNativeExecutionLeaseReleased, nativeExecutionOwnedHere, setNativeExecutionActive } from "./native-active-runs.js";
 import { preserveNativeFailedWorkspace } from "./native-failed-workspace-recovery.js";
 import {
   boundedExecutionCleanup,
@@ -15847,6 +15847,13 @@ async function executePaperclipNativeSessionAttempt(
   let persistedWarmSession: PersistedNativeSession | null | undefined = stagedRestart && !stagedRestart.hasTargetCheckpoint
     ? stagedRestart.checkpoint : undefined;
   let executionContext: NativeExecutionContext | undefined;
+  // Fork: CAP-18-FIX-R2: the retry's fallback record and its authority check (see remoteSignedTransferAuthority).
+  const signedTransferFallback = remoteSignedTransferFallbackRecorder({
+    db: input.db, ...input.execution.binding,
+  });
+  const signedTransferAuthority = () => remoteSignedTransferAuthority({
+    runId: input.execution.binding.runId, executionContext,
+  });
   let claimedStartupContextCleared = false;
   const finishStartupContextForFallback = async () => {
     if (claimedStartupContext && !claimedStartupContextCleared) {
@@ -20418,6 +20425,53 @@ export function assertRemoteRunnerBuildMetadata(
   }
 }
 
+// Fork: CAP-18-FIX-R2 (refused Boat signed transfers): a retry is fenced by the startup deadline and the run's authority,
+// rechecked after each wait and before each dispatch, and its evidence is written before any replay.
+function remoteSignedTransferAuthority(input: {
+  runId: string;
+  executionContext?: NativeExecutionContext;
+  deadlineAtMs?: number;
+}): () => void {
+  return () => {
+    const deadlineAtMs = input.executionContext?.deadlineAtMs ?? input.deadlineAtMs;
+    if (deadlineAtMs !== undefined && Date.now() >= deadlineAtMs) {
+      if (input.executionContext?.active) input.executionContext.abort(new Error("native_execution_startup_expired"));
+      throw new Error("native_execution_startup_expired");
+    }
+    input.executionContext?.assertOpen();
+    const startup = nativeSessionStartups.get(input.runId);
+    if (startup?.stopRequested) throw new NativeCancellationPendingRecoveryError();
+    const active = activeNativeSessions.get(input.runId);
+    if (active?.cancelRequested) throw new NativeCancellationPendingRecoveryError();
+    if (startup?.executionLeaseRenewal && startup.executionLeaseRenewal.remainingMs() <= 0) {
+      throw new Error("native_session_lease_lost");
+    }
+    if (nativeRunsDetachingForRestart.has(input.runId)) throw new NativeControllerDetachedForRestartError();
+    const binding = input.executionContext?.execution.binding;
+    if (binding && !nativeExecutionOwnedHere({ companyId: binding.companyId, runId: binding.runId })) {
+      throw new Error("native_session_lease_lost");
+    }
+  };
+}
+
+function remoteSignedTransferFallbackRecorder(input: {
+  db?: Db;
+  companyId?: string;
+  runId?: string;
+  agentId?: string;
+}): ((event: BoatSignedTransferRetryEvent) => Promise<void>) | undefined {
+  if (!input.db || !input.companyId || !input.runId || !input.agentId) return undefined;
+  const db = input.db, companyId = input.companyId, runId = input.runId, agentId = input.agentId;
+  return async (event: BoatSignedTransferRetryEvent) => {
+    await appendHeartbeatRunEvent(db, {
+      companyId, runId, agentId, eventType: "lifecycle", stream: "system", level: "warn",
+      message: signedTransferRetryLogLine(event).trim(),
+      payload: { signedTransferRetry: { attempt: event.attempt, retries: event.retries,
+        status: event.status, waitMs: event.waitMs, outcome: event.outcome } },
+    });
+  };
+}
+
 const REMOTE_RUNNER_STAGE_TIMEOUT_MS = 300_000;
 const REMOTE_RUNNER_STREAM_FILE_MIN_BYTES = 1024 * 1024;
 const REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS = 60_000;
@@ -20430,6 +20484,8 @@ export async function stageRemoteRunnerFile(input: {
   mode: number;
   signal?: AbortSignal;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  onFallbackRecord?: (event: BoatSignedTransferRetryEvent) => Promise<void> | void;
+  assertAuthority?: () => Promise<void> | void;
   deadlineAtMs?: number;
 }): Promise<void> {
   const runner = input.runner;
@@ -20455,7 +20511,12 @@ export async function stageRemoteRunnerFile(input: {
           ],
         },
       ], syncOptions),
-      onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+      ...(input.onLog ? { onOutcome: async (event: BoatSignedTransferRetryEvent) => {
+        await input.onLog!("stderr", signedTransferRetryLogLine(event));
+      } } : {}),
+      ...(input.onFallbackRecord ? { onFallbackRecord: input.onFallbackRecord } : {}),
+      ...(input.assertAuthority ? { assertAuthority: input.assertAuthority } : {}),
+      signal: input.signal,
       deadlineAtMs,
     });
     return;
@@ -20558,6 +20619,9 @@ export async function stageRemoteRuntimeBundles(input: {
   runner: CommandManagedRuntimeRunner;
   assets: readonly RuntimeBundleAsset[];
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  onFallbackRecord?: (event: BoatSignedTransferRetryEvent) => Promise<void> | void;
+  assertAuthority?: () => Promise<void> | void;
+  signal?: AbortSignal;
   deadlineAtMs?: number;
 }): Promise<void> {
   if (input.runner.syncIn) {
@@ -20724,6 +20788,8 @@ export async function stageRemoteRunnerDirectory(input: {
   runtimeBundle?: boolean;
   signal?: AbortSignal;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  onFallbackRecord?: (event: BoatSignedTransferRetryEvent) => Promise<void> | void;
+  assertAuthority?: () => Promise<void> | void;
   deadlineAtMs?: number;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
@@ -20768,7 +20834,12 @@ export async function stageRemoteRunnerDirectory(input: {
             ],
           },
         ], syncOptions),
-        onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+        ...(input.onLog ? { onOutcome: async (event: BoatSignedTransferRetryEvent) => {
+          await input.onLog!("stderr", signedTransferRetryLogLine(event));
+        } } : {}),
+        ...(input.onFallbackRecord ? { onFallbackRecord: input.onFallbackRecord } : {}),
+        ...(input.assertAuthority ? { assertAuthority: input.assertAuthority } : {}),
+        signal: input.signal,
         deadlineAtMs,
       });
     } finally {
@@ -21262,6 +21333,9 @@ export async function syncRemoteRunnerDirectoryOut(input: {
   /** Defer a provider's file-mode mapping only for a private warm snapshot. */
   onDeferredMode?: (mode: number) => void;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void> | void;
+  onFallbackRecord?: (event: BoatSignedTransferRetryEvent) => Promise<void> | void;
+  assertAuthority?: () => Promise<void> | void;
+  signal?: AbortSignal;
   deadlineAtMs?: number;
   runner: CommandManagedRuntimeRunner;
   sourcePath: string;
@@ -21369,7 +21443,12 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           ],
           syncOptions,
         ),
-        onOutcome: event => Promise.resolve(input.onLog?.("stderr", signedTransferRetryLogLine(event))).catch(() => undefined),
+        ...(input.onLog ? { onOutcome: async (event: BoatSignedTransferRetryEvent) => {
+          await input.onLog!("stderr", signedTransferRetryLogLine(event));
+        } } : {}),
+        ...(input.onFallbackRecord ? { onFallbackRecord: input.onFallbackRecord } : {}),
+        ...(input.assertAuthority ? { assertAuthority: input.assertAuthority } : {}),
+        signal: input.signal,
         deadlineAtMs,
       }).catch((error: unknown) => {
         // Boat's outbound archive command receipt, not preflight, timeout, validation or extraction.
@@ -23308,7 +23387,10 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
         }
       }
       await stageRemoteRunnerFile({ target, runner, sourcePath: runnerBinary, targetPath: remoteBinary, mode: 0o700,
-        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs });
+        onLog: input.onLog, signal: input.executionContext?.signal,
+        assertAuthority: remoteSignedTransferAuthority({ runId: input.execution.binding.runId, executionContext: input.executionContext }),
+        onFallbackRecord: remoteSignedTransferFallbackRecorder({ db: input.db, ...input.execution.binding }),
+        deadlineAtMs: input.executionContext?.deadlineAtMs });
     }
     const metadata = await runner.execute({ command: remoteBinary, args: ["--build-metadata"], bypassSession: true, timeoutMs: 30000 });
     if (metadata.exitCode !== 0 || metadata.timedOut) throw new Error(formatRemoteArtifactVerificationError("build metadata", metadata));
@@ -23380,7 +23462,10 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     mapCaBundle: async sourcePath => {
       const targetPath = posix.join(remoteRoot, "bin", "runner-ca-bundle.pem");
       await stageRemoteRunnerFile({ target, runner, sourcePath, targetPath, mode: 0o600,
-        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs });
+        onLog: input.onLog, signal: input.executionContext?.signal,
+        assertAuthority: remoteSignedTransferAuthority({ runId: input.execution.binding.runId, executionContext: input.executionContext }),
+        onFallbackRecord: remoteSignedTransferFallbackRecorder({ db: input.db, ...input.execution.binding }),
+        deadlineAtMs: input.executionContext?.deadlineAtMs });
       return targetPath;
     },
     process: {
@@ -24680,6 +24765,7 @@ async function createRunnerdBackendWithinSessionClaim(
         reuseRetainedRunner: sandboxLeaseAcquisition?.outcome === "resumed", targetPlatformArtifactVerified: remoteOpenCodeArtifacts !== null || remotePiCompanion !== null || useBundledRemoteImageAssets || targetMatchedCodexArtifact || remoteClaude,
         tryFixedRunnerArtifact: sandboxLeaseAcquisition?.outcome === "created",
         trace: input.trace, onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs,
+        onFallbackRecord: signedTransferFallback, assertAuthority: signedTransferAuthority,
         assertStartupActive: input.retainedWarmAttachment ? undefined : () => assertNoStopBeforeProviderSession(input.execution.binding.runId),
         providerPackRoots: requiresRemoteProviderPack && stagedRemoteProviderPackRoot
           ? [stagedRemoteProviderPackRoot, "/opt/paperclip-runner/provider-pack"] : undefined,
@@ -24890,7 +24976,8 @@ async function createRunnerdBackendWithinSessionClaim(
       ...(providerArtifacts ? { restored: { receipt: providerArtifacts, directory: restoredArtifactDirectory } }
         : { sourceRoot: activeRemoteProviderPackRoot! }),
       stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
-        onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+        onLog: input.onLog, signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+        onFallbackRecord: signedTransferFallback, deadlineAtMs: input.executionContext?.deadlineAtMs }),
     });
   };
 
@@ -25624,6 +25711,8 @@ async function createRunnerdBackendWithinSessionClaim(
             targetPath,
             mode: 0o700,
             onLog: input.onLog,
+            signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+            onFallbackRecord: signedTransferFallback,
             deadlineAtMs: input.executionContext?.deadlineAtMs,
           });
         }
@@ -26042,6 +26131,8 @@ async function createRunnerdBackendWithinSessionClaim(
                         mode: 0o700,
                         excludeEntries: directory.excludeEntries,
                         onLog: input.onLog,
+                        signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+                        onFallbackRecord: signedTransferFallback,
                         deadlineAtMs: input.executionContext?.deadlineAtMs,
                       });
                     }
@@ -26085,13 +26176,17 @@ async function createRunnerdBackendWithinSessionClaim(
               : null,
             caBundleMapping: remoteCaBundleMapping,
             stageFile: asset => stageRemoteRunnerFile({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
-              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+              onLog: input.onLog, signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+              onFallbackRecord: signedTransferFallback, deadlineAtMs: input.executionContext?.deadlineAtMs }),
             stageDirectory: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset,
-              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+              onLog: input.onLog, signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+              onFallbackRecord: signedTransferFallback, deadlineAtMs: input.executionContext?.deadlineAtMs }),
             stageRuntimeBundle: asset => stageRemoteRunnerDirectory({ target: remoteTarget, runner: remoteCommandRunner, ...asset, runtimeBundle: true,
-              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+              onLog: input.onLog, signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+              onFallbackRecord: signedTransferFallback, deadlineAtMs: input.executionContext?.deadlineAtMs }),
             stageRuntimeBundles: assets => stageRemoteRuntimeBundles({ target: remoteTarget, runner: remoteCommandRunner, assets,
-              onLog: input.onLog, deadlineAtMs: input.executionContext?.deadlineAtMs }),
+              onLog: input.onLog, signal: input.executionContext?.signal, assertAuthority: signedTransferAuthority,
+              onFallbackRecord: signedTransferFallback, deadlineAtMs: input.executionContext?.deadlineAtMs }),
             isolatedCodexSkills: input.execution.provider.kind === "codex"
               && !("homeMode" in input.execution && input.execution.homeMode === "preconfigured")
               ? { workspaceRoot: remoteTarget.remoteCwd } : undefined,
@@ -26333,6 +26428,12 @@ async function createRunnerdBackendWithinSessionClaim(
                     mode: 0o700,
                     excludeEntries: remoteHarnessBackupExcludeEntries(directory),
                     onLog: runCtx.onLog,
+                    signal: executionContext?.signal, assertAuthority: signedTransferAuthority,
+                    onFallbackRecord: remoteSignedTransferFallbackRecorder({
+                      db: input.db, companyId: input.execution.binding.companyId,
+                      runId: runCtx.execution.binding.runId, agentId: input.execution.binding.agentId,
+                    }),
+                    deadlineAtMs: executionContext?.deadlineAtMs,
                     // After the idle writer has exited, let Boat archive the runner tree once.
                     // A preliminary tar can fail as restored files hydrate on first read.
                     // The live and copied journal comparisons below still fence the save.
@@ -27741,6 +27842,8 @@ export function createRemoteNativeArtifactPreparation(input: {
   providerPackRoots?: readonly string[];
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
+  onFallbackRecord?: (event: BoatSignedTransferRetryEvent) => Promise<void> | void;
+  assertAuthority?: () => Promise<void> | void;
   deadlineAtMs?: number;
   assertStartupActive?: () => void;
 }) {
@@ -28098,6 +28201,8 @@ export function createRemoteNativeArtifactPreparation(input: {
           targetPath: remoteBinary,
           mode: 0o700,
           onLog: input.onLog,
+          onFallbackRecord: input.onFallbackRecord,
+          assertAuthority: input.assertAuthority,
           deadlineAtMs: input.deadlineAtMs,
         });
         uploadedRunner = true;
@@ -28127,6 +28232,8 @@ export function createRemoteNativeArtifactPreparation(input: {
           targetPath: remoteCodexBinary,
           mode: 0o700,
           onLog: input.onLog,
+          onFallbackRecord: input.onFallbackRecord,
+          assertAuthority: input.assertAuthority,
           deadlineAtMs: input.deadlineAtMs,
         });
         await verifyRemoteCodex();

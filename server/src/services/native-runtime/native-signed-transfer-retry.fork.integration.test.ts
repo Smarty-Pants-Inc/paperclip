@@ -427,6 +427,46 @@ describeEmbeddedPostgres("Boat signed transfer retries", () => {
     } finally { await server.close(); }
   }, 20_000);
 
+  it("does not dispatch a retry when run authority is lost during the wait", async () => {
+    const { runtimeRoot } = environment.current;
+    const server = await startSignedServer({
+      uploadResponses: [{ status: 503, body: "refused" }, { status: 200 }],
+    });
+    try {
+      const root = join(runtimeRoot, `authority-${randomUUID()}`);
+      const sourcePath = existingDirectory(root, "source");
+      const targetPath = join(root, "durable", "runner");
+      const transport = workerRunner({ baseUrl: server.baseUrl, root, direction: "out" });
+      let leaseActive = true;
+      await expect(syncRemoteRunnerDirectoryOut({
+        runner: transport.runner, sourcePath, targetPath, mode: 0o700,
+        assertAuthority: () => { if (!leaseActive) throw new Error("native_session_lease_lost"); },
+        onLog: async () => { leaseActive = false; },
+      })).rejects.toThrow(/native_session_lease_lost/);
+      expect(server.requests.filter(request => request.direction === "upload")).toHaveLength(1);
+    } finally { await server.close(); }
+  }, 20_000);
+
+  it("aborts the retry wait and does not dispatch when the run is cancelled", async () => {
+    const { runtimeRoot } = environment.current;
+    const server = await startSignedServer({
+      uploadResponses: [{ status: 503, body: "refused" }, { status: 200 }],
+    });
+    try {
+      const root = join(runtimeRoot, `cancel-${randomUUID()}`);
+      const sourcePath = existingDirectory(root, "source");
+      const targetPath = join(root, "durable", "runner");
+      const transport = workerRunner({ baseUrl: server.baseUrl, root, direction: "out" });
+      const controller = new AbortController();
+      await expect(syncRemoteRunnerDirectoryOut({
+        runner: transport.runner, sourcePath, targetPath, mode: 0o700,
+        signal: controller.signal,
+        onLog: async () => { controller.abort(new Error("native_session_cancelled")); },
+      })).rejects.toThrow(/native_session_cancelled/);
+      expect(server.requests.filter(request => request.direction === "upload")).toHaveLength(1);
+    } finally { await server.close(); }
+  }, 20_000);
+
   it("does not dispatch a second RPC when the retry-log write rejects and no fallback record exists", async () => {
     const { runtimeRoot } = environment.current;
     const server = await startSignedServer({
