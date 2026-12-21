@@ -1,0 +1,200 @@
+// Fork-only harness: one real operator-managed agy run on the local target, read back over HTTP.
+//
+// The Runner launches an operator's agy only as the OS user whose account home the operator assigned: it compares
+// the assignment with the account database (os.userInfo). A test cannot give itself another account or a private
+// account database here, so the harness runs only on a disposable hosted CI machine, and there it uses that
+// machine's own account and home. Under that home it writes only ~/.gemini (the two credits-off settings; the
+// stand-in adds its launch log) and refuses if ~/.gemini already exists. Everything else, the server stack's HOME
+// included, is in its own temporary directory. It removes both when it closes. Anywhere else it refuses. The
+// worker (agy-operator-run.fork.test-worker.ts) runs the real server stack and one wake of the agent; the caller
+// reads the run back through the board's HTTP routes.
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir, userInfo } from "node:os";
+import { join, resolve } from "node:path";
+import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db";
+import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL } from "@paperclipai/shared";
+import { LOCAL_OPERATOR_HEADER, localOperatorBrowserToken } from "@paperclipai/shared/local-operator-credential";
+import { defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import type { AgyOperatorRunWorkerInput } from "./agy-operator-run.fork.test-worker.js";
+
+const runnerPackage = resolve(import.meta.dirname, "../../../../packages/paperclip-runner");
+
+/**
+ * A disposable hosted CI machine, by the runner's own signals: GitHub Actions on Linux with its per-job temporary
+ * directory. No variable of ours can turn this on.
+ */
+export const onDisposableCiMachine = process.platform === "linux" && process.env.GITHUB_ACTIONS === "true"
+  && Boolean(process.env.RUNNER_TEMP?.trim());
+
+/** The stand-in's one reply. It reaches the run's events and log, so a search for absent text can be shown to see. */
+export const STAND_IN_AGY_REPLY = "Done. PCCONTROL-agy-stand-in-reply";
+
+/**
+ * A stand-in for an installed agy (1.6.0). It answers --version and login --status, then speaks ACP: initialize,
+ * session/new, and session/prompt with one reply (STAND_IN_AGY_REPLY) and end_turn. Every launch appends its argv
+ * and update switch to <home>/.gemini/launches.
+ */
+export function standInAgy(nodePath = process.execPath): string {
+  return `#!${nodePath}
+const fs = require('node:fs');
+const store = process.env.HOME + '/.gemini';
+fs.appendFileSync(store + '/launches', JSON.stringify([process.env.AGY_CLI_DISABLE_AUTO_UPDATE ?? null, ...process.argv.slice(2)]) + '\\n');
+if (process.argv[2] === '--version') { console.log('1.6.0'); process.exit(0); }
+if (process.argv[2] === 'login' && process.argv[3] === '--status') process.exit(0);
+const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\\n');
+const model = ${JSON.stringify(ANTIGRAVITY_API_KEY_DEFAULT_MODEL)};
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (id === undefined) return;
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1,
+    agentInfo: { name: 'Antigravity ACP Server', version: '1.6.0' },
+    agentCapabilities: { loadSession: true, _meta: { antigravity: { systemPrompt: { append: true } } } },
+    authMethods: [{ id: 'oauth-personal', name: 'Google' }] } });
+  if (method === 'session/new' || method === 'session/resume') {
+    const sessionId = (params && params.sessionId) || require('node:crypto').randomUUID();
+    return send({ id, result: { sessionId, models: { currentModelId: model,
+      availableModels: [{ modelId: model, name: 'Stand-in model' }] } } });
+  }
+  if (method === 'session/prompt') {
+    send({ method: 'session/update', params: { sessionId: params.sessionId,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(STAND_IN_AGY_REPLY)} } } } });
+    return send({ id, result: { stopReason: 'end_turn' } });
+  }
+  send({ id, result: {} });
+});
+`;
+}
+
+export interface AgyOperatorRun {
+  baseUrl: string;
+  companyId: string;
+  agentId: string;
+  runId: string;
+  status: string;
+  errorCode: string | null;
+  /** The account home the operator assigned: this machine's own. */
+  home: string;
+  /** The stand-in agy's installed path, in the harness's own temporary directory. */
+  agyPath: string;
+  /** Everything the server stack wrote to stderr, the Runner's and sidecar's output included. */
+  stderr(): string;
+  /** Everything the server stack wrote to stdout (its logs). */
+  stdout(): string;
+  /** Reads a board route over HTTP with the local operator's credential. */
+  get(path: string): Promise<{ status: number; body: unknown; text: string }>;
+  close(): Promise<void>;
+}
+
+async function unsealAndRemove(root: string) {
+  const pending = [root];
+  while (pending.length) {
+    const directory = pending.pop()!;
+    await chmod(directory, 0o700).catch(() => undefined);
+    for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
+      if (entry.isDirectory()) pending.push(join(directory, entry.name));
+    }
+  }
+  await rm(root, { recursive: true, force: true });
+}
+
+/** This process's environment without the XDG base directories, which follow the stack's own HOME instead. */
+function stackEnvironment(): NodeJS.ProcessEnv {
+  const environment = { ...process.env };
+  for (const name of ["XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]) delete environment[name];
+  return environment;
+}
+
+/** The Runner's sidecar bundle, built by the Runner's own bundler when this checkout has not built it. */
+function ensureRunnerSidecarBundle() {
+  if (existsSync(join(runnerPackage, "dist/cli/acpx-runtime-sidecar.cjs"))) return;
+  const built = spawnSync(process.execPath, [join(runnerPackage, "scripts/build-verified-provider-entrypoints.mjs")],
+    { cwd: runnerPackage, stdio: "inherit", timeout: 300_000 });
+  if (built.status !== 0) throw new Error("The Runner's provider entrypoints did not build");
+}
+
+/** Starts one operator-managed agy run with the given stand-in, and resolves once the run has finished. */
+export async function startAgyOperatorRun(options: { executableName?: string; timeoutMs?: number } = {}): Promise<AgyOperatorRun> {
+  if (!onDisposableCiMachine) throw new Error("The agy operator run harness uses the machine's own account; it runs only on a disposable hosted CI machine.");
+  const runnerd = defaultCapabilityRunnerdBinary();
+  if (!existsSync(runnerd)) throw new Error(`The native Runner is not built: ${runnerd}`);
+  ensureRunnerSidecarBundle();
+  const { username, homedir } = userInfo();
+  const home = await realpath(homedir);
+  const store = join(home, ".gemini");
+  if (existsSync(store)) throw new Error("This account already has agy settings; the harness leaves them alone.");
+  const root = await realpath(await mkdtemp(join(process.env.RUNNER_TEMP ?? tmpdir(), "agy-operator-run-")));
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let exited: Promise<number | null> = Promise.resolve(null);
+  const close = async () => {
+    if (child && child.exitCode === null && child.signalCode === null) {
+      child.stdin.end();
+      const timer = setTimeout(() => child?.kill("SIGKILL"), 30_000);
+      await exited;
+      clearTimeout(timer);
+    }
+    await database?.cleanup();
+    await unsealAndRemove(store);
+    await unsealAndRemove(root);
+  };
+  try {
+    // Google's credits are off, as the operator's Set credits off action leaves them.
+    await mkdir(join(store, "antigravity-cli"), { recursive: true, mode: 0o700 });
+    await mkdir(join(store, "config"), { recursive: true, mode: 0o700 });
+    await writeFile(join(store, "antigravity-cli", "settings.json"), '{"useG1Credits":false}', { mode: 0o600 });
+    await writeFile(join(store, "config", "config.json"), '{"userSettings":{"useAiCredits":false}}', { mode: 0o600 });
+    const bin = join(root, "bin");
+    await mkdir(bin, { mode: 0o700 });
+    // The stack's own HOME, so that git, Node and the server read nothing under the account's home. The Runner
+    // still finds the account home by the OS account, and gives it to agy itself.
+    const stackHome = join(root, "stack-home");
+    await mkdir(stackHome, { mode: 0o700 });
+    const agyPath = join(bin, options.executableName ?? "agy");
+    await writeFile(agyPath, standInAgy(), { mode: 0o500 });
+
+    database = await startEmbeddedPostgresTestDatabase("agy-operator-run-");
+    const operatorKey = randomBytes(32);
+    const input: AgyOperatorRunWorkerInput = { root, osUser: username, home, agyPath, connectionString: database.connectionString,
+      operatorKey: operatorKey.toString("hex") };
+    const started = spawn(process.execPath, ["--import", createRequire(import.meta.url).resolve("tsx"),
+      resolve(import.meta.dirname, "agy-operator-run.fork.test-worker.ts")],
+    { cwd: resolve(import.meta.dirname, "../../.."), env: { ...stackEnvironment(), HOME: stackHome, PAPERCLIP_AGY_OPERATOR_RUN: JSON.stringify(input) },
+      stdio: ["pipe", "pipe", "pipe"] });
+    child = started;
+    let stdout = "", stderr = "";
+    started.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    started.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
+    exited = new Promise<number | null>(resolveExit => started.once("exit", code => resolveExit(code)));
+    const result = await new Promise<Record<string, unknown>>((resolveStart, rejectStart) => {
+      const timer = setTimeout(() => rejectStart(new Error(`The agy operator run did not finish; stderr=${stderr.slice(-4000)}`)), options.timeoutMs ?? 240_000);
+      const check = () => {
+        const line = stdout.split("\n").find(entry => entry.startsWith("AGY_OPERATOR_RUN {") && entry.endsWith("}"));
+        if (line) { clearTimeout(timer); resolveStart(JSON.parse(line.slice("AGY_OPERATOR_RUN ".length)) as Record<string, unknown>); }
+      };
+      started.stdout.on("data", check);
+      void exited.then(code => { clearTimeout(timer); rejectStart(new Error(`The agy operator run worker exited (${code}); stderr=${stderr.slice(-4000)}`)); });
+    });
+    const baseUrl = result.baseUrl as string;
+    return {
+      baseUrl, companyId: result.companyId as string, agentId: result.agentId as string, runId: result.runId as string,
+      status: result.status as string, errorCode: result.errorCode as string | null, home, agyPath,
+      stderr: () => stderr,
+      stdout: () => stdout,
+      async get(path: string) {
+        const response = await fetch(`${baseUrl}${path}`, { headers: { [LOCAL_OPERATOR_HEADER]: localOperatorBrowserToken(operatorKey) } });
+        const text = await response.text();
+        let body: unknown = null;
+        try { body = JSON.parse(text); } catch { body = null; }
+        return { status: response.status, body, text };
+      },
+      close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
