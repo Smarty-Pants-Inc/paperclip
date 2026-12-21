@@ -74,7 +74,14 @@ export function terminalVetoSql() {
 /** The backlog and its deadline must agree. A final refusal is not an
  * automatic candidate even in the interval before a new receipt arrives. */
 export function decisionOrContinuationSql(ordinary: SQL) {
-  return sql`case when ${terminalVetoSql()} then exists (select 1 from ${wakes} where ${lateReceipt()}) else ${ordinary} end`;
+  // Both branches imply the held-fresh-continuation index predicate. Keep it
+  // outside CASE so PostgreSQL can prove that even for a generic plan.
+  const e = actions.evidence;
+  return and(sql`${e}->'executionReconciliation' is null and ${e}->'freshContinuation' is null
+    and ${actions.ownerUserId} is null and (${actions.status} in ('active', 'escalated')
+      or ${e}->'automaticRecovery'->>'replay' = 'blocked'
+      or ${e}#>>'{systemRecovery,state}' in ('scheduled', 'running', 'awaiting_evidence'))`,
+    sql`case when ${terminalVetoSql()} then exists (select 1 from ${wakes} where ${lateReceipt()}) else ${ordinary} end`)!;
 }
 
 // Admission asks the fallback *before* writing the first system receipt. A
