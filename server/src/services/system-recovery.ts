@@ -3,7 +3,7 @@ import { and, eq, sql } from "drizzle-orm";
 import { agents, issues, heartbeatRuns, issueComments, issueRecoveryActions, type Db } from "@paperclipai/db";
 import { writeExecutionControl } from "./execution-control-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, type SystemRecoveryState } from "./system-recovery-state.js";
+import { createSystemRecovery, exhaustedSystemRecoveryAction, readSystemRecovery, stopProofRearmPending, type SystemRecoveryState } from "./system-recovery-state.js";
 import { workspaceRecoveryActionEligible, workspaceRecoverySourceEligible, type WorkspaceRecoverySourceIdentity } from "./workspace-recovery-source.js";
 import { capturePolicyRearmDueAt, capturePolicyRearmPendingCondition, retainedSourceFallbackDueAt,
   retainedSourceFallbackPendingCondition, stopProofRearmDueAt, stopProofRearmPendingCondition } from "./workspace-recovery-fallback-discovery.js";
@@ -60,7 +60,9 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   // A resolved action can still owe a file save. Check that obligation at
   // write time: a final disposition need not change the recovery revision.
   const exhausted = next.state === "exhausted";
-  const handoff = exhausted ? exhaustedSystemRecoveryAction(next, await loadActionEvidence(db, source)) : null;
+  // Fork: the six attempts can expire before the system's stop checks are spent.
+  const evidence = exhausted ? await loadActionEvidence(db, source) : null;
+  const handoff = exhausted ? exhaustedSystemRecoveryAction(next, evidence) : null;
   const compatibility = {
     schema: "paperclip.workspace-recovery.v1", runId: source.runId, status,
     stage: next.phase === "verify_execution" ? "verifying_stop" : next.phase === "preserve_files" ? "restoring_files" : "saving_receipts",
@@ -69,7 +71,7 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
   };
   return writeExecutionControl(db, DELIVERY_QUEUES.workspaceRecovery, async tx => {
     const [updated] = await tx.update(issueRecoveryActions).set({
-      ownerType: exhausted ? "board" : "system", ownerAgentId: null, ownerUserId: null,
+      ownerType: exhausted && !stopProofRearmPending(next, evidence) ? "board" : "system", ownerAgentId: null, ownerUserId: null,
       ...(handoff ? { nextAction: handoff } : {}),
       evidence: sql`${issueRecoveryActions.evidence} || jsonb_build_object('systemRecovery', ${JSON.stringify(next)}::jsonb ||
         ${next.generationId === previous.generationId && next.intentId === previous.intentId
@@ -93,7 +95,10 @@ export async function updateSystemRecovery(db: Db, source: WorkspaceRecoverySour
 export async function handOffExhaustedSystemRecovery(db: Db, source: WorkspaceRecoverySourceIdentity,
   state: SystemRecoveryState) {
   if (state.state !== "exhausted") return false;
-  const handoff = exhaustedSystemRecoveryAction(state, await loadActionEvidence(db, source));
+  // Fork: a later pass during a lease or backoff must not undo system ownership.
+  const evidence = await loadActionEvidence(db, source);
+  if (stopProofRearmPending(state, evidence)) return false;
+  const handoff = exhaustedSystemRecoveryAction(state, evidence);
   const [updated] = await db.update(issueRecoveryActions).set({
     ownerType: "board", ownerAgentId: null, ownerUserId: null, nextAction: handoff,
     evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{workspaceRecovery,message}', ${JSON.stringify(handoff)}::jsonb)`,

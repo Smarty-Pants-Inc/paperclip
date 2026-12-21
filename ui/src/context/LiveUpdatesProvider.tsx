@@ -2625,6 +2625,20 @@ function invalidateActivityQueries(
     queryClient.invalidateQueries({ queryKey: ["primary-agent", companyId] });
   }
 
+  // The operator's mark of principal agents decides which other people's main agents the list returns. A signed-in
+  // page's live event carries the action and no details, so it cannot tell which key changed: an open sidebar
+  // refetches its list on every experimental settings update, which is rare. A list read still out when the event
+  // lands predates the change and the refetch shares it, so read once more after it settles.
+  if (action === "instance.settings.experimental_updated") {
+    void invalidateAfterInFlightRead(queryClient, ["primary-agent", companyId]);
+  }
+
+  if (action?.startsWith("primary_agent.") || action?.startsWith("company_member")) {
+    // An agent's detail says whether its name is fixed (someone's primary agent, listed or not); a change of
+    // someone's primary, or of a member, can change that for any agent, and the event does not name it.
+    queryClient.invalidateQueries({ queryKey: ["agents", "detail"] });
+  }
+
   if (action?.startsWith("resource_membership.") || action?.startsWith("primary_agent.")) {
     const targetUserId = readString(details?.userId);
     if (!targetUserId || targetUserId === currentActor.userId) {
