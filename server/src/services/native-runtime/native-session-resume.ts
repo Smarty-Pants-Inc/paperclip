@@ -1087,23 +1087,21 @@ export function piSkillVersionsOnlyChanged(
 function replayedSkillVersions(previous: NativeRuntimeContextSnapshot, current: NativeRuntimeContextSnapshot) {
   const currentByKey = new Map(current.skills.map(skill => [skill.key, skill]));
   if (currentByKey.size !== current.skills.length) return null;
-  let changed = current.skills.length !== previous.skills.length;
+  let changed = false;
   for (const skill of previous.skills) {
     const next = currentByKey.get(skill.key);
-    // A removed or renamed key has no current entry; a versioned/unversioned change is refused.
-    if (!next || next.runtimeName !== skill.runtimeName || (skill.versionId === null) !== (next.versionId === null)) return null;
-    if (skill.versionId === null) {
-      if (next.bundle.digest !== skill.bundle.digest) return null;
-      continue;
-    }
-    // An unchanged immutable version must keep its exact bytes; a new version is the version change replay.
+    if (!next || next.runtimeName !== skill.runtimeName) return null;
+    currentByKey.delete(skill.key);
     if (next.versionId === skill.versionId) {
       if (next.bundle.digest !== skill.bundle.digest) return null;
-      continue;
+    } else {
+      if (!next.versionId || !skill.versionId) return null;
+      changed = true;
     }
-    changed = true;
   }
-  return { changed, skills: current.skills };
+  // Only new selected versions qualify. App and connector overlays have their own admission rules.
+  for (const added of currentByKey.values()) if (!added.versionId) return null;
+  return { changed: changed || currentByKey.size > 0, skills: current.skills };
 }
 
 /**

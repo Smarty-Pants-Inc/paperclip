@@ -108,36 +108,33 @@ export function priorConnectionInstructionComposition<T extends { effectiveAdapt
 }
 
 /** Versions of this run's selected skills that differ from the saved session's last run; an added key has no saved version. */
-async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRunId: string | null, runtimeSkillEntries: unknown): Promise<{ changes: SkillVersionChange[]; previousSkillKeys: string[] } | null> {
+async function previousRunSkillVersionChanges(db: Db, companyId: string, lastRunId: string | null, runtimeSkillEntries: unknown): Promise<SkillVersionChange[] | null> {
   if (!lastRunId || !Array.isArray(runtimeSkillEntries)) return null;
   const [previousRun] = await db.select({ contextSnapshot: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, lastRunId), eq(heartbeatRuns.companyId, companyId)));
   const recorded = previousRun?.contextSnapshot?.skillVersions;
   if (typeof recorded !== "object" || recorded === null || Array.isArray(recorded)) return null;
   const previous = parseObjectValue(recorded);
-  const previousSkillKeys = Object.keys(previous);
-  const currentSkillKeys = new Set<string>();
-  const entries: Array<{ key: string; to: string | null }> = [];
+  const remaining = new Set(Object.keys(previous));
+  const changes: SkillVersionChange[] = [];
   for (const entry of runtimeSkillEntries) {
     const skill = parseObjectValue(entry);
     const key = readNonEmptyString(skill.key), to = readNonEmptyString(skill.versionId);
     if (!key) continue;
-    currentSkillKeys.add(key);
-    entries.push({ key, to });
-  }
-  // A removal or rename is not a replayable change: every saved key must still be selected.
-  if (previousSkillKeys.some(key => !currentSkillKeys.has(key))) return null;
-  const changes: SkillVersionChange[] = [];
-  for (const { key, to } of entries) {
-    if (!Object.prototype.hasOwnProperty.call(previous, key)) {
-      // A new key is replayed like a version change at the next cold resume: the saved lease did not hold it, the current one does.
-      changes.push({ key, from: null, to });
+    // The recorded selection precedes app and connector overlays. Those have no
+    // selected version and must stay in the fingerprint, not look like additions.
+    if (!Object.hasOwn(previous, key)) {
+      if (to) changes.push({ key, from: null, to });
       continue;
     }
+    remaining.delete(key);
     const from = readNonEmptyString(previous[key]);
-    if (to && from && from !== to) changes.push({ key, from, to });
+    if (from === to) continue;
+    if (!from || !to) return null;
+    changes.push({ key, from, to });
   }
-  return changes.length > 0 ? { changes, previousSkillKeys } : null;
+  // A missing saved key means a removal or rename, not an addition.
+  return remaining.size === 0 && changes.length > 0 ? changes : null;
 }
 
 /** Selects a resumable session before workspace preparation; acquires no runtime resources. */
@@ -288,19 +285,16 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
       .flatMap(candidate => { const prior = priorConnectionInstructionComposition(candidate, omissions); return prior ? [prior] : []; }));
   }
   // smarty-dev#25608: every Pi launch, a resumed session included, gets a fresh lease of
-  // the selected skill versions (--skill), and Pi lists skills at startup. A new version
-  // of the same selected skills therefore reaches the saved session; replaying the saved
-  // versions keeps it. A warm process holding the old lease is never reattached: its
+  // the selected skill versions (--skill), and Pi lists skills at startup. Replay the saved
+  // selection for comparison only: new versions and additions reach the resumed launch.
+  // A warm process holding the old lease is never reattached: its
   // native config digest differs, so the native layer retires it and resumes cold.
   const skillVersionChanges = piSession && taskSession && storedFingerprintDiffers && storedConfig?.version === sessionConfigMetadata.version
     ? await previousRunSkillVersionChanges(db, agent.companyId, taskSession.lastRunId, runtimeSkillEntries)
     : null;
   if (skillVersionChanges) {
-    const previousSkillVersions = Object.fromEntries(skillVersionChanges.changes
-      .filter((change): change is SkillVersionChange & { from: string } => change.from !== null)
-      .map(change => [change.key, change.from]));
-    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate,
-      previousSkillVersions, previousSkillKeys: skillVersionChanges.previousSkillKeys })));
+    const previousSkillVersions = Object.fromEntries(skillVersionChanges.map(change => [change.key, change.from]));
+    compatibleInputs.push(...[sessionConfigMetadataInput, ...compatibleInputs].map(candidate => ({ ...candidate, previousSkillVersions })));
   }
   // A Pi session saved while its Runner lifecycle keys were still hashed in the environment
   // category: the same inputs with those keys put back (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).
@@ -396,7 +390,7 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const taskSessionForRun = resetTaskSession ? null : taskSession;
   // Only a candidate here: runtime selection records it once the native checkpoint
   // proves the saved session itself resumed, so a new thread is never reported as kept.
-  const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges?.changes ?? [] : [];
+  const skillVersionsReplayed = !resetTaskSession && keptBySkillVersionReplay ? skillVersionChanges ?? [] : [];
   // Only a candidate, as for skills: the native layer must still prove a cold resume.
   // A freshness decision without the fork's kept list (upstream's shape) keeps nothing.
   const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
@@ -431,9 +425,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     const sourceOmissions = (storedFingerprintDiffers ? connectionNoticeReplayed.length > 0 : true) && input.config.connectionInstructionOmissions?.length
       ? await verifiedLegacyNoticeOmissions(db, { companyId: agent.companyId, omissions: input.config.connectionInstructionOmissions,
         savedRunId: digests.savedRunId }) : [];
-    const sourceSkills = ((storedFingerprintDiffers ? skillVersionsReplayed.length > 0 : true)
+    const sourceSkills = (storedFingerprintDiffers ? skillVersionsReplayed.length > 0 : true)
       && piSession && storedConfig?.version === sessionConfigMetadata.version
-      ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null)?.changes ?? null;
+      ? await previousRunSkillVersionChanges(db, agent.companyId, digests.savedRunId, runtimeSkillEntries) : null;
     if (!storedFingerprintDiffers) return { connectionNoticeReplayed: [...sourceOmissions], skillVersionsReplayed: sourceSkills ?? [] };
     const sameOmissions = connectionNoticeReplayed.length > 0 && sourceOmissions.length === connectionNoticeReplayed.length
       && connectionNoticeReplayed.every(({ id }) => sourceOmissions.some(source => source.id === id));

@@ -3,7 +3,7 @@
  * after its provider actually continued that session. Selection nominates; completion
  * confirms against the provider session the run really ended on.
  */
-export type SkillVersionChange = { key: string; from: string | null; to: string | null };
+export type SkillVersionChange = { key: string; from: string | null; to: string };
 
 const nominations = new WeakMap<object, { changes: readonly SkillVersionChange[]; providerSessionId: string }>();
 
