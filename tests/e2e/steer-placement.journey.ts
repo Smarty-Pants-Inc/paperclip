@@ -162,9 +162,10 @@ for (const order of orders) {
       expect(await placements(page)).toEqual(expected);
       if (starting) rmSync(join(chat.dir, "hold"));
       await chat.expectSteered();
-      const tray = page.getByTestId("task-chat-queued-messages");
-      await expect(tray).toContainText(file);
-      await expect(tray).toContainText(queued);
+      // Pending and saved rows can have separate tray containers during the handoff.
+      const rows = page.getByTestId(/^task-chat-queued-message-/);
+      await expect(rows.filter({ hasText: file })).toBeVisible();
+      await expect(rows.filter({ hasText: queued })).toBeVisible();
       expect(await placements(page)).toEqual(expected);
     } finally {
       rmSync(join(chat.dir, "hold"), { force: true });
