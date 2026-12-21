@@ -218,10 +218,10 @@ suite("public MCP operator operations", () => {
     vi.unstubAllEnvs();
   });
 
-  const callAdmin = (name: string, args: Record<string, unknown> = {}) =>
-    execute(adminToken, name, { companyId, ...args });
-  const callMember = (name: string, args: Record<string, unknown> = {}) =>
-    execute(memberToken, name, { companyId, ...args });
+  const callAdmin = (name: string, args: Record<string, unknown> = {}): Promise<any> =>
+    execute(adminToken, name, { companyId, ...args }) as Promise<any>;
+  const callMember = (name: string, args: Record<string, unknown> = {}): Promise<any> =>
+    execute(memberToken, name, { companyId, ...args }) as Promise<any>;
 
   async function seedPrimaryAgent(ownerUserId = adminId) {
     const agentId = randomUUID();
