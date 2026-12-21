@@ -30,10 +30,13 @@ const runnerPackage = resolve(import.meta.dirname, "../../../../packages/papercl
 export const onDisposableCiMachine = process.platform === "linux" && process.env.GITHUB_ACTIONS === "true"
   && Boolean(process.env.RUNNER_TEMP?.trim());
 
+/** The stand-in's one reply. It reaches the run's events and log, so a search for absent text can be shown to see. */
+export const STAND_IN_AGY_REPLY = "Done. PCCONTROL-agy-stand-in-reply";
+
 /**
  * A stand-in for an installed agy (1.6.0). It answers --version and login --status, then speaks ACP: initialize,
- * session/new, and session/prompt with one reply and end_turn. Every launch appends its argv and update switch
- * to <home>/.gemini/launches.
+ * session/new, and session/prompt with one reply (STAND_IN_AGY_REPLY) and end_turn. Every launch appends its argv
+ * and update switch to <home>/.gemini/launches.
  */
 export function standInAgy(nodePath = process.execPath): string {
   return `#!${nodePath}
@@ -58,7 +61,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
   }
   if (method === 'session/prompt') {
     send({ method: 'session/update', params: { sessionId: params.sessionId,
-      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done.' } } } });
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ${JSON.stringify(STAND_IN_AGY_REPLY)} } } } });
     return send({ id, result: { stopReason: 'end_turn' } });
   }
   send({ id, result: {} });

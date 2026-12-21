@@ -138,7 +138,7 @@ syncBuiltinESMExports();
 }
 
 it("records the sealed agy launch argv, update switch and binary sha256 on the run event once per launch", async () => {
-  const { opened, diagnostic, records, launches, home, store } = await launch();
+  const { opened, diagnostic, records, launches, home, store, stderr } = await launch();
   if (!opened.ok) throw new Error(JSON.stringify(opened));
   expect(opened).toMatchObject({ ok: true });
   // One record for this launch.
@@ -163,6 +163,11 @@ it("records the sealed agy launch argv, update switch and binary sha256 on the r
   expect(JSON.stringify(diagnostic)).not.toContain("GEMINI_HOME");
   expect(facts.updateSwitch).toEqual({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
   expect(facts.binarySha256).toBe(createHash("sha256").update(peer).digest("hex"));
+  // The sidecar's stderr line is the same record (fixed label, no account home), and nothing on stderr names the
+  // account home or the credential binding.
+  expect(stderr.includes(`[paperclip-acpx-sidecar] acpx_agy_launch: ${payload.message}\n`)).toBe(true);
+  expect(stderr.includes(home)).toBe(false);
+  expect(stderr.includes("PAPERCLIP_ACPX_CREDENTIAL_BINDING")).toBe(false);
 }, 20_000);
 
 it("records the launch once when agy starts but refuses to create the session", async () => {
@@ -191,6 +196,7 @@ it("never puts the operator's executable name in the record or on stderr, even o
   // Booleans only: the sidecar's stderr line and the wire record both stay free of the name and its value.
   expect(stderr.includes("acpx_agy_launch:")).toBe(true);
   expect(stderr.includes(marker)).toBe(false);
+  expect(stderr.includes(home)).toBe(false);
   expect(JSON.stringify(diagnostic).includes(marker)).toBe(false);
   expect(message.includes(home)).toBe(false);
 }, 20_000);
