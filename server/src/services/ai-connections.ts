@@ -150,7 +150,8 @@ export function aiConnectionService(db: Db) {
           method: metadata.data.method,
           ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
-            ? { usePaidCredits: metadata.data.usePaidCredits !== false }
+            // Off unless explicitly on, as the runtime runs it: a sign-in saved without a choice is off.
+            ? { usePaidCredits: metadata.data.usePaidCredits === true }
             : {}),
           usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,

@@ -1,150 +1,64 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+// Fork-only. A managed Google sign-in run spends paid Google AI credits only when the connection's credential facts
+// say true. The real sandbox preparation writes both of agy's credits settings into a real managed home for each kind
+// of facts: missing, malformed, explicit false and explicit true. Nothing of ours is replaced; the test reads the files
+// the preparation wrote. The home starts with credits on in config.json, so a stale value cannot survive.
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
-import { openAntigravityAcpRuntime } from "./antigravity-acp-runtime.js";
-import { ANTIGRAVITY_RUNTIME_VERSION } from "./generated-profiles.js";
-import type { VerifiedAcpxCommandLease, VerifiedAcpxInstallation } from "./installation-integrity.js";
-import { AcpxRuntimeHost, type AcpxRuntimeHostDependencies } from "./runtime-host.js";
+import { afterEach, expect, it } from "vitest";
+import { resolveQualifiedAcpxProfile } from "./qualified-profiles.js";
+import { createAcpxRecoveryBinding } from "./recovery-identity.js";
 import { prepareAcpxRuntimeSandbox } from "./runtime-sandbox.js";
-
-// The real Runner host, real sandbox preparation, and real Antigravity ACP
-// runtime drive an isolated managed-connection home. Only the pinned CLI
-// process is replaced by a real child process that speaks the ACP handshake
-// and records the credits settings it observes under its own GEMINI_HOME.
 
 const MODEL = "gemini-3.8-flash-low";
 const roots: string[] = [];
-
 afterEach(async () => {
-  await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
-const managedCredential = {
+const signIn = {
   client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
   client_secret: "fixture-client-secret",
   refresh_token: "fixture-refresh-token",
   token_uri: "https://oauth2.googleapis.com/token",
-  scopes: [
-    "https://www.googleapis.com/auth/cloud-platform",
-    "https://www.googleapis.com/auth/userinfo.email",
-    "https://www.googleapis.com/auth/aicode",
-  ],
 };
 
-function fakeAgyScript(version: string): string {
-  return `#!${process.execPath}
-const fs = require("node:fs");
-const path = require("node:path");
-const readline = require("node:readline");
-const home = process.env.GEMINI_HOME;
-const cliSettings = JSON.parse(fs.readFileSync(path.join(home, "antigravity-cli", "settings.json"), "utf8"));
-const config = JSON.parse(fs.readFileSync(path.join(home, "config", "config.json"), "utf8"));
-fs.appendFileSync(path.join(home, "launch-record.jsonl"), JSON.stringify({
-  useG1Credits: cliSettings.useG1Credits,
-  useAiCredits: config.userSettings && config.userSettings.useAiCredits,
-}) + "\\n");
-const reply = (id, result) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\\n");
-const input = readline.createInterface({ input: process.stdin });
-input.on("line", line => {
-  const message = JSON.parse(line);
-  if (message.method === "initialize") {
-    return reply(message.id, {
-      agentInfo: { name: "Antigravity ACP Server", version: ${JSON.stringify(version)} },
-      agentCapabilities: { _meta: { antigravity: { systemPrompt: { append: true } } } },
-    });
-  }
-  if (message.method === "session/new") {
-    return reply(message.id, {
-      sessionId: "fixture-managed-session",
-      models: { currentModelId: ${JSON.stringify(MODEL)}, availableModels: [{ modelId: ${JSON.stringify(MODEL)} }] },
-    });
-  }
-  if (message.method === "session/prompt" && typeof message.id === "number") {
-    return reply(message.id, { stopReason: "end_turn" });
-  }
-});
-input.on("close", () => process.exit(0));
-process.stdin.on("error", () => process.exit(0));
-`;
-}
-
-async function openManagedHost(paperclipFacts: unknown): Promise<{
-  home: string;
-  launches: Array<{ useG1Credits: unknown; useAiCredits: unknown }>;
-  host: AcpxRuntimeHost;
-}> {
+/** The credits settings a managed sign-in run's home holds after the real preparation, for this secret. */
+async function preparedCredits(secret: string) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "antigravity-managed-credits-")));
   roots.push(root);
-  const runtimeDirectory = join(root, "runtime");
-  const workingDirectory = join(root, "workspace");
+  const runtimeDirectory = join(root, "runtime"), workingDirectory = join(root, "workspace");
   await Promise.all([mkdir(runtimeDirectory), mkdir(workingDirectory)]);
-  const cliPath = join(root, "agy.cjs");
-  await writeFile(cliPath, fakeAgyScript(ANTIGRAVITY_RUNTIME_VERSION), { mode: 0o700 });
-  let home = "";
-  const command: VerifiedAcpxCommandLease = {
-    spawn(_args, options = {}) {
-      return spawn(process.execPath, [cliPath], {
-        cwd: options.cwd,
-        env: options.env,
-        stdio: ["pipe", "pipe", "pipe"],
-        detached: true,
-      }) as ChildProcessWithoutNullStreams;
-    },
-    async close() {},
+  const binding = await createAcpxRecoveryBinding({
+    runtimeDirectory, normalizedSessionId: "managed-credits", workingDirectory,
+    profile: resolveQualifiedAcpxProfile("antigravity", MODEL), requestedModel: MODEL, permissionMode: "approve-reads",
+  });
+  const environment = { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: secret };
+  // A home from an earlier run that had credits on.
+  const first = await prepareAcpxRuntimeSandbox({ binding, agent: "antigravity", environment });
+  await mkdir(join(first.agentHomeDirectory, "config"), { recursive: true, mode: 0o700 });
+  await writeFile(join(first.agentHomeDirectory, "config", "config.json"),
+    JSON.stringify({ theme: "dark", userSettings: { telemetry: false, useAiCredits: true } }), { mode: 0o600 });
+  const sandbox = await prepareAcpxRuntimeSandbox({ binding, agent: "antigravity", environment });
+  await sandbox.initializeOwnedConfiguration?.();
+  const cli = join(sandbox.agentHomeDirectory, "antigravity-cli", "settings.json");
+  const shared = join(sandbox.agentHomeDirectory, "config", "config.json");
+  expect([(await stat(cli)).mode & 0o777, (await stat(shared)).mode & 0o777]).toEqual([0o600, 0o600]);
+  return {
+    cli: JSON.parse(await readFile(cli, "utf8")) as Record<string, unknown>,
+    shared: JSON.parse(await readFile(shared, "utf8")) as Record<string, unknown>,
   };
-  const installation = (profile: Parameters<NonNullable<AcpxRuntimeHostDependencies["verifyInstallation"]>>[0]): VerifiedAcpxInstallation => ({
-    commandDigest: profile.commandDigest,
-    agentServerPackageJsonPath: null,
-    agentRuntimePackageJsonPath: null,
-    openCommand: async () => command,
-  });
-  const secret = JSON.stringify({
-    ...managedCredential,
-    ...(paperclipFacts === undefined ? {} : { paperclip: paperclipFacts }),
-  });
-  const host = await AcpxRuntimeHost.open({
-    runtimeDirectory,
-    normalizedSessionId: "managed-credits-session",
-    workingDirectory,
-    agent: "antigravity",
-    model: MODEL,
-    permissionMode: "approve-reads",
-    systemInstructions: "Follow instructions.",
-    environment: { PAPERCLIP_ACPX_ANTIGRAVITY_AUTH_JSON_SECRET: secret },
-  }, {
-    verifyInstallation: async profile => installation(profile),
-    prepareSandbox: async input => {
-      const sandbox = await prepareAcpxRuntimeSandbox(input);
-      home = sandbox.agentHomeDirectory;
-      return sandbox;
-    },
-    openRuntime: options => openAntigravityAcpRuntime(options),
-    reportRetainedCleanupFailure: failure => { throw new Error(`retained cleanup failed: ${String(failure.error)}`); },
-  });
-  const launches = (await readFile(join(home, "launch-record.jsonl"), "utf8"))
-    .trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as { useG1Credits: unknown; useAiCredits: unknown });
-  return { home, launches, host };
 }
 
-describe("managed Antigravity paid credits fail closed", () => {
-  it.each([
-    { label: "missing credit facts", facts: undefined, expected: false },
-    { label: "invalid non-boolean credit facts", facts: { swarmChannel: "provider_default", usePaidCredits: "true" }, expected: false },
-    { label: "explicit false credit facts", facts: { swarmChannel: "provider_default", usePaidCredits: false }, expected: false },
-    { label: "explicit true credit facts", facts: { swarmChannel: "provider_default", usePaidCredits: true }, expected: true },
-  ])("writes credits $expected for $label and launches with that value", async ({ facts, expected }) => {
-    const { home, launches, host } = await openManagedHost(facts);
-    try {
-      const cliSettings = JSON.parse(await readFile(join(home, "antigravity-cli", "settings.json"), "utf8")) as { useG1Credits: unknown };
-      const sharedSettings = JSON.parse(await readFile(join(home, "config", "config.json"), "utf8")) as { userSettings?: { useAiCredits?: unknown } };
-      expect(cliSettings.useG1Credits).toBe(expected);
-      expect(sharedSettings.userSettings?.useAiCredits).toBe(expected);
-      expect(launches).toEqual([{ useG1Credits: expected, useAiCredits: expected }]);
-      expect(launches.some(launch => launch.useG1Credits !== false || launch.useAiCredits !== false)).toBe(expected === true);
-    } finally {
-      await host.close({ reason: "test complete" });
-    }
-  }, 30_000);
+it.each([
+  { label: "missing credential facts", secret: JSON.stringify(signIn), expected: false },
+  { label: "malformed facts (a string)", secret: JSON.stringify({ ...signIn, paperclip: "usePaidCredits" }), expected: false },
+  { label: "malformed facts (a non-boolean value)", secret: JSON.stringify({ ...signIn, paperclip: { usePaidCredits: "true" } }), expected: false },
+  { label: "explicit false facts", secret: JSON.stringify({ ...signIn, paperclip: { usePaidCredits: false } }), expected: false },
+  { label: "explicit true facts", secret: JSON.stringify({ ...signIn, paperclip: { usePaidCredits: true } }), expected: true },
+])("writes paid credits $expected into a managed sign-in home for $label", async ({ secret, expected }) => {
+  expect(await preparedCredits(secret)).toEqual({
+    cli: { useG1Credits: expected },
+    shared: { theme: "dark", userSettings: { telemetry: false, useAiCredits: expected } },
+  });
 });
