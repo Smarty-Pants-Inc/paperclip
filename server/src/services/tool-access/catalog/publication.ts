@@ -37,7 +37,8 @@ import type { ConnectionCredentialAccess } from "../credential-access.js";
 import type { ConnectionSetupPolicy } from "../connections/setup-policy.js";
 import type { CatalogDefaultAccess } from "./default-access.js";
 import type { ConnectionHealth } from "./health.js";
-import { isAgentMailConnection, type ToolCatalogDiscovery } from "./discovery.js";
+import { isAgentMailConnection } from "./discovery.js";
+import { ConnectionEditedDuringCheck, type MatchingReaders, type WithMatchingRead } from "./matching-read.js";
 import { classifyRisk, shouldQuarantineNewEntries, isGoogleWorkspaceToolAllowed, type McpToolDescriptor } from "./descriptors.js";
 import { toConnection } from "../connections/projection.js";
 import { toCatalogEntry } from "./projection.js";
@@ -51,26 +52,22 @@ function asRecord(value: unknown): Record<string, unknown> {
 type PublicationDependencies = {
   now: () => Date;
   audit: ToolAccessAudit;
-  getConnectionRow(idOrUid: string, companyId?: string): Promise<typeof toolConnections.$inferSelect>;
-  discoverTools: ToolCatalogDiscovery["discoverTools"];
-  discoverSkills?: ToolCatalogDiscovery["discoverSkills"];
+  withMatchingRead: WithMatchingRead;
   assertConnectorConnectionSetupEnabled: ConnectionSetupPolicy["assertConnectorConnectionSetupEnabled"];
   updateConnectionHealth: ConnectionHealth["updateConnectionHealth"];
   vaultGrantForConnection: ConnectionCredentialAccess["vaultGrantForConnection"];
-  resolveCredentialHeadersHeldByGrant: ConnectionCredentialAccess["resolveCredentialHeadersHeldByGrant"];
   ensureRuntimeSlot: ReturnType<typeof createToolRuntimeSlots>["ensureRuntimeSlot"];
   enableCatalogEntriesByDefault: CatalogDefaultAccess["enableCatalogEntriesByDefault"];
 };
 
-export function createToolCatalogPublication(db: Db, { now, audit, getConnectionRow, discoverTools, discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, resolveCredentialHeadersHeldByGrant, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
+export function createToolCatalogPublication(db: Db, { now, audit, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault }: PublicationDependencies) {
   /**
    * MCP Skills: list the skills a server publishes and reconcile them. A
    * skill problem never fails the tool catalog refresh it rides on.
    */
   async function refreshSkills(connection: typeof toolConnections.$inferSelect, actor?: ActorInfo) {
-    if (!discoverSkills) return;
     try {
-      const listed = await discoverSkills(connection, actor);
+      const listed = await withMatchingRead(connection.id, actor, (current, { discovery }) => discovery.discoverSkills(current, actor));
       if (!listed?.fresh) return;
       await mcpSkillsService(db).reconcileListing(connection, listed.entries, actor?.actorId
         ? { actorType: actor.actorType ?? "user", actorId: actor.actorId }
@@ -80,27 +77,39 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     }
   }
 
+  type RefreshOptions = {
+    enableAllByDefault?: boolean;
+    restoreDraftDefaults?: boolean;
+    /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
+    quarantineManagedOAuthDraft?: boolean;
+    skipDefaultProfileSync?: boolean;
+    credentialHeaders?: Record<string, string>;
+  };
+
   async function refreshCatalog(
     connectionId: string,
     actor?: ActorInfo,
-    refreshOptions: {
-      enableAllByDefault?: boolean;
-      restoreDraftDefaults?: boolean;
-      /** Keep first managed OAuth discovery quarantined without changing generic draft refresh semantics. */
-      quarantineManagedOAuthDraft?: boolean;
-      skipDefaultProfileSync?: boolean;
-      credentialHeaders?: Record<string, string>;
-    } = {},
+    refreshOptions: RefreshOptions = {},
   ): Promise<ToolCatalogRefreshResult> {
     await actor?.managementContext?.reauthorize();
-    const connection = await getConnectionRow(connectionId);
+    return withMatchingRead(connectionId, actor, (connection, readers) => refreshMatchingRead(connection, readers, actor, refreshOptions));
+  }
+
+  /** The refresh itself, on a connection and the grant that belongs with it. */
+  async function refreshMatchingRead(
+    connection: typeof toolConnections.$inferSelect,
+    { credentials, discovery }: MatchingReaders,
+    actor: ActorInfo | undefined,
+    refreshOptions: RefreshOptions,
+  ): Promise<ToolCatalogRefreshResult> {
+    const { resolveCredentialHeadersHeldByGrant } = credentials;
     if (connection.connectionPurpose === "ai") throw unprocessable("AI connections do not have a tool catalog");
     await assertConnectorConnectionSetupEnabled(connection);
     const refreshedAt = now();
     const unavailableServices: string[] = [];
     let descriptors: McpToolDescriptor[];
     try {
-      descriptors = await discoverTools(
+      descriptors = await discovery.discoverTools(
         connection,
         refreshOptions.credentialHeaders ?? (restConnectorFor(connection)
           ? await resolveCredentialHeadersHeldByGrant(connection, actor)
@@ -112,6 +121,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         unavailableServices,
       );
     } catch (error) {
+      if (error instanceof ConnectionEditedDuringCheck) throw error;
       if (isCallerAuthorizationFailure(error, actor)) throw error;
       if (
         error instanceof HttpError &&
@@ -325,23 +335,20 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const updatedEntries = descriptors.map(descriptor => toCatalogEntry(catalogByName.get(descriptor.name)!));
 
     const preserveQuarantine = connectorPolicy.quarantineNewEntries;
-    const normalizedConfig = preserveQuarantine
-      ? { ...connection.config, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.config, quarantineNewEntries: false }
-      : connection.config;
-    const normalizedTransportConfig = preserveQuarantine
-      ? { ...connection.transportConfig, quarantineNewEntries: true }
-      : refreshOptions.enableAllByDefault
-      ? { ...connection.transportConfig, quarantineNewEntries: false }
-      : connection.transportConfig;
+    // Only this setting is written, into what is stored now: an edit may have
+    // committed another URL and key since this refresh read the connection.
+    const quarantine = preserveQuarantine || refreshOptions.enableAllByDefault
+      ? JSON.stringify({ quarantineNewEntries: preserveQuarantine })
+      : null;
     const [updatedConnection] = await writeToolConnectionHealthChange(db, connection, async tx => {
       if (await isGoogleWorkspaceConnection(tx, connection)) await notifyDeliveryWork(tx, DELIVERY_QUEUES.googleTechnicalInformation);
       return tx
       .update(toolConnections)
       .set({
-        config: normalizedConfig,
-        transportConfig: normalizedTransportConfig,
+        ...(quarantine ? {
+          config: sql`${toolConnections.config} || ${quarantine}::jsonb`,
+          transportConfig: sql`${toolConnections.transportConfig} || ${quarantine}::jsonb`,
+        } : {}),
         healthStatus: "ok",
         healthMessage: unavailableServices.length > 0
           ? `Actions refreshed. Google services unavailable: ${unavailableServices.join(", ")}. Other services remain available; retry refreshing actions.`

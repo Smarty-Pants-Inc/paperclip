@@ -25,6 +25,7 @@ import { toConnection, toConnectionInstall } from "./tool-access/connections/pro
 import { isOAuthEndpointRejection } from "./tool-access/catalog/failures.js";
 import { createCatalogDefaultAccess, toPolicy } from "./tool-access/catalog/default-access.js";
 import { createToolCatalogDiscovery } from "./tool-access/catalog/discovery.js";
+import { createMatchingReads, type MatchingRead } from "./tool-access/catalog/matching-read.js";
 import { createConnectionHealth } from "./tool-access/catalog/health.js";
 import { getToolConnectionReviewCounts } from "./tool-access/catalog/review-counts.js";
 import { createToolAppAttention } from "./tool-access/catalog/attention.js";
@@ -46,7 +47,7 @@ import { createCloudOAuthCallback } from "./tool-access/oauth/cloud-callback.js"
 import { createVercelOAuthCallback } from "./tool-access/oauth/vercel-callback.js";
 import { createOAuthAccessFinalization } from "./tool-access/oauth/access-finalization.js";
 import { createVercelCredentialService, vercelConnectHttpError } from "./tool-access/vercel-credentials.js";
-import { createConnectionCredentialAccess } from "./tool-access/credential-access.js";
+import { createConnectionCredentialAccess, type ConnectionCredentialAccess } from "./tool-access/credential-access.js";
 
 import { createOAuthCredentialStore, actorForSecret } from "./tool-access/oauth/credential-store.js";
 import { managedConnectorProfile } from "./tool-access/oauth/client-settings.js";
@@ -865,7 +866,8 @@ export function toolAccessService(
   const { refreshManagedGitHubGrantAccess, syncGitHubGrantBindings, sweepGitHubConnectionContinuity, nextGitHubConnectionContinuityAt, githubConnectionContinuitySchedule } = createGitHubGrantContinuity(db, { now, currentCloudConnector, refreshOAuthGrantCredentials, resolveOAuthGrantSecret });
   const vercelCredentials = createVercelCredentialService(db, now, vercelConnect);
   const { resolveVercelCredentialHeaders, vercelGrantForConnection } = vercelCredentials;
-  const credentialAccess = createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients: options.awsMcpClients });
+  const credentialAccessFor = (read: MatchingRead | null) => createConnectionCredentialAccess(db, { secrets, audit, vercel: vercelCredentials, resolveOAuthGrantSecret, maybeRefreshOAuthCredentials, refreshOAuthGrantCredentials, awsMcpClients: options.awsMcpClients }, read);
+  const credentialAccess = credentialAccessFor(null);
   const { vaultGrantForConnection, resolveCredentialHeaders, resolvedRemoteEndpoint } = credentialAccess;
   const setupPolicy = createConnectionSetupPolicy(db);
   const { assertConnectorConnectionSetupEnabled, assertExperimentalConnectorSetupEnabled } = setupPolicy;
@@ -874,10 +876,16 @@ export function toolAccessService(
   const { ensureRuntimeSlot } = runtimeSlots;
   const defaultCatalogAccess = createCatalogDefaultAccess(db);
   const { enableCatalogEntriesByDefault, upsertAskFirstPolicies } = defaultCatalogAccess;
-  const catalogDiscovery = createToolCatalogDiscovery(db, { now, audit, secrets, credentials: credentialAccess, vercel: vercelCredentials, vercelConnect, setupPolicy, requestRemoteHttpEndpoint, resolveOAuthGrantSecret, discoverOAuthEndpoints, localTools });
-  const connectionHealth = createConnectionHealth(db, { now, audit, getConnectionRow, discovery: catalogDiscovery, setupPolicy, resolveCredentialHeaders, resolveCredentialHeadersHeldByGrant: credentialAccess.resolveCredentialHeadersHeldByGrant, vaultGrantForConnection, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId });
+  const catalogDiscoveryWith = (credentials: ConnectionCredentialAccess) => createToolCatalogDiscovery(db, { now, audit, secrets, credentials, vercel: vercelCredentials, vercelConnect, setupPolicy, requestRemoteHttpEndpoint, resolveOAuthGrantSecret, discoverOAuthEndpoints, localTools });
+  const catalogDiscovery = catalogDiscoveryWith(credentialAccess);
+  // A health check and a catalog refresh use one connection and the grant that belongs with it.
+  const withMatchingRead = createMatchingReads(db, { getConnectionRow, readVaultGrant: credentialAccess.readVaultGrant, readSharedGrant: credentialAccess.readSharedGrant }, (read) => {
+    const credentials = credentialAccessFor(read);
+    return { credentials, discovery: catalogDiscoveryWith(credentials) };
+  });
+  const connectionHealth = createConnectionHealth(db, { now, audit, getConnectionRow, withMatchingRead, setupPolicy, refreshManagedGitHubGrantAccess, ensureRuntimeSlot, stdioTemplateId });
   const { updateConnectionHealth, checkConnectionHealth, sweepConnectionHealth } = connectionHealth;
-  const publishCatalog = createToolCatalogPublication(db, { now, audit, getConnectionRow, discoverTools: catalogDiscovery.discoverTools, discoverSkills: catalogDiscovery.discoverSkills, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, resolveCredentialHeadersHeldByGrant: credentialAccess.resolveCredentialHeadersHeldByGrant, ensureRuntimeSlot, enableCatalogEntriesByDefault });
+  const publishCatalog = createToolCatalogPublication(db, { now, audit, withMatchingRead, assertConnectorConnectionSetupEnabled, updateConnectionHealth, vaultGrantForConnection, ensureRuntimeSlot, enableCatalogEntriesByDefault });
   // Every catalog refresh (setup, scheduled discovery, or a read that
   // refreshes) classifies tools from the connector definition, so make sure
   // plugin-provided definitions are current first.
@@ -1066,7 +1074,7 @@ export function toolAccessService(
       );
   }
 
-  async function getConnectionRow(idOrUid: string, companyId?: string) {
+  async function getConnectionRow(idOrUid: string, companyId?: string, client: Pick<Db, "select"> = db) {
     const identifier =
       /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
         idOrUid,
@@ -1076,7 +1084,7 @@ export function toolAccessService(
     const where = companyId
       ? and(identifier, eq(toolConnections.companyId, companyId))
       : identifier;
-    const [row] = await db.select().from(toolConnections).where(where);
+    const [row] = await client.select().from(toolConnections).where(where);
     if (!row) throw notFound("Tool connection not found");
     return row;
   }
