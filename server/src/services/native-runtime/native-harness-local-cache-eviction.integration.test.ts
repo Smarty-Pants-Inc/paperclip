@@ -45,7 +45,12 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
     return { promise, resolve };
   }
 
-  async function fixture() {
+  type FixtureOptions = {
+    layout?: "stock" | "pi_history_v1";
+    historySeal?: { sealedEnd: number | string; sha256: string } | null;
+  };
+
+  async function fixture(options: FixtureOptions = {}) {
     vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
     const seeded = await environment.seedRun(randomUUID());
     const { db, runId, issueId } = seeded;
@@ -75,8 +80,17 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
       JSON.stringify({ type: "message", role: "user", content: "sealed trace bytes", timestamp: new Date().toISOString() }),
       JSON.stringify({ type: "message", role: "assistant", content: "same session continuation", timestamp: new Date().toISOString() }),
     ].join("\n") + "\n";
-    await writeFile(join(currentRoot, piRelative, "session.jsonl"), history, { mode: 0o600 });
-    await writeFile(join(currentRoot, piRelative, "trace.log"), "local trace bytes that custody must cover\n", { mode: 0o600 });
+    const piHistory = options.layout === "pi_history_v1";
+    if (piHistory) {
+      await writeFile(join(currentRoot, piRelative, "identity.json"), JSON.stringify({
+        layout: "pi_history_v1",
+        sessionId: providerSessionId,
+        ...(options.historySeal === undefined ? {} : { historySeal: options.historySeal }),
+      }), { mode: 0o600 });
+    } else {
+      await writeFile(join(currentRoot, piRelative, "session.jsonl"), history, { mode: 0o600 });
+      await writeFile(join(currentRoot, piRelative, "trace.log"), "local trace bytes that custody must cover\n", { mode: 0o600 });
+    }
     await writeFile(join(currentRoot, "runner", "runner-state.json"), JSON.stringify({
       schema: "paperclip.runner.durable.state.v1",
       runId,
@@ -278,6 +292,64 @@ describeEmbeddedPostgres("native harness local cache eviction", () => {
       bytes: Buffer.byteLength(f.history),
       sha256: createHash("sha256").update(f.history).digest("hex"),
     });
+  });
+
+  it("refuses a pi_history_v1 scope with pi_history_seal_required and never passes a local Pi file to custody", async () => {
+    const f = await fixture({ layout: "pi_history_v1" });
+    const proof = vi.fn(async (input: Record<string, unknown>) => !("localPiFile" in input));
+    const result = await evictNativeHarnessLocalCache({
+      db: f.db,
+      storage: f.storage,
+      companyId: f.companyId,
+      scopeDigest: f.scopeDigest,
+      stateBase: f.stateBase,
+      custodyProof: proof as never,
+    });
+    expect(result).toMatchObject({ evicted: false, reason: "pi_history_seal_required", bytesFreed: 0 });
+    expect(existsSync(f.scopeRoot)).toBe(true);
+    expect(existsSync(join(f.currentRoot, "manifest.json"))).toBe(true);
+    expect(proof).toHaveBeenCalledTimes(1);
+    expect(proof.mock.calls[0][0]).toMatchObject({
+      layout: "pi_history_v1",
+      sessionId: f.providerSessionId,
+      historySeal: null,
+    });
+    expect(proof.mock.calls[0][0]).not.toHaveProperty("localPiFile");
+  });
+
+  it("evicts a pi_history_v1 scope after the custody proof accepts the history seal", async () => {
+    const historySeal = { sealedEnd: 2, sha256: createHash("sha256").update("sealed history").digest("hex") };
+    const f = await fixture({ layout: "pi_history_v1", historySeal });
+    const proof = vi.fn(async (input: Record<string, unknown>) => {
+      expect(input).toMatchObject({
+        layout: "pi_history_v1",
+        sessionId: f.providerSessionId,
+        historySeal,
+      });
+      expect(input).not.toHaveProperty("localPiFile");
+      return true;
+    });
+    const result = await evictNativeHarnessLocalCache({
+      db: f.db,
+      storage: f.storage,
+      companyId: f.companyId,
+      scopeDigest: f.scopeDigest,
+      stateBase: f.stateBase,
+      custodyProof: proof as never,
+    });
+    expect(result).toMatchObject({ evicted: true, reason: "evicted" });
+    expect(result.bytesFreed).toBeGreaterThan(0);
+    expect(proof).toHaveBeenCalledTimes(1);
+    expect(existsSync(f.scopeRoot)).toBe(true);
+    expect(existsSync(join(f.scopeRoot, "control-plane", "control-plane-state.json"))).toBe(true);
+    expect(existsSync(f.currentRoot)).toBe(false);
+  });
+
+  it("keeps a pi_history_v1 scope when the production custody stub refuses its history seal", async () => {
+    const historySeal = { sealedEnd: 2, sha256: createHash("sha256").update("sealed history").digest("hex") };
+    const f = await fixture({ layout: "pi_history_v1", historySeal });
+    const result = await expectKept(f, null);
+    expect(result.reason).toBe("custody_not_sealed");
   });
 
   it("refuses with the custody proof stub while history is unsealed", async () => {
