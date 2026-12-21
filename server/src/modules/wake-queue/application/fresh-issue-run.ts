@@ -102,6 +102,7 @@ type FreshIssueRunInput = {
   retryOfRunId: string | null;
   reconciledSourceRunId: string | null;
   reconciledActionId?: string | null;
+  releasedDependency?: { statusVersion: number; lastStatusDecisionId: string | null };
   /** Only the exact failed-run or failed-chat Retry validated by admission. */
   authorizedRetryRunId?: string | null;
   reconciledRestoreRetryCount: number | null;
@@ -199,6 +200,11 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       ? { kind: "promote", wakeId: savedId, agentId, payload }
       : { kind: "insert", seed: durableReceipt ? { ...receipt, id: durableReceipt.id, requestedAt: durableReceipt.requestedAt } : receipt });
     if (!primary) return undefined;
+    // Fork: bind the automatic continuation to its own receipt for the same
+    // claim, checkout and launch checks as a released dependency wake.
+    if (input.releasedDependency && input.reconciledSourceRunId) contextSnapshot.settledDependencyDecision = {
+      ...input.releasedDependency, status: "todo", wakeId: primary.id, sourceRunId: input.reconciledSourceRunId,
+    };
     let adoptedCommentIds = adopted.flatMap((wake) => queuedCommentIdsFromWakePayload(wake.payload));
     // Stop handback saves one receipt per author. When Resume joins them, A, B, A must
     // not become A, A, B: the last instruction selects the active user. Leave other

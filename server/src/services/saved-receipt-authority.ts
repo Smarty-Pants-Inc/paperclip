@@ -156,6 +156,9 @@ export async function savedRunCurrent(tx: Db, run: Run, stage: "claim" | "checko
 export async function restoreSavedReceipt(tx: Db, run: typeof heartbeatRuns.$inferSelect, now: Date) {
   const decision = savedDecision(run);
   if (!decision || run.resultJson?.firstTurnDispatchCommitted || parseObject(run.usageJson?.budgetDispatch).handedOffAt) return null;
+  // Fork: the execution-recovery receipt was never a saved input. A newer
+  // decision retires it; never turn it into another deferred execution.
+  if (decision.kind === "dependency" && run.contextSnapshot?.source === "execution.reconciled") return null;
   // Retain only this run's own checkout transition. A later board edit must
   // not become a fresh grant just because we are returning the wake.
   const [owned] = decision.kind === "dependency" ? await tx.select({ version: issues.statusVersion }).from(issues).where(and(
