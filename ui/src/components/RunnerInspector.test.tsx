@@ -468,13 +468,13 @@ describe("RunnerInspector", () => {
 
     flushSync(() =>
       buttons()
-        .find((button) => button.textContent?.includes("Delete trace"))
+        .find((button) => button.textContent?.includes("Hide trace"))
         ?.click(),
     );
     expect(deleteMock).toHaveBeenCalledWith("run-1");
     expect(container.textContent).not.toContain("Reveal exact frame");
     expect(container.textContent).not.toContain("Download exact trace");
-    expect(container.textContent).not.toContain("Delete trace");
+    expect(container.textContent).not.toContain("Hide trace");
 
     pendingReveal.resolve({
       schema: "paperclip.provider_trace_frame.v1",
@@ -772,7 +772,7 @@ describe("RunnerInspector disconnect handling", () => {
     expect(container.textContent).toContain("Reveal exact frame");
     const traceReads = traceMock.mock.calls.length;
     const eventReads = eventsMock.mock.calls.length;
-    flushSync(() => [...container.querySelectorAll("button")].find(button => button.textContent?.includes("Delete trace"))!.click());
+    flushSync(() => [...container.querySelectorAll("button")].find(button => button.textContent?.includes("Hide trace"))!.click());
     expect(deleteMock).toHaveBeenCalledWith("run-1");
     probe.mockResolvedValue({ reachable: false, retryAfterMs: null });
     store.reportError(unavailable()); await flush();
@@ -783,7 +783,7 @@ describe("RunnerInspector disconnect handling", () => {
     expect(traceMock).toHaveBeenCalledTimes(traceReads);
     expect(container.textContent).not.toContain("Reveal exact frame");
     expect(container.textContent).not.toContain("Download exact trace");
-    expect(container.textContent).not.toContain("Delete trace");
+    expect(container.textContent).not.toContain("Hide trace");
     pendingDelete.resolve(); await flush();
     expect(container.textContent).not.toContain("retained-redacted-frame");
   });

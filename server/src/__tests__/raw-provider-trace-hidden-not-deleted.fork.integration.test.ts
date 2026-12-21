@@ -4,6 +4,7 @@
 // byte for byte, and the read path keeps refusing the hidden trace.
 import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
+import { Readable } from "node:stream";
 import os from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
@@ -13,6 +14,9 @@ import { agents, heartbeatRuns, providerTraceRecords } from "@paperclipai/db";
 import { agentRoutes } from "../routes/agents.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { providerTraceStore } from "../services/provider-trace-store.js";
+import { createProviderTraceObjectStore } from "../services/provider-trace-object-store.js";
+import { idleWorkSnapshot } from "../services/task-admission.js";
+import type { StorageProvider } from "../storage/types.js";
 import { registerProviderTraceRetentionWork } from "../services/provider-trace-retention-work.js";
 import {
   describeEmbeddedPostgres,
@@ -144,6 +148,90 @@ describeEmbeddedPostgres("a hidden provider trace keeps both raw channels", () =
 
     expect(await fs.readFile(f.nativePath)).toEqual(nativeBytes);
     expect(await fs.readFile(f.rehydrationPath)).toEqual(rehydrationBytes);
+  });
+
+  it("releases capture ownership on hide between attempts without deleting trace bytes", async () => {
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "hidden-trace-bucket");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", "http://127.0.0.1:1");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_PREFIX", "");
+    const objects = new Map<string, Buffer>();
+    const etag = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
+    const provider: StorageProvider = {
+      id: "s3",
+      async putObject() { throw new Error("unconditional"); },
+      async putObjectConditional(input) {
+        const old = objects.get(input.objectKey);
+        if (input.ifNoneMatch ? old : !old || etag(old) !== input.ifMatch) {
+          throw Object.assign(new Error("conflict"), { name: "PreconditionFailed" });
+        }
+        const chunks: Buffer[] = [];
+        if (Buffer.isBuffer(input.body)) chunks.push(input.body);
+        else for await (const bytes of input.body) chunks.push(Buffer.from(bytes));
+        const body = Buffer.concat(chunks);
+        objects.set(input.objectKey, body);
+        return { etag: etag(body) };
+      },
+      async getObject(input) {
+        const body = objects.get(input.objectKey);
+        if (!body) throw Object.assign(new Error("missing"), { name: "NoSuchKey" });
+        return { stream: Readable.from([body]), etag: etag(body) };
+      },
+      async headObject(input) { return { exists: objects.has(input.objectKey) }; },
+      async deleteObject(input) { objects.delete(input.objectKey); },
+      async listObjects(input) {
+        return { keys: [...objects.keys()].filter((key) => key.startsWith(input.prefix)) };
+      },
+    };
+    const objectStore = createProviderTraceObjectStore(provider);
+    const store = providerTraceStore(ctx.db, { objectStore });
+    const { companyId } = await seedCompanyWithBoardAccess(ctx.db, "Capture ownership");
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Worker",
+        role: "engineer",
+        status: "idle",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "codex" },
+      })
+      .returning();
+    const [run] = await ctx.db
+      .insert(heartbeatRuns)
+      .values({
+        companyId,
+        agentId: agent!.id,
+        status: "running",
+        invocationSource: "on_demand",
+      })
+      .returning();
+    const baseline = idleWorkSnapshot().active;
+    const capture = await store.prepare({
+      runId: run!.id,
+      companyId,
+      provider: "codex",
+      requestedBy: "test",
+      assertWriterAuthority: async () => undefined,
+    });
+    expect(idleWorkSnapshot().active).toBe(baseline + 1);
+    try {
+      await fs.writeFile(capture.path, nativeBytes);
+      await fs.writeFile(`${capture.path}.rehydration`, rehydrationBytes);
+      const objectBytesBefore = [...objects.entries()].map(([key, bytes]) => [key, bytes.toString("base64")]);
+      const hidden = await store.remove(run!.id, companyId);
+      expect(hidden).toMatchObject({ status: "deleted", deletedAt: expect.any(Date) });
+      expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(await fs.readFile(capture.path)).toEqual(nativeBytes);
+      expect(await fs.readFile(`${capture.path}.rehydration`)).toEqual(rehydrationBytes);
+      expect([...objects.entries()].map(([key, bytes]) => [key, bytes.toString("base64")]))
+        .toEqual(objectBytesBefore);
+      expect(await store.download(run!.id, companyId)).toBeNull();
+    } finally {
+      await objectStore.stopRun(companyId, run!.id).catch(() => undefined);
+    }
   });
 
   it("keeps both channel files when the retention worker expires the trace", async () => {

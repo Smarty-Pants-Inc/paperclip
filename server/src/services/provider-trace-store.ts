@@ -9,7 +9,7 @@ import type {
   ProviderTraceMetadata,
 } from "@paperclipai/shared";
 import { resolvePaperclipInstanceRoot } from "../home-paths.js";
-import { createProviderTraceObjectStore, objectProviderTraceRef, importingProviderTraceRef, type ProviderTraceObjectStore } from "./provider-trace-object-store.js";
+import { createProviderTraceObjectStore, objectProviderTraceRef, importingProviderTraceRef, providerTraceCleanupRef, type ProviderTraceObjectStore } from "./provider-trace-object-store.js";
 import { isObjectJournalBusyError, type ObjectJournalIOPriority } from "./object-byte-journal.js";
 import { resolveRunEvidenceStorage } from "./run-evidence-storage.js";
 import { loadStorageConfig } from "../storage/config.js";
@@ -301,8 +301,11 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
       .returning()
       .then((rows) => rows[0] ?? null);
     if (!expired) return null;
-    // Expiry hides the trace with a database tombstone and stops. Raw trace
-    // bytes are never deleted or altered by retention or cleanup.
+    // Expiry hides the trace with a database tombstone and releases any live
+    // object-store capture ownership. Raw trace bytes are never deleted or
+    // altered by retention or cleanup.
+    const cleanupRef = providerTraceCleanupRef(expired.traceRef);
+    if (cleanupRef) await objectStore().stop(cleanupRef);
     await logActivity(db, {
       companyId: row.companyId,
       actorType: "system",
@@ -367,6 +370,16 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
         if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
         await fs.mkdir(traceRoot(), { recursive: true, mode: 0o700 });
         await objectStore().open(existing.traceRef, tracePath(existing.traceRef), input.assertWriterAuthority);
+        const current = await getByRun(input.runId, input.companyId);
+        const now = new Date();
+        if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+          if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+            await expireRow(current, now);
+          }
+          await objectStore().stop(existing.traceRef);
+          throw new Error("provider_trace_unavailable");
+        }
+        return { metadata: asMetadata(current), path: tracePath(current.traceRef) };
       }
       return { metadata: asMetadata(existing), path: tracePath(existing.traceRef) };
     }
@@ -396,6 +409,16 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     if (objectProviderTraceRef(traceRef)) {
       if (!input.assertWriterAuthority) throw new Error("External trace capture requires admitted writer authority");
       await objectStore().open(traceRef, filePath, input.assertWriterAuthority);
+      const current = await getByRun(input.runId, input.companyId);
+      const now = new Date();
+      if (!current || current.deletedAt || current.expiresAt.getTime() <= now.getTime()) {
+        if (current && !current.deletedAt && current.expiresAt.getTime() <= now.getTime()) {
+          await expireRow(current, now);
+        }
+        await objectStore().stop(traceRef);
+        throw new Error("provider_trace_unavailable");
+      }
+      return { metadata: asMetadata(current), path: filePath };
     }
     return { metadata: asMetadata(row), path: filePath };
   }
@@ -574,12 +597,17 @@ export function providerTraceStore(db: Db, options: { objectStore?: ProviderTrac
     const row = await getByRun(runId, companyId);
     if (!row || row.deletedAt) return null;
     const now = new Date();
-    // Hiding a trace writes the metadata tombstone and stops. Raw trace bytes
-    // are never deleted or altered by an admin call.
-    return db.update(providerTraceRecords)
+    const cleanupRef = providerTraceCleanupRef(row.traceRef);
+    // Hiding a trace writes the metadata tombstone, then releases any live
+    // object-store capture ownership exactly as the base cleanup did: watchers
+    // close and idle work ends. Raw trace bytes, sidecars and object-store
+    // journals are never deleted or altered by an admin call.
+    const removed = await db.update(providerTraceRecords)
       .set({ status: "deleted", deletedAt: now, updatedAt: now })
       .where(and(eq(providerTraceRecords.id, row.id), isNull(providerTraceRecords.deletedAt)))
       .returning().then(rows => rows[0] ?? null);
+    if (removed && cleanupRef) await objectStore().stop(cleanupRef);
+    return removed;
   }
 
   async function nextRetentionDeadline() {

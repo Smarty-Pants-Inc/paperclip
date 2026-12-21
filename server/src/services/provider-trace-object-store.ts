@@ -296,6 +296,6 @@ export function createProviderTraceObjectStore(
     }
     return true;
   }
-  return { open, finish, read, readChunks, remove, settled, stopRun };
+  return { open, finish, read, readChunks, remove, settled, stop, stopRun };
 }
 export type ProviderTraceObjectStore = ReturnType<typeof createProviderTraceObjectStore>;

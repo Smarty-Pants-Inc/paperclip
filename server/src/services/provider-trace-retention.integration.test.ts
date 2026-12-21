@@ -201,8 +201,8 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       });
       expect(await route.nextRetentionDeadline()).toBeGreaterThan(Date.now());
       await route.remove(other, company);
-      expect(await heartbeat.finalize(run, company)).toBeNull();
       expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(await heartbeat.finalize(run, company)).toBeNull();
       vi.useFakeTimers({ toFake: ["Date"] });
       vi.setSystemTime(Date.now() + 31_000);
       expect(await route.remove(run, company)).toBeNull();
@@ -250,7 +250,7 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
   );
   // Fork design difference (Ruling C, signed): raw provider traces are kept (hidden, never deleted).
   it.skipIf(!endpoint)(
-    "does not lose the tombstone when a trace is hidden before its first journal claim",
+    "does not resurrect a hidden trace before its first journal claim",
     async () => {
       external();
       const company = randomUUID(),
@@ -279,15 +279,15 @@ describe.skipIf(!databaseUrl)("provider trace retention and capture ownership", 
       await entered;
       await expect(route.remove(run, company)).resolves.toMatchObject({ status: "deleted" });
       release();
-      const opened = await preparing;
-      expect(await heartbeat.finalize(run, company)).toBeNull();
+      await expect(preparing).rejects.toThrow();
       expect(idleWorkSnapshot().active).toBe(baseline);
+      expect(await heartbeat.finalize(run, company)).toBeNull();
       expect(await route.download(run, company)).toBeNull();
       const saved = await route.getByRun(run, company);
       expect(saved).toMatchObject({ status: "deleted" });
       expect(saved!.deletedAt).not.toBeNull();
       expect((await fs.readdir(directory)).sort()).toEqual(
-        [path.basename(opened.path), `${path.basename(opened.path)}.rehydration`].sort(),
+        [path.basename(saved!.traceRef), `${path.basename(saved!.traceRef)}.rehydration`].sort(),
       );
       const objects = await client!.send(
         new ListObjectsV2Command({

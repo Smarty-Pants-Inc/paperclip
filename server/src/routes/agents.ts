@@ -8955,10 +8955,10 @@ function inlineAgentFileMimeType(filename: string): string | null {
       companyId: run.companyId,
       actorType: "user",
       actorId: req.actor.userId ?? "local-admin",
-      action: "provider_trace.deleted",
+      action: "provider_trace.hidden",
       entityType: "heartbeat_run",
       entityId: run.id,
-      details: { traceId: removed.id, recoverable: false },
+      details: { traceId: removed.id, recoverable: true, kept: true, note: "hidden; kept under the trace rules" },
     });
     res.json({ ok: true });
   });

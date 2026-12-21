@@ -8887,7 +8887,7 @@ registry.registerPath({
   method: "delete",
   path: "/api/heartbeat-runs/{runId}/provider-trace",
   tags: ["runs"],
-  summary: "Permanently delete a provider trace",
+  summary: "Hide a provider trace (hidden; kept under the trace rules)",
   request: { params: z.object({ runId: heartbeatRunIdParamSchema }) },
   responses: {
     200: r.ok(),
