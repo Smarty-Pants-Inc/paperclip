@@ -443,3 +443,48 @@ export async function releaseUncoveredSteeredWakes(db: Db, input: { companyId: s
     return [...restored, ...done];
   });
 }
+
+/** A legacy mark or an unfinished attempt still owns the turn. A failed handback left the wakes untouched. */
+export function hasPendingStalledRunStop(value: unknown): boolean {
+  const stop = record(value);
+  const latest = Array.isArray(stop.attempts) ? stop.attempts.at(-1) : undefined;
+  return typeof stop.stoppedAt === "string" && record(latest).outcome !== "handback_failed";
+}
+
+/**
+ * Give back the wakes of messages that were steered into a run which then ended before its model read them: the provider
+ * acknowledged each one (the ACK cancelled the message's own wake), but no `userMessage` item shows the model took it up
+ * (`commentIds`, from the run's own events: readUnreadSteeredMessages). Each such message's cancelled wake goes back to
+ * `deferred_issue_execution` ONCE, as releaseUncoveredSteeredWakes does for a chat, so the drain gives it to a fresh run; the
+ * run records the release in `steeredWakeReleases`, which both paths read, so nothing is released twice. Only an ended run,
+ * or a running one whose stalled-run stop is committed (`stalledRunStop`), gives its messages back. Returns the comment ids released.
+ */
+export async function releaseUnreadSteeredWakes(db: Db, input: { companyId: string; runId: string; commentIds: readonly string[]; now?: Date }):
+  Promise<string[]> {
+  const now = input.now ?? new Date();
+  if (input.commentIds.length === 0) return [];
+  return db.transaction(async tx => {
+    const [run] = await tx.select({ status: heartbeatRuns.status, resultJson: heartbeatRuns.resultJson }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId))).for("no key update");
+    const result = record(run?.resultJson);
+    // An ended run, or a running one whose stalled-run stop is committed (its mark keeps automatic steering out).
+    if (!run || run.status === "queued" || (run.status === "running" && !hasPendingStalledRunStop(result.stalledRunStop))) return [];
+    const acknowledgements = record(result.queuedSteeringAcknowledgements);
+    const released = record(result.steeredWakeReleases);
+    const done: string[] = [];
+    for (const commentId of new Set(input.commentIds)) {
+      const ack = record(acknowledgements[commentId]);
+      if (released[commentId] || ack.status !== "acknowledged" || typeof ack.queueId !== "string") continue;
+      const wakeId = await releaseSteer(tx, { companyId: input.companyId, runId: input.runId, queueId: ack.queueId, commentId, now });
+      if (!wakeId) continue;
+      released[commentId] = { wakeId, at: now.toISOString() };
+      done.push(commentId);
+    }
+    if (done.length > 0) {
+      await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb)
+        || jsonb_build_object('steeredWakeReleases', ${JSON.stringify(released)}::jsonb)`, updatedAt: now })
+        .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)));
+    }
+    return done;
+  });
+}

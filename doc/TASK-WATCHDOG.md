@@ -46,6 +46,8 @@ Three concepts share the word "watchdog" inside Paperclip. Keep them separate:
 
 The task watchdog is configured by you (or by an agent on your behalf). The other two run automatically on every project.
 
+The silent active-run watchdog marks a quiet run as suspicious at 5 minutes and critical at 15 minutes. It also stops a stalled native run: when the run's turn has made no provider progress for 30 minutes (for example, a tool call that never returns), Paperclip ends the run with its own Stop (`errorCode: run_stalled`). The ordinary run end then releases the task, and a fresh run gets the messages that were waiting. A message that was steered into the stalled turn but never read gets its own wake back. Progress is an event from the provider. A steered message's acknowledgement is not progress. The stop leaves these runs alone: a person's held chat turn, a run before its first provider event, a run whose result is already proposed, a run on a blocked task, and a run with a snooze, continue or false-positive decision. Set `PAPERCLIP_STALLED_RUN_STOP_MINUTES` to change the limit, or to `0` to turn the stop off.
+
 ---
 
 ## Configuration

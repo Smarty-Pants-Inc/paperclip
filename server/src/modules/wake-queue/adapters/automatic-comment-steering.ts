@@ -9,6 +9,7 @@ import { crossProcessWorkEnabled } from "../../../services/cross-process-work.js
 import { logActivity } from "../../../services/activity-log.js";
 import { instanceSettingsService } from "../../../services/instance-settings.js";
 import { automaticSteeringSends, notifyNativeSteeringOwner, readNativeSteeringOwner } from "../../../services/native-runtime/native-steering-delivery.js";
+import { hasPendingStalledRunStop } from "../../../services/steered-wake-release.js";
 import { storedSteeringAcknowledgement } from "../../../services/run-identity.js";
 import { queuedInteractionId } from "../../../services/queued-interaction-response.js";
 import { QueuedCommentMutationError } from "../application/queued-comment-use-cases.js";
@@ -107,7 +108,9 @@ export async function steerCommittedQueuedComment(
     .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, issues.executionRunId), eq(heartbeatRuns.companyId, issues.companyId),
       eq(heartbeatRuns.agentId, issues.assigneeAgentId)))
     .where(and(eq(issues.id, scope.issueId), eq(issues.companyId, scope.companyId), eq(issues.assigneeAgentId, scope.agentId)));
-  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop) return;
+  // A run being stopped (a person's Stop, or the watchdog's stop of a stalled turn) takes no more steered input.
+  if (!row || row.run.status !== "running" || agentRunWritesRevoked(row.run) || row.run.resultJson?.personStop
+      || hasPendingStalledRunStop(row.run.resultJson?.stalledRunStop)) return;
   const split = crossProcessWorkEnabled();
   if (!split) {
     const manual = await resumePendingManualSteer(db, row.issue, row.run);

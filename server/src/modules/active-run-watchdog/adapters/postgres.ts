@@ -18,6 +18,7 @@ import {
   heartbeatRuns,
   environmentLeases,
   issues,
+  nativeRunFinalizations,
   workspaceOperations,
 } from "@paperclipai/db";
 import { parseObject } from "../../../adapters/utils.js";
@@ -43,6 +44,7 @@ import type {
   FoldSourceResolvedRunInput,
   RecordDecisionInput,
   RunProcessCleanupOutcome,
+  RunProgressSnapshot,
   RunSnapshot,
   SourceIssueSnapshot,
   WatchdogDecisionRecord,
@@ -54,6 +56,24 @@ const STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND_SQL = sql.raw(
   `'${STALE_ACTIVE_RUN_EVALUATION_ORIGIN_KIND}'`,
 );
 const RECOVERY_ORIGIN_KIND_VALUES = new Set<string>(Object.values(RECOVERY_ORIGIN_KINDS));
+
+/**
+ * A native run's latest provider progress: the newest event the runner itself produced. A steered message's
+ * acknowledgement is the runner answering an outside action (a person's steer), not work of the turn, so it never
+ * restarts the clock; server-side records (no source event) are not progress either. Null for a run the stalled-run
+ * stop never applies to: not native, a person's held chat turn (it waits for them on purpose), or no provider event
+ * yet (startup has its own owners).
+ */
+// Qualified by name: drizzle leaves a one-table select's columns unqualified, and inside the subquery an unqualified
+// `id` or `company_id` would bind to the event row.
+export const nativeRunLastProgressAtSql = sql<Date | null>`case when "heartbeat_runs"."runtime_mode" = 'native'
+  and coalesce("heartbeat_runs"."runner_profile_json" #>> '{nativeExecutionInput,provider,conversationMode}', 'false') <> 'true'
+  then (select progress_event.created_at from heartbeat_run_events progress_event
+    where progress_event.run_id = "heartbeat_runs"."id" and progress_event.company_id = "heartbeat_runs"."company_id"
+      and progress_event.source_event_id is not null
+      and not (progress_event.event_type = 'item.completed'
+        and coalesce(progress_event.payload #>> '{prpEvent,payload,kind}', '') = 'steering_acknowledgement')
+    order by progress_event.seq desc limit 1) end`.mapWith(heartbeatRuns.createdAt);
 
 export function singlePassRunOutputSilenceSql(now: Date) {
   return sql<Record<string, unknown>>`jsonb_build_object(
@@ -383,6 +403,22 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     return row ? { ...row, isRecoveryOriginKind: isRecoveryOriginKind(row.originKind) } : null;
   }
 
+  async function findRunProgress(companyId: string, runId: string): Promise<RunProgressSnapshot | null> {
+    const [run] = await db.select({ lastProgressAt: nativeRunLastProgressAtSql }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.status} = 'running'`,
+      // A proposed or accepted result hands the run to its own finalization.
+      sql`not exists (select 1 from ${nativeRunFinalizations} where ${nativeRunFinalizations.runId} = ${heartbeatRuns.id}
+        and ${nativeRunFinalizations.companyId} = ${heartbeatRuns.companyId} and ${nativeRunFinalizations.resultId} is not null)`,
+    )).limit(1);
+    if (!run?.lastProgressAt) return null;
+    const [result] = await db.select({ eventType: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
+      eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.companyId, companyId),
+      inArray(heartbeatRunEvents.eventType, ["run.result.proposed", "run.result.rejected", "run.result.accepted"]),
+    )).orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+    if (result && result.eventType !== "run.result.rejected") return null;
+    return { lastProgressAt: run.lastProgressAt };
+  }
+
   async function findRunningAgent(companyId: string, agentId: string) {
     const [row] = await db
       .select({ id: agents.id, companyId: agents.companyId, adapterType: agents.adapterType })
@@ -709,6 +745,7 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
     findLatestSameRunTerminalEvidence,
     findSourceIssue,
     findRunningAgent,
+    findRunProgress,
     recordDecision,
     foldSourceResolvedRun,
   };
