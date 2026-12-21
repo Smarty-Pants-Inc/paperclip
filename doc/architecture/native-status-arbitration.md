@@ -327,7 +327,7 @@ Examples:
   result with an informational run-log entry and no task warning or repair action;
 - other workspace-finalization failures preserve the claim and record a retryable
   error rather than falsely completing the issue;
-- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task stops automatic recovery only at the start of the turn. Pi can omit all-zero usage. A later refusal after output, reasoning, tool work or multiple requests follows normal failed-turn recovery, as does incomplete usage. An existing block, backlog item or In review task keeps its status and pending review;
+- a failed provider run preserves partial evidence. A typed `provider_policy_refusal` on a Pi task stops automatic recovery only at the start of the turn. While that decision blocks the task, an agent's comment stays on the task as a note, even with `resume: true`. It neither reopens the task nor wakes the assignee. A person's message can still resume it. Pi can omit all-zero usage. A later refusal after output, reasoning, tool work or multiple requests follows normal failed-turn recovery, as does incomplete usage. An existing block, backlog item or In review task keeps its status and pending review;
 - a status-version race causes bounded reassessment against current issue
   state; and
 - a materialization failure records the failed phase and next retry time rather
