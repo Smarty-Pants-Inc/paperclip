@@ -761,7 +761,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(runs.at(-1)!.status).toBe("succeeded");
     expect(owner!.failureDetail?.beforeFirstTurn).toBe(true);
   }, 60_000);
-  realProcessIt.each([false, true])("run Retry after a manual wake failed before selection: force fresh %s", async fresh => {
+  realProcessIt.each([
+    ["manual", false], ["forced manual", true], ["assignment", true], ["comment", false], ["monitor", false],
+  ] as const)("run Retry after failed setup: %s wake, reset %s", async (kind, fresh) => {
     const t = await open(undefined, true);
     const { agentId, heartbeat, issueId, owner } = t;
     // Lose the preparation write before native selection. Neither the provider
@@ -770,12 +772,27 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       raise exception 'setup ledger unavailable'; end $$;
       create trigger refuse_preparation before update of usage_json on heartbeat_runs for each row
         when (new.status = 'running' and new.usage_json ? 'ledgerScope') execute function refuse_preparation()`));
-    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true,
-      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId },
-      contextSnapshot: { triggeredBy: "board", actorId: owner, responsibleUserId: owner, forceFreshSession: fresh } });
-    const runs = await t.drain().finally(() => t.db.execute(sql`drop trigger refuse_preparation on heartbeat_runs`));
+    const wake = async () => {
+      if (kind === "comment") return next(t, t.first.id, "comment");
+      if (kind === "monitor") {
+        await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due",
+          requestedByActorType: "system", requestedByActorId: "heartbeat_scheduler", payload: { issueId, source: "scheduled" },
+          contextSnapshot: { issueId, source: "issue.monitor", wakeReason: "issue_monitor_due" } });
+      } else if (kind === "assignment") {
+        await heartbeat.wakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+          requestedByActorType: "user", requestedByActorId: owner, payload: { issueId, mutation: "update" },
+          contextSnapshot: { issueId, source: "issue.update", wakeReason: "issue_assigned" } });
+      } else {
+        await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true,
+          requestedByActorType: "user", requestedByActorId: owner, payload: { issueId },
+          contextSnapshot: { triggeredBy: "board", actorId: owner, responsibleUserId: owner, forceFreshSession: fresh } });
+      }
+      return t.drain();
+    };
+    const runs = await wake().finally(() => t.db.execute(sql`drop trigger refuse_preparation on heartbeat_runs`));
     const failed = runs[1]!;
-    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy", contextSnapshot: { forceFreshSession: fresh },
+    expect(failed?.contextSnapshot?.forceFreshSession === true).toBe(kind === "forced manual");
+    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
     expect(runs).toHaveLength(2);
     expect(await t.opens()).toEqual(["thread/start:-"]);
