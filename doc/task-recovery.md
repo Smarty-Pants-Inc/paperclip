@@ -148,14 +148,17 @@ A person's Stop that the native startup owner fenced before any provider
 turn leaves no provider to dispatch the Stop to; its acknowledgement is the
 Stop's receipt. A new message from a person, saved while that run's files are
 still being saved, waits because the task's workspace repair is unverified.
-When the save is verified, the message gets the reopening the comment would
-have had: if the run's own no-replay hold, resolved before the message, still
-owns the Blocked status, Paperclip lifts it and the saved request enters
-ordinary admission. Admission takes it only while the locked task is not
-Blocked and keeps the status version the lift left. A block that the lift
-cannot release, such as one a person set, or any status decision made since
-the lift, keeps the message saved. The hold keeps refusing replay of the
-stopped work.
+When the save is verified and the stopped run's log is final, the message gets
+the reopening the comment would have had: if the run's own no-replay hold,
+resolved before the message, still owns the Blocked status, Paperclip lifts it
+and the saved request enters admission. Admission takes it only while the
+locked task is in a status where a saved message may start (not Blocked, Done,
+Cancelled or Backlog) and keeps the status version the lift left. The run then
+carries that saved decision, and dispatch checks it again. A block that the
+lift cannot release, such as one a person set, a person's cancel, finish or
+move to the backlog after the message, or any status decision made since the
+lift, keeps the message saved. The hold keeps refusing replay of the stopped
+work.
 
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with

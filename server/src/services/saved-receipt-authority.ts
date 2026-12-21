@@ -22,6 +22,14 @@ export type SavedDecision = Pick<Task, "status" | "statusVersion" | "lastStatusD
   explicitRetryAt?: string;
 };
 
+/** A person's saved message is no longer current once the task is finished, cancelled or back in the backlog. */
+const SAVED_MESSAGE_CLOSED_STATUSES = ["done", "cancelled", "backlog"];
+
+/** The task statuses in which a person's saved message may still start a run, as savedReceiptCurrent decides. */
+export function savedMessageMayStart(status: string) {
+  return status !== "blocked" && !SAVED_MESSAGE_CLOSED_STATUSES.includes(status);
+}
+
 /** A copied context on a different request is not authority to release this one. */
 export function savedDecision(run: Pick<Run, "contextSnapshot" | "wakeupRequestId">): SavedDecision | null {
   const person = run.contextSnapshot?.savedPersonDecision as SavedDecision | undefined;
@@ -75,7 +83,7 @@ export async function returnedPersonRetry(tx: Db, issueId: string, wake: Wake) {
  * and its version unchanged. A later run cannot erase an earlier Stop. */
 export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, decision: SavedDecision,
   runId?: string, requireExecution = false): Promise<boolean> {
-  if (task.assigneeAgentId !== agentId || ["done", "cancelled", "backlog"].includes(task.status) ||
+  if (task.assigneeAgentId !== agentId || SAVED_MESSAGE_CLOSED_STATUSES.includes(task.status) ||
       task.lastStatusDecisionId !== decision.lastStatusDecisionId) return false;
   const checkedOut = runId && task.checkoutRunId === runId && task.status === "in_progress";
   if (task.status !== (checkedOut ? "in_progress" : decision.status) ||

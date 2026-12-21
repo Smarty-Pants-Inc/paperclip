@@ -60,6 +60,7 @@ import {
   hasAcknowledgedNativeRunStopRequest,
 } from "../acknowledged-native-stop.js";
 import { liftInterruptionBlock } from "../interruption-block-release.js";
+import { savedMessageMayStart } from "../saved-receipt-authority.js";
 import { completeTerminatedRemoteNativeSessionCleanup } from "../../vendor/paperclip-runner/index.js";
 import {
   environmentLeaseReleased,
@@ -1384,8 +1385,10 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
         if (stoppedNativeContinuation && fencedBeforeProviderTurn &&
             readNonEmptyString(parseObject(payload.executionWait).recoveryActionId)) {
-          // The message waited behind this run's hold. It enters admission only when the hold's block
-          // was lifted for it, or the task is not blocked; any other block keeps it saved as it is.
+          // The stopped run's trace is kept first: no successor until its log is final.
+          if (!await stoppedRunLogFinal(run.companyId, run.id)) continue;
+          // The message waited behind this run's hold. It enters admission only when the hold's block was
+          // lifted for it, or the task is in a status where it may start; otherwise it stays saved as it is.
           savedStopRelease = await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
           if (!savedStopRelease) continue;
         }
@@ -1418,7 +1421,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
-        queuedCommentRequestId: wake.id, ...(savedStopRelease ? { savedStopRelease } : {}),
+        queuedCommentRequestId: wake.id, ...(savedStopRelease ? { savedStopRelease: { ...savedStopRelease, sourceRunId: run.id } } : {}),
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
@@ -1437,7 +1440,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     if (!holdId || !isUuidLike(holdId)) return null;
     const [task] = await db.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
     if (!task) return null;
-    if (task.status !== "blocked") return { statusVersion: task.statusVersion };
+    // A status a person set after the message wins unless the message may still start in it.
+    if (task.status !== "blocked") return savedMessageMayStart(task.status) ? { statusVersion: task.statusVersion } : null;
     if (task.assigneeAgentId !== run.agentId || task.assigneeUserId) return null;
     const [hold] = await db.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -1446,6 +1450,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
     if (!hold) return null;
     return liftInterruptionBlock(db, task, [hold], [run], null, { reason: "saved_message_after_workspace_save", requestId });
+  }
+
+  /** The stopped run's log is final: none was opened, or its byte count is recorded. A settled native log is
+   * first rebuilt from the run's own events, as a read of the log rebuilds it. The run's record and events
+   * are terminal already: no executor or lease owner remains (stoppedNativeExecution). */
+  async function stoppedRunLogFinal(companyId: string, runId: string) {
+    const read = () => db.select({ logStore: heartbeatRuns.logStore, logRef: heartbeatRuns.logRef,
+      logBytes: heartbeatRuns.logBytes }).from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).then(rows => rows[0]);
+    const final = (row: Awaited<ReturnType<typeof read>>) => Boolean(row && (!row.logStore || row.logBytes !== null));
+    const row = await read();
+    if (final(row) || row?.logStore !== "s3_segments" || !row.logRef) return final(row);
+    const [{ recoverSettledNativeRunLog }, { getRunLogStore }] = await Promise.all([
+      import("../native-runtime/native-run-log-recovery.js"), import("../run-log-store.js")]);
+    await recoverSettledNativeRunLog(db, getRunLogStore(), row.logRef)
+      .catch(err => logger.warn({ err, runId }, "stopped run log is not final yet; its saved message waits"));
+    return final(await read());
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

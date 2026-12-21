@@ -65,7 +65,7 @@ import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../n
 import { insertIssueComment } from "../issue-comment-writes.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
-import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
+import { heldPersonDecision, returnedPersonRetry, savedDecision, savedMessageMayStart, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
 import { isUnstartedTaskQuestionAnswer } from "../unstarted-task-question-answer.js";
 import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
 import { isAgentAwaitingSetup } from "../../modules/agent-lifecycle/index.js";
@@ -5255,11 +5255,20 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ));
             // The issue lock serializes cleanup callbacks and periodic workers.
             // An adopted, discarded, or edited receipt is no longer authority.
-            // A saved message whose stopped run's block was lifted for it: a block set since, by anyone,
-            // or any newer status decision, keeps it saved.
-            if (opts.savedStopRelease && (!pending || pending.id !== opts.queuedCommentRequestId || !lockedIssue ||
-                lockedIssue.status === "blocked" || lockedIssue.statusVersion !== opts.savedStopRelease.statusVersion))
-              return { kind: "deferred" as const };
+            // A saved message whose stopped run's block was lifted for it: a block, cancel, finish or backlog
+            // set since, or any newer status decision, keeps it saved. Its run carries this saved decision,
+            // so dispatch checks it again, as for the other saved decisions.
+            if (opts.savedStopRelease) {
+              if (!pending || pending.id !== opts.queuedCommentRequestId || !lockedIssue || pending.runId ||
+                  !savedMessageMayStart(lockedIssue.status) || lockedIssue.statusVersion !== opts.savedStopRelease.statusVersion)
+                return { kind: "deferred" as const };
+              savedPerson = { wakeId: pending.id, sourceRunId: opts.savedStopRelease.sourceRunId, kind: "comment",
+                wait: parseObject(pending.payload?.executionWait), originalReason: pending.reason,
+                status: lockedIssue.status, statusVersion: lockedIssue.statusVersion,
+                lastStatusDecisionId: lockedIssue.lastStatusDecisionId };
+              if (!await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))
+                return { kind: "deferred" as const };
+            }
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);

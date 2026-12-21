@@ -7,17 +7,21 @@
 // Real PostgreSQL. Entries: the task's comment, Retry and card routes; the durable save of a stopped native
 // writer; the system adoption of that save; the recovery worker's completion callback; the deferred-request passes.
 import { randomUUID } from "node:crypto";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { and, asc, eq, ne, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
-  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, heartbeatRuns, issueComments,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments,
   issueRecoveryActions, issues, nativeRunFinalizations, workspaceOperations } from "@paperclipai/db";
 import { remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { errorHandler } from "../middleware/index.js";
+import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { persistActivity } from "../services/activity-log.js";
@@ -27,6 +31,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { issueService } from "../services/issues.js";
 import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { preserveCancelledNativeWorkspaces } from "../services/native-runtime/native-failed-workspace-recovery.js";
+import { getRunLogStore } from "../services/run-log-store.js";
 import { adoptSystemRecovery, updateSystemRecovery } from "../services/system-recovery.js";
 import { readSystemRecovery, reserveSystemRecoveryAttempt } from "../services/system-recovery-state.js";
 
@@ -38,7 +43,11 @@ const PERSON = "post-stop-person", OTHER = "post-stop-other-person";
 describe("a person's message after a startup Stop starts a run once the task's remote workspace is saved (fork)", () => {
   let db: ReturnType<typeof createDb>;
   let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | undefined;
+  let runLogs: string | undefined;
   beforeAll(async () => {
+    // Run logs of this suite go to a temporary directory (the local log store reads it once, on first use).
+    runLogs = await mkdtemp(path.join(tmpdir(), "post-stop-run-logs-"));
+    process.env.RUN_LOG_BASE_PATH = runLogs;
     database = await startEmbeddedPostgresTestDatabase("post-stop-comment-");
     db = createDb(database.connectionString);
     // Runs are created and stay queued: there is no Runner here. A queued run is the start this suite checks.
@@ -55,6 +64,7 @@ describe("a person's message after a startup Stop starts a run once the task's r
     resetProcessRunAdmissionForTests();
     await db?.$client.end({ timeout: 5 });
     await database?.cleanup();
+    if (runLogs) await rm(runLogs, { recursive: true, force: true });
   });
 
   function app(userId: string) {
@@ -259,9 +269,10 @@ describe("a person's message after a startup Stop starts a run once the task's r
     await expectRecordsKept(f, { [commentId]: "Only April, please." });
     const started = await commentRuns(f, commentId);
     expect(started.map(run => run.status)).toEqual(["queued"]);
-    // The saved request itself starts it: no second copy of the message.
-    expect(started[0]!.contextSnapshot?.queuedCommentSourceWakeIds).toEqual([wakeId]);
-    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "coalesced", runId: started[0]!.id });
+    // The saved request itself starts it, bound to the saved decision that dispatch checks again: no second copy.
+    expect(started[0]!).toMatchObject({ wakeupRequestId: wakeId, contextSnapshot: { savedPersonDecision: { wakeId,
+      kind: "comment", sourceRunId: f.runId, status: "todo" } } });
+    expect(await wakesOf(f)).toEqual([expect.objectContaining({ id: wakeId, status: "queued", runId: started[0]!.id })]);
     // The block the hold owned is lifted for this message, and the lift is recorded.
     expect(await taskOf(f)).toMatchObject({ status: "todo" });
     const [lift] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
@@ -334,6 +345,91 @@ describe("a person's message after a startup Stop starts a run once the task's r
       eq(activityLog.entityId, f.issueId), sql`${activityLog.details}->>'reason' = 'saved_message_after_workspace_save'`));
     expect(lift).toMatchObject({ details: { status: "todo", previousStatus: "blocked", requestId: wakeId } });
     expect(await taskOf(f)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
+  for (const status of ["cancelled", "done", "backlog"] as const) {
+    it(`a person's change to ${status} after the message keeps the message saved once the save is verified`, async () => {
+      const f = await stoppedPiStartup();
+      const { commentId, wakeId } = await savedWhileRepairing(f);
+      // The person's newer decision, through the task API, after the message and before the save completes.
+      await app(PERSON).patch(`/api/issues/${f.issueId}`).send({ status }).expect(200);
+
+      await completeSave(f);
+      await passes(f);
+
+      expect(await commentRuns(f, commentId)).toEqual([]);
+      expect(await laterRuns(f)).toEqual([]);
+      expect(await taskOf(f)).toMatchObject({ status });
+      expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+        payload: { executionWait: { recoveryActionId: f.holdId } } });
+      await expectRecordsKept(f, { [commentId]: "Only April, please." });
+    });
+  }
+
+  it("a person's block after the run is queued makes dispatch drop the run, and nothing starts", async () => {
+    const f = await stoppedPiStartup();
+    const { commentId } = await savedWhileRepairing(f);
+    await completeSave(f);
+    await passes(f);
+    const [queued] = await commentRuns(f, commentId);
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+
+    // A person blocks the task after the run is queued and before it is dispatched.
+    await app(PERSON).patch(`/api/issues/${f.issueId}`).send({ status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Check the saved files first." } }).expect(200);
+    // The dispatch's own check of a queued run, as the dispatcher runs it before the run starts.
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId, runId: queued!.id,
+      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, queued!.id)))[0])
+      .toMatchObject({ status: "cancelled", startedAt: null });
+    // Then the person cancels the task: still nothing starts.
+    await app(PERSON).patch(`/api/issues/${f.issueId}`).send({ status: "cancelled" }).expect(200);
+    await passes(f);
+    expect((await laterRuns(f)).filter(run => run.status !== "cancelled" || run.startedAt)).toEqual([]);
+    expect(await taskOf(f)).toMatchObject({ status: "cancelled" });
+    await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
+  it("the stopped run's record, events and log stay readable and unchanged, and its successor waits for the log to be final", async () => {
+    const f = await stoppedPiStartup();
+    // The stopped run's own trace as its executor wrote it: two events and a log whose byte count is not recorded yet.
+    const at = f.run.finishedAt!;
+    await db.insert(heartbeatRunEvents).values([1, 2].map(seq => ({ companyId: f.companyId, runId: f.runId, agentId: f.agentId,
+      seq, eventType: "lifecycle", stream: "system", level: "info", createdAt: at,
+      message: seq === 1 ? "run started" : "run cancelled before the first provider turn" })));
+    const store = getRunLogStore();
+    const handle = await store.begin({ companyId: f.companyId, agentId: f.agentId, runId: f.runId, newRun: true });
+    await store.append(handle, { stream: "system", chunk: "[paperclip] Stop received before the first turn.\n", ts: at.toISOString() });
+    const summary = await store.finalize(handle);
+    await db.update(heartbeatRuns).set({ logStore: handle.store, logRef: handle.logRef }).where(eq(heartbeatRuns.id, f.runId));
+    const trace = async () => ({
+      run: (await app(PERSON).get(`/api/heartbeat-runs/${f.runId}`).expect(200)).body as Record<string, unknown>,
+      events: (await app(PERSON).get(`/api/heartbeat-runs/${f.runId}/events`).expect(200)).body as unknown,
+      log: (await app(PERSON).get(`/api/heartbeat-runs/${f.runId}/log`).expect(200)).body as { content?: string },
+    });
+    const before = await trace();
+    expect(before.log.content).toContain("Stop received before the first turn.");
+
+    const { commentId } = await savedWhileRepairing(f);
+    await completeSave(f);
+    await passes(f);
+    // The log is not final yet: no successor, and the message stays saved.
+    expect(await commentRuns(f, commentId)).toEqual([]);
+
+    // Run completion records the log's byte count and digest; the next callback admits the message.
+    await db.update(heartbeatRuns).set({ logBytes: summary.bytes, logSha256: summary.sha256 ?? null })
+      .where(eq(heartbeatRuns.id, f.runId));
+    await callback(f);
+    await passes(f);
+    expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
+
+    // The successor is queued; the stopped run's record, events and log read back as they were.
+    const after = await trace();
+    expect(after.events).toEqual(before.events);
+    expect(after.log).toEqual(before.log);
+    for (const key of ["id", "status", "errorCode", "startedAt", "finishedAt", "logStore", "logRef"])
+      expect(after.run[key]).toEqual(before.run[key]);
     await expectRecordsKept(f, { [commentId]: "Only April, please." });
   });
 

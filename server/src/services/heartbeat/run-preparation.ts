@@ -806,9 +806,10 @@ export interface WakeupOptions {
   queuedCommentInterruptId?: string;
   /** Internal delivery of an existing undelivered user comment. */
   queuedCommentRequestId?: string;
-  /** Internal: a stopped run's own block was lifted for this saved message, or the task was not blocked.
-   * Admission takes the request only while the locked task is not blocked and keeps this status version. */
-  savedStopRelease?: { statusVersion: number };
+  /** Internal: a stopped run's own block was lifted for this saved message, or the task was in a status where it
+   * may start. Admission takes the request only while the locked task may still start it and keeps this status
+   * version, and binds the run to that decision for dispatch. */
+  savedStopRelease?: { statusVersion: number; sourceRunId: string };
   /** Internal delivery of the authenticated task-level Retry receipt. */
   taskRetryRequestId?: string;
   /** Set only by the approvals route: the board decided an approval this agent requested. The
