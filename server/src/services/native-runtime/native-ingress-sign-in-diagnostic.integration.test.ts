@@ -27,14 +27,17 @@ import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from
 
 process.env.PAPERCLIP_SECRETS_MASTER_KEY ??= randomBytes(32).toString("base64");
 
-// The stand-in backend below is kept only as the caught RED for persistence of
-// the allowlisted sign-in diagnostic across same-run retries (it fails on the
-// pre-fix tree). The production sign-in path is exercised black-box over a real
-// WebSocket in server/src/realtime/runner-prp-auth-progress.integration.test.ts
-// and the production provider credential path in
+// Caught RED only: the stand-in backend at the provider boundary exists for this
+// one reproduction of the persistence bug across same-run retries. On the
+// pre-fix tree the first failure history entry has no runnerIngressSignIn
+// because the retry path clears failureDetail, and this test fails there. This
+// case proves only that persistence fix; it is not evidence for the sign-in
+// progress path itself. That path is exercised black-box over a real WebSocket
+// in server/src/realtime/runner-prp-auth-progress.integration.test.ts and the
+// production provider credential path in
 // server/src/__tests__/resumed-warm-ingress-current-run-identity.fork.integration.test.ts;
 // booting the Rust runnerd binary here would add a heavy build without changing
-// what this persistence test proves.
+// what this persistence reproduction proves.
 
 interface HistoryEntry {
   disposition?: string;
