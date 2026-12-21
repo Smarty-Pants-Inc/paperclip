@@ -34,6 +34,7 @@ import { sandboxProviderFailureLabel } from "../remote-workspace-transport.js";
 import { providerFailureFromError, providerStartupFailedStage, type PrpTerminalState } from "../../vendor/paperclip-runner/index.js";
 import { isProviderQuotaActionRequired } from "../provider-quota-reset.js";
 import { readProviderFailure, type ProviderFailure } from "@paperclipai/shared";
+import type { RunnerIngressSignInProgress } from "../../realtime/runner-prp-outbound.js";
 import { nativeCancellationHasUnsettledOwner, nativeCancellationOwnerCondition, notifyNativeCancellation, waitForNativeCancellation } from "./native-cancellation-delivery.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { bindRunAttemptOwner, captureRunAttemptScope, runAttemptOwner, RunAttemptOwnerLostError } from "../run-attempt-owner.js";
@@ -12798,6 +12799,30 @@ function runnerIngressConnectionFailure(error: unknown, depth = 0): boolean {
   return runnerIngressConnectionFailure(value.cause, depth + 1);
 }
 
+function readRunnerIngressSignInProgress(error: unknown, depth = 0): RunnerIngressSignInProgress | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as { signInProgress?: unknown; cause?: unknown };
+  const candidate = value.signInProgress;
+  if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+    const raw = candidate as Record<string, unknown>;
+    const stage = raw.stage;
+    const outcome = raw.outcome;
+    const validStage = stage === null || stage === "endpoint_dialed" || stage === "auth_hello_received"
+      || stage === "challenge_sent" || stage === "auth_response_received" || stage === "welcome_sent";
+    const validOutcome = outcome === "deadline" || outcome === "rejected" || outcome === "unavailable" || outcome === "closed";
+    if (validStage && validOutcome) {
+      return {
+        stage: stage as RunnerIngressSignInProgress["stage"],
+        outcome,
+        ...(typeof raw.httpStatus === "number" && Number.isInteger(raw.httpStatus) ? { httpStatus: raw.httpStatus } : {}),
+        ...(typeof raw.closeCode === "number" && Number.isInteger(raw.closeCode) ? { closeCode: raw.closeCode } : {}),
+        ...(typeof raw.attempts === "number" && Number.isInteger(raw.attempts) && raw.attempts >= 0 ? { attempts: raw.attempts } : {}),
+      };
+    }
+  }
+  return readRunnerIngressSignInProgress(value.cause, depth + 1);
+}
+
 const NATIVE_PROVIDER_PROCESS_CRASHED_ACTION =
   "The provider did not start on the saved conversation (it crashed, ended early or gave no answer in time), so no provider work began. Paperclip kept the conversation and did not replace it, and stopped the sandbox with its files kept, because the sandbox's machine can be the cause. Retry resumes the sandbox and the conversation; if it keeps failing to start in the same sandbox, a later run continues in a fresh provider conversation.";
 
@@ -18905,6 +18930,7 @@ async function executePaperclipNativeSessionAttempt(
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
       const pluginTaskError = readPluginTaskError(error);
+      const runnerIngressSignIn = readRunnerIngressSignInProgress(error);
       // Set inside the transaction only when the write below genuinely
       // transitions the run into "failed". Read after the transaction
       // commits, so a rolled-back write never reports a false failure.
@@ -19020,10 +19046,11 @@ async function executePaperclipNativeSessionAttempt(
               costAccountingPending: true,
             } : {}),
             error: message,
-            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError')
+            resultJson: sql`(coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) - 'remoteRunnerRecovery' - 'pluginTaskError' - 'runnerIngressSignIn')
               || ${JSON.stringify({
                 ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
                 ...(pluginTaskError ? { pluginTaskError } : {}),
+                ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
@@ -19102,6 +19129,7 @@ async function executePaperclipNativeSessionAttempt(
               ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
               ...(pluginTaskError ? { pluginTaskError } : {}),
               ...(error instanceof NativeRunnerIngressAcquisitionError ? { runnerIngressFailure: error.failure } : {}),
+              ...(runnerIngressSignIn ? { runnerIngressSignIn } : {}),
               originalFailureCode:
                 error instanceof NativeProviderTerminalFailure
                   ? error.providerCode

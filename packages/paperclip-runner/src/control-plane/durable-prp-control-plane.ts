@@ -3122,10 +3122,22 @@ export interface PrpWireConnection {
   onClose(listener: (reason: TransportCloseReason) => void): void;
 }
 
+export type PrpAuthStage =
+  | "auth_hello_received"
+  | "challenge_sent"
+  | "auth_response_received"
+  | "welcome_sent";
+
+/** Read-only authentication progress for an attached PRP peer; names only. */
+export interface PrpAuthProgress {
+  readonly stage: PrpAuthStage | null;
+}
+
 /** Read-only authentication state for an attached PRP peer. */
 export interface PrpWireAttachment {
   isAuthenticated(): boolean;
   whenAuthenticated?: Promise<void>;
+  authProgress?(): PrpAuthProgress;
 }
 
 /** Read surface retained for live transports that project durable PRP state. */
@@ -3294,6 +3306,7 @@ class RawWebSocketWireConnection implements PrpWireConnection {
 class AuthorityConnection {
   pendingChallenge: PendingChallenge | null = null;
   secureChannel: SecureChannel | null = null;
+  authStage: PrpAuthStage | null = null;
   lease: ConnectionLeaseRecord | null = null;
   connectionId: string | null = null;
   terminalLifecycleCommandId: string | null = null;
@@ -5142,6 +5155,7 @@ export class DurablePrpControlPlane {
     return {
       isAuthenticated: () => connection.secureChannel !== null,
       whenAuthenticated: connection.whenAuthenticated,
+      authProgress: () => ({ stage: connection.authStage }),
     };
   }
 
@@ -5297,10 +5311,12 @@ export class DurablePrpControlPlane {
     if (!this.#admitEnvelopeVersion(connection, envelope)) return;
     const kind = envelope.kind;
     if (connection.secureChannel === null && kind === "auth_hello") {
+      connection.authStage = "auth_hello_received";
       this.#authHello(connection, envelope);
       return;
     }
     if (connection.secureChannel === null && kind === "auth_response") {
+      connection.authStage = "auth_response_received";
       await this.#authResponse(connection, envelope);
       return;
     }
@@ -5755,6 +5771,7 @@ export class DurablePrpControlPlane {
       kind: "auth_challenge",
       payload: { ...challengePayload, serverProof },
     });
+    connection.authStage = "challenge_sent";
   }
 
   async #authResponse(
@@ -6047,6 +6064,7 @@ export class DurablePrpControlPlane {
             : {}),
       },
     });
+    connection.authStage = "welcome_sent";
   }
 
   #wireCommand(

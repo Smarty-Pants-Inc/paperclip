@@ -266,4 +266,63 @@ describeEmbeddedPostgres("runner ingress credential identity on a reused warm le
     expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
     expect(params.runId).toBe(fixture.currentRunId);
   });
+
+  it("omits a predecessor run's renewal metadata from the provider ingress call", async () => {
+    const fixture = await seedFixture();
+    const lease = buildLease({
+      pluginId: fixture.pluginId,
+      driverKey: fixture.driverKey,
+      companyId: fixture.companyId,
+      environmentId: fixture.environment.id,
+      heartbeatRunId: fixture.currentRunId,
+      renewalRunId: fixture.previousRunId,
+    });
+    const worker = createIngressWorker(fixture.pluginId);
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+
+    await runtime.getRunnerIngressEndpoint({
+      environment: fixture.environment,
+      lease,
+      port: 43_127,
+      path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+    });
+
+    const [, , params] = worker.call.mock.calls[0] as [string, string, Record<string, unknown>];
+    const providerLease = params.lease as { metadata?: Record<string, unknown> };
+    expect(providerLease.metadata?.runLeaseRenewal).toBeUndefined();
+    expect(providerLease.metadata?.pluginId).toBe(fixture.pluginId);
+    expect(providerLease.metadata?.remoteCwd).toBe("/workspace");
+  });
+
+  it("keeps a fresh lease's provider metadata and credential unchanged", async () => {
+    const fixture = await seedFixture();
+    const lease = buildLease({
+      pluginId: fixture.pluginId,
+      driverKey: fixture.driverKey,
+      companyId: fixture.companyId,
+      environmentId: fixture.environment.id,
+      heartbeatRunId: fixture.currentRunId,
+      renewalRunId: fixture.currentRunId,
+    });
+    const metadata = lease.metadata as Record<string, unknown>;
+    delete metadata.runLeaseRenewal;
+    metadata.sandboxLeaseAcquisition = { outcome: "created", providerLeaseId: lease.providerLeaseId };
+    const originalMetadata = structuredClone(metadata);
+    const worker = createIngressWorker(fixture.pluginId);
+    const runtime = environmentRuntimeService(db, { pluginWorkerManager: worker });
+
+    const endpoint = await runtime.getRunnerIngressEndpoint({
+      environment: fixture.environment,
+      lease,
+      port: 43_127,
+      path: `/api/runner/v1/connect/${fixture.currentRunId}`,
+    });
+
+    const [, , params] = worker.call.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(params.runId).toBe(fixture.currentRunId);
+    expect(endpoint.generation).toBe(`gen:${fixture.currentRunId}`);
+    expect(endpoint.secretHeaders[0]?.value).toBe(`token:${fixture.currentRunId}`);
+    expect((params.lease as { metadata?: Record<string, unknown> }).metadata).toEqual(originalMetadata);
+    expect(metadata).toEqual(originalMetadata);
+  });
 });
