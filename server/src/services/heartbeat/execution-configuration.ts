@@ -199,7 +199,7 @@ async function prepareHeartbeatExecutionConfigurationInner(
       issue: input.task.issueLaunchConfiguration ?? null,
       liveRoutine: routineEnvContext.liveRoutineId ? { id: routineEnvContext.liveRoutineId, env: routineEnvContext.env } : null },
   }) : null;
-  // Selection already read the environment this start pins: driver, config and
+  // Fork: selection already read the environment this start pins: driver, config and
   // env vars all remain that snapshot. A settings edit that commits after this
   // read applies to later starts; do not substitute its values into this one.
   if (configurationRows?.project && taskProjectContext) taskProjectContext.env = configurationRows.project.env;

@@ -883,6 +883,7 @@ async function prepareHeartbeatWorkspaceLocked(
   ) => ({
     companyId: agent.companyId,
     selectedEnvironmentId: selectedEnvironmentId ?? localEnvironment.id,
+    // Fork: pass the selected environment snapshot so lease acquisition does not re-read the row.
     ...(selectedEnvironmentForConfig && selectedEnvironmentForConfig.id === (selectedEnvironmentId ?? localEnvironment.id)
       ? { environmentSnapshot: selectedEnvironmentForConfig } : {}),
     localEnvironmentId: localEnvironment.id,

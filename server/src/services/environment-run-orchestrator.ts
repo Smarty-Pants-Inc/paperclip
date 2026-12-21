@@ -318,6 +318,7 @@ export function environmentRunOrchestrator(
   }): Promise<Environment> {
     const environmentId = input.selectedEnvironmentId || input.localEnvironmentId;
 
+    // Fork: a run start keeps the environment snapshot it selected; a later settings edit applies to later starts.
     if (input.environmentSnapshot && input.environmentSnapshot.id === environmentId) {
       const environment = input.environmentSnapshot;
       if (environment.status !== "active") {
