@@ -149,6 +149,10 @@ const MAX_BUFFERED_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 const WARM_ATTACHMENT_TAIL_DRAIN_LIMIT: usize = 256;
 const WARM_ATTACHMENT_QUIET_WINDOW: Duration = Duration::from_millis(10);
 const WARM_ATTACHMENT_DRAIN_DEADLINE: Duration = Duration::from_millis(100);
+// Fork: thread/resume reads a warm thread's kept history, which can take longer than the
+// normal 30 s provider request deadline; give it its own longer default answer deadline.
+const DEFAULT_PROVIDER_REQUEST_DEADLINE: Duration = Duration::from_secs(30);
+const THREAD_RESUME_RESPONSE_DEADLINE: Duration = Duration::from_secs(90);
 const OPENCODE_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_OBSERVABILITY_OPENCODE",
     "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
@@ -1562,8 +1566,15 @@ impl CodexProvider {
                 "thread/start"
             };
             stage = ProviderStartupStage::ThreadOpen;
+            // A warm resume reads the kept conversation and can exceed Pi's checked
+            // startup bound; thread/resume carries its own longer answer deadline.
+            let thread_open_deadline = if method == "thread/resume" {
+                None
+            } else {
+                startup_deadline
+            };
             let opened = provider
-                .request_classified_until(method, params, startup_deadline)
+                .request_classified_until(method, params, thread_open_deadline)
                 .map_err(ProviderRequestError::into_inner)?;
             provider.thread_id = opened
                 .pointer("/thread/id")
@@ -4256,10 +4267,22 @@ impl CodexProvider {
         self.last_request_got_no_reply = false;
         self.send_frame(&json!({"id": request_id, "method": method, "params": params}))
             .map_err(ProviderRequestError::Ambiguous)?;
+        // Fork: a warm thread/resume has its own 90 s answer deadline, still bounded by
+        // a sooner outer startup deadline passed by the caller. Other methods keep their
+        // existing deadline behavior unchanged.
+        let resume_deadline = (method == "thread/resume")
+            .then(|| std::time::Instant::now() + THREAD_RESUME_RESPONSE_DEADLINE);
         loop {
-            let remaining = deadline.map_or(Duration::from_secs(30), |deadline| {
-                deadline.saturating_duration_since(std::time::Instant::now())
-            });
+            let remaining = if let Some(resume_deadline) = resume_deadline {
+                let effective = deadline.map_or(resume_deadline, |deadline| {
+                    deadline.min(resume_deadline)
+                });
+                effective.saturating_duration_since(std::time::Instant::now())
+            } else {
+                deadline.map_or(DEFAULT_PROVIDER_REQUEST_DEADLINE, |deadline| {
+                    deadline.saturating_duration_since(std::time::Instant::now())
+                })
+            };
             if remaining.is_zero() {
                 self.last_request_got_no_reply = true;
                 return Err(ProviderRequestError::Ambiguous(LocalRunnerError::invalid(
@@ -5510,7 +5533,6 @@ mod tests {
         let _ = provider.shutdown();
         let _ = fs::remove_dir_all(directory);
     }
-
 
     #[test]
     fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
