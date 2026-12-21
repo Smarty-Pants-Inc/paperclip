@@ -75,22 +75,41 @@ child.on("exit", (code) => process.exit(code ?? 0));
   return command;
 }
 
-/** A signed-in person's own cookies. */
+/** A signed-in person's own cookies. Each call names a fixed label; a failure reports only that label and the HTTP
+ * status, never the path (which can hold an invite token), a cookie or the answer's body. */
 function client(base: string, name: string) {
   const cookies = new Map<string, string>();
-  return async function req<T = any>(method: string, url: string, body?: unknown): Promise<T> {
-    const res = await fetch(`${base}${url}`, { method, headers: { "content-type": "application/json", origin: base,
-      cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; ") },
-    body: body === undefined ? undefined : JSON.stringify(body) });
+  return async function req<T = any>(label: string, method: string, url: string, body?: unknown): Promise<T> {
+    let res: Response;
+    try {
+      res = await fetch(`${base}${url}`, { method, headers: { "content-type": "application/json", origin: base,
+        cookie: [...cookies].map(([key, value]) => `${key}=${value}`).join("; ") },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    } catch {
+      throw new Error(`${name} ${label} -> no answer`);
+    }
     for (const cookie of res.headers.getSetCookie()) {
       const [setting] = cookie.split(";");
       const index = setting!.indexOf("=");
       cookies.set(setting!.slice(0, index), setting!.slice(index + 1));
     }
-    const text = await res.text();
-    if (!res.ok) throw new Error(`${name} ${method} ${url} -> ${res.status} ${text.slice(0, 300)}`);
-    return (text ? JSON.parse(text) : null) as T;
+    const text = await res.text().catch(() => null);
+    if (!res.ok || text === null) throw new Error(`${name} ${label} -> ${res.status}`);
+    try {
+      return (text ? JSON.parse(text) : null) as T;
+    } catch {
+      throw new Error(`${name} ${label} -> ${res.status}, an answer that is not JSON`);
+    }
   };
+}
+
+/** The token at the end of an invite link; a link that cannot be read is reported without its text. */
+function inviteToken(link: string | undefined, base: string): string {
+  try {
+    return new URL(link!, base).pathname.split("/").at(-1)!;
+  } catch {
+    throw new Error("the invite link cannot be read");
+  }
 }
 
 /** One server, with its own home, database and provider; Avery's company, Blake as a member, and two agents. */
@@ -143,20 +162,29 @@ async function startServer() {
     db = createDb(`postgres://paperclip:paperclip@127.0.0.1:${readFileSync(pid!, "utf8").split("\n")[3]!.trim()}/paperclip`);
 
     const avery = client(base, "avery"), blake = client(base, "blake");
-    await avery("POST", "/api/auth/sign-up/email", { name: "Avery Example", email: "avery@example.test", password: "avery-made-up-password" });
-    await blake("POST", "/api/auth/sign-up/email", { name: "Blake Example", email: "blake@example.test", password: "blake-made-up-password" });
-    const bootstrap = execFileSync("pnpm", ["--filter", "@paperclipai/db", "exec", "tsx", "scripts/create-auth-bootstrap-invite.ts", "--config", config,
-      "--base-url", base], { cwd: repoRoot, encoding: "utf8" });
-    const bootstrapUrl = bootstrap.split(/\s+/).find(part => part.startsWith("http"))!;
-    await avery("POST", `/api/invites/${new URL(bootstrapUrl).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
-    const companyId = (await avery("POST", "/api/companies", { name: "Made-up company" })).id as string;
-    const invite = await avery("POST", `/api/companies/${companyId}/invites`, { allowedJoinTypes: "human", humanRole: "operator" });
-    await blake("POST", `/api/invites/${new URL(invite.inviteUrl, base).pathname.split("/").at(-1)}/accept`, { requestType: "human" });
+    await avery("sign up", "POST", "/api/auth/sign-up/email", { name: "Avery Example", email: "avery@example.test",
+      password: "avery-made-up-password" });
+    await blake("sign up", "POST", "/api/auth/sign-up/email", { name: "Blake Example", email: "blake@example.test",
+      password: "blake-made-up-password" });
+    // The script prints the bootstrap invite link: keep its output (and its error output) out of any failure message.
+    let bootstrap: string;
+    try {
+      bootstrap = execFileSync("pnpm", ["--filter", "@paperclipai/db", "exec", "tsx", "scripts/create-auth-bootstrap-invite.ts", "--config",
+        config, "--base-url", base], { cwd: repoRoot, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (error) {
+      throw new Error(`the bootstrap invite script failed, exit status ${(error as { status?: number | null }).status ?? "none"}`);
+    }
+    const bootstrapUrl = bootstrap.split(/\s+/).find(part => part.startsWith("http"));
+    await avery("accept bootstrap invite", "POST", `/api/invites/${inviteToken(bootstrapUrl, base)}/accept`, { requestType: "human" });
+    const companyId = (await avery("create company", "POST", "/api/companies", { name: "Made-up company" })).id as string;
+    const invite = await avery("create invite", "POST", `/api/companies/${companyId}/invites`, { allowedJoinTypes: "human",
+      humanRole: "operator" });
+    await blake("accept invite", "POST", `/api/invites/${inviteToken(invite.inviteUrl, base)}/accept`, { requestType: "human" });
     const agent = async (name: string, lifecycleMode: "warm" | "per_turn") => {
-      const id = (await avery("POST", `/api/companies/${companyId}/agents`, { name, role: "engineer", adapterType: "paperclip_runner",
-        adapterConfig: { provider: "codex", model: "test-model", lifecycleMode } })).id as string;
+      const id = (await avery("create agent", "POST", `/api/companies/${companyId}/agents`, { name, role: "engineer",
+        adapterType: "paperclip_runner", adapterConfig: { provider: "codex", model: "test-model", lifecycleMode } })).id as string;
       // Agent setup runs its own provider turn first.
-      await until("agent setup", async () => { const row = await avery("GET", `/api/agents/${id}`);
+      await until("agent setup", async () => { const row = await avery("read agent", "GET", `/api/agents/${id}`);
         return row.status !== "paused" && row.status !== "pending_approval"; });
       return id;
     };
@@ -176,9 +204,10 @@ type Case = "own_before_claim" | "after_turn_started" | "other_person_before_cla
  * started); then, once the stopped run's hold has settled, the next comment (Avery's, or Blake's) and its run. */
 async function stopThenComment(server: Server, kind: Case) {
   const { avery, blake, db, companyId, agents, providerDir, providerLog } = server;
-  const runsOf = async (taskId: string) => (await avery<Array<{ runId: string; status: string }>>("GET", `/api/issues/${taskId}/runs`));
-  const run = (id: string) => avery("GET", `/api/heartbeat-runs/${id}`);
-  const finished = (taskId: string, runId: string) => until(`run ${runId} to finish`, async () => {
+  const runsOf = async (taskId: string) => (await avery<Array<{ runId: string; status: string }>>("list task runs", "GET",
+    `/api/issues/${taskId}/runs`));
+  const run = (id: string) => avery("read run", "GET", `/api/heartbeat-runs/${id}`);
+  const finished = (taskId: string, runId: string) => until("a run to finish", async () => {
     const row = (await runsOf(taskId)).find(r => r.runId === runId);
     return row && terminal.includes(row.status) && !(await runsOf(taskId)).some(r => ["queued", "running"].includes(r.status)) ? run(runId) : null;
   });
@@ -187,24 +216,24 @@ async function stopThenComment(server: Server, kind: Case) {
   const coordinator = async (runId: string) => (await db.select({ attempt: nativeRunFinalizations.attempt, boot: nativeRunFinalizations.controllerBootId })
     .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId)))[0] ?? null;
   const newSessionLines = async (taskId: string) => (await avery<Array<{ presentation?: { kind?: string } | null; body: string }>>(
-    "GET", `/api/issues/${taskId}/comments`)).filter(c => c.presentation?.kind === "system_notice" && c.body.startsWith("New session")).length;
+    "list comments", "GET", `/api/issues/${taskId}/comments`)).filter(c => c.presentation?.kind === "system_notice" && c.body.startsWith("New session")).length;
 
   const agentId = kind === "after_turn_started" ? agents.perTurn : agents.warm;
-  const taskId = (await avery("POST", `/api/companies/${companyId}/issues`, { title: "Check the March report",
+  const taskId = (await avery("create task", "POST", `/api/companies/${companyId}/issues`, { title: "Check the March report",
     description: "Read the made-up March report.", assigneeAgentId: agentId, status: "todo" })).id as string;
   const first = await finished(taskId, (await until("the first run", async () => (await runsOf(taskId))[0])).runId);
   const known = new Set((await runsOf(taskId)).map(r => r.runId));
   if (kind === "after_turn_started") writeFileSync(path.join(providerDir, "HOLD"), "");
-  await avery("POST", `/api/issues/${taskId}/comments`, { body: "Check April too." });
+  await avery("post comment", "POST", `/api/issues/${taskId}/comments`, { body: "Check April too." });
   const second = await nextRun(taskId, known);
   let atStop: { attempt: number; boot: boolean };
   if (kind === "after_turn_started") {
     await until("the run's turn to start and be held", async () => providerLog().includes("holds its turn")
-      && (await avery<Array<{ eventType: string }>>("GET", `/api/heartbeat-runs/${second.runId}/events?limit=1000`))
+      && (await avery<Array<{ eventType: string }>>("read run events", "GET", `/api/heartbeat-runs/${second.runId}/events?limit=1000`))
         .some(event => event.eventType === "turn.started"));
     const row = await coordinator(second.runId);
     atStop = { attempt: row?.attempt ?? 0, boot: Boolean(row?.boot) };
-    await avery("POST", `/api/heartbeat-runs/${second.runId}/cancel`, {});
+    await avery("press Stop", "POST", `/api/heartbeat-runs/${second.runId}/cancel`, {});
   } else {
     // Hold the run's coordinator row from the moment it exists: the executor's claim waits on it until the Stop is recorded.
     await until("the run's coordinator row", () => coordinator(second.runId), 60_000, 5);
@@ -212,7 +241,7 @@ async function stopThenComment(server: Server, kind: Case) {
     atStop = await db.transaction(async tx => {
       const [locked] = await tx.select({ attempt: nativeRunFinalizations.attempt, boot: nativeRunFinalizations.controllerBootId })
         .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, second.runId)).for("update");
-      answer = avery("POST", `/api/heartbeat-runs/${second.runId}/cancel`, {});
+      answer = avery("press Stop", "POST", `/api/heartbeat-runs/${second.runId}/cancel`, {});
       await until("the Stop recorded on the starting run", async () =>
         (await db.select({ result: heartbeatRuns.resultJson }).from(heartbeatRuns).where(eq(heartbeatRuns.id, second.runId)))[0]?.result
           ?.startupCancellation != null, 30_000, 20);
@@ -221,13 +250,14 @@ async function stopThenComment(server: Server, kind: Case) {
     await answer;
   }
   const stopped = await finished(taskId, second.runId);
-  const events = await avery<Array<{ eventType: string }>>("GET", `/api/heartbeat-runs/${second.runId}/events?limit=1000`);
+  const events = await avery<Array<{ eventType: string }>>("read run events", "GET", `/api/heartbeat-runs/${second.runId}/events?limit=1000`);
   const result = stopped.resultJson ?? {};
   await until("the stopped run's hold to settle", async () =>
-    (await avery<{ active: unknown }>("GET", `/api/issues/${taskId}/recovery-actions`)).active === null, 120_000);
+    (await avery<{ active: unknown }>("read recovery actions", "GET", `/api/issues/${taskId}/recovery-actions`)).active === null, 120_000);
   const afterStop = new Set((await runsOf(taskId)).map(r => r.runId));
   const logBefore = providerLog().length;
-  await (kind === "other_person_before_claim" ? blake : avery)("POST", `/api/issues/${taskId}/comments`, { body: "Only April, please." });
+  await (kind === "other_person_before_claim" ? blake : avery)("post comment", "POST", `/api/issues/${taskId}/comments`,
+    { body: "Only April, please." });
   const third = await finished(taskId, (await nextRun(taskId, afterStop)).runId);
   return {
     kind,
