@@ -9,16 +9,32 @@ type Entry = {
   cursor: InboundWakeNoticeCursor | null; contended: boolean;
 };
 const batchSize = 100;
+const discoveryPageSize = 200;
 
 /** Admission receipts own queued/not-started/removed notices. The channel
  * service retains authorization and publication policy; this owner schedules
  * only unfinished batches, contention, and failed reconciliation. */
 export function chatInboundWakeNoticeWork(service: Pick<ChatChannelService,
   "loadInboundWakeNoticeScopes" | "reconcileInboundWakeNotices">) {
-  async function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[]> {
-    return (await service.loadInboundWakeNoticeScopes(scope, signal)).map(row => ({
+  // Fork: retain the unscoped discovery keyset cursor per scope so each load()
+  // pass does one bounded page and returns { rows, complete: false } until the
+  // sweep has visited every candidate scope.
+  const discoveryCursors = new Map<string, InboundWakeNoticeCursor | null>();
+  const scopeKey = (scope?: InboundWakeNoticeScope) =>
+    scope ? `${scope.companyId}:${scope.issueId ?? ""}` : "*";
+  // Fork: a scope naming one task is always complete (one row), so callers that pass it get the plain list.
+  function load(scope: InboundWakeNoticeScope & { issueId: string }, signal?: AbortSignal): Promise<Entry[]>;
+  function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }>;
+  async function load(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<Entry[] | { rows: Entry[]; complete: false }> {
+    const key = scopeKey(scope);
+    const cursor = discoveryCursors.get(key) ?? null;
+    const page = await service.loadInboundWakeNoticeScopes(scope, signal, { cursor, limit: discoveryPageSize });
+    const rows = page.rows.map(row => ({
       ...row, id: `${row.companyId}:${row.issueId}`, dueAt: 0, cursor: null, contended: false,
     }));
+    if (page.complete) discoveryCursors.delete(key);
+    else if (page.nextCursor) discoveryCursors.set(key, page.nextCursor);
+    return page.complete ? rows : { rows, complete: false };
   }
   async function check(entry: Entry, signal?: AbortSignal): Promise<Entry | null> {
     const result = await service.reconcileInboundWakeNotices({
