@@ -28,6 +28,10 @@ export const workspaceRestoreFailureCodesSql = sql.join(
   sql`, `,
 );
 
+// Migration 0597 sets this table's autovacuum_analyze_scale_factor to 1.0 (a storage parameter, which the schema
+// cannot express): every event allocation updates a run row, and an automatic ANALYZE of this table costs seconds of
+// CPU because it evaluates each partial-index predicate and index expression on 30,000 sampled rows. See
+// docs/performance/heartbeat-runs-analyze-frequency.md.
 export const heartbeatRuns = pgTable(
   "heartbeat_runs",
   {
