@@ -2,8 +2,9 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notificatio
 import { currentControllerProcessStamp, type ControllerProcess } from "./controller-process-identity.js";
 import { workspaceAllocationFiles } from "./remote-workspace-allocation.js";
 import { firstPublication, joinInitialSave, reportInitialSaveFailure, startInitialSave } from "./remote-workspace-initial-save.js";
-import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, initialRecipe, inspectInitialRepositories, checkoutMismatch, provisionedCheckoutMismatch, newInitialRecipe,
-  pinnedInitialSource, recipeOwnsSource, sealInitialRecipe, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
+import { INITIAL_RECIPE, INITIAL_SOURCE_UNAVAILABLE, INITIAL_RESERVATION, RECIPE_RESTORE_POINT_SCHEMA, initialRecipe,
+  inspectInitialRepositories, checkoutMismatch, provisionedCheckoutMismatch, recipeRestorePointMismatch, isRecipeRestorePoint,
+  newInitialRecipe, pinnedInitialSource, recipeOwnsSource, sealInitialRecipe, type InitialRecipe } from "./remote-workspace-initial-recipe.js";
 import { systemNoticePresentation } from "./recovery/notice-format.js";
 import { readNativeWorkspaceMigration } from "./native-runtime/native-workspace-migration.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -596,10 +597,11 @@ export async function prepareRemoteWorkspace(input: {
     || input.lease.companyId !== input.workspace.companyId || input.lease.heartbeatRunId !== input.runId) throw new Error("remote_workspace_binding_mismatch");
   await input.assertOwned?.();
   const resumeSetup = awaitingRecoverySetup(input.workspace, initial);
-  const initialSetup = !initial.snapshotId || resumeSetup;
+  const recipeRestore = Boolean(initial.snapshotId && !resumeSetup && isRecipeRestorePoint(initialRecipe(input.workspace), initial.snapshotId));
+  const initialSetup = !initial.snapshotId || resumeSetup || recipeRestore;
   const commands = [initialSetup ? input.provisionCommand : null, input.runtimeProvisionCommand];
   const priorRecipe = initialSetup ? initialRecipe(input.workspace) : null;
-  const recovering = priorRecipe?.sealedAt && priorRecipe.epoch !== initial.epoch ? priorRecipe : null;
+  const recovering = priorRecipe?.sealedAt && (priorRecipe.epoch !== initial.epoch || recipeRestore) ? priorRecipe : null;
   const source = input.source ?? initial.source;
   let checkout = source;
   if (recovering) {
@@ -642,7 +644,7 @@ export async function prepareRemoteWorkspace(input: {
     retiredOperationIds = retiredResult.value;
   }
   if (!sameAllocation) {
-    if (initial.snapshotId) {
+    if (initial.snapshotId && !recipeRestore) {
       let step: RemoteWorkspaceRestoreStep = "snapshot_lookup";
       try {
         const retiredCheckPromise = migration === null && !initial.dirty
@@ -833,12 +835,13 @@ export async function prepareRemoteWorkspace(input: {
     if (current.dirty && current.location && (current.location.environmentId !== input.lease.environmentId
       || current.location.providerLeaseId !== input.lease.providerLeaseId || current.location.leaseId !== input.lease.id
       || current.location.remoteCwd !== remoteRoot)) throw new Error("remote_workspace_authority_changed");
-    const authority: RemoteWorkspaceAuthority = { ...current, dirty: true, location: { environmentId: input.lease.environmentId!,
-      leaseId: input.lease.id, providerLeaseId: input.lease.providerLeaseId!, remoteCwd: remoteRoot } };
+    const authority: RemoteWorkspaceAuthority = { ...current, ...(recipeRestore ? { snapshotId: null } : {}), dirty: true,
+      location: { environmentId: input.lease.environmentId!, leaseId: input.lease.id,
+        providerLeaseId: input.lease.providerLeaseId!, remoteCwd: remoteRoot } };
     // Files published here equal the saved version only when this preparation
     // started from a clean saved version and added nothing to it. Later writes
     // (provisioning, runner commands, saves) leave their own durable records.
-    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null
+    const unchangedBaseline: UnchangedBaseline | undefined = initial.snapshotId && !initial.dirty && migration === null && !recipeRestore
       && current.snapshotId === initial.snapshotId && recoveredFiles.length === 0
       && ((input.source ?? initial.source).repositories ?? []).every(repository => isSavedWorkspaceRepository(input.workspace, initial, repository))
       ? { schema: UNCHANGED_BASELINE_SCHEMA, epoch: authority.epoch, runId: input.runId, snapshotId: initial.snapshotId } : undefined;
@@ -852,9 +855,17 @@ export async function prepareRemoteWorkspace(input: {
       metadata: { ...lease.metadata, remoteCwd: remoteRoot, remoteWorkspaceId: workspace.id, ...extraLeaseMetadata },
       updatedAt: new Date(),
     }).where(eq(environmentLeases.id, lease.id)).returning();
-    const recipe = eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
-      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE]
+    const recipe = (eligible && checked && taskId && !current.location && !current.dirty && !current.snapshotId
+      && workspace.status === "active" && workspace.mode === "isolated_workspace" && !workspace.metadata?.[INITIAL_RECIPE])
+      || (recipeRestore && checked && taskId && workspace.status === "active" && workspace.mode === "isolated_workspace")
       ? newInitialRecipe(workspace, taskId, authority, checked, commands) : null;
+    if (recipeRestore && initial.snapshotId) {
+      await tx.update(executionWorkspaceSnapshots).set({ status: "superseded",
+        deleteAfter: new Date(Date.now() + 7 * 86400_000), updatedAt: new Date() }).where(and(
+        eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+        eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+        eq(executionWorkspaceSnapshots.id, initial.snapshotId), eq(executionWorkspaceSnapshots.status, "committed")));
+    }
     const [savedWorkspace] = await tx.update(executionWorkspaces).set({ cwd: remoteRoot, providerRef: remoteRoot,
       metadata: { ...workspace.metadata, remoteWorkspace: authority, [UNCHANGED_BASELINE_KEY]: unchangedBaseline,
         ...(recipe ? { [INITIAL_RECIPE]: recipe } : {}),
@@ -900,7 +911,7 @@ export async function prepareRemoteWorkspace(input: {
     // originals. Per-run setup must instead see every checkout, at journal index 1.
     if (resumeSetup && !additions.length) throw new Error("remote_workspace_provision_unverified");
     if (!resumeSetup) await provision(additions.length ? [input.provisionCommand] : commands);
-    if (!initial.snapshotId) {
+    if (!initial.snapshotId || recipeRestore) {
       const pending = initialRecipe(prepared.workspace);
       const reprovisioned = commands.some(command => command?.trim());
       const mismatch = pending && reprovisioned
@@ -1083,6 +1094,117 @@ export async function committedRemoteWorkspaceFinalSave(db: Db, input: { company
     savedAt: row.snapshot.updatedAt.toISOString() };
 }
 
+/**
+ * A fresh task whose whole workspace is still the sealed recipe needs no archive or upload:
+ * the recipe is the restore point. Any extra file or moved/clean checkout falls back to the full save.
+ */
+async function publishRecipeRestorePoint(input: {
+  db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
+  assertOwned: () => Promise<void>; boundary: string; stoppedWriter?: { assertQuiet: () => Promise<void>; assertBinding: (tx: Db) => Promise<void> };
+  projectWorkspaceId?: string | null;
+}, expected: RemoteWorkspaceAuthority, saveStarted: number) {
+  if (input.stoppedWriter || (input.boundary !== "final" && input.boundary !== "initial")) return null;
+  const [fresh] = await input.db.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, input.workspace.companyId), eq(executionWorkspaces.id, input.workspace.id)));
+  const recipe = fresh ? initialRecipe(fresh) : null;
+  const current = readRemoteWorkspaceAuthority(fresh?.metadata);
+  if (!fresh || !recipe?.sealedAt || !recipe.admittedAt || recipe.publication || recipe.runId !== input.runId
+    || !recipe.operationId || !current || current.epoch !== expected.epoch || current.writerRunId !== input.runId
+    || current.snapshotId !== null || !recipeOwnsSource(recipe, current)) return null;
+  const [pending] = await input.db.select({ snapshot: executionWorkspaceSnapshots, operation: workspaceOperations })
+    .from(executionWorkspaceSnapshots)
+    .innerJoin(workspaceOperations, and(
+      eq(workspaceOperations.id, executionWorkspaceSnapshots.sourceOperationId),
+      eq(workspaceOperations.companyId, executionWorkspaceSnapshots.companyId),
+      eq(workspaceOperations.executionWorkspaceId, executionWorkspaceSnapshots.executionWorkspaceId)))
+    .where(and(
+      eq(executionWorkspaceSnapshots.companyId, input.workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, input.workspace.id),
+      eq(executionWorkspaceSnapshots.sourceOperationId, recipe.operationId),
+      eq(executionWorkspaceSnapshots.status, "pending"),
+      eq(workspaceOperations.heartbeatRunId, input.runId),
+      eq(workspaceOperations.phase, INITIAL_RESERVATION),
+      eq(workspaceOperations.status, "succeeded")));
+  if (!pending || pending.operation.metadata?.epoch !== current.epoch) return null;
+  const target = requireRemoteWorkspaceTarget(input.target);
+  await input.assertOwned();
+  const mismatch = await recipeRestorePointMismatch(recipe, target, current.location!.remoteCwd, current.source,
+    input.projectWorkspaceId ?? null);
+  if (mismatch) return null;
+  await input.assertOwned();
+  const at = new Date();
+  const digest = createHash("sha256").update(JSON.stringify({ schema: RECIPE_RESTORE_POINT_SCHEMA,
+    repositories: recipe.repositories, provisions: recipe.provisions, seedId: recipe.seedId })).digest("hex");
+  return input.db.transaction(async tx => {
+    const issueId = await lockWorkspaceRunParents(tx, input.workspace.companyId, input.runId, recipe.issueId);
+    const workspace = await currentWorkspace(tx, input.workspace.companyId, input.workspace.id);
+    const latestAuthority = readRemoteWorkspaceAuthority(workspace.metadata);
+    const latestRecipe = initialRecipe(workspace);
+    await input.stoppedWriter?.assertBinding(tx as unknown as Db);
+    if (issueId !== recipe.issueId || !latestAuthority || latestAuthority.epoch !== expected.epoch
+      || latestAuthority.writerRunId !== input.runId || latestAuthority.snapshotId !== null
+      || !latestRecipe?.sealedAt || latestRecipe.publication || !recipeOwnsSource(latestRecipe, latestAuthority)
+      || latestRecipe.operationId !== recipe.operationId) throw new Error("remote_workspace_publication_fenced");
+    const [operation] = await tx.select().from(workspaceOperations).where(and(
+      eq(workspaceOperations.companyId, workspace.companyId), eq(workspaceOperations.executionWorkspaceId, workspace.id),
+      eq(workspaceOperations.id, recipe.operationId))).for("update");
+    const [snapshot] = await tx.select().from(executionWorkspaceSnapshots).where(and(
+      eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+      eq(executionWorkspaceSnapshots.id, pending.snapshot.id))).for("update");
+    if (!operation || operation.phase !== INITIAL_RESERVATION || operation.status !== "succeeded"
+      || operation.heartbeatRunId !== input.runId || operation.issueId !== issueId
+      || !snapshot || snapshot.status !== "pending" || snapshot.sourceOperationId !== operation.id
+      || snapshot.objectKey !== null || snapshot.byteSize !== null || snapshot.key !== null) {
+      throw new Error("remote_workspace_publication_fenced");
+    }
+    const authority: RemoteWorkspaceAuthority = { ...latestAuthority, snapshotId: snapshot.id,
+      dirty: input.boundary !== "final", writerRunId: input.boundary !== "final" ? input.runId : null };
+    const restorePoint = { schema: RECIPE_RESTORE_POINT_SCHEMA, sourceOperationId: operation.id,
+      recipeEpoch: latestRecipe.epoch, recipeRunId: latestRecipe.runId, recordedAt: at.toISOString() };
+    const [committed] = await tx.update(executionWorkspaceSnapshots).set({ status: "committed", sha256: digest,
+      manifestDigest: digest, metadata: { ...(object(snapshot.metadata)), recipeRestorePoint: restorePoint },
+      updatedAt: at }).where(and(
+      eq(executionWorkspaceSnapshots.companyId, workspace.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+      eq(executionWorkspaceSnapshots.id, snapshot.id), eq(executionWorkspaceSnapshots.status, "pending"),
+      isNull(executionWorkspaceSnapshots.objectKey), isNull(executionWorkspaceSnapshots.byteSize),
+      isNull(executionWorkspaceSnapshots.key))).returning({ id: executionWorkspaceSnapshots.id });
+    if (!committed) throw new Error("remote_workspace_publication_fenced");
+    await tx.update(workspaceOperations).set({ phase: "remote_workspace_snapshot", status: "succeeded",
+      finishedAt: at, updatedAt: at, metadata: { ...(object(operation.metadata)), boundary: input.boundary,
+        epoch: latestAuthority.epoch, generation: snapshot.generation, parentSnapshotId: snapshot.parentSnapshotId,
+        initialStage: { ...(object(operation.metadata)), status: operation.status,
+          startedAt: operation.startedAt.toISOString() },
+        snapshotId: snapshot.id, sha256: digest, recipeRestorePoint: restorePoint,
+        saveTiming: saveTimingRecord({ startedAt: saveStarted }, "succeeded", at),
+        exportCleanup: { ...latestAuthority.location!, state: "cleaned" } } })
+      .where(eq(workspaceOperations.id, operation.id));
+    await notifyRemoteWorkspaceSnapshots(tx, `workspace:${workspace.id}`);
+    if (input.boundary === "final") {
+      await notifyTerminalWorkspaceWork(tx, `workspace:${workspace.id}`);
+      await notifyDeliveryWork(tx, DELIVERY_QUEUES.executionReplacement);
+      await wakeWorkspaceBusyWaitersInTx(tx as unknown as Db, { companyId: workspace.companyId, runId: input.runId,
+        contextSnapshot: null, scheduledRetryReason: null, now: at });
+    }
+    const repositories = (latestAuthority.source.repositories ?? []).map(repository => {
+      const pin = latestRecipe.repositories.find(item => item.path === repository.relativePath && item.repositoryId === repository.id);
+      return pin ? { ...repository, pinnedCommit: pin.commit } : repository;
+    });
+    await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: authority,
+      remoteWorkspaceSnapshotRepositories: { snapshotId: snapshot.id, repositories },
+      ...firstPublication(workspace, latestAuthority, snapshot.id, at, false, "recipe"),
+    }, updatedAt: at }).where(eq(executionWorkspaces.id, workspace.id));
+    await persistRunReference(tx, workspace.companyId, input.runId,
+      reference(workspace.id, authority, input.boundary === "final" ? "saved" : "prepared"));
+    await persistActivity(tx as unknown as Db, { companyId: workspace.companyId, actorType: "system", actorId: "remote-workspaces",
+      action: "workspace.snapshot_recipe_restore_point", entityType: "execution_workspace", entityId: workspace.id,
+      runId: input.runId, details: { snapshotId: snapshot.id, generation: snapshot.generation,
+        epoch: latestAuthority.epoch, boundary: input.boundary } });
+    return { snapshotId: snapshot.id, generation: snapshot.generation, sha256: digest, savedAt: at.toISOString() };
+  });
+}
+
 export async function saveRemoteWorkspace(input: {
   db: Db; workspace: Workspace; runId: string; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
   assertOwned: () => Promise<void>; storage?: StorageService; boundary?: string;
@@ -1109,6 +1231,9 @@ export async function saveRemoteWorkspace(input: {
     }
   }
   await input.assertOwned();
+  const restored = await publishRecipeRestorePoint({ ...input, boundary, projectWorkspaceId: input.workspace.projectWorkspaceId },
+    expected, saveStarted);
+  if (restored) return restored;
   const invocationId = randomUUID();
   const owner = { [invocationId]: currentControllerProcessStamp() };
   liveSaveInvocationIds.add(invocationId);
