@@ -3,20 +3,62 @@ import { and, eq } from "drizzle-orm";
 import request from "supertest";
 import { expect, it } from "vitest";
 import type { Db } from "@paperclipai/db";
-import { agents, issues, projects } from "@paperclipai/db";
+import { agents, authUsers, companyMemberships, issues, projects, responsibilities } from "@paperclipai/db";
 import { issueRoutes } from "../routes/issues.js";
+import { onboardingChatRoutes } from "../routes/onboarding-chat.js";
+import { responsibilityAutomationRoutes } from "../routes/responsibility-automation.js";
+import { responsibilityBarRoutes } from "../routes/responsibility-bars.js";
 import { responsibilityDashboardRoutes } from "../routes/responsibility-dashboard.js";
+import { responsibilityStatusReportRoutes } from "../routes/responsibility-status-reports.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
+import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
   seedCompanyWithBoardAccess,
   useEmbeddedPostgres,
+  type BoardActor,
 } from "./helpers/route-test-harness.js";
 
+const conversationRoutes = [
+  responsibilityDashboardRoutes,
+  responsibilityBarRoutes,
+  responsibilityStatusReportRoutes,
+  responsibilityAutomationRoutes,
+  onboardingChatRoutes,
+  issueRoutes,
+] as const;
+
 async function seedDashboard(db: Db, name: string) {
-  await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true });
+  await instanceSettingsService(db).updateExperimental({ enableResponsibilities: true, enableAgentChat: true });
   const seeded = await seedCompanyWithBoardAccess(db, name);
+  const secondUserId = `user-${randomUUID()}`;
+  await db.insert(authUsers).values([
+    { id: seeded.userId, name: "Owner", email: `${seeded.userId}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+    { id: secondUserId, name: "Teammate", email: `${secondUserId}@example.test`, createdAt: new Date(), updatedAt: new Date() },
+  ]);
+  await db.insert(companyMemberships).values({
+    companyId: seeded.companyId,
+    principalType: "user",
+    principalId: secondUserId,
+    status: "active",
+    membershipRole: "operator",
+    updatedAt: new Date(),
+  });
+  await ensureHumanRoleDefaultGrants(db, {
+    companyId: seeded.companyId,
+    principalId: secondUserId,
+    membershipRole: "operator",
+    grantedByUserId: null,
+  });
+  const secondActor: BoardActor = {
+    type: "board",
+    source: "session",
+    userId: secondUserId,
+    companyIds: [seeded.companyId],
+    memberships: [{ companyId: seeded.companyId, membershipRole: "operator", status: "active" }],
+    isInstanceAdmin: false,
+  };
   const [agent] = await db.insert(agents).values({
     companyId: seeded.companyId,
     name: "Dashboard guide",
@@ -32,36 +74,142 @@ async function seedDashboard(db: Db, name: string) {
     visibility: "open",
     createdAt: new Date("2026-12-01T00:00:00.000Z"),
   }).returning();
-  return { ...seeded, agent: agent!, project: project! };
+  const [responsibility] = await db.insert(responsibilities).values({
+    companyId: seeded.companyId,
+    ownerUserId: seeded.userId,
+    title: "Runway stays comfortable",
+    standard: "Runway stays comfortable",
+    metricKind: "volume",
+    metricName: "Runway",
+    metricUnit: "months",
+    metricTarget: 12,
+    metricCurrent: 14,
+    status: "active",
+  }).returning();
+  return {
+    ...seeded,
+    secondUserId,
+    secondActor,
+    agent: agent!,
+    project: project!,
+    responsibility: responsibility!,
+  };
 }
 
 describeEmbeddedPostgres("dashboard-created task defaults", () => {
   const ctx = useEmbeddedPostgres("paperclip-dashboard-task-defaults-");
 
-  it("files a dashboard-created task as open in an ordinary project and creates no personal private project", async () => {
-    const seeded = await seedDashboard(ctx.db, "Dashboard defaults");
-    const app = routeApp(ctx.db, seeded.actor, responsibilityDashboardRoutes, issueRoutes);
+  function ownerApp(seeded: Awaited<ReturnType<typeof seedDashboard>>) {
+    return routeApp(ctx.db, seeded.actor, ...conversationRoutes);
+  }
 
-    const response = await request(app)
-      .post(`/api/companies/${seeded.companyId}/responsibility-dashboard/conversation`)
-      .send({ mode: "create", ownerUserId: seeded.userId });
-    expect(response.status).toBe(201);
+  function secondMemberApp(seeded: Awaited<ReturnType<typeof seedDashboard>>) {
+    return routeApp(ctx.db, seeded.secondActor, ...conversationRoutes);
+  }
 
-    const issueId = response.body.conversation?.issueId as string | undefined;
-    expect(issueId).toBeTruthy();
-    const [task] = await ctx.db.select().from(issues).where(eq(issues.id, issueId!));
-    expect(task).toMatchObject({ visibility: "open", projectId: seeded.project.id });
-
+  async function expectPrivateUnfiledAndOwnerOnly(
+    seeded: Awaited<ReturnType<typeof seedDashboard>>,
+    issueId: string,
+    originKind: string,
+  ) {
+    const [task] = await ctx.db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task).toMatchObject({ visibility: "private", projectId: null, originKind });
     const personalProjects = await ctx.db.select().from(projects).where(and(
       eq(projects.companyId, seeded.companyId),
       eq(projects.personalOwnerUserId, seeded.userId),
     ));
     expect(personalProjects).toHaveLength(0);
+
+    const ownerRead = await request(ownerApp(seeded)).get(`/api/issues/${issueId}`);
+    expect(ownerRead.status).toBe(200);
+    expect(ownerRead.body).toMatchObject({ id: issueId, visibility: "private", projectId: null });
+
+    const secondRead = await request(secondMemberApp(seeded)).get(`/api/issues/${issueId}`);
+    expect(secondRead.status).toBe(404);
+    expect(secondRead.body).toEqual({ error: "Issue not found" });
+  }
+
+  it("keeps a responsibility_dashboard conversation private and unfiled, readable only by its owner", async () => {
+    const seeded = await seedDashboard(ctx.db, "Dashboard defaults");
+    const response = await request(ownerApp(seeded))
+      .post(`/api/companies/${seeded.companyId}/responsibility-dashboard/conversation`)
+      .send({ mode: "create", ownerUserId: seeded.userId });
+    expect(response.status).toBe(201);
+    const issueId = response.body.conversation?.issueId as string | undefined;
+    expect(issueId).toBeTruthy();
+
+    await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "responsibility_dashboard");
+  });
+
+  it("keeps a responsibility_bar conversation private and unfiled, readable only by its owner", async () => {
+    const seeded = await seedDashboard(ctx.db, "Bar conversation defaults");
+    const response = await request(ownerApp(seeded))
+      .post(`/api/responsibilities/${seeded.responsibility.id}/bar-conversation`)
+      .send({});
+    expect(response.status).toBe(201);
+    const issueId = response.body.conversation?.issueId as string | undefined;
+    expect(issueId).toBeTruthy();
+
+    await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "responsibility_bar");
+  });
+
+  it("keeps a responsibility_status_update conversation private and unfiled, readable only by its owner", async () => {
+    const seeded = await seedDashboard(ctx.db, "Status update defaults");
+    const response = await request(ownerApp(seeded))
+      .post(`/api/responsibilities/${seeded.responsibility.id}/status-report/request`)
+      .send({});
+    expect(response.status).toBe(201);
+    const [task] = await ctx.db.select().from(issues).where(and(
+      eq(issues.companyId, seeded.companyId),
+      eq(issues.originKind, "responsibility_status_update"),
+      eq(issues.originId, seeded.responsibility.id),
+    ));
+    expect(task).toBeTruthy();
+
+    await expectPrivateUnfiledAndOwnerOnly(seeded, task!.id, "responsibility_status_update");
+  });
+
+  it("keeps an automation_conversation private and unfiled, readable only by its owner", async () => {
+    const seeded = await seedDashboard(ctx.db, "Automation conversation defaults");
+    const app = ownerApp(seeded);
+    const source = await request(app)
+      .post(`/api/companies/${seeded.companyId}/issues`)
+      .send({
+        title: "Send the weekly investor update",
+        description: "Made up task description",
+        status: "todo",
+        priority: "medium",
+        workMode: "standard",
+        allowDuplicate: true,
+        idempotencyKey: randomUUID(),
+      });
+    expect(source.status).toBe(201);
+    const sourceId = source.body.id as string;
+
+    const response = await request(app)
+      .post(`/api/issues/${sourceId}/automation-conversation`)
+      .send({});
+    expect(response.status).toBe(201);
+    const issueId = response.body.conversation?.issueId as string | undefined;
+    expect(issueId).toBeTruthy();
+
+    await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "automation_conversation");
+  });
+
+  it("keeps the onboarding_chat conversation private and unfiled, readable only by its owner", async () => {
+    const seeded = await seedDashboard(ctx.db, "Onboarding chat defaults");
+    const response = await request(ownerApp(seeded))
+      .post(`/api/companies/${seeded.companyId}/chats/${seeded.agent.id}/onboarding`);
+    expect(response.status).toBe(200);
+    const issueId = response.body.id as string | undefined;
+    expect(issueId).toBeTruthy();
+
+    await expectPrivateUnfiledAndOwnerOnly(seeded, issueId!, "onboarding_chat");
   });
 
   it("still files an explicitly private task in the person's My private tasks project", async () => {
     const seeded = await seedDashboard(ctx.db, "Explicit private control");
-    const app = routeApp(ctx.db, seeded.actor, responsibilityDashboardRoutes, issueRoutes);
+    const app = ownerApp(seeded);
 
     const response = await request(app)
       .post(`/api/companies/${seeded.companyId}/issues`)
@@ -95,7 +243,7 @@ describeEmbeddedPostgres("dashboard-created task defaults", () => {
 
   it("keeps an API caller's create unchanged when no project or visibility is picked", async () => {
     const seeded = await seedDashboard(ctx.db, "API caller control");
-    const app = routeApp(ctx.db, seeded.actor, responsibilityDashboardRoutes, issueRoutes);
+    const app = ownerApp(seeded);
 
     const response = await request(app)
       .post(`/api/companies/${seeded.companyId}/issues`)
