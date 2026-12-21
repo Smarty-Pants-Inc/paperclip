@@ -334,7 +334,18 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
   }, 90_000);
 
-  async function lostUpload(actor: string) {
+  // The local backend has no remote lease recovery worker. Settle its
+  // retryable coordinator and release the test lease as on the stopped box.
+  async function settleLostUpload(issueId: string, runId: string) {
+    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: "blocked" })
+      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, runId)));
+    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
+      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, runId)));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null })
+      .where(and(taskWhere(issueId), eq(issues.executionRunId, runId)));
+  }
+
+  async function lostUpload(actor: string, repeat: boolean) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Continue after staging", status: "in_progress",
       priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner });
@@ -358,24 +369,33 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const pointer = await createHeartbeatRunState(db).getTaskSession(companyId, agentId, "paperclip_runner", issueId);
     expect(pointer).toMatchObject({ lastRunId: prior.id, sessionParamsJson: { sessionId: prior.nativeSessionId } });
     expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
-    // The local backend has no remote lease recovery worker. Settle its
-    // retryable coordinator and release the test lease as on the stopped box.
-    await db.update(nativeRunFinalizations).set({ phase: "terminal_failure", nextAttemptAt: null, recoveryState: "blocked" })
-      .where(and(eq(nativeRunFinalizations.companyId, companyId), eq(nativeRunFinalizations.runId, lost.id)));
-    await db.update(environmentLeases).set({ status: "released", releasedAt: new Date(), cleanupStatus: "success" })
-      .where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.heartbeatRunId, lost.id)));
-    await db.update(issues).set({ executionRunId: null, executionLockedAt: null })
-      .where(and(taskWhere(issueId), eq(issues.executionRunId, lost.id)));
-    return { issueId, runId: lost.id, prior, pointerId: pointer!.id };
+    await settleLostUpload(issueId, lost.id);
+    if (!repeat) return { issueId, runId: lost.id, prior, pointerId: pointer!.id };
+    // C, the authorized continuation of B, loses its own upload before opening A.
+    const release = await occupySlot();
+    expect(await ensureFreshContinuation(db, { companyId, runId: lost.id, trigger: "recovery_refused" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    refuseStageUpload = true;
+    await release();
+    await drain();
+    refuseStageUpload = false;
+    const again = (await runs(issueId)).at(-1)!;
+    expect(again).toMatchObject({ status: "failed", retryOfRunId: lost.id, errorCode: "native_session_interrupted",
+      error: "Boat signed upload failed", nativeSessionId: prior.nativeSessionId, sessionIdAfter: null,
+      runnerProfileJson: { sessionCheckpoint: { identity: { runId: again.id, sessionId: prior.nativeSessionId }, cursor: null } } });
+    expect(await opens()).toEqual([`thread/start:thread-${prior.nativeSessionId}`]);
+    await settleLostUpload(issueId, again.id);
+    return { issueId, runId: again.id, prior, pointerId: pointer!.id, earlier: lost.id };
   }
 
   realProcessIt.each(["recorded", "waiting comment", "later Send", "provider started", "superseded writer", "late work",
     "writer changed", "late settlement", "controller checkpoint", "provider event", "reset", "pointer B",
-    "no copy on another session", "unrelated pointer", "wrong session"])(
+    "no copy on another session", "unrelated pointer", "wrong session", "repeat recorded", "repeat waiting comment", "repeat with work"])(
     "passes a refused Runner-stage upload only to the last committed writer: %s", async mode => {
-    const waiting = mode === "waiting comment" || mode === "later Send";
+    const waiting = mode.endsWith("waiting comment") || mode === "later Send";
     const actor = waiting ? commenter : owner;
-    const lost = await lostUpload(actor);
+    const lost = await lostUpload(actor, mode.startsWith("repeat"));
     const previous = lost.prior;
     const f = { ...lost, commentId: randomUUID() };
     if (mode === "pointer B" || mode === "unrelated pointer") {
@@ -416,6 +436,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
         (await taskWakes(f.issueId)).some(w => w.payload?.commentId === sent.body.id));
     }
     if (mode === "late work") await providerStarted();
+    if (mode === "repeat with work") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: lost.earlier!,
+      eventType: "turn.started", stream: "provider", level: "info", message: "Work on the intervening run" });
     if (mode === "controller checkpoint") await db.insert(nativeRunnerCheckpoints).values({ companyId, issueId: f.issueId,
       runId: f.runId, part: "header", material: { sessionId: previous.nativeSessionId } });
     if (mode === "provider event") await appendHeartbeatRunEvent(db, { companyId, agentId, runId: f.runId,
@@ -434,7 +456,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, previous.id)));
     const selected = await findNativeSessionResumeRun(db, { companyId, agentId, issueId: f.issueId, normalizedSessionId: previous.nativeSessionId!,
       currentRunId: carrier.id, beforeCreatedAt: carrier.createdAt });
-    const keep = ["waiting comment", "recorded", "pointer B", "no copy on another session"].includes(mode);
+    const keep = ["waiting comment", "recorded", "pointer B", "no copy on another session", "repeat recorded", "repeat waiting comment"].includes(mode);
     expect.soft(selected?.id).toBe(keep ? previous.id : f.runId);
     await release();
     await drain();
