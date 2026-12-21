@@ -134,24 +134,35 @@ async function startServer() {
   const serverLog = path.join(work, "server.log");
   const child = spawn(process.execPath, ["cli/node_modules/tsx/dist/cli.mjs", "tests/e2e/start-e2e-server.ts"],
     { cwd: repoRoot, detached: true, stdio: ["ignore", openSync(serverLog, "a"), openSync(serverLog, "a")], env });
+  // Recorded from the spawn on, so teardown never waits for an exit that already happened (a server that failed to start).
+  const exited = new Promise<void>(resolve => child.once("exit", () => resolve()));
+  const exitedWithin = (ms: number) => new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => resolve(false), ms);
+    void exited.then(() => { clearTimeout(timer); resolve(true); });
+  });
   async function stop() {
-    await db?.$client.end().catch(() => undefined);
-    if (child.pid) {
-      const exited = new Promise(resolve => child.once("exit", resolve));
-      try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
-      await exited;
+    try {
+      await db?.$client.end().catch(() => undefined);
+      if (child.pid && child.exitCode === null && child.signalCode === null) {
+        try { process.kill(-child.pid, "SIGTERM"); } catch { /* already gone */ }
+        if (!(await exitedWithin(30_000))) {
+          try { process.kill(-child.pid, "SIGKILL"); } catch { /* already gone */ }
+          await exitedWithin(10_000);
+        }
+      }
+      // A Runner can outlive its server; end every process still running from this server's folders.
+      for (const entry of readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+        try {
+          if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(work) && !readlinkSync(`/proc/${entry}/exe`).endsWith("/bash"))
+            process.kill(Number(entry), "SIGTERM");
+        } catch { /* gone */ }
+      }
+    } finally {
+      // The runner leaves some of its directories read-only; make them writable so the whole folder can go.
+      try { execFileSync("chmod", ["-R", "u+rwX", work], { stdio: "ignore" }); } catch { /* removed below as far as it can be */ }
+      rmSync(work, { recursive: true, force: true });
     }
-    // A Runner can outlive its server; end every process still running from this server's folders.
-    for (const entry of readdirSync("/proc")) {
-      if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
-      try {
-        if (readFileSync(`/proc/${entry}/cmdline`, "utf8").includes(work) && !readlinkSync(`/proc/${entry}/exe`).endsWith("/bash"))
-          process.kill(Number(entry), "SIGTERM");
-      } catch { /* gone */ }
-    }
-    // The runner leaves some of its directories read-only; make them writable so the whole folder can go.
-    execFileSync("chmod", ["-R", "u+rwX", work]);
-    rmSync(work, { recursive: true, force: true });
   }
   let db: ReturnType<typeof createDb> | undefined;
   try {
