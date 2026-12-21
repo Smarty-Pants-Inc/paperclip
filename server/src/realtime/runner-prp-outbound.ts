@@ -91,10 +91,10 @@ export class WsJsonWireConnection implements PrpWireConnection {
     });
   }
 
-  sendJson(value: unknown): void {
-    if (this.socket.readyState === WebSocket.OPEN) {
-      this.socket.send(JSON.stringify(value));
-    }
+  sendJson(value: unknown): boolean {
+    if (this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(value));
+    return true;
   }
 
   close(code = 1000): void {
