@@ -4114,7 +4114,14 @@
     {
       "idx": 596,
       "version": "7",
-      "when": 1797776100000,
+      "when": 1797793488468,
+      "tag": "0596_primary_agent_listed",
+      "breakpoints": true
+    },
+    {
+      "idx": 597,
+      "version": "7",
+      "when": 1797793548468,
       "tag": "0597_ai_gateway_sign_in_attempts",
       "breakpoints": true
     }

@@ -93,6 +93,7 @@ const apiPrefixes: Record<string, string> = {
   "plugins.ts": "/api",
   "projects.ts": "/api",
   "primary-agent.ts": "/api",
+  "primary-agent-listing.ts": "/api",
   "public-mcp.ts": "/api",
   "project-tools.ts": "/api",
   "resource-memberships.ts": "/api",
@@ -1462,7 +1463,7 @@ describe("openapi routes", () => {
       expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board" });
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }, { BoardApiKeyAuth: [] }]);
       expect(operation.responses["200"].content["application/json"].schema.required).toEqual([
-        "companyId", "userId", "primaryAgentId", "initialized",
+        "companyId", "userId", "primaryAgentId", "initialized", "listed",
       ]);
     }
     expect(path.put.requestBody.content["application/json"].schema).toMatchObject({
