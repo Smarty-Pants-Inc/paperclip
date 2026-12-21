@@ -5,22 +5,31 @@
 //   HEAP_OBJECTS=3000000 FILE_MIB=256 ROUNDS=4 npx tsx scripts/benchmark-s3-file-upload-heap.ts
 //
 // Run it on two checkouts to compare them. It needs the `openssl` command for a
-// throwaway certificate. The S3 peer is a separate process on loopback HTTPS. It
-// checks each part's length and Content-MD5, as S3 does, and counts refusals.
-// The uploading process prints one JSON line: processor seconds (user and system,
+// throwaway certificate. Three processes:
+// - this one starts the other two, waits for the result, and always stops both;
+// - the S3 peer, on loopback HTTPS, checks each part's length and Content-MD5 as
+//   S3 does, counts refusals, and exits when this process goes away;
+// - the uploading process builds its S3 client as the server's file client does
+//   (the SDK's default transport, `requestChecksumCalculation: "WHEN_REQUIRED"`).
+//   It trusts the throwaway certificate through NODE_EXTRA_CA_CERTS only.
+// The uploading process reports one JSON line: processor seconds (user and system,
 // all threads) and V8 major collections per GiB uploaded, after one warm-up upload.
 import { S3Client } from "@aws-sdk/client-s3";
-import { execFileSync, fork } from "node:child_process";
+import { execFileSync, fork, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdtempSync, openSync, readFileSync, rmSync, writeSync } from "node:fs";
-import { Agent, createServer, get } from "node:https";
+import { createServer, get } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PerformanceObserver, constants, performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 
-if (process.argv[2] === "peer") {
+const role = process.argv[2];
+const self = fileURLToPath(import.meta.url);
+
+if (role === "peer") {
   const dir = process.argv[3]!;
+  process.on("disconnect", () => process.exit(0));
   let parts = 0, refused = 0;
   const server = createServer({ key: readFileSync(join(dir, "key.pem")), cert: readFileSync(join(dir, "cert.pem")) }, (req, res) => {
     const url = new URL(req.url ?? "/", "https://peer");
@@ -45,58 +54,74 @@ if (process.argv[2] === "peer") {
     });
   });
   server.listen(0, "127.0.0.1", () => process.send!((server.address() as { port: number }).port));
-} else {
+} else if (role === "upload") {
+  process.on("disconnect", () => process.exit(1));
+  const [dir, port] = [process.argv[3]!, Number(process.argv[4])];
   const { putS3MultipartFile } = await import("../src/storage/s3-multipart.js");
   const heapObjects = Number(process.env.HEAP_OBJECTS ?? 0);
   const fileMib = Number(process.env.FILE_MIB ?? 256);
   const rounds = Number(process.env.ROUNDS ?? 4);
+
+  // Live heap: small objects, like a server's caches and records.
+  const live: unknown[] = [];
+  for (let made = 0; made < heapObjects; made += 10_000)
+    live.push(Array.from({ length: 10_000 }, (_, i) => ({ id: made + i, name: `agent-${i}`, tags: [i, i + 1], at: i })));
+
+  const file = join(dir, "source.bin");
+  const fd = openSync(file, "w"), block = Buffer.alloc(1024 * 1024);
+  for (let i = 0; i < fileMib; i++) { for (let j = 0; j < block.length; j += 4) block.writeUInt32LE((i * 2654435761 + j) >>> 0, j); writeSync(fd, block); }
+  closeSync(fd);
+  // As the server's file client (s3-provider.ts): no custom transport.
+  const client = new S3Client({ region: "us-east-1", endpoint: `https://127.0.0.1:${port}`, forcePathStyle: true,
+    credentials: { accessKeyId: "benchmark", secretAccessKey: "benchmark" }, requestChecksumCalculation: "WHEN_REQUIRED" });
+  const size = fileMib * 1024 * 1024;
+  const upload = (key: string) => putS3MultipartFile(client, "bucket", key, { objectKey: key, contentType: "application/octet-stream",
+    contentLength: size, body: Buffer.alloc(0), sourceFile: file });
+
+  let major = 0;
+  new PerformanceObserver(list => {
+    for (const entry of list.getEntries())
+      if ((entry as { detail?: { kind?: number } }).detail?.kind === constants.NODE_PERFORMANCE_GC_MAJOR) major++;
+  }).observe({ entryTypes: ["gc"] });
+  await upload("warm-up");
+  major = 0;
+  const cpu = process.cpuUsage(), started = performance.now();
+  for (let round = 0; round < rounds; round++) await upload(`round-${round}`);
+  const used = process.cpuUsage(cpu), wall = (performance.now() - started) / 1000;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  const gib = rounds * size / 2 ** 30;
+  const memory = process.memoryUsage();
+  process.send!({ heapObjects, liveHeapUsedMiB: Math.round(memory.heapUsed / 2 ** 20), gib,
+    cpuSecondsPerGiB: +(((used.user + used.system) / 1e6) / gib).toFixed(2), majorCollectionsPerGiB: +(major / gib).toFixed(1),
+    wallSecondsPerGiB: +(wall / gib).toFixed(2), rssMiB: Math.round(memory.rss / 2 ** 20), liveArrays: live.length }, () => process.exit(0));
+} else {
   const dir = mkdtempSync(join(tmpdir(), "s3-upload-heap-"));
+  const children: ChildProcess[] = [];
   try {
     execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", join(dir, "key.pem"), "-out", join(dir, "cert.pem"),
       "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], { stdio: "ignore" });
-    const peer = fork(fileURLToPath(import.meta.url), ["peer", dir], { execArgv: process.execArgv, stdio: "inherit" });
-    const port = await new Promise<number>(resolve => peer.once("message", message => resolve(Number(message))));
-
-    // Live heap: small objects, like a server's caches and records.
-    const live: unknown[] = [];
-    for (let made = 0; made < heapObjects; made += 10_000)
-      live.push(Array.from({ length: 10_000 }, (_, i) => ({ id: made + i, name: `agent-${i}`, tags: [i, i + 1], at: i })));
-
-    const file = join(dir, "source.bin");
-    const fd = openSync(file, "w"), block = Buffer.alloc(1024 * 1024);
-    for (let i = 0; i < fileMib; i++) { for (let j = 0; j < block.length; j += 4) block.writeUInt32LE((i * 2654435761 + j) >>> 0, j); writeSync(fd, block); }
-    closeSync(fd);
-    const agent = new Agent({ ca: readFileSync(join(dir, "cert.pem")), keepAlive: true, maxSockets: 50 });
-    const client = new S3Client({ region: "us-east-1", endpoint: `https://127.0.0.1:${port}`, forcePathStyle: true,
-      credentials: { accessKeyId: "benchmark", secretAccessKey: "benchmark" }, requestChecksumCalculation: "WHEN_REQUIRED",
-      requestHandler: { httpsAgent: agent } });
-    const size = fileMib * 1024 * 1024;
-    const upload = (key: string) => putS3MultipartFile(client, "bucket", key, { objectKey: key, contentType: "application/octet-stream",
-      contentLength: size, body: Buffer.alloc(0), sourceFile: file });
-
-    let major = 0;
-    new PerformanceObserver(list => {
-      for (const entry of list.getEntries())
-        if ((entry as { detail?: { kind?: number } }).detail?.kind === constants.NODE_PERFORMANCE_GC_MAJOR) major++;
-    }).observe({ entryTypes: ["gc"] });
-    await upload("warm-up");
-    major = 0;
-    const cpu = process.cpuUsage(), started = performance.now();
-    for (let round = 0; round < rounds; round++) await upload(`round-${round}`);
-    const used = process.cpuUsage(cpu), wall = (performance.now() - started) / 1000;
-    await new Promise(resolve => setTimeout(resolve, 50));
-    const gib = rounds * size / 2 ** 30;
+    const peer = fork(self, ["peer", dir], { execArgv: process.execArgv, stdio: "inherit" });
+    children.push(peer);
+    const port = await new Promise<number>((resolve, reject) => {
+      peer.once("message", message => resolve(Number(message)));
+      peer.once("exit", code => reject(new Error(`the S3 peer exited (${code})`)));
+    });
+    const uploader = fork(self, ["upload", dir, String(port)], { execArgv: process.execArgv, stdio: "inherit",
+      env: { ...process.env, NODE_EXTRA_CA_CERTS: join(dir, "cert.pem") } });
+    children.push(uploader);
+    const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      uploader.once("message", message => resolve(message as Record<string, unknown>));
+      uploader.once("exit", code => reject(new Error(`the uploading process exited (${code}) before its result`)));
+    });
     const counts = await new Promise<{ parts: number; refused: number }>((resolve, reject) => {
-      get({ host: "127.0.0.1", port, path: "/counts", agent }, response => {
+      get({ host: "127.0.0.1", port, path: "/counts", ca: readFileSync(join(dir, "cert.pem")) }, response => {
         let text = ""; response.setEncoding("utf8");
         response.on("data", chunk => { text += chunk; }); response.on("end", () => resolve(JSON.parse(text)));
       }).on("error", reject);
     });
-    const memory = process.memoryUsage();
-    console.log(JSON.stringify({ heapObjects, liveHeapUsedMiB: Math.round(memory.heapUsed / 2 ** 20), gib,
-      peerPartsAccepted: counts.parts, peerDigestRefusals: counts.refused,
-      cpuSecondsPerGiB: +(((used.user + used.system) / 1e6) / gib).toFixed(2), majorCollectionsPerGiB: +(major / gib).toFixed(1),
-      wallSecondsPerGiB: +(wall / gib).toFixed(2), rssMiB: Math.round(memory.rss / 2 ** 20), keep: live.length > -1 }));
-    client.destroy(); peer.kill();
-  } finally { rmSync(dir, { recursive: true, force: true }); }
+    console.log(JSON.stringify({ ...result, peerPartsAccepted: counts.parts, peerDigestRefusals: counts.refused }));
+  } finally {
+    for (const child of children) if (child.exitCode === null) child.kill();
+    rmSync(dir, { recursive: true, force: true });
+  }
 }

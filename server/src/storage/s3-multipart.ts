@@ -162,17 +162,30 @@ const FILE_PART_ATTEMPTS = 3;
  * external memory, which only a whole-heap collection gives back, so reading
  * each part through a new stream of 64 KiB buffers made a save start a full
  * mark of the server's heap every few dozen megabytes. A part is read from disk
- * into one of these instead and sent as one chunk. At most
+ * into one of these instead and sent from it in 64 KiB views. At most
  * `FILE_PART_BUFFER_BUDGET` are out at once in a process; past that a part is
  * streamed as before. A buffer goes back only after its part was accepted on
- * the first attempt, so no request that failed can still be reading it. Idle
- * buffers are dropped 60 seconds after they were last returned.
+ * the first attempt, so no request that failed can still be reading it. Free
+ * buffers are dropped once none has been returned for 60 seconds.
  */
 export const FILE_PART_BUFFER_BUDGET = 16;
 const FILE_PART_BUFFER_IDLE_MS = 60_000;
 const freeFilePartBuffers: Buffer[] = [];
 let filePartBuffersOut = 0;
 let filePartBufferRelease: ReturnType<typeof setTimeout> | undefined;
+let filePartBufferReturnedAt = 0;
+
+/** Drops the free buffers once none has been returned for FILE_PART_BUFFER_IDLE_MS. */
+function releaseIdleFilePartBuffers() {
+  const idle = Date.now() - filePartBufferReturnedAt;
+  if (idle >= FILE_PART_BUFFER_IDLE_MS || !freeFilePartBuffers.length) {
+    filePartBufferRelease = undefined;
+    freeFilePartBuffers.length = 0;
+    return;
+  }
+  filePartBufferRelease = setTimeout(releaseIdleFilePartBuffers, FILE_PART_BUFFER_IDLE_MS - idle);
+  filePartBufferRelease.unref?.();
+}
 
 function takeFilePartBuffer(): Buffer | null {
   const free = freeFilePartBuffers.pop();
@@ -186,11 +199,11 @@ function settleFilePartBuffer(buffer: Buffer, reuse: boolean) {
   filePartBuffersOut--;
   if (!reuse || freeFilePartBuffers.length >= FILE_PART_BUFFER_BUDGET) return;
   freeFilePartBuffers.push(buffer);
-  filePartBufferRelease ??= setTimeout(() => {
-    filePartBufferRelease = undefined;
-    freeFilePartBuffers.length = 0;
-  }, FILE_PART_BUFFER_IDLE_MS);
-  filePartBufferRelease.unref?.();
+  filePartBufferReturnedAt = Date.now();
+  if (!filePartBufferRelease) {
+    filePartBufferRelease = setTimeout(releaseIdleFilePartBuffers, FILE_PART_BUFFER_IDLE_MS);
+    filePartBufferRelease.unref?.();
+  }
 }
 
 /** For tests: how many reused part buffers are out and how many wait. */
