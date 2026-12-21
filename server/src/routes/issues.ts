@@ -22989,8 +22989,21 @@ export function issueRoutes(
       let reopenFromStatus: string | null = null;
       let interruptedRunId: string | null = null;
       let currentIssue = issue;
-      const activeRecoveryActionBeforeCommentWrite =
-        await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+      let activeRecoveryActionBeforeCommentWrite:
+        | Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
+        | null = null;
+      try {
+        activeRecoveryActionBeforeCommentWrite =
+          await recoveryActionsSvc.getActiveForIssue(issue.companyId, issue.id);
+      } catch (err) {
+        // A failed recovery snapshot must not stop the person's comment. Passing
+        // null makes the post-write revalidation skip cancellation because there
+        // is no trustworthy pre-write snapshot to compare against.
+        logger.warn(
+          { err, issueId: issue.id },
+          "failed to snapshot active recovery action before comment write",
+        );
+      }
       // Clear the reopen-pending flag if this comment leaves the issue terminal, so
       // the rebuilt worktree does not leak. A comment reopens the workspace but only
       // moves the issue out of the terminal state when it resumes the work. The
