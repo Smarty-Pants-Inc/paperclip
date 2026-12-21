@@ -2197,6 +2197,7 @@ async function resolveAcceptedInviteJoinRequest(
 
   const directJoinRequest = await db
     .select({
+      id: joinRequests.id,
       requestType: joinRequests.requestType,
       status: joinRequests.status,
       requestingUserId: joinRequests.requestingUserId,
@@ -3666,8 +3667,17 @@ export function accessRoutes(
       invitedByUserName: inviterName,
       joinRequestStatus: inviteJoinRequest?.status ?? null,
       joinRequestType: inviteJoinRequest?.requestType ?? null,
-      // Told before acceptance: the agent that accepting makes this person's primary agent.
-      primaryAgent: await invitePrimaryAgentDisclosure(db, invite),
+      // Told before acceptance: the agent that accepting makes this person's primary agent. Once the invite is used,
+      // only to the person who accepted it, as the accept route's replay allows.
+      primaryAgent: !invite.acceptedAt || (inviteJoinRequest?.requestType === "human" && findReusableHumanJoinRequest(
+        [inviteJoinRequest],
+        {
+          requestingUserId: isLocalImplicit(req) ? "local-board" : req.actor.userId ?? null,
+          requestEmailSnapshot: await resolveActorEmail(db, req),
+        },
+      ))
+        ? await invitePrimaryAgentDisclosure(db, invite)
+        : null,
     });
   });
 
@@ -3950,18 +3960,6 @@ export function accessRoutes(
       ) {
         throw conflict("You already belong to this company");
       }
-      // An invite that names the person's primary agent is accepted only with that agent confirmed, so the person was
-      // told before anything is written. A missing or different confirmation changes nothing.
-      if (requestType === "human" && invitePrimaryAgent(invite)) {
-        const confirmed = (req.body.confirmPrimaryAgentId as string | null | undefined) ?? null;
-        if (confirmed?.toLowerCase() !== invite.primaryAgentId?.toLowerCase()) {
-          const primaryAgent = await invitePrimaryAgentDisclosure(db, invite);
-          throw conflict(
-            `Accepting this invite makes ${primaryAgent?.name ?? "the named agent"} your primary agent. Confirm it to accept.`,
-            { code: "primary_agent_confirmation_required", primaryAgent },
-          );
-        }
-      }
       if (requestType === "agent" && !req.body.agentName) {
         if (
           !inviteAlreadyAccepted ||
@@ -4003,6 +4001,19 @@ export function accessRoutes(
         })
       ) {
         throw notFound("Invite not found");
+      }
+      // An invite that names the person's primary agent is accepted only with that agent confirmed, so the person was
+      // told before anything is written. A missing or different confirmation changes nothing. Checked after the replay
+      // check above, so a consumed invite tells its agent only to the person who accepted it.
+      if (requestType === "human" && invitePrimaryAgent(invite)) {
+        const confirmed = (req.body.confirmPrimaryAgentId as string | null | undefined) ?? null;
+        if (confirmed?.toLowerCase() !== invite.primaryAgentId?.toLowerCase()) {
+          const primaryAgent = await invitePrimaryAgentDisclosure(db, invite);
+          throw conflict(
+            `Accepting this invite makes ${primaryAgent?.name ?? "the named agent"} your primary agent. Confirm it to accept.`,
+            { code: "primary_agent_confirmation_required", primaryAgent },
+          );
+        }
       }
       const replayJoinRequestId = inviteAlreadyAccepted
         ? existingJoinRequestForInvite?.id ?? null

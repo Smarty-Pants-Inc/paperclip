@@ -113,7 +113,7 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     expect(JSON.stringify(created)).not.toContain(named.id);
   });
 
-  it("tells the person which agent before they accept, and accepts only with that agent confirmed", async () => {
+  it("tells the person which agent before they accept, accepts only with that agent confirmed, and tells no one else once used", async () => {
     const c = await company(["owner-o"]);
     const [ivy, jon] = [await newPerson("ivy"), await newPerson("jon")];
     const named = await hire(c, "Ivy's assistant");
@@ -137,6 +137,37 @@ if (!support.supported) console.warn(`Invite primary agent tests unavailable: ${
     const accepted = await accept(ivy, made.body.token, named.id);
     expect(accepted.status, shown(accepted)).toBe(202);
     expect(await me(ivy, c)).toMatchObject({ primaryAgentId: named.id, initialized: true });
+    // Once used, the invite tells its agent only to the person who accepted it. Another signed-in account with the
+    // old link reads no agent, and its accept is refused (404) before any agent is named, confirmed or not.
+    const kim = await newPerson("kim");
+    const stranger = await summary(kim, made.body.token);
+    expect(stranger.body.primaryAgent ?? null, shown(stranger)).toBeNull();
+    for (const confirm of [undefined, named.id]) {
+      const replay = await accept(kim, made.body.token, confirm);
+      expect(replay.status, shown(replay)).toBe(404);
+      expect(JSON.stringify(replay.body).includes(named.id), "a refused replay names no agent").toBe(false);
+    }
+    expect(await member(c, kim)).toBeNull();
+    // A signed-out reader with the old link is in the same position: the read names no agent, and the accept is refused
+    // (401) before any agent is named.
+    const signedOut = request(app({ type: "none", source: "none" } as Express.Request["actor"]));
+    const outside = await signedOut.get(`/api/invites/${made.body.token}`);
+    expect(outside.body.primaryAgent ?? null, shown(outside)).toBeNull();
+    expect(JSON.stringify(outside.body).includes(named.id), "a signed-out read names no agent").toBe(false);
+    for (const confirm of [undefined, named.id]) {
+      const refused = await signedOut.post(`/api/invites/${made.body.token}/accept`)
+        .send({ requestType: "human", ...(confirm ? { confirmPrimaryAgentId: confirm } : {}) });
+      expect(refused.status, shown(refused)).toBe(401);
+      expect(JSON.stringify(refused.body).includes(named.id), "a signed-out accept names no agent").toBe(false);
+    }
+    // The person who accepted still reads it, and can replay the accept: the same agent stays theirs, bound once.
+    expect((await summary(ivy, made.body.token)).body.primaryAgent).toEqual({ id: named.id, name: "Ivy's assistant" });
+    const replayed = await accept(ivy, made.body.token, named.id);
+    expect(replayed.status, shown(replayed)).toBe(202);
+    expect(replayed.body.primaryAgent).toEqual({ bound: true, agentId: named.id, code: null, message: null });
+    expect(await me(ivy, c)).toMatchObject({ primaryAgentId: named.id, initialized: true });
+    expect(await member(c, ivy)).toBe("active");
+    expect(await activity(c, "primary_agent.bound_from_invite")).toHaveLength(1);
     const joined = await accept(jon, plain.body.token);
     expect(joined.status, shown(joined)).toBe(202);
     expect(joined.body.primaryAgent).toBeUndefined();
