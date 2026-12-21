@@ -1,5 +1,6 @@
 import { agents, agentWakeupRequests, companies, type Db } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
+import { isUuidLike } from "@paperclipai/shared";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 
 export type DeferredExecutionScope = { companyId: string; requestId?: string; immediate?: boolean };
@@ -37,8 +38,27 @@ export const nativeStatusWakeSourceSql = sql`(${agentWakeupRequests.requestedByA
   and ${relayContext}->>'issueId' = ${agentWakeupRequests.payload}->>'issueId'
   and ${relayContext}->>'wakeCommentId' = ${agentWakeupRequests.payload}->>'commentId'
   and ${agentWakeupRequests.idempotencyKey} = 'issue-stop-relay:' || (${relayContext}->>'childIssueId') || ':'
-    || (${relayContext}->>'childStatus')
+    || (${relayContext}->>'childStatus') || ':parent:' || (${agentWakeupRequests.payload}->>'issueId')
 ))`;
+
+/** A notification is not permission to undo an unrelated board block. Bind
+ * it to this run's actual dispatch, not a caller-supplied context flag. */
+export async function isStopRelayDelivery(db: Db, input: {
+  companyId: string; issueId: string; agentId: string; runId: string; wakeId: string | null; intentId: unknown;
+}) {
+  if (!input.wakeId || typeof input.intentId !== "string" || !isUuidLike(input.intentId)) return false;
+  const w = agentWakeupRequests;
+  const [intent] = await db.select({ id: w.id }).from(w).where(and(
+    eq(w.id, input.intentId), eq(w.companyId, input.companyId), eq(w.agentId, input.agentId), eq(w.requestedByActorType, "system"),
+    eq(w.reason, "issue_commented"), nativeStatusWakeSourceSql,
+    sql`${w.payload}->>'issueId' = ${input.issueId} and ${relayContext}->'stopRelay' = 'true'::jsonb`,
+    sql`exists (select 1 from agent_wakeup_requests dispatch where dispatch.id = ${input.wakeId}
+      and dispatch.company_id = ${w.companyId} and dispatch.agent_id = ${w.agentId} and dispatch.run_id = ${input.runId}
+      and dispatch.requested_by_actor_type = 'system' and dispatch.requested_by_actor_id = 'native-status-wake-dispatch:' || ${w.id}::text
+      and dispatch.payload->>'issueId' = ${input.issueId} and dispatch.payload->>'commentId' = ${w.payload}->>'commentId')`,
+  )).limit(1);
+  return Boolean(intent);
+}
 
 const nativeReviewInteractionIdSql = sql`${agentWakeupRequests.payload}->>'nativeReviewInteractionId'`;
 export const nativeReviewRepairIntentSql = sql<boolean>`coalesce(

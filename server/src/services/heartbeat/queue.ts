@@ -646,6 +646,9 @@ const nativeStatusWakeDispatchLookupStatement = preparedStatement<any, Db>((db) 
       sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
       sql`${agentWakeupRequests.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
       eq(agentWakeupRequests.requestedByActorId, sql.placeholder("dispatchActorId")),
+      sql`(${sql.placeholder("relayIssueId")}::text is null or (
+        ${agentWakeupRequests.agentId} = ${sql.placeholder("agentId")}::uuid
+        and ${agentWakeupRequests.payload}->>'issueId' = ${sql.placeholder("relayIssueId")}))`,
     ))
     .orderBy(desc(agentWakeupRequests.requestedAt))
     .limit(1)
@@ -7695,9 +7698,10 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
         readNonEmptyString(wakeContext.issueId) ??
         null;
       const dispatchActorId = `native-status-wake-dispatch:${candidate.id}`;
-      const existingDispatch: NativeDispatchRow | null = usePrepared
+      const relayIssueId = wakeContext.stopRelay === true ? issueId : null;
+      const lookupDispatch = async (): Promise<NativeDispatchRow | null> => usePrepared
         ? await nativeStatusWakeDispatchLookupStatement(db)
-            .execute({ companyId: candidate.companyId, dispatchActorId })
+            .execute({ companyId: candidate.companyId, dispatchActorId, relayIssueId, agentId: candidate.agentId })
             .then((rows: NativeDispatchRow[]) => rows[0] ?? null)
         : await db
             .select()
@@ -7708,11 +7712,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
                 sql`${agentWakeupRequests.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
                 eq(agentWakeupRequests.requestedByActorId, dispatchActorId),
+                relayIssueId ? and(eq(agentWakeupRequests.agentId, candidate.agentId),
+                  sql`${agentWakeupRequests.payload}->>'issueId' = ${relayIssueId}`) : undefined,
               ),
             )
             .orderBy(desc(agentWakeupRequests.requestedAt))
             .limit(1)
             .then((rows) => rows[0] ?? null);
+      const existingDispatch = await lookupDispatch();
 
       const throttledUntil = existingDispatch ? throttledDispatchUntil(existingDispatch) : null;
       if (throttledUntil !== null && throttledUntil > now.getTime()) {
@@ -7873,6 +7880,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           return await settleRemovalReadiness(tx as unknown as Db, candidate, issueId, "pending") !== true;
         });
         if (removal) dispatchGuard = { assigneeAgentId: candidate.agentId, statuses: ["todo"] };
+        if (relayIssueId) dispatchGuard = { assigneeAgentId: candidate.agentId,
+          statuses: ["backlog", "todo", "in_progress", "blocked", "in_review"] };
         if (
           !targetIssue || staleRemoval ||
           (["done", "cancelled"].includes(targetIssue.status) && !onboardingResultReport) ||
@@ -7954,24 +7963,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           continue;
         }
 
-        const delivered: NativeDispatchRow | null = usePrepared
-          ? await nativeStatusWakeDispatchLookupStatement(db)
-              .execute({ companyId: candidate.companyId, dispatchActorId })
-              .then((rows: NativeDispatchRow[]) => rows[0] ?? null)
-          : await db
-              .select()
-              .from(agentWakeupRequests)
-              .where(
-                and(
-                  eq(agentWakeupRequests.companyId, candidate.companyId),
-                  sql`${agentWakeupRequests.requestedByActorType} = 'system'`,
-                  sql`${agentWakeupRequests.requestedByActorId} LIKE 'native-status-wake-dispatch:%'`,
-                  eq(agentWakeupRequests.requestedByActorId, dispatchActorId),
-                ),
-              )
-              .orderBy(desc(agentWakeupRequests.requestedAt))
-              .limit(1)
-              .then((rows) => rows[0] ?? null);
+        const delivered = await lookupDispatch();
 
         const throttledDeliveryUntil = !wakeRun && delivered ? throttledDispatchUntil(delivered) : null;
         if (throttledDeliveryUntil !== null) {

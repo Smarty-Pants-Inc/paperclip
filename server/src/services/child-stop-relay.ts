@@ -30,7 +30,7 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
     ? await db
         .select()
         .from(agents)
-        .where(eq(agents.id, issue.assigneeAgentId))
+        .where(and(eq(agents.companyId, issue.companyId), eq(agents.id, issue.assigneeAgentId)))
         .limit(1)
         .then((rows) => rows[0] ?? null)
     : null;
@@ -71,7 +71,7 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
       ? await db
           .select()
           .from(projects)
-          .where(eq(projects.id, issue.projectId))
+          .where(and(eq(projects.companyId, issue.companyId), eq(projects.id, issue.projectId)))
           .limit(1)
           .then((rows) => rows[0] ?? null)
       : null;
@@ -95,7 +95,7 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
     ? await db
         .select()
         .from(projects)
-        .where(eq(projects.id, issue.projectId))
+        .where(and(eq(projects.companyId, issue.companyId), eq(projects.id, issue.projectId)))
         .limit(1)
         .then((rows) => rows[0] ?? null)
     : null;
@@ -115,8 +115,8 @@ async function directParentReportDisabledForIssue(db: Db, issue: ChildStopIssue)
  * The one writer for a child's stop relay to its parent. It runs inside the
  * transaction that wrote the child's blocked/cancelled status, so the parent
  * comment, activity and durable parent-assignee wake commit (or roll back) with
- * that status write. The idempotency key is the relay comment's own key, so a
- * repeated stop writes nothing. No child text is copied into the parent comment
+ * that status write. The wake key includes the recipient: a completed notice
+ * for a former parent cannot suppress the new parent's wake. No child text is copied into the parent comment
  * or wake: the child may be a low-trust worker.
  */
 export async function relayChildStop(tx: Db, child: ChildStopIssue) {
@@ -167,7 +167,7 @@ export async function relayChildStop(tx: Db, child: ChildStopIssue) {
       issueId: parent.id,
       agentId: parent.assigneeAgentId,
       reason: "issue_commented",
-      idempotencyKey: relayKey,
+      idempotencyKey: `${relayKey}:parent:${parent.id}`,
       requestedByActorId: "issue_stop_relay",
       payload: {
         commentId: comment.id,
