@@ -28,13 +28,13 @@ export function createFreshSessionStartNotice(db: Db, binding: {
     },
     async write(tx: Transaction, issue: typeof issues.$inferSelect, run: typeof heartbeatRuns.$inferSelect,
       prior: { id: string } | undefined, legacy: () => Promise<void>,
-      onPublication: (publication: ActivityPublication | null) => void,
+      onPublication: (publication: ActivityPublication | null) => void, startedAt: Date,
     ): Promise<void> {
       // Unnamed starts keep Paperclip's byte-unchanged writer; named starts use
       // v6's shared writer. Both run under the caller's same issue lock/transaction.
       if (!namedFresh) return legacy();
         let publication: ActivityPublication | null = null;
-          publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh) });
+          publication = await writeFreshSessionMarker(tx, { issue, run, mayInsert: Boolean(prior || namedFresh), startedAt });
       onPublication(publication);
     },
     async warn(err: unknown) {

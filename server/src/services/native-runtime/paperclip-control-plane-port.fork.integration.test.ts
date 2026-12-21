@@ -322,15 +322,12 @@ describe("PaperclipControlPlanePort conformance", () => {
           body: "New session · Earlier messages are still available.",
           createdByRunId: null, conversationSessionGeneration: 0, metadata: { sourceRunId: runId, workspaceContinuity },
           presentation: { kind: "system_notice", tone: "neutral" } });
-        // Marker time orders the input, not the later session.started receipt.
-        const expectedAt = mode === "no wake" ? run!.createdAt
-          : new Date(Math.max(wakeAt.getTime() - 1, previousReplyAt.getTime() + 1));
-        expect(comments[0]!.createdAt).toEqual(expectedAt);
+        // Marker time is the real session.started receipt's time, never the
+        // waking comment's time or the earlier run's creation time.
         const [receipt] = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
-        const [startedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
-        // Without a wake, preserve the original recovery marker's run-creation assertion.
-        if (mode === "no wake") expect(comments[0]!.createdAt).toEqual(startedRun.createdAt);
-        expect(comments[0]!.createdAt.getTime()).toBeLessThanOrEqual(receipt!.createdAt.getTime());
+        expect(comments[0]!.createdAt).toEqual(receipt!.createdAt);
+        if (mode !== "no wake") expect(comments[0]!.createdAt.getTime()).toBeGreaterThan(wakeAt.getTime());
+        expect(comments[0]!.createdAt.getTime()).toBeGreaterThan(previousReplyAt.getTime());
         await db.update(issueComments).set({ deletedAt: new Date(runAt.getTime() + 10_000) }).where(eq(issueComments.id, comments[0]!.id));
         await port.appendEvent(event);
         await port.appendEvent({ ...event, sourceEventId: `${runnerId}:2`, sourceSeq: 2 });
@@ -395,13 +392,12 @@ describe("PaperclipControlPlanePort conformance", () => {
     expect(marker).toBeDefined();
     expect(storedMarker).toMatchObject({ conversationSessionGeneration: 0, presentation: { kind: "system_notice" },
       metadata: { version: 1, sourceRunId: runId, sections: [] } });
-    const expected = mode === "no wake" || mode === "foreign wake" ? markerRun.createdAt
-      : new Date(Math.max(previousAt.getTime() + 1, wakeAt.getTime() - 1));
-    expect(marker.createdAt).toEqual(expected);
+    const [startedReceipt] = await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, runId));
+    expect(marker.createdAt).toEqual(startedReceipt!.createdAt);
     expect(thread.findIndex(comment => comment.body === "Previous session answer")).toBeLessThan(thread.indexOf(marker));
     if (mode === "single" || mode === "batch") {
-      expect(marker.createdAt.getTime()).toBeLessThan(wakeAt.getTime());
-      expect(thread.indexOf(marker)).toBeLessThan(thread.findIndex(comment => comment.body === "First new-session input"));
+      expect(marker.createdAt.getTime()).toBeGreaterThan(wakeAt.getTime());
+      expect(thread.indexOf(marker)).toBeGreaterThan(thread.findIndex(comment => comment.body === "First new-session input"));
     }
   });
 

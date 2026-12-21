@@ -7,7 +7,7 @@ import { readPersistedNativeFailureEvidence } from "./native-provider-failure-ev
 import { notifyNativeWorkspaceFinalization } from "../native-workspace-finalization-notifications.js";
 import { createAgentIdentityRedactor, protectedCheckpointExemptions, protectedEventExemptions, protectedResultExemptions } from "../agent-identity-redaction.js";
 import { attachRunOutputRedactor } from "../run-protected-text.js";
-import { and, asc, desc, eq, gt, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { createKeyedTrailingThrottle, isToolCompletedEvent } from "./steering-retry-trigger.js";
 import {
@@ -64,7 +64,6 @@ import {
 } from "../run-platform-diagnostics.js";
 import { NATIVE_FRESH_SESSION_MARKER } from "./continued-session.js";
 import { issueCommentMetadataSchema, type IssueCommentMetadata } from "@paperclipai/shared";
-import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 
 export interface PaperclipControlPlaneBinding {
   companyId: string;
@@ -727,32 +726,14 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
             const workspaceContinuity: NonNullable<IssueCommentMetadata["workspaceContinuity"]> =
               continuity.success && continuity.data ? continuity.data
                 : { mode: "unknown", sourceRunId: null, contentOrigin: "unknown" };
-            const wakeIds = [...new Set([...queuedCommentIdsFromRunContext(context),
-              ...[context.wakeCommentId, context.commentId].filter((id): id is string => typeof id === "string" && id.length > 0)])];
-            const [wake] = wakeIds.length ? await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-              .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-                inArray(issueComments.id, wakeIds)))
-              .orderBy(asc(issueComments.createdAt), asc(issueComments.id)).limit(1) : [];
-            let markerAt = run.createdAt;
-            if (wake) {
-              const [previous] = await tx.select({ createdAt: issueComments.createdAt }).from(issueComments)
-                .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, issueComments.createdByRunId))
-                .where(and(eq(issueComments.companyId, issue.companyId), eq(issueComments.issueId, issue.id),
-                  eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, run.agentId),
-                  eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.runtimeMode, "native"),
-                  lt(heartbeatRuns.createdAt, run.createdAt)))
-                .orderBy(desc(issueComments.createdAt), desc(issueComments.id)).limit(1);
-              // Strict millisecond gaps avoid depending on the thread's UUID tie-breaker.
-              markerAt = new Date(Math.max(wake.createdAt.getTime() - 1,
-                previous ? previous.createdAt.getTime() + 1 : -Infinity));
-            }
             const [comment] = await insertIssueComment(tx, {
               companyId: issue.companyId, issueId: issue.id, authorType: "system",
               authorAgentId: null, authorUserId: null, createdByRunId: null,
               conversationSessionGeneration: issue.conversationSessionGeneration,
               body: NATIVE_FRESH_SESSION_MARKER,
               presentation: { kind: "system_notice", tone: "neutral", detailsDefaultOpen: false },
-              metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: [] }, createdAt: markerAt,
+              metadata: { version: 1, sourceRunId: run.id, workspaceContinuity, sections: [] },
+              createdAt: persisted.row.createdAt,
             });
             publication = (await persistActivity(tx as unknown as Db, {
               companyId: issue.companyId, actorType: "system", actorId: "conversation",
@@ -761,7 +742,7 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
                 commentId: comment!.id, sourceRunId: run.id, workspaceContinuity },
             })).publication;
           }
-          }, (value) => { publication = value; });
+          }, (value) => { publication = value; }, persisted.row.createdAt);
         }
         this.#assertActive(options);
         });
