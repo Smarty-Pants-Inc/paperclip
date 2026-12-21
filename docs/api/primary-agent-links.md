@@ -248,7 +248,7 @@ agent the caller is.
 |--------|------|------|---------|
 | GET | `/api/agents/me/primary-agent-links` | | `200 { links }`: each link's `linkId`, the label the admin gave the other company, its state and the person's thread here |
 | POST | `/api/agents/me/primary-agent-links/{linkId}/acts` | `{ operation, arguments, idempotencyKey }` | `201` receipt for a new act, `200` for a repeat |
-| GET | `/api/agents/me/primary-agent-links/{linkId}/acts/{actId}` | | `200` the act's receipt here |
+| GET | `/api/agents/me/primary-agent-links/{linkId}/acts/{actId}` | | `200` the act's receipt here; `410 act_receipt_expired` past its seven days |
 
 An act is sent only on a half whose last confirmed `hello` answer listed `act`
 (`409 peer_cannot_act` otherwise).
@@ -364,8 +364,12 @@ timeout is never taken as a failure. The sender repeats an unsettled act only
 within 24 hours (`409 act_repeat_expired` after that: read the agent instead).
 A receipt and its projection are kept for seven days; the act's identity and
 status (link, act id, request hash, state, HTTP status, times) stay in its audit
-row for the audit's life, so a repeat after the receipt is gone is answered from
-the audit row, with `projectionExpired: true`, and never runs again. The same
+row for the audit's life. Past the seven days the receipt is expired, whether or
+not it was purged yet: the agent's read of the act and a repeat of its call are
+refused `410 act_receipt_expired`, with the act's `state` and `status` from the
+audit row in `details` and never the projection, and the act never runs again.
+A status query or a repeat that reaches the receiving server past its seven
+days is answered from its audit row there, with `projectionExpired: true`. The same
 act id with another request is refused `409 idempotency_conflict` on either
 server. Receipts hold no request or answer body beyond the projection.
 

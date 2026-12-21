@@ -1142,6 +1142,63 @@ const support = await getEmbeddedPostgresTestSupport();
     }
   }, 180_000);
 
+  // ---- Receipts past their retention ----
+
+  const readAct = (run: Run, linkId: string, actId: string) =>
+    request(a.origin).get(`/api/agents/me/primary-agent-links/${linkId}/acts/${actId}`).set(run.headers);
+  async function receiptsOf(s: TestServer, actId: string) {
+    return s.db.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.actId, actId));
+  }
+  async function auditRowsOf(s: TestServer, actId: string) {
+    const rows = await s.db.execute(sql`select event, result, http_status from primary_agent_link_audit_events
+      where act_id = ${actId} order by event`) as unknown as Array<{ event: string; result: string; http_status: number | null }>;
+    return rows.map((row) => [row.event, row.result, row.http_status]);
+  }
+
+  it("refuses a read and a repeat of an act past its receipt's retention, before and after the receipt is purged, and runs nothing", async () => {
+    await quietLink(4);
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const read = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "expiry-read" });
+    expect(read.body, JSON.stringify(read.body)).toMatchObject({ state: "settled", status: 200, result: { agentId: w.sbP } });
+    const actId = read.body.actId as string;
+    const fresh = await readAct(pat, w.pLinkA, actId);
+    // The receipt's stored expiry passes on both servers (dated back here; the clock-move run moves the servers' clock instead).
+    await a.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
+    await b.db.update(primaryAgentLinkActs).set({ expiresAt: new Date(Date.now() - 24 * 60 * 60_000) }).where(eq(primaryAgentLinkActs.actId, actId));
+    const received = async () => (await b.db.execute(sql`select count(*)::int as n from primary_agent_link_audit_events
+      where link_id = ${w.pLinkB} and event = 'act_received'`) as unknown as Array<{ n: number }>)[0]!.n;
+    const receivedBefore = await received();
+    const auditBefore = [await auditRowsOf(a, actId), await auditRowsOf(b, actId)];
+    const shape = (res: { status: number; body: any }) => [res.status, res.body.code ?? null, res.body.details?.state ?? res.body.state ?? null,
+      res.body.details?.status ?? res.body.status ?? null, "result" in res.body ? res.body.result : "no result"];
+    const expired = { read: shape(await readAct(pat, w.pLinkA, actId)),
+      repeat: shape(await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "expiry-read" })) };
+    // A new act on the half purges what is past its retention, on each server; the audit rows stay.
+    const next = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "expiry-next" });
+    const purged = { receipts: [(await receiptsOf(a, actId)).length, (await receiptsOf(b, actId)).length],
+      audit: [await auditRowsOf(a, actId), await auditRowsOf(b, actId)],
+      read: shape(await readAct(pat, w.pLinkA, actId)),
+      repeat: shape(await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "expiry-read" })) };
+    expect({
+      fresh: [fresh.status, fresh.body.result?.agentId === w.sbP], expired, next: [next.body.state, next.body.status], purged,
+      // Nothing ran again: B took only the next act, and neither audit gained a row for this one.
+      receivedAdded: (await received()) - receivedBefore,
+      auditUnchanged: JSON.stringify(purged.audit) === JSON.stringify(auditBefore),
+    }).toEqual({
+      fresh: [200, true],
+      expired: { read: [410, "act_receipt_expired", "settled", 200, "no result"], repeat: [410, "act_receipt_expired", "settled", 200, "no result"] },
+      next: ["settled", 200],
+      purged: {
+        receipts: [0, 0],
+        audit: [[["act_sent", "settled", 200]], [["act_received", "settled", 200]]],
+        read: [410, "act_receipt_expired", "settled", 200, "no result"],
+        repeat: [410, "act_receipt_expired", "settled", 200, "no result"],
+      },
+      receivedAdded: 1,
+      auditUnchanged: true,
+    });
+  }, 120_000);
+
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
     await quietLink(3);
     const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);

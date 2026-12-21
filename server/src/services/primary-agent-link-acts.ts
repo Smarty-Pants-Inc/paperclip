@@ -33,6 +33,7 @@ import {
   type PrimaryAgentLinkActState,
   type PrimaryAgentLinkExchangeEnvelope,
 } from "@paperclipai/shared";
+import { HttpError } from "../errors.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { loadResponsibleUserMemberships } from "../middleware/auth.js";
@@ -67,7 +68,8 @@ import { postgresErrorCode, retryTransientLockContention } from "./transient-loc
  * server runs it through its own routes, with every guard, permission decision and activity row a run's call gets,
  * and answers a projection. Each act has one identity (the link, the act id and the hash of its request), one
  * receipt on each server and one row in each server's link audit, one change and one settlement; a repeat answers
- * from the receipt, or from the audit row once the receipt has expired, and never runs again.
+ * from the receipt and never runs again. Past the receipt's retention a read and a repeat are refused
+ * `act_receipt_expired`, with the status the audit row keeps; it never runs again then either.
  *
  * The settlement used: the receiving server claims the act (receipt `in_progress` and its audit row) in one
  * transaction, runs the operation through its route stack, and settles in a second transaction. The route stack is
@@ -319,14 +321,27 @@ function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
   };
 }
 
-/** An act whose receipt has expired, answered from its audit row: the status stands, the projection is gone. */
-function receiptFromAudit(row: AuditRow, linkId: string): PrimaryAgentLinkActReceipt {
-  const state: PrimaryAgentLinkActState = row.result === "settled" || row.result === "refused" ? "settled"
+/** A receipt past its retention is expired, whether or not it was purged yet. */
+function isExpired(row: ActRow, now: Date) {
+  return row.expiresAt.getTime() <= now.getTime();
+}
+
+/** Where an act stands by its audit row, which outlives its receipt. */
+function auditState(row: AuditRow): PrimaryAgentLinkActState {
+  return row.result === "settled" || row.result === "refused" ? "settled"
     : row.result === "not_executed" ? "not_executed" : "outcome_unknown";
-  return {
-    linkId, actId: row.actId!, operation: row.operation ?? "", state, status: state === "settled" ? row.httpStatus : null,
-    result: null, refusal: row.result === "refused" ? { code: row.reason, reason: null } : null, projectionExpired: true, replayed: true,
-  };
+}
+
+/**
+ * The answer to a read or a repeat of an act whose receipt is past its retention (present or purged): refused
+ * `410 act_receipt_expired`, with the act's state and status from its audit row and never its projection. It never
+ * runs again.
+ */
+function receiptExpired(actId: string, audited: AuditRow | null, row: ActRow | null) {
+  const state = audited ? auditState(audited) : row?.state ?? "outcome_unknown";
+  const status = state === "settled" ? (audited ? audited.httpStatus : row?.httpStatus ?? null) : null;
+  return new HttpError(410, "This act's receipt is past its retention: its projection is gone, and the act never runs again.",
+    { code: ACT_CODES.receiptExpired, actId, state, status });
 }
 
 async function auditOf(tx: Db, link: PrimaryAgentLinkRow, actId: string, event: "act_sent" | "act_received") {
@@ -517,7 +532,7 @@ export async function resumePrimaryAgentLinkActStatusQueries(db: Db) {
 /**
  * Sends one act from the calling primary agent over its person's link. The receipt and the act's audit row commit
  * first; then one attempt is made and its outcome returned. The same idempotencyKey from the same task names the same
- * act: settled, it answers from the receipt (or the audit row, once the receipt expired); unknown, it asks the other
+ * act: settled, it answers from the receipt (past its retention, `410 act_receipt_expired`); unknown, it asks the other
  * server what became of it; not executed there, it is sent again with the same identity (only within the repeat
  * window). Another request under the same key is refused `idempotency_conflict`.
  */
@@ -545,7 +560,7 @@ export async function sendPrimaryAgentLinkAct(
   const requestSha256 = primaryAgentLinkActRequestSha256(operation, input.arguments);
 
   type Accepted = { row: ActRow; link: PrimaryAgentLinkRow; action: "answer" | "run" | "status"; created: boolean }
-    | { fromAudit: PrimaryAgentLinkActReceipt } | { needsHello: true };
+    | { needsHello: true };
   const acceptOnce = () => db.transaction(async (rawTx): Promise<Accepted> => {
     const tx = rawTx as unknown as Db;
     let originCommentId: string | null = null;
@@ -562,17 +577,19 @@ export async function sendPrimaryAgentLinkAct(
     )).for("update");
     const now = new Date();
     if (!prior) {
-      // A receipt that expired: the audit row keeps the act's identity and status, and it never runs again.
+      // A receipt that was purged: the audit row keeps the act's identity and status, and it never runs again.
       const audited = await auditOf(tx, link, actId, "act_sent");
       if (audited) {
         if (audited.requestSha256 !== requestSha256) throw refuse(409, ACT_CODES.idempotencyConflict, "This idempotencyKey was already used for another act.");
-        return { fromAudit: receiptFromAudit(audited, link.id) };
+        throw receiptExpired(actId, audited, null);
       }
     }
     if (prior) {
       if (prior.requestSha256 !== requestSha256) {
         throw refuse(409, ACT_CODES.idempotencyConflict, "This idempotencyKey was already used for another act.");
       }
+      // A receipt past its retention that is not purged yet: expired all the same, and it never runs again.
+      if (isExpired(prior, now)) throw receiptExpired(actId, await auditOf(tx, link, actId, "act_sent"), prior);
       if (prior.state === "settled") return { row: prior, link, action: "answer", created: false };
       if (now.getTime() - prior.createdAt.getTime() > PRIMARY_AGENT_LINK_ACT_REPEAT_WINDOW_MS) {
         throw refuse(409, ACT_CODES.repeatExpired, "This act's outcome is not settled and it is too old to send again; read the agent to learn its state.");
@@ -638,7 +655,6 @@ export async function sendPrimaryAgentLinkAct(
       throw refuse(409, CODES.linkPaused, "The other company's server has not confirmed this link yet.");
     }
   }
-  if ("fromAudit" in accepted) return { receipt: accepted.fromAudit, created: false };
   const { row, link, action, created } = accepted;
   if (action === "answer") return { receipt: receiptOf(row, true), created: false };
   if (action === "status") {
@@ -667,9 +683,10 @@ export async function readPrimaryAgentLinkAct(db: Db, actor: PrimaryAgentLinkSen
     const link = evaluation.link;
     const [row] = await tx.select().from(primaryAgentLinkActs).where(and(eq(primaryAgentLinkActs.companyId, link.companyId),
       eq(primaryAgentLinkActs.linkId, link.id), eq(primaryAgentLinkActs.direction, "outbound"), eq(primaryAgentLinkActs.actId, actId)));
-    if (row) return receiptOf(row, true);
+    if (row && !isExpired(row, new Date())) return receiptOf(row, true);
+    // Past its retention (purged or not), the projection is never answered again: the status stands in the audit row.
     const audited = await auditOf(tx, link, actId, "act_sent");
-    if (audited) return receiptFromAudit(audited, link.id);
+    if (row || audited) throw receiptExpired(actId, audited, row ?? null);
     throw refuse(404, "not_found", "Act not found.");
   });
 }
@@ -773,6 +790,11 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
     if (prior) {
       if (prior.requestSha256 !== requestSha256) {
         return { answer: exchangeRefusal(409, ACT_CODES.idempotencyConflict, "This act id was already used for another request.") };
+      }
+      // Past its retention (purged or not), a receipt answers only the status its audit row keeps, never the projection.
+      if (isExpired(prior, new Date())) {
+        const kept = await auditOf(tx, link, actId, "act_received");
+        return { answer: kept ? auditAnswer(kept) : stateAnswer(actId, "outcome_unknown") };
       }
       if (prior.state === "settled") return { answer: settledAnswer(prior, true) };
       // Past its bound an act still in progress was left by a stopped process: its outcome is unknown, and it never runs again.

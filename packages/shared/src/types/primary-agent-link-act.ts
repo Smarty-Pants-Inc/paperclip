@@ -46,8 +46,9 @@ export const PRIMARY_AGENT_LINK_ACTS_PER_HOUR = 60;
  */
 export const PRIMARY_AGENT_LINK_ACT_STATEMENTS_PER_HALF = 20;
 /**
- * How long a receipt and its projection are kept on each server. The act's identity and status stay in its audit row
- * for the audit's life, so after the receipt is gone a repeat is answered from the audit row and never runs again.
+ * How long a receipt and its projection are kept on each server. Past it the receipt is expired, whether or not it was
+ * purged yet: a read and a repeat are refused `act_receipt_expired` with the status from the act's audit row, which
+ * stays for the audit's life, and the act never runs again.
  */
 export const PRIMARY_AGENT_LINK_ACT_RECEIPT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 /** The sender repeats an unsettled act only within this long of sending it. */
@@ -92,6 +93,8 @@ export const PRIMARY_AGENT_LINK_ACT_REFUSAL_CODES = {
   inProgress: "act_in_progress",
   /** An unsettled act older than the repeat window is not sent again: read the agent to learn its state. */
   repeatExpired: "act_repeat_expired",
+  /** The act's receipt is past its retention: its projection is gone, its status stands, and it never runs again. */
+  receiptExpired: "act_receipt_expired",
   /** The run's task is not the person's own chat, or its start was not the person's own message in it. */
   originNotPerson: "origin_not_person",
   /** The person's message was joined in the run by input the person did not write. */
