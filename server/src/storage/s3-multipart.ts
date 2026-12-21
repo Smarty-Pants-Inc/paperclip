@@ -207,18 +207,35 @@ async function readFilePart(handle: FileHandle, target: Buffer, start: number, l
   return target.subarray(0, length);
 }
 
+/** Slices of a part go out at most this size at a time. One 8 MiB write would
+ * make the TLS layer hold the whole part's ciphertext at once, which also
+ * counts as external memory. */
+const FILE_PART_SLICE_BYTES = 64 * 1024;
+
 /** A part's body. Its bytes are read from disk into `target` only when the
- * request first asks for them, as a file stream would, then go as one chunk.
- * Every read is kept in `reads`, so the buffer is not reused while one runs. */
+ * request first asks for them, as a file stream would. They then go out as
+ * views of that buffer, one slice each time the request asks for more, so no
+ * new buffer is made. Every read is kept in `reads`, so the buffer is not
+ * reused while one runs. */
 function filePartBody(handle: FileHandle, target: Buffer, start: number, length: number, reads: Promise<unknown>[]) {
-  let started = false;
+  let part: Buffer | null = null, offset = 0, started = false, ended = false;
+  const pushSlices = (stream: Readable) => {
+    while (part && !ended) {
+      if (offset >= part.length) { ended = true; stream.push(null); return; }
+      const slice = part.subarray(offset, Math.min(offset + FILE_PART_SLICE_BYTES, part.length));
+      offset += slice.length;
+      if (!stream.push(slice)) return;
+    }
+  };
   return new Readable({
+    highWaterMark: FILE_PART_SLICE_BYTES,
     read() {
+      if (part) { pushSlices(this); return; }
       if (started) return;
       started = true;
       const reading = readFilePart(handle, target, start, length);
       reads.push(reading.catch(() => undefined));
-      reading.then(chunk => { this.push(chunk); this.push(null); }, error => this.destroy(error));
+      reading.then(chunk => { part = chunk; pushSlices(this); }, error => this.destroy(error));
     },
   });
 }
