@@ -85,6 +85,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -344,7 +345,7 @@ import { ScrollToBottom } from "../components/ScrollToBottom";
 import { StatusIcon } from "../components/StatusIcon";
 import { PriorityIcon } from "../components/PriorityIcon";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
-import { Identity } from "../components/Identity";
+import { Identity, deriveInitials } from "../components/Identity";
 import {
   PluginSlotMount,
   PluginSlotOutlet,
@@ -392,7 +393,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { formatIssueActivityAction } from "@/lib/activity-format";
+import { formatActivityActedVia, formatIssueActivityAction } from "@/lib/activity-format";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
@@ -476,6 +477,7 @@ import { AgentQueueWaitChip } from "@/components/AgentQueueWait";
 import { agentQueueWaitOf, isWaitingToStart } from "@/lib/agent-queue-wait";
 import { taskStatusIconProps } from "@/lib/task-status-presentation";
 import { openSafeUrl } from "@/lib/safe-url";
+import { announceSameTaskRoute } from "@/lib/open-route.fork";
 
 
 const LazyIssuesList = lazy(() =>
@@ -941,9 +943,13 @@ function ActorIdentity({
   if (evt.actorType === "system") return <Identity name="System" size="sm" />;
   if (evt.actorType === "user") {
     const profile = userProfileMap?.get(id);
+    const name = profile?.label ?? "User";
+    // A change through one of the person's API keys or a connected assistant names it beside them.
+    const actedVia = formatActivityActedVia(evt.actedVia);
     return (
       <Identity
-        name={profile?.label ?? "User"}
+        name={actedVia ? `${name} ${actedVia}` : name}
+        initials={deriveInitials(name)}
         avatarUrl={profile?.image}
         size="sm"
       />
@@ -1213,6 +1219,18 @@ export function useTaskDetailInterfaceMode(conversationMode = false) {
   };
 }
 
+// Only a mobile task chat locks the page unconditionally. Desktop chats
+// (including Classic) lock it while the visual keyboard is open.
+function TaskDocumentViewport({ mobile }: { mobile: boolean }) {
+  // Descendants measure the viewport in their first layout effects.
+  useInsertionEffect(() => {
+    const root = document.documentElement;
+    root.dataset.taskViewport = mobile ? "mobile" : "keyboard";
+    return () => { delete root.dataset.taskViewport; };
+  }, [mobile]);
+  return null;
+}
+
 export function IssueDetailLoadingState({
   headerSeed,
   titleEditor,
@@ -1239,6 +1257,7 @@ export function IssueDetailLoadingState({
   }
   if (taskChatShellEnabled) {
     return <div data-task-chat-shell="" className="flex h-full min-h-0 w-full flex-1 flex-col">
+      <TaskDocumentViewport mobile={isMobile} />
       <TaskChatLoadingShell mobile={isMobile} streamlined={streamlinedUiEnabled} />
     </div>;
   }
@@ -7531,11 +7550,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         location.search,
       );
       const taskPath = createIssueDetailPath(canonicalRef);
+      const pathname = taskCompany
+        ? `/${taskCompany.issuePrefix}${taskPath}`
+        : taskPath;
+      // Fork: loadedIssue is this route's task, so an open being timed continues.
+      announceSameTaskRoute(location.pathname, pathname);
       navigate(
         {
-          pathname: taskCompany
-            ? `/${taskCompany.issuePrefix}${taskPath}`
-            : taskPath,
+          pathname,
           search: legacyQuery ? "" : location.search,
           hash: location.hash,
         },
@@ -9859,6 +9881,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               : "max-w-3xl space-y-6"
           }
         >
+          {(taskChatShellEnabled || (!isMobile && resolvedDetailTab === "chat")) && (
+            <TaskDocumentViewport mobile={isMobile} />
+          )}
           {error && coreIssueQuery.data && !isTransientError(error) ? (
             <div role="status" className="flex items-center gap-2 text-sm text-muted-foreground">
               Some task details could not be loaded.

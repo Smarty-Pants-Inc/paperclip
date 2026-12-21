@@ -14,7 +14,7 @@ import { aiConnectionService } from "../services/ai-connections.js";
 import { companyService } from "../services/companies.js";
 
 // The migration that records off for companies already on Subscription only before this change.
-const backfill = path.resolve(import.meta.dirname, "../../../packages/db/src/migrations/0597_google_sign_in_credits_off.sql");
+const backfill = path.resolve(import.meta.dirname, "../../../packages/db/src/migrations/0603_google_sign_in_credits_off.sql");
 
 const signIn = JSON.stringify({
   client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com", client_secret: "fixture-client-secret",

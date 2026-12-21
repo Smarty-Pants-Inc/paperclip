@@ -10,7 +10,11 @@ import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
 import { toolPolicies } from "@paperclipai/db";
-import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { directAppToolName } from "@paperclipai/shared";
+import { assignedToolName, CALL_TOOL, SEARCH_TOOL, registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
+import { liveAppsForExecution } from "../services/native-runtime/live-assigned-mcp-tools.js";
+import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
+import oldContext from "./fixtures/pi-v8-context.fork.json" with { type: "json" };
 import { toolAccessService } from "../services/tool-access.js";
 import { mcpSkillsService } from "../services/mcp-skills.js";
 import { agentInstructionsService } from "../services/agent-instructions.js";
@@ -175,6 +179,29 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     return { run: run!, configured, session };
   }
 
+  async function selectPiRun(agent: typeof agents.$inferSelect, issue: typeof issues.$inferSelect,
+    run: typeof heartbeatRuns.$inferSelect, ready: Awaited<ReturnType<typeof prepareRun>>, freshness?: Record<string, unknown>) {
+    const now = new Date();
+    return selectHeartbeatRuntime(db, {
+      run, agent, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
+        runtimeConfig: {}, adapterConfig: agent.adapterConfig, agent, issue, target: null, workspaceId: null }),
+      task: { issueRef: issue, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: "Continue" },
+        executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
+      session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: ready.session.taskResumeSessionId,
+        configFreshness: freshness, isFailedChatRunRetry: false, getFreshSessionHandoff: ready.session.getFreshSessionHandoff,
+        authorizeSavedContext: ready.session.authorizeSavedContext, instructionsReplayed: ready.session.instructionsReplayed },
+      workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
+        executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: { id: randomUUID(), companyId: agent.companyId,
+          environmentId: null, executionWorkspaceId: null, issueId: issue.id, heartbeatRunId: run.id, status: "active", leasePolicy: "ephemeral", provider: null,
+          providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null,
+          metadata: null, createdAt: now, updatedAt: now } } },
+      config: { runtimeConfig: ready.configured.runtimeConfig, runtimeSkillEntries: ready.configured.runtimeSkillEntries, runScopedMentionedSkillKeys: [],
+        instructionCopy: null, agentIdentity: undefined, issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
+      recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
+      onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
+    });
+  }
+
   it.each([
     ["environment", true, true, true], ["environment", false, true, true], ["environment", true, false, true],
     ["agent", true, true, true], ["agent", false, true, true], ["agent", true, false, true],
@@ -201,26 +228,8 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await db.insert(toolProfileBindings).values({ companyId, profileId, targetType: "agent", targetId: agentId });
     await db.update(toolConnections).set({ healthStatus: "error" }).where(eq(toolConnections.id, connection.id));
     const prior = await prepareRun(f);
-    const select = async (run: typeof heartbeatRuns.$inferSelect, ready: typeof prior, freshness?: Record<string, unknown>) => {
-      const now = new Date();
-      return selectHeartbeatRuntime(db, {
-        run, agent: agent!, nativeRuntimeResolution: resolveHeartbeatNativeRuntimeMode({ persisted: run, enabled: true,
-          runtimeConfig: {}, adapterConfig: agent!.adapterConfig, agent: agent!, issue: issue!, target: null, workspaceId: null }),
-        task: { issueRef: issue!, issueContext: null, context: { ...run.contextSnapshot, paperclipTaskMarkdown: "Continue" },
-          executionContinuation: null, safeWakeComments: [], safeWakeCommentContext: null, paperclipWakePayload: null, acceptedPlanContinuationWake: false },
-        session: { persistedNativeExecutionInput: null, persistedRunnerProfile: {}, taskResumeSessionId: ready.session.taskResumeSessionId,
-          configFreshness: freshness, isFailedChatRunRetry: false, getFreshSessionHandoff: ready.session.getFreshSessionHandoff },
-        workspace: { persistedExecutionWorkspace: null, executionWorkspace: { cwd: home, repoUrl: null, repoRef: null, branchName: null },
-          executionTarget: null, isDotRun: false, projectRepositoryPaths: [], activeEnvironmentLease: { lease: { id: randomUUID(), companyId,
-            environmentId: null, executionWorkspaceId: null, issueId, heartbeatRunId: run.id, status: "active", leasePolicy: "ephemeral", provider: null,
-            providerLeaseId: null, acquiredAt: now, lastUsedAt: now, expiresAt: null, releasedAt: null, failureReason: null, cleanupStatus: null,
-            metadata: null, createdAt: now, updatedAt: now } } },
-        config: { runtimeConfig: ready.configured.runtimeConfig, runtimeSkillEntries: ready.configured.runtimeSkillEntries, runScopedMentionedSkillKeys: [],
-          instructionCopy: null, agentIdentity: undefined, issueAssigneeOverrides: null, resolvedConfig: {}, managedAiRuntime: undefined },
-        recovery: {}, trace: { providerTraceRequested: false, providerTraceCapture: null }, issuesSvc: issueService(db), runtimeEnv: {},
-        onAdapterEvent: async () => {}, onNativeLifecycleSelected() {}, onProviderResourceDisposition() {}, onNativeOwnershipHeld() {}, stopControllerLease() {},
-      });
-    };
+    const select = (run: typeof heartbeatRuns.$inferSelect, ready: typeof prior, freshness?: Record<string, unknown>) =>
+      selectPiRun(agent!, issue!, run, ready, freshness);
     const [running] = await db.update(heartbeatRuns).set({ status: "running", nativeSessionId: sessionId }).where(eq(heartbeatRuns.id, prior.run.id)).returning();
     const selected = await select(running!, prior);
     if (!selected.selected || !selected.nativeExecution || !("runtimeContext" in selected.nativeExecution)) throw new Error("No Pi execution");
@@ -297,6 +306,103 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
   });
 
   const bumpSkill = (f: Fixture) => f.skills.updateFile(f.companyId, f.skill.id, "SKILL.md", `# Hiring models\nVersion ${randomUUID()}.\n`);
+
+  it.each(["add", "remove", "add with skill and instructions", "unchanged", "already live"])(
+    "Pi refreshes app declarations across discovery: %s", async change => {
+      const f = await seed();
+      const { companyId, agentId, issueId } = f;
+      await db.update(agents).set({ status: "running" }).where(eq(agents.id, agentId));
+      const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, companyId);
+      await db.update(toolConnections).set({ config: { url: "http://127.0.0.1:9/mcp" } }).where(eq(toolConnections.id, connection.id));
+      const access = toolAccessService(db);
+      const grant = () => access.finishGalleryAppConnection(companyId, connection.id, {
+        enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [agentId] },
+      });
+      const revoke = () => access.putConnectionInstalls(connection.id, { installs: [] });
+      const gateway = createTestToolGatewayService(db);
+      registerAssignedMcpGateway(db, gateway);
+      if (!change.startsWith("add")) await grant();
+      const read = async (id: string) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!;
+      const expectedDirect = async (runId: string) => {
+        const binding = { companyId, agentId, issueId, runId };
+        const session = await gateway.createSession(binding);
+        try {
+          const allowed = await gateway.resolveRunTools({ ...binding, sessionToken: session.token, catalogEntryIds: [catalogEntry.id] });
+          return allowed.map(tool => directAppToolName(assignedToolName(tool.name), tool.operationDigest));
+        } finally { await gateway.revokeSession({ companyId, sessionId: session.id, agentScope: { agentId, runId } }); }
+      };
+      const select = async () => {
+        const ready = await prepareRun(f);
+        expect(ready.session.resetTaskSession, String(ready.session.sessionResetReason)).toBe(false);
+        const [agent] = await db.select().from(agents).where(eq(agents.id, agentId));
+        const [run] = await db.update(heartbeatRuns).set({ status: "running" })
+          .where(eq(heartbeatRuns.id, ready.run.id)).returning();
+        const selected = await selectPiRun(agent!, issue!, run!, ready);
+        if (!selected.selected || !selected.nativeExecution || !("runtimeContext" in selected.nativeExecution)) throw new Error("Missing Pi execution");
+        expect(selected.toolRefreshOnResume).toBe(true);
+        return { execution: selected.nativeExecution, selected, runId: run!.id, agent: agent!, session: ready.session };
+      };
+      const first = await select();
+      const saved = first.execution;
+      const sessionId = saved.session.normalizedSessionId!;
+      f.sessionId = sessionId as typeof f.sessionId;
+      await createHeartbeatRunState(db).upsertTaskSession({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+        sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, first.session.configuredModel, first.session.sessionConfigMetadata),
+        sessionDisplayId: sessionId, lastRunId: first.runId, lastError: null });
+      const legacy = () => resolveNativeRuntimeMcpSnapshot({ db, agent: first.agent, runId: first.runId });
+      const prior = await legacy();
+      const previousNames = await expectedDirect(first.runId);
+      expect(previousNames).toHaveLength(change.startsWith("add") ? 0 : 1);
+      if (change !== "already live") {
+        saved.runtimeContext.prompt = oldContext.prompt;
+        saved.runtimeContext.mcp = prior;
+        saved.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(saved.runtimeContext);
+      }
+      const [source] = await db.update(heartbeatRuns).set({ status: "succeeded", driverKind: "pi_rpc", runnerProfileJson: {
+        ...(await read(first.runId)).runnerProfileJson, nativeExecutionInput: saved,
+        sessionCheckpoint: { backendKind: "runner", driverKind: "pi_rpc", sessionId: "prior-thread", providerSessionId: "prior-thread",
+          identity: { ...saved.binding, sessionId } },
+      } }).where(eq(heartbeatRuns.id, first.runId)).returning();
+      if (change.startsWith("add")) await grant();
+      if (change === "remove") await revoke();
+      const edited = change === "add with skill and instructions";
+      if (edited) { await bumpSkill(f); await editInstructions(f); }
+      expect((await legacy()).digest === prior.digest).toBe(change === "unchanged" || change === "already live");
+      const next = await select();
+      const current = next.execution;
+      expect(current.runtimeContext.mcp).toMatchObject({ assignmentSetId: LIVE_APP_CONTRACT, bindingId: null });
+      expect(current.runtimeContext.prompt.revision).toBe("paperclip-execution.v9");
+      expect.soft(current.session.normalizedSessionId).toBe(sessionId);
+      expect.soft((await read(next.runId)).runnerProfileJson?.sessionCheckpoint).toMatchObject({ providerSessionId: "prior-thread" });
+      if (edited) {
+        expect.soft(next.selected.allowPiInstructionChange).toBe(true);
+        expect.soft(next.selected.allowPiSkillVersionChange).toBe(true);
+        expect(rebindNativeSessionCheckpoint({ previousRun: source!, currentExecution: current, toolRefreshOnResume: true,
+          piLegacyMcpDigest: prior.digest, allowPiInstructionChange: true })).toBeNull();
+        expect(rebindNativeSessionCheckpoint({ previousRun: source!, currentExecution: current, toolRefreshOnResume: true,
+          piLegacyMcpDigest: prior.digest, allowPiSkillVersionChange: true })).toBeNull();
+      }
+      const apps = await liveAppsForExecution(db, current);
+      if (!apps) throw new Error("No live app catalog");
+      const authority = new PaperclipRunnerToolAuthority(db, { ...current.binding, assignedMcpTools: apps });
+      try {
+        await authority.prepareDirectTools();
+        const direct = await expectedDirect(next.runId);
+        expect(direct).toHaveLength(change === "remove" ? 0 : 1);
+        expect(apps.definitions().map(tool => tool.name)).toEqual([SEARCH_TOOL, CALL_TOOL, ...direct]);
+        expect(authority.definitions().map(tool => tool.name)).toEqual(expect.arrayContaining([SEARCH_TOOL, CALL_TOOL, ...direct]));
+        if (change === "remove") {
+          expect(authority.definitions().map(tool => tool.name)).not.toContain(previousNames[0]);
+          await expect(apps.execute({ tool: previousNames[0]!, arguments: {} })).rejects.toThrow("assigned_mcp_tool_unknown");
+        }
+        if (change === "add") {
+          // Even a declaration already handed to the provider is not authority to call it.
+          await revoke();
+          await expect(apps.execute({ tool: direct[0]!, arguments: {} })).rejects.toMatchObject({ status: 403 });
+        }
+      } finally { authority.close(); }
+    }, 90_000);
 
   it("a skill version bump alone and an instructions edit alone keep the session, and the edit is carried as the turn's notice", async () => {
     const f = await seed();

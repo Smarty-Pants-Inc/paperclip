@@ -241,6 +241,28 @@ function formatToolLabel(details: ActivityDetails): string {
   return googleWorkspaceToolTitle(name, title) ?? name.replace(/[._-]+/g, " ");
 }
 
+/**
+ * How a person's change reached the server, shown beside their name: "via key “Build bot”" for one of their API keys,
+ * "via assistant “Example Client”" for an assistant they connected. The names are labels: a key's name is what its
+ * owner typed, an assistant's is the name it registered for itself.
+ *
+ * Pass the entry's top-level `actedVia`, which only the server sets. Never pass anything from `details`: an older
+ * entry's `details.actedVia` may have been written by a caller, so it is not an origin.
+ */
+export function formatActivityActedVia(via?: unknown): string | null {
+  if (!via || typeof via !== "object" || Array.isArray(via)) return null;
+  const record = via as Record<string, unknown>;
+  if (record.kind === "user_key") {
+    const name = readText(record.keyName);
+    return name ? `via key “${name}”` : "via an API key";
+  }
+  if (record.kind === "assistant_grant") {
+    const name = readText(record.clientName);
+    return name ? `via assistant “${name}”` : "via a connected assistant";
+  }
+  return null;
+}
+
 export function formatActivityEntityLabel(entityType: string, details?: Record<string, unknown> | null): string {
   const name = readText(details?.name);
   if (entityType === "tool_application" && name) return name;

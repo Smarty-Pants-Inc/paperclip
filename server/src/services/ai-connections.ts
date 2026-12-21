@@ -17,6 +17,7 @@ import {
   companies,
   companyMemberships,
   companySecrets,
+  companySecretVersions,
   userSecretDefinitions,
   connectionGrants,
   connectionGrantMembers,
@@ -802,6 +803,7 @@ export function aiConnectionService(db: Db) {
         )
           throw forbidden("Login target mismatch");
       }
+      let lockedGrant: typeof connectionGrants.$inferSelect | undefined;
       if (reconnect) {
         const [current] = await tx
           .select()
@@ -814,6 +816,7 @@ export function aiConnectionService(db: Db) {
           current.updatedAt.getTime() > attemptStartedAt.getTime()
         )
           throw unprocessable("The connection changed. Start reconnect again.");
+        lockedGrant = current;
       }
       let secretId = reconnect?.grant.credentialSecretRefs.find(
         (r) => r.configPath === "ai.credential",
@@ -833,12 +836,37 @@ export function aiConnectionService(db: Db) {
         if (!privateSlot) secretId = undefined;
       }
       if (!verifiedCredential) { secretId = undefined; }
-      else if (secretId)
-        await secrets.rotate(
-          secretId,
-          { value: verifiedCredential },
-          { userId },
-        );
+      else if (secretId) {
+        // Compare the stored credential fingerprint, never the secret itself. Saving the same
+        // credential again leaves its version and session epoch untouched.
+        const [secret] = await tx.select({ latestVersion: companySecrets.latestVersion, status: companySecrets.status })
+          .from(companySecrets)
+          .where(and(eq(companySecrets.companyId, companyId), eq(companySecrets.id, secretId)))
+          .for("update");
+        const [version] = secret
+          ? await tx.select({
+              status: companySecretVersions.status,
+              fingerprintSha256: companySecretVersions.fingerprintSha256,
+              revokedAt: companySecretVersions.revokedAt,
+            })
+            .from(companySecretVersions)
+            .where(and(
+              eq(companySecretVersions.secretId, secretId),
+              eq(companySecretVersions.version, secret.latestVersion),
+            ))
+          : [];
+        const fingerprint = createHash("sha256").update(verifiedCredential).digest("hex");
+        const currentVersionUsable = version?.status === "current"
+          && version.revokedAt === null
+          && version.fingerprintSha256 === fingerprint;
+        const activeUnrevokedGrant = lockedGrant?.status === "active" && lockedGrant.revokedAt === null;
+        if (!activeUnrevokedGrant || secret?.status !== "active" || !currentVersionUsable)
+          await secrets.rotate(
+            secretId,
+            { value: verifiedCredential },
+            { userId },
+          );
+      }
       else if (input.ownership === "personal") {
         const [existingDefinition] = await tx.select().from(userSecretDefinitions)
           .where(and(eq(userSecretDefinitions.companyId, companyId), eq(userSecretDefinitions.key, `ai_${grantId.replaceAll("-", "_")}`)));
