@@ -192,7 +192,25 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
   }
 
-  it.each([["in_progress", "chat"], ["in_progress", "chat after reconciliation"], ["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
+  async function checkDispatch(f: Awaited<ReturnType<typeof recover>>, expected: boolean) {
+    // Hold capacity so no provider starts. The scheduler visits the entire database;
+    // count only this task's durable receipt, even if another check also came due.
+    const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
+    try {
+      const heartbeat = heartbeatService(f.db);
+      const tick = await heartbeat.tickIssueMonitors();
+      if (expected) expect.soft(tick.triggered).toBeGreaterThan(0);
+      await heartbeat.tickIssueMonitors();
+      const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
+      expect(wakes.map(wake => wake.runId)).toEqual(expected ? [expect.any(String)] : []);
+    } finally {
+      await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+    }
+  }
+
+  it.each([["in_progress", "chat"], ["in_progress", "chat after reconciliation"], ["in_review", "due"],
+    ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
     "settles the preserved %s schedule once: %s", async (status, scenario) => {
       const f = await recover(status, scenario);
       expect.soft(f.owner).toMatchObject({ phase: "committed", failureCode: null });
@@ -234,20 +252,11 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         expect(await f.decisions()).toEqual(decisions);
         expect(await f.holds()).toHaveLength(0);
       } else {
-        // Hold capacity so the durable wake can be counted before a provider runs.
-        const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
-        const heartbeat = heartbeatService(f.db);
         if (scenario === "chat after reconciliation") {
-          await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+          await heartbeatService(f.db).reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
           expect.soft(await f.task()).toMatchObject({ status, conversationState: "active" });
         }
-        const tick = await heartbeat.tickIssueMonitors();
-        expect.soft(tick.triggered).toBe(scenario === "future" ? 0 : 1);
-        await heartbeat.tickIssueMonitors();
-        const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
-          eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
-        expect(wakes).toHaveLength(scenario === "future" ? 0 : 1);
-        await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+        await checkDispatch(f, scenario !== "future");
       }
     }, 60_000);
 
@@ -258,7 +267,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       expect.soft(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
       expect(await f.decisions()).toMatchObject([{ reasonCode: "durable_dependency_blocker_bound" }]);
       expect(await f.holds()).toHaveLength(0);
-      expect((await heartbeatService(f.db).tickIssueMonitors()).triggered).toBe(0);
+      await checkDispatch(f, false);
     }, 60_000);
 
   it("parks the answered chat normally if a person clears the recovered schedule before reconciliation", async () => {
@@ -272,7 +281,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const heartbeat = heartbeatService(f.db);
     await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
     expect(await f.task()).toMatchObject({ status: "in_review", conversationState: "waiting", monitorNextCheckAt: null });
-    expect((await heartbeat.tickIssueMonitors()).triggered).toBe(0);
+    await checkDispatch(f, false);
   }, 60_000);
 
   it("still settles a saved response wake without scheduling a monitor", async () => {
