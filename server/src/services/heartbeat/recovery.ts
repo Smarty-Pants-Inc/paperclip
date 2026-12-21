@@ -1135,6 +1135,11 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
       if (options?.trigger !== "same_run_retry") noteReattachRunsClaimed(claims.map(claim => claim.runId));
       for (const disposition of dispositions) {
+        if (disposition.kind === "ordinary_retry") {
+          // The due sweep hands these back to the ordinary claimant below. Startup has no such sweep.
+          if (options?.trigger !== "same_run_retry") scheduleNativeSessionResumeDispatch(disposition.runId, now);
+          continue;
+        }
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
@@ -2586,9 +2591,12 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       return new Set<string>();
     }
 
-    const remoteRetryClaims = remoteRetryRunIds.length
-      ? (await recoverNativeRunsAfterRestart(now, remoteRetryRunIds, { skipDelegatedWork: true, trigger: "same_run_retry" })).claims
-      : [];
+    const restart = remoteRetryRunIds.length
+      ? await recoverNativeRunsAfterRestart(now, remoteRetryRunIds, { skipDelegatedWork: true, trigger: "same_run_retry" })
+      : null;
+    for (const disposition of restart?.dispositions ?? []) {
+      if (disposition.kind === "ordinary_retry") claimableNativeRunIds.add(disposition.runId);
+    }
 
     // An explicit result-less retryable failure resumes on the original run.
     // The database lease is claimed before dispatch so concurrent service
@@ -2629,7 +2637,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
             return [];
           });
     const resumedRunIds = new Set(
-      [...nativeResumeClaims, ...remoteRetryClaims].map((claim) => claim.runId),
+      [...nativeResumeClaims, ...(restart?.claims ?? [])].map((claim) => claim.runId),
     );
 
     return resumedRunIds;
