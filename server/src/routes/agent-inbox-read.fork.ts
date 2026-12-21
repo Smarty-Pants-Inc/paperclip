@@ -90,7 +90,7 @@ export async function recordAgentInboxRead(db: Db, req: Request, companyId: stri
     action: "inbox.read_by_agent",
     entityType: "user",
     entityId: targetUserId,
-    // Which right allowed it: a grant, or the person's own switch (allow_owner_switch).
+    // Which right allowed it: a grant (its own reason), or the person's own switch in their chat turn (allow_owner_switch).
     details: { itemCount, ...(reason ? { reason } : {}) },
   });
 }

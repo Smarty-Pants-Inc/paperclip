@@ -70,11 +70,19 @@ function chatMessageCommentId(row: WakeRow, personUserId: string, issueId: strin
 
 export async function evaluatePersonMessageOrigin(
   db: Db,
-  input: { companyId: string; agentId: string; runId: string; personUserId: string },
+  input: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    personUserId: string;
+    /** Also require the run to be running now: a run that has ended is not origin A for a new request. */
+    liveRun?: boolean;
+  },
 ): Promise<PersonMessageOriginResult> {
   const [run] = await db
     .select({
       id: heartbeatRuns.id,
+      status: heartbeatRuns.status,
       issueId: heartbeatRuns.issueId,
       wakeupRequestId: heartbeatRuns.wakeupRequestId,
       retryOfRunId: heartbeatRuns.retryOfRunId,
@@ -88,6 +96,7 @@ export async function evaluatePersonMessageOrigin(
     ))
     .limit(1);
   if (!run) return refuse("origin_unproven");
+  if (input.liveRun && run.status !== "running") return refuse("origin_not_person");
   const context = readObject(run.contextSnapshot);
   if (readString(context.executionIdentityCause) === "company_default") return refuse("origin_not_person");
 
@@ -199,4 +208,41 @@ export async function evaluatePersonMessageOrigin(
   if (contextCommentIds.some((id) => !verified.has(id))) return refuse("origin_mixed");
 
   return { ok: true, issueId, originCommentId, verifiedCommentIds: [...verified] };
+}
+
+const RUN_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The credential of one request, as the server authenticated it. */
+export type PersonMessageRequestActor = {
+  type?: string | null;
+  agentId?: string | null;
+  companyId?: string | null;
+  runId?: string | null;
+  onBehalfOfUserId?: string | null;
+  authorizingUserId?: string | null;
+  keyScope?: { kind?: string } | null;
+};
+
+/**
+ * Whether one request of an agent comes from origin A: the request names a live run of this agent in this company,
+ * acting for the person, with the agent's own credential (no outside authorizer, a standard key scope), and the
+ * person's own message in their own chat with this agent started that run with nothing else joined
+ * (evaluatePersonMessageOrigin, the same test the answers use). An agent key with no run, a run that has ended, a
+ * routine, a monitor, an assignment, another agent's comment, a continuation, a mixed wake, a retry without its own
+ * record and a run whose person came from the company's default are not origin A.
+ */
+export async function requestFromPersonMessage(
+  db: Db,
+  input: { companyId: string; agentId: string; personUserId: string; actor: PersonMessageRequestActor },
+): Promise<boolean> {
+  const { actor } = input;
+  const runId = actor.runId?.trim();
+  if (actor.type !== "agent" || actor.agentId !== input.agentId || actor.companyId !== input.companyId) return false;
+  if (!runId || !RUN_ID_RE.test(runId)) return false;
+  if (actor.authorizingUserId) return false;
+  if (actor.keyScope && actor.keyScope.kind !== "standard") return false;
+  if (actor.onBehalfOfUserId?.trim() !== input.personUserId) return false;
+  const origin = await evaluatePersonMessageOrigin(db, { companyId: input.companyId, agentId: input.agentId, runId,
+    personUserId: input.personUserId, liveRun: true });
+  return origin.ok;
 }

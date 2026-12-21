@@ -12,7 +12,8 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
   primaryAgentListed: boolean("primary_agent_listed").notNull().default(true),
   /**
    * The person's own switch: their current primary agent may answer the cards and approvals that are theirs, and may read
-   * their Inbox while it is on (decided at the time of the read; no grant row is written). Off by default; only they set it.
+   * their Inbox, in a run their own chat message started (decided at each read; no grant row is written). Off by default;
+   * only they set it.
    */
   primaryAgentAnswersEnabled: boolean("primary_agent_answers_enabled").notNull().default(false),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),

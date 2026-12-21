@@ -141,8 +141,8 @@ export function primaryAgentService(db: Db) {
     },
     /**
      * The person's own switch: their current primary agent may answer the cards and approvals that are theirs, and read
-     * their Inbox while it is on (off by default). The route lets only the signed-in person reach this, for their own
-     * row. It writes no grant and touches none: the read right is decided from the switch at the time of each read.
+     * their Inbox, in a run their own chat message started (off by default). The route lets only the signed-in person
+     * reach this, for their own row. It writes no grant and touches none: the read right is decided at each read.
      * One activity record names the person and the new choice.
      */
     async setAnswersEnabled(companyId: string, userId: string, enabled: boolean) {

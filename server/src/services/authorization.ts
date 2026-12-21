@@ -8,6 +8,7 @@ import {
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agentIsRestricted, INBOX_READ_PERMISSION, parseInboxReadScope } from "./inbox-read-grant-scope.js";
+import { requestFromPersonMessage, type PersonMessageRequestActor } from "./person-message-origin.js";
 import { preparedStatement, preparedStatements } from "./prepared-statements.js";
 import { agentInteractionDenial, type AgentInteractionDenial, type AgentInteractionOperation } from "./agent-interaction-policy.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
@@ -1223,9 +1224,12 @@ export async function primaryAgentOwners(db: Db | DbTransaction, companyId: stri
 }
 
 /**
- * Whether a person's own switch lets this agent read their Inbox now: the switch is on in this company, the agent is
- * the person's current primary agent here (the person's membership active), the agent is not restricted, and the
- * person's inbox agent policy does not refuse it (`disabled`, or an `allowlist` that leaves the agent out).
+ * Whether a person's own switch lets this agent read their Inbox in this request, decided at the read: the switch is on
+ * in this company, the agent is the person's current primary agent here (the person's membership active), the agent is
+ * not restricted, the person's inbox agent policy does not refuse it (`disabled`, or an `allowlist` that leaves the
+ * agent out), and the request comes from a live run of the agent that the person's own message in their own chat with
+ * it started, with nothing else joined (origin A: the same test as the answers, person-message-origin.ts). Outside such
+ * a run the switch gives nothing, and the read is decided as without it.
  */
 export async function ownerSwitchAllowsInboxRead(
   db: Db | DbTransaction,
@@ -1233,8 +1237,11 @@ export async function ownerSwitchAllowsInboxRead(
   userId: string,
   agentId: string,
   agentPermissions: unknown,
+  actor: PersonMessageRequestActor,
 ): Promise<boolean> {
   if (agentIsRestricted(companyId, agentPermissions)) return false;
+  // An agent key with no run, or a run of another agent or company, is never origin A: nothing is read for it.
+  if (actor.type !== "agent" || actor.agentId !== agentId || actor.companyId !== companyId || !actor.runId?.trim()) return false;
   const [preference] = await db.select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
     .from(userCompanyPreferences)
     .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId),
@@ -1246,7 +1253,7 @@ export async function ownerSwitchAllowsInboxRead(
     .where(and(eq(userInboxAgentPolicies.companyId, companyId), eq(userInboxAgentPolicies.userId, userId)));
   if (policy?.mode === "disabled") return false;
   if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(agentId)) return false;
-  return true;
+  return requestFromPersonMessage(db as Db, { companyId, agentId, personUserId: userId, actor });
 }
 
 /** Resolve the agent's current primary binding, never the person who happened to start its run.
@@ -3604,29 +3611,31 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
           explanation: "Actor agent is not active in the target company.",
         });
       }
-      // The person's own switch: while it is on, their current primary agent may read their Inbox, decided now.
-      // No grant row stands for it. Their inbox agent policy still refuses, even where a grant would override it.
-      if (await ownerSwitchAllowsInboxRead(db, companyId, targetUserId, actorAgentId, actorAgent.permissions)) {
-        return allow({
-          action: input.action,
-          reason: "allow_owner_switch",
-          explanation: "Allowed by the person's own switch: their primary agent may read their Inbox while it is on.",
-        });
-      }
       const readGrant = await findGrant(companyId, "agent", actorAgentId, INBOX_READ_PERMISSION);
-      if (!readGrant) {
-        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
-      }
       // Only an explicitly unscoped grant covers every member. Any scope must be exactly { userId } of the
       // requested member; an unknown, blank or extra key never means "no limit" for this key.
-      const readScope = parseInboxReadScope(readGrant.scope);
-      if (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId)) {
+      const readScope = readGrant ? parseInboxReadScope(readGrant.scope) : null;
+      if (readGrant && readScope && (readScope.kind === "everyone" || (readScope.kind === "user" && readScope.userId === targetUserId))) {
         return allow({
           action: input.action,
           reason: "allow_explicit_grant",
           explanation: "Allowed by explicit grant inbox:read.",
           grant: { principalType: "agent", principalId: actorAgentId, permissionKey: "inbox:read", scope: readGrant.scope ?? null },
         });
+      }
+      // The person's own switch, only where no grant allows the read (a grant keeps its own reason, switch on or off):
+      // their current primary agent may read their Inbox in a live run that their own chat message started (origin A),
+      // decided at each read. No grant row stands for it. Their inbox agent policy still refuses it, even where a grant
+      // would override it. Outside such a run the read is decided as without the switch.
+      if (await ownerSwitchAllowsInboxRead(db, companyId, targetUserId, actorAgentId, actorAgent.permissions, input.actor)) {
+        return allow({
+          action: input.action,
+          reason: "allow_owner_switch",
+          explanation: "Allowed by the person's own switch: their primary agent may read their Inbox in the turn their own chat message started.",
+        });
+      }
+      if (!readGrant || !readScope) {
+        return deny({ action: input.action, reason: "deny_missing_grant", explanation: "Missing permission: inbox:read." });
       }
       return deny({
         action: input.action,
