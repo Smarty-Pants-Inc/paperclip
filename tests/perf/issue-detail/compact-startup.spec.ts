@@ -215,6 +215,7 @@ test("a failed linked comment keeps recent messages readable and retries without
   await expect(page.getByRole("button", { name: "More messages", exact: true })).toBeVisible();
 });
 
+// Ruling C, signed
 test("late provider metadata keeps saved PR card geometry stable", async ({ page }) => {
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -241,6 +242,7 @@ test("late provider metadata keeps saved PR card geometry stable", async ({ page
   } finally { release(); }
 });
 
+// Ruling C, signed
 test("the selected responder stays mounted through comment acknowledgement and legacy startup", async ({ page, request }, info) => {
   const source = await (await request.get(`/api/issues/${fixture.id}`)).json();
   const agentResponse = await request.post(`/api/companies/${source.companyId}/agents`, { data: {

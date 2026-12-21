@@ -60,6 +60,7 @@ type LayoutFrame = {
   dockVisible: boolean;
 };
 
+// Ruling C, signed
 async function installMeasurements(page: Page, newestId?: string) {
   await page.addInitScript((latest) => {
     const evidence = { frames: [] as unknown[], shifts: [] as unknown[] };
@@ -115,6 +116,7 @@ test.afterEach(async ({ page }, info) => {
   }
 });
 
+// Ruling C, signed
 test("Inbox click reveals once after reordered initial responses; refresh retains rows", async ({ page }) => {
   await installMeasurements(page, newestCommentId);
   // Exercise the separate reads: a failed chat bootstrap (the list's preload
@@ -139,6 +141,7 @@ test("Inbox click reveals once after reordered initial responses; refresh retain
   await expectStableReveal(page);
 });
 
+// Ruling C, signed
 test("a task the list preloaded reveals once at the latest message, without its own chat reads", async ({ page }) => {
   await installMeasurements(page, newestCommentId);
   const preloaded = page.waitForResponse(response => /\/chat-bootstrap\?/.test(response.url()) && response.ok(), { timeout: 90_000 });
@@ -226,6 +229,7 @@ test("reading anchor survives late media, composer resizing, older history and b
   await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
 });
 
+// Ruling C, signed
 test("explicit comment links resolve older pages before revealing at the target", async ({ page }) => {
   await page.goto(`/${prefix}/issues/${issue.identifier}#comment-${oldestCommentId}`);
   await ready(page);
@@ -234,6 +238,7 @@ test("explicit comment links resolve older pages before revealing at the target"
   await expect.poll(() => linkedTargetError(target)).toBeLessThanOrEqual(2);
 });
 
+// Ruling C, signed
 test("a loaded comment target positions after the reveal deadline when live-run metadata stalls", async ({ page }) => {
   let release!: () => void;
   let metadataReads = 0;
@@ -253,6 +258,7 @@ test("a loaded comment target positions after the reveal deadline when live-run 
   } finally { release(); }
 });
 
+// Ruling C, signed
 test("a late linked comment positions after the reveal deadline without losing the draft", async ({ page }) => {
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
@@ -330,6 +336,7 @@ test("failed initial comments expose retry, then recover without an indefinite s
   await expect(page.getByRole("button", { name: "Retry", exact: true })).toBeHidden();
 });
 
+// Ruling C, signed
 test("mobile reduced-motion cold open and rapid task switching", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ reducedMotion: "reduce" });
@@ -358,6 +365,7 @@ test("mobile reduced-motion cold open and rapid task switching", async ({ page }
 });
 
 for (const mobile of [false, true]) {
+// Ruling C, signed
   test(`same-task comment links and Back restore the mounted ${mobile ? "mobile" : "desktop"} conversation`, async ({ page }) => {
     if (mobile) await page.setViewportSize({ width: 390, height: 844 });
     await page.goto(`/${prefix}/issues/${issue.identifier}`);
