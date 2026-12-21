@@ -134,7 +134,8 @@ export async function materializeNativeResumeRefusedContinuation(input: NativeRe
     eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.runId),
     eq(heartbeatRuns.agentId, input.agentId), eq(heartbeatRuns.nativeIssueId, input.issueId),
   )).for("update");
-  if (!run || run.runtimeMode !== "native" || nativeRunHasStopRequest(run.resultJson)
+  // Fork: a rejected board selection is not permission to start a different conversation.
+  if (!run || run.runtimeMode !== "native" || run.runnerProfileJson?.nativeSelectedResume || nativeRunHasStopRequest(run.resultJson)
     || executionRetryAttemptCount(run, NATIVE_RESUME_REFUSED_CONTINUATION_CODE) >= NATIVE_RESUME_REFUSED_MAX_CONTINUATIONS) return null;
   const reason = providerRefusal ?? await readLeaseResumeRefusal(input);
   if (!reason) return null;
