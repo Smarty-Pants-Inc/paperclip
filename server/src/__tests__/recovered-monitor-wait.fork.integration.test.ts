@@ -4,9 +4,9 @@ import { join } from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
-  issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions } from "@paperclipai/db";
+  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { getStorageService } from "../storage/index.js";
+import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
 import { environmentRuntimeService } from "../services/environment-runtime.js";
 import { heartbeatService } from "../services/heartbeat.js";
@@ -16,7 +16,7 @@ import { nativeSha256 } from "../services/native-runtime/canonical.js";
 import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
-import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
+import { finalizeNativeRun, recordNativeFinalizationFailure, recoverCommittedNativeChatResponse } from "../services/native-runtime/native-run-finalizer.js";
 import { createPluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { prepareRemoteWorkspace, reserveRemoteWorkspace, saveRemoteWorkspace } from "../services/remote-workspaces.js";
 import { recoverRetainedWorkspace } from "../services/workspace-recovery.js";
@@ -30,10 +30,31 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const { db, runId, issueId, native } = await fixture.seedRun(randomUUID());
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
     vi.stubEnv("DATABASE_URL", temporary.connectionString);
-    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "local_disk");
-    vi.stubEnv("PAPERCLIP_STORAGE_LOCAL_DIR", join(runtimeRoot, "objects"));
-    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
+    vi.stubEnv("PAPERCLIP_STORAGE_PROVIDER", "s3");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_FORCE_PATH_STYLE", "true");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_REGION", "us-east-1");
+    vi.stubEnv("PAPERCLIP_STORAGE_S3_BUCKET", "maintenance-test");
+    const endpoint = process.env.PAPERCLIP_TEST_S3_ENDPOINT;
     onTestFinished(() => { vi.unstubAllEnvs(); });
+    if (endpoint) {
+      if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)) throw new Error("Expected an isolated local S3 endpoint");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", endpoint);
+    } else {
+      // The same S3 driver and SDK, pointed at the repository's loopback HTTP boundary.
+      const { server, snapshot } = createMaintenanceS3Boundary();
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      onTestFinished(async () => { await server[Symbol.asyncDispose](); expect(snapshot().errors).toEqual([]); });
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Missing loopback address");
+      vi.stubEnv("PAPERCLIP_STORAGE_S3_ENDPOINT", `http://127.0.0.1:${address.port}`);
+      vi.stubEnv("AWS_ACCESS_KEY_ID", "maintenance-fixture");
+      vi.stubEnv("AWS_SECRET_ACCESS_KEY", "maintenance-fixture");
+      vi.stubEnv("AWS_SESSION_TOKEN", undefined);
+    }
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", randomBytes(32).toString("hex"));
     const pluginId = randomUUID(), provider = `test-${pluginId}`, worker = "stopped-box-copyback-provider.fork.mjs";
     const manifest: PaperclipPluginManifestV1 = {
       id: `test.${pluginId}`, apiVersion: 1, version: "1.0.0", displayName: "Directory sandbox",
@@ -54,7 +75,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const runtime = environmentRuntimeService(db, { pluginWorkerManager: manager });
     const binding = { companyId, issueId, agentId, runId };
     const workspace = await reserveRemoteWorkspace({ db, ...binding, environmentId: env.id, existingWorkspaceId: null,
-      projectId: null, projectWorkspaceId: null, source: { kind: "empty" }, storage: { ...getStorageService(), provider: "s3" } });
+      projectId: null, projectWorkspaceId: null, source: { kind: "empty" } });
     const acquired = await runtime.acquireRunLease({ companyId, agentId, issueId, environment: env as Environment,
       heartbeatRunId: runId, adapterType: "paperclip_runner", persistedExecutionWorkspace: { id: workspace.id, mode: "isolated_workspace" } });
     const remoteCwd = join(runtimeRoot, acquired.lease.providerLeaseId!);
@@ -69,7 +90,16 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await db.insert(authUsers).values({ id: userId, name: "Member", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
     await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
-    await db.update(issues).set({ status, responsibleUserId: userId, checkoutRunId: runId }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ status, responsibleUserId: userId, checkoutRunId: runId,
+      ...(scenario === "chat" ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 1 } : {}),
+    }).where(eq(issues.id, issueId));
+    if (scenario === "chat") {
+      const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
+        conversationSessionGeneration: 1, body: "Check again later." }).returning();
+      await db.update(heartbeatRuns).set({ responsibleUserId: userId,
+        contextSnapshot: { issueId, source: "issue.comment", wakeCommentId: message.id, conversationSessionGeneration: 1 },
+      }).where(eq(heartbeatRuns.id, runId));
+    }
     const monitor = { nextCheckAt: new Date(Date.now() + 8 * 60_000).toISOString(), notes: "Check the result" };
     const response = scenario === "response_wake";
     if (!response && scenario !== "no monitor") await new PaperclipRunnerToolAuthority(db, binding).execute({
@@ -99,6 +129,10 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
     await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
     await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
+    if (scenario === "dependency") {
+      const [prerequisite] = await db.insert(issues).values({ companyId, title: "Review prerequisite", status: "todo" }).returning();
+      await db.insert(issueRelations).values({ companyId, issueId: prerequisite.id, relatedIssueId: issueId, type: "blocks" });
+    }
     const offline = prepared.remoteRoot + ".offline";
     await rename(prepared.remoteRoot, offline);
     for (let pass = 0; pass < 3; pass++) {
@@ -125,7 +159,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
     expect(await resumePreservedResultFinalization(db, companyId, runId)).toBe(true);
-    if (scenario === "due") {
+    if (scenario === "due" || scenario === "chat") {
       // The schedule elapsed during recovery. Advance only the clock, not the receipt or monitor.
       vi.setSystemTime(new Date(Date.parse(monitor.nextCheckAt) + 1));
       onTestFinished(() => { vi.useRealTimers(); });
@@ -139,7 +173,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
   }
 
-  it.each([["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
+  it.each([["in_progress", "chat"], ["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
     "settles the preserved %s schedule once: %s", async (status, scenario) => {
       const f = await recover(status, scenario);
       expect.soft(f.owner).toMatchObject({ phase: "committed", failureCode: null });
@@ -150,6 +184,14 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       expect.soft(decisions).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
       await f.settle();
       expect(await f.decisions()).toEqual(decisions);
+      if (scenario === "chat") {
+        const binding = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
+        await recoverCommittedNativeChatResponse(f.db, binding);
+        await recoverCommittedNativeChatResponse(f.db, binding);
+        const replies = await f.db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId),
+          eq(issueComments.createdByRunId, f.run.id), eq(issueComments.authorAgentId, f.agentId)));
+        expect.soft(replies.map(reply => reply.body)).toEqual([f.resultJson.result.summary]);
+      }
       if (scenario === "person reopens") {
         // The next run of the assignee completes. A further settlement of the
         // original result must not judge the old wait again or open a hold.
@@ -177,14 +219,22 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
         const heartbeat = heartbeatService(f.db);
         const tick = await heartbeat.tickIssueMonitors();
-        expect.soft(tick.triggered).toBe(scenario === "due" ? 1 : 0);
+        expect.soft(tick.triggered).toBe(scenario === "future" ? 0 : 1);
         await heartbeat.tickIssueMonitors();
         const wakes = await f.db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
           eq(agentWakeupRequests.reason, "issue_monitor_due"), eq(agentWakeupRequests.idempotencyKey, `issue-monitor:${f.issueId}:${f.monitor.nextCheckAt}`)));
-        expect(wakes).toHaveLength(scenario === "due" ? 1 : 0);
+        expect(wakes).toHaveLength(scenario === "future" ? 0 : 1);
         await f.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
       }
     }, 60_000);
+
+  it("commits a dependency wait instead of restoring progress over an open prerequisite", async () => {
+    const f = await recover("in_progress", "dependency");
+    expect(f.owner).toMatchObject({ phase: "committed", failureCode: null });
+    expect(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+    expect(await f.decisions()).toMatchObject([{ reasonCode: "durable_dependency_blocker_bound" }]);
+    expect(await f.holds()).toHaveLength(0);
+  }, 60_000);
 
   it("still settles a saved response wake without scheduling a monitor", async () => {
     const f = await recover("in_progress", "response_wake");
