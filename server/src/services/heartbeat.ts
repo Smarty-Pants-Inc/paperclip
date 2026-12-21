@@ -19,6 +19,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { isStopRelayDelivery } from "./deferred-execution-notifications.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { savedDecision } from "./saved-receipt-authority.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
@@ -2789,6 +2790,8 @@ export function heartbeatService(
         issueId &&
         issueContext &&
         !saved && !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
+        !(context.stopRelay === true && await isStopRelayDelivery(db, { companyId: run.companyId,
+          issueId, agentId: run.agentId, runId: run.id })) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,
           issueStatus: issueContext.status,

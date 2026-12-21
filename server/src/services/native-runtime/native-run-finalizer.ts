@@ -1,5 +1,6 @@
 import { HttpError } from "../../errors.js";
 import { settleProviderReturnedStopInput } from "../person-stop-before-turn.js";
+import { isStopRelayDelivery } from "../deferred-execution-notifications.js";
 import { crossProcessWorkEnabled } from "../cross-process-work.js";
 import { settleOvertakenPersonStop } from "./native-person-stop-delivery.js";
 import { notifyNativeEnvironmentSettlement } from "../native-environment-settlement-notifications.js";
@@ -2374,11 +2375,14 @@ export async function finalizeNativeRun(input: {
     else if (stoppedStatusOverride || stoppedContinuation)
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: authoritativeStatus(authoritativeIssue.status),
         reasonCode: NATIVE_RESPONSE_WAKE_WAITING_REASON, unblockDescriptor: null, effects: [{ kind: "release_checkout" }] };
-    // A verified stall notice owns no task transition, even when its result
+    // A verified stall or stop notice owns no task transition, even when its result
     // would request review, completion or a different blocker. Keep governance
     // and workspace repair, never schedule more work from the notification.
     if (authoritativeIssue.status === "blocked" && run.wakeupRequestId &&
-        coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId)) {
+        (coordinator.recoveryHistory?.some(entry => record(entry).blockerStallWakeId === run.wakeupRequestId) ||
+          (run.contextSnapshot?.stopRelay === true && await isStopRelayDelivery(input.db, {
+            companyId: run.companyId, issueId: authoritativeIssue.id, agentId: run.agentId, runId: run.id,
+          })))) {
       proposedDecision = { ...proposedDecision, statusAction: "preserve", toStatus: "blocked", unblockDescriptor: null,
         effects: proposedDecision.effects.filter(effect => effect.kind === "create_interaction" || effect.kind === "release_checkout" ||
           effect.kind === "release_run_resources" || (effect.kind === "record_finalization_error" && effect.cause === "workspace_finalization_failed")) };

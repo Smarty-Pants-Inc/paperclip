@@ -33,6 +33,7 @@ import { and, desc, eq, gt, inArray, isNull, ne, notInArray, or, sql, type Place
 import { agents, agentWakeupRequests, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues, type Db } from "@paperclipai/db";
 import { ISSUE_BLOCKER_STALLED_WAKE_REASON, isUuidLike, readRemoteWorkspaceAuthority, type IssueBlockerStalledWakeContext,
   type IssueBlockerStallRelation } from "@paperclipai/shared";
+import { CONTINUATION_REFUSAL_EXHAUSTED_CAUSE, dependencyStopKey } from "./dependency-stop.fork.js";
 import { logActivity } from "../activity-log.js";
 import { REFUSED_ASSIGNMENT_POLICY, isAssignmentRefusal } from "../project-access-denial.js";
 import { recheckRefusedAssignment, refusedAssignmentRoute } from "./assignment-refusal.js";
@@ -440,22 +441,35 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         // still delivers the stall. Failed runs carrying this stall (the keyed
         // wake's run, or a resource-wait retry that keeps its context) are
         // retried after a doubling wait, and not after MAX_FAILED_STALL_DELIVERIES.
+        // The cap outbox becomes coalesced at admission, even when setup later
+        // fails. The dispatch receipt and its run, not that link, own delivery.
+        const stopKey = stall.cause === CONTINUATION_REFUSAL_EXHAUSTED_CAUSE
+          ? dependencyStopKey(waiter.id, stall.issueId, stall.actionId) : null;
+        const keys = stopKey ? [idempotencyKey, stopKey] : [idempotencyKey];
         const [prior] = await db.select({
-          delivered: sql<boolean>`coalesce(bool_or(${inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES)}), false)`,
+          hasStop: stopKey ? sql<boolean>`bool_or(${agentWakeupRequests.idempotencyKey} = ${stopKey})` : sql<boolean>`false`,
+          delivered: sql<boolean>`coalesce(bool_or(${and(inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES),
+            stopKey ? sql`not (${agentWakeupRequests.idempotencyKey} = ${stopKey} and ${agentWakeupRequests.status} = 'coalesced'
+              and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer')` : undefined)}), false)`,
           lastRequestedAt: sql<string | null>`max(${agentWakeupRequests.requestedAt})`,
         }).from(agentWakeupRequests)
           .where(and(eq(agentWakeupRequests.companyId, stall.companyId),
             sql`${agentWakeupRequests.payload}->>'issueId' = ${waiter.id}`,
-            eq(agentWakeupRequests.idempotencyKey, idempotencyKey)));
+            inArray(agentWakeupRequests.idempotencyKey, keys)));
         if (prior?.delivered) { result.alreadyWoken += 1; continue; }
+        const carriesStall = or(and(
+          sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
+          sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`),
+          prior?.hasStop ? sql`${heartbeatRuns.contextSnapshot}->>'nativeStatusWakeIntentId' in (
+            select w.id::text from ${agentWakeupRequests} w where w.company_id = ${stall.companyId}
+              and w.idempotency_key = ${stopKey} and w.requested_by_actor_id = 'native-status-committer')` : undefined);
         const [failed] = await db.select({
           runs: sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
         }).from(heartbeatRuns)
           .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`));
+            carriesStall));
         const failedRuns = Number(failed?.runs ?? 0);
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
           if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
@@ -479,8 +493,7 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.agentId, waiter.assigneeAgentId!),
             inArray(heartbeatRuns.status, DELIVERING_RUN_STATUSES),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,stalledIssueId}' = ${stall.issueId}`,
-            sql`${heartbeatRuns.contextSnapshot}#>>'{blockerStall,recoveryAction,id}' = ${stall.actionId}`)).limit(1);
+            carriesStall)).limit(1);
         if (carried) { result.alreadyWoken += 1; continue; }
         if (await waiterWorkspaceRefusesStart(db, stall.companyId, waiter)) {
           result.deferred += 1;
@@ -490,6 +503,14 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         if (!(await acceptsWakes(waiter.assigneeAgentId!))) {
           result.deferred += 1;
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+          continue;
+        }
+        if (stopKey && prior?.hasStop) {
+          const { retryDependencyStop } = await import("./continuation-refusal-relay.js");
+          if (await retryDependencyStop(db, { companyId: stall.companyId, blockerId: stall.issueId,
+            issueId: waiter.id, agentId: waiter.assigneeAgentId!, idempotencyKey: stopKey,
+            dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS) })) result.woken += 1;
+          else result.deferred += 1;
           continue;
         }
         // A private stalled issue's details never reach an agent that cannot read it.
