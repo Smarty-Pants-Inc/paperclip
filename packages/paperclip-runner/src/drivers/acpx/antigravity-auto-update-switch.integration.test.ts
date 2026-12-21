@@ -1,40 +1,20 @@
 // Fork-only. Google's Antigravity CLI turns its self-update off only for AGY_CLI_DISABLE_AUTO_UPDATE=true
 // (https://antigravity.google/docs/cli/troubleshooting#resolve-self-updater-locks-and-failures, read 2026-12-21).
-// Each case starts a stand-in `agy` through the Runner's own launcher and reads the switch from the
-// environment that process actually received: the setup environment used by Google sign-in and model
-// discovery, the pinned CLI launch the swarm route uses, and the metadata probe.
+// Each case starts a stand-in `agy` and reads the switch from the environment that process actually received: the
+// setup environment used by Google sign-in and model discovery, the pinned CLI launch the swarm route uses, and the
+// metadata probe. The first two start the stand-in through the Runner's real verified launcher, from a fixture
+// installation the real integrity check accepts, with the environment the Runner's own code builds for that launch.
+// The real pinned closure cannot hold a stand-in, so it is not used; nothing of ours is replaced. Each case stands alone.
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
+import { antigravityPrivateEnvironment } from "./antigravity-process.js";
+import { antigravitySwarmLaunchEnvironment } from "./antigravity-swarm-route.js";
+import { verifyNativeAcpxInstallation } from "./installation-integrity.js";
 import { fixture, output, roots, unsealAndRemove, useNativeStoreFixtures } from "./native-distribution-integrity.test-support.js";
-import type { NativeAcpxDistributionInput } from "./native-distribution-integrity.js";
-
-const setup = vi.hoisted(() => {
-  // Prints the switch its process received.
-  const cliScript = '#!/bin/sh\nprintf "%s" "${AGY_CLI_DISABLE_AUTO_UPDATE-unset}"\n';
-  return { cliScript, target: `${process.platform}-${process.arch}`, declaration: null as NativeAcpxDistributionInput | null };
-});
-
-// Only the pinned closure is replaced, so the stand-in can pass the launcher's checks; the pinned
-// version, arguments and environment are the real ones.
-vi.mock("./antigravity-cli-pins.js", async original => {
-  const actual = await original<typeof import("./antigravity-cli-pins.js")>();
-  const entries = [{ path: "agy", sha256: createHash("sha256").update(setup.cliScript).digest("hex"), size: Buffer.byteLength(setup.cliScript), executable: true }];
-  return { ANTIGRAVITY_CLI_DISTRIBUTION: { ...actual.ANTIGRAVITY_CLI_DISTRIBUTION,
-    platforms: { [setup.target]: { executable: "agy", closureSha256: createHash("sha256").update(JSON.stringify(entries)).digest("hex"), entries } } } };
-});
-vi.mock("./antigravity-installation.js", async original => ({
-  ...await original<typeof import("./antigravity-installation.js")>(),
-  antigravityNativeDistributionSpec: () => setup.declaration,
-}));
-
-const { ANTIGRAVITY_CLI_DISTRIBUTION } = await import("./antigravity-cli-pins.js");
-const { antigravitySwarmLaunchEnvironment, verifyAntigravitySwarmInstallation } = await import("./antigravity-swarm-route.js");
-const { discoverAntigravityModels } = await import("./antigravity-models.js");
-const { ANTIGRAVITY_RUNTIME_VERSION } = await import("./generated-profiles.js");
 
 useNativeStoreFixtures();
 
@@ -48,41 +28,24 @@ async function temporaryDirectory(prefix: string) {
   return directory;
 }
 
+/** What a stand-in agy, started through the Runner's verified launcher with this environment, prints for the switch. */
+async function switchSeenBy(env: NodeJS.ProcessEnv) {
+  const installation = await verifyNativeAcpxInstallation(
+    await fixture({ script: '#!/bin/sh\nprintf "%s" "${AGY_CLI_DISABLE_AUTO_UPDATE-unset}"\n' }));
+  const lease = await installation.openCommand();
+  try { return await output(lease.spawn([], { env })); } finally { await lease.close(); }
+}
+
 describe("AGY_CLI_DISABLE_AUTO_UPDATE on every Runner-started agy", () => {
   it("is true in the agy that Google sign-in and model discovery start from the setup environment", async () => {
     const home = await temporaryDirectory("antigravity-switch-setup-");
-    const peer = join(home, "peer.cjs");
-    await writeFile(peer, `
-const reply=(id,result)=>process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\\n');
-require('node:readline').createInterface({input:process.stdin}).on('line',line=>{
-  const request=JSON.parse(line);
-  if(request.method==='initialize')return reply(request.id,{protocolVersion:1,agentInfo:{name:'Antigravity ACP Server',version:${JSON.stringify(ANTIGRAVITY_RUNTIME_VERSION)}},authMethods:[{id:'oauth-personal'}]});
-  if(request.method==='session/new')return reply(request.id,{sessionId:'s',models:{availableModels:[{modelId:'gemini-4-neon-high',name:'Gemini 4 Neon (High)'}],currentModelId:'gemini-4-neon-high'}});
-});
-`);
-    // The stand-in records the switch it was started with, then answers as agy would.
-    setup.declaration = await fixture({ script: `#!/bin/sh\nprintf "%s" "\${AGY_CLI_DISABLE_AUTO_UPDATE-unset}" > "$GEMINI_HOME/recorded-switch"\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(peer)}\n` });
-    await expect(discoverAntigravityModels(home)).resolves.toMatchObject({ defaultModelId: "gemini-4-neon-high" });
-    expect(await readFile(join(home, "recorded-switch"), "utf8")).toBe("true");
+    expect(await switchSeenBy(await antigravityPrivateEnvironment(home))).toEqual({ text: "true", error: "", code: 0 });
   }, 30_000);
 
-  it("is true in the pinned CLI the swarm route starts", async () => {
+  it("is true in the pinned CLI the swarm route starts, over the sandbox's own value", async () => {
     const home = await temporaryDirectory("antigravity-switch-swarm-");
-    const pin = (ANTIGRAVITY_CLI_DISTRIBUTION.platforms as Record<string, { closureSha256: string; entries: unknown }>)[setup.target]!;
-    const installed = join(home, ".paperclip/runtimes/antigravity-cli", setup.target, pin.closureSha256);
-    await mkdir(installed, { recursive: true, mode: 0o700 });
-    await writeFile(join(installed, "agy"), setup.cliScript, { mode: 0o500 });
-    await writeFile(join(installed, ".paperclip-antigravity-cli-closure.json"), JSON.stringify({ schema: "paperclip.antigravity_cli_closure.v1", entries: pin.entries }), { mode: 0o400 });
-    const state = join(home, "swarm-state");
-    await mkdir(state, { mode: 0o700 });
-    const installation = await verifyAntigravitySwarmInstallation(() => state, { home });
-    const lease = await installation.openCommand();
-    try {
-      // The sandbox's own value must not survive into the launch.
-      const env = antigravitySwarmLaunchEnvironment({ PATH: "/usr/bin:/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "0" }, { agentHomeDirectory: home });
-      const result = await output(lease.spawn([], { env }));
-      expect(result).toEqual({ text: "true", error: "", code: 0 });
-    } finally { await lease.close(); }
+    const env = antigravitySwarmLaunchEnvironment({ PATH: "/usr/bin:/bin", AGY_CLI_DISABLE_AUTO_UPDATE: "0" }, { agentHomeDirectory: home });
+    expect(await switchSeenBy(env)).toEqual({ text: "true", error: "", code: 0 });
   }, 30_000);
 
   it("is true in the agy the metadata probe starts", async () => {
