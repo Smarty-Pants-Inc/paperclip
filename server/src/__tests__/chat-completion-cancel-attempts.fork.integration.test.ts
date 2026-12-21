@@ -13,6 +13,7 @@ import { chatCompletionDeliveryService } from "../services/chat-completion-deliv
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
 
 type CancelMode = "person_stop" | "board_cancel" | "guard_pause" | "superseded_by_newer_person_turn";
 
@@ -93,6 +94,27 @@ const support = await getEmbeddedPostgresTestSupport();
     const makeDue = async () => db.update(chatCompletionDeliveries)
       .set({ nextAttemptAt: new Date(0) }).where(eq(chatCompletionDeliveries.id, deliveryId));
     return { companyId, agentId, personId, chat, task, deliveryId, heartbeat, outbox, delivery, makeDue };
+  }
+
+  async function parkByGuard(f: Awaited<ReturnType<typeof fixture>>) {
+    for (let cancelNumber = 1; cancelNumber <= 5; cancelNumber += 1) {
+      if (cancelNumber > 1) await f.makeDue();
+      await f.outbox.sweepPending();
+      const queued = await f.delivery();
+      expect(queued.status, `cancel ${cancelNumber}: report is queued for a completion run`).toBe("queued");
+      expect(queued.targetRunId, `cancel ${cancelNumber}: completion run exists`).toBeTruthy();
+      const cancelled = await f.heartbeat.cancelRun(
+        queued.targetRunId!, `guard cancel ${cancelNumber}`, cancelOptions("guard_pause", f.personId),
+      );
+      expect(cancelled?.status).toBe("cancelled");
+    }
+    await f.makeDue();
+    await f.outbox.sweepPending();
+    const parked = await f.delivery();
+    expect(parked).toMatchObject({ status: "pending", attempts: 0, targetRunId: null });
+    expect(parked.error).toBeTruthy();
+    expect(parked.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+    return parked;
   }
 
   it.each(["person_stop", "board_cancel", "guard_pause", "superseded_by_newer_person_turn"] as const)(
@@ -222,5 +244,117 @@ const support = await getEmbeddedPostgresTestSupport();
       sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'chat_task_completed'`,
     ));
     expect(completionRuns).toHaveLength(1);
+  });
+
+  it("a guard that cancels every completion run stops at five runs, and an expired park is exhausted with the notice", async () => {
+    const f = await fixture();
+    let guardCancels = 0;
+    for (let step = 0; step < 12; step += 1) {
+      await f.makeDue();
+      await f.outbox.sweepPending();
+      const current = await f.delivery();
+      if (current.status === "exhausted") break;
+      if (current.status === "queued") {
+        expect(current.targetRunId).toBeTruthy();
+        const cancelled = await f.heartbeat.cancelRun(
+          current.targetRunId!, `guard cancel ${guardCancels + 1}`, cancelOptions("guard_pause", f.personId),
+        );
+        expect(cancelled?.status).toBe("cancelled");
+        guardCancels += 1;
+      }
+    }
+    const exhausted = await f.delivery();
+    expect(exhausted).toMatchObject({ status: "exhausted", attempts: 0, targetRunId: null });
+    expect(guardCancels).toBe(5);
+    const completionRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'chat_task_completed'`,
+    ));
+    expect(completionRuns).toHaveLength(5);
+    const notices = await db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.chat.id),
+      eq(issueComments.authorType, "system"), sql`${issueComments.deletedAt} is null`,
+    ));
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.body).toContain(f.task.identifier!);
+    expect(notices[0]!.body.toLowerCase()).toContain("not delivered");
+
+    // A later sweep of the exhausted row neither starts a run nor duplicates the notice.
+    await f.makeDue();
+    await f.outbox.sweepPending();
+    expect(await f.delivery()).toMatchObject({ status: "exhausted", attempts: 0, targetRunId: null });
+    expect(await db.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.chat.id),
+      eq(issueComments.authorType, "system"), sql`${issueComments.deletedAt} is null`,
+    ))).toHaveLength(1);
+  });
+
+  it("does not release a parked report when another task's completion run is guard-cancelled", async () => {
+    const f = await fixture();
+    const parked = await parkByGuard(f);
+    const otherDeliveryId = randomUUID();
+    const otherRun = await f.heartbeat.wakeup(f.agentId, {
+      source: "automation", triggerDetail: "system", reason: "chat_task_completed",
+      idempotencyKey: `other-completion-${randomUUID()}`, allowRunCoalescing: false,
+      requestedByActorType: "system", requestedByActorId: "chat_completion_delivery",
+      payload: { issueId: f.chat.id, chatCompletionDeliveryIds: [otherDeliveryId] },
+      contextSnapshot: { issueId: f.chat.id, taskId: f.chat.id, wakeReason: "chat_task_completed",
+        chatCompletionDeliveryIds: [otherDeliveryId], conversationSessionGeneration: 0 },
+    });
+    expect(otherRun?.id).toBeTruthy();
+    await f.heartbeat.cancelRun(otherRun!.id, "guard cancel", cancelOptions("guard_pause", f.personId));
+    const after = await f.delivery();
+    expect(after).toMatchObject({ status: "pending", attempts: 0, targetRunId: null, error: parked.error });
+    expect(after.nextAttemptAt.getTime()).toBeGreaterThan(Date.now());
+  });
+
+  it("releases a parked report once when the agent's guard pause is cleared", async () => {
+    const f = await fixture();
+    await parkByGuard(f);
+    const lifecycle = createLifecycleDriver(db, {} as never);
+    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
+    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
+    const released = await f.delivery();
+    expect(released).toMatchObject({ status: "pending", attempts: 0, targetRunId: null, error: null });
+    await f.outbox.sweepPending();
+    const queued = await f.delivery();
+    expect(queued.status).toBe("queued");
+    expect(queued.targetRunId).toBeTruthy();
+    // The release happens once: a second clearance leaves the same single completion run.
+    const runId = queued.targetRunId!;
+    await lifecycle.onReady({ id: f.agentId, companyId: f.companyId } as never);
+    expect((await f.delivery()).targetRunId).toBe(runId);
+    const completionRuns = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.agentId),
+      sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' = 'chat_task_completed'`,
+    ));
+    expect(completionRuns).toHaveLength(6);
+  });
+
+  it("does not hold a second task's report behind a parked head", async () => {
+    const f = await fixture();
+    await parkByGuard(f);
+    const secondTaskId = randomUUID();
+    const prefix = f.task.identifier!.split("-")[0]!;
+    const [secondTask] = await db.insert(issues).values({
+      companyId: f.companyId, title: "Second finished child task", identifier: `${prefix}-3`,
+      status: "done", statusVersion: 2, completedAt: new Date(),
+    }).returning();
+    await db.insert(chatTaskHandoffs).values({
+      companyId: f.companyId, taskId: secondTask.id, conversationId: f.chat.id,
+      agentId: f.agentId, sessionGeneration: 0,
+    });
+    const secondDeliveryId = randomUUID();
+    await db.insert(chatCompletionDeliveries).values({
+      id: secondDeliveryId, companyId: f.companyId, taskId: secondTask.id,
+      statusVersion: secondTask.statusVersion, status: "pending", nextAttemptAt: new Date(0),
+    });
+    await f.outbox.sweepPending();
+    const second = (await db.select().from(chatCompletionDeliveries)
+      .where(eq(chatCompletionDeliveries.id, secondDeliveryId)))[0]!;
+    expect(second.status).toBe("queued");
+    expect(second.targetRunId).toBeTruthy();
+    const first = await f.delivery();
+    expect(first).toMatchObject({ status: "pending", attempts: 0, targetRunId: null });
   });
 });
