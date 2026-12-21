@@ -276,12 +276,15 @@ describe("sandbox adapter execution targets", () => {
     return contents;
   }
 
-  function encodeTailTick(stdout: Buffer, stderr: Buffer): string {
+  // Fork: encode the single ordered event journal used by the fork run-log tail.
+  function encodeEventLine(stream: "stdout" | "stderr", bytes: Buffer): string {
+    return `${stream === "stdout" ? "O" : "E"} ${bytes.toString("base64")}\n`;
+  }
+
+  function encodeEventsTick(body: Buffer): string {
     return [
-      "__PAPERCLIP_RUN_LOG_STDOUT__",
-      stdout.toString("base64"),
-      "__PAPERCLIP_RUN_LOG_STDERR__",
-      stderr.toString("base64"),
+      "__PAPERCLIP_RUN_LOG_EVENTS__",
+      body.toString("utf8"),
       "__PAPERCLIP_RUN_LOG_END__",
       "",
     ].join("\n");
@@ -2563,13 +2566,28 @@ describe("sandbox adapter execution targets", () => {
     }
   });
 
+  // Fork: the tail reads one ordered event journal instead of two raw streams.
   it("tails sandbox run log chunks with byte offsets and dedupes the final batch", async () => {
     const stdoutText = "stdout-abc\n";
     const stderrText = "stderr-xyz\n";
     const stdoutBytes = Buffer.from(stdoutText, "utf8");
     const stderrBytes = Buffer.from(stderrText, "utf8");
-    const stdoutOffsets: number[] = [];
-    const stderrOffsets: number[] = [];
+    const recordLines = [
+      encodeEventLine("stdout", stdoutBytes.subarray(0, 4)),
+      encodeEventLine("stderr", stderrBytes.subarray(0, 4)),
+      encodeEventLine("stdout", stdoutBytes.subarray(4, 8)),
+      encodeEventLine("stderr", stderrBytes.subarray(4, 8)),
+      encodeEventLine("stdout", stdoutBytes.subarray(8)),
+      encodeEventLine("stderr", stderrBytes.subarray(8)),
+    ];
+    const eventLog = Buffer.from(recordLines.join(""), "utf8");
+    const expectedOffsets: number[] = [];
+    let eventCursor = 0;
+    for (const line of recordLines) {
+      expectedOffsets.push(eventCursor + 1);
+      eventCursor += Buffer.byteLength(line, "utf8");
+    }
+    const eventOffsets: number[] = [];
     const events: Array<{ stream: "stdout" | "stderr"; chunk: string }> = [];
 
     const runner = {
@@ -2582,18 +2600,16 @@ describe("sandbox adapter execution targets", () => {
       }) => {
         const script = input.args?.[1] ?? "";
         const offsets = [...script.matchAll(/tail -c \+(\d+) /g)].map((match) => Number(match[1]));
-        const stdoutStart = Math.max(0, (offsets[0] ?? 1) - 1);
-        const stderrStart = Math.max(0, (offsets[1] ?? 1) - 1);
-        stdoutOffsets.push(stdoutStart + 1);
-        stderrOffsets.push(stderrStart + 1);
+        const start = Math.max(0, (offsets[0] ?? 1) - 1);
+        eventOffsets.push(start + 1);
+        const rest = eventLog.subarray(start).toString("utf8");
+        const newline = rest.indexOf("\n");
+        const oneLine = newline >= 0 ? rest.slice(0, newline + 1) : "";
         return {
           exitCode: 0,
           signal: null,
           timedOut: false,
-          stdout: encodeTailTick(
-            stdoutBytes.subarray(stdoutStart, stdoutStart + 4),
-            stderrBytes.subarray(stderrStart, stderrStart + 4),
-          ),
+          stdout: encodeEventsTick(Buffer.from(oneLine, "utf8")),
           stderr: "",
           pid: null,
           startedAt: new Date().toISOString(),
@@ -2623,8 +2639,7 @@ describe("sandbox adapter execution targets", () => {
 
     expect(combinedStream(events, "stdout")).toBe(stdoutText);
     expect(combinedStream(events, "stderr")).toBe(stderrText);
-    expect(stdoutOffsets.slice(0, 3)).toEqual([1, 5, 9]);
-    expect(stderrOffsets.slice(0, 3)).toEqual([1, 5, 9]);
+    expect(eventOffsets.slice(0, recordLines.length)).toEqual(expectedOffsets);
     expect(runner.execute).toHaveBeenCalledWith(expect.objectContaining({
       command: "sh",
       cwd: "/workspace",
@@ -2633,21 +2648,23 @@ describe("sandbox adapter execution targets", () => {
     }));
   });
 
+  // Fork: the unstreamed suffix follows the ordered event journal offset.
   it("emits only the unstreamed final suffix when the tail loop stops early", async () => {
     const finalStdout = "prefix suffix\n";
     const finalBytes = Buffer.from(finalStdout, "utf8");
     const events: Array<{ stream: "stdout" | "stderr"; chunk: string }> = [];
+    const eventLog = Buffer.from(encodeEventLine("stdout", finalBytes.subarray(0, 7)), "utf8");
 
     const runner = {
       execute: vi.fn(async (input: { args?: string[] }) => {
         const script = input.args?.[1] ?? "";
         const offsets = [...script.matchAll(/tail -c \+(\d+) /g)].map((match) => Number(match[1]));
-        const stdoutStart = Math.max(0, (offsets[0] ?? 1) - 1);
+        const start = Math.max(0, (offsets[0] ?? 1) - 1);
         return {
           exitCode: 0,
           signal: null,
           timedOut: false,
-          stdout: encodeTailTick(finalBytes.subarray(stdoutStart, stdoutStart + 7), Buffer.alloc(0)),
+          stdout: encodeEventsTick(eventLog.subarray(start)),
           stderr: "",
           pid: null,
           startedAt: new Date().toISOString(),
