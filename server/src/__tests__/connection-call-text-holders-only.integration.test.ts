@@ -3,9 +3,11 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { describe, expect, it, vi } from "vitest";
 import {
-  connectionGrants, issueThreadInteractions, toolActionRequests, toolCallEvents, toolCatalogEntries, toolConnections, toolInvocations, toolPolicies,
+  agentWakeupRequests, connectionGrants, heartbeatRuns, issueThreadInteractions, toolActionRequests, toolCallEvents, toolCatalogEntries, toolConnections,
+  toolInvocations, toolPolicies,
 } from "@paperclipai/db";
 import { agentService } from "../services/agents.js";
+import { toolActionDeliveryService } from "../services/tool-action-delivery.js";
 
 // As in every test on this harness: a new agent's activation would verify a Paperclip Runner binary, which this test does
 // not build. Activation is not on the path under test; the agents' grants are the production defaults all the same.
@@ -234,6 +236,62 @@ describe("a connection's call text is read only by the agents that hold it", () 
       client.server.close();
       personal.server.close();
       failing.server.close();
+    }
+  }, 180_000);
+
+  it("tells the agent to collect an unkept approved result when its wake carries it past the first eight outcomes", async () => {
+    const { server, f, cookie, connect, call } = await setUp();
+    const client = await startMcpServer("/mcp/paperclip", CLIENT_TEXT);
+    const own = await startMcpServer("/mcp", OWN_TEXT);
+    try {
+      // Every call of either connection asks a person first. The run is still going, so the outcomes wait for one wake.
+      const clientConnection = await connect("Client org", client.url);
+      const ownConnection = await connect("Own workspace", own.url);
+      for (const connectionId of [clientConnection.id, ownConnection.id]) await server.db.insert(toolPolicies).values({ companyId: f.companyId,
+        name: `Ask first ${connectionId}`, policyType: "require_approval", selectors: { connectionId, agentId: f.agentId }, priority: 0 });
+      const approve = async (connection: { id: string; entryId: string }, note: string) => {
+        const asked = await call(connection, note);
+        expect(asked, JSON.stringify(asked)).toMatchObject({ status: 409 });
+        const actionRequestId = asked.body?.details?.actionRequestId ?? asked.body?.actionRequestId;
+        expect(actionRequestId, JSON.stringify(asked.body)).toBeTruthy();
+        const approved = await fetch(`${server.apiUrl}/api/tool-gateway/action-requests/${actionRequestId}/approve`, {
+          method: "POST", headers: { cookie, origin: server.apiUrl, "Content-Type": "application/json" }, body: JSON.stringify({ companyId: f.companyId }) });
+        expect(approved.status, await approved.text()).toBe(200);
+        return actionRequestId as string;
+      };
+      for (let index = 0; index < 8; index++) await approve(ownConnection, `own note ${index}`);
+      const note = `argument ${randomUUID()}`;
+      const clientRequestId = await approve(clientConnection, note);
+      expect(own.calls()).toBe(8);
+      expect(client.calls()).toBe(1);
+
+      // The run ends, and its nine outcomes go to the agent in one wake. The ninth is past the wake's inline results.
+      await server.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+      const wakes: Array<{ payload: Record<string, any> }> = [];
+      const deliveries = toolActionDeliveryService(server.db, { wakeup: async (agentId: string, input: any) => {
+        wakes.push(input);
+        const [wake] = await server.db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId, source: input.source,
+          idempotencyKey: input.idempotencyKey, payload: input.payload }).returning();
+        return wake as any;
+      } });
+      await deliveries.deliverForRun({ companyId: f.companyId, runId: f.runId });
+      expect(wakes).toHaveLength(1);
+      const wake = wakes[0]!.payload;
+      expect(wake.toolActionOutcomeCount).toBe(9);
+      expect(wake.toolActionRequestIds).not.toContain(clientRequestId);
+      expect(JSON.stringify(wake)).not.toContain(CLIENT_TEXT);
+      // The wake names the unkept result and tells the agent to repeat the call, which hands it the result once.
+      const text: string = wake.paperclipAgentMessage.text;
+      expect(text).toContain(clientRequestId);
+      expect(text).toMatch(/make the same call once more, with the same arguments/);
+      await server.db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, f.runId));
+      const delivered = await call(clientConnection, note);
+      expect(delivered, JSON.stringify(delivered)).toMatchObject({ status: 200 });
+      expect(JSON.stringify(delivered.body)).toContain(CLIENT_TEXT);
+      expect(client.calls()).toBe(1);
+    } finally {
+      client.server.close();
+      own.server.close();
     }
   }, 180_000);
 });

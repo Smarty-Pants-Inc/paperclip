@@ -1866,6 +1866,18 @@ export function createToolGatewayService(
   // the call, which collects it once by making the same call again (deliveredInvocationResult).
   const unkeptResults = new McpResultCache<unknown>(256, Date.now, 32 * 1024 * 1024, 2 * 1024 * 1024);
   const UNKEPT_RESULT_TTL_MS = 15 * 60_000;
+  const unkeptResultTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** Holds a result for its agent, and lets it go when the hold ends, collected or not: no later read is needed to drop it. */
+  function holdUnkeptResult(invocationId: string, value: unknown) {
+    clearTimeout(unkeptResultTimers.get(invocationId));
+    unkeptResults.set(invocationId, value, UNKEPT_RESULT_TTL_MS);
+    const timer = setTimeout(() => {
+      unkeptResultTimers.delete(invocationId);
+      unkeptResults.delete(invocationId);
+    }, UNKEPT_RESULT_TTL_MS);
+    timer.unref?.();
+    unkeptResultTimers.set(invocationId, timer);
+  }
   // A server's "try again" state, returned on the next identical call. It is
   // in memory: after a restart the server simply asks again.
   // MCP Apps view documents can reach MCP_APP_MAX_HTML_BYTES; larger results are not cached.
@@ -12376,6 +12388,8 @@ export function createToolGatewayService(
   function takeUnkeptResult(invocationId: string): unknown {
     const live = unkeptResults.get(invocationId);
     unkeptResults.delete(invocationId);
+    clearTimeout(unkeptResultTimers.get(invocationId));
+    unkeptResultTimers.delete(invocationId);
     return live;
   }
 
@@ -12992,7 +13006,7 @@ export function createToolGatewayService(
         );
       }
       // Its text is not stored: hold it for the agent that made the call before the call reads as done (unkeptResults).
-      if (keepsNoResultText(tool)) unkeptResults.set(invocation.id, resultValidation.value, UNKEPT_RESULT_TTL_MS);
+      if (keepsNoResultText(tool)) holdUnkeptResult(invocation.id, resultValidation.value);
       const now = new Date();
       await db
         .update(toolInvocations)
