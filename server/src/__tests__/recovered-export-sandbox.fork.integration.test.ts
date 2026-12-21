@@ -102,19 +102,28 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     return { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract };
   }
 
-  it.each(["pending", "without files", "other snapshot", "committed", "terminal_failure", "retryable_failure"])(
-    "uses the saved files and only binds a committed Runner: %s", async phase => {
-    const { db, runId, issueId, companyId, agentId, runtime, first, acquire, root, native, contract } = await setup(phase === "retryable_failure");
-    // Make the source unavailable through the three finalization passes, then restore access to it.
+  async function finishSource(f: Awaited<ReturnType<typeof setup>>, phase: string) {
+    const { db, runId, issueId, companyId, runtime, first } = f;
+    // Make the source unavailable during finalization, then restore access to it.
+    const direct = phase === "monitor after direct save";
+    const save = () => saveRemoteWorkspace({ db, workspace: first.workspace, lease: first.lease, target: first.target,
+      runId, assertOwned: async () => {} });
     const offline = first.remoteRoot + ".offline";
     await rename(first.remoteRoot, offline);
-    for (let pass = 1; pass <= 3; pass++) {
-      const error = await saveRemoteWorkspace({ db, workspace: first.workspace, lease: first.lease, target: first.target,
-        runId, assertOwned: async () => {} }).catch(reason => reason);
+    for (let pass = 1; pass <= (direct ? 1 : 3); pass++) {
+      const error = await save().catch(reason => reason);
       expect(error).toBeInstanceOf(Error);
       await recordNativeFinalizationFailure({ db, runId, error, failureScope: "workspace", projectRunStatus: true });
     }
     if (phase !== "without files") await rename(offline, first.remoteRoot);
+    if (direct) {
+      await save();
+      await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
+      await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
+      const [monitor] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect(monitor).toMatchObject({ phase: "retryable_failure", failureCode: "monitor_wait_authority_lost" });
+      return;
+    }
     const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     expect(owner).toMatchObject({ phase: "terminal_failure", failureCode: "native_workspace_sync_out_retry_exhausted",
       failureDetail: { workspaceFinalizeAttempt: 3 } });
@@ -128,10 +137,6 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
     if (phase === "pending" || phase === "without files") {
       expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeNull();
-      const next = randomUUID();
-      await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native", status: "running" });
-      await db.update(issues).set({ status: "in_progress", executionRunId: next }).where(eq(issues.id, issueId));
-      await expect(acquire(next, first.workspace.id)).rejects.toBeInstanceOf(RemoteWorkspaceWriterActiveError);
       return;
     }
     expect(settled.evidence).toMatchObject({ systemRecovery: { state: "complete" }, workspaceRecovery: { status: "recovered" } });
@@ -148,10 +153,21 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       const [after] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       expect(after).toMatchObject({ phase, failureCode: phase === "committed" ? null : "monitor_wait_authority_lost" });
     }
+  }
+
+  it.each(["pending", "without files", "other snapshot", "committed", "terminal_failure", "retryable_failure", "monitor after direct save"])(
+    "uses the saved files and only binds a committed Runner: %s", async phase => {
+    const f = await setup(phase === "retryable_failure" || phase === "monitor after direct save");
+    await finishSource(f, phase);
+    const { db, runId, issueId, companyId, agentId, first, acquire, root, native, contract } = f;
     const next = randomUUID();
     await db.insert(heartbeatRuns).values({ id: next, companyId, agentId, issueId, nativeIssueId: issueId, runtimeMode: "native",
       status: "running", invocationSource: "assignment", contextSnapshot: { issueId, wakeReason: "issue_commented" } });
     const [issue] = await db.update(issues).set({ status: "in_progress", executionRunId: next }).where(eq(issues.id, issueId)).returning();
+    if (phase === "pending" || phase === "without files") {
+      await expect(acquire(next, first.workspace.id)).rejects.toBeInstanceOf(RemoteWorkspaceWriterActiveError);
+      return;
+    }
     const successor = await acquire(next, first.workspace.id);
     if (phase === "committed") {
       const [prior] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, first.lease.id));
