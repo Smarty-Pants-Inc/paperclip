@@ -3,12 +3,12 @@ import { randomUUID } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb,
+  activityLog, agentWakeupRequests, agents, authUsers, companies, companyMemberships, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
   heartbeatRuns, issueRecoveryActions, issues, projects, projectWorkspaces,
 } from "@paperclipai/db";
 import { startRecoveryPostgres, recoveryPostgresSupport } from "../../__tests__/helpers/recovery-postgres.js";
@@ -18,7 +18,6 @@ import { createStorageService } from "../../storage/service.js";
 import { heartbeatService } from "../heartbeat.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { ASSIGNED_WORK_CONTINUED_ACTION } from "./assigned-work-sweep.js";
-import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
 
 const SETUP_FAILURE_COMMAND = "exit 7";
 
@@ -73,44 +72,34 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     return { companyId, userId, agentId, projectId, workspaceId, app };
   }
 
-  async function createTask(f: Awaited<ReturnType<typeof seed>>, options: { provisionCommand: string }) {
+  async function createTask(f: Awaited<ReturnType<typeof seed>>) {
     const created = await request(f.app).post(`/api/companies/${f.companyId}/issues`).send({
       title: "Task", status: "in_progress", assigneeAgentId: f.agentId, projectId: f.projectId, projectWorkspaceId: f.workspaceId,
       executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: {
         type: "git_worktree", baseRef: "main", branchTemplate: "task-{{issue.identifier}}",
-        ...(options.provisionCommand ? { provisionCommand: options.provisionCommand } : {}),
+        provisionCommand: SETUP_FAILURE_COMMAND,
       } },
     });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
     const issueId = created.body.id as string;
-    let run: typeof heartbeatRuns.$inferSelect | undefined;
-    for (let i = 0; i < 100; i++) {
-      [run] = await db.select().from(heartbeatRuns).where(and(
-        eq(heartbeatRuns.companyId, f.companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
-      )).orderBy(desc(heartbeatRuns.createdAt)).limit(1);
-      if (run) break;
-      await new Promise(r => setTimeout(r, 50));
-    }
-    expect(run, "assignment queued a run").toBeTruthy();
+    await expect.poll(() => issueRuns(f.companyId, issueId), { timeout: 10_000 }).toHaveLength(1);
+    const [run] = await issueRuns(f.companyId, issueId);
     return { issueId, run: run! };
   }
 
   async function finishQueuedRun(hb: ReturnType<typeof heartbeatService>, companyId: string, runId: string) {
     await hb.resumeQueuedRuns();
-    let current: typeof heartbeatRuns.$inferSelect | undefined;
-    for (let i = 0; i < 300; i++) {
-      [current] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
-      if (current && !["queued", "running", "scheduled_retry"].includes(current.status)) break;
-      await new Promise(r => setTimeout(r, 50));
-    }
-    expect(current, "run reached a terminal state").toBeTruthy();
+    const read = async () => (await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))))[0]!;
+    await expect.poll(async () => (await read()).finishedAt, { timeout: 30_000 }).not.toBeNull();
     await hb.waitForRunExecutionDrain(runId, { timeoutMs: 30_000 });
     await hb.drainActiveRunExecutions();
-    return current!;
+    return read();
   }
 
-  async function activeBoardHolds(issueId: string) {
+  async function activeBoardHolds(companyId: string, issueId: string) {
     return db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.ownerType, "board"),
       inArray(issueRecoveryActions.status, ["active", "escalated"]),
@@ -128,7 +117,7 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     await db.update(heartbeatRuns).set({ finishedAt: old, createdAt: old, startedAt: old }).where(and(
       eq(heartbeatRuns.companyId, companyId), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueId}`,
     ));
-    await db.update(issues).set({ updatedAt: old, createdAt: old }).where(eq(issues.id, issueId));
+    await db.update(issues).set({ updatedAt: old, createdAt: old }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
     await db.update(activityLog).set({ createdAt: old }).where(and(
       eq(activityLog.companyId, companyId), eq(activityLog.entityId, issueId),
       eq(activityLog.action, ASSIGNED_WORK_CONTINUED_ACTION),
@@ -137,25 +126,26 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
 
   async function recoveryPass(hb: ReturnType<typeof heartbeatService>, companyId: string, issueId: string) {
     await hb.reconcileStrandedAssignedIssues({ companyId, issueId, skipExternalConversationSettlement: true, skipRelatedRecovery: true });
+    expect(await activeBoardHolds(companyId, issueId), "no transient board handoff between the two sweeps").toHaveLength(0);
     return hb.checkAssignedWorkInvariant({ companyId, issueId });
   }
 
   it("raises no board card while a pre-provider setup failure may continue automatically, and continues it once", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
-    const { issueId, run } = await createTask(f, { provisionCommand: SETUP_FAILURE_COMMAND });
+    const { issueId, run } = await createTask(f);
     const failed = await finishQueuedRun(hb, f.companyId, run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
 
-    expect(await activeBoardHolds(issueId), "no board hold at release time").toHaveLength(0);
-    const [afterFailure] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(await activeBoardHolds(f.companyId, issueId), "no board hold at release time").toHaveLength(0);
+    const [afterFailure] = await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
     expect(afterFailure.status).toBe("in_progress");
 
     // The recovery pass runs after the 90s settling grace.
     await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
     expect(await recoveryPass(hb, f.companyId, issueId)).toMatchObject({ outcome: "repaired" });
-    expect(await activeBoardHolds(issueId)).toHaveLength(0);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(0);
 
     const runs = await issueRuns(f.companyId, issueId);
     expect(runs).toHaveLength(2);
@@ -172,15 +162,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     await finishQueuedRun(hb, f.companyId, continuation.id);
     await recoveryPass(hb, f.companyId, issueId);
     expect(await issueRuns(f.companyId, issueId)).toHaveLength(2);
-    expect(await activeBoardHolds(issueId)).toHaveLength(0);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(0);
   });
 
   it("continues a second consecutive pre-provider setup failure under the existing cap without a card", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
-    const { issueId, run } = await createTask(f, { provisionCommand: SETUP_FAILURE_COMMAND });
+    const { issueId, run } = await createTask(f);
     await finishQueuedRun(hb, f.companyId, run.id);
-    expect(await activeBoardHolds(issueId)).toHaveLength(0);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(0);
     await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
     expect(await recoveryPass(hb, f.companyId, issueId)).toMatchObject({ outcome: "repaired" });
 
@@ -189,14 +179,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     const secondFailed = await finishQueuedRun(hb, f.companyId, secondRun.id);
     expect(secondFailed).toMatchObject({ status: "failed", errorCode: "setup_failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
-    expect(await activeBoardHolds(issueId), "second failure stays under the cap").toHaveLength(0);
+    expect(await activeBoardHolds(f.companyId, issueId), "second failure stays under the cap").toHaveLength(0);
 
     // The next automatic continuation is spaced, not converted into a board card.
     await ageIssueIntoRecovery(f.companyId, issueId, 180_000);
     expect(await recoveryPass(hb, f.companyId, issueId)).toMatchObject({ outcome: "repaired" });
-    expect(await activeBoardHolds(issueId)).toHaveLength(0);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(0);
     const runs = await issueRuns(f.companyId, issueId);
     const freshContinuations = await db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, f.companyId),
       eq(issueRecoveryActions.sourceIssueId, issueId),
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' is not null`,
     ));
@@ -207,10 +198,26 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     }
   });
 
+  it("keeps the blocked recovery path for a channel task the sweep otherwise leaves waiting for input", async () => {
+    const f = await seed();
+    const hb = heartbeatService(db);
+    const { issueId, run } = await createTask(f);
+    await db.update(issues).set({ originKind: "chat_channel" }).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
+    const failed = await finishQueuedRun(hb, f.companyId, run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    await ageIssueIntoRecovery(f.companyId, issueId, 120_000);
+    const [task] = await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
+    expect.soft(task.status).toBe("blocked");
+    expect(await hb.checkAssignedWorkInvariant({ companyId: f.companyId, issueId })).toMatchObject({ outcome: "repaired" });
+    expect(await issueRuns(f.companyId, issueId)).toHaveLength(2);
+    await hb.drainActiveRunExecutions();
+  });
+
   it("still raises the board card when the automatic continuation cap is reached", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
-    const { issueId, run } = await createTask(f, { provisionCommand: SETUP_FAILURE_COMMAND });
+    const { issueId, run } = await createTask(f);
     const attemptsAt = new Date(Date.now() - 2 * 60_000);
     await db.insert(activityLog).values(Array.from({ length: 6 }, () => ({
       companyId: f.companyId, actorType: "system", actorId: "system", agentId: f.agentId, runId: null,
@@ -221,15 +228,15 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     const failed = await finishQueuedRun(hb, f.companyId, run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
-    expect(await activeBoardHolds(issueId)).toHaveLength(1);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+    const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
     expect(issue.status).toBe("blocked");
   });
 
   it("still raises the board card when a person's run fails setup before provider work", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
-    const { issueId, run } = await createTask(f, { provisionCommand: SETUP_FAILURE_COMMAND });
+    const { issueId, run } = await createTask(f);
     // The queued run is the person's Retry: explicit continuation, task_retry wake.
     const previousRunId = randomUUID();
     const retryRequestId = randomUUID();
@@ -239,31 +246,32 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
       contextSnapshot: { ...(run.contextSnapshot as Record<string, unknown>), wakeReason: "task_retry",
         taskRetryRequestId: retryRequestId,
         explicitUserContinuation: { previousRunId, taskRetryRequestId: retryRequestId } },
-    }).where(eq(heartbeatRuns.id, run.id));
+    }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, run.id)));
     const failed = await finishQueuedRun(hb, f.companyId, run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed",
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
-    expect(await activeBoardHolds(issueId)).toHaveLength(1);
-    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
+    const [issue] = await db.select().from(issues).where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
     expect(issue.status).toBe("blocked");
   });
 
   it("keeps the board card for a setup failure after provider work started", async () => {
     const f = await seed();
     const hb = heartbeatService(db);
-    const { issueId, run } = await createTask(f, { provisionCommand: SETUP_FAILURE_COMMAND });
+    const { issueId, run } = await createTask(f);
     const failed = await finishQueuedRun(hb, f.companyId, run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "setup_failed" });
     // Reset the release outcome, then record that this setup failure came after provider work.
-    await db.delete(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
-    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null }).where(eq(issues.id, issueId));
+    await db.delete(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, f.companyId), eq(issueRecoveryActions.sourceIssueId, issueId)));
+    await db.update(issues).set({ status: "in_progress", executionRunId: null, checkoutRunId: null })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, issueId)));
     await db.update(heartbeatRuns).set({
       resultJson: { ...(failed.resultJson as Record<string, unknown>), executionRecovery: { kind: "bootstrap", providerWorkStarted: true } },
-    }).where(eq(heartbeatRuns.id, run.id));
+    }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, run.id)));
     const reconciliation = await hb.reconcileStrandedAssignedIssues({
       companyId: f.companyId, issueId, skipExternalConversationSettlement: true, skipRelatedRecovery: true,
     });
     expect(reconciliation.escalated).toBe(1);
-    expect(await activeBoardHolds(issueId)).toHaveLength(1);
+    expect(await activeBoardHolds(f.companyId, issueId)).toHaveLength(1);
   });
 });
