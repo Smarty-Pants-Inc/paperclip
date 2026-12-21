@@ -1,6 +1,9 @@
-import { and, eq, exists, sql } from "drizzle-orm";
+import { and, eq, exists, is, sql } from "drizzle-orm";
+import { PgTransaction } from "drizzle-orm/pg-core";
 import { agentWakeupRequests, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations,
   statusDecisions, workAssessments, type Db } from "@paperclipai/db";
+// Fork: retry a deadlock victim on the issue-lock cap retry refusal transaction.
+import { retryTransientLockContention } from "../transient-lock-contention.js";
 import { redactNativeResultText } from "../../redaction.js";
 import type { ActivityPublication } from "../activity-log.js";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-agent-blocker.js";
@@ -152,7 +155,7 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
   reconciliationActionId?: string | null) {
   if (candidate.scheduledRetryReason !== NATIVE_TOOL_CALL_LIMIT_CODE || !candidate.issueId) return false;
   const issueId = candidate.issueId;
-  return db.transaction(async tx => {
+  const runAttempt = () => db.transaction(async tx => {
     await tx.select({ id: issues.id }).from(issues).where(and(eq(issues.id, issueId), eq(issues.companyId, candidate.companyId))).for("update");
     const [run] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, candidate.companyId),
       eq(heartbeatRuns.id, candidate.id))).for("update");
@@ -167,4 +170,6 @@ export async function refuseCapRetry(db: Db, candidate: Pick<Run, "id" | "compan
       .where(eq(heartbeatRuns.id, run.id));
     return true;
   });
+  // Fork: a caller-owned transaction retries as a whole; a nested caller must retry its own.
+  return is(db, PgTransaction) ? await runAttempt() : await retryTransientLockContention(runAttempt);
 }
