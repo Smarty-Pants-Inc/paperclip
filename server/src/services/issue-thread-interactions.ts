@@ -236,6 +236,12 @@ type InteractionActor = {
   resolutionDetails?: Record<string, unknown>;
   /** Set only by resolveConfirmationFromComment for its verified reply author. */
   relayedHumanUserId?: string | null;
+  /**
+   * Set only by the answer routes after the owner-primary-agent check passed (the person's own switch on, the
+   * person's own message started the run): the person this agent answers for. Recorded as resolved_for_user_id;
+   * resolved_by_user_id stays empty.
+   */
+  ownerPrimaryAgentForUserId?: string | null;
 };
 
 async function assertInteractionRunWriteAllowed(tx: Db, issue: { id: string; companyId: string }, actor: InteractionActor, texts: string[] = []) {
@@ -556,6 +562,7 @@ function resolverActor(actor: InteractionActor) {
       agentId: actor.agentId,
       runId: actor.runId,
       relayedHumanUserId: actor.relayedHumanUserId ?? null,
+      ownerPrimaryAgentForUserId: actor.ownerPrimaryAgentForUserId ?? null,
     };
   }
   if (actor.userId) return { type: "user" as const, userId: actor.userId };
@@ -633,7 +640,7 @@ async function assertRequestConfirmationResolutionAllowedUnderLock(
   if (!isReviewVerdict) return;
 
   const verdictActor = actor.agentId
-    ? { type: "agent" as const, id: actor.agentId }
+    ? { type: "agent" as const, id: actor.agentId, forUserId: actor.ownerPrimaryAgentForUserId ?? null }
     : actor.userId
       ? { type: "user" as const, id: actor.userId }
       : null;
@@ -2492,6 +2499,7 @@ async function expireStaleRequestConfirmationTarget(
         resolvedByAgentId: args.actor.agentId ?? null,
         resolvedByRunId: args.actor.runId ?? null,
         resolvedByUserId: args.actor.userId ?? null,
+        resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
         resolvedAt: now,
         updatedAt: now,
       })
@@ -3232,6 +3240,7 @@ export function issueThreadInteractionService(
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
+          resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: now,
           updatedAt: now,
         })
@@ -3597,6 +3606,7 @@ export function issueThreadInteractionService(
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
+          resolvedForUserId: args.actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: now,
           updatedAt: now,
         })
@@ -6359,6 +6369,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
@@ -6761,6 +6772,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
@@ -6865,6 +6877,7 @@ export function issueThreadInteractionService(
           resolvedByAgentId: actor.agentId ?? null,
           resolvedByRunId: actor.runId ?? null,
           resolvedByUserId: actor.userId ?? null,
+          resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
           resolvedAt: new Date(),
           updatedAt: new Date(),
         })
@@ -6959,6 +6972,7 @@ export function issueThreadInteractionService(
               result: buildSupersededByCommentResult(row, comment.id),
               resolvedByAgentId: actor.agentId ?? null,
               resolvedByUserId: actor.userId ?? null,
+              resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
               resolvedAt: now,
               updatedAt: now,
             })
@@ -7287,6 +7301,7 @@ export function issueThreadInteractionService(
               result: buildStaleTargetResult(row, target),
               resolvedByAgentId: actor.agentId ?? null,
               resolvedByUserId: actor.userId ?? null,
+              resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
               resolvedAt: now,
               updatedAt: now,
             })
@@ -7433,6 +7448,7 @@ export function issueThreadInteractionService(
                 result: buildAdministrativeOutcomeResult(row, "issue_closed"),
                 resolvedByAgentId: actor.agentId ?? null,
                 resolvedByUserId: actor.userId ?? null,
+                resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
                 resolvedAt: now,
                 updatedAt: now,
               })
@@ -7565,6 +7581,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt: now,
             updatedAt: now,
           })
@@ -7695,6 +7712,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })
@@ -7894,6 +7912,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt: now,
             updatedAt: now,
           })
@@ -7975,6 +7994,7 @@ export function issueThreadInteractionService(
             resolvedByAgentId: actor.agentId ?? null,
             resolvedByRunId: actor.runId ?? null,
             resolvedByUserId: actor.userId ?? null,
+            resolvedForUserId: actor.ownerPrimaryAgentForUserId ?? null,
             resolvedAt,
             updatedAt: resolvedAt,
           })

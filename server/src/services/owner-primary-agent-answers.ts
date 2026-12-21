@@ -1,0 +1,337 @@
+import { and, eq, inArray } from "drizzle-orm";
+import {
+  agents,
+  companies,
+  heartbeatRuns,
+  userCompanyPreferences,
+  userInboxAgentPolicies,
+  type Db,
+} from "@paperclipai/db";
+import {
+  isAgentStatusInvokable,
+  normalizeIssueThreadInteractionResolverPolicy,
+  type AttentionAudience,
+  type InteractionResolverGovernance,
+  type IssueThreadInteractionKind,
+} from "@paperclipai/shared";
+import { resolveAttentionCardAudience } from "./attention-receipts.js";
+import { primaryAgentOwners } from "./authorization.js";
+import {
+  conversationInteractionResponderAllowed,
+  evaluateIssueThreadInteractionResolverAudience,
+  type IssueThreadInteractionResolverAudienceInput,
+} from "./issue-thread-interaction-resolution.js";
+import { evaluatePersonMessageOrigin, type PersonMessageOriginCode } from "./person-message-origin.js";
+
+/**
+ * A person's own primary agent answers that person's cards and approvals, on its own server, when the person has
+ * turned on their own switch for this company. The server proves only eligibility: which run may answer which card.
+ * It never proves that the person named the card or the option; the agent answers as the person said, or by its
+ * own judgment where the person's words allow it, and leaves a card for the person when it needs their word.
+ *
+ * The checks, all of which must hold (every check of today still runs in the routes and services as before):
+ * - the actor: an agent with a standard credential, in its own live run, active, with no outside authorizer
+ *   (low trust is refused by the routes' containment check before this runs);
+ * - the binding: the agent is the current primary agent of the run's responsible person P in this company, and P's
+ *   membership is active;
+ * - the kind is on the first list (below);
+ * - the card is P's: addressed to P, or unaddressed with the fresh audience naming P for one of the listed reasons,
+ *   never `requester`, never a stale or unowned escalation, the pool, the company or a budget owner; and P himself,
+ *   signed in, could answer it now by the ordinary rules;
+ * - P's own switch is on, read again under the card's lock;
+ * - P's inbox agent policy is not `disabled`, and an `allowlist` names the agent;
+ * - the run was started by P's own message in P's own chat with this agent, and by nothing else;
+ * - none of P's primary agents (in any company) raised the card or requested the approval;
+ * - the card is not marked `own_click_required`;
+ * - a company cap of `human_only` for that kind of card, or a quality review, keeps the card on-card (as the relay).
+ *
+ * The outcome is `not_applicable` when the actor is not P's own primary agent answering a card of P's (the route then
+ * gives today's refusal and code), `refused` with this check's own code, or `eligible` with P and the message that
+ * started the run.
+ */
+
+export const OWNER_PRIMARY_AGENT_AUDIENCE_REASONS = [
+  "assignee",
+  "conversation",
+  "reviewer",
+  "instigator",
+  "project_owner",
+  "escalation_owner",
+] as const;
+
+/** Interaction kinds on the first list. A confirmation that carries a governed action is never on it. */
+export const OWNER_PRIMARY_AGENT_INTERACTION_KINDS: readonly IssueThreadInteractionKind[] = [
+  "ask_user_questions",
+  "request_confirmation",
+  "request_checkbox_confirmation",
+  "request_item_verdicts",
+  "request_decision_view",
+  "suggest_tasks",
+];
+
+/** Approval types on the first list. A record review sent as a board approval is not on it. */
+export const OWNER_PRIMARY_AGENT_APPROVAL_TYPES = ["request_board_approval", "approve_ceo_strategy"] as const;
+
+export type OwnerPrimaryAgentRefusalCode =
+  | PersonMessageOriginCode
+  | "delegation_not_enabled"
+  | "inbox_management_disabled"
+  | "inbox_agent_not_allowed"
+  | "interaction_creator_excluded"
+  | "approval_requester_excluded"
+  | "card_raised_by_owner_agent"
+  | "own_click_required";
+
+export type OwnerPrimaryAgentAnswerOutcome =
+  | { kind: "not_applicable" }
+  | {
+      kind: "refused";
+      status: 403;
+      code: OwnerPrimaryAgentRefusalCode;
+      message: string;
+      details: Record<string, unknown>;
+    }
+  | {
+      kind: "eligible";
+      forUserId: string;
+      agentId: string;
+      runId: string;
+      originCommentId: string;
+      audienceReason: string;
+    };
+
+export type OwnerPrimaryAgentActor = {
+  type: string;
+  agentId?: string | null;
+  runId?: string | null;
+  companyId?: string | null;
+  keyScope?: { kind?: string } | null;
+  authorizingUserId?: string | null;
+};
+
+export type OwnerPrimaryAgentInteractionCard = {
+  sourceKind: "issue_thread_interaction";
+  interaction: IssueThreadInteractionResolverAudienceInput["interaction"] & {
+    id: string;
+    kind: string;
+    payload?: unknown;
+    ownClickRequired?: boolean | null;
+  };
+  issue: { id: string; companyId: string; conversationAgentId?: string | null; conversationUserId?: string | null };
+  governedAction: boolean;
+  additionalRestriction?: IssueThreadInteractionResolverAudienceInput["additionalRestriction"];
+};
+
+export type OwnerPrimaryAgentApprovalCard = {
+  sourceKind: "approval";
+  approval: {
+    id: string;
+    companyId: string;
+    type: string;
+    payload: Record<string, unknown> | null;
+    requestedByAgentId: string | null;
+    requestedByUserId: string | null;
+    ownClickRequired?: boolean | null;
+  };
+};
+
+const NOT_APPLICABLE = { kind: "not_applicable" } as const;
+
+const REFUSAL_MESSAGES: Record<Exclude<OwnerPrimaryAgentRefusalCode, PersonMessageOriginCode>, string> = {
+  delegation_not_enabled:
+    "This person has not turned on \"My primary agent may answer my cards and approvals\" in this company, so only they can answer it.",
+  inbox_management_disabled: "This person has turned off agent management of their inbox.",
+  inbox_agent_not_allowed: "This agent is not on the list of agents this person allows to manage their inbox.",
+  interaction_creator_excluded:
+    "This agent raised this card itself, so it cannot answer it. The person answers it on the card, or tells this agent in its own chat so it can record their reply.",
+  approval_requester_excluded: "This agent requested this approval itself, so it cannot decide it.",
+  card_raised_by_owner_agent:
+    "Another primary agent of this person raised this card, so it waits for the person's own answer.",
+  own_click_required: "The asker marked this card for the person's own click; no agent can answer it for them.",
+};
+
+function refused(
+  code: OwnerPrimaryAgentRefusalCode,
+  details: Record<string, unknown>,
+  message?: string,
+): OwnerPrimaryAgentAnswerOutcome {
+  return {
+    kind: "refused",
+    status: 403,
+    code,
+    message: message ?? (REFUSAL_MESSAGES as Record<string, string>)[code] ?? code,
+    details: { ownerPrimaryAgentCheck: code, ...details },
+  };
+}
+
+function readObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** The fresh audience names P for one of the listed reasons, or P is the addressee. */
+function audienceIsPersonal(audience: AttentionAudience | null | undefined, userId: string) {
+  if (!audience || audience.kind !== "user" || audience.userId !== userId) return null;
+  if (audience.reason === "addressee") return "addressee";
+  return (OWNER_PRIMARY_AGENT_AUDIENCE_REASONS as readonly string[]).includes(audience.reason) ? audience.reason : null;
+}
+
+/** Every agent that is P's primary agent in any company on this server. */
+async function personPrimaryAgentIds(db: Db, userId: string): Promise<Set<string>> {
+  const rows = await db
+    .select({ primaryAgentId: userCompanyPreferences.primaryAgentId })
+    .from(userCompanyPreferences)
+    .where(eq(userCompanyPreferences.userId, userId));
+  return new Set(rows.map((row) => row.primaryAgentId).filter((id): id is string => Boolean(id)));
+}
+
+async function companyCapRequiresHuman(db: Db, companyId: string, kind: string) {
+  const [company] = await db
+    .select({ governance: companies.interactionResolverGovernance })
+    .from(companies)
+    .where(eq(companies.id, companyId));
+  const cap = (company?.governance as InteractionResolverGovernance | null | undefined)?.[kind as IssueThreadInteractionKind]?.cap;
+  return cap !== undefined && normalizeIssueThreadInteractionResolverPolicy(cap) === "human_only";
+}
+
+/**
+ * Evaluate one answer by an agent. `lock` reads P's switch row for share inside the caller's transaction, so a
+ * concurrent change of the switch waits for the answer (the routes run it again under the card's lock).
+ */
+export async function evaluateOwnerPrimaryAgentAnswer(
+  db: Db,
+  input: {
+    actor: OwnerPrimaryAgentActor;
+    companyId: string;
+    card: OwnerPrimaryAgentInteractionCard | OwnerPrimaryAgentApprovalCard;
+    lock?: boolean;
+  },
+): Promise<OwnerPrimaryAgentAnswerOutcome> {
+  const { actor, companyId, card } = input;
+  // The actor: an agent with a standard credential in this company, with no outside authorizer.
+  if (actor.type !== "agent" || !actor.agentId || !actor.runId?.trim()) return NOT_APPLICABLE;
+  if (actor.companyId && actor.companyId !== companyId) return NOT_APPLICABLE;
+  if (actor.authorizingUserId) return NOT_APPLICABLE;
+  if (actor.keyScope && actor.keyScope.kind !== "standard") return NOT_APPLICABLE;
+  const agentId = actor.agentId;
+  const runId = actor.runId.trim();
+
+  // The kind is on the first list; everything else keeps today's refusal.
+  if (card.sourceKind === "issue_thread_interaction") {
+    if (card.governedAction) return NOT_APPLICABLE;
+    if (!OWNER_PRIMARY_AGENT_INTERACTION_KINDS.includes(card.interaction.kind as IssueThreadInteractionKind)) {
+      return NOT_APPLICABLE;
+    }
+  } else {
+    if (!(OWNER_PRIMARY_AGENT_APPROVAL_TYPES as readonly string[]).includes(card.approval.type)) return NOT_APPLICABLE;
+    if (readObject(card.approval.payload).kind === "record_requirement_review") return NOT_APPLICABLE;
+  }
+
+  // The live run, and the person it is for.
+  const [run] = await db
+    .select({ status: heartbeatRuns.status, responsibleUserId: heartbeatRuns.responsibleUserId })
+    .from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId)))
+    .limit(1);
+  if (!run || run.status !== "running" || !run.responsibleUserId) return NOT_APPLICABLE;
+  const forUserId = run.responsibleUserId;
+
+  const [agent] = await db
+    .select({ status: agents.status })
+    .from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.companyId, companyId)))
+    .limit(1);
+  if (!agent || !isAgentStatusInvokable(agent.status)) return NOT_APPLICABLE;
+
+  // The binding: P's current primary agent here, with P's membership active.
+  const owners = await primaryAgentOwners(db, companyId, agentId);
+  if (!owners.some((owner) => owner.userId === forUserId)) return NOT_APPLICABLE;
+
+  // The card is P's, by the fresh audience, and P himself could answer it now.
+  let audienceReason: string | null;
+  if (card.sourceKind === "issue_thread_interaction") {
+    const interaction = card.interaction;
+    if (interaction.addresseeUserId) {
+      audienceReason = interaction.addresseeUserId === forUserId ? "addressee" : null;
+    } else {
+      const fresh = await resolveAttentionCardAudience(db, companyId,
+        { sourceKind: "issue_thread_interaction", sourceId: interaction.id }, Date.now(), { fresh: true });
+      audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
+    }
+    if (!audienceReason) return NOT_APPLICABLE;
+    const personDecision = evaluateIssueThreadInteractionResolverAudience({
+      actor: { type: "user", userId: forUserId },
+      interaction,
+      additionalRestriction: card.additionalRestriction,
+      governedAction: card.governedAction,
+    });
+    if (!personDecision.allowed) return NOT_APPLICABLE;
+    if (!conversationInteractionResponderAllowed(card.issue, forUserId)) return NOT_APPLICABLE;
+  } else {
+    const fresh = await resolveAttentionCardAudience(db, companyId,
+      { sourceKind: "approval", sourceId: card.approval.id }, Date.now(), { fresh: true });
+    audienceReason = audienceIsPersonal(fresh?.audience, forUserId);
+    if (!audienceReason || audienceReason === "addressee") return NOT_APPLICABLE;
+    // assertMayResolveApproval for P: an approval another person's primary agent requested is theirs to decide.
+    if (card.approval.requestedByAgentId && card.approval.requestedByAgentId !== agentId) {
+      const requesterOwners = await primaryAgentOwners(db, companyId, card.approval.requestedByAgentId);
+      if (requesterOwners.length > 0 && !requesterOwners.some((owner) => owner.userId === forUserId)) return NOT_APPLICABLE;
+    }
+  }
+
+  // P's own switch, read under the lock when the caller holds the card's lock.
+  const preferenceQuery = db
+    .select({ enabled: userCompanyPreferences.primaryAgentAnswersEnabled })
+    .from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, forUserId)));
+  const [preference] = input.lock ? await preferenceQuery.for("share") : await preferenceQuery;
+  const baseDetails = { forUserId, audienceReason };
+  if (!preference?.enabled) return refused("delegation_not_enabled", baseDetails);
+
+  // P's inbox agent policy is a further limit.
+  const [policy] = await db
+    .select({ mode: userInboxAgentPolicies.mode, allowedAgentIds: userInboxAgentPolicies.allowedAgentIds })
+    .from(userInboxAgentPolicies)
+    .where(and(eq(userInboxAgentPolicies.companyId, companyId), eq(userInboxAgentPolicies.userId, forUserId)));
+  if (policy?.mode === "disabled") return refused("inbox_management_disabled", baseDetails);
+  if (policy?.mode === "allowlist" && !policy.allowedAgentIds.includes(agentId)) {
+    return refused("inbox_agent_not_allowed", baseDetails);
+  }
+
+  // Origin A: P's own message in P's own chat with this agent started the run, and nothing else joined it.
+  const origin = await evaluatePersonMessageOrigin(db, { companyId, agentId, runId, personUserId: forUserId });
+  if (!origin.ok) return refused(origin.code, baseDetails, origin.message);
+
+  // None of P's primary agents raised it.
+  const ownAgents = await personPrimaryAgentIds(db, forUserId);
+  if (card.sourceKind === "issue_thread_interaction") {
+    const interaction = card.interaction;
+    if (interaction.createdByAgentId === agentId || (interaction.sourceRunId && interaction.sourceRunId === runId)) {
+      return refused("interaction_creator_excluded", baseDetails);
+    }
+    if (interaction.createdByAgentId && ownAgents.has(interaction.createdByAgentId)) {
+      return refused("card_raised_by_owner_agent", baseDetails);
+    }
+    if (interaction.ownClickRequired) return refused("own_click_required", baseDetails);
+    // The relay's own limits: a company cap of human_only for this kind, or a quality review, stays on-card.
+    const payload = readObject(interaction.payload);
+    if (payload.qualityReview || await companyCapRequiresHuman(db, companyId, interaction.kind)) return NOT_APPLICABLE;
+  } else {
+    if (card.approval.requestedByAgentId === agentId) return refused("approval_requester_excluded", baseDetails);
+    if (card.approval.requestedByAgentId && ownAgents.has(card.approval.requestedByAgentId)) {
+      return refused("card_raised_by_owner_agent", baseDetails);
+    }
+    if (card.approval.ownClickRequired) return refused("own_click_required", baseDetails);
+  }
+
+  return { kind: "eligible", forUserId, agentId, runId, originCommentId: origin.originCommentId, audienceReason };
+}
+
+/** The agents that are someone's primary agent, from a list (for readers that name "for <person>"). */
+export async function primaryAgentOwnerIds(db: Db, companyId: string, agentIds: string[]) {
+  if (agentIds.length === 0) return new Map<string, string>();
+  const rows = await db
+    .select({ agentId: userCompanyPreferences.primaryAgentId, userId: userCompanyPreferences.userId })
+    .from(userCompanyPreferences)
+    .where(and(eq(userCompanyPreferences.companyId, companyId), inArray(userCompanyPreferences.primaryAgentId, agentIds)));
+  return new Map(rows.filter((row) => row.agentId).map((row) => [row.agentId!, row.userId]));
+}

@@ -472,8 +472,10 @@ export interface AttentionHandledDetails {
   issueId: string | null;
   /** The card title when the person acted. */
   title: string | null;
-  /** The person who acted. Decisions log as the executor, so it is kept here. */
-  actorUserId: string;
+  /** The person who acted. Decisions log as the executor, so it is kept here. Null when an agent answered for the person. */
+  actorUserId: string | null;
+  /** The person's own main agent that answered for them (their switch on); then actorUserId is null. */
+  actorAgentId?: string | null;
   reason?: string | null;
   /** For `transferred`: who got the card. */
   transferredToUserId?: string | null;
@@ -494,7 +496,11 @@ export interface AttentionReceipt {
   sourceId: string;
   title: string | null;
   reason: string | null;
-  actorUserId: string;
+  /** The person who acted, or null when their own main agent answered for them. */
+  actorUserId: string | null;
+  /** The person's own main agent that answered for them ("Answered by <agent>, for you"). */
+  actorAgentId: string | null;
+  actorAgentName: string | null;
   transferredToUserId: string | null;
   issue: { id: string; identifier: string | null; title: string; href: string } | null;
   /** Where the source shows now: its task thread, or the approval page. */

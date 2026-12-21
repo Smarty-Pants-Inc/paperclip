@@ -10,6 +10,10 @@ export const userCompanyPreferences = pgTable("user_company_preferences", {
   primaryAgentInitialized: boolean("primary_agent_initialized").notNull().default(false),
   /** The person's own choice: false takes their primary agent off other people's SMARTIES list. Only they set it. */
   primaryAgentListed: boolean("primary_agent_listed").notNull().default(true),
+  /** The person's own switch: their current primary agent may answer the cards and approvals that are theirs. Off by default; only they set it. */
+  primaryAgentAnswersEnabled: boolean("primary_agent_answers_enabled").notNull().default(false),
+  /** The inbox:read grant that turning the switch on gave; turning it off removes only this grant. */
+  primaryAgentAnswersGrantId: uuid("primary_agent_answers_grant_id"),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
 }, table => ({

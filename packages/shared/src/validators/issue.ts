@@ -2476,6 +2476,8 @@ const createIssueThreadInteractionCommon = {
   resolverPolicy: issueThreadInteractionResolverPolicySchema.optional(),
   addresseeAgentId: z.string().guid().nullable().optional(),
   addresseeUserId: z.string().trim().min(1).nullable().optional(),
+  /** Set by the asker: only the person's own click answers this card, never a main agent answering for them. No route clears it. */
+  ownClickRequired: z.boolean().optional(),
 };
 
 // Validate dual representations on creation, not when reading historical rows.

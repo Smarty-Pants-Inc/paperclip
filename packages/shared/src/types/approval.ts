@@ -10,6 +10,12 @@ export interface Approval {
   payload: Record<string, unknown>;
   decisionNote: string | null;
   decidedByUserId: string | null;
+  /** A person's main agent that decided it for them (decidedForUserId), with its run. decidedByUserId stays empty then. */
+  decidedByAgentId?: string | null;
+  decidedByRunId?: string | null;
+  decidedForUserId?: string | null;
+  /** Only the person's own click decides it. */
+  ownClickRequired?: boolean;
   decidedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
