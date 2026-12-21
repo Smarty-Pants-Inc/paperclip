@@ -140,7 +140,8 @@ import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically, continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
-import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
+import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS,
+  strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -4750,7 +4751,9 @@ export function recoveryService(
       sql`coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
         ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
     ));
+    const now = new Date();
     if (!run || run.status !== "failed" || run.errorCode !== latest.errorCode || !run.finishedAt
+      || now.getTime() - run.finishedAt.getTime() > STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS
       || run.contextSnapshot?.explicitUserContinuation || run.contextSnapshot?.wakeReason === "task_retry"
       || run.contextSnapshot?.taskRetryRequestId || !isSetupFailureBeforeProviderWork(run) || !continuesAutomatically(run)
       || await failedRunWorkspaceHoldRefusesStart(tx, run)) return false;
@@ -4760,7 +4763,6 @@ export function recoveryService(
     if (!agent || isAgentAwaitingSetup(agent) || agent.lifecycleHolds.length > 0
       || !(await evaluateAgentInvokabilityFromDb(tx, agent)).invokable
       || await budgetServiceInTransaction(tx).getInvocationBlock(issue.companyId, agent.id, { issueId: issue.id, projectId: issue.projectId })) return false;
-    const now = new Date();
     const attempts = await taskAutomaticAttempts(tx, issue.companyId, issue.id, now);
     const allowance = continuationAllowance(attempts.started, now, attempts.all);
     return allowance.allowed || !allowance.capped;
