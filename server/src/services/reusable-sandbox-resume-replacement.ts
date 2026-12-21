@@ -176,6 +176,15 @@ export async function reusableSandboxReplacementPlan(input: {
   if (failure.label === "provider_access_denied" || failure.label === "permission_denied"
     || status === 401 || status === 403) return null;
 
+  const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
+  const nativeRunner = input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner";
+  // A terminal-failed owner whose run ended and whose finalization is settled left no live writer behind. It has
+  // no harness backup because its close never succeeded, so a retry cannot resume it; its clean workspace can be
+  // restarted on a fresh sandbox (from the committed snapshot, or from the task's initial workspace when nothing
+  // was ever saved) while the old sandbox stays kept for collection.
+  const terminalFailedOwner = Boolean(nativeRunner && input.unretiredOwnerRunId && input.providerCannotStart !== true)
+    && await terminalFailedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId!);
+
   const [workspace] = await db.select({ metadata: executionWorkspaces.metadata }).from(executionWorkspaces)
     .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, input.executionWorkspaceId)));
   let authority: ReturnType<typeof readRemoteWorkspaceAuthority>;
@@ -184,19 +193,22 @@ export async function reusableSandboxReplacementPlan(input: {
   } catch {
     return null;
   }
-  if (!authority || authority.dirty || !authority.snapshotId) return null;
+  if (!authority || authority.dirty) return null;
   if (authority.writerRunId !== null && authority.writerRunId !== input.heartbeatRunId) return null;
   if (authority.location && authority.location.providerLeaseId !== lease.providerLeaseId) return null;
-  const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
-    eq(executionWorkspaceSnapshots.companyId, input.companyId),
-    eq(executionWorkspaceSnapshots.executionWorkspaceId, input.executionWorkspaceId),
-    eq(executionWorkspaceSnapshots.id, authority.snapshotId),
-    eq(executionWorkspaceSnapshots.status, "committed"),
-  ));
-  if (!snapshot) return null;
+  if (authority.snapshotId) {
+    const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+      eq(executionWorkspaceSnapshots.companyId, input.companyId),
+      eq(executionWorkspaceSnapshots.executionWorkspaceId, input.executionWorkspaceId),
+      eq(executionWorkspaceSnapshots.id, authority.snapshotId),
+      eq(executionWorkspaceSnapshots.status, "committed"),
+    ));
+    if (!snapshot) return null;
+  } else if (!terminalFailedOwner) {
+    return null;
+  }
 
-  const scope = lease.metadata?.reusableSandboxLease as { adapterType?: unknown } | undefined;
-  if ((input.adapterType === "paperclip_runner" || scope?.adapterType === "paperclip_runner")
+  if (nativeRunner
     && !await verifyRecoverableNativeHarnessBackup({ db, companyId: lease.companyId,
       stamp: lease.metadata?.nativeHarnessBackup, providerLeaseId: lease.providerLeaseId })) {
     if (input.providerCannotStart === true) return "keep";
@@ -205,6 +217,9 @@ export async function reusableSandboxReplacementPlan(input: {
     // result is committed, its last turn is saved; the sandbox is KEPT (never destroyed, so its Runner state stays for
     // collection) and the run starts on a fresh one restored from the committed workspace snapshot.
     if (input.unretiredOwnerRunId && await committedNativeOwner(db, lease.companyId, input.unretiredOwnerRunId)) return "keep";
+    // The same holds for a terminal-failed owner whose run ended and whose saved work is settled: the failure code
+    // may be runner termination or native restart recovery; the run and workspace state decide, never the code.
+    if (terminalFailedOwner) return "keep";
     return null;
   }
 
@@ -217,6 +232,18 @@ async function committedNativeOwner(db: Db, companyId: string, runId: string): P
     eq(nativeRunFinalizations.phase, "committed"), sql`${nativeRunFinalizations.resultId} is not null`,
     sql`${nativeRunFinalizations.leaseOwner} is null`)).limit(1);
   return Boolean(row);
+}
+
+async function terminalFailedNativeOwner(db: Db, companyId: string, runId: string): Promise<boolean> {
+  const [owner] = await db.select({ status: heartbeatRuns.status, finishedAt: heartbeatRuns.finishedAt })
+    .from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId))).limit(1);
+  if (!owner || owner.status !== "failed" || !owner.finishedAt) return false;
+  const [finalization] = await db.select({ phase: nativeRunFinalizations.phase,
+    resultId: nativeRunFinalizations.resultId, leaseOwner: nativeRunFinalizations.leaseOwner })
+    .from(nativeRunFinalizations).where(and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.runId, runId))).limit(1);
+  if (!finalization) return true;
+  return finalization.phase === "terminal_failure" && finalization.resultId === null && finalization.leaseOwner === null;
 }
 
 /**
