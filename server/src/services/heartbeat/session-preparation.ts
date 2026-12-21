@@ -28,6 +28,7 @@ import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { isExecutionForcedToKubernetes } from "../execution-allowlist.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
+// Fork: a Pi session is kept when its environment moves only because the instance default changed or an execution mode forced Kubernetes (carried categories gain 'environment'); no fingerprint changes.
 
 /** Session categories whose change alone keeps a saved Pi conversation. */
 const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
