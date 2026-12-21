@@ -166,6 +166,10 @@ async function changeLockedAgent(tx: Db, effects: LifecycleEffects, agent: Lifec
   const blockingHolds = holds.filter(hold => hold !== "setup" || !["preparing", "verifying"].includes(agent.lifecycleState));
   let next = command === "reconcile"
     ? blockingHolds.length && !["pausing", "paused"].includes(agent.lifecycleState) ? "pausing" as const
+      // A budget hold that clears before its pause completes returns the agent
+      // to where it was pausing from; no lifecycle stop was ever committed.
+      : !holds.length && agent.lifecycleState === "pausing" && agent.lifecycleHolds.includes("budget")
+        ? agent.lifecycleOperation?.resumeState ?? "ready"
       : !holds.length && agent.lifecycleState === "paused" ? "resuming" as const : agent.lifecycleState
     : command === "resume" && (holds.length || agent.lifecycleState === "pausing") ? agent.lifecycleState
     : transition(agent.lifecycleState, command, agent.lifecycleOperation?.resumeState);

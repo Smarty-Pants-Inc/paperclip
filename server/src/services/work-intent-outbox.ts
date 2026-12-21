@@ -112,6 +112,41 @@ export async function promoteDeferredWorkIntents(tx: object, input: {
   return false;
 }
 
+/** A budget hard stop that refused a review wake kept its intent on the
+ * diagnostic receipt. Lifting that budget scope turns the receipt into a
+ * deferred wake, so the deferred-receipt worker re-admits it through ordinary
+ * admission once the hold is gone. Call inside the budget resume transaction. */
+export async function resumeDeferredBudgetReviewWakes(tx: object, input: {
+  companyId: string; scopeType: "company" | "agent" | "project"; scopeId: string;
+}) {
+  const db = tx as Pick<Db, "update">;
+  const updated = await db.update(agentWakeupRequests).set({
+    status: "deferred_issue_execution",
+    finishedAt: null,
+    error: null,
+    updatedAt: new Date(),
+  }).where(and(
+    eq(agentWakeupRequests.companyId, input.companyId),
+    eq(agentWakeupRequests.status, "skipped"),
+    eq(agentWakeupRequests.reason, "budget.blocked"),
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'deferredWake' = 'budget_hard_stop_review'`,
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'trigger' = 'pause_lifted'`,
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'scopeType' = ${input.scopeType}`,
+    sql`${agentWakeupRequests.payload}->'executionWait'->>'scopeId' = ${input.scopeId}`,
+    input.scopeType === "agent" ? eq(agentWakeupRequests.agentId, input.scopeId) : undefined,
+    input.scopeType === "project"
+      ? sql`exists (select 1 from ${issues} scoped_issue where scoped_issue.company_id = ${input.companyId}
+          and scoped_issue.id::text = ${agentWakeupRequests.payload}->>'issueId'
+          and scoped_issue.project_id = ${input.scopeId})`
+      : undefined,
+  )).returning({ id: agentWakeupRequests.id });
+  for (const row of updated) {
+    await notifyDeferredExecutionWork(tx, {
+      companyId: input.companyId, requestId: row.id, immediate: true,
+    });
+  }
+}
+
 /** The pass after a run-locked promotion that met a held wake: in a transaction of its own, which
  * holds nothing else, so it may wait for that wake. */
 export async function promoteDeferredWorkIntentsAfterCommit(db: Db, input: {
