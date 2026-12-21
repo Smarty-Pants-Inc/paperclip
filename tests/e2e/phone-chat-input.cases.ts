@@ -3,7 +3,7 @@ import { test, expect } from "@playwright/test";
 import { setup, json } from "./agent-chat.shared";
 import {
   openChat, card, editor, add, selector, sendButton, stop, rect, settle, capture,
-  measure, visibleTextLines, assertStatus, assertRow, hold,
+  measure, visibleTextLines, assertStatus, assertRow, hold, model,
 } from "./phone-chat-input.shared";
 
 // The phone cases of the former phone-chat-input.spec.ts, unchanged, for one
