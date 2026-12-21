@@ -1,0 +1,255 @@
+{
+  "shapeVersion": 1,
+  "savedKeyTemplates": [
+    "issues.comments.recent:issues/comments/:ref/recent",
+    "issues.activity.recent:issues/activity/:ref/recent",
+    "issues.comment-inputs.batch-ids:issues/comment-inputs/:ref/batch-ids",
+    "issues.comment-inputs.batch:issues/comment-inputs/:ref/batch/:array",
+    "issues.runs.recent-window:issues/runs/:ref/recent-window",
+    "issues.documents.plan:issues/documents/:ref/plan",
+    "issues.interactions:issues/interactions/:ref",
+    "issues.attachments:issues/attachments/:ref",
+    "issues.live-runs:issues/live-runs/:ref",
+    "issues.active-run:issues/active-run/:ref",
+    "issues.work-products:issues/work-products/:ref",
+    "issues.tree-control-state:issues/tree-control-state/:ref",
+    "auth.session:auth/session",
+    "health:health",
+    "companies.list:companies/list/:user",
+    "access.current-board-access:access/current-board-access/:user",
+    "instance.experimental-settings:instance/experimental-settings",
+    "instance.general-settings:instance/general-settings",
+    "workspace-preferences.mine:workspace-preferences/:user",
+    "sidebar-preferences.company-order:sidebar-preferences/company-order/:user",
+    "plugins.ui-contributions:plugins/ui-contributions",
+    "issues.detail:issues/detail/:any",
+    "issues.detail.core:issues/detail/:any/core",
+    "issues.legacy-compact:issues/:company/compact/with-routine-executions/live-descendant-summary/500",
+    "issues.legacy-compact.mine:issues/:company/mine-by-me/compact/with-routine-executions/live-descendant-summary/500",
+    "issues.legacy-compact.touched:issues/:company/touched-by-me/compact/with-routine-executions/live-descendant-summary/500",
+    "sidebar-badges:sidebar-badges/:company",
+    "sidebar-badges.joins:sidebar-badges/:company/joins",
+    "agents:agents/:company",
+    "built-in-agents:built-in-agents/:company",
+    "projects.all:projects/:company",
+    "projects.list:projects/:company/:any",
+    "agent-chats.list:agent-chats/:company/:user",
+    "agent-chat.detail:agent-chat/:company/:user/:ref",
+    "primary-agent.mine:primary-agent/:company/:user",
+    "issues.mine-context:issues/:company/mine-context/:user",
+    "inbox.mine-reveal-sources:inbox/:company/mine-reveal-sources/:user",
+    "issues.mine-by-me.index:issues/:company/mine-by-me/index/with-routine-executions/live-descendant-summary/100/:user",
+    "issues.touched-by-me.index:issues/:company/touched-by-me/index/with-routine-executions/live-descendant-summary/100",
+    "link-preview:link-preview/:company/:user/:string"
+  ],
+  "shapes": {},
+  "projection": {
+    "excludedFieldsHash": "sha256:c9a31d5dd51fe50157ffaf359fc346c1073bf5ac3ba08609ffffb2c6e5252142",
+    "chatExcludedFieldsHash": "sha256:bb9b73c8b0cec8353b09e85cc7fa772d1cfc2a3057d0ca7f87ea9eaa5a274e1a",
+    "adapterConfigAllowlistHash": "sha256:98a2e73e8f8b77af1446830e0f3cb038e1fddfa64cc64aefd808b676c8b4e7b7",
+    "limitsHash": "sha256:cd8e71b07910fed54cdefa576a4e3b19184a58859170eb4e2878168532d3fa83",
+    "scopeTemplatesHash": "sha256:384602922c0041ead1abdff33d3df6a8d3cb0aa6e103428be3700db7406b6f84"
+  },
+  "payloadRootsPending": [
+    {
+      "keyTemplate": "access.current-board-access",
+      "typeName": "BoardAccessCacheValue",
+      "source": "ui/src/api/board-access-query.ts"
+    },
+    {
+      "keyTemplate": "agent-chat.detail",
+      "typeName": "Issue | null",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "agent-chats.list",
+      "typeName": "Issue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "agents",
+      "typeName": "Agent[]",
+      "source": "packages/shared/src/types/agent.ts"
+    },
+    {
+      "keyTemplate": "auth.session",
+      "typeName": "AuthSession",
+      "source": "packages/shared/src/validators/access.ts"
+    },
+    {
+      "keyTemplate": "built-in-agents",
+      "typeName": "BuiltInAgentState[]",
+      "source": "ui/src/api/builtInAgents.ts"
+    },
+    {
+      "keyTemplate": "companies.list",
+      "typeName": "CompanyListResult and Company[]",
+      "source": "ui/src/api/companies-query.ts"
+    },
+    {
+      "keyTemplate": "health",
+      "typeName": "HealthStatus",
+      "source": "ui/src/api/health.ts"
+    },
+    {
+      "keyTemplate": "inbox.mine-reveal-sources",
+      "typeName": "MineRevealSources",
+      "source": "ui/src/lib/inbox-mine-reveal-sources.ts"
+    },
+    {
+      "keyTemplate": "instance.experimental-settings",
+      "typeName": "InstanceExperimentalSettings",
+      "source": "packages/shared/src/types/instance.ts"
+    },
+    {
+      "keyTemplate": "instance.general-settings",
+      "typeName": "InstanceGeneralSettings",
+      "source": "packages/shared/src/types/instance.ts"
+    },
+    {
+      "keyTemplate": "issues.active-run",
+      "typeName": "ActiveRunForIssue | null",
+      "source": "ui/src/api/heartbeats.ts"
+    },
+    {
+      "keyTemplate": "issues.activity.recent",
+      "typeName": "ActivityEvent[]",
+      "source": "packages/shared/src/types/activity.ts"
+    },
+    {
+      "keyTemplate": "issues.attachments",
+      "typeName": "IssueAttachment[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.comment-inputs.batch",
+      "typeName": "Record<string, IssueCommentInputFacts>",
+      "source": "ui/src/api/activity.ts"
+    },
+    {
+      "keyTemplate": "issues.comment-inputs.batch-ids",
+      "typeName": "Record<string, IssueCommentInputFacts>",
+      "source": "ui/src/api/activity.ts"
+    },
+    {
+      "keyTemplate": "issues.comments.recent",
+      "typeName": "IssueRecentComments",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.detail",
+      "typeName": "Issue",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.detail.core",
+      "typeName": "Issue",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.documents.plan",
+      "typeName": "IssueDocument",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.interactions",
+      "typeName": "IssueThreadInteraction[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.legacy-compact",
+      "typeName": "CompactIssue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.legacy-compact.mine",
+      "typeName": "CompactIssue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.legacy-compact.touched",
+      "typeName": "CompactIssue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.live-runs",
+      "typeName": "LiveRunForIssue[]",
+      "source": "ui/src/api/heartbeats.ts"
+    },
+    {
+      "keyTemplate": "issues.mine-by-me.index",
+      "typeName": "CompactIssue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.mine-context",
+      "typeName": "InboxMineSnapshot",
+      "source": "packages/shared/src/types/inbox-mine.ts"
+    },
+    {
+      "keyTemplate": "issues.runs.recent-window",
+      "typeName": "RecentIssueRunWindow",
+      "source": "ui/src/lib/issue-chat-history-queries.ts"
+    },
+    {
+      "keyTemplate": "issues.touched-by-me.index",
+      "typeName": "CompactIssue[]",
+      "source": "packages/shared/src/types/issue.ts"
+    },
+    {
+      "keyTemplate": "issues.tree-control-state",
+      "typeName": "TreeControlState",
+      "source": "ui/src/api/issues.ts"
+    },
+    {
+      "keyTemplate": "issues.work-products",
+      "typeName": "IssueWorkProduct[]",
+      "source": "packages/shared/src/types/work-product.ts"
+    },
+    {
+      "keyTemplate": "link-preview",
+      "typeName": "LinkPreviewResult",
+      "source": "packages/shared/src/link-preview.ts"
+    },
+    {
+      "keyTemplate": "plugins.ui-contributions",
+      "typeName": "PluginUiContribution[]",
+      "source": "ui/src/api/plugins.ts"
+    },
+    {
+      "keyTemplate": "primary-agent.mine",
+      "typeName": "PrimaryAgentPreference",
+      "source": "packages/shared/src/primary-agent.ts"
+    },
+    {
+      "keyTemplate": "projects.all",
+      "typeName": "Project[]",
+      "source": "packages/shared/src/types/project.ts"
+    },
+    {
+      "keyTemplate": "projects.list",
+      "typeName": "Project[]",
+      "source": "packages/shared/src/types/project.ts"
+    },
+    {
+      "keyTemplate": "sidebar-badges",
+      "typeName": "SidebarBadges",
+      "source": "packages/shared/src/types/sidebar-badges.ts"
+    },
+    {
+      "keyTemplate": "sidebar-badges.joins",
+      "typeName": "CompanyJoinRequest[]",
+      "source": "ui/src/api/sidebarBadges.ts"
+    },
+    {
+      "keyTemplate": "sidebar-preferences.company-order",
+      "typeName": "SidebarOrderPreference",
+      "source": "packages/shared/src/types/sidebar-preferences.ts"
+    },
+    {
+      "keyTemplate": "workspace-preferences.mine",
+      "typeName": "WorkspacePreference",
+      "source": "packages/shared/src/workspace-preferences.ts"
+    }
+  ]
+}
