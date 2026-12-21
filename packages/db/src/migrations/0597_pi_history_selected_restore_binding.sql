@@ -39,7 +39,7 @@ with destination as (
                       and e.event_type in ('turn.accepted', 'turn.started', 'native.pi_history_restored'))
 ), source as (
   select s.id, s.company_id, s.native_issue_id, s.native_session_id, s.agent_id, s.finished_at, d.pi_id,
-         l.provider_lease_id, l.released_at
+         l.acquired_at, l.released_at
     from destination d
     join public.heartbeat_runs s on s.company_id = d.company_id and s.agent_id = d.agent_id
       and s.native_session_id = d.native_session_id and s.native_issue_id = d.native_issue_id
@@ -58,6 +58,10 @@ with destination as (
      and s.runner_profile_json #>> '{sessionCheckpoint,providerSessionId}' = d.pi_id
      and s.runner_profile_json #>> '{sessionCheckpoint,activeTurnId}' is null
      and coalesce(s.runner_profile_json #> '{sessionCheckpoint,pendingRuntimeRequests}', '[]') = '[]'::jsonb
+     -- A durable Runner identity can outlive its allocation. Do not discard a retained
+     -- second box in the eligibility filters and use the first box as proof of release.
+     and not exists (select 1 from public.environment_leases other
+          where other.company_id = s.company_id and other.heartbeat_run_id = s.id and other.id <> l.id)
      and l.provider_lease_id <> p_destination_provider_lease and l.released_at <= now()
      and l.status in ('released', 'expired') and l.cleanup_status = 'success'
      -- The old allocation can have been handed off. Every holder must have released it.
@@ -79,6 +83,7 @@ select s.agent_id, s.id, s.finished_at, s.pi_id, admission.last_admission_at
       and e.event_type in ('turn.started','turn.accepted') group by e.run_id
   ) admission
  where (select count(*) from source) = 1 and admission.last_admission_at <= s.finished_at
+   and admission.last_admission_at between s.acquired_at and s.released_at
 $fn$;
 --> statement-breakpoint
 revoke all on function public.pi_history_selected_restore_binding(uuid, uuid, text) from public;

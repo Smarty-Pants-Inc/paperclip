@@ -5,6 +5,7 @@ import { heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 
 const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 type Box = { providerLeaseId: string; stateDirectory: string; runner: Pick<CommandManagedRuntimeRunner, "execute"> };
@@ -32,6 +33,16 @@ export async function selectPiRestore(db: Db, box: Box, previous: PersistedNativ
       jsonb_build_object('piHistoryRestore', ${JSON.stringify(request)}::jsonb)` }).where(bound);
     const [row] = await tx.execute(authority);
     if (row?.predecessor_run_id === run.source && row.session_id === sessionId) return request;
+    // An opted-in replacement with a selected checkpoint must not open a new conversation
+    // when the writer's allocation or the current authority cannot be proved.
+    const enabled = await tx.execute(sql`select 1 from environment_leases l
+      join pi_history_restore_allowlist a on a.company_id = l.company_id and a.environment_id = l.environment_id
+      where l.company_id = ${companyId} and l.heartbeat_run_id = ${runId} and l.provider = 'boat'
+        and l.provider_lease_id = ${box.providerLeaseId} and a.agent_id = ${agentId}
+        and not exists (select 1 from heartbeat_run_events e where e.company_id = l.company_id
+          and e.run_id = l.heartbeat_run_id and e.event_type = 'native.pi_history_restored') limit 1`);
+    if (enabled.length) throw new NativeCheckpointResumeRefusedError("pi_restore_authority_unverified",
+      "Paperclip could not verify the saved conversation's previous Runner and current task. No new conversation was started.");
     await tx.update(heartbeatRuns).set({ runnerProfileJson: sql`${heartbeatRuns.runnerProfileJson} - 'piHistoryRestore'` }).where(bound);
     return null;
   });
