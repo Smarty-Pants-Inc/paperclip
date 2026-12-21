@@ -1,4 +1,5 @@
 import { steeredReplyCoversSql } from "./steered-reply-coverage.js";
+import { isRestoredMonitorCheck } from "./issue-monitors.js";
 import { unansweredSteeredOpening } from "./conversation-owed-input.js";
 import { ownCardTakingUpSql, ownPendingCardHolds } from "./steered-wake-release.js";
 import { PI_MODEL_PROVIDER_REQUIRED } from "../adapters/pi-model-selection.js";
@@ -377,6 +378,9 @@ export async function settleConversationTurn(
         conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId,
         conversationState: issues.conversationState, conversationSessionGeneration: issues.conversationSessionGeneration,
         executionRunId: issues.executionRunId,
+        // Fork: bind the restored check to the decision still current under this lock.
+        lastStatusDecisionId: issues.lastStatusDecisionId, monitorNextCheckAt: issues.monitorNextCheckAt,
+        assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId,
       })
       .from(issues)
       .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
@@ -486,6 +490,15 @@ export async function settleConversationTurn(
     // Only a turn that succeeded: the model-selection failure path also parks the chat, on a system notice of its own.
     if (run.status === "succeeded" && !pending && !response && interaction) {
       cardWait = { issueId: issue.id, agentId: issue.conversationAgentId!, ownerUserId: issue.conversationUserId ?? null };
+    }
+    // Fork: parking an answered chat would suppress the timer that owns its
+    // next turn. Keep only this run's applied restoration and exact schedule.
+    if (!pending && response && run.status === "succeeded" && issue.lastStatusDecisionId && issue.monitorNextCheckAt &&
+        issue.assigneeAgentId === issue.conversationAgentId && !issue.assigneeUserId && issue.conversationState === "active") {
+      if (await isRestoredMonitorCheck(tx, {
+        companyId: issue.companyId, issueId, decisionId: issue.lastStatusDecisionId, agentId: issue.conversationAgentId!,
+        nextCheckAt: issue.monitorNextCheckAt.toISOString(), settlement: { runId: run.id, status: issue.status },
+      })) return true;
     }
     const status = pending ? "in_progress" : "in_review";
     const conversationState = pending ? "active" : "waiting";
@@ -924,6 +937,10 @@ export function conversationNativeDecision(input: {
     input.terminalState !== "succeeded" ||
     input.workspaceFinalizeStatus !== "succeeded" ||
     input.hasGovernanceGate ||
+    // Fork: finishing the chat must not preserve the export block. The
+    // committer rechecks the monitor and its restoration proof under lock.
+    (input.priorStatus === "blocked" && input.decision.reasonCode === "scheduled_monitor_preserved" &&
+      input.decision.statusAction !== "preserve") ||
     input.decision.statusAction === "blocked" ||
     input.decision.effects.some(
       (effect) =>
