@@ -629,24 +629,31 @@ type Answer = { status: number; body: any };
     if (!address || typeof address === "string") throw new Error("No HTTP test address");
     const base = `http://127.0.0.1:${address.port}`;
     const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>, jti = randomUUID()) {
+    /** One signed statement with a lifetime of 60 s from `issuedAt` (seconds); `post` sends the same bytes each time. */
+    function statement(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>,
+      jti = randomUUID(), issuedAt = Math.floor(Date.now() / 1000)) {
       const body = JSON.stringify(envelope);
-      const now = Math.floor(Date.now() / 1000);
       const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid });
       const claims = part({
         iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
         aud: `${target.base}${EXCHANGE}`, to_company: toCompany, to_user: toUser, kind: envelope.kind,
-        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti,
+        body_sha256: createHash("sha256").update(body).digest("hex"), iat: issuedAt, nbf: issuedAt, exp: issuedAt + 60, jti,
       });
       const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
-      const res = await fetch(`${target.base}${EXCHANGE}`, {
+      return { target, body, assertion: `${header}.${claims}.${signature}` };
+    }
+    async function post(signed: ReturnType<typeof statement>) {
+      const res = await fetch(`${signed.target.base}${EXCHANGE}`, {
         method: "POST",
-        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": `${header}.${claims}.${signature}` },
-        body,
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": signed.assertion },
+        body: signed.body,
       });
       return { status: res.status, body: await res.json().catch(() => null) };
     }
-    return { base, companyId, send, close: () => new Promise<void>((resolve) => http.close(() => resolve())) };
+    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>, jti = randomUUID()) {
+      return post(statement(target, toCompany, toUser, fromUser, envelope, jti));
+    }
+    return { base, companyId, send, statement, post, close: () => new Promise<void>((resolve) => http.close(() => resolve())) };
   }
 
   it("a peer that repeats the same hello, or the same refused hello, adds no audit row after the first", async () => {
@@ -1034,6 +1041,52 @@ type Answer = { status: number; body: any };
       expect((await notice(1, initial)).body.code).toBe("stale_generation");
       expect(await halfOf(one, ids.admin1, ids.acorn, user)).toEqual(renewed.body);
     } finally {
+      await peer.close();
+    }
+  }, 120_000);
+
+  it("a copy of an accepted statement that verified in time but waits for the half until its key expired is refused", async () => {
+    const peer = await fakePeer();
+    const own = createDb(one.connectionString!);
+    try {
+      const user = randomUUID(), other = randomUUID();
+      await person(one.db, user);
+      await member(one.db, ids.acorn, user);
+      await primary(one.db, ids.acorn, user, agentIds.sharedAcorn);
+      const made = await make(one, ids.admin1, ids.acorn, {
+        userId: user, peer: { server: peer.base, companyId: peer.companyId, userId: other }, checkedAt: checked,
+      });
+      expect(made.status).toBe(201);
+      const linkId = made.body.link.id;
+      // Issued so that the receiver still takes it (until exp + 30 s) for about ten more seconds.
+      const issuedAt = Math.floor(Date.now() / 1000) - 60 - 30 + 10;
+      const hello = peer.statement(one, ids.acorn, user, other, { kind: "hello", generation: 0 }, randomUUID(), issuedAt);
+      expect((await peer.post(hello)).status).toBe(200);
+      const keys = await own.$client.unsafe(
+        "select expires_at from primary_agent_link_seen_statements where company_id = $1 and link_id = $2", [ids.acorn, linkId],
+      ) as unknown as Array<{ expires_at: Date }>;
+      expect(keys).toHaveLength(1);
+      const keyExpires = new Date(keys[0]!.expires_at).getTime();
+      // This test holds the half from its own connection while a copy of the same statement arrives.
+      const { copy } = await own.$client.begin(async (tx) => {
+        await tx.unsafe("select id from primary_agent_links where company_id = $1 and id = $2 for update", [ids.acorn, linkId]);
+        const [{ pid }] = await tx.unsafe("select pg_backend_pid() as pid") as unknown as Array<{ pid: number }>;
+        const copy = peer.post(hello);
+        // The copy verified while still current and now waits for the half.
+        await vi.waitFor(async () => {
+          const [waiting] = await one.db.$client.unsafe(
+            "select count(*)::int as n from pg_stat_activity where $1 = any(pg_blocking_pids(pid))", [pid],
+          ) as unknown as Array<{ n: number }>;
+          expect(waiting?.n).toBe(1);
+        }, { timeout: 5_000, interval: 50 });
+        // Then on the clock alone, one deadline: until the statement's key has expired.
+        while (Date.now() <= keyExpires) await new Promise<void>((resolve) => setTimeout(resolve, keyExpires + 1 - Date.now()));
+        return { copy };
+      });
+      const answer = await copy;
+      expect({ status: answer.status, code: answer.body?.code }).toEqual({ status: 401, code: "assertion_invalid" });
+    } finally {
+      await own.$client.end({ timeout: 5 });
       await peer.close();
     }
   }, 120_000);
