@@ -139,9 +139,10 @@ import { parseObject, asBoolean, asNumber } from "../../adapters/utils.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { canContinueRecoveryRunAutomatically, continuesAutomatically, isSetupFailureBeforeProviderWork } from "../continuation-cause.js";
 import { isUnclassifiedExitFailure } from "../heartbeat/run-failure-cause.js";
+import { readConnectionFailure } from "@paperclipai/adapter-utils/connection-failure";
 import { isGovernancePauseStop } from "../governance-pause-stop.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS,
-  strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
+  isProviderInputSetupRefusal, strandedRunCauseIsTemporary, type StrandedHoldRun } from "./stranded-hold-continuation.js";
 import { runningProcesses } from "../../adapters/index.js";
 import {
   isNativeRunnerOwnershipHeld,
@@ -887,6 +888,7 @@ function assignedWorkSweepOwnsFailedRun(
 ) {
   return Boolean(latestRun && (issue.status === "todo" || issue.status === "in_progress") && !issue.assigneeUserId
     && issue.assigneeAgentId === agentId && latestRun.agentId === agentId
+    && !isProviderInputSetupRefusal(latestRun)
     && Date.now() - (latestRun.finishedAt ?? latestRun.createdAt).getTime() <= STRANDED_CONTINUATION_MAX_AGE_MS
     && canContinueRecoveryRunAutomatically({ status: latestRun.status, errorCode: latestRun.errorCode, error: latestRun.error,
       retryOfRunId: latestRun.retryOfRunId ?? null, scheduledRetryReason: latestRun.scheduledRetryReason ?? null,
@@ -4752,7 +4754,10 @@ export function recoveryService(
         ${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issue.id}`,
     ));
     const now = new Date();
+    const connection = readConnectionFailure(run?.resultJson?.connectionFailure);
     if (!run || run.status !== "failed" || run.errorCode !== latest.errorCode || !run.finishedAt
+      || (connection?.provider === "git" && connection.reason === "dns_failure")
+      || isProviderInputSetupRefusal(run)
       || now.getTime() - run.finishedAt.getTime() > STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS
       || run.contextSnapshot?.explicitUserContinuation || run.contextSnapshot?.wakeReason === "task_retry"
       || run.contextSnapshot?.taskRetryRequestId || !isSetupFailureBeforeProviderWork(run) || !continuesAutomatically(run)

@@ -158,6 +158,8 @@ export type AssignedWorkFacts = {
     operatorStopped: boolean;
     boardResponseWaiting?: boolean;
     workspaceWait?: boolean;
+    /** Stranded recovery, not a new turn, owns this failed setup. */
+    setupHandoffRequired?: boolean;
   } | null;
   pendingWakes: number;
   nativeRecoveryPending: boolean;
