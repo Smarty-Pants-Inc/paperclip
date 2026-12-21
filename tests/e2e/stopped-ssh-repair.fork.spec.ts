@@ -181,7 +181,7 @@ test("a stopped SSH repair is named before and after a follow-up message, with n
     await expect.poll(async () => {
       queued = await json(await request.get(`/api/issues/${task.id}/queued-comments`));
       return queued.executionWait?.reason;
-    }, { timeout: 20_000, message: "follow-up comment should settle its saved wait" }).not.toBe("execution_recovery");
+    }, { timeout: 20_000, message: "follow-up comment should settle its saved wait" }).toBe("workspace_repair_required");
     expect(queued.executionWait?.message).toContain(REPAIR_COPY);
     expect(queued.executionWait?.message).not.toMatch(/start automatically/i);
     const queuedStrip = page.getByTestId("task-chat-queued-messages");
