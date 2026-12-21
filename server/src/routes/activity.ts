@@ -417,7 +417,8 @@ export function activityRoutes(db: Db) {
     const event = await svc.create({
       companyId,
       ...req.body,
-      // How a change arrived (`actedVia`) is set only from the verified request, never by the caller.
+      // How a change arrived (`actedVia`) is set only from the verified request, never by the caller. A row posted
+      // here is the caller's own statement (its actor, action and details are the caller's), so it carries none.
       details: req.body.details ? withoutActedVia(sanitizeRecord(req.body.details)) : null,
     });
     res.status(201).json(event);

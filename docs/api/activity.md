@@ -55,6 +55,8 @@ Each entry includes:
 
 When a person acts through one of their API keys or through an assistant they connected (the `/mcp/paperclip` connection), each row written as that person carries `details.actedVia`: `{ "kind": "user_key", "keyId", "keyName" }` for a key, or `{ "kind": "assistant_grant", "grantId", "clientId", "clientName" }` for an assistant. The activity page shows it beside the person, for example "Ada Example via key “Build bot”". These names are labels, never authority: a key's name is what its owner typed, and an assistant's name is the name the assistant registered for itself. Rows written in the same request by an agent, a run or the system do not carry the field, and a change made in a signed-in browser session has none.
 
+The field is there only when it is certain: a row names the key or the assistant of the request that made that row, or nothing. When the server writes several requests' changes together (for example many chat comments in one commit), each row takes its own request's origin. Work the server does later on its own schedule, or after the request's response has been sent, carries none. A row a caller posts through `POST /companies/{companyId}/activity` is written by the caller and carries none.
+
 ## What Gets Logged
 
 All mutations are recorded:

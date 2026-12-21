@@ -1,11 +1,15 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { NextFunction, Request, Response } from "express";
+import { sanitizeRecord } from "../redaction.js";
 
 /**
  * The details field that says how a person's (or an agent's) change reached this server: through one of their
  * API keys, through an assistant they connected, or another origin a caller runs its work under. Its names are
  * labels shown beside the actor, never authority: a key's name is what its owner typed, and an assistant's name is
  * the name the assistant registered for itself.
+ *
+ * A row carries it only when it is the origin of the request that made that row. A row whose origin is not known
+ * for certain carries none: a missing label is acceptable, a wrong one never is.
  */
 export const ACTED_VIA_FIELD = "actedVia";
 
@@ -25,15 +29,42 @@ export type ActivityOrigin = {
   actedVia: ActedVia;
 };
 
-const storage = new AsyncLocalStorage<ActivityOrigin>();
+/** The origin a request runs under, and whether it still applies: it ends when the request's response ends. */
+type OriginFrame = { origin: ActivityOrigin; open: boolean };
+
+const storage = new AsyncLocalStorage<OriginFrame | null>();
 
 export function runWithActivityOrigin<T>(origin: ActivityOrigin, fn: () => T): T {
-  return storage.run(origin, fn);
+  return storage.run({ origin, open: true }, fn);
 }
 
-/** What an activity row written now by this actor carries in `details.actedVia`; null when it is not the origin's actor. */
-export function activityOriginFor(actor: { actorType: string; actorId: string }): ActedVia | null {
-  const origin = storage.getStore();
+/**
+ * Runs `fn`, and all the work it starts, with no origin. For work that serves more than the request that happened to
+ * start it: a group commit that writes other requests' rows, or a scheduler's timer that runs queued work.
+ */
+export function runOutsideActivityOrigin<T>(fn: () => T): T {
+  return storage.run(null, fn);
+}
+
+/**
+ * The origin of the request running now, while it is still open. Capture it where an input is made, inside its own
+ * request, when the input is written later or together with other requests' inputs.
+ */
+export function currentActivityOrigin(): ActivityOrigin | null {
+  const frame = storage.getStore();
+  return frame?.open ? frame.origin : null;
+}
+
+/**
+ * What an activity row written now by this actor carries in `details.actedVia`; null when it is not the origin's
+ * actor. `madeUnder` is the origin captured where the row's input was made (null: made with none); when it is not
+ * given, the origin is the request running now.
+ */
+export function activityOriginFor(
+  actor: { actorType: string; actorId: string },
+  madeUnder?: ActivityOrigin | null,
+): ActedVia | null {
+  const origin = madeUnder === undefined ? currentActivityOrigin() : madeUnder;
   if (!origin || actor.actorType !== origin.actorType || actor.actorId !== origin.actorId) return null;
   return origin.actedVia;
 }
@@ -43,6 +74,21 @@ export function withoutActedVia<T extends Record<string, unknown> | null>(detail
   if (!details || !(ACTED_VIA_FIELD in details)) return details;
   const { [ACTED_VIA_FIELD]: _supplied, ...rest } = details;
   return rest as T;
+}
+
+/**
+ * An activity row that a service inserts directly (not through `logActivity`), with `details.actedVia` added under
+ * the same rule: only when the row's actor is the origin's own. The label passes the same credential redaction as
+ * other activity details.
+ */
+export function withActedVia<T extends { actorType?: string | null; actorId?: string | null; details?: unknown }>(row: T): T {
+  if (!row.actorType || !row.actorId) return row;
+  const actedVia = activityOriginFor({ actorType: row.actorType, actorId: row.actorId });
+  if (!actedVia) return row;
+  const details = row.details && typeof row.details === "object" && !Array.isArray(row.details)
+    ? (row.details as Record<string, unknown>)
+    : {};
+  return { ...row, details: { ...details, [ACTED_VIA_FIELD]: sanitizeRecord(actedVia) } };
 }
 
 /** The origin of a request's verified actor: a person's API key or a person's assistant connection; null otherwise. */
@@ -64,15 +110,22 @@ export function activityOriginOfActor(actor: Request["actor"] | undefined): Acti
 /**
  * Mount on the API router, after the actor is set and the JSON body is parsed: the rest of the chain runs inside the
  * request's origin. A route that reads a multipart body awaits its parser, so its rows stay inside the context too.
- * A request with no such origin keeps any origin its caller already runs under.
+ * A request with no such origin keeps any origin its caller already runs under. The origin ends when the response
+ * ends: work still running after that (a job the request queued, a timer it set) writes no label.
  */
 export function activityOriginContext() {
-  return (req: Request, _res: Response, next: NextFunction) => {
+  return (req: Request, res: Response, next: NextFunction) => {
     const origin = activityOriginOfActor(req.actor);
     if (!origin) {
       next();
       return;
     }
-    storage.run(origin, next);
+    const frame: OriginFrame = { origin, open: true };
+    const end = () => {
+      frame.open = false;
+    };
+    res.once("finish", end);
+    res.once("close", end);
+    storage.run(frame, next);
   };
 }

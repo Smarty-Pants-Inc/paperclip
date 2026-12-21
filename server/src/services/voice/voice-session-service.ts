@@ -1,4 +1,5 @@
 import { voiceReplySchedule } from "./voice-reply-schedule.js";
+import { withActedVia } from "../activity-origin.js";
 import { registerVoiceReplyWork } from "./voice-reply-work.js";
 import { voiceSessionRecovery } from "./voice-session-recovery.js";
 import { registerVoiceRecoveryWork } from "./voice-recovery-work.js";
@@ -305,7 +306,7 @@ export function voiceSessionService(db: Db, options: {
     await db.transaction(async tx => {
       await store.authorizeCaller(tx, companyId, caller);
       await tx.insert(chatVoiceCallbacks).values({ companyId, endpointId, userId: caller.id, ...preference }).onConflictDoUpdate({ target: [chatVoiceCallbacks.companyId, chatVoiceCallbacks.endpointId, chatVoiceCallbacks.userId], set: { ...preference, updatedAt: new Date() } });
-      await tx.insert(activityLog).values({ companyId, actorType: "user", actorId: caller.id, action: "voice.callback.preference_updated", entityType: "chat_endpoint", entityId: endpointId, details: { enabled: preference.enabled } });
+      await tx.insert(activityLog).values(withActedVia({ companyId, actorType: "user", actorId: caller.id, action: "voice.callback.preference_updated", entityType: "chat_endpoint", entityId: endpointId, details: { enabled: preference.enabled } }));
     });
     return preference;
   }

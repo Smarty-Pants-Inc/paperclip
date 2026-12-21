@@ -1,5 +1,5 @@
 import { isDashboardActivity } from "./responsibility-privacy.js";
-import { ACTED_VIA_FIELD, activityOriginFor, withoutActedVia } from "./activity-origin.js";
+import { ACTED_VIA_FIELD, activityOriginFor, withoutActedVia, type ActivityOrigin } from "./activity-origin.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -86,6 +86,12 @@ export interface LogActivityInput {
   details?: Record<string, unknown> | null;
   responsibleUserIdOverride?: string | null;
   authorization?: { action: string; operation: string; reason: string };
+  /**
+   * The origin of the request that made this input, captured inside that request (null: it had none). Set it when
+   * the row is written later or together with other requests' rows; without it the row takes the origin of the
+   * request running when it is written. Never stored as such: it decides `details.actedVia` only.
+   */
+  activityOrigin?: ActivityOrigin | null;
 }
 
 
@@ -204,7 +210,7 @@ function buildRawActivityDetails(input: LogActivityInput): Record<string, unknow
     : (input.details ?? null);
   // How the change reached the server (a person's key or assistant) comes only from the verified request, never
   // from the details a caller supplied.
-  const actedVia = activityOriginFor(input);
+  const actedVia = activityOriginFor(input, input.activityOrigin);
   return actedVia ? { ...details, [ACTED_VIA_FIELD]: actedVia } : withoutActedVia(details);
 }
 

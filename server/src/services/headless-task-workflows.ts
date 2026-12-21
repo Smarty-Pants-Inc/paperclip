@@ -1,4 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
+import { withActedVia } from "./activity-origin.js";
 import type { Db } from "@paperclipai/db";
 import { assertAssigneesNotRetired } from "./hiring-manager.js";
 import {
@@ -242,7 +243,7 @@ export async function assignTask(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...activityActorFields(actor),
       action: resolvedAgentId ? "issue.assigned" : "issue.unassigned",
@@ -253,7 +254,7 @@ export async function assignTask(
         status: nextStatus,
         forcedLeaseClear: clearingLease,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const assignEvent = await appendBoardEvent(tx, {
@@ -550,7 +551,7 @@ export async function handoffTask(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...activityActorFields(actor),
       action: "issue.handed_off",
@@ -562,7 +563,7 @@ export async function handoffTask(
         status: nextStatus,
         assigneeAgentId: nextAssigneeAgentId,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const handoffEvent = await appendBoardEvent(tx, {
@@ -751,7 +752,7 @@ export async function cancelTask(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...activityActorFields(actor),
       action: "issue.cancelled",
@@ -760,7 +761,7 @@ export async function cancelTask(
       details: {
         ...(input.reason?.trim() ? { reason: input.reason.trim() } : {}),
       },
-    });
+    }));
 
     const event = await appendBoardEvent(tx, {
       companyId: issue.companyId,
@@ -900,7 +901,7 @@ export async function reopenTask(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...activityActorFields(actor),
       action: "issue.reopened",
@@ -910,7 +911,7 @@ export async function reopenTask(
         previousStatus: issue.status,
         status: targetStatus,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const reopenEvent = await appendBoardEvent(tx, {

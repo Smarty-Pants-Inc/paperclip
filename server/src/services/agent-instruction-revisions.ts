@@ -1,4 +1,5 @@
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
+import { withActedVia } from "./activity-origin.js";
 import { requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
 import { extractAgentMentionIds } from "@paperclipai/shared";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -444,13 +445,13 @@ export function agentInstructionRevisionService(db: Db) {
       }
       const origin = currentPluginInteractionOrigin();
       const writer = actorFields(bound);
-      const recordSave = (row: Revision, adopted: boolean) => tx.insert(activityLog).values({ companyId: input.companyId,
+      const recordSave = (row: Revision, adopted: boolean) => tx.insert(activityLog).values(withActedVia({ companyId: input.companyId,
         actorType: origin ? "agent" : bound.type === "plugin" ? "plugin" : bound.type === "board" ? "user" : "agent",
         actorId: origin?.agentId ?? (bound.type === "plugin" ? bound.pluginId : bound.type === "board" ? bound.userId : bound.agentId)!,
         agentId: origin?.agentId ?? (bound.type === "agent" ? bound.agentId : null), runId: writer.sourceRunId,
         responsibleUserId: writer.responsibleUserId, action: "agent.files_updated", entityType: "agent", entityId: input.agentId,
         details: { path: input.entryFile, contentHash: row.contentHash, byteLength: row.byteLength, created: current === null,
-          source: adopted ? "adopted" : restored ? "legacy_restore" : (input as InstructionCommitInput).source } })
+          source: adopted ? "adopted" : restored ? "legacy_restore" : (input as InstructionCommitInput).source } }))
         .returning({ createdAt: activityLog.createdAt }).then(([saved]) => saved!.createdAt);
       const bindEntry = async () => {
         if (

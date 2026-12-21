@@ -12,7 +12,7 @@ import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -25,10 +25,24 @@ import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } fro
 
 const SESSION_HEADER = "x-test-session-user";
 const KEY_NAME = "Example Helper on Test";
+const SECOND_KEY_NAME = "Example Second Helper";
 const CLIENT_NAME = "Example Client";
 const REDIRECT_URI = "https://client.example.test/callback";
 
-type ActivityRow = { id: string; actorType: string; actorId: string; action: string; entityId: string; details: Record<string, unknown> | null };
+type ActivityRow = {
+  id: string; actorType: string; actorId: string; action: string; entityId: string; createdAt: string; details: Record<string, unknown> | null;
+};
+
+/**
+ * What an assertion message may say about a response: its status and the server's error code, never its body. A
+ * response can hold a key's or an access token's secret, and an assertion message is printed and kept in logs.
+ */
+function failure(res: { status: number; body?: unknown }): string {
+  const body = res.body && typeof res.body === "object" ? (res.body as Record<string, unknown>) : {};
+  const error = body.error && typeof body.error === "object" ? (body.error as Record<string, unknown>).code : body.error;
+  const code = [body.code, error].find((value) => typeof value === "string" || typeof value === "number");
+  return `status ${res.status}${code === undefined ? "" : ` code ${String(code).slice(0, 80)}`}`;
+}
 
 const support = await getEmbeddedPostgresTestSupport();
 (support.supported ? describe : describe.skip)("each activity row names the key or the assistant a person acted through", () => {
@@ -129,9 +143,9 @@ const support = await getEmbeddedPostgresTestSupport();
   const withKey = (token: string) => ({ authorization: `Bearer ${token}` });
 
   /** The person makes a named API key in a signed-in session, through the key route. */
-  async function makeKey(userId: string, companyId: string) {
-    const res = await request(origin).post("/api/board-api-keys").set(asPerson(userId)).send({ name: KEY_NAME, companyId });
-    expect(res.status, JSON.stringify(res.body)).toBe(201);
+  async function makeKey(userId: string, companyId: string, name = KEY_NAME) {
+    const res = await request(origin).post("/api/board-api-keys").set(asPerson(userId)).send({ name, companyId });
+    expect(res.status, failure(res)).toBe(201);
     expect(typeof res.body.token).toBe("string");
     return { keyId: res.body.id as string, token: res.body.token as string };
   }
@@ -139,7 +153,7 @@ const support = await getEmbeddedPostgresTestSupport();
   /** The person connects an assistant through the OAuth flow: registration, authorization, consent and token exchange. */
   async function connectAssistant(userId: string, companyId: string) {
     const registered = await request(origin).post("/mcp/oauth/register").send({ client_name: CLIENT_NAME, redirect_uris: [REDIRECT_URI] });
-    expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+    expect(registered.status, failure(registered)).toBe(201);
     const clientId = registered.body.client_id as string;
     const verifier = randomBytes(32).toString("base64url");
     const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -148,18 +162,18 @@ const support = await getEmbeddedPostgresTestSupport();
       client_id: clientId, redirect_uri: REDIRECT_URI, resource, scope: "paperclip:read paperclip:write", state: "example-state",
       response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
     });
-    expect(authorize.status, authorize.text).toBe(303);
+    expect(authorize.status, failure(authorize)).toBe(303);
     const requestId = String(authorize.headers.location).split("/").at(-1)!;
     const consent = await request(origin).post(`/api/mcp/requests/${requestId}/consent`).set(asPerson(userId))
       .send({ decision: "approve", companyId, allowWrites: true });
-    expect(consent.status, JSON.stringify(consent.body)).toBe(200);
+    expect(consent.status, failure(consent)).toBe(200);
     const code = new URL(consent.body.redirectUrl).searchParams.get("code")!;
     const tokens = await request(origin).post("/mcp/oauth/token").type("form").send({
       grant_type: "authorization_code", client_id: clientId, redirect_uri: REDIRECT_URI, resource, code, code_verifier: verifier,
     });
-    expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
+    expect(tokens.status, failure(tokens)).toBe(200);
     const connections = await request(origin).get("/api/mcp/connections").set(asPerson(userId));
-    expect(connections.status, JSON.stringify(connections.body)).toBe(200);
+    expect(connections.status, failure(connections)).toBe(200);
     const list = (Array.isArray(connections.body) ? connections.body : connections.body.connections) as Array<{ id: string; clientId?: string }>;
     expect(list).toHaveLength(1);
     return { clientId, grantId: list[0]!.id, accessToken: tokens.body.access_token as string };
@@ -171,20 +185,20 @@ const support = await getEmbeddedPostgresTestSupport();
       .set({ authorization: `Bearer ${accessToken}`, "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name })
       .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args,
         _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } });
-    expect(res.status, res.text).toBe(200);
-    expect(res.body.result?.isError, res.text).toBe(false);
+    expect(res.status, failure(res)).toBe(200);
+    expect(res.body.result?.isError, failure(res)).toBe(false);
     return res.body.result.structuredContent as Record<string, unknown>;
   }
 
   async function companyActivity(userId: string, companyId: string): Promise<ActivityRow[]> {
     const res = await request(origin).get(`/api/companies/${companyId}/activity`).query({ limit: 200 }).set(asPerson(userId));
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.status, failure(res)).toBe(200);
     return res.body as ActivityRow[];
   }
 
   async function taskActivity(userId: string, issueId: string): Promise<ActivityRow[]> {
     const res = await request(origin).get(`/api/issues/${issueId}/activity`).set(asPerson(userId));
-    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.status, failure(res)).toBe(200);
     return res.body as ActivityRow[];
   }
 
@@ -195,13 +209,13 @@ const support = await getEmbeddedPostgresTestSupport();
     const { keyId, token } = await makeKey(userId, companyId);
     const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(withKey(token))
       .send({ title: "Write the example report", status: "todo" });
-    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.status, failure(created)).toBe(201);
     const issueId = created.body.id as string;
     const commented = await request(origin).post(`/api/issues/${issueId}/comments`).set(withKey(token)).send({ body: "First draft is ready." });
-    expect(commented.status, JSON.stringify(commented.body)).toBe(201);
+    expect(commented.status, failure(commented)).toBe(201);
     const uploaded = await request(origin).post(`/api/companies/${companyId}/issues/${issueId}/attachments`).set(withKey(token))
       .attach("file", Buffer.from("example notes\n"), { filename: "notes.txt", contentType: "text/plain" });
-    expect(uploaded.status, JSON.stringify(uploaded.body)).toBe(201);
+    expect(uploaded.status, failure(uploaded)).toBe(201);
 
     const expected = { kind: "user_key", keyId, keyName: KEY_NAME };
     const fromCompany = await companyActivity(userId, companyId);
@@ -221,10 +235,10 @@ const support = await getEmbeddedPostgresTestSupport();
     await makeKey(userId, companyId);
     const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
       .send({ title: "Plan the example week", status: "todo" });
-    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.status, failure(created)).toBe(201);
     const issueId = created.body.id as string;
     const commented = await request(origin).post(`/api/issues/${issueId}/comments`).set(asPerson(userId)).send({ body: "Noted." });
-    expect(commented.status, JSON.stringify(commented.body)).toBe(201);
+    expect(commented.status, failure(commented)).toBe(201);
     const rows = (await taskActivity(userId, issueId)).filter((row) => row.actorId === userId);
     expect(rows.map((row) => row.action)).toEqual(expect.arrayContaining(["issue.created", "issue.comment_added"]));
     expect(rows.map((row) => [row.action, actedVia(row)])).toEqual(rows.map((row) => [row.action, null]));
@@ -236,7 +250,7 @@ const support = await getEmbeddedPostgresTestSupport();
       actorType: "user", actorId: userId, action: "example.noted", entityType: "company", entityId: companyId,
       details: { note: "kept", actedVia: { kind: "user_key", keyId: randomUUID(), keyName: "Not a real key" } },
     });
-    expect(posted.status, JSON.stringify(posted.body)).toBe(201);
+    expect(posted.status, failure(posted)).toBe(201);
     const row = (await companyActivity(userId, companyId)).find((entry) => entry.action === "example.noted");
     expect(row?.details).toEqual({ note: "kept" });
   });
@@ -245,7 +259,7 @@ const support = await getEmbeddedPostgresTestSupport();
     const { userId, companyId } = await setup();
     const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
       .send({ title: "Review the example plan", status: "todo" });
-    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.status, failure(created)).toBe(201);
     const issueId = created.body.id as string;
     const { clientId, grantId, accessToken } = await connectAssistant(userId, companyId);
     const result = await callTool(accessToken, "paperclip_add_comment", { companyId, taskId: issueId, requestId: randomUUID(), body: "Looks good from here." });
@@ -289,17 +303,17 @@ const support = await getEmbeddedPostgresTestSupport();
     const agentId = await busyAgent(companyId);
     const blocker = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
       .send({ title: "Gather the example inputs", status: "todo" });
-    expect(blocker.status, JSON.stringify(blocker.body)).toBe(201);
+    expect(blocker.status, failure(blocker)).toBe(201);
     const dependent = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
       .send({ title: "Use the example inputs", status: "todo", assigneeAgentId: agentId, blockedByIssueIds: [blocker.body.id] });
-    expect(dependent.status, JSON.stringify(dependent.body)).toBe(201);
+    expect(dependent.status, failure(dependent)).toBe(201);
     const { keyId, token } = await makeKey(userId, companyId);
     const live = await liveEvents(userId, companyId);
     try {
       // With the key, the person finishes the blocker; the server then wakes the dependent task's agent and records
       // that wake as itself, in work this request started.
       const done = await request(origin).patch(`/api/issues/${blocker.body.id}`).set(withKey(token)).send({ status: "done" });
-      expect(done.status, JSON.stringify(done.body)).toBe(200);
+      expect(done.status, failure(done)).toBe(200);
       const expected = { kind: "user_key", keyId, keyName: KEY_NAME };
       // The browser's live event says the system wrote that row; the row itself is read back from the activity route.
       const wakeLive = await live.activity("issue.blockers_resolved_wake_emitted");
@@ -316,5 +330,128 @@ const support = await getEmbeddedPostgresTestSupport();
     } finally {
       live.close();
     }
+  });
+
+  // ---- Writes that overlap: the company's comment group commit writes many requests' comments in one transaction ----
+
+  /** A chat comment as a script sends it (`text`): the server writes it through the company's comment group commit. */
+  const chatComment = (issueId: string, headers: Record<string, string>, text: string) =>
+    request(origin).post(`/api/issues/${issueId}/comments`).set(headers).send({ text });
+
+  /**
+   * Holds the task's row lock in a transaction of its own while `start` sends its writes. The first write the server
+   * queues starts the company's group commit, which then waits on this lock; the writes sent with it queue behind it
+   * and go into the next group commit together. The lock is let go once the server is seen waiting on it.
+   */
+  async function whileTaskLocked<T>(issueId: string, start: () => Promise<T>): Promise<T> {
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    let locked!: (pid: number) => void;
+    const gotLock = new Promise<number>((resolve) => { locked = resolve; });
+    const holding = db.transaction(async (tx) => {
+      await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, issueId)).for("update");
+      const [row] = await tx.execute(sql`select pg_backend_pid() as pid`) as unknown as Array<{ pid: number }>;
+      locked(Number(row!.pid));
+      await hold;
+    });
+    const holderPid = await gotLock;
+    const writing = start();
+    try {
+      await expect.poll(async () => {
+        const rows = await db.execute(sql`select count(*)::int as n from pg_stat_activity where ${holderPid} = any(pg_blocking_pids(pid))`);
+        return Number((rows as unknown as Array<{ n: number }>)[0]?.n ?? 0);
+      }, { timeout: 60_000 }).toBeGreaterThan(0);
+    } finally {
+      release();
+      await holding;
+    }
+    return writing;
+  }
+
+  /** The activity row of each returned comment, matched by the comment's id, as the company's activity route returns it. */
+  async function commentRows(userId: string, companyId: string, commentIds: string[]) {
+    const rows = await companyActivity(userId, companyId);
+    return commentIds.map((commentId) => rows.find((row) => row.action === "issue.comment_added" && row.details?.commentId === commentId));
+  }
+
+  /** Rows the database wrote in one transaction share its timestamp: the group commit held more than one request. */
+  function sharedCommits(rows: Array<ActivityRow | undefined>) {
+    const counts = new Map<string, number>();
+    for (const row of rows) if (row) counts.set(row.createdAt, (counts.get(row.createdAt) ?? 0) + 1);
+    return Math.max(0, ...counts.values());
+  }
+
+  it("names each key on its own row when two of one person's keys write at once through one group commit", async () => {
+    const { userId, companyId } = await setup();
+    const first = await makeKey(userId, companyId);
+    const second = await makeKey(userId, companyId, SECOND_KEY_NAME);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Collect the example answers", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+
+    const writers = [first, second, first, second];
+    const responses = await whileTaskLocked(issueId, () => Promise.all(writers.map((key, index) =>
+      chatComment(issueId, withKey(key.token), `Answer ${index + 1} is in.`))));
+    expect(responses.map((res) => res.status), responses.map(failure).join("; ")).toEqual(writers.map(() => 201));
+
+    const rows = await commentRows(userId, companyId, responses.map((res) => res.body.id as string));
+    // The writes overlapped: the group commit after the first one held the others together.
+    expect(sharedCommits(rows)).toBeGreaterThanOrEqual(2);
+    expect(rows.map((row) => [row?.actorId, actedVia(row)])).toEqual(writers.map((key) => [
+      userId, { kind: "user_key", keyId: key.keyId, keyName: key === first ? KEY_NAME : SECOND_KEY_NAME },
+    ]));
+  });
+
+  it("names each key on its own row in a mixed group commit, and nothing on the signed-in session's rows", async () => {
+    const { userId, companyId } = await setup();
+    const first = await makeKey(userId, companyId);
+    const second = await makeKey(userId, companyId, SECOND_KEY_NAME);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Gather the example notes", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+
+    const writers = [first, second, null, first, second, null];
+    const responses = await whileTaskLocked(issueId, () => Promise.all(writers.map((key, index) =>
+      chatComment(issueId, key ? withKey(key.token) : asPerson(userId), `Note ${index + 1}.`))));
+    expect(responses.map((res) => res.status), responses.map(failure).join("; ")).toEqual(writers.map(() => 201));
+
+    const rows = await commentRows(userId, companyId, responses.map((res) => res.body.id as string));
+    expect(sharedCommits(rows)).toBeGreaterThanOrEqual(2);
+    expect(rows.map((row) => [row?.actorId, actedVia(row)])).toEqual(writers.map((key) => [
+      userId, key ? { kind: "user_key", keyId: key.keyId, keyName: key === first ? KEY_NAME : SECOND_KEY_NAME } : null,
+    ]));
+  });
+
+  it("names the key on a task's cancel and reopen, and nothing on a row the person posts directly with it", async () => {
+    const { userId, companyId } = await setup();
+    const { keyId, token } = await makeKey(userId, companyId, SECOND_KEY_NAME);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Draft the example letter", status: "todo" });
+    expect(created.status, failure(created)).toBe(201);
+    const issueId = created.body.id as string;
+
+    const cancelled = await request(origin).post(`/api/issues/${issueId}/cancel`).set(withKey(token)).send({ reason: "Not needed this week." });
+    expect(cancelled.status, failure(cancelled)).toBe(200);
+    const reopened = await request(origin).post(`/api/issues/${issueId}/reopen`).set(withKey(token)).send({});
+    expect(reopened.status, failure(reopened)).toBe(200);
+    // A row the caller writes itself, through the activity route, is the caller's statement: it names no key.
+    const posted = await request(origin).post(`/api/companies/${companyId}/activity`).set(withKey(token)).send({
+      actorType: "user", actorId: userId, action: "example.noted", entityType: "issue", entityId: issueId, details: { note: "kept" },
+    });
+    expect(posted.status, failure(posted)).toBe(201);
+
+    const expected = { kind: "user_key", keyId, keyName: SECOND_KEY_NAME };
+    const fromTask = await taskActivity(userId, issueId);
+    const fromCompany = await companyActivity(userId, companyId);
+    for (const action of ["issue.cancelled", "issue.reopened"]) {
+      const taskRow = fromTask.find((row) => row.action === action);
+      const companyRow = fromCompany.find((row) => row.action === action && row.entityId === issueId);
+      expect([action, taskRow?.actorId, actedVia(taskRow)]).toEqual([action, userId, expected]);
+      expect([action, companyRow?.actorId, actedVia(companyRow)]).toEqual([action, userId, expected]);
+    }
+    const direct = fromCompany.find((row) => row.action === "example.noted");
+    expect(direct?.details).toEqual({ note: "kept" });
   });
 });

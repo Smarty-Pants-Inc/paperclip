@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { withActedVia } from "./activity-origin.js";
 import { emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
 import { and, asc, desc, eq, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
@@ -421,7 +422,7 @@ export async function askOnIssue(
         .where(eq(issues.id, issue.id));
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       actorType: actor.principalType === "agent" ? "agent" : "user",
       actorId:
@@ -439,7 +440,7 @@ export async function askOnIssue(
         resolverPolicy,
         continuationPolicy,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {
@@ -648,7 +649,7 @@ export async function confirmOnIssue(
         .where(eq(issues.id, issue.id));
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       actorType: actor.principalType === "agent" ? "agent" : "user",
       actorId:
@@ -666,7 +667,7 @@ export async function confirmOnIssue(
         resolverPolicy,
         continuationPolicy,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const createdEvent = await appendBoardEvent(tx, {
@@ -960,7 +961,7 @@ async function resolveInteractionOnIssue(
       });
     }
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       actorType: actor.principalType === "agent" ? "agent" : "user",
       actorId:
@@ -983,7 +984,7 @@ async function resolveInteractionOnIssue(
         status: nextStatus,
         decision,
       },
-    });
+    }));
 
     const events: BoardEventView[] = [];
     const resolvedEvent = await appendBoardEvent(tx, {
@@ -1294,7 +1295,7 @@ export async function createSchedule(
       })
       .returning();
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId,
       actorType: actor.principalType === "agent" ? "agent" : "user",
       actorId:
@@ -1315,7 +1316,7 @@ export async function createSchedule(
         // The local board the deployment mode grants (never a stored id): its delivery-time access is that grant too.
         ...(actor.principalType === "local_trusted" ? { localTrusted: true } : {}),
       },
-    });
+    }));
 
     const cursor = await getLatestCompanyEventCursor(tx, companyId);
     return { row: inserted!, cursor };
@@ -1550,7 +1551,7 @@ export async function cancelSchedule(
       })
       .where(eq(scheduledBoardPosts.id, row.id));
 
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId,
       actorType: actor.principalType === "agent" ? "agent" : "user",
       actorId:
@@ -1567,7 +1568,7 @@ export async function cancelSchedule(
         // A reason code only: company activity names no one and no conversation.
         ...(cancelledByOther ? { reason: SCHEDULE_CANCELLED_BY_OTHER } : {}),
       },
-    });
+    }));
   });
 
   return { cancelled: true };

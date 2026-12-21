@@ -256,10 +256,12 @@ async function runCoalescedCommentsBatch(
       );
 
       const activityInputs: LogActivityInput[] = plannedComments.map(
-        ({ entry: { item }, commentId }) => {
+        ({ entry: { item, activityOrigin }, commentId }) => {
           const identifier = item.targetIssue.identifier ?? item.targetIssue.id;
           return {
             companyId,
+            // Each comment's own request, captured when it was queued: one batch holds many requests' comments.
+            activityOrigin,
             actorType: item.actor.principalType === "agent" ? "agent" : "user",
             actorId:
               item.actor.principalType === "agent"

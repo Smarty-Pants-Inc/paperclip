@@ -1,5 +1,10 @@
 import type { Db } from "@paperclipai/db";
 import { tooManyRequests } from "../errors.js";
+import {
+  currentActivityOrigin,
+  runOutsideActivityOrigin,
+  type ActivityOrigin,
+} from "./activity-origin.js";
 
 export const MAX_COALESCED_BATCH_SIZE = 64;
 export const MAX_PENDING_PER_COMPANY = 1024;
@@ -8,6 +13,11 @@ export interface PendingEntry<TItem, TResult> {
   item: TItem;
   resolve: (value: TResult) => void;
   reject: (reason: unknown) => void;
+  /**
+   * The origin of the request that queued this item, captured when it was queued. A batch writes many requests'
+   * rows at once, so each row takes its own entry's origin, never the origin of the request that started the batch.
+   */
+  activityOrigin: ActivityOrigin | null;
 }
 
 export interface AdaptiveBatcherOptions {
@@ -83,9 +93,10 @@ export function createAdaptiveCompanyBatcher<TItem, TResult>(
       );
     }
     return new Promise<TResult>((resolve, reject) => {
-      queue.pending.push({ item, resolve, reject });
+      queue.pending.push({ item, resolve, reject, activityOrigin: currentActivityOrigin() });
       if (!queue.inFlight) {
-        void drain(db, companyId, companyQueues, queue);
+        // The drain serves every request queued while it runs, not only this one: it runs under no request's origin.
+        runOutsideActivityOrigin(() => void drain(db, companyId, companyQueues, queue));
       }
     });
   };

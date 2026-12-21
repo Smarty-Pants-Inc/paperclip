@@ -27,6 +27,7 @@ import {
   type ActivityPublication,
   type LogActivityInput,
 } from "./activity-log.js";
+import { currentActivityOrigin } from "./activity-origin.js";
 import {
   createAdaptiveCompanyBatcher,
   type PendingEntry,
@@ -445,9 +446,11 @@ async function runCoalescedChannelPostsBatch(
       );
 
       const activityInputs: LogActivityInput[] = preparedIssues.map((pi) => {
-        const { item } = pi.entry;
+        const { item, activityOrigin } = pi.entry;
         return {
           companyId,
+          // Each post's own request, captured when it was queued: one batch holds many requests' posts.
+          activityOrigin,
           actorType: item.actor.principalType === "agent" ? "agent" : "user",
           actorId:
             item.actor.principalType === "agent"
@@ -613,7 +616,7 @@ export function executeImmediateChannelPost(
     void runCoalescedChannelPostsBatch(
       db,
       companyId,
-      [{ item, resolve, reject }],
+      [{ item, resolve, reject, activityOrigin: currentActivityOrigin() }],
       false,
     );
   });
