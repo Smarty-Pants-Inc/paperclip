@@ -579,11 +579,12 @@ describeEmbeddedPostgres("a person's own primary agent answers that person's car
 
   /** SP reads P's Inbox; returns the status and the reason the read row records. */
   async function readInbox(w: World, agentId: string, userId = w.P) {
-    const before = (await activityFor(w, "inbox.read_by_agent")).length;
+    const before = new Set((await activityFor(w, "inbox.read_by_agent")).map(row => row.id));
     const actor = { type: "agent", source: "agent_key", companyId: w.companyId, agentId };
     const res = await request(app(actor)).get(`/api/agents/me/inboxes/${userId}`);
-    const rows = await activityFor(w, "inbox.read_by_agent");
-    return { status: res.status, reason: rows.length > before ? (rows.at(-1)!.details as { reason?: string }).reason ?? null : null };
+    const added = (await activityFor(w, "inbox.read_by_agent")).filter(row => !before.has(row.id));
+    expect(added.length).toBeLessThanOrEqual(1);
+    return { status: res.status, reason: added[0] ? (added[0].details as { reason?: string }).reason ?? null : null };
   }
 
   it("A18: an admin's unscoped inbox:read grant is untouched by the switch; on, the read is by the switch; off, by the grant", async () => {
