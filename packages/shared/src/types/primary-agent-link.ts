@@ -75,8 +75,8 @@ export type PrimaryAgentLinkAuditEventType = (typeof PRIMARY_AGENT_LINK_AUDIT_EV
 
 /** Every machine code a link route or the exchange between servers answers with. */
 /**
- * At most this many `hello` and `stop` statement ids are kept for one half while they are current (about 91 s).
- * Real ones come only on a transition, so a statement beyond it is refused with 429 `statement_limit`.
+ * Maximum live replay keys per half. A stop supersedes older keys before this limit is applied.
+ * Extra hellos and repeated stops at capacity are refused with 429 `statement_limit`.
  */
 export const PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF = 20;
 

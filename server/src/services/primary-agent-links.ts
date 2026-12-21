@@ -561,9 +561,9 @@ export async function recordPrimaryAgentLinkPeerAnswer(db: Db, link: PrimaryAgen
       const now = new Date();
       const refusal: PrimaryAgentLinkPeerRefusal = code === CODES.stopped ? "stopped" : "paused";
       const [row] = await tx.select().from(primaryAgentLinks).where(halfIn(link.companyId, link.id)).for("update");
-      if (!row) return;
-      // The same refusal again changes nothing but the end of a run of refused statements; no audit row.
-      if (row.peerRefusal === refusal && row.confirmedGeneration === null) {
+      // An old answer cannot undo a newer confirmation or replace a newer refusal.
+      if (!row || row.stopGeneration !== sentGeneration) return;
+      if (row.peerRefusal === refusal && row.peerRefusalGeneration === sentGeneration && row.confirmedGeneration === null) {
         if (row.assertionRefusalCount !== 0) {
           await tx.update(primaryAgentLinks).set({ assertionRefusalCount: 0, updatedAt: now }).where(halfIn(row.companyId, row.id));
         }
@@ -689,11 +689,15 @@ export async function announcePrimaryAgentLinksAfterSwitch(db: Db, companyId: st
   if (next) continueAnnouncing(db, companyId, next);
 }
 
-/** One stop notice, once, only while contact is on here (with contact off, the other half learns at its next call). */
-async function sendStopNotice(db: Db, companyId: string, linkId: string) {
-  const [row] = await db.select().from(primaryAgentLinks).where(halfIn(companyId, linkId));
-  if (!row || !await contactOn(db, row.companyId)) return;
-  await sendControl(db, row, "stop", "stopped");
+/** One notice for the committed stop, never for a later restart or a new binding. No automatic retry. */
+async function sendStopNotice(db: Db, stopped: PrimaryAgentLinkRow) {
+  const [row] = await db.select().from(primaryAgentLinks).where(halfIn(stopped.companyId, stopped.id));
+  if (!row || row.peerServer !== stopped.peerServer || (!row.personStoppedAt && !row.adminStoppedAt)) return;
+  if (!await contactOn(db, row.companyId)) return;
+  const answer = await sendControl(db, row, "stop", "stopped");
+  if (answer?.status !== 200) {
+    logger.warn({ linkId: row.id, generation: row.stopGeneration, status: answer?.status ?? 0 }, "primary agent link stop not acknowledged");
+  }
 }
 
 // The exchange: what this layer accepts from the other half, after its statement verified.
@@ -745,8 +749,9 @@ registerPrimaryAgentLinkExchangeKind("stop", async ({ db, link, envelope }) => d
     return { status: 409, json: { error: "This statement is older than one already seen.", code: CODES.staleGeneration } };
   }
   const refusal = envelope.refusal ?? "stopped";
-  // The same stop again (same refusal, same generation, nothing confirmed) changes nothing and writes no audit row.
-  if (row.peerRefusal === refusal && row.peerGeneration === envelope.generation && row.confirmedGeneration === null) {
+  // Only the same refusal at both of the same generations leaves the count and time unchanged.
+  if (row.peerRefusal === refusal && row.peerRefusalGeneration === row.stopGeneration
+    && row.peerGeneration === envelope.generation && row.confirmedGeneration === null) {
     const unchanged = await evaluateRow(tx, row, { record: false });
     return { status: 200, json: { ok: true, state: stateOf(unchanged.link, unchanged.blocks), generation: row.stopGeneration } };
   }
@@ -958,7 +963,7 @@ export function primaryAgentLinkService(db: Db) {
       publishAll([result.publication]);
       if (result.changed) {
         if (input.kind === "admin") evictPrimaryAgentLinkKeySetCache({ peerServer: result.row.peerServer, peerCompanyId: result.row.peerCompanyId });
-        await sendStopNotice(db, companyId, linkId);
+        await sendStopNotice(db, result.row);
       }
       return (await view(companyId, linkId))!;
     },

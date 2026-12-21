@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
-import { and, eq, lt, sql } from "drizzle-orm";
+import { and, eq, inArray, lt } from "drizzle-orm";
 import { primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
@@ -365,35 +365,59 @@ export async function verifyPrimaryAgentLinkAssertion(
 }
 
 /**
- * Records a `hello` or `stop` statement's id until it expires, across restarts and server processes: "replayed"
- * when it was seen before, and "limited" when the half already holds its cap of current ids (nothing is written).
- * Serialised per half by its row lock, so the cap holds under concurrent calls.
+ * A stop supersedes older statements, not just the last hello. Store the signed kind and generation
+ * alongside a fixed-length id digest in the replay key. The replacement stop covers the entire remaining
+ * lifetime of the ids it supersedes, even if a re-issue clears the half's peer generation meanwhile.
  */
 async function acceptStatementOnce(
-  db: Db,
+  tx: Db,
   link: PrimaryAgentLinkRow,
   claims: PrimaryAgentLinkAssertionClaims,
-): Promise<"accepted" | "replayed" | "limited"> {
-  return db.transaction(async (rawTx) => {
-    const tx = rawTx as unknown as Db;
-    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
-      .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
-    const now = new Date();
-    const forHalf = and(
-      eq(primaryAgentLinkSeenStatements.companyId, link.companyId),
-      eq(primaryAgentLinkSeenStatements.linkId, link.id),
-    );
-    // Every call first drops this half's expired statement ids, scoped by its company.
-    await tx.delete(primaryAgentLinkSeenStatements).where(and(forHalf, lt(primaryAgentLinkSeenStatements.expiresAt, now)));
-    const [held] = await tx.select({ count: sql<number>`count(*)::int` }).from(primaryAgentLinkSeenStatements).where(forHalf);
-    if ((held?.count ?? 0) >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) return "limited";
-    const expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
-    const inserted = await tx.insert(primaryAgentLinkSeenStatements)
-      .values({ companyId: link.companyId, linkId: link.id, jti: claims.jti, expiresAt })
-      .onConflictDoNothing()
-      .returning({ id: primaryAgentLinkSeenStatements.id });
-    return inserted.length > 0 ? "accepted" : "replayed";
+  envelope: PrimaryAgentLinkExchangeEnvelope,
+): Promise<PrimaryAgentLinkExchangeAnswer | null> {
+  const [current] = await tx.select().from(primaryAgentLinks)
+    .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
+  if (!current || current.peerServer !== link.peerServer) return refusal(404, "no_link", "No link matches.");
+  const seen = primaryAgentLinkSeenStatements;
+  const forHalf = and(eq(seen.companyId, link.companyId), eq(seen.linkId, link.id));
+  const now = new Date();
+  await tx.delete(seen).where(and(forHalf, lt(seen.expiresAt, now)));
+  const held = await tx.select().from(seen).where(forHalf);
+  // The half stays bound to the same remote company and person across an address change.
+  const id = sha256Hex(claims.jti);
+  const { kind, generation } = envelope;
+  const superseded: string[] = [];
+  let expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
+  for (const row of held) {
+    const key = /^(hello|stop):(\d+):([a-f0-9]{64})$/.exec(row.jti);
+    // A bare id from an earlier build has no generation of its own. Keep it until it expires if the
+    // half no longer has a known peer generation; otherwise only a strictly later stop can supersede it.
+    const priorKind = key?.[1];
+    const priorGeneration = key ? Number(key[2]) : current.peerGeneration;
+    if (key ? key[3] === id : row.jti === claims.jti) {
+      return refusal(409, "statement_replayed", "This statement was already used.");
+    }
+    if (priorGeneration === null) continue;
+    // Restart always advances the generation. A hello at the stopped generation cannot reopen the link.
+    if (priorGeneration > generation || (priorGeneration === generation && priorKind === "stop" && kind === "hello")) {
+      return refusal(409, "stale_generation", "This statement is older than one already seen.");
+    }
+    if (kind === "stop" && (priorGeneration < generation || priorKind === "hello")) {
+      superseded.push(row.id);
+      if (row.expiresAt > expiresAt) expiresAt = row.expiresAt;
+    }
+  }
+  if (current.peerGeneration !== null && generation < current.peerGeneration) {
+    return refusal(409, "stale_generation", "This statement is older than one already seen.");
+  }
+  if (held.length - superseded.length >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) {
+    return refusal(429, "statement_limit", "Too many statements for this link; try again later.");
+  }
+  if (superseded.length) await tx.delete(seen).where(and(forHalf, inArray(seen.id, superseded)));
+  await tx.insert(seen).values({
+    companyId: link.companyId, linkId: link.id, jti: `${kind}:${generation}:${id}`, expiresAt,
   });
+  return null;
 }
 
 export type PrimaryAgentLinkExchangeAnswer = { status: number; json: Record<string, unknown> };
@@ -489,18 +513,17 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   }
   const handler = exchangeHandlers.get(envelope.data.kind);
   if (!handler) return { answer: refusal(422, "envelope_invalid", "This server does not accept that kind of call."), authenticated: true };
+  const verified = { link, claims: statement.claims, envelope: envelope.data, rawBody };
   if (envelope.data.kind === "hello" || envelope.data.kind === "stop") {
-    const seen = await acceptStatementOnce(db, link, statement.claims);
-    if (seen === "replayed") return { answer: refusal(409, "statement_replayed", "This statement was already used."), authenticated: true };
-    // More current statements for this half than real transitions make: refused before anything is written.
-    if (seen === "limited") {
-      return { answer: refusal(429, "statement_limit", "Too many statements for this link; try again later."), authenticated: true };
-    }
+    // Hold the same lock through the state change. A failed handler must not retire any replay protection.
+    const answer = await db.transaction(async (rawTx) => {
+      const tx = rawTx as unknown as Db;
+      const rejected = await acceptStatementOnce(tx, verified.link, verified.claims, verified.envelope);
+      return rejected ?? handler({ db: tx, ...verified });
+    });
+    return { answer, authenticated: true };
   }
-  return {
-    answer: await handler({ db, link, claims: statement.claims, envelope: envelope.data, rawBody }),
-    authenticated: true,
-  };
+  return { answer: await handler({ db, ...verified }), authenticated: true };
 }
 
 /**
