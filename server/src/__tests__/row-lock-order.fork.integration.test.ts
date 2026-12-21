@@ -1,5 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { parseSync } from "oxc-parser";
 import { describe, expect, it } from "vitest";
 
 /**
@@ -683,6 +684,616 @@ function formatViolationList(violations: readonly Violation[]): string {
     .join("\n");
 }
 
+
+/**
+ * Issue-row order guard: every transaction that locks more than one
+ * `issues` row must take those row locks in ascending `issues.id` order.
+ *
+ * It checks:
+ *  - multi-row Drizzle `SELECT ... FOR UPDATE/...` on issues needs `ORDER BY issues.id`
+ *  - raw SQL locks/updates/deletes on issues need `ORDER BY ...id` or a prior
+ *    ordered issue lock in the same transaction/function scope
+ *  - set Drizzle updates/deletes on issues need a prior ordered issue lock
+ *  - a loop that locks a different issue per iteration must sort its ids first
+ *
+ * Remaining known violations (if any) live in KNOWN_ISSUE_ORDER_VIOLATIONS and
+ * that allow-list may only shrink.
+ */
+import type { Node } from "oxc-parser";
+
+type IssueOrderViolation = {
+  kind: "set-lock" | "set-update" | "raw-sql" | "loop";
+  file: string;
+  line: number;
+  detail: string;
+  key: string;
+};
+
+const KNOWN_ISSUE_ORDER_VIOLATIONS = new Set<string>([]);
+
+const LOCK_MODES = /^(update|no key update|share|key share)$/i;
+
+function oxcPropName(node: any): string | null {
+  if (!node) return null;
+  if (node.type === "ChainExpression") return oxcPropName(node.expression);
+  if (node.type === "MemberExpression" && !node.computed && node.property?.type === "Identifier") {
+    return node.property.name;
+  }
+  return null;
+}
+
+function walkAst(root: any, visit: (node: any) => void) {
+  const stack: any[] = [root];
+  while (stack.length) {
+    const node = stack.pop();
+    if (!node || typeof node !== "object") continue;
+    if (typeof node.type === "string") visit(node);
+    for (const key of Object.keys(node)) {
+      if (key === "start" || key === "end" || key === "parent") continue;
+      const value = node[key];
+      if (Array.isArray(value)) {
+        for (const child of value) if (child && typeof child.type === "string") stack.push(child);
+      } else if (value && typeof value.type === "string") {
+        stack.push(value);
+      }
+    }
+  }
+}
+
+function issueLocalsFor(program: any): Set<string> {
+  const locals = new Set<string>(["issues", "issuesTable"]);
+  for (const stmt of program.body ?? []) {
+    if (stmt.type !== "ImportDeclaration" || stmt.source?.value !== "@paperclipai/db") continue;
+    for (const spec of stmt.specifiers ?? []) {
+      const imported = spec.imported?.name ?? spec.local?.name;
+      if (imported === "issues" || imported === "issuesTable") locals.add(spec.local?.name ?? imported);
+    }
+  }
+  return locals;
+}
+
+function issueQueryInfo(call: any, src: string, issueLocals: Set<string>) {
+  let cur = call;
+  let from: string | null = null;
+  let where: string | null = null;
+  let orderBy: string | null = null;
+  let limit: string | null = null;
+  while (cur && cur.type === "CallExpression") {
+    const callee = cur.callee;
+    if (callee?.type !== "MemberExpression") break;
+    const prop = callee.property?.name;
+    const args = cur.arguments ?? [];
+    if (prop === "from") from = args[0] ? src.slice(args[0].start, args[0].end) : null;
+    if (prop === "where") where = args.map((a: any) => src.slice(a.start, a.end)).join(", ");
+    if (prop === "orderBy") orderBy = args.map((a: any) => src.slice(a.start, a.end)).join(", ");
+    if (prop === "limit") limit = args.map((a: any) => src.slice(a.start, a.end)).join(", ");
+    let object = callee.object;
+    while (object?.type === "ChainExpression") object = object.expression;
+    if (object?.type === "CallExpression") cur = object;
+    else break;
+  }
+  if (!from) return null;
+  const ident = from.trim();
+  if (!issueLocals.has(ident)) return null;
+  return { from, where, orderBy, limit };
+}
+
+function isSingleIssuePredicate(
+  where: string | null,
+  issueLocals: Set<string>,
+  defs: Map<string, string>,
+): boolean {
+  if (!where) return false;
+  const hasEq = (text: string) => [...issueLocals].some((name) =>
+    new RegExp(`\\beq\\(\\s*${name}\\.id\\s*,`).test(text));
+  const hasIdInArray = (text: string) => [...issueLocals].some((name) =>
+    new RegExp(`\\binArray\\(\\s*${name}\\.id\\b`).test(text));
+  if (hasEq(where) && !hasIdInArray(where)) return true;
+  const name = where.trim().match(/^([A-Za-z_$][\w$]*)\b/)?.[1];
+  if (!name) return false;
+  const def = defs.get(name);
+  return Boolean(def && hasEq(def) && !hasIdInArray(def));
+}
+
+function ordersByIssueId(orderBy: string | null, issueLocals: Set<string>): boolean {
+  if (!orderBy) return false;
+  const names = [...issueLocals];
+  const hasId = names.some((name) => new RegExp(`(?:^|[^\\w$])${name}\\.id\\b`).test(orderBy));
+  if (!hasId) return false;
+  return !names.some((name) => new RegExp(`\\bdesc\\(\\s*${name}\\.id\\b`).test(orderBy));
+}
+
+type SqlTemplate = { text: string; start: number };
+
+function extractSqlTemplates(src: string): SqlTemplate[] {
+  const out: SqlTemplate[] = [];
+  let i = 0;
+  let inLine = false;
+  let inBlock = false;
+  let quote: string | null = null;
+  while (i < src.length) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    if (inLine) {
+      if (ch === "\n") inLine = false;
+      i += 1;
+      continue;
+    }
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        i += 2;
+      } else i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLine = true;
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlock = true;
+      i += 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "s" && src.slice(i, i + 3) === "sql") {
+      const before = i > 0 ? src[i - 1]! : "";
+      if (/[A-Za-z0-9_$]/.test(before)) {
+        i += 1;
+        continue;
+      }
+      let j = i + 3;
+      while (j < src.length && /\s/.test(src[j]!)) j += 1;
+      if (src[j] !== "`") {
+        i += 3;
+        continue;
+      }
+      const start = i;
+      let k = j + 1;
+      let raw = "";
+      while (k < src.length) {
+        const c = src[k]!;
+        if (c === "\\") {
+          raw += c + (src[k + 1] ?? "");
+          k += 2;
+          continue;
+        }
+        if (c === "`") {
+          k += 1;
+          break;
+        }
+        if (c === "$" && src[k + 1] === "{") {
+          raw += "${";
+          let depth = 1;
+          k += 2;
+          let inner = "";
+          while (k < src.length && depth > 0) {
+            const cc = src[k]!;
+            const nn = src[k + 1];
+            if (cc === "\\") {
+              inner += cc + (src[k + 1] ?? "");
+              k += 2;
+              continue;
+            }
+            if (cc === '"' || cc === "'" || cc === "`") {
+              const q = cc;
+              inner += cc;
+              k += 1;
+              while (k < src.length) {
+                const cq = src[k]!;
+                if (cq === "\\") {
+                  inner += cq + (src[k + 1] ?? "");
+                  k += 2;
+                  continue;
+                }
+                inner += cq;
+                k += 1;
+                if (cq === q) break;
+              }
+              continue;
+            }
+            if (cc === "{") depth += 1;
+            else if (cc === "}") {
+              depth -= 1;
+              if (depth === 0) {
+                k += 1;
+                break;
+              }
+            }
+            inner += cc;
+            k += 1;
+          }
+          raw += `${inner}}`;
+          continue;
+        }
+        raw += c;
+        k += 1;
+      }
+      out.push({ text: raw, start });
+      i = k;
+      continue;
+    }
+    if (ch === "`") {
+      // Skip non-sql template literals so `sql` inside their text is ignored.
+      let k = i + 1;
+      while (k < src.length) {
+        if (src[k] === "\\") {
+          k += 2;
+          continue;
+        }
+        if (src[k] === "`") {
+          k += 1;
+          break;
+        }
+        if (src[k] === "$" && src[k + 1] === "{") {
+          let depth = 1;
+          k += 2;
+          while (k < src.length && depth > 0) {
+            const cc = src[k]!;
+            if (cc === "{") depth += 1;
+            else if (cc === "}") depth -= 1;
+            k += 1;
+          }
+          continue;
+        }
+        k += 1;
+      }
+      i = k;
+      continue;
+    }
+    i += 1;
+  }
+  return out;
+}
+
+function decodeSqlTemplate(raw: string, issueLocals: Set<string>): string {
+  let out = "";
+  let i = 0;
+  while (i < raw.length) {
+    if (raw[i] === "\\") {
+      out += raw[i + 1] ?? "";
+      i += 2;
+      continue;
+    }
+    if (raw[i] === "$" && raw[i + 1] === "{") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < raw.length && depth > 0) {
+        if (raw[j] === "{") depth += 1;
+        else if (raw[j] === "}") depth -= 1;
+        j += 1;
+      }
+      const expr = raw.slice(i + 2, j - 1).trim();
+      const simple = expr.match(/^([A-Za-z_$][\w$]*)(?:\s*\.\s*([A-Za-z_$][\w$]*))?$/);
+      if (simple && issueLocals.has(simple[1]!)) {
+        out += simple[2] ? `${simple[1]}.${simple[2]}` : simple[1];
+      } else {
+        out += " __param__ ";
+      }
+      i = j;
+      continue;
+    }
+    out += raw[i];
+    i += 1;
+  }
+  return out;
+}
+
+
+function statementSemicolon(src: string, from: number): number {
+  let depth = 0;
+  let inLine = false;
+  let inBlock = false;
+  let quote: string | null = null;
+  for (let i = from; i < src.length; i += 1) {
+    const ch = src[i]!;
+    const next = src[i + 1];
+    if (inLine) {
+      if (ch === "\n") inLine = false;
+      continue;
+    }
+    if (inBlock) {
+      if (ch === "*" && next === "/") {
+        inBlock = false;
+        i += 1;
+      }
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "/" && next === "/") {
+      inLine = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      inBlock = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    else if (ch === ";" && depth === 0) return i;
+  }
+  return -1;
+}
+
+function findIssueOrderViolations(): IssueOrderViolation[] {
+  const violations: IssueOrderViolation[] = [];
+  for (const file of walkSourceFiles(SERVER_SRC)) {
+    const src = readFileSync(file, "utf8");
+    const parsed = parseSync(file, src) as { program: any };
+    if (!parsed?.program) continue;
+    const relativeFile = path.relative(REPO_ROOT, file).split(path.sep).join("/");
+    const issueLocals = issueLocalsFor(parsed.program);
+    const lines = src.split("\n");
+    const lineAtOffset = (offset: number) => src.slice(0, offset).split("\n").length;
+
+    const defs = new Map<string, string>();
+    const queryVars: Array<{ name: string; start: number; where: string | null; orderBy: string | null; limit: string | null; from: string }> = [];
+    const functionRanges: Array<{ start: number; end: number }> = [];
+    const txRanges: Array<{ start: number; end: number }> = [];
+
+    walkAst(parsed.program, (node) => {
+      if ((node.type === "FunctionDeclaration" || node.type === "FunctionExpression" || node.type === "ArrowFunctionExpression")
+        && typeof node.start === "number" && typeof node.end === "number") {
+        functionRanges.push({ start: node.start, end: node.end });
+      }
+      if (node.type === "FunctionDeclaration" && node.id?.name) {
+        defs.set(node.id.name, src.slice(node.start, node.end));
+      }
+      if (node.type === "VariableDeclarator" && node.id?.type === "Identifier") {
+        if (node.init) {
+          const text = src.slice(node.init.start, node.init.end);
+          defs.set(node.id.name, text);
+          if (node.init.type === "CallExpression") {
+            const info = issueQueryInfo(node.init, src, issueLocals);
+            if (info && "from" in info && info.from) {
+              queryVars.push({ name: node.id.name, start: node.start, where: info.where ?? null, orderBy: info.orderBy ?? null, limit: info.limit ?? null, from: info.from });
+            }
+          }
+        }
+      }
+    });
+
+    const txRe = /\.transaction\s*\(/g;
+    let txMatch: RegExpExecArray | null;
+    while ((txMatch = txRe.exec(src))) {
+      const open = src.indexOf("(", txMatch.index + ".transaction".length);
+      const close = scanBalanced(src, open);
+      if (close > 0) txRanges.push({ start: open, end: close });
+    }
+
+    const scopeKeys = (offset: number): string[] => {
+      const keys: string[] = [];
+      for (const range of [...txRanges.filter((r) => r.start <= offset && offset <= r.end)
+        .sort((a, b) => (a.end - a.start) - (b.end - b.start))]) {
+        keys.push(`tx:${range.start}:${range.end}`);
+      }
+      const innermostFn = functionRanges.filter((r) => r.start <= offset && offset <= r.end)
+        .sort((a, b) => (a.end - a.start) - (b.end - b.start))[0];
+      if (innermostFn) keys.push(`fn:${innermostFn.start}:${innermostFn.end}`);
+      if (keys.length === 0) keys.push("root");
+      return keys;
+    };
+
+    type Event = {
+      offset: number;
+      kind: "lock" | "update" | "raw";
+      multi: boolean;
+      ordered: boolean;
+      line: number;
+      detail: string;
+    };
+    const events: Event[] = [];
+    const issueLockCalls: Array<{ start: number; end: number; where: string; single: boolean }> = [];
+
+    walkAst(parsed.program, (node) => {
+      if (node.type !== "CallExpression") return;
+      const prop = oxcPropName(node.callee);
+      if (prop === "for") {
+        const arg0 = node.arguments?.[0];
+        const mode = arg0?.type === "Literal" ? String(arg0.value) : "";
+        if (!LOCK_MODES.test(mode)) return;
+        let info = issueQueryInfo(node, src, issueLocals);
+        if (!info) {
+          const object = node.callee?.object;
+          if (object?.type === "Identifier") {
+            const candidates = queryVars.filter((q) => q.name === object.name && q.start < node.start)
+              .sort((a, b) => b.start - a.start);
+            if (candidates[0]) info = { from: candidates[0].from, where: candidates[0].where, orderBy: candidates[0].orderBy, limit: candidates[0].limit };
+          }
+        }
+        if (!info || !("from" in info) || !info.from) return;
+        const limitOne = info.limit?.trim() === "1";
+        const single = limitOne || isSingleIssuePredicate(info.where ?? null, issueLocals, defs);
+        const ordered = ordersByIssueId(info.orderBy ?? null, issueLocals);
+        issueLockCalls.push({ start: node.start, end: node.end, where: info.where ?? "", single });
+        events.push({
+          offset: node.start,
+          kind: "lock",
+          multi: !single,
+          ordered,
+          line: lineAtOffset(node.start),
+          detail: `SELECT ... FOR ${mode} on issues ${single ? "(single row)" : ordered ? "(ordered by issues.id)" : `missing ORDER BY issues.id (where: ${(info.where ?? "").replace(/\s+/g, " ").slice(0, 120)})`}`,
+        });
+        return;
+      }
+      if (prop === "update" || prop === "delete") {
+        const first = node.arguments?.[0];
+        if (!first || first.type !== "Identifier" || !issueLocals.has(src.slice(first.start, first.end))) return;
+        const semi = statementSemicolon(src, node.end);
+        const sliceEnd = semi > 0 ? semi : Math.min(src.length, node.end + 2500);
+        const chainText = src.slice(node.start, sliceEnd);
+        const whereRel = chainText.indexOf(".where(");
+        let whereText: string | null = null;
+        if (whereRel >= 0) {
+          const open = node.start + whereRel + ".where".length;
+          const close = scanBalanced(src, open);
+          if (close > 0) whereText = src.slice(open + 1, close);
+        }
+        const single = isSingleIssuePredicate(whereText, issueLocals, defs);
+        events.push({
+          offset: node.start,
+          kind: "update",
+          multi: !single,
+          ordered: false,
+          line: lineAtOffset(node.start),
+          detail: `${prop}(issues) ${single ? "(single row)" : "set mutation without a prior ordered issue lock"}`,
+        });
+      }
+    });
+
+    for (const template of extractSqlTemplates(src)) {
+      const decoded = decodeSqlTemplate(template.text, issueLocals);
+      if (!/\bissues\b/i.test(decoded)) continue;
+      const mentionsIssuesTable = /\b(?:from|join|update|delete\s+from)\s+(?:only\s+)?(?:(?:"?[a-z_][\w]*"?)\.)?issues\b/i.test(decoded);
+      if (!mentionsIssuesTable) continue;
+      const lockMatch = /\bfor\s+(no\s+key\s+update|key\s+share|update|share)\b/i.exec(decoded);
+      const isUpdate = /\bupdate\s+(?:only\s+)?(?:(?:"?[a-z_][\w]*"?)\.)?issues\b/i.test(decoded);
+      const isDelete = /\bdelete\s+from\s+(?:only\s+)?(?:(?:"?[a-z_][\w]*"?)\.)?issues\b/i.test(decoded);
+      const hasIdIn = /\bid\s+in\s*\(/i.test(decoded);
+      const hasParamEq = /(?:^|[^\w$])(?:[a-z_][\w]*\.)?id\s*=\s*(?:__param__|\$\{)/i.test(decoded);
+      const singleRow = hasParamEq && !hasIdIn;
+      const mutationIndex = decoded.search(/\b(?:update|delete)\b/i);
+      const mutationTail = mutationIndex >= 0 ? decoded.slice(mutationIndex) : decoded;
+      const singleRowMutation = hasParamEq
+        && !hasIdIn
+        && /(?:^|[^\w$])(?:[a-z_][\w]*\.)?id\s*=\s*(?:__param__|\$\{)/i.test(mutationTail)
+        && !/\bupdate\b[\s\S]*\bupdate\b/i.test(mutationTail);
+      const limitOne = /\blimit\s+1\b/i.test(decoded);
+      const orderById = /\border\s+by\s+(?:[a-z_][\w]*\.)?id\b/i.test(decoded)
+        && !/\border\s+by\s+(?:[a-z_][\w]*\.)?id\s+desc\b/i.test(decoded);
+      const hasOrderedLockInStatement = orderById && Boolean(lockMatch);
+      const line = lineAtOffset(template.start);
+
+      if (lockMatch && !isUpdate && !isDelete) {
+        if (singleRow || limitOne) continue;
+        events.push({
+          offset: template.start,
+          kind: "raw",
+          multi: true,
+          ordered: orderById,
+          line,
+          detail: `raw SELECT ... FOR ${lockMatch[1]} on issues ${orderById ? "(ordered by id)" : "missing ORDER BY id"}`,
+        });
+      }
+      if (isUpdate || isDelete) {
+        events.push({
+          offset: template.start,
+          kind: "raw",
+          multi: !singleRowMutation,
+          ordered: hasOrderedLockInStatement,
+          line,
+          detail: `raw ${isUpdate ? "UPDATE" : "DELETE"} issues ${singleRowMutation ? "(single row)" : hasOrderedLockInStatement ? "(ordered lock in statement)" : "without ordered issue lock"}`,
+        });
+      }
+    }
+
+    events.sort((a, b) => a.offset - b.offset);
+    const orderedLockOffsetsByScope = new Map<string, number[]>();
+    const hasPriorOrderedLock = (offset: number): boolean => scopeKeys(offset).some((key) =>
+      (orderedLockOffsetsByScope.get(key) ?? []).some((lockOffset) => lockOffset < offset));
+    const recordOrderedLock = (offset: number) => {
+      for (const key of scopeKeys(offset)) {
+        const list = orderedLockOffsetsByScope.get(key) ?? [];
+        list.push(offset);
+        orderedLockOffsetsByScope.set(key, list);
+      }
+    };
+
+    for (const event of events) {
+      if (event.kind === "lock" || (event.kind === "raw" && event.ordered)) {
+        if (event.ordered && event.multi) {
+          recordOrderedLock(event.offset);
+          continue;
+        }
+        if (!event.multi) continue;
+        if (event.kind === "raw" && event.ordered) continue;
+        if (!event.ordered) {
+          violations.push({
+            kind: "set-lock",
+            file: relativeFile,
+            line: event.line,
+            detail: event.detail,
+            key: `${relativeFile}|set-lock|${event.line}`,
+          });
+        }
+        continue;
+      }
+      // Drizzle/raw set updates and deletes.
+      if (!event.multi) continue;
+      if (event.kind === "raw" && event.ordered) continue;
+      if (event.kind === "raw" && event.detail.includes("ordered lock in statement")) continue;
+      if (!hasPriorOrderedLock(event.offset)) {
+        violations.push({
+          kind: event.kind === "raw" ? "raw-sql" : "set-update",
+          file: relativeFile,
+          line: event.line,
+          detail: event.detail,
+          key: `${relativeFile}|${event.kind === "raw" ? "raw-sql" : "set-update"}|${event.line}`,
+        });
+      }
+    }
+
+    // Loops that lock a different issue per iteration must sort ids first.
+    walkAst(parsed.program, (node) => {
+      if (node.type !== "ForOfStatement") return;
+      const leftName = node.left?.type === "VariableDeclaration"
+        ? node.left.declarations?.[0]?.id?.name
+        : node.left?.type === "Identifier" ? node.left.name : null;
+      if (!leftName || !node.right || !node.body) return;
+      const bodyText = src.slice(node.body.start, node.body.end);
+      if (bodyText.includes(".transaction")) return;
+      if (!new RegExp(`\\b${leftName}\\b`).test(bodyText)) return;
+      const hasAssertLock = /assertAgentInteraction\(/.test(bodyText) && /lock\s*:\s*true/.test(bodyText);
+      const hasDirectLock = issueLockCalls.some((call) =>
+        call.start >= node.body.start && call.end <= node.body.end
+        && new RegExp(`\\b${leftName}\\b`).test(call.where));
+      if (!hasAssertLock && !hasDirectLock) return;
+      const iterable = src.slice(node.right.start, node.right.end);
+      if (/\.sort\s*\(/.test(iterable)) return;
+      const line = lineAtOffset(node.start);
+      violations.push({
+        kind: "loop",
+        file: relativeFile,
+        line,
+        detail: `loop locks issues one by one without sorting ids first (iterable: ${iterable.replace(/\s+/g, " ").slice(0, 120)})`,
+        key: `${relativeFile}|loop|${line}`,
+      });
+    });
+  }
+  return violations.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.kind.localeCompare(b.kind));
+}
+
+function formatIssueOrderViolations(violations: readonly IssueOrderViolation[]): string {
+  return violations.map((v) => `${v.kind} ${v.file}:${v.line} ${v.detail}`).join("\n");
+}
+
 describe("global multi-table row-lock order", () => {
   const violations = findViolations();
 
@@ -699,5 +1310,24 @@ describe("global multi-table row-lock order", () => {
     const currentKeys = new Set(violations.map((violation) => violation.key));
     const stale = [...KNOWN_VIOLATIONS].filter((key) => !currentKeys.has(key));
     expect(stale, `Fixed paths must be removed from KNOWN_VIOLATIONS:\n${stale.join("\n")}`).toEqual([]);
+  });
+});
+
+describe("issue-row lock order (ascending issues.id)", () => {
+  const violations = findIssueOrderViolations();
+
+  it("locks every multi-issue set or loop in ascending issues.id order, allowing only known shrinking exceptions", () => {
+    console.log(`[issue-row-order] ${violations.length} violation(s)\n${formatIssueOrderViolations(violations)}`);
+    const unexpected = violations.filter((v) => !KNOWN_ISSUE_ORDER_VIOLATIONS.has(v.key));
+    expect(
+      unexpected,
+      `Issue-row lock-order violations outside the shrinking allow-list (${unexpected.length}):\n${formatIssueOrderViolations(unexpected)}`,
+    ).toEqual([]);
+  });
+
+  it("keeps the issue-row-order allow-list free of stale entries", () => {
+    const currentKeys = new Set(violations.map((v) => v.key));
+    const stale = [...KNOWN_ISSUE_ORDER_VIOLATIONS].filter((key) => !currentKeys.has(key));
+    expect(stale, `Fixed issue-row order paths must be removed from KNOWN_ISSUE_ORDER_VIOLATIONS:\n${stale.join("\n")}`).toEqual([]);
   });
 });

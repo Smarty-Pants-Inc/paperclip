@@ -1,5 +1,5 @@
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import type { PgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { companies, issues } from "@paperclipai/db";
@@ -127,11 +127,14 @@ export async function rekeyCompanyIssueIdentifiers(
   const tailStart = sql`${fromPrefix.length + 1}::int`;
 
   await notifyStatusCardIssueChange(tx, companyId);
-  const rekeyedIssues = await tx
+  const rekeyWhere = and(eq(issues.companyId, companyId), matchesLegacyHead(issues.identifier));
+  const rekeyIds = (await tx.select({ id: issues.id }).from(issues).where(rekeyWhere)
+    .orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+  const rekeyedIssues = rekeyIds.length > 0 ? await tx
     .update(issues)
     .set({ identifier: sql`${toPrefix} || substring(${issues.identifier} from ${tailStart})` })
-    .where(and(eq(issues.companyId, companyId), matchesLegacyHead(issues.identifier)))
-    .returning({ id: issues.id });
+    .where(inArray(issues.id, rekeyIds))
+    .returning({ id: issues.id }) : [];
 
   return { issues: rekeyedIssues.length };
 }

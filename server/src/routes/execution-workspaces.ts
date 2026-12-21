@@ -7,7 +7,7 @@ import { canActorReadExecutionWorkspace, executionWorkspaceReadSqlCondition } fr
 import { spawn } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { Router, type Request, type Response } from "express";
 import type { Db } from "@paperclipai/db";
 import { issues, projects, projectWorkspaces } from "@paperclipai/db";
@@ -1314,18 +1314,24 @@ export function executionWorkspaceRoutes(db: Db, opts: { pluginWorkerManager?: P
       if (existing.mode === "shared_workspace") {
         await db.transaction(async tx => {
           await notifyStatusCardIssueChange(tx, existing.companyId);
-          await tx
-          .update(issues)
-          .set({
-            executionWorkspaceId: null,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
+          const workspaceIssueIds = (await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(
               eq(issues.companyId, existing.companyId),
               eq(issues.executionWorkspaceId, existing.id),
-            ),
-          );
+            ))
+            .orderBy(asc(issues.id))
+            .for("update")).map((row) => row.id);
+          if (workspaceIssueIds.length > 0) {
+            await tx
+              .update(issues)
+              .set({
+                executionWorkspaceId: null,
+                updatedAt: new Date(),
+              })
+              .where(inArray(issues.id, workspaceIssueIds));
+          }
         });
       }
 

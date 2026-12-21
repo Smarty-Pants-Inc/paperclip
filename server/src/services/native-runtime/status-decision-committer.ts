@@ -1957,6 +1957,25 @@ export async function commitNativeStatusDecision(input: {
       throw forbidden("This native interaction was permanently refused by agent permissions.",
         record(record(coordinator.failureDetail).interactionDenial));
     }
+    const issueCandidate = await tx
+      .select()
+      .from(issues)
+      .where(
+        and(
+          eq(issues.id, input.issueId),
+          eq(issues.companyId, input.companyId),
+        ),
+      )
+      .limit(1)
+      .then((rows) => rows[0] ?? null);
+    if (!issueCandidate) throw new NativeStatusRaceError();
+    if (input.decision.statusAction === "done" && issueCandidate.status !== "done" &&
+        issueCandidate.parentId && issueCandidate.originKind !== "task_watchdog") {
+      const issueLockIds = [issueCandidate.id, issueCandidate.parentId].sort();
+      await tx.select({ id: issues.id }).from(issues)
+        .where(and(eq(issues.companyId, input.companyId), inArray(issues.id, issueLockIds)))
+        .orderBy(asc(issues.id)).for("update");
+    }
     const issue = await tx
       .select()
       .from(issues)

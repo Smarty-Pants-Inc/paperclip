@@ -482,34 +482,44 @@ export async function dispatchManagedChannelPool(
         parent_id: string | null;
         execution_policy: unknown;
       }>(sql`
-        SELECT i.id, i.project_id, i.parent_id, i.execution_policy
-        FROM issues i
-        WHERE i.company_id = ${companyId}
-          AND i.channel_id = ${channelId}
-          AND i.status = 'todo'
-          AND i.assignee_agent_id IS NULL
-          AND i.assignee_user_id IS NULL
-          AND i.claim_token_hash IS NULL
-          AND i.claim_lease_expires_at IS NULL
-          AND i.checkout_run_id IS NULL
-          AND i.execution_run_id IS NULL
-          AND i.hidden_at IS NULL
-          AND i.conversation_agent_id IS NULL
-          AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
-          AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
-          ${seenExclusion}
-          AND NOT EXISTS (
-            SELECT 1
-            FROM issue_relations ir
-            INNER JOIN issues bi ON bi.id = ir.issue_id
-            WHERE ir.company_id = i.company_id
-              AND ir.related_issue_id = i.id
-              AND ir.type = 'blocks'
-              AND bi.status <> 'done'
-          )
+        WITH picked AS MATERIALIZED (
+          SELECT i.id
+          FROM issues i
+          WHERE i.company_id = ${companyId}
+            AND i.channel_id = ${channelId}
+            AND i.status = 'todo'
+            AND i.assignee_agent_id IS NULL
+            AND i.assignee_user_id IS NULL
+            AND i.claim_token_hash IS NULL
+            AND i.claim_lease_expires_at IS NULL
+            AND i.checkout_run_id IS NULL
+            AND i.execution_run_id IS NULL
+            AND i.hidden_at IS NULL
+            AND i.conversation_agent_id IS NULL
+            AND COALESCE(i.source_trust->>'level', '') <> 'untrusted'
+            AND COALESCE(i.source_trust->>'disposition', '') <> 'quarantined'
+            ${seenExclusion}
+            AND NOT EXISTS (
+              SELECT 1
+              FROM issue_relations ir
+              INNER JOIN issues bi ON bi.id = ir.issue_id
+              WHERE ir.company_id = i.company_id
+                AND ir.related_issue_id = i.id
+                AND ir.type = 'blocks'
+                AND bi.status <> 'done'
+            )
+          ORDER BY ${orderClause}
+          LIMIT ${BATCH_SIZE}
+        ), locked AS MATERIALIZED (
+          SELECT i.id, i.project_id, i.parent_id, i.execution_policy, i.priority, i.created_at
+          FROM picked p
+          INNER JOIN issues i ON i.id = p.id
+          ORDER BY i.id
+          FOR UPDATE OF i SKIP LOCKED
+        )
+        SELECT id, project_id, parent_id, execution_policy
+        FROM locked i
         ORDER BY ${orderClause}
-        LIMIT ${BATCH_SIZE}
-        FOR UPDATE OF i SKIP LOCKED
       `);
 
       if (candidates.length === 0) {

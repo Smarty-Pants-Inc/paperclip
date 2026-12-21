@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRuns, issues } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE, redactNativeResultText } from "../redaction.js";
@@ -287,14 +287,20 @@ async function scrubRunTaskTitles(
   const issueIds = [...new Set([run.issueId, context?.issueId, paperclipIssue?.id]
     .filter((id): id is string => typeof id === "string" && UUID_RE.test(id)))];
   if (issueIds.length === 0) return;
-  // Longest first, so a value containing another is replaced whole. Each
-  // update is atomic on the row and takes no run lock, so it cannot deadlock
-  // with title writers that lock the task before its run.
-  for (const value of [...values].filter(Boolean).sort((left, right) => right.length - left.length)) {
-    await db.update(issues)
-      .set({ title: sql`replace(${issues.title}, ${value}, ${REDACTED_EVENT_VALUE})`, updatedAt: new Date() })
-      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds), sql`strpos(${issues.title}, ${value}) > 0`));
-  }
+  // Longest first, so a value containing another is replaced whole. Lock the
+  // affected task rows in id order; these updates take no run lock, so they
+  // keep the task-before-run order.
+  await db.transaction(async (tx) => {
+    const lockedIssueIds = (await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.companyId, companyId), inArray(issues.id, issueIds)))
+      .orderBy(asc(issues.id)).for("update")).map((row) => row.id);
+    if (lockedIssueIds.length === 0) return;
+    for (const value of [...values].filter(Boolean).sort((left, right) => right.length - left.length)) {
+      await tx.update(issues)
+        .set({ title: sql`replace(${issues.title}, ${value}, ${REDACTED_EVENT_VALUE})`, updatedAt: new Date() })
+        .where(and(eq(issues.companyId, companyId), inArray(issues.id, lockedIssueIds), sql`strpos(${issues.title}, ${value}) > 0`));
+    }
+  });
 }
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

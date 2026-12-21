@@ -3051,13 +3051,21 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
       if (cleanup.cleaned && workspace.mode === "shared_workspace") {
         await db.transaction(async tx => {
           await notifyStatusCardIssueChange(tx, workspace.companyId);
-          await tx
-          .update(issues)
-          .set({ executionWorkspaceId: null, updatedAt: now() })
-          .where(and(
-            eq(issues.companyId, workspace.companyId),
-            eq(issues.executionWorkspaceId, workspace.id),
-          ));
+          const workspaceIssueIds = (await tx
+            .select({ id: issues.id })
+            .from(issues)
+            .where(and(
+              eq(issues.companyId, workspace.companyId),
+              eq(issues.executionWorkspaceId, workspace.id),
+            ))
+            .orderBy(asc(issues.id))
+            .for("update")).map((row) => row.id);
+          if (workspaceIssueIds.length > 0) {
+            await tx
+              .update(issues)
+              .set({ executionWorkspaceId: null, updatedAt: now() })
+              .where(inArray(issues.id, workspaceIssueIds));
+          }
         });
       }
       const cleanupReason = [ISSUE_TERMINAL_WORKSPACE_CLEANUP_REASON, ...cleanup.warnings].join(" | ");

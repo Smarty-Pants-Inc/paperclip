@@ -1871,15 +1871,24 @@ export function createClaimLeaseExpiryWorker(db: Db) {
     while (!signal?.aborted) {
       const committed = await db.transaction(async (tx) => {
         const dueResult = await tx.execute<{ id: string }>(sql`
+          WITH picked AS MATERIALIZED (
+            SELECT id
+            FROM issues
+            WHERE status = 'in_progress'
+              AND claim_lease_expires_at IS NOT NULL
+              AND claim_token_hash IS NOT NULL
+              AND claim_lease_expires_at <= now()
+            ORDER BY claim_lease_expires_at ASC
+            LIMIT ${batchLimit}
+          ), locked AS MATERIALIZED (
+            SELECT i.id
+            FROM picked p
+            INNER JOIN issues i ON i.id = p.id
+            ORDER BY i.id
+            FOR UPDATE OF i SKIP LOCKED
+          )
           SELECT id
-          FROM issues
-          WHERE status = 'in_progress'
-            AND claim_lease_expires_at IS NOT NULL
-            AND claim_token_hash IS NOT NULL
-            AND claim_lease_expires_at <= now()
-          ORDER BY claim_lease_expires_at ASC
-          LIMIT ${batchLimit}
-          FOR UPDATE OF issues SKIP LOCKED
+          FROM locked
         `);
 
         const dueIds = Array.from(dueResult).map((r) => r.id);

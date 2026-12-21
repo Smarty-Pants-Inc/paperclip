@@ -1101,9 +1101,13 @@ export function projectService(db: Db, options: { captureWorkspaceUpdates?: bool
             union
             select i.id from issues i join protected_tasks p on i.parent_id = p.id or i.privacy_parent_issue_id = p.id
               where i.company_id = ${updated.companyId}
+          ), locked_tasks as (
+            select i.id from protected_tasks p join issues i on i.id = p.id
+            order by i.id
+            for update of i
           ) update issues i set visibility = 'private', privacy_root_issue_id = coalesce(i.privacy_root_issue_id, i.id),
               privacy_parent_issue_id = coalesce(i.privacy_parent_issue_id, i.parent_id), updated_at = now()
-            from protected_tasks p where i.id = p.id returning i.id`);
+            from locked_tasks p where i.id = p.id returning i.id`);
           // Assignment access stays with the task after unassignment.
           if (protectedRows.length) await tx.execute(sql`insert into issue_access_grants (issue_id, subject_type, subject_id, source)
             select i.id, principal.kind, principal.id, 'assignment' from issues i
