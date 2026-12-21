@@ -13,12 +13,23 @@ export function managedAiHomeEnvironment(home: string): Record<string, string> {
   };
 }
 
-/** Only the server-created credential home is volatile; retain all other config. */
+/**
+ * Only the server-created credential home is volatile; retain all other config.
+ * The routing's catalog-only `models` list is left out; `retainRoutingModels` hashes it
+ * as sessions saved before that exclusion did.
+ */
 export function managedAiSessionFingerprintConfig(
   config: Record<string, unknown>,
   managedHome: string | undefined,
+  options: { retainRoutingModels?: boolean } = {},
 ): Record<string, unknown> {
-  if (!managedHome) return config;
+  const routing = config.managedAiRouting;
+  let fingerprintRouting: Record<string, unknown> | undefined;
+  if (!options.retainRoutingModels && routing && typeof routing === "object" && !Array.isArray(routing)) {
+    const { models: _models, ...withoutModels } = routing as Record<string, unknown>;
+    fingerprintRouting = withoutModels;
+  }
+  if (!managedHome) return fingerprintRouting ? { ...config, managedAiRouting: fingerprintRouting } : config;
   const env = { ...(config.env as Record<string, unknown> | undefined) };
   const stable = managedAiHomeEnvironment("<managed-ai-home>");
   for (const [key, value] of Object.entries(managedAiHomeEnvironment(managedHome))) {
@@ -41,6 +52,7 @@ export function managedAiSessionFingerprintConfig(
   return {
     ...config,
     env,
+    ...(fingerprintRouting ? { managedAiRouting: fingerprintRouting } : {}),
     ...(managed?.sessionIdentity
       ? { managedAiConnection: { ...managed, identity: managed.sessionIdentity } }
       : {}),
