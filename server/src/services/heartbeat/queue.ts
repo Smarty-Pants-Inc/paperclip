@@ -7000,8 +7000,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   )).orderBy(...wakeDispatchOrder).limit(1).for("update");
                   const ids = [...new Set([...queuedCommentIdsFromWakePayload(pending?.payload),
                     ...queuedCommentIdsFromRunContext(enrichedContextSnapshot), wakeCommentId])];
+                  // A later note from this author doesn't withdraw an earlier
+                  // request to resume. Promotion reads the nested wake context.
+                  const previous = parseObject(pending?.payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
+                  const context = previous.resumeIntent === true
+                    ? { ...enrichedContextSnapshot, resumeIntent: true, followUpRequested: true }
+                    : enrichedContextSnapshot;
                   const saved = withQueuedCommentIdsInWakePayload({ ...pending?.payload, ...payload, issueId,
-                    [DEFERRED_WAKE_CONTEXT_KEY]: enrichedContextSnapshot, heartbeatSkip }, ids);
+                    [DEFERRED_WAKE_CONTEXT_KEY]: context, heartbeatSkip }, ids);
                   const requestId = pending?.id ?? randomUUID();
                   await notifyDeferredExecutionWork(tx, { companyId: agent.companyId, requestId });
                   if (pending) {
