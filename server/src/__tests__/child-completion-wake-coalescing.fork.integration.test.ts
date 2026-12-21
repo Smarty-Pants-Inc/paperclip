@@ -1,0 +1,436 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as realTimeout } from "node:timers";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { expect, it } from "vitest";
+import {
+  agents,
+  agentWakeupRequests,
+  heartbeatRuns,
+  issueComments,
+  issues,
+} from "@paperclipai/db";
+import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { issueRoutes } from "../routes/issues.js";
+import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
+import {
+  describeEmbeddedPostgres,
+  routeApp,
+  seedCompanyWithBoardAccess,
+  useEmbeddedPostgres,
+} from "./helpers/route-test-harness.js";
+
+const WAKE_REASON = "issue_children_completed";
+
+function waitFor(assertion: () => unknown | Promise<unknown>, { timeout = 15_000 } = {}) {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let expired = false;
+    let attempting = false;
+    let lastError: unknown;
+    let retry: ReturnType<typeof realTimeout> | undefined;
+    const deadline = realTimeout(() => {
+      expired = true;
+      if (!attempting) finish(lastError ?? new Error("Expectation did not complete before its deadline"));
+    }, timeout);
+    function finish(error?: unknown) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadline);
+      if (retry) clearTimeout(retry);
+      if (error) reject(error);
+      else resolve();
+    }
+    async function attempt() {
+      attempting = true;
+      try {
+        await assertion();
+        attempting = false;
+        finish();
+      } catch (error) {
+        attempting = false;
+        lastError = error;
+        if (expired) finish(error);
+        else if (!settled) retry = realTimeout(attempt, 25);
+      }
+    }
+    void attempt();
+  });
+}
+
+describeEmbeddedPostgres("coalesced child-completion wakes keep every child's report", () => {
+  const ctx = useEmbeddedPostgres("paperclip-child-completion-coalescing-");
+
+  async function seedCompany(label: string) { // guard run keeps queued recovery parked
+    const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, label);
+    const [agent] = await ctx.db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Worker",
+        role: "engineer",
+        status: "idle",
+        adapterType: "codex_local",
+        adapterConfig: {},
+        // One run slot, held below by a guard run, keeps the seeded queued
+        // recovery run from being dispatched while this test inspects it.
+        runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+        permissions: {},
+      })
+      .returning();
+    await ctx.db.insert(heartbeatRuns).values({
+      companyId,
+      agentId: agent!.id,
+      scopeKind: "company",
+      invocationSource: "timer",
+      triggerDetail: "timer",
+      status: "running",
+      startedAt: new Date(),
+      contextSnapshot: {},
+    });
+    return {
+      companyId,
+      userId,
+      actor,
+      agentId: agent!.id,
+      app: routeApp(ctx.db, actor, issueRoutes),
+    };
+  }
+  type Company = Awaited<ReturnType<typeof seedCompany>>;
+
+  /** A parent with an ordinary queued recovery run holding its execution lock (wake-queue queueImmediateRecoveryRun's shape). */
+  async function addParentWithQueuedRecovery(
+    f: Company,
+    input: { identifier: string; title: string; issueNumber: number },
+  ) {
+    const parentId = randomUUID();
+    const runId = randomUUID();
+    const wakeupRequestId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: parentId,
+      companyId: f.companyId,
+      identifier: input.identifier,
+      issueNumber: input.issueNumber,
+      title: input.title,
+      status: "in_progress",
+      priority: "medium",
+      assigneeAgentId: f.agentId,
+      responsibleUserId: f.userId,
+    });
+    await ctx.db.insert(agentWakeupRequests).values({
+      id: wakeupRequestId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      source: "automation",
+      triggerDetail: "system",
+      reason: "issue_continuation_needed",
+      status: "queued",
+      requestedByActorType: "system",
+      payload: { issueId: parentId },
+    });
+    await ctx.db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: f.companyId,
+      agentId: f.agentId,
+      scopeKind: "issue",
+      issueId: parentId,
+      invocationSource: "automation",
+      triggerDetail: "system",
+      status: "queued",
+      wakeupRequestId,
+      contextSnapshot: {
+        issueId: parentId,
+        taskId: parentId,
+        wakeReason: "issue_continuation_needed",
+        retryReason: "issue_continuation_needed",
+        source: "issue.continuation_recovery",
+      },
+    });
+    await ctx.db
+      .update(agentWakeupRequests)
+      .set({ runId })
+      .where(eq(agentWakeupRequests.id, wakeupRequestId));
+    await ctx.db
+      .update(issues)
+      .set({
+        executionRunId: runId,
+        executionAgentNameKey: "worker",
+        executionLockedAt: new Date(),
+      })
+      .where(eq(issues.id, parentId));
+    return { parentId, runId, wakeupRequestId };
+  }
+
+  async function createChild(
+    f: Company,
+    parentId: string,
+    input: {
+      identifier: string;
+      issueNumber: number;
+      title: string;
+      report: string;
+      reportCreatedAt?: Date;
+      quarantined?: boolean;
+    },
+  ) {
+    const childId = randomUUID();
+    await ctx.db.insert(issues).values({
+      id: childId,
+      companyId: f.companyId,
+      identifier: input.identifier,
+      issueNumber: input.issueNumber,
+      title: input.title,
+      status: "in_progress",
+      priority: "medium",
+      parentId,
+      assigneeAgentId: f.agentId,
+      responsibleUserId: f.userId,
+    });
+    await ctx.db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: childId,
+      authorType: input.quarantined ? "agent" : "user",
+      ...(input.quarantined ? { authorAgentId: f.agentId } : { authorUserId: f.userId }),
+      body: input.report,
+      createdAt: input.reportCreatedAt ?? new Date(),
+      ...(input.quarantined
+        ? {
+            sourceTrust: {
+              preset: LOW_TRUST_REVIEW_PRESET,
+              disposition: "quarantined" as const,
+              sourceIssueId: childId,
+              sourceRunId: null,
+              sourceAgentId: f.agentId,
+            },
+          }
+        : {}),
+    });
+    return childId;
+  }
+
+  async function patchIssue(f: Company, issueId: string, body: Record<string, unknown>) {
+    const response = await request(f.app).patch(`/api/issues/${issueId}`).send(body);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    return response.body;
+  }
+
+  async function readRun(runId: string) {
+    const [run] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    if (!run) throw new Error(`run ${runId} is missing`);
+    return run;
+  }
+
+  async function waitForChildCompletionToCoalesce(f: Company, runId: string, childId: string) {
+    await waitFor(async () => {
+      const run = await readRun(runId);
+      expect((run.contextSnapshot as Record<string, unknown>).completedChildIssueId).toBe(childId);
+      const receipts = await ctx.db
+        .select()
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, f.companyId),
+            eq(agentWakeupRequests.runId, runId),
+            eq(agentWakeupRequests.status, "coalesced"),
+          ),
+        );
+      expect(receipts.some((receipt) => receipt.payload?.completedChildIssueId === childId)).toBe(true);
+    });
+  }
+
+  function childSnapshot(run: Awaited<ReturnType<typeof readRun>>) {
+    const snapshot = run.contextSnapshot as Record<string, unknown>;
+    const summaries = Array.isArray(snapshot.childIssueSummaries)
+      ? (snapshot.childIssueSummaries as Array<Record<string, unknown>>)
+      : [];
+    return {
+      completedChildIssueId: snapshot.completedChildIssueId,
+      childIssueIds: Array.isArray(snapshot.childIssueIds) ? snapshot.childIssueIds : [],
+      summaryIds: summaries.map((entry) => entry.id),
+      summaries: summaries.map((entry) => ({ id: entry.id, summary: entry.summary })),
+    };
+  }
+
+  it("keeps both children's ids and summaries, in completion order once each, when two completion wakes coalesce onto one parent run", async () => {
+    const f = await seedCompany("Children coalesce");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "COA-1", issueNumber: 1, title: "Parent" });
+    const first = await createChild(f, parent.parentId, {
+      identifier: "COA-2",
+      issueNumber: 2,
+      title: "First child",
+      report: "First child report: all checks passed.",
+    });
+    await patchIssue(f, first, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, first);
+
+    // Moving the first child off the parent makes the second completion's
+    // snapshot carry only the second child, even though the first wake already
+    // reached the same queued recovery run.
+    await patchIssue(f, first, { parentId: null });
+
+    const second = await createChild(f, parent.parentId, {
+      identifier: "COA-3",
+      issueNumber: 3,
+      title: "Second child",
+      report: "Second child report: shipped the fix.",
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    await patchIssue(f, second, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, second);
+
+    const runs = await ctx.db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, f.companyId),
+          eq(heartbeatRuns.agentId, f.agentId),
+          eq(heartbeatRuns.issueId, parent.parentId),
+        ),
+      );
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.id).toBe(parent.runId);
+    expect(childSnapshot(runs[0]!)).toEqual({
+      completedChildIssueId: second,
+      childIssueIds: [first, second],
+      summaryIds: [first, second],
+      summaries: [
+        { id: first, summary: "First child report: all checks passed." },
+        { id: second, summary: "Second child report: shipped the fix." },
+      ],
+    });
+  }, 60_000);
+
+  it("control: one child completing alone keeps its single id and summary", async () => {
+    const f = await seedCompany("One child");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "ONE-1", issueNumber: 1, title: "Parent" });
+    const child = await createChild(f, parent.parentId, {
+      identifier: "ONE-2",
+      issueNumber: 2,
+      title: "Only child",
+      report: "Only child report.",
+    });
+    await patchIssue(f, child, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, child);
+
+    expect(childSnapshot(await readRun(parent.runId))).toEqual({
+      completedChildIssueId: child,
+      childIssueIds: [child],
+      summaryIds: [child],
+      summaries: [{ id: child, summary: "Only child report." }],
+    });
+  }, 60_000);
+
+  it("control: the same child completing twice is listed once", async () => {
+    const f = await seedCompany("Same child twice");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "TWO-1", issueNumber: 1, title: "Parent" });
+    const child = await createChild(f, parent.parentId, {
+      identifier: "TWO-2",
+      issueNumber: 2,
+      title: "Reopened child",
+      report: "First completion report.",
+      reportCreatedAt: new Date(Date.now() - 2_000),
+    });
+    await patchIssue(f, child, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, child);
+
+    await patchIssue(f, child, { status: "in_progress" });
+    await ctx.db.insert(issueComments).values({
+      companyId: f.companyId,
+      issueId: child,
+      authorType: "user",
+      authorUserId: f.userId,
+      body: "Second completion report.",
+      createdAt: new Date(Date.now() + 2_000),
+    });
+    await patchIssue(f, child, { status: "done" });
+    await waitFor(async () => {
+      const receipts = await ctx.db
+        .select()
+        .from(agentWakeupRequests)
+        .where(
+          and(
+            eq(agentWakeupRequests.companyId, f.companyId),
+            eq(agentWakeupRequests.runId, parent.runId),
+            eq(agentWakeupRequests.status, "coalesced"),
+          ),
+        );
+      expect(receipts.filter((receipt) => receipt.payload?.completedChildIssueId === child)).toHaveLength(2);
+    });
+
+    const snapshot = childSnapshot(await readRun(parent.runId));
+    expect(snapshot.childIssueIds).toEqual([child]);
+    expect(snapshot.summaryIds).toEqual([child]);
+    expect(snapshot.completedChildIssueId).toBe(child);
+  }, 60_000);
+
+  it("control: children of a different parent never mix even under the same agent", async () => {
+    const f = await seedCompany("Different parents");
+    const parentA = await addParentWithQueuedRecovery(f, { identifier: "MIX-1", issueNumber: 1, title: "Parent A" });
+    const parentB = await addParentWithQueuedRecovery(f, { identifier: "MIX-2", issueNumber: 2, title: "Parent B" });
+    const childA = await createChild(f, parentA.parentId, {
+      identifier: "MIX-3",
+      issueNumber: 3,
+      title: "Child of A",
+      report: "Report for A.",
+    });
+    const childB = await createChild(f, parentB.parentId, {
+      identifier: "MIX-4",
+      issueNumber: 4,
+      title: "Child of B",
+      report: "Report for B.",
+    });
+    await patchIssue(f, childA, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parentA.runId, childA);
+    await patchIssue(f, childB, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parentB.runId, childB);
+
+    expect(childSnapshot(await readRun(parentA.runId))).toEqual({
+      completedChildIssueId: childA,
+      childIssueIds: [childA],
+      summaryIds: [childA],
+      summaries: [{ id: childA, summary: "Report for A." }],
+    });
+    expect(childSnapshot(await readRun(parentB.runId))).toEqual({
+      completedChildIssueId: childB,
+      childIssueIds: [childB],
+      summaryIds: [childB],
+      summaries: [{ id: childB, summary: "Report for B." }],
+    });
+  }, 60_000);
+
+  it("control: a quarantined low-trust child's redacted summary stays redacted when wakes coalesce", async () => {
+    const f = await seedCompany("Quarantined child");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "QUA-1", issueNumber: 1, title: "Parent" });
+    const quarantined = await createChild(f, parent.parentId, {
+      identifier: "QUA-2",
+      issueNumber: 2,
+      title: "Quarantined child",
+      report: LOW_TRUST_QUARANTINED_BODY,
+      quarantined: true,
+    });
+    await patchIssue(f, quarantined, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, quarantined);
+    await patchIssue(f, quarantined, { parentId: null });
+
+    const normal = await createChild(f, parent.parentId, {
+      identifier: "QUA-3",
+      issueNumber: 3,
+      title: "Trusted child",
+      report: "Trusted report.",
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    await patchIssue(f, normal, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, normal);
+
+    expect(childSnapshot(await readRun(parent.runId))).toEqual({
+      completedChildIssueId: normal,
+      childIssueIds: [quarantined, normal],
+      summaryIds: [quarantined, normal],
+      summaries: [
+        { id: quarantined, summary: LOW_TRUST_QUARANTINED_BODY },
+        { id: normal, summary: "Trusted report." },
+      ],
+    });
+  }, 60_000);
+});
