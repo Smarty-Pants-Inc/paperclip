@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import express from "express";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
@@ -1823,16 +1823,20 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       .send({ driver: "ssh", config: sshConfig(port, secretId) });
   }
 
-  // The refs an older sign-in wrote: the same refs, without the mark.
+  // The refs an older sign-in wrote: the same refs, without the mark; and its
+  // token secrets, without a system purpose.
   async function asAnOlderSignInLeftIt(connectionId: string) {
     const unmark = <T extends { madeByConnection?: true }>(refs: T[]) => refs.map(({ madeByConnection: _mark, ...ref }) => ref);
     const row = await connectionRow(db, connectionId);
+    const tokenIds = row.credentialSecretRefs
+      .filter((ref) => ref.configPath === "oauth.access_token" || ref.configPath === "oauth.refresh_token").map((ref) => ref.secretId);
     await db.update(toolConnections).set({ credentialSecretRefs: unmark(row.credentialSecretRefs) })
       .where(eq(toolConnections.id, connectionId));
     for (const grant of await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId))) {
       await db.update(connectionGrants).set({ credentialSecretRefs: unmark(grant.credentialSecretRefs) })
         .where(eq(connectionGrants.id, grant.id));
     }
+    if (tokenIds.length > 0) await db.update(companySecrets).set({ systemPurpose: null }).where(inArray(companySecrets.id, tokenIds));
   }
 
   describe("25: an older sign-in's tokens, which carry no mark, then Remove", () => {
