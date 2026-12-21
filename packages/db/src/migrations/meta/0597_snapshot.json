@@ -60857,6 +60857,13 @@
           "notNull": true,
           "default": 0
         },
+        "assertion_refusal_count": {
+          "name": "assertion_refusal_count",
+          "type": "integer",
+          "primaryKey": false,
+          "notNull": true,
+          "default": 0
+        },
         "thread_issue_id": {
           "name": "thread_issue_id",
           "type": "uuid",

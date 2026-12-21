@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import { isIP } from "node:net";
-import { and, eq, lt } from "drizzle-orm";
+import { and, eq, lt, sql } from "drizzle-orm";
 import { primaryAgentLinkSeenStatements, primaryAgentLinks, type Db } from "@paperclipai/db";
 import {
   PRIMARY_AGENT_LINK_ASSERTION_HEADER,
@@ -9,6 +9,7 @@ import {
   PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS,
   PRIMARY_AGENT_LINK_EXCHANGE_MAX_BODY_BYTES,
   PRIMARY_AGENT_LINK_EXCHANGE_PATH,
+  PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF,
   PRIMARY_AGENT_LINK_SUBJECT_PREFIX,
   primaryAgentLinkExchangeEnvelopeSchema,
   primaryAgentLinkIssuerPath,
@@ -364,24 +365,35 @@ export async function verifyPrimaryAgentLinkAssertion(
 }
 
 /**
- * Records a `hello` or `stop` statement's id until it expires; false when it was seen before (a replay),
- * across restarts and server processes.
+ * Records a `hello` or `stop` statement's id until it expires, across restarts and server processes: "replayed"
+ * when it was seen before, and "limited" when the half already holds its cap of current ids (nothing is written).
+ * Serialised per half by its row lock, so the cap holds under concurrent calls.
  */
-async function acceptStatementOnce(db: Db, link: PrimaryAgentLinkRow, claims: PrimaryAgentLinkAssertionClaims) {
-  const now = new Date();
-  // Every insert first drops this half's expired statement ids, scoped by its company: a half holds only the ids
-  // of the last few minutes.
-  await db.delete(primaryAgentLinkSeenStatements).where(and(
-    eq(primaryAgentLinkSeenStatements.companyId, link.companyId),
-    eq(primaryAgentLinkSeenStatements.linkId, link.id),
-    lt(primaryAgentLinkSeenStatements.expiresAt, now),
-  ));
-  const expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
-  const inserted = await db.insert(primaryAgentLinkSeenStatements)
-    .values({ companyId: link.companyId, linkId: link.id, jti: claims.jti, expiresAt })
-    .onConflictDoNothing()
-    .returning({ id: primaryAgentLinkSeenStatements.id });
-  return inserted.length > 0;
+async function acceptStatementOnce(
+  db: Db,
+  link: PrimaryAgentLinkRow,
+  claims: PrimaryAgentLinkAssertionClaims,
+): Promise<"accepted" | "replayed" | "limited"> {
+  return db.transaction(async (rawTx) => {
+    const tx = rawTx as unknown as Db;
+    await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
+      .where(and(eq(primaryAgentLinks.companyId, link.companyId), eq(primaryAgentLinks.id, link.id))).for("update");
+    const now = new Date();
+    const forHalf = and(
+      eq(primaryAgentLinkSeenStatements.companyId, link.companyId),
+      eq(primaryAgentLinkSeenStatements.linkId, link.id),
+    );
+    // Every call first drops this half's expired statement ids, scoped by its company.
+    await tx.delete(primaryAgentLinkSeenStatements).where(and(forHalf, lt(primaryAgentLinkSeenStatements.expiresAt, now)));
+    const [held] = await tx.select({ count: sql<number>`count(*)::int` }).from(primaryAgentLinkSeenStatements).where(forHalf);
+    if ((held?.count ?? 0) >= PRIMARY_AGENT_LINK_SEEN_STATEMENTS_PER_HALF) return "limited";
+    const expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
+    const inserted = await tx.insert(primaryAgentLinkSeenStatements)
+      .values({ companyId: link.companyId, linkId: link.id, jti: claims.jti, expiresAt })
+      .onConflictDoNothing()
+      .returning({ id: primaryAgentLinkSeenStatements.id });
+    return inserted.length > 0 ? "accepted" : "replayed";
+  });
 }
 
 export type PrimaryAgentLinkExchangeAnswer = { status: number; json: Record<string, unknown> };
@@ -477,8 +489,13 @@ export async function handlePrimaryAgentLinkExchangeWithOutcome(
   }
   const handler = exchangeHandlers.get(envelope.data.kind);
   if (!handler) return { answer: refusal(422, "envelope_invalid", "This server does not accept that kind of call."), authenticated: true };
-  if ((envelope.data.kind === "hello" || envelope.data.kind === "stop") && !await acceptStatementOnce(db, link, statement.claims)) {
-    return { answer: refusal(409, "statement_replayed", "This statement was already used."), authenticated: true };
+  if (envelope.data.kind === "hello" || envelope.data.kind === "stop") {
+    const seen = await acceptStatementOnce(db, link, statement.claims);
+    if (seen === "replayed") return { answer: refusal(409, "statement_replayed", "This statement was already used."), authenticated: true };
+    // More current statements for this half than real transitions make: refused before anything is written.
+    if (seen === "limited") {
+      return { answer: refusal(429, "statement_limit", "Too many statements for this link; try again later."), authenticated: true };
+    }
   }
   return {
     answer: await handler({ db, link, claims: statement.claims, envelope: envelope.data, rawBody }),

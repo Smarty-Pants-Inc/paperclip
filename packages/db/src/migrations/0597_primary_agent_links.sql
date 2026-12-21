@@ -80,6 +80,7 @@ CREATE TABLE "primary_agent_links" (
 	"last_inbound_refusal_generation" integer,
 	"last_inbound_refusal_peer_generation" integer,
 	"reissue_needed_count" integer DEFAULT 0 NOT NULL,
+	"assertion_refusal_count" integer DEFAULT 0 NOT NULL,
 	"thread_issue_id" uuid,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
 	"updated_at" timestamp with time zone DEFAULT now() NOT NULL,

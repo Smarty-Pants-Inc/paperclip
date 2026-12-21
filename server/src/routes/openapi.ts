@@ -2543,7 +2543,7 @@ for (const [action, summary] of [
 registry.registerPath({
   method: "post", path: "/api/primary-agent-link-exchange", tags: ["primary-agent-links"],
   summary: "A call from the other server of a primary agent link",
-  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid.",
+  description: "Server to server. Authenticated only by the signed statement in the Paperclip-Primary-Agent-Link-Assertion header (ES256, typ paperclip-primary-agent-link+jwt, issued by the sending company's link issuer, for this exact path and body, at most 60 seconds, 30 seconds of clock difference allowed), checked against the link key set at the address recorded on this server's half. Body at most 128 KiB. 200 for hello and stop, with this half's state and stop generation. 401 assertion_invalid, 404 no_link, 409 stopped, paused, stale_generation or statement_replayed, 413 body_too_large, 422 envelope_invalid, 429 statement_limit (more current statements for one half than its cap of 20).",
   request: { body: jsonBody(primaryAgentLinkExchangeEnvelopeSchema) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound, 409: r.conflict, 413: r.payloadTooLarge, 422: r.unprocessable },
 });

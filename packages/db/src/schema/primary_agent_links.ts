@@ -64,6 +64,8 @@ export const primaryAgentLinks = pgTable("primary_agent_links", {
   lastInboundRefusalGeneration: integer("last_inbound_refusal_generation"),
   lastInboundRefusalPeerGeneration: integer("last_inbound_refusal_peer_generation"),
   reissueNeededCount: integer("reissue_needed_count").notNull().default(0),
+  /** The other half's refusals of this half's statements in a row; the second marks the half "needs re-issue". */
+  assertionRefusalCount: integer("assertion_refusal_count").notNull().default(0),
   threadIssueId: uuid("thread_issue_id").references(() => issues.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
