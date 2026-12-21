@@ -719,6 +719,8 @@ export interface EnvironmentDriverRunnerIngressInput
   extends EnvironmentDriverLeaseInput {
   port: number;
   path: string;
+  /** The run whose ingress credential the provider must mint. Falls back to the lease's run and connect path. */
+  runId?: string | null;
 }
 
 export interface EnvironmentRuntimeDriver {
@@ -3560,6 +3562,11 @@ function createSandboxEnvironmentDriver(
       const sanitizedConfig = stripSandboxProviderEnvelope(
         config as SandboxEnvironmentConfig,
       );
+      const currentRunId =
+        readString(input.runId) ??
+        readString(input.lease.heartbeatRunId) ??
+        runnerIngressRunIdFromPath(input.path);
+      const leaseMetadata = runnerIngressLeaseMetadata(input.lease.metadata, currentRunId);
       const acquire = async (): Promise<RunnerIngressEndpoint> => {
         const result = await pluginWorkerManager.call(
           pluginId,
@@ -3572,11 +3579,12 @@ function createSandboxEnvironmentDriver(
             config: sanitizedConfig,
             lease: {
               providerLeaseId: input.lease.providerLeaseId,
-              metadata: input.lease.metadata ?? undefined,
+              metadata: leaseMetadata,
               expiresAt: input.lease.expiresAt?.toISOString() ?? null,
             },
             port: input.port,
             path: input.path,
+            ...(currentRunId ? { runId: currentRunId } : {}),
           },
           resolvePluginSandboxRpcTimeoutMs(sanitizedConfig),
         );
@@ -3973,6 +3981,34 @@ function selectedLeaseStateSql(state: ReturnType<typeof selectedLeaseState>) {
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function runnerIngressRunIdFromPath(path: string): string | null {
+  const match = /^\/api\/runner\/v1\/connect\/([^/?#]+)$/.exec(path);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function runnerIngressLeaseMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+  runId: string | null,
+): Record<string, unknown> | undefined {
+  if (!metadata) return undefined;
+  if (!Object.hasOwn(metadata, "runLeaseRenewal")) return metadata;
+  const renewal = metadata.runLeaseRenewal;
+  const renewalRunId = renewal && typeof renewal === "object" && !Array.isArray(renewal)
+    ? readString((renewal as { runId?: unknown }).runId)
+    : null;
+  // A provider minting an ingress credential must never key it on a predecessor
+  // run's renewal record. Keep a renewal that names this run; drop a stale one.
+  if (runId !== null && renewalRunId === runId) return metadata;
+  const { runLeaseRenewal: _staleRenewal, ...rest } = metadata;
+  return rest;
 }
 
 /**

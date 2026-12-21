@@ -66,6 +66,7 @@ import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMoni
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
+import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -707,7 +708,8 @@ export class PaperclipRunnerToolAuthority {
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
-    await this.#recordPersonScopedRead(call.tool);
+    // Recoverable reads go through execute() and the same context check before delivery.
+    if (call.tool !== "get_task_context") await this.#recordPersonScopedRead(call.tool);
     if (!this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool, includeResultJson: true });
     const { run } = context;
@@ -931,8 +933,8 @@ export class PaperclipRunnerToolAuthority {
   #personScopedReadRecorded = false;
   /**
    * Ours. Every tool call is answered as the run's responsible person; unless the tool is person-agnostic, its result may
-   * hold what only that person may see. The run is marked durably once, before the tool runs, so the conversation never
-   * continues for another person (managed-ai-session-personal-use.ts).
+   * hold what only that person may see. Mark before the tool runs, except for the built-in task overview:
+   * its handler checks the actual scope before it returns any content.
    */
   async #recordPersonScopedRead(tool: string): Promise<void> {
     if (this.#personScopedReadRecorded || PERSON_AGNOSTIC_TOOLS.has(tool)) return;
@@ -981,7 +983,9 @@ export class PaperclipRunnerToolAuthority {
       if (variantError) throw unprocessable(variantError);
     }
     await this.#assertToolScope(call.tool);
-    await this.#recordPersonScopedRead(call.tool);
+    if (call.tool !== "get_task_context" || this.binding.assignedMcpTools?.has(call.tool)) {
+      await this.#recordPersonScopedRead(call.tool);
+    }
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (call.tool === RUN_PAPERCLIP_SCRIPT) {
       return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
@@ -1036,10 +1040,13 @@ export class PaperclipRunnerToolAuthority {
         const [person] = run.responsibleUserId ? await this.db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(eq(authUsers.id, run.responsibleUserId)) : [];
         return { agent: redactedActor(actor), responsibleUser: person ?? null, permissions: actor.permissions, tools: this.definitions().map(tool => tool.name) };
       }
-      if (call.tool === "list_people") return this.db.select({ id: authUsers.id, name: authUsers.name, role: companyMemberships.membershipRole }).from(companyMemberships)
-        .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
-        .where(and(eq(companyMemberships.companyId, this.binding.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active"), input.after ? sql`${authUsers.id} > ${input.after}` : undefined))
-        .orderBy(authUsers.id).limit(input.limit);
+      if (call.tool === "list_people") {
+        await this.#refuseLowTrustCompanyRead(bound, call.tool);
+        return this.db.select({ id: authUsers.id, name: authUsers.name, role: companyMemberships.membershipRole }).from(companyMemberships)
+          .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+          .where(and(eq(companyMemberships.companyId, this.binding.companyId), eq(companyMemberships.principalType, "user"), eq(companyMemberships.status, "active"), input.after ? sql`${authUsers.id} > ${input.after}` : undefined))
+          .orderBy(authUsers.id).limit(input.limit);
+      }
       if (call.tool === "list_assigned_skills" || call.tool === "read_assigned_skill") {
         const current = bound;
         const visibility = await skillAccessService(this.db, this.#privacyActor(current.run)).condition(this.binding.companyId);
@@ -1142,6 +1149,20 @@ export class PaperclipRunnerToolAuthority {
       }
       return result;
     }
+    if (call.tool === "list_workflows" || call.tool === "read_workflow") {
+      // fix-line removed Cases and its native workflow tools. Keep the low-trust boundary
+      // refusal for these tool names while leaving them unadvertised on this line.
+      const context = await this.#boundContext({ tool: call.tool });
+      await this.#refuseLowTrustCompanyRead(context, call.tool);
+      throw new Error("paperclip_runner_tool_not_advertised");
+    }
+    if (call.tool === "create_workflow" || call.tool === "update_workflow") {
+      // fix-line removed Cases and its native workflow tools. Keep the low-trust company-write
+      // refusal for these tool names while leaving them unadvertised on this line.
+      const context = await this.#boundContext({ tool: call.tool });
+      await this.#refuseLowTrustCompanyWrite(context, call.tool);
+      throw new Error("paperclip_runner_tool_not_advertised");
+    }
     if (
       !IMPLEMENTED_OPERATIONS.has(call.tool) &&
       call.tool !== READ_CURRENT_WAKE_COMMENTS_TOOL_NAME &&
@@ -1238,18 +1259,21 @@ export class PaperclipRunnerToolAuthority {
         return this.#withInstructionMutationReceipt(call.tool, call.callId, input);
       }
       case "create_skill": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
         return callCreateSkillTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
       }
       case "update_skill": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
         return callUpdateSkillTool({ arguments: input, apiUrl, token, companyId: this.binding.companyId });
       }
       case "update_skill_details": {
+        await this.#refuseLowTrustCompanyWrite(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Skill tool authentication is unavailable");
@@ -1268,6 +1292,7 @@ export class PaperclipRunnerToolAuthority {
       case "create_project":
       case "list_project_repositories":
       case "list_projects": {
+        if (call.tool === "list_project_repositories") await this.#refuseLowTrustCompanyRead(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Project tool authentication is unavailable");
@@ -1298,6 +1323,7 @@ export class PaperclipRunnerToolAuthority {
       }
       case "list_routines":
       case "update_routine": {
+        if (call.tool === "list_routines") await this.#refuseLowTrustCompanyRead(context, call.tool);
         const apiUrl = this.binding.apiUrl ?? process.env.PAPERCLIP_API_URL;
         const token = this.#apiToken(context);
         if (!apiUrl || !token) throw new Error("Routine tool authentication is unavailable");
@@ -1361,6 +1387,16 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
       }
       case "get_task_context": {
+        // Label values and structured output shown here can later be removed by a same-channel handoff
+        // or a board PATCH, which do not record a task-content withdrawal. Keep such an overview out of
+        // every shared conversation so the next member is never nominated onto removed content.
+        if (input.view === "full" || !context.publicTask || context.issue.privacyRootIssueId
+          || this.binding.nativeReview || this.binding.museRuntime || this.#apiScope(context).kind === "skill_test"
+          || isConversation(context.issue) || isPersonalDashboardConversation(context.issue.originKind)
+          || Object.keys(context.issue.kvLabels ?? {}).length > 0 || context.issue.resultSchemaRef != null
+          || context.issue.schemaBlocks.length > 0) {
+          await this.#recordPersonScopedRead(call.tool);
+        }
         const projection = await maskedProjection(this.db, this.binding);
         const cached = this.#fullContextSnapshot;
         if (cached && input.view === "full" && Number(input.offset) > 0 && input.contextDigest === cached.snapshot.contextDigest) {
@@ -1398,7 +1434,7 @@ export class PaperclipRunnerToolAuthority {
             .orderBy(desc(issues.createdAt), desc(issues.id))
             .limit(101);
           const readableChildren = this.binding.museRuntime
-            ? await this.#readableMuseTaskIds(context.run, childTasks.map(task => task.id)) : null;
+            ? await this.#readableTaskIds(context.run, childTasks.map(task => task.id)) : null;
           const visibleChildTasks = readableChildren ? childTasks.filter(task => readableChildren.has(task.id)) : childTasks;
           const channels = await resolveAccessibleTaskChannelPaths(
             this.db,
@@ -1409,7 +1445,7 @@ export class PaperclipRunnerToolAuthority {
           return { childTasks, visibleChildTasks, ...channels };
         })();
         const [
-          { childTasks, visibleChildTasks, accessiblePaths, inaccessibleIds },
+          { childTasks, visibleChildTasks, accessiblePaths, inaccessibleIds, hasRestrictedChannel },
           taskQuestionContext, completionContinuation, acceptedPlan, sourcePlanApproval, childReviewOutcomesForContext,
           assignedReview, fullContinuation,
         ] = await Promise.all([
@@ -1440,6 +1476,13 @@ export class PaperclipRunnerToolAuthority {
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
         );
         const shownChildren = channelVisibleChildren.slice(0, 100);
+        // Only the task's own public overview can travel to another member. A path may
+        // be private even when this reader can see it. Use the same rows as the result.
+        if (hasRestrictedChannel || inaccessibleIds.size || childTasks.length || childReviewOutcomesForContext.length
+          || taskQuestionContext.questions.length || taskQuestionContext.truncated
+          || completionContinuation || acceptedPlan || sourcePlanApproval || assignedReview) {
+          await this.#recordPersonScopedRead(call.tool);
+        }
         const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         const redactedChildren = shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget));
         // Mask before excerpting child descriptions or cutting the serialized context into pages.
@@ -1531,6 +1574,7 @@ export class PaperclipRunnerToolAuthority {
       }
       case "search_tasks": {
         const channelActor = this.#channelActor(context);
+        const restrictToBoundary = this.binding.museRuntime || await this.#isLowTrustRun(context);
         const limit = boundedLimit(input.limit, 50, 200);
         const cursor = input.cursor === undefined ? null : requiredUuid(input.cursor).toLowerCase();
         const query = typeof input.query === "string" ? input.query.toLowerCase() : "";
@@ -1569,8 +1613,8 @@ export class PaperclipRunnerToolAuthority {
           });
           const matching = rows.filter(task =>
             !query || `${task.identifier} ${task.title} ${task.description ?? ""}`.toLowerCase().includes(query));
-          const readable = this.binding.museRuntime
-            ? await this.#readableMuseTaskIds(context.run, matching.map(task => task.id))
+          const readable = restrictToBoundary
+            ? await this.#readableTaskIds(context.run, matching.map(task => task.id))
             : null;
           const newChannelIds = matching.flatMap(({ channelId }) =>
             channelId && !checkedChannelIds.has(channelId) ? [channelId] : []);
@@ -1625,6 +1669,7 @@ export class PaperclipRunnerToolAuthority {
       }
       case "write_document": return this.#writeDocument(input);
       case "list_agents": {
+        await this.#refuseLowTrustCompanyRead(context, call.tool);
         // One page in ascending ID order, so the result stays within one tool reply in a company of any size.
         const limit = boundedLimit(input.limit, 50, 200);
         // The cursor is an agent ID that this tool returned. Agent IDs can be any GUID, not only RFC versions 1-5.
@@ -1657,15 +1702,24 @@ export class PaperclipRunnerToolAuthority {
           nextCursor: hasMore ? actors[actors.length - 1]!.id : null });
       }
       case "get_agent": {
+        await this.#refuseLowTrustCompanyRead(context, call.tool);
         const actorId = requiredString(input.actorId);
         const actor = await agentService(this.db).getById(actorId);
         if (!actor || actor.companyId !== this.binding.companyId) throw await this.#agentNotFound(actorId);
         return { actor: redactedActor(actor) };
       }
       case "list_approvals":
+        await this.#refuseLowTrustCompanyRead(context, call.tool);
         return { approvals: await approvalService(this.db).list(this.binding.companyId, undefined, await approvalReadSqlCondition(this.db, this.#privacyActor(context.run))) };
       case "get_approval": {
         const approval = await this.#approval(requiredString(input.approvalId));
+        if (await this.#isLowTrustRun(context)) {
+          const linkedIds = await this.#approvalLinkedTaskIds(approval);
+          const readable = await this.#readableTaskIds(context.run, linkedIds);
+          if (!linkedIds.some(id => readable.has(id))) {
+            throw forbidden("paperclip_runner_low_trust_boundary_denied: Low-trust review runs cannot call get_approval for an approval with no readable linked task.");
+          }
+        }
         return { approval };
       }
       case "get_approval_context": {
@@ -1678,7 +1732,13 @@ export class PaperclipRunnerToolAuthority {
             eq(issues.companyId, this.binding.companyId),
             await issueReadSqlCondition(this.db, this.#privacyActor(context.run)),
           ));
-        const readable = this.binding.museRuntime ? await this.#readableMuseTaskIds(context.run, tasks.map(row => row.issue.id)) : null;
+        const lowTrust = await this.#isLowTrustRun(context);
+        const linkedIds = lowTrust ? await this.#approvalLinkedTaskIds(approval) : tasks.map(row => row.issue.id);
+        const readable = this.binding.museRuntime || lowTrust
+          ? await this.#readableTaskIds(context.run, linkedIds) : null;
+        if (lowTrust && !linkedIds.some(id => readable!.has(id))) {
+          throw forbidden("paperclip_runner_low_trust_boundary_denied: Low-trust review runs cannot call get_approval_context for an approval with no readable linked task.");
+        }
         return { approval, tasks: tasks.filter(row => !readable || readable.has(row.issue.id)).map(row => row.issue) };
       }
       case "report_progress": return this.#reportProgress(input);
@@ -2938,7 +2998,20 @@ export class PaperclipRunnerToolAuthority {
     return approval;
   }
 
-  async #readableMuseTaskIds(run: { responsibleUserId: string | null }, taskIds: string[]): Promise<Set<string>> {
+  async #approvalLinkedTaskIds(approval: { id: string; payload: unknown }): Promise<string[]> {
+    const links = await this.db.select({ issueId: issueApprovals.issueId }).from(issueApprovals)
+      .where(and(eq(issueApprovals.approvalId, approval.id), eq(issueApprovals.companyId, this.binding.companyId)));
+    const payload = record(approval.payload);
+    const ids = new Set(links.map(row => row.issueId));
+    for (const value of [payload.issueId, payload.sourceIssueId]) {
+      if (typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(value)) {
+        ids.add(value.toLowerCase());
+      }
+    }
+    return [...ids];
+  }
+
+  async #readableTaskIds(run: { responsibleUserId: string | null }, taskIds: string[]): Promise<Set<string>> {
     const ids = [...new Set(taskIds)];
     if (!ids.length) return new Set();
     const decisions = await authorizationService(this.db).decideReads(this.#privacyActor(run),
@@ -2958,6 +3031,34 @@ export class PaperclipRunnerToolAuthority {
       runId: this.binding.runId, source: "agent_jwt", onBehalfOfUserId: run.responsibleUserId,
       keyScope: nativeRunKeyScope({ ...this.binding, contextSnapshot: run.contextSnapshot }),
       ...(this.binding.museRuntime ? { authorizingUserId: this.binding.externalAuthorizingUserId } : {}) };
+  }
+
+  /** The HTTP routes' company-read boundary decision refuses low-trust runs. */
+  async #isLowTrustRun(context: { run: { responsibleUserId: string | null; contextSnapshot?: unknown } }): Promise<boolean> {
+    const decision = await authorizationService(this.db).decide({
+      actor: this.#privacyActor(context.run),
+      action: "company_scope:read",
+      resource: { type: "company", companyId: this.binding.companyId },
+    });
+    return !decision.allowed && decision.reason === "deny_low_trust_boundary";
+  }
+
+  async #refuseLowTrustCompanyRead(
+    context: { run: { responsibleUserId: string | null; contextSnapshot?: unknown } },
+    tool: string,
+  ): Promise<void> {
+    if (await this.#isLowTrustRun(context)) {
+      throw forbidden(`paperclip_runner_low_trust_boundary_denied: Low-trust review runs cannot call ${tool}.`);
+    }
+  }
+
+  async #refuseLowTrustCompanyWrite(
+    context: { run: { responsibleUserId: string | null; contextSnapshot?: unknown } },
+    tool: string,
+  ): Promise<void> {
+    if (await this.#isLowTrustRun(context)) {
+      throw forbidden(`paperclip_runner_low_trust_boundary_denied: Low-trust review runs cannot call ${tool}.`);
+    }
   }
 
   #channelActor(context: {
@@ -3111,6 +3212,9 @@ export class PaperclipRunnerToolAuthority {
       membershipRole: companyMemberships.membershipRole,
       status: companyMemberships.status,
     },
+    // The same task snapshot, but without anyone's implicit access or grants. No
+    // privacy proof (including privacy mode off) means the result stays scoped.
+    ...(options.tool === "get_task_context" ? { publicTask: issueReadPrivacySelection({ type: "none" })?.column ?? sql<boolean>`false` } : {}),
     issueReadable: privacySelection?.column ?? sql<boolean | null>`null` })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))

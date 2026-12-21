@@ -21,7 +21,7 @@ import { models } from "@paperclipai/adapter-codex-local";
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
 export function piCrashFixture() {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  async function task(firstFault: "exit" | "timeout" | "policy" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -34,11 +34,18 @@ export function piCrashFixture() {
 const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
+const policy = readFileSync(${JSON.stringify(mode)}, 'utf8') === 'policy';
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  ...(policy ? ['--fail-turn-immediately'] : ['--terminal-result-file', ${JSON.stringify(report)}]), '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
+  // Pi reports the refusal on the failed turn, not on thread/resume.
+  if (policy && frame.method === 'turn/completed' && frame.params.turn.status === 'failed') {
+    const code = 'provider_policy_refusal', message = 'Provider declined this request.';
+    frame.params.turn.error = { code, message, providerFailure: { schema: 'paperclip.provider-failure.v1',
+      provider: 'pi_rpc', phase: 'turn', category: 'invalid_request', providerCode: code, retryability: 'requires_action', message } };
+  }
   const request = requests.get(frame.id);
   requests.delete(frame.id);
   if (frame.result && request) {
@@ -200,11 +207,17 @@ child.on('exit', code => process.exit(code ?? 0));
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
     const [, crashed] = compaction ? await drain() : await wake();
     if (compaction) expect(crashed?.contextSnapshot?.contextCompactionRequestId).toBe(compaction.requestId);
-    expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
     expect(crashed?.nativeSessionId).toBe(first!.nativeSessionId);
-    expect(crashed!.error).toContain("run.attach");
-    expect(crashed!.error).toContain("thread/resume");
-    if (firstFault === "timeout") expect(crashed!.error).toMatch(/response timed out|exceeded its bounded response deadline/);
+    if (firstFault === "policy") {
+      expect(crashed).toMatchObject({ status: "failed", resultJson: { finalizationReasonCode: "provider_policy_refusal",
+        providerFailure: { providerCode: "provider_policy_refusal" } } });
+      await writeFile(mode, "ok");
+    } else {
+      expect(crashed?.errorCode, crashed?.error ?? "resume").toBe("native_provider_process_crashed");
+      expect(crashed!.error).toContain("run.attach");
+      expect(crashed!.error).toContain("thread/resume");
+      if (firstFault === "timeout") expect(crashed!.error).toMatch(/response timed out|exceeded its bounded response deadline/);
+    }
     const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
     const resume = `thread/resume:${checkpoint.sessionId}`;
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;

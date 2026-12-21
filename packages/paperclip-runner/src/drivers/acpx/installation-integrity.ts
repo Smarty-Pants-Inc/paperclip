@@ -2144,7 +2144,10 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false): string {
     "} finally { fs.closeSync(moduleFd); }",
     "});",
     "} });",
-    "import(target).catch((error) => { console.error(error); process.exitCode = 1; });",
+    // A failed import prints the error as before, then one refusal line that carries only the error's code (a closed
+    // set of characters, never the error's text), and exits. Literal values only: this source is compiled into a
+    // self-contained launcher.
+    'import(target).catch((error) => { try{fs.writeSync(2,(error instanceof Error&&error.stack?error.stack:String(error))+"\\n");}catch{} const code=typeof error?.code==="string"&&/^[A-Z][A-Z0-9_]{0,63}$/.test(error.code)?error.code:"ERR_ACPX_BOOTSTRAP_FAILED"; try{fs.writeSync(2,"PAPERCLIP_ACPX_BOOTSTRAP_REFUSAL "+JSON.stringify({code})+"\\n");}catch{} process.exit(1); });',
   ].join("");
 }
 

@@ -22,6 +22,7 @@ import type {
   HarnessThreadLineageEntry,
   NativeRuntimeContextCapabilities,
   PersistedHarnessProviderIdentity,
+  PersistedHarnessProcessIdentity,
   PersistedHarnessSession,
   PersistedHarnessTurnTerminal,
   CancelledTurnSettlement,
@@ -62,6 +63,8 @@ export interface PersistedNativeSession {
   workingDirectory?: string;
   harnessStateDirectory?: PersistedHarnessSession["harnessStateDirectory"];
   codexUsageBaseline?: PersistedHarnessSession["codexUsageBaseline"];
+  /** Process identities observed for this provider lifetime, retained for restart recovery. */
+  process?: PersistedHarnessProcessIdentity;
   providerRecoveryPolicy?:
     | "same_session_only"
     | "allow_replacement_after_governed_wait"
@@ -119,7 +122,7 @@ export function isNativeRestartInterruption(error: unknown): boolean {
   return failure.code === NATIVE_RESTART_INTERRUPTION_CODE && failure.recoverable === true;
 }
 
-const RESTART_CONTINUATION_DRIVER_KINDS: ReadonlySet<string> = new Set(["codex_app_server", "acpx_runtime", "opencode_server"]);
+const RESTART_CONTINUATION_DRIVER_KINDS: ReadonlySet<string> = new Set(["codex_app_server", "acpx_runtime", "opencode_server", "pi_rpc"]);
 
 /** The terminal fingerprint survives a crash between interruption and continuation. */
 export function nativeRestartInterruptedTurnId(snapshot: Pick<PersistedNativeSession,
@@ -435,12 +438,33 @@ export class NativeGovernedWaitSettlementPendingError extends Error {
   }
 }
 
+/** Typed notification-transport failure codes that survive human wording changes. */
+export const NATIVE_ADOPTED_RUNNER_EXITED_CODE = "native_adopted_runner_exited" as const;
+export type NativeNotificationTransportFailureCode = typeof NATIVE_ADOPTED_RUNNER_EXITED_CODE;
+
+/** A notification-transport failure carrying a typed code alongside its human message. */
+export class NativeNotificationTransportFailure extends Error {
+  constructor(readonly code: NativeNotificationTransportFailureCode, message: string) {
+    super(message);
+    this.name = "NativeNotificationTransportFailure";
+  }
+}
+
+export function parseNotificationTransportFailureCode(value: unknown): NativeNotificationTransportFailureCode | null {
+  return value === NATIVE_ADOPTED_RUNNER_EXITED_CODE ? NATIVE_ADOPTED_RUNNER_EXITED_CODE : null;
+}
+
+export function readNotificationTransportFailureCode(error: unknown): NativeNotificationTransportFailureCode | null {
+  if (!error || typeof error !== "object" || !("code" in error)) return null;
+  return parseNotificationTransportFailureCode((error as { code?: unknown }).code);
+}
+
 /** A provider failed terminal is not a missing completion proposal. */
 export class NativeProviderTerminalFailure extends Error {
   readonly code = "native_provider_terminal_failed";
   declare readonly providerFailure?: ProviderFailure;
   constructor(readonly providerCode: string, readonly recoverable: boolean, message = "Provider session ended with a failed terminal",
-    providerFailure?: ProviderFailure | null) {
+    providerFailure?: ProviderFailure | null, readonly transportCode: NativeNotificationTransportFailureCode | null = null) {
     super(message);
     this.name = "NativeProviderTerminalFailure";
     if (providerFailure) Object.defineProperty(this, "providerFailure", { value: providerFailure, enumerable: false });
