@@ -892,6 +892,51 @@ function canonicalizeBinding(binding: EnvBinding): CanonicalEnvBinding {
   };
 }
 
+/**
+ * An agent may keep an existing secret binding exactly as it is, but only a
+ * board user may add a new secret_ref/user_secret_ref binding or change one.
+ * Plain values and removals pass through unchanged.
+ */
+export function assertAgentEnvBindingChangesAllowed(existingEnv: unknown, nextEnv: unknown): void {
+  const existing = asRecord(existingEnv) ?? {};
+  const next = asRecord(nextEnv);
+  if (!next) return;
+  const secretBindingFingerprint = (raw: unknown): string | null => {
+    const parsed = envBindingSchema.safeParse(raw);
+    if (!parsed.success) return null;
+    const binding = canonicalizeBinding(parsed.data as EnvBinding);
+    if (binding.type === "plain") return null;
+    if (binding.type === "secret_ref") {
+      return JSON.stringify([
+        "secret_ref",
+        binding.secretId.toLowerCase(),
+        binding.version,
+        binding.projectionClass,
+        binding.projectionAllowlistKey,
+      ]);
+    }
+    return JSON.stringify([
+      "user_secret_ref",
+      binding.key,
+      binding.version,
+      binding.required,
+      binding.allowMissingOverride,
+    ]);
+  };
+  for (const [key, rawNext] of Object.entries(next)) {
+    const nextFingerprint = secretBindingFingerprint(rawNext);
+    if (nextFingerprint === null) continue;
+    const existingFingerprint = Object.prototype.hasOwnProperty.call(existing, key)
+      ? secretBindingFingerprint(existing[key])
+      : null;
+    if (existingFingerprint !== nextFingerprint) {
+      throw forbidden("Only a board user can add or change a secret environment binding", {
+        code: "secret_binding_requires_board",
+      });
+    }
+  }
+}
+
 function assertClass3StaticLeaseAllowed(input: {
   targetType: SecretBindingTargetType;
   configPath: string;
