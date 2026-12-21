@@ -5,7 +5,7 @@ import { parseObject } from "../adapters/utils.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { canonicalExecutionUuid } from "./execution-identity.js";
 import { dependencyCheckoutVersion, settledDependencyDecision } from "./issue-dependency-wakeups.js";
-import { hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
+import { dependencyHumanWait, hasCurrentDependencyBlock } from "./last-blocker-removal.fork.js";
 import { personStopOutcome } from "./person-stop-result.js";
 import { recordedUserStop, userStopBoundaryAt } from "./run-cancellation.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
@@ -116,7 +116,9 @@ export async function savedReceiptCurrent(tx: Db, task: Task, agentId: string, d
   }
   if (decision.kind === "dependency") {
     const { listIssueDependencyReadinessMap } = await import("./issues.js");
-    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true;
+    // Fork: an approval or interaction can have landed since the queue commit.
+    return (await listIssueDependencyReadinessMap(tx, task.companyId, [task.id])).get(task.id)?.isDependencyReady === true
+      && !await dependencyHumanWait(tx, task.companyId, task.id);
   }
   if (task.status !== "blocked") return true;
   return Boolean((decision.kind === "answer" && await agentBlockingQuestionState(tx, {
