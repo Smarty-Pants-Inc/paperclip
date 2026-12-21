@@ -35,8 +35,9 @@ function commandLabel(count: number, name: string | null | undefined, checks: bo
 }
 
 export function compactWorkLabel(marks: readonly RunWorkMark[] | undefined, start = -Infinity, end = Infinity) {
-  // A compaction divides the work; it is not work of its own.
-  return workLabel(marks?.filter(mark => mark.kind !== "compaction" && Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
+  // A compaction divides the work, and an earlier answer is the agent's reply: neither is work of its own.
+  return workLabel(marks?.filter(mark => mark.kind !== "compaction" && mark.kind !== "answer" &&
+    Date.parse(mark.at) >= start && Date.parse(mark.at) < end));
 }
 
 function workLabel(work: readonly RunWorkMark[] | undefined) {
@@ -64,7 +65,7 @@ export function useTaskChatCompactWork(history: TaskChatWorkHistory | undefined,
     if (pending) return compact.marks.some(mark => mark.kind === "reasoning" &&
       Date.parse(mark.at) >= compact.startMs && Date.parse(mark.at) < compact.endMs) ? [] : undefined;
     if (!reasoning?.length) return undefined;
-    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction");
+    const marks = compact.marks.filter(mark => mark.kind !== "reasoning" && mark.kind !== "compaction" && mark.kind !== "answer");
     const thoughts = reasoning.map(({ text, ...position }) => ({
       ...position, kind: "thinking" as const, lines: text.split("\n"),
     }));

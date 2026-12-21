@@ -21,6 +21,7 @@ import { issueContextUsage } from "../services/issue-context-usage.js";
 import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
+import { attachAnswerCarriersForIssue } from "../services/answer-carriers.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
 
@@ -474,7 +475,8 @@ export function activityRoutes(db: Db) {
         parsed.data,
         { skipLivenessBackfill: true },
       );
-      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, selected, run => run.runId));
+      const attached = await attachAnswerCarriersForIssue(db, issue.companyId, issue.id, selected);
+      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, attached, run => run.runId));
       return;
     }
     // The task's runs that these comments started, for a chat page that shows the comments.
@@ -484,13 +486,15 @@ export function activityRoutes(db: Db) {
       );
       if (!parsed.success) throw badRequest("requestCommentIds must contain 1 to 100 UUIDs");
       const requested = await svc.runsForIssue(issue.companyId, issue.id, viewerUserId, undefined, undefined, { requestCommentIds: parsed.data });
-      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, requested, run => run.runId));
+      const attached = await attachAnswerCarriersForIssue(db, issue.companyId, issue.id, requested);
+      res.json(await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, attached, run => run.runId));
       return;
     }
     const result = await (req.query.view === "recent"
       ? svc.runsForIssue(issue.companyId, issue.id, viewerUserId, ISSUE_RUN_PREVIEW_LIMIT, undefined, { skipLivenessBackfill: true })
       : svc.runsForIssue(issue.companyId, issue.id, viewerUserId));
-    const visible = await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, result, run => run.runId);
+    const attached = await attachAnswerCarriersForIssue(db, issue.companyId, issue.id, result);
+    const visible = await withoutGoogleRunContentForSupportSession(db, req.actor, issue.companyId, attached, run => run.runId);
     // An omitted preview was not read. An empty preview means the run had no work marks.
     res.json(visible.map((run, index) => index < ISSUE_RUN_PREVIEW_LIMIT ? run : { ...run, workPreview: undefined }));
   });
