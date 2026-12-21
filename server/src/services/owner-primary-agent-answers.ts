@@ -238,7 +238,8 @@ export async function evaluateOwnerPrimaryAgentAnswer(
   const { actor, companyId, card } = input;
   // The actor: an agent with a standard credential in this company, with no outside authorizer.
   if (actor.type !== "agent" || !actor.agentId || !actor.runId?.trim()) return NOT_APPLICABLE;
-  if (actor.companyId && actor.companyId !== companyId) return NOT_APPLICABLE;
+  // The agent's own company is the card's: an agent of another company is never anyone's agent here.
+  if (actor.companyId !== companyId) return NOT_APPLICABLE;
   if (actor.authorizingUserId) return NOT_APPLICABLE;
   if (actor.keyScope && actor.keyScope.kind !== "standard") return NOT_APPLICABLE;
   const agentId = actor.agentId;

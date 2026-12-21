@@ -493,12 +493,16 @@ export function approvalRoutes(
       const decider: ApprovalDecisionActor = { actorType: "user", actorId: req.actor.userId ?? "board" };
       return { found, owner: null, decider, decidedBy: req.actor.userId ?? "board" } as const;
     }
-    const found = await svc.getById(id);
-    if (!found || !hasCompanyAccess(req, found.companyId)) {
+    // The company check holds for an agent exactly as for a person (requireApprovalAccess: the approval is in the
+    // actor's company, and assertCompanyAccess, which for an agent acting for a person also needs that person's active,
+    // non-viewer membership there). A status-only recovery run may not decide it, as it may not make one.
+    const found = await requireApprovalAccess(req, id);
+    if (!found) {
       assertBoard(req);
       res.status(404).json({ error: "Approval not found" });
       return null;
     }
+    if (!(await assertApprovalMutationAllowedByRunContext(req, res, found.companyId))) return null;
     const card = { sourceKind: "approval" as const, approval: found };
     const outcome = await evaluateOwnerPrimaryAgentAnswer(db, { actor: req.actor, companyId: found.companyId, card });
     if (outcome.kind === "not_applicable") {
@@ -557,7 +561,7 @@ export function approvalRoutes(
     // Who the card was for, read before the decision (PAP-749 plan §6).
     const { handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId);
     const { approval, applied } = authorized.owner
-      ? await svc.decideForPerson(id, "approved", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
+      ? await svc.decideForPerson(authorized.found.companyId, id, "approved", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
         req.body.decisionNote, authorized.owner.beforeDecision)
       : await svc.approve(id, authorized.decidedBy as string, req.body.decisionNote);
 
@@ -680,7 +684,7 @@ export function approvalRoutes(
     const { decider } = authorized;
     const { handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId);
     const { approval, applied } = authorized.owner
-      ? await svc.decideForPerson(id, "rejected", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
+      ? await svc.decideForPerson(authorized.found.companyId, id, "rejected", authorized.decidedBy as Exclude<typeof authorized.decidedBy, string>,
         req.body.decisionNote, authorized.owner.beforeDecision)
       : await svc.reject(id, authorized.decidedBy as string, req.body.decisionNote);
 
@@ -720,7 +724,7 @@ export function approvalRoutes(
       const { handledFor, ownerDetails } = await decisionRecord(authorized, id, req.actor.userId);
       const approval = authorized.owner
         ? await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote,
-          { beforeDecision: authorized.owner.beforeDecision })
+          { beforeDecision: authorized.owner.beforeDecision, companyId: authorized.found.companyId })
         : await svc.requestRevision(id, authorized.decidedBy, req.body.decisionNote);
 
       await logActivity(db, {

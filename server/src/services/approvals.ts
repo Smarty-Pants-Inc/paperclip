@@ -99,15 +99,21 @@ export function approvalRecords(db: Db) {
       id: string,
       decider: ApprovalDecider,
       decisionNote?: string | null,
-      options: { beforeDecision?: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void> } = {},
+      options: {
+        beforeDecision?: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>;
+        /** The company the route checked; every read, lock and write of an agent's decision stays in it. */
+        companyId?: string;
+      } = {},
     ) => {
       if (typeof decider !== "string") {
         // A person's own primary agent: only on the first list (never a record review), checked again under the row lock.
-        const existing = await getExistingApproval(id);
+        const companyId = options.companyId;
+        if (!companyId) throw unprocessable("An agent's decision needs the approval's company");
+        await getExistingApproval(id, db, companyId);
         return db.transaction(async tx => {
           const txDb = tx as unknown as Db;
           const [locked] = await tx.select().from(approvals)
-            .where(and(eq(approvals.companyId, existing.companyId), eq(approvals.id, id))).for("update");
+            .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id))).for("update");
           if (locked?.status !== "pending") throw unprocessable("Only pending approvals can request revision");
           if (!approvalFromPlainSite(locked)) throw unprocessable("This approval needs a person's own decision");
           await options.beforeDecision?.(locked, txDb);
@@ -115,7 +121,7 @@ export function approvalRecords(db: Db) {
           return writeApprovalChange(txDb, locked.companyId, database => database.update(approvals)
             .set({ status: "revision_requested", ...approvalDeciderColumns(decider), decisionNote: decisionNote ?? null,
               decidedAt: now, updatedAt: now })
-            .where(and(eq(approvals.id, id), eq(approvals.status, "pending")))
+            .where(and(eq(approvals.companyId, companyId), eq(approvals.id, id), eq(approvals.status, "pending")))
             .returning().then(rows => rows[0]), { approvalId: id });
         });
       }
@@ -250,11 +256,12 @@ export function approvalService(db: Db) {
     note: string | null | undefined,
     beforeDecision: (approval: typeof approvals.$inferSelect, database: Db) => Promise<void>,
   ) {
-    const approval = await getExistingApproval(id);
+    // The company the route checked: every read, lock and write below names it.
+    const approval = await getExistingApproval(id, db, companyId);
     if (!approvalFromPlainSite(approval)) throw unprocessable("This approval needs a person's own decision");
     return db.transaction(async tx => {
       const txDb = tx as unknown as Db;
-      return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb));
+      return resolveApproval(id, status, decider, note, txDb, locked => beforeDecision(locked, txDb), companyId);
     });
   }
 
