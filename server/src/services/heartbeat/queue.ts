@@ -7192,8 +7192,15 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
             // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // Ours: nor is one added when the failed Pi run's own session is still the task's saved one (a lost Pi
+            // process with its Runner alive): the person's next message continues it, as their Retry
+            // and the automatic retry of that run do (retry-keeps-session.ts).
             if (!await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
+              && !await (await import("../native-runtime/retry-keeps-session.js")).retryKeepsSession(tx as unknown as Db, {
+                companyId: issue.companyId, issueId: issue.id, agentId, adapterType: agent.adapterType,
+                sourceRunId: explicitContinuation.previousRunId }))
+              enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
