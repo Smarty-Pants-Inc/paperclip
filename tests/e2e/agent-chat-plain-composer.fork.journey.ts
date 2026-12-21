@@ -309,7 +309,10 @@ test("a plain message file reference in prose keeps its file chip and opens the 
     await expect(message).toBeVisible({ timeout: 30_000 });
     await expect(message).toHaveText(body);
     await expect(message.locator("a")).toHaveCount(0);
-    const comments = (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === body);
+    // The bubble is drawn as soon as the person sends; the saved comment follows. Wait for that save, bounded.
+    const savedComments = async () => (await json(await request.get(`/api/issues/${task.id}/comments`))).filter((c: any) => c.body === body);
+    await expect.poll(async () => (await savedComments()).length, { timeout: 15_000 }).toBe(1);
+    const comments = await savedComments();
     expect(comments).toHaveLength(1);
     expect(comments[0].metadata?.bodyFormat).toBe("plain");
     const chip = row.getByRole("link", { name: "Open notes.txt", exact: true });

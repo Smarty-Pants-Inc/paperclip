@@ -7,9 +7,26 @@ import { writeFreshSessionMarker } from "../native-runtime/fresh-session-notice.
 import { parseObject } from "../../adapters/utils.js";
 import { isNativeSessionId } from "../native-runtime/native-session-resume.js";
 import { logger } from "../../middleware/logger.js";
+import { managedAiSessionIdentityCompatible, sharedGrantOtherPerson } from "../ai-connection-session.js";
 
 export const WORKSPACE_SELECTION_RESET_REASON = "the task workspace selection changed";
 export const DELETED_RUN_CONTENT_RESET_REASON = "the previous run's content was deleted";
+export const PERSON_CHANGED_RESET_REASON = "this run acts for a different person than the saved conversation";
+export const CONVERSATION_PERSON_RESET_REASON = "the saved conversation also ran for a different person";
+export const CREDENTIAL_CHANGED_RESET_REASON = "the AI account's credential changed";
+
+/**
+ * Why a saved conversation's AI identity (`grant:person:secret:epoch`) does not continue on this run's. Names the reason only;
+ * which runs reset is decided elsewhere. Only the person differs: the person reason. The identity is the same but the
+ * conversation is not offered to this person (another person's turns ran in it): the conversation reason. Otherwise the
+ * grant, the secret or the epoch changed.
+ */
+export function nameCredentialIdentityReset(stored: unknown, runtime: { identity: string; sessionIdentity: string }): string {
+  if (managedAiSessionIdentityCompatible(stored, runtime.sessionIdentity, runtime.identity)) return CONVERSATION_PERSON_RESET_REASON;
+  const onlyPerson = sharedGrantOtherPerson(stored, runtime.sessionIdentity) !== null
+    || (runtime.sessionIdentity.endsWith(":0") && sharedGrantOtherPerson(stored, runtime.identity) !== null);
+  return onlyPerson ? PERSON_CHANGED_RESET_REASON : CREDENTIAL_CHANGED_RESET_REASON;
+}
 
 type FreshSessionReason =
   | "task_row_missing"
@@ -61,8 +78,12 @@ export async function describeFreshSessionSelection(db: Db, input: {
         admission.taskSessionAvailable === false
       ))
     : undefined;
-  const resetRecorded = [admission, parseObject(parseObject(result.configFreshness).session)].some(session =>
-    session.credentialIdentityResetRunId === run.id || (session.reset === true && !reportedResetReason));
+  const recorded = [admission, parseObject(parseObject(result.configFreshness).session)];
+  // A credential reset names its own reason. A record without one (an older run) stays unnamed.
+  const credentialResetReason = recorded.flatMap(session => session.credentialIdentityResetRunId === run.id
+    && typeof session.credentialIdentityResetReason === "string" ? [session.credentialIdentityResetReason] : [])[0];
+  const resetRecorded = recorded.some(session => session.credentialIdentityResetRunId === run.id
+    ? credentialResetReason === undefined : (session.reset === true && !reportedResetReason));
   if (input.hasCheckpoint || profile.sessionContinuity || result.sessionContinuity ||
       profile.continuityBreak || result.continuityBreak || resetRecorded) return null;
   // Bootstrap/harness-ready evidence used by the selector is not proof that
@@ -159,7 +180,7 @@ export async function describeFreshSessionSelection(db: Db, input: {
   } else if (!input.previousNativeRunFound) reason = "resume_source_unavailable";
   else reason = "checkpoint_rejected";
 
-  return { freshWithPriorConversation: true, reason: reportedResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
+  return { freshWithPriorConversation: true, reason: reportedResetReason ?? credentialResetReason ?? reason, previousProviderSessionId: prior?.providerId ?? null,
     previousNativeSessionId: pointerNativeId ?? prior?.nativeSessionId ?? null };
 }
 
