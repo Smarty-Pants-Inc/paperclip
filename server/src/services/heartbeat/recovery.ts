@@ -2491,6 +2491,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
     const claimableNativeRunIds = new Set<string>();
     const remoteRetryRunIds: string[] = [];
+    // A saved provider process identity belongs to the restart-recovery owner,
+    // which judges it against the Runner authority before any same-run resume
+    // can reach the previous session's cleanup gate.
+    const hasSavedProviderProcess = (run: Pick<typeof heartbeatRuns.$inferSelect, "runnerProfileJson">) => {
+      const checkpoint = parseObject(parseObject(run.runnerProfileJson).sessionCheckpoint);
+      const process = parseObject(checkpoint.process);
+      return ["providerPid", "codexPid", "sidecarPid", "agentPid"].some((field) => {
+        const value = process[field];
+        return typeof value === "number" && Number.isInteger(value) && value > 0;
+      });
+    };
     for (const { run, nextAttemptAt, failureDetail } of retryableNativeProcesses) {
       if (isNativeRunnerOwnershipHeld(run)) continue;
       // Runs routed to restart-only while waiting on a live warm predecessor belong
@@ -2506,7 +2517,8 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         continue;
       }
       if (!run.processPid && !run.processGroupId) {
-        claimableNativeRunIds.add(run.id);
+        if (hasSavedProviderProcess(run)) remoteRetryRunIds.push(run.id);
+        else claimableNativeRunIds.add(run.id);
         continue;
       }
       if (!await nativeProcessIsLocal(run)) {
@@ -2573,7 +2585,10 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
         if (cleared) await recordNativeLocalProcessStopInTransaction(tx as unknown as Db, run);
         return cleared;
       });
-      if (cleared) claimableNativeRunIds.add(cleared.id);
+      if (cleared) {
+        if (hasSavedProviderProcess(run)) remoteRetryRunIds.push(cleared.id);
+        else claimableNativeRunIds.add(cleared.id);
+      }
     }
 
     await beforeDispatch?.();

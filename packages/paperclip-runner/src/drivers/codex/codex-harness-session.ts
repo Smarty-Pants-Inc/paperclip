@@ -986,6 +986,7 @@ export class CodexHarnessSession
   }
 
   protected persistedSnapshot(): PersistedHarnessSession {
+    const process = this.transport.processEvidence?.();
     return {
       driverKind: this.driverKind,
       workingDirectory: this.opened.context.workingDirectory,
@@ -1024,6 +1025,9 @@ export class CodexHarnessSession
         ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
         : {}),
       lastSourceSequence: this.sourceSequence,
+      ...(process !== undefined && Object.keys(process).length > 0
+        ? { process: structuredClone(process) }
+        : {}),
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };
   }

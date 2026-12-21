@@ -22,6 +22,7 @@ import type {
   HarnessThreadLineageEntry,
   NativeRuntimeContextCapabilities,
   PersistedHarnessProviderIdentity,
+  PersistedHarnessProcessIdentity,
   PersistedHarnessSession,
   PersistedHarnessTurnTerminal,
   CancelledTurnSettlement,
@@ -62,6 +63,8 @@ export interface PersistedNativeSession {
   workingDirectory?: string;
   harnessStateDirectory?: PersistedHarnessSession["harnessStateDirectory"];
   codexUsageBaseline?: PersistedHarnessSession["codexUsageBaseline"];
+  /** Process identities observed for this provider lifetime, retained for restart recovery. */
+  process?: PersistedHarnessProcessIdentity;
   providerRecoveryPolicy?:
     | "same_session_only"
     | "allow_replacement_after_governed_wait"

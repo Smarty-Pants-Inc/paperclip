@@ -82,6 +82,7 @@ import { NATIVE_ADOPTED_RUNNER_EXITED_CODE, NativeNotificationTransportFailure, 
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
+  PersistedHarnessProcessIdentity,
   PersistedHarnessProviderIdentity,
 } from "../contracts/harness-driver.js";
 import {
@@ -6239,6 +6240,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       exited: this.#evidence.runnerExited,
       exitCode: this.#evidence.runnerExitCode,
       signal: this.#evidence.runnerSignal,
+    };
+  }
+
+  processEvidence(): PersistedHarnessProcessIdentity {
+    const evidence = this.#evidence;
+    return {
+      ...(evidence.runnerPid === null ? {} : { runnerPid: evidence.runnerPid }),
+      ...(evidence.runnerProcessGroupId === null ? {} : { runnerProcessGroupId: evidence.runnerProcessGroupId }),
+      ...(evidence.providerPid === null ? {} : { providerPid: evidence.providerPid }),
+      ...(evidence.providerProcessStartedAt === null ? {} : { providerProcessStartedAt: evidence.providerProcessStartedAt }),
+      ...(evidence.codexPid === null ? {} : { codexPid: evidence.codexPid }),
+      ...(evidence.codexProcessStartedAt === null ? {} : { codexProcessStartedAt: evidence.codexProcessStartedAt }),
+      ...(evidence.sidecarPid === null ? {} : { sidecarPid: evidence.sidecarPid }),
+      ...(evidence.sidecarProcessStartedAt === null ? {} : { sidecarProcessStartedAt: evidence.sidecarProcessStartedAt }),
+      ...(evidence.agentPid === null ? {} : { agentPid: evidence.agentPid }),
+      ...(evidence.agentProcessStartedAt === null ? {} : { agentProcessStartedAt: evidence.agentProcessStartedAt }),
     };
   }
 
