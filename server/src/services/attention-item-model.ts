@@ -37,16 +37,26 @@ export type AttentionAudienceInput = {
   issueId: string | null;
   addresseeUserId?: string | null;
   requestedByUserId?: string | null;
+  /** Absent for other cards. Null means no eligible responsible member for this approval. */
+  readableApprovalUserId?: string | null;
   ownerUserId?: string | null;
   reviewParticipantUserId?: string | null;
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
+  /**
+   * Placement for a person-actionable recovery hold on a chat task. The hold
+   * stays board-owned; only its card follows the chat's person. `activeUserId`
+   * is null when that person is not an active member, so the resolver uses the
+   * existing escalation owner or Company fallback rather than a dead inbox.
+   */
+  chatAudience?: { activeUserId: string | null };
 };
 
 export type IssueAudienceContext = {
   conversationUserId: string | null;
   assigneeUserId: string | null;
   instigatorUserId: string | null;
+  responsibleUserId?: string | null;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
 };
@@ -437,10 +447,21 @@ export function resolveAttentionAudience(
   if (input.addresseeUserId) return { kind: "user", userId: input.addresseeUserId, reason: "addressee" };
   if (input.requestedByUserId) return { kind: "user", userId: input.requestedByUserId, reason: "requester" };
   if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
+  if (input.chatAudience) {
+    if (input.chatAudience.activeUserId) {
+      return { kind: "user", userId: input.chatAudience.activeUserId, reason: "conversation" };
+    }
+    const escalation = escalationOwnerAudience(ctx, companyConfig);
+    if (escalation) return escalation;
+    return { kind: "company", userId: null, reason: "none" };
+  }
   if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };
   if (ctx?.instigatorUserId) return { kind: "user", userId: ctx.instigatorUserId, reason: "instigator" };
+  if (ctx?.responsibleUserId && (input.readableApprovalUserId === undefined || input.readableApprovalUserId === ctx.responsibleUserId)) {
+    return { kind: "user", userId: ctx.responsibleUserId, reason: "responsible" };
+  }
   const escalation = escalationOwnerAudience(ctx, companyConfig);
   if (escalation) return escalation;
   return { kind: "pool", userId: null, reason: "none" };

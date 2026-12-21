@@ -1,5 +1,7 @@
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { INBOX_READ_DROPPED_WARNING, retireInboxReadWhenRestrictionLifted, stripInboxReadFromDefaults } from "./inbox-read-grant-scope.js";
+import { APPROVALS_DECIDE_DROPPED_WARNING, APPROVALS_DECIDE_PERMISSION, stripApprovalsDecideFromDefaults } from "./approvals-decide-grant.js";
+// Fork: plugin-made invitations never carry approvals:decide, and a plugin never sets that personal grant.
 import { currentPluginActingUser, currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { PluginHostCallPolicyRefusal } from "@paperclipai/plugin-sdk";
 import { projectGitAuthorizationService } from "./project-git-authorization.js";
@@ -3342,11 +3344,12 @@ export function buildHostServices(
         const humanRole = allowedJoinTypes === "agent" ? null : params.humanRole ?? "operator";
         // Fork: an invitation never carries inbox:read, plugin-made ones included.
         const strippedDefaults = stripInboxReadFromDefaults(params.defaultsPayload ?? null);
+        const personalStrippedDefaults = stripApprovalsDecideFromDefaults(strippedDefaults.defaults);
         const insertValues = {
           companyId,
           inviteType: "company_join" as const,
           allowedJoinTypes,
-          defaultsPayload: mergeInviteDefaults(strippedDefaults.defaults, normalizedAgentMessage, humanRole),
+          defaultsPayload: mergeInviteDefaults(personalStrippedDefaults.defaults, normalizedAgentMessage, humanRole),
           expiresAt: new Date(Date.now() + COMPANY_INVITE_TTL_MS),
           invitedByUserId: null,
         };
@@ -3380,9 +3383,14 @@ export function buildHostServices(
             expiresAt: created.expiresAt.toISOString(),
             hasAgentMessage: Boolean(normalizedAgentMessage),
             ...(strippedDefaults.dropped ? { inboxReadDropped: true } : {}),
+            ...(personalStrippedDefaults.dropped ? { approvalsDecideDropped: true } : {}),
           },
         });
-        return { ...redactInvite(created), token, ...(strippedDefaults.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {}) };
+        const inviteWarnings = [
+          ...(strippedDefaults.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+          ...(personalStrippedDefaults.dropped ? [APPROVALS_DECIDE_DROPPED_WARNING] : []),
+        ];
+        return { ...redactInvite(created), token, ...(inviteWarnings.length > 0 ? { warnings: inviteWarnings } : {}) };
       },
       async revokeInvite(params) {
         const companyId = ensureCompanyId(params.companyId);
@@ -3442,6 +3450,9 @@ export function buildHostServices(
         // Reading other people's inboxes is a person's grant decision; a plugin never makes it.
         if (params.grants.some((grant) => grant.permissionKey === "inbox:read")) {
           throw new Error("A plugin cannot set the inbox:read permission; a board user grants it");
+        }
+        if (params.grants.some((grant) => grant.permissionKey === APPROVALS_DECIDE_PERMISSION)) {
+          throw new Error("A plugin cannot set the approvals:decide permission; a person grants it to their own current main agent");
         }
         await access.setPrincipalGrants(
           companyId,

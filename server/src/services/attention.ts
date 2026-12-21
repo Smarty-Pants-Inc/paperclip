@@ -5,7 +5,7 @@ import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInval
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
 import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
-import { alias } from "drizzle-orm/pg-core";
+import { alias, type AnyPgColumn } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -91,6 +91,7 @@ import {
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
+  memberIssueReadSqlCondition,
   type AuthorizationActor,
 } from "./authorization.js";
 import { cacheInvalidationBus } from "./cache-invalidation-bus.js";
@@ -1082,6 +1083,17 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
   return amountLimit > 0 ? Math.round((amountObserved / amountLimit) * 10_000) / 100 : 0;
 }
 
+/** Whether `userId` is an active user member of the company. */
+function isActiveUserMember(companyId: string, userId: AnyPgColumn) {
+  return sql<boolean>`exists (
+    select 1 from ${companyMemberships} cm
+    where cm.company_id = ${companyId}
+      and cm.principal_type = 'user'
+      and cm.principal_id = ${userId}
+      and cm.status = 'active'
+  )`;
+}
+
 /**
  * Company-level facts the feed needs once per request: the issue prefix for
  * href building and the company's active escalation owners for the audience
@@ -1089,24 +1101,72 @@ function budgetObservedPercent(amountObserved: number, amountLimit: number) {
  * owner resolves to null so cards move to the next step instead of hiding on a
  * list nobody reads.
  */
+/**
+ * A recovery hold on a chat task is routed to the chat's person only when the
+ * cause asks a person to decide, not when it needs an operator/admin workspace
+ * recovery or a legacy execution reconciliation. The hold itself stays
+ * board-owned. The exclusion list is closed and shorter than listing every
+ * person-actionable recovery cause produced by the heartbeat and recovery
+ * services.
+ */
+const CHAT_OPERATOR_RECOVERY_CAUSES: ReadonlySet<string> = new Set([
+  "ownership_owner_unprovable",
+  "native_controller_host_unverified",
+  "native_workspace_finalization_owner_unverified",
+  "native_workspace_sync_out_unrecoverable",
+  "native_workspace_sync_out_retry_exhausted",
+  "native_workspace_sync_out_unsafe_archive",
+  "legacy_execution_requires_reconciliation",
+]);
+
+export function isPersonActionableChatRecovery(
+  cause: string,
+  evidence: Record<string, unknown> | null | undefined,
+): boolean {
+  if (CHAT_OPERATOR_RECOVERY_CAUSES.has(cause) || cause.startsWith("native_workspace_")) return false;
+  // Confirming an expired foreign controller stopped is a company owner or
+  // administrator action (runtime:confirm_owner_stop); this hold is not a
+  // decision the chat's person can complete.
+  if (cause === "native_restart_recovery_blocked"
+    && evidence?.reason === "controller_process_space_unverified") return false;
+  const ownerRecovery = evidence?.workspaceOwnerRecovery;
+  if (ownerRecovery && typeof ownerRecovery === "object" && !Array.isArray(ownerRecovery)
+    && (ownerRecovery as Record<string, unknown>).state === "operator_required") return false;
+  return true;
+}
+
+async function loadUserMembershipStatuses(db: Db, companyId: string, userIds: Array<string | null | undefined>) {
+  const unique = [...new Set(userIds.filter((id): id is string => Boolean(id)))];
+  if (unique.length === 0) return new Map<string, string>();
+  const rows = await db.select({
+    principalId: companyMemberships.principalId,
+    status: companyMemberships.status,
+  }).from(companyMemberships).where(and(
+    eq(companyMemberships.companyId, companyId),
+    eq(companyMemberships.principalType, "user"),
+    inArray(companyMemberships.principalId, unique),
+  ));
+  return new Map(rows.map((row) => [row.principalId, row.status]));
+}
+
+/** Missing membership rows are legacy fixtures; a recorded non-active row is archived/removed. */
+function activeChatUserId(userId: string | null | undefined, statuses: ReadonlyMap<string, string>) {
+  if (!userId) return null;
+  const status = statuses.get(userId);
+  return status === undefined || status === "active" ? userId : null;
+}
+
 export async function loadCompanyAttentionConfig(db: Db, companyId: string) {
   const row = await db
     .select({
       issuePrefix: companies.issuePrefix,
-      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.defaultDecisionOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.defaultDecisionOwnerUserId} else null end`,
-      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null and exists (
-        select 1 from ${companyMemberships} cm
-        where cm.company_id = ${companyId}
-          and cm.principal_type = 'user'
-          and cm.principal_id = ${companies.budgetOwnerUserId}
-          and cm.status = 'active'
-      ) then ${companies.budgetOwnerUserId} else null end`,
+      defaultDecisionOwnerUserId: sql<string | null>`case when ${companies.defaultDecisionOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.defaultDecisionOwnerUserId)}
+        and not (${companies.defaultDecisionOwnerUserId} = any(${companies.serviceAccountUserIds}))
+        then ${companies.defaultDecisionOwnerUserId} else null end`,
+      budgetOwnerUserId: sql<string | null>`case when ${companies.budgetOwnerUserId} is not null
+        and ${isActiveUserMember(companyId, companies.budgetOwnerUserId)}
+        then ${companies.budgetOwnerUserId} else null end`,
     })
     .from(companies)
     .where(eq(companies.id, companyId))
@@ -1251,13 +1311,6 @@ function resolveBlockingIssue(
   return null;
 }
 
-/**
- * Raw audience inputs a single source branch already has in hand. The resolver
- * reads these plus the per-issue context; it deliberately has no field for
- * `responsibleUserId`, the routine creator, a connected account, the agent
- * owner, or a manual routine starter, so it is structurally impossible to route
- * a card by any of them (PAP-749 plan §1, Rule 2).
- */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };
@@ -1345,10 +1398,12 @@ function keepObligationsTogether(items: AttentionItem[]) {
 
 /**
  * Load the per-issue audience context for `startIssueIds`: the chat user and
- * human assignee of each start issue, plus the instigator found by walking the
+ * human assignee and active responsible member of each start issue, plus the instigator found by walking the
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
- * never attributes agent- or routine-created work to a person.
+ * never attributes agent- or routine-created work to a person. The company's
+ * service accounts are not people: a task one created does not count as made by
+ * hand, and one is never the responsible member or the project decision owner.
  */
 export async function resolveIssueAudienceContextMap(
   db: Db,
@@ -1363,15 +1418,21 @@ export async function resolveIssueAudienceContextMap(
   const starterContext = new Map<string, {
     conversationUserId: string | null;
     assigneeUserId: string | null;
+    responsibleUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
   }>();
 
   const parent1 = alias(issues, "audience_parent_1");
   const parent2 = alias(issues, "audience_parent_2");
-  const human0 = humanCreatedIssueCondition(issues);
-  const human1 = humanCreatedIssueCondition(parent1);
-  const human2 = humanCreatedIssueCondition(parent2);
+  const isServiceAccount = (userId: AnyPgColumn) => sql<boolean>`coalesce(${userId} = any(coalesce((
+    select ${companies.serviceAccountUserIds} from ${companies} where ${companies.id} = ${companyId}
+  ), '{}'::text[])), false)`;
+  const personCreated = (table: { createdByAgentId: AnyPgColumn; createdByUserId: AnyPgColumn; originKind: AnyPgColumn }) =>
+    sql<boolean>`(${humanCreatedIssueCondition(table)} and not ${isServiceAccount(table.createdByUserId)})`;
+  const human0 = personCreated(issues);
+  const human1 = personCreated(parent1);
+  const human2 = personCreated(parent2);
 
   const applyChainRow = (
     id: string,
@@ -1405,13 +1466,15 @@ export async function resolveIssueAudienceContextMap(
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
           humanCreated: human0,
-          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
-            select 1 from ${companyMemberships} cm
-            where cm.company_id = ${companyId}
-              and cm.principal_type = 'user'
-              and cm.principal_id = ${projects.decisionOwnerUserId}
-              and cm.status = 'active'
-          ) then ${projects.decisionOwnerUserId} else null end`,
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null
+            and ${isActiveUserMember(companyId, issues.responsibleUserId)}
+            and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+            and not ${isServiceAccount(issues.responsibleUserId)}
+            then ${issues.responsibleUserId} else null end`,
+          projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null
+            and ${isActiveUserMember(companyId, projects.decisionOwnerUserId)}
+            and not ${isServiceAccount(projects.decisionOwnerUserId)}
+            then ${projects.decisionOwnerUserId} else null end`,
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
@@ -1442,6 +1505,7 @@ export async function resolveIssueAudienceContextMap(
       starterContext.set(row.id, {
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
+        responsibleUserId: row.responsibleUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
       });
@@ -1465,7 +1529,7 @@ export async function resolveIssueAudienceContextMap(
             id: issues.id,
             parentId: issues.parentId,
             createdByUserId: issues.createdByUserId,
-            humanCreated: humanCreatedIssueCondition(),
+            humanCreated: personCreated(issues),
           })
           .from(issues)
           .where(and(eq(issues.companyId, companyId), sql`${issues.id} = any(${sql.param(chunk)}::uuid[])`)),
@@ -1497,6 +1561,7 @@ export async function resolveIssueAudienceContextMap(
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      responsibleUserId: context?.responsibleUserId ?? null,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
@@ -1661,6 +1726,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       };
       const getInteractionIssue = (issueId: string): IssueSummaryRow | IssueSubjectRow | null =>
         fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      // Recovery holds own a person even on a chat task, so they may read the chat row.
+      const getRecoveryIssue = (issueId: string | null | undefined): IssueSummaryRow | IssueSubjectRow | null => {
+        if (!issueId) return null;
+        return fetchedIssues.get(issueId) ?? reviewRowById.get(issueId) ?? blockedRowById.get(issueId) ?? null;
+      };
 
       if (includeApprovals) {
         for (const approval of pendingApprovals) {
@@ -1703,7 +1773,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId,
+            readableApprovalUserId: approval.readableApprovalUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -1835,10 +1906,30 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           }
         }
 
+        const chatMembershipStatuses = await timing.time("lane_recovery", () =>
+          loadUserMembershipStatuses(
+            readDb,
+            companyId,
+            recoveryRows.flatMap((recovery) => {
+              const issue = getRecoveryIssue(recovery.sourceIssueId);
+              if (!issue || issue.conversationAgentId == null) return [];
+              return [issue.conversationUserId, recovery.ownerType === "user" ? recovery.ownerUserId : null];
+            }),
+          ),
+        );
         for (const recovery of recoveryRows) {
           const shownNextAction = withoutRecoveryTextForSupportSession(options.actor, recovery).nextAction;
-          const sourceIssue = getExecutionIssue(recovery.sourceIssueId);
+          const sourceIssue = getRecoveryIssue(recovery.sourceIssueId);
           if (!sourceIssue) continue;
+          const isChat = sourceIssue.conversationAgentId != null;
+          const chatPersonActionable = isChat
+            && isPersonActionableChatRecovery(recovery.cause, recovery.evidence);
+          const activeChatPerson = chatPersonActionable
+            ? activeChatUserId(sourceIssue.conversationUserId, chatMembershipStatuses)
+            : null;
+          const activeHoldOwner = isChat && recovery.ownerType === "user"
+            ? activeChatUserId(recovery.ownerUserId, chatMembershipStatuses)
+            : null;
           const isProviderLimit = recovery.cause === "native_provider_usage_limit";
           if (isProviderLimit && ["done", "cancelled"].includes(sourceIssue.status)) continue;
           const run = isProviderLimit ? holdRuns.get(String(recovery.evidence?.runId)) : undefined;
@@ -1850,7 +1941,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             providerLimit.state = queuedRetry.state;
             providerLimit.retryAt = queuedRetry.retryAt;
           }
-          const recoveryIssue = recovery.recoveryIssueId ? getExecutionIssue(recovery.recoveryIssueId) : null;
+          const recoveryIssue = recovery.recoveryIssueId ? getRecoveryIssue(recovery.recoveryIssueId) : null;
           const dedupKey = `recovery:${recovery.kind}:${recovery.sourceIssueId}:${recovery.cause}:${recovery.fingerprint}`;
           if (!summaryOnly) {
             contextIssueIdByDedupKey.set(dedupKey, recovery.sourceIssueId);
@@ -1897,11 +1988,34 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             relatedIssue: sourceIssue ? issueSubject(prefix, sourceIssue) : null,
             ...issueContext(sourceIssue),
             detail: genericDetail(shownNextAction, []),
-          }), {
-            issueId: recovery.sourceIssueId,
-            ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
-            companyScoped: recovery.ownerType === "board" && !providerLimit,
-          }, {
+          }), (() => {
+            if (!isChat) {
+              return {
+                issueId: recovery.sourceIssueId,
+                ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
+                companyScoped: recovery.ownerType === "board" && !providerLimit,
+              };
+            }
+            if (recovery.ownerType === "board") {
+              if (chatPersonActionable) {
+                return {
+                  issueId: recovery.sourceIssueId,
+                  chatAudience: { activeUserId: activeChatPerson },
+                };
+              }
+              return { issueId: recovery.sourceIssueId, companyScoped: true };
+            }
+            if (recovery.ownerType === "user" && recovery.ownerUserId) {
+              return activeHoldOwner
+                ? { issueId: recovery.sourceIssueId, ownerUserId: activeHoldOwner, companyScoped: false }
+                : { issueId: recovery.sourceIssueId, chatAudience: { activeUserId: null } };
+            }
+            return {
+              issueId: recovery.sourceIssueId,
+              ownerUserId: recovery.ownerType === "user" ? recovery.ownerUserId : null,
+              companyScoped: recovery.ownerType === "board" && !providerLimit,
+            };
+          })(), {
             // Escalation and a new next action are important; retry attempts
             // that only move `updatedAt` are not.
             content: { status: recovery.status, nextAction: recovery.nextAction },
