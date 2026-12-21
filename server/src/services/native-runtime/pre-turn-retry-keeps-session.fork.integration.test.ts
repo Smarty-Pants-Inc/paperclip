@@ -6,6 +6,12 @@ import { join } from "node:path";
 import { afterEach, beforeEach, expect, vi } from "vitest";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { WebSocketServer } from "ws";
+import express from "express";
+import request from "supertest";
+import { errorHandler } from "../../middleware/index.js";
+import { issueRoutes } from "../../routes/issues.js";
+import { createLocalDiskStorageProvider } from "../../storage/local-disk-provider.js";
+import { createStorageService } from "../../storage/service.js";
 import { agentTaskSessions, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults } from "@paperclipai/db";
 import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { connectRunnerPrpIngress } from "../../realtime/runner-prp-outbound.js";
@@ -309,9 +315,11 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["replaced", "callback lost then discarded"], ["replaced", "reset command"],
     ["replaced", "task Retry"], ["resume", "task Retry"], ["replaced", "handed-back task Retry"],
     ["replaced", "task message"], ["resume", "task message"], ["replaced", "task reassigned"], ["replaced", "task unowned"],
+    ["replaced", "HTTP owner"], ["replaced", "HTTP reassigned"],
   ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
     const resolvedWait = carrier.endsWith("wait");
-    const ordinary = ["task message", "task reassigned", "task unowned"].includes(carrier);
+    const http = carrier.startsWith("HTTP");
+    const ordinary = http || ["task message", "task reassigned", "task unowned"].includes(carrier);
     const t = await open(ordinary ? undefined : "chat", carrier.endsWith("task Retry") || ordinary);
     const { db, issueId, companyId, agentId, heartbeat } = t;
     t.edits.beforeResume = async execution => {
@@ -342,6 +350,26 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
           contextSnapshot: { issueId, taskId: issueId, wakeCommentId: comment.id, source: "issue.comment", wakeReason: "issue_commented" } });
         return t.drain();
       };
+      const post = async (person: string, body: string, reason: string) => {
+        const app = express();
+        app.use(express.json());
+        app.use((req, _res, next) => {
+          req.actor = { type: "board", source: "session", userId: person, companyIds: [companyId] };
+          next();
+        });
+        app.use("/api", issueRoutes(db, createStorageService(createLocalDiskStorageProvider(join(t.root, "http-storage")))));
+        app.use(errorHandler);
+        const response = await request(app).post(`/api/issues/${issueId}/comments`).send({ body, clientRequestId: randomUUID() });
+        expect(response.status, response.body.error).toBe(201);
+        await waitForCondition("comment route committed its deferred receipt", async () => {
+          const [receipt] = await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+            eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'commentId' = ${response.body.id}`));
+          if (!receipt) return false;
+          expect(receipt).toMatchObject({ reason, requestedByActorId: person });
+          return true;
+        });
+        return t.drain();
+      };
       const sent = await send(t.owner, "Check May too.");
       const [original] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting.id));
       if (mode === "resume") {
@@ -358,18 +386,20 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
         expect(held?.outcome).toBe("blocked");
         expect(held?.nextAction).toMatch(/responsible/i);
         let person = t.owner;
-        if (carrier !== "task message") {
+        if (carrier !== "task message" && carrier !== "HTTP owner") {
           person = randomUUID();
           await db.insert(authUsers).values({ id: person, name: "Next", email: `${person}@example.test`,
             createdAt: new Date(), updatedAt: new Date() });
           await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: person,
             membershipRole: "operator", status: "active" });
           await db.update(issues).set({ responsibleUserId: carrier === "task unowned" ? null : person }).where(eq(issues.id, issueId));
-          expect(await send(t.owner, "From the previous person.")).toHaveLength(2);
+          expect(await (http ? post(t.owner, "From the previous person.", "issue_reopened_via_comment") :
+            send(t.owner, "From the previous person."))).toHaveLength(2);
           expect(await t.opens()).toEqual(["thread/start:-"]);
           if (carrier === "task unowned") return;
         }
-        const released = await send(person, "Continue on a new thread.");
+        const released = http ? await post(person, "Continue on a new thread.",
+          carrier === "HTTP owner" ? "issue_reopened_via_comment" : "issue_commented") : await send(person, "Continue on a new thread.");
         expect(released[2]?.status).toBe("succeeded");
         expect(released[2]?.nativeSessionId).not.toBe(t.first.nativeSessionId);
         expect((await t.opens())[1]).toBe("thread/start:-");
@@ -731,6 +761,32 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     expect(runs.at(-1)!.status).toBe("succeeded");
     expect(owner!.failureDetail?.beforeFirstTurn).toBe(true);
   }, 60_000);
+  realProcessIt.each([false, true])("run Retry after a manual wake failed before selection: force fresh %s", async fresh => {
+    const t = await open(undefined, true);
+    const { agentId, heartbeat, issueId, owner } = t;
+    // Lose the preparation write before native selection. Neither the provider
+    // nor completion's task-session publisher has been entered at this point.
+    await t.db.execute(sql.raw(`create or replace function refuse_preparation() returns trigger language plpgsql as $$ begin
+      raise exception 'setup ledger unavailable'; end $$;
+      create trigger refuse_preparation before update of usage_json on heartbeat_runs for each row
+        when (new.status = 'running' and new.usage_json ? 'ledgerScope') execute function refuse_preparation()`));
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true,
+      requestedByActorType: "user", requestedByActorId: owner, payload: { issueId },
+      contextSnapshot: { triggeredBy: "board", actorId: owner, responsibleUserId: owner, forceFreshSession: fresh } });
+    const runs = await t.drain().finally(() => t.db.execute(sql`drop trigger refuse_preparation on heartbeat_runs`));
+    const failed = runs[1]!;
+    expect(failed).toMatchObject({ status: "failed", runtimeMode: "legacy", contextSnapshot: { forceFreshSession: fresh },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+    expect(runs).toHaveLength(2);
+    expect(await t.opens()).toEqual(["thread/start:-"]);
+    const [pointer] = await t.db.select().from(agentTaskSessions).where(eq(agentTaskSessions.taskKey, issueId));
+    expect(pointer?.sessionParamsJson?.sessionId).toBe(t.first.nativeSessionId);
+    const [, , retried] = await next(t, failed.id, "run Retry");
+    expect(retried?.status, retried?.error ?? "retry").toBe("succeeded");
+    expect.soft(retried?.nativeSessionId === t.first.nativeSessionId).toBe(!fresh);
+    expect(await t.opens()).toEqual(["thread/start:-", fresh ? "thread/start:-" : t.resume]);
+  }, 60_000);
+
   realProcessIt.each(["resume", "reset during setup"])("a failed Runner bootstrap before native selection: %s", async mode => {
     const t = await open("chat", true);
     t.edits.beforeDispatch = async () => {
