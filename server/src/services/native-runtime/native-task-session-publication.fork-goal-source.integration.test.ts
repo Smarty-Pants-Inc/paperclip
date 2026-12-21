@@ -139,9 +139,29 @@ describe("fresh native comment turn after a previous goal source", () => {
       })).resolves.toMatchObject({ id: runId });
     });
 
+  // A comment turn whose turn fails after its result was accepted is published as a failed result
+  // (native-task-session-publication.ts): its fresh session is offered to the next wake as a successful turn's is.
+  it.each(["blocked", "todo"] as const)("offers an accepted failed turn to the next wake: %s", async status => {
+    const { identity, session, offered, open, runner } = await seed(status);
+    const { runId, sessionId } = identity;
+    const terminal = { ...CONTROL_PLANE_CONFORMANCE_TERMINAL, turnTerminalState: "failed" as const, runTerminalState: "failed" as const };
+    const { port, append } = await open();
+    await append(1, "session.goal.snapshot", { goal: null });
+    await append(2, "turn.started", {});
+    await append(3, "turn.failed", { status: "failed" });
+    await port.completeRun({ result: CONTROL_PLANE_CONFORMANCE_RESULT, terminal, turnId: "turn" });
+    await port.checkpointSession({ backendKind: "mock", identity, sessionId, providerSessionId: "next-provider-session",
+      activeTurnId: null, pendingRuntimeRequests: [], goal: null, semanticResult: CONTROL_PLANE_CONFORMANCE_RESULT, terminal });
+    const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(run!.runnerProfileJson?.nativeTaskSessionPublication).toMatchObject({ outcome: "published" });
+    expect(await session()).toMatchObject({ goalSourceId: `${runner}:${runId}`, goalJson: null, lastRunId: runId,
+      sessionParamsJson: { sessionId } });
+    expect(await offered()).toBe("next-provider-session");
+  });
+
   it.each(["stale runner", "reassigned", "finished", "unlocked", "prior running", "saved goal", "goal update",
-    "awaiting provider", "capability change", "done"])(
-    "does not advance the source for %s", async kind => {
+    "awaiting provider", "capability change", "done"].flatMap(kind => (["turn.completed", "turn.failed"] as const).map(end => [kind, end] as const)))(
+    "does not advance the source for %s (%s)", async (kind, end) => {
       const { companyId, issueId, identity, priorRunId, project, session } = await seed(kind === "done" ? "done" : "blocked");
       const run = eq(heartbeatRuns.id, identity.runId);
       if (kind === "stale runner") await db.update(heartbeatRuns).set({ runnerInstanceId: randomUUID() }).where(run);
@@ -157,9 +177,9 @@ describe("fresh native comment turn after a previous goal source", () => {
         .where(eq(agentTaskSessions.taskKey, issueId));
       const before = await session();
       if (kind === "goal update") await project("session.goal.updated", 1, { goal: { objective: "New", status: "active" } });
-      else if (kind === "awaiting provider") await project("turn.completed", 2, { status: "completed", awaitingProviderTurn: true });
-      else if (kind === "capability change") await project("turn.completed", 2, { sessionGoals: { supported: true } });
-      else await project("turn.completed", 2, { status: "completed" });
+      else if (kind === "awaiting provider") await project(end, 2, { status: "completed", awaitingProviderTurn: true });
+      else if (kind === "capability change") await project(end, 2, { sessionGoals: { supported: true } });
+      else await project(end, 2, { status: end === "turn.failed" ? "failed" : "completed" });
       expect(await session()).toEqual(before);
     });
 });
