@@ -370,6 +370,7 @@ import {
 } from "./activity-log.js";
 import { buildIssueChanges } from "./issue-change-receipt.js";
 import { ensurePersonalPrivateProject } from "./projects.js";
+import { assertNewPrivateRootAllowed } from "./new-private-root.js";
 import { projectSafeChatPublication } from "./chat-publication-projection.js";
 import {
   listIssueReviewAttentionMap,
@@ -12788,6 +12789,7 @@ export function issueService(db: Db) {
           privacyRootIssueId = issueData.id;
         }
 
+        let inPrivateProject = false;
         if (issueData.projectId) {
           const selectedProject = await tx
             .select({ visibility: projects.visibility })
@@ -12796,6 +12798,7 @@ export function issueService(db: Db) {
             .then((rows) => rows[0] ?? null);
           if (!selectedProject) throw notFound("Project not found");
           if (selectedProject.visibility === "private") {
+            inPrivateProject = true;
             visibility = "private";
             if (!privacyRootIssueId) {
               issueData.id ??= randomUUID();
@@ -12822,6 +12825,11 @@ export function issueService(db: Db) {
           }
         }
 
+        // A private root is private by its own mark; inherited privacy and the welcome chat pass.
+        if (issueData.visibility === "private" && !inheritedPrivateSubtree && !inPrivateProject && !inPrivateChannel &&
+          !(issueData.originKind === "onboarding_chat" && issueData.conversationAgentId && issueData.conversationUserId)) {
+          assertNewPrivateRootAllowed("task");
+        }
         if (visibility === "private" && !issueData.projectId && !inheritedPrivateSubtree && !inPrivateChannel) {
           if (!responsibleUserId) {
             throw unprocessable("Private tasks require a responsible user");

@@ -34,6 +34,7 @@ import {
   type HeadlessActorContext,
 } from "./headless-common.js";
 import { assertCanConfigureManagedPool } from "./headless-managed-pool.js";
+import { assertNewPrivateRootAllowed } from "./new-private-root.js";
 
 const DEFAULT_TAG_LABEL_COLOR = "#64748b";
 
@@ -457,6 +458,9 @@ export async function ensureChannel(
 
   if (existingChannel && !opts.allowUpdateExisting) {
     return existingChannel;
+  }
+  if (input.visibility === "private" && !hasPrivateAncestor && existingChannel?.visibility !== "private") {
+    assertNewPrivateRootAllowed("channel");
   }
 
   let existing = existingChannel;

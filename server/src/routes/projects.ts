@@ -1,4 +1,5 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertNewPrivateRootAllowed } from "../services/new-private-root.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -464,6 +465,7 @@ export function projectRoutes(db: Db) {
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
     // Check before creation, principal grants, or idempotent receipt replay.
+    if (req.body.visibility === "private") assertNewPrivateRootAllowed("project");
     const privacyActor = req.body.visibility === "private"
       ? await privateRequestActor(db, req.actor, companyId, "project") : null;
     type CreateProjectPayload = Parameters<typeof svc.create>[1] & {
@@ -608,6 +610,7 @@ export function projectRoutes(db: Db) {
     if (!existing) return;
     if (!(await assertProjectReadAllowed(req, res, existing))) return;
     const body = { ...req.body };
+    if (body.visibility === "private" && existing.visibility !== "private") assertNewPrivateRootAllowed("project");
     if (body.visibility !== undefined) {
       // Publishing still requires the existing privacy-owner/admin authority.
       const privacyActor = body.visibility === "private"
