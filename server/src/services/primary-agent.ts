@@ -1,4 +1,4 @@
-import { and, eq, isNotNull, ne, type SQL } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, type SQL } from "drizzle-orm";
 import { agentMemberships, agents, authUsers, companyMemberships, userCompanyPreferences, type Db } from "@paperclipai/db";
 import type { PrimaryAgentPreference } from "@paperclipai/shared";
 import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
@@ -50,12 +50,15 @@ function primaryAgentRows(db: Db, companyId: string, ...conditions: Array<SQL | 
 /**
  * The list of who is whose primary agent, for people and for primary agents alike. It is the one place a person's
  * own choice to leave their primary agent off the list applies. Delivery to a person's primary agent never reads
- * this list (primaryAgentOf).
+ * this list (primaryAgentOf). `only` is the instance operator's mark (experimental.principalAgentIds): when set, only
+ * those agents are listed.
  */
-export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {}) {
+export function listPrimaryAgents(db: Db, companyId: string, exclude: { userId?: string | null; agentId?: string | null } = {},
+  only?: readonly string[] | null) {
   return primaryAgentRows(db, companyId,
     exclude.userId ? ne(userCompanyPreferences.userId, exclude.userId) : undefined,
-    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined)
+    exclude.agentId ? ne(agents.id, exclude.agentId) : undefined,
+    only ? inArray(agents.id, [...only]) : undefined)
     .orderBy(agents.name, userCompanyPreferences.userId);
 }
 
@@ -87,7 +90,7 @@ export async function clearPrimaryAgent(db: Db, companyId: string, agentId: stri
  * are left once the ownership check has passed). A person restored later has no binding, so no second owner appears. One activity
  * record per retirement names the actor and the person whose binding ended, and the new person as a detail; it carries no agent.
  */
-async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
+export async function retireOtherBindings(tx: Db, companyId: string, agentId: string, newUserId: string, actorType: "user" | "system", actorId: string) {
   const retired = await tx.update(userCompanyPreferences).set({ primaryAgentId: null, updatedAt: new Date() }).where(and(
     eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.primaryAgentId, agentId),
     ne(userCompanyPreferences.userId, newUserId))).returning();

@@ -6,7 +6,7 @@ import { deriveInitials } from "./Identity";
 import { IssueReferenceActivitySummary } from "./IssueReferenceActivitySummary";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
-import { formatActivityVerb } from "../lib/activity-format";
+import { formatActivityActedVia, formatActivityVerb } from "../lib/activity-format";
 import { deriveProjectUrlKey, type ActivityEvent, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { useState, type ReactNode } from "react";
@@ -55,14 +55,17 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
 
   const actor = event.actorType === "agent" ? agentMap.get(event.actorId) : null;
   const userProfile = event.actorType === "user" ? userProfileMap?.get(event.actorId) : null;
-  const actorName = actor?.name ?? (event.actorType === "system" ? "System" : userProfile?.label ?? (event.actorType === "user" ? "User" : event.actorId || "Unknown"));
+  const personName = actor?.name ?? (event.actorType === "system" ? "System" : userProfile?.label ?? (event.actorType === "user" ? "User" : event.actorId || "Unknown"));
+  // A person's change through one of their API keys or a connected assistant names it beside them.
+  const actedVia = event.actorType === "user" ? formatActivityActedVia(event.actedVia) : null;
+  const actorName = actedVia ? `${personName} ${actedVia}` : personName;
   const actorAvatarUrl = userProfile?.image ?? null;
   const avatar = event.actorType === "agent" ? (
-    <AgentAvatar agent={actor} name={actorName} size={24} className="@xl:self-center" />
+    <AgentAvatar agent={actor} name={personName} size={24} className="@xl:self-center" />
   ) : (
     <Avatar size="sm" aria-hidden="true" className="@xl:self-center">
       {actorAvatarUrl && <AvatarImage src={actorAvatarUrl} alt="" />}
-      <AvatarFallback>{deriveInitials(actorName)}</AvatarFallback>
+      <AvatarFallback>{deriveInitials(personName)}</AvatarFallback>
     </Avatar>
   );
 

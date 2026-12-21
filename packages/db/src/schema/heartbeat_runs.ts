@@ -28,6 +28,10 @@ export const workspaceRestoreFailureCodesSql = sql.join(
   sql`, `,
 );
 
+// Migration 0597 sets this table's autovacuum_analyze_scale_factor to 1.0 (a storage parameter, which the schema
+// cannot express): every event allocation updates a run row, and an automatic ANALYZE of this table costs seconds of
+// CPU because it evaluates each partial-index predicate and index expression on 30,000 sampled rows. See
+// docs/performance/heartbeat-runs-analyze-frequency.md.
 export const heartbeatRuns = pgTable(
   "heartbeat_runs",
   {
@@ -371,6 +375,13 @@ export const heartbeatRuns = pgTable(
     remoteWorkspacePreparedIdx: index("heartbeat_runs_remote_workspace_prepared_idx")
       .on(table.id)
       .where(sql`${table.runnerProfileJson}->'remoteWorkspace'->>'state' = 'prepared'`)
+      .concurrently(),
+    // The ownership reconciler lists held interrupted preparations by id on every pass. Without this the
+    // listing walks the run history in id order. With it, the listing reads only candidates: legacy runs still
+    // marked as preparing, held or already settled. Their number grows with interruptions, not with history.
+    heldInterruptedPreparationIdx: index("heartbeat_runs_held_interrupted_preparation_idx")
+      .on(table.id)
+      .where(sql`${table.status} in ('interrupted', 'failed') AND ${table.runtimeMode} = 'legacy' AND ${table.runtimeModeResolvedAt} IS NULL AND ${table.executionStage} = 'preparing'`)
       .concurrently(),
     wakeCommentIdsGinIdx: index("heartbeat_runs_wake_comment_ids_gin_idx")
       .using("gin", sql`(${table.contextSnapshot} -> 'wakeCommentIds')`)

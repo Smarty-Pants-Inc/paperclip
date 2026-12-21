@@ -1,3 +1,5 @@
+import { runOutsideActivityOrigin } from "./activity-origin.js";
+
 interface ScheduledTaskEntry {
   key: string;
   at: number;
@@ -105,7 +107,8 @@ export function createWorkScheduler() {
     if (timer !== null && armedAt === next) return;
     if (timer) clearTimeout(timer);
     armedAt = next;
-    timer = setTimeout(() => {
+    // The timer runs every queue's work, whoever armed it last: never under that caller's activity origin.
+    timer = runOutsideActivityOrigin(() => setTimeout(() => {
       timer = null;
       armedAt = null;
       const now = Date.now();
@@ -128,7 +131,7 @@ export function createWorkScheduler() {
         firing = false;
       }
       arm();
-    }, Math.min(2_147_483_647, Math.max(0, next - Date.now())));
+    }, Math.min(2_147_483_647, Math.max(0, next - Date.now()))));
     timer.unref?.();
   }
 

@@ -63,7 +63,8 @@ import {
   notFound,
   unauthorized,
   badRequest,
-  tooManyRequests
+  tooManyRequests,
+  unprocessable
 } from "../errors.js";
 import {
   actionMatchesScopePattern,
@@ -93,6 +94,7 @@ import {
 } from "../services/invite-rate-limit.js";
 import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
+import { boardApiKeyBelongsToCompany } from "../services/board-auth.js";
 import { collectReachableInterfaceHosts } from "../runtime-api.js";
 import {
   accessService,
@@ -109,6 +111,17 @@ import {
 } from "../services/company-member-roles.js";
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
 import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
+import { APPROVALS_DECIDE_DROPPED_WARNING, stripApprovalsDecideFromDefaults } from "../services/approvals-decide-grant.js";
+// Fork: invitation defaults never carry the personal approvals:decide grant either.
+import {
+  assertInviteMayNamePrimaryAgent,
+  bindInvitedPrimaryAgent,
+  invitePrimaryAgent,
+  invitePrimaryAgentDisclosure,
+  invitePrimaryAgentMessage,
+  withoutPrimaryAgentNaming,
+} from "../services/invite-primary-agent.js";
+import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
 import {
   collapseDuplicatePendingHumanJoinRequests,
   findReusableHumanJoinRequest,
@@ -1497,7 +1510,8 @@ async function loadCompanyInviteRecords(
 
   return {
     invites: visibleRows.map((invite) => ({
-      ...invite,
+      // Fork: which agent an invite names for its person, and who named it, are not given to the people who list invites.
+      ...withoutPrimaryAgentNaming(invite),
       companyName,
       humanRole: extractInviteHumanRole(invite),
       inviteMessage: extractInviteMessage(invite),
@@ -2188,6 +2202,8 @@ async function resolveAcceptedInviteJoinRequest(
 
   const directJoinRequest = await db
     .select({
+      id: joinRequests.id,
+      inviteId: joinRequests.inviteId,
       requestType: joinRequests.requestType,
       status: joinRequests.status,
       requestingUserId: joinRequests.requestingUserId,
@@ -2210,6 +2226,7 @@ async function resolveAcceptedInviteJoinRequest(
     await db
       .select({
         id: joinRequests.id,
+        inviteId: joinRequests.inviteId,
         requestType: joinRequests.requestType,
         status: joinRequests.status,
         requestingUserId: joinRequests.requestingUserId,
@@ -3105,14 +3122,16 @@ export function accessRoutes(
           action: "board_api_key.created",
           entityType: "user",
           entityId: req.actor.userId,
-          details: {
-            boardApiKeyId: key.id,
-            name: key.name,
-            companyId: key.companyId ?? null,
-            lockedProfile: key.lockedProfile ?? null,
-            requestedCompanyId: targetCompanyId,
-            expiresAt: key.expiresAt?.toISOString() ?? null,
-          },
+          details: boardApiKeyBelongsToCompany(key, companyId)
+            ? {
+                boardApiKeyId: key.id,
+                name: key.name,
+                companyId: key.companyId ?? null,
+                lockedProfile: key.lockedProfile ?? null,
+                requestedCompanyId: targetCompanyId,
+                expiresAt: key.expiresAt?.toISOString() ?? null,
+              }
+            : { boardApiKeyId: key.id, expiresAt: key.expiresAt?.toISOString() ?? null },
         });
       }
 
@@ -3212,6 +3231,8 @@ export function accessRoutes(
     humanRole?: "owner" | "admin" | "operator" | "viewer" | null;
     defaultsPayload?: Record<string, unknown> | null;
     agentMessage?: string | null;
+    /** Checked by the caller (an instance admin, a human invite); the agent is checked here, in the insert's transaction. */
+    primaryAgentId?: string | null;
   }) {
     const normalizedAgentMessage =
       typeof input.agentMessage === "string"
@@ -3245,17 +3266,36 @@ export function accessRoutes(
         details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "create" },
       });
     }
+    // Fork: a personal approvals:decide grant never rides in invitation defaults.
+    const personalStripped = stripApprovalsDecideFromDefaults(stripped.defaults);
+    if (personalStripped.dropped) {
+      await logActivity(db, {
+        companyId: input.companyId,
+        actorType: input.req.actor.type === "agent" ? "agent" : "user",
+        actorId: input.req.actor.type === "agent" ? input.req.actor.agentId ?? "unknown-agent" : input.req.actor.userId ?? "board",
+        action: "invite.approvals_decide_grant_dropped",
+        entityType: "company",
+        entityId: input.companyId,
+        details: { reason: "invitation_defaults_never_carry_approvals_decide", stage: "create" },
+      });
+    }
+    const primaryAgentId = input.primaryAgentId ?? null;
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
       defaultsPayload: mergeInviteDefaults(
-        stripped.defaults,
+        personalStripped.defaults,
         normalizedAgentMessage,
         effectiveHumanRole,
       ),
       expiresAt: companyInviteExpiresAt(),
-      invitedByUserId: input.req.actor.userId ?? null
+      invitedByUserId: input.req.actor.userId ?? null,
+      // The only writer of these two columns: the caller is an instance admin (or the local board).
+      primaryAgentId,
+      primaryAgentNamedByUserId: primaryAgentId
+        ? input.req.actor.userId ?? (isLocalImplicit(input.req) ? "local-board" : null)
+        : null,
     };
 
     let token: string | null = null;
@@ -3263,7 +3303,7 @@ export function accessRoutes(
     for (let attempt = 0; attempt < INVITE_TOKEN_MAX_RETRIES; attempt += 1) {
       const candidateToken = createInviteToken();
       try {
-        const row = await db
+        const insertInvite = (executor: Db) => executor
           .insert(invites)
           .values({
             ...insertValues,
@@ -3271,6 +3311,13 @@ export function accessRoutes(
           })
           .returning()
           .then((rows) => rows[0]);
+        // With a named agent, the agent's checks and the insert are one transaction under the agent's row lock.
+        const row = primaryAgentId
+          ? await db.transaction(async (tx) => {
+              await assertInviteMayNamePrimaryAgent(tx as unknown as Db, input.companyId, primaryAgentId);
+              return insertInvite(tx as unknown as Db);
+            })
+          : await insertInvite(db);
         token = candidateToken;
         created = row;
         break;
@@ -3288,7 +3335,10 @@ export function accessRoutes(
       token,
       created,
       normalizedAgentMessage,
-      warnings: stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : [],
+      warnings: [
+        ...(stripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+        ...(personalStripped.dropped ? [APPROVALS_DECIDE_DROPPED_WARNING] : []),
+      ],
     };
   }
 
@@ -3492,6 +3542,17 @@ export function accessRoutes(
       const companyId = req.params.companyId as string;
       await assertCompanyPermission(req, companyId, "users:invite");
       assertSupportSessionMayMintCredentials(req.actor);
+      const primaryAgentId = (req.body.primaryAgentId as string | null | undefined) ?? null;
+      if (primaryAgentId) {
+        // Naming the agent sets another person's primary agent when they accept: only an instance admin may.
+        const refusal = await authorizationService(db).decidePrimaryAgentAssignment({ actor: req.actor });
+        if (refusal) throw forbidden(refusal.explanation, authorizationDeniedDetails(refusal));
+        if (req.body.allowedJoinTypes !== "human") {
+          throw unprocessable("An invite that names a primary agent must be for a person only (allowedJoinTypes: human).", {
+            code: "primary_agent_needs_human_invite",
+          });
+        }
+      }
       const { token, created, normalizedAgentMessage, warnings } =
         await createCompanyInviteForCompany({
           req,
@@ -3499,7 +3560,8 @@ export function accessRoutes(
           allowedJoinTypes: req.body.allowedJoinTypes,
           humanRole: req.body.humanRole ?? null,
           defaultsPayload: req.body.defaultsPayload ?? null,
-          agentMessage: req.body.agentMessage ?? null
+          agentMessage: req.body.agentMessage ?? null,
+          primaryAgentId,
         });
 
       await logActivity(db, {
@@ -3517,7 +3579,9 @@ export function accessRoutes(
           allowedJoinTypes: created.allowedJoinTypes,
           expiresAt: created.expiresAt.toISOString(),
           humanRole: extractInviteHumanRole(created),
-          hasAgentMessage: Boolean(normalizedAgentMessage)
+          hasAgentMessage: Boolean(normalizedAgentMessage),
+          // Company-visible, like the primary agent records: that it names one, never which.
+          ...(primaryAgentId ? { namesPrimaryAgent: true } : {})
         }
       });
 
@@ -3628,6 +3692,18 @@ export function accessRoutes(
       invitedByUserName: inviterName,
       joinRequestStatus: inviteJoinRequest?.status ?? null,
       joinRequestType: inviteJoinRequest?.requestType ?? null,
+      // Told before acceptance: the agent that accepting makes this person's primary agent. Once the invite is used,
+      // only to the person whose join request is this invite's own, as the accept route's replay allows. A rejoin that
+      // reused an older join request leaves the invite none of its own, and then no one is told.
+      primaryAgent: !invite.acceptedAt || (inviteJoinRequest?.inviteId === invite.id && inviteJoinRequest.requestType === "human" && findReusableHumanJoinRequest(
+        [inviteJoinRequest],
+        {
+          requestingUserId: isLocalImplicit(req) ? "local-board" : req.actor.userId ?? null,
+          requestEmailSnapshot: await resolveActorEmail(db, req),
+        },
+      ))
+        ? await invitePrimaryAgentDisclosure(db, invite)
+        : null,
     });
   });
 
@@ -3952,6 +4028,19 @@ export function accessRoutes(
       ) {
         throw notFound("Invite not found");
       }
+      // An invite that names the person's primary agent is accepted only with that agent confirmed, so the person was
+      // told before anything is written. A missing or different confirmation changes nothing. Checked after the replay
+      // check above, so a consumed invite tells its agent only to the person who accepted it.
+      if (requestType === "human" && invitePrimaryAgent(invite)) {
+        const confirmed = (req.body.confirmPrimaryAgentId as string | null | undefined) ?? null;
+        if (confirmed?.toLowerCase() !== invite.primaryAgentId?.toLowerCase()) {
+          const primaryAgent = await invitePrimaryAgentDisclosure(db, invite);
+          throw conflict(
+            `Accepting this invite makes ${primaryAgent?.name ?? "the named agent"} your primary agent. Confirm it to accept.`,
+            { code: "primary_agent_confirmation_required", primaryAgent },
+          );
+        }
+      }
       const replayJoinRequestId = inviteAlreadyAccepted
         ? existingJoinRequestForInvite?.id ?? null
         : null;
@@ -4265,6 +4354,9 @@ export function accessRoutes(
         }
       });
 
+      let primaryAgent:
+        | { bound: boolean; agentId: string | null; code: string | null; message: string | null }
+        | null = null;
       if (requestType === "human") {
         created = await approveHumanJoinRequestFromInvite({
           req,
@@ -4272,9 +4364,27 @@ export function accessRoutes(
           joinRequest: created,
           companyId,
         });
+        // The invite names the person's primary agent: bound now, with no one else's step, unless they have one.
+        const named = invitePrimaryAgent(invite);
+        if (named && created.requestingUserId) {
+          const outcome = await bindInvitedPrimaryAgent(db, {
+            companyId,
+            userId: created.requestingUserId,
+            inviteId: invite.id,
+            agentId: named.agentId,
+            namedByUserId: named.namedByUserId,
+          });
+          primaryAgent = {
+            ...outcome,
+            message: outcome.code ? invitePrimaryAgentMessage(outcome.code) : null,
+          };
+        }
       }
 
-      const response = toJoinRequestResponse(created);
+      const response = {
+        ...toJoinRequestResponse(created),
+        ...(primaryAgent ? { primaryAgent } : {}),
+      };
       if (claimSecret) {
         const companyBranding = await getInviteCompanyBranding(invite.companyId);
         const onboardingManifest = buildInviteOnboardingManifest(
@@ -4319,7 +4429,7 @@ export function accessRoutes(
       await assertCompanyPermission(req, invite.companyId, "users:invite");
     }
     if (invite.acceptedAt) throw conflict("Invite already consumed");
-    if (invite.revokedAt) return res.json(invite);
+    if (invite.revokedAt) return res.json(withoutPrimaryAgentNaming(invite));
 
     const revoked = await db
       .update(invites)
@@ -4342,7 +4452,7 @@ export function accessRoutes(
       });
     }
 
-    res.json(revoked);
+    res.json(revoked ? withoutPrimaryAgentNaming(revoked) : revoked);
   });
 
   router.get("/companies/:companyId/invites", async (req, res) => {
@@ -4402,6 +4512,8 @@ export function accessRoutes(
       // invite never confers inbox:read: dropped, logged, and said in the answer.
       assertNoDuplicateInviteGrantKeys(invite.defaultsPayload as Record<string, unknown> | null);
       const inviteStripped = stripInboxReadFromDefaults(invite.defaultsPayload as Record<string, unknown> | null);
+      // Fork: a stored invite defaults payload never confers the personal approvals:decide grant.
+      const invitePersonalStripped = stripApprovalsDecideFromDefaults(inviteStripped.defaults);
       if (existing.requestType === "human") {
         if (!existing.requestingUserId)
           throw conflict("Join request missing user identity");
@@ -4416,7 +4528,7 @@ export function accessRoutes(
           "active"
         );
         const grants = humanJoinGrantsFromDefaults(
-          invite.defaultsPayload as Record<string, unknown> | null,
+          invitePersonalStripped.defaults,
           membershipRole
         );
         await access.setPrincipalGrants(
@@ -4490,7 +4602,7 @@ export function accessRoutes(
           "member",
           "active"
         );
-        const grants = agentJoinGrantsFromDefaults(inviteStripped.defaults, hiredAgentId);
+        const grants = agentJoinGrantsFromDefaults(invitePersonalStripped.defaults, hiredAgentId);
         await access.setPrincipalGrants(
           companyId,
           "agent",
@@ -4507,6 +4619,17 @@ export function accessRoutes(
             entityType: "agent",
             entityId: hiredAgentId,
             details: { reason: "invitation_defaults_never_carry_inbox_read", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
+          });
+        }
+        if (invitePersonalStripped.dropped) {
+          await logActivity(db, {
+            companyId,
+            actorType: req.actor.type === "agent" ? "agent" : "user",
+            actorId: req.actor.type === "agent" ? req.actor.agentId ?? "unknown-agent" : req.actor.userId ?? "board",
+            action: "invite.approvals_decide_grant_dropped",
+            entityType: "agent",
+            entityId: hiredAgentId,
+            details: { reason: "invitation_defaults_never_carry_approvals_decide", stage: "approve", inviteId: invite.id, joinRequestId: requestId },
           });
         }
       }
@@ -4545,9 +4668,13 @@ export function accessRoutes(
         }).catch(() => {});
       }
 
+      const joinWarnings = [
+        ...(inviteStripped.dropped ? [INBOX_READ_DROPPED_WARNING] : []),
+        ...(invitePersonalStripped.dropped ? [APPROVALS_DECIDE_DROPPED_WARNING] : []),
+      ];
       res.json({
         ...toJoinRequestResponse(approved),
-        ...(inviteStripped.dropped ? { warnings: [INBOX_READ_DROPPED_WARNING] } : {})
+        ...(joinWarnings.length > 0 ? { warnings: joinWarnings } : {})
       });
     }
   );
