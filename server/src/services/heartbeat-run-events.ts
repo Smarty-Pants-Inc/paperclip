@@ -45,12 +45,6 @@ export interface AppendHeartbeatRunEventInput {
     canonicalPayload: Record<string, unknown>;
   };
   /**
-   * The runtime admits a runner turn before dispatch. Its canonical PRP
-   * `turn.accepted` event adopts that admission row, keeping its sequence and
-   * admission time, instead of creating a later second admission.
-   */
-  adoptTurnDispatchAdmission?: true;
-  /**
    * Run columns to change in the same UPDATE that reserves the sequence. A
    * second UPDATE of a run row this transaction already changed makes
    * PostgreSQL re-check every foreign key on heartbeat_runs (KEY SHARE on the
@@ -114,6 +108,12 @@ export interface AppendHeartbeatRunEventResult {
 }
 
 export const NATIVE_TURN_DISPATCH_ADMISSION_KEY = "paperclipTurnDispatchAdmission";
+/**
+ * The pre-dispatch admission marker is its own event, never `turn.accepted`:
+ * canonical provider events stay append-only, and first-turn queued input is
+ * delivered only once the provider's own acceptance event is persisted.
+ */
+export const NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE = "turn.dispatch.admitted";
 
 /** Persist a turn's admission before its prompt is released to the provider. */
 export async function insertNativeTurnDispatchAdmission(
@@ -126,7 +126,7 @@ export async function insertNativeTurnDispatchAdmission(
     companyId: input.companyId,
     runId: input.runId,
     agentId: input.agentId,
-    eventType: "turn.accepted",
+    eventType: NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE,
     stream: "system",
     level: "info",
     payload: {
@@ -151,7 +151,7 @@ export async function abandonNativeTurnDispatchAdmission(
     eq(heartbeatRunEvents.companyId, input.companyId),
     eq(heartbeatRunEvents.runId, input.runId),
     eq(heartbeatRunEvents.agentId, input.agentId),
-    eq(heartbeatRunEvents.eventType, "turn.accepted"),
+    eq(heartbeatRunEvents.eventType, NATIVE_TURN_DISPATCH_ADMISSION_EVENT_TYPE),
     sql`${heartbeatRunEvents.sourceEventId} is null`,
     sql`${heartbeatRunEvents.payload} -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} ->> 'admissionId' = ${input.admissionId}`,
   ));
@@ -277,7 +277,7 @@ async function appendRunEvent(
     return { row: decodeRunEventRow(appended), disposition: "committed", highestContiguousSourceSeq: 0 };
   }
   const progressOnly = wakes.progress && !wakes.recovery && !wakes.reassessment && !wakes.response && !wakes.retention;
-  if (input.nativeSource && !input.runUpdate && !input.retryExhaustion && !input.adoptTurnDispatchAdmission
+  if (input.nativeSource && !input.runUpdate && !input.retryExhaustion
     && (progressOnly || !Object.values(wakes).some(Boolean)) && !is(db, PgTransaction)) {
     input.assertWritable?.();
     const receipts = await appendNewNativeSourceEvents(db, [input as NativeSourceEventInput], progressOnly);
@@ -640,62 +640,6 @@ async function appendNativeSourceEvent(
   // finds where the source's stored run of consecutive events ends, starting
   // from the cursor (from 0 without one), and a new event moves the cursor there.
   const storedCursor = run.source_cursor === null || run.source_cursor === undefined ? null : Number(run.source_cursor);
-  if (input.adoptTurnDispatchAdmission && !Object.values(wakes).some(Boolean)) {
-    const [existingAdmissionEvent] = await tx.execute<Record<string, unknown>>(
-      sql`select 1 as found from ${heartbeatRunEvents} where ${replayed} limit 1`,
-    );
-    if (!existingAdmissionEvent) {
-      const [marker] = await tx.execute<Record<string, unknown>>(sql`
-        select * from ${heartbeatRunEvents}
-        where run_id = ${input.runId} and event_type = 'turn.accepted'
-          and source_event_id is null
-          and payload -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} is not null
-        order by id desc limit 1 for update
-      `);
-      if (marker) {
-        const [updated] = await tx.execute<Record<string, unknown>>(sql`
-          update ${heartbeatRunEvents}
-          set stream = ${input.stream ?? null}::text,
-              level = ${input.level ?? null}::text,
-              color = ${input.color ?? null}::text,
-              message = ${input.message ?? null}::text,
-              payload = ${sql.param(input.payload ?? null, heartbeatRunEvents.payload)}::jsonb,
-              source_instance_id = ${source.sourceInstanceId}::text,
-              source_event_id = ${source.sourceEventId}::text,
-              source_seq = ${source.sourceSeq}::bigint,
-              source_payload_sha256 = ${sourceHash}::text,
-              protocol_schema_version = ${source.protocolSchemaVersion}::integer
-          where id = ${Number(marker.id)} and run_id = ${input.runId}
-          returning *
-        `);
-        if (!updated) throw new Error("heartbeat_run_event_not_persisted");
-        const lowerBound = storedCursor ?? 0;
-        const [contiguous] = await tx.execute<{ contiguous_end: string | number | null }>(sql`
-          select ${storedThrough(input.runId, source.sourceInstanceId, lowerBound + 1)} as contiguous_end
-        `);
-        const contiguousEnd = Number(contiguous?.contiguous_end ?? 0);
-        await tx.execute(sql`
-          update heartbeat_runs
-          set updated_at = ${runActivityTouch(new Date())},
-              native_source_cursors = case when ${contiguousEnd} >= 1
-                then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
-                  array[${source.sourceInstanceId}::text], to_jsonb(${contiguousEnd}::bigint))
-                else native_source_cursors end
-          where id = ${input.runId}
-        `);
-        await tx.execute(sql`
-          delete from ${heartbeatRunEvents}
-          where run_id = ${input.runId} and id <> ${Number(marker.id)} and event_type = 'turn.accepted'
-            and source_event_id is null and payload -> ${NATIVE_TURN_DISPATCH_ADMISSION_KEY} is not null
-        `);
-        return {
-          row: decodeRunEventRow(updated),
-          disposition: "committed" as const,
-          highestContiguousSourceSeq: contiguousEnd,
-        };
-      }
-    }
-  }
   if (wakes.recovery) await notifyLiveRunRecovery(tx, input);
 
   const native = run.runtime_mode === "native";

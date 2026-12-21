@@ -313,8 +313,9 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
   }
 
   /**
-   * Persist turn admission before the Runner may release the prompt. The
-   * canonical `turn.accepted` event adopts this row, preserving its time.
+   * Persist turn admission before the Runner may release the prompt. This is
+   * its own marker event; the provider's canonical `turn.accepted` is appended
+   * later at a new sequence.
    */
   async admitTurnDispatch(turnId = ""): Promise<{ abandon(): Promise<void> }> {
     this.#assertActive();
@@ -656,7 +657,6 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
         canonicalPayload: event as unknown as Record<string, unknown>,
       },
       assertWritable: () => this.#assertActive(options),
-      ...(event.eventType === "turn.accepted" && event.sourceKind === "runner" ? { adoptTurnDispatchAdmission: true as const } : {}),
       // Across processes a remote run's events commit only while its coordinator still names this owner.
       ...(this.#nativeRecovery && crossProcessWorkEnabled() ? { owner: this.#nativeRecovery.owner } : {}),
     };
