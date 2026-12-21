@@ -15,6 +15,7 @@ import { buildNativeCompletionContract } from "../services/native-runtime/comple
 import { assertNativeRetainedSandboxBinding } from "../services/native-runtime/native-controller-recovery.js";
 import { buildNativeExecutionInput } from "../services/native-runtime/native-execution-input.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
 import { restoreRemoteSuspendedRunnerCheckpoint } from "../services/native-runtime/native-session-executor.js";
@@ -106,18 +107,24 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const { db, runId, issueId, companyId, runtime, first } = f;
     // Make the source unavailable during finalization, then restore access to it.
     const direct = phase === "monitor after direct save";
-    const save = () => saveRemoteWorkspace({ db, workspace: first.workspace, lease: first.lease, target: first.target,
-      runId, assertOwned: async () => {} });
+    const save = async (retainedRepairActionId?: string) => {
+      const attempt = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId,
+        liveHeartbeat: !retainedRepairActionId, retainedRepairActionId }, ownership =>
+        saveRemoteWorkspace({ db, workspace: first.workspace, lease: first.lease, target: first.target,
+          runId, assertOwned: ownership.assertHeld }).catch((error: unknown) => error));
+      if (!attempt.acquired) throw new Error(attempt.reason);
+      return attempt.value;
+    };
     const offline = first.remoteRoot + ".offline";
     await rename(first.remoteRoot, offline);
     for (let pass = 1; pass <= (direct ? 1 : 3); pass++) {
-      const error = await save().catch(reason => reason);
+      const error = await save();
       expect(error).toBeInstanceOf(Error);
       await recordNativeFinalizationFailure({ db, runId, error, failureScope: "workspace", projectRunStatus: true });
     }
     if (phase !== "without files") await rename(offline, first.remoteRoot);
     if (direct) {
-      await save();
+      expect(await save()).toMatchObject({ snapshotId: expect.any(String) });
       await finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
       await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
       const [monitor] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
@@ -133,7 +140,7 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     const repair = { db, companyId, issueId, runId, actionId: action.id, environmentRuntime: runtime };
     await adoptSystemRecovery(db, repair);
     // A committed snapshot alone does not complete the adopted repair.
-    if (phase === "receipt pending") await save();
+    if (phase === "receipt pending") expect(await save(action.id)).toMatchObject({ snapshotId: expect.any(String) });
     else if (phase !== "pending") await recoverRetainedWorkspace(repair);
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
