@@ -220,6 +220,27 @@ export function createSandboxRunLogTailFactory(
       }
     }
 
+    async function drainFinishedLog(): Promise<void> {
+      // A finished run can leave several chunks unread while the poll loop is
+      // backed off. Drain through the same capped tick until the files end.
+      while (await tick()) {
+        // tick() emits at most maxChunkBytes per stream.
+      }
+    }
+
+    async function emitFinalSuffix(state: TailStreamState, finalBytes: Buffer): Promise<void> {
+      let offset = state.offset;
+      while (offset < finalBytes.length) {
+        const nextOffset = Math.min(offset + maxChunkBytes, finalBytes.length);
+        const text = state.decoder.write(finalBytes.subarray(offset, nextOffset));
+        offset = nextOffset;
+        state.offset = offset;
+        if (text.length > 0 && sink) {
+          await sink(state.stream, text);
+        }
+      }
+    }
+
     return {
       wrapCommand(command, args) {
         const quotedInvocation = [command, ...args].map(shellQuote).join(" ");
@@ -252,17 +273,19 @@ export function createSandboxRunLogTailFactory(
       async finish(finalBatch) {
         await stopLoop();
         if (!sink) return;
+        if (!degraded) {
+          try {
+            await drainFinishedLog();
+          } catch {
+            degraded = true;
+          }
+        }
         for (const state of streams) {
           const finalBytes = Buffer.from(
             state.stream === "stdout" ? finalBatch.stdout : finalBatch.stderr,
             "utf8",
           );
-          if (finalBytes.length > state.offset) {
-            const text = state.decoder.write(finalBytes.subarray(state.offset));
-            if (text.length > 0) {
-              await sink(state.stream, text);
-            }
-          }
+          await emitFinalSuffix(state, finalBytes);
           const rest = state.decoder.end();
           if (rest.length > 0) {
             await sink(state.stream, rest);
