@@ -103,7 +103,7 @@ async function writePiPack(root: string, options: { runtimeSource?: string; reso
   };
   await writeFile(join(root, "provider-pack.json"), JSON.stringify(manifest));
   await verifyRemoteProviderPackManifest(root);
-  return manifest;
+  return manifest as never;
 }
 
 async function preparePiPack(input: {

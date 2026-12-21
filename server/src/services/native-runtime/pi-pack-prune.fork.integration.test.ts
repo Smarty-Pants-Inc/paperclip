@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { cp, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,10 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import {
+  buildSshEnvLabFixtureConfig, createSshCommandManagedRuntimeRunner, getSshEnvLabSupport,
+  startSshEnvLabFixture, stopSshEnvLabFixture,
+} from "@paperclipai/adapter-utils/ssh";
 import { PROVIDER_PACK_COMPATIBILITY } from "@paperclipai/paperclip-runner";
 import { createNativeRunTrace, NATIVE_RUN_SPAN_EVENT_TYPE } from "./native-run-trace.js";
 import {
@@ -22,6 +26,7 @@ const sha = (value: string | Buffer) => `sha256:${createHash("sha256").update(va
 const installedPack = process.env.PAPERCLIP_PI_PACK_ROOT?.trim();
 const installedRuntime = installedPack ? join(installedPack, "pi-runtime") : "";
 const runtimeAvailable = Boolean(installedRuntime && existsSync(installedRuntime));
+const sshLab = await getSshEnvLabSupport();
 
 function localSandboxRunner(home: string): CommandManagedRuntimeRunner {
   return {
@@ -97,9 +102,9 @@ async function writePiPack(root: string, options: { runtimeSource: string; resou
     digest: sha(canonicalProviderPackJson(payload)),
     payload,
   };
-  await writeFile(join(root, "provider-pack.json"), JSON.stringify(manifest));
+  await writeFile(join(root, "provider-pack.json"), JSON.stringify({ ...manifest, schema: "paperclip-runner/remote-provider-pack/v1" }));
   await verifyRemoteProviderPackManifest(root);
-  return manifest;
+  return manifest as never;
 }
 
 type PiManifest = Awaited<ReturnType<typeof verifyRemoteProviderPackManifest>>;
@@ -165,7 +170,7 @@ it.skipIf(!runtimeAvailable)("after the next digest is verified and in use, an o
     const second = await preparePiPack({ leaseDir: join(root, "lease-b"), sourceRoot: sourceB, manifest: manifestB,
       liveLeaseProviderPackDigests: async () => [], trace });
     rootB = second.root;
-    await trace.finish();
+    await trace.finish("ok");
 
     expect(rootB).toBe(stagedPiProviderPackRootForManifest(manifestB));
     expect(rootA).toBe(stagedPiProviderPackRootForManifest(manifestA));
@@ -258,6 +263,56 @@ it.skipIf(!runtimeAvailable)("control: non-hex and symlinked entries under the p
     if (rootB) await removeDigestDir(rootB);
     await rm(nonHex, { recursive: true, force: true });
     await rm(linkPath, { force: true });
+    await rm(root, { recursive: true, force: true });
+  }
+}, 180_000);
+
+it.skipIf(!runtimeAvailable || !sshLab.supported)("an SSH target never prunes staged packs because its live lease identity is an ssh:// URL", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-pack-prune-ssh-"));
+  let rootA: string | null = null, rootB: string | null = null, sshd: Awaited<ReturnType<typeof startSshEnvLabFixture>> | null = null;
+  try {
+    sshd = await startSshEnvLabFixture({ statePath: join(root, "lab", "state.json") });
+    const config = await buildSshEnvLabFixtureConfig(sshd);
+    const remoteCwd = sshd.workspaceDir;
+    const runner = createSshCommandManagedRuntimeRunner({ spec: { ...config, remoteCwd }, fileSync: true });
+    const target = {
+      kind: "remote", transport: "ssh", environmentId: randomUUID(), leaseId: randomUUID(),
+      remoteCwd, spec: { ...config, remoteCwd, useHostAuth: false },
+    } as never;
+    // Environment leases on SSH store ssh://user@host:port/path as providerLeaseId,
+    // while the execution target carries the lease UUID. A lookup by the UUID
+    // cannot see the running lease, so the box must not prune at all.
+    rootA = stagedPiProviderPackRootForManifest(manifestA);
+    rootB = stagedPiProviderPackRootForManifest(manifestB);
+    await rm(rootA, { recursive: true, force: true });
+    await rm(rootB, { recursive: true, force: true });
+    await cp(sourceA, rootA, { recursive: true });
+    await cp(sourceB, rootB, { recursive: true });
+    const first = await prepareRemoteProviderPackOnTarget({
+      target, runner, configuredProviderPackRoot: sourceA, manifest: manifestA,
+      provider: { kind: "pi_rpc" }, liveLeaseProviderPackDigests: [],
+    } as never);
+    expect(first.root).toBe(rootA);
+    expect((await stat(rootA)).isDirectory()).toBe(true);
+    const spans: Record<string, unknown>[] = [];
+    const trace = createNativeRunTrace({ runId: "pi-pack-prune-ssh-run", startedAtMs: Date.now(),
+      onEvent: async event => {
+        if (event.eventType === NATIVE_RUN_SPAN_EVENT_TYPE) spans.push(event.payload as Record<string, unknown>);
+      } });
+    const second = await prepareRemoteProviderPackOnTarget({
+      target, runner, configuredProviderPackRoot: sourceB, manifest: manifestB,
+      provider: { kind: "pi_rpc" }, liveLeaseProviderPackDigests: [], trace,
+    } as never);
+    expect(second.root).toBe(rootB);
+    await trace.finish("ok");
+    expect(existsSync(rootA), "a running holder's staged pack must survive another lease on SSH").toBe(true);
+    expect(existsSync(rootB)).toBe(true);
+    const prune = spans.find(span => span.span === "provider_pack.prune");
+    expect(prune).toMatchObject({ removedDigests: 0, pruneSkipped: "ssh" });
+  } finally {
+    if (sshd) await stopSshEnvLabFixture(sshd);
+    if (rootA) await removeDigestDir(rootA);
+    if (rootB) await removeDigestDir(rootB);
     await rm(root, { recursive: true, force: true });
   }
 }, 180_000);
