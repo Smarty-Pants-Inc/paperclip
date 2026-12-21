@@ -1,5 +1,5 @@
 // test-budget:allow-standalone-db: two assembled servers, each with its own embedded database and its own 127.0.0.1 listener, talking real HTTP
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { createServer, type Server as HttpServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -596,4 +596,104 @@ type Answer = { status: number; body: any };
     // Later passes carry on with the rest.
     await vi.waitFor(async () => expect(await confirmed()).toBe(count), { timeout: 30_000, interval: 250 });
   }, 240_000);
+  /**
+   * A made-up other server that this test signs for itself, as a dishonest peer could: it publishes its own link key
+   * set and answers every exchange call with 200, and it sends signed statements of its own to a server here.
+   */
+  async function fakePeer() {
+    const { privateKey, publicKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+    const kid = `made-up-${randomUUID()}`;
+    const companyId = randomUUID();
+    const http = createServer((req, res) => {
+      if (req.method === "GET" && req.url === `/oidc/companies/${companyId}/primary-agent-links/jwks.json`) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ keys: [{ kty: "EC", crv: "P-256", x: jwk.x, y: jwk.y, kid, alg: "ES256", use: "sig" }] }));
+        return;
+      }
+      req.resume();
+      req.on("end", () => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, state: "open", generation: 0 }));
+      });
+    });
+    await new Promise<void>((resolve) => http.listen(0, "127.0.0.1", resolve));
+    const address = http.address();
+    if (!address || typeof address === "string") throw new Error("No HTTP test address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    async function send(target: Started, toCompany: string, toUser: string, fromUser: string, envelope: Record<string, unknown>) {
+      const body = JSON.stringify(envelope);
+      const now = Math.floor(Date.now() / 1000);
+      const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid });
+      const claims = part({
+        iss: `${base}/oidc/companies/${companyId}/primary-agent-links`, sub: `primary-agent-link-user:${fromUser}`,
+        aud: `${target.base}${EXCHANGE}`, to_company: toCompany, to_user: toUser, kind: envelope.kind,
+        body_sha256: createHash("sha256").update(body).digest("hex"), iat: now, nbf: now, exp: now + 60, jti: randomUUID(),
+      });
+      const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+      const res = await fetch(`${target.base}${EXCHANGE}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "Paperclip-Primary-Agent-Link-Assertion": `${header}.${claims}.${signature}` },
+        body,
+      });
+      return { status: res.status, body: await res.json().catch(() => null) };
+    }
+    return { base, companyId, send, close: () => new Promise<void>((resolve) => http.close(() => resolve())) };
+  }
+
+  it("a peer that repeats the same hello, or the same refused hello, adds no audit row after the first", async () => {
+    const peer = await fakePeer();
+    try {
+      const ivy = randomUUID(), ivyAgent = randomUUID(), remoteIvy = `remote-${randomUUID()}`;
+      await person(one.db, ivy);
+      await member(one.db, ids.acorn, ivy);
+      await agent(one.db, ids.acorn, ivyAgent, "Ivy's agent");
+      await primary(one.db, ids.acorn, ivy, ivyAgent);
+      const made = await make(one, ids.admin1, ids.acorn, { userId: ivy, peer: { server: peer.base, companyId: peer.companyId, userId: remoteIvy, companyName: "Juniper" }, checkedAt: checked });
+      expect(made.status).toBe(201);
+      const linkId = made.body.link.id;
+      const auditCount = async () => (await call(one, "GET", `${links(ids.acorn)}/audit?linkId=${linkId}&limit=500`, asSession(ids.admin1))).body.events.length;
+      const hello = () => peer.send(one, ids.acorn, ivy, remoteIvy, { kind: "hello", generation: 0 });
+      expect((await hello()).status).toBe(200);
+      const afterFirstHello = await auditCount();
+      for (let index = 0; index < 5; index += 1) expect((await hello()).status).toBe(200);
+      const afterRepeatedHellos = await auditCount();
+      // Ivy stops her link; the peer's same hello is now refused, five more times.
+      expect((await call(one, "POST", `${links(ids.acorn)}/me/${linkId}/stop`, asSession(ivy), {})).status).toBe(200);
+      expect((await hello()).status).toBe(409);
+      const afterFirstRefusal = await auditCount();
+      for (let index = 0; index < 5; index += 1) expect((await hello()).status).toBe(409);
+      const afterRepeatedRefusals = await auditCount();
+      expect({ repeatedHellos: afterRepeatedHellos - afterFirstHello, repeatedRefusals: afterRepeatedRefusals - afterFirstRefusal })
+        .toEqual({ repeatedHellos: 0, repeatedRefusals: 0 });
+    } finally {
+      await peer.close();
+    }
+  }, 120_000);
+
+  it("one company's switch and admin stop advance only that company's halves; another company's halves and audit stay the same", async () => {
+    const dogwood = randomUUID();
+    await one.db.insert(companies).values({ id: dogwood, name: "Dogwood", issuePrefix: `DW${dogwood.slice(0, 4).toUpperCase()}` });
+    for (const name of ["Kay", "Lou"]) await linkedPerson(name, dogwood, "Dogwood");
+    const mo = await linkedPerson("Mo");
+    const dogwoodState = async () => ({
+      halves: (await call(one, "GET", links(dogwood), asSession(ids.admin1))).body.links
+        .map((link: any) => [link.state, link.stopGeneration, link.peerGeneration, link.pairConfirmed]),
+      audit: (await call(one, "GET", `${links(dogwood)}/audit?limit=500`, asSession(ids.admin1))).body.events.length,
+    });
+    const before = await dogwoodState();
+    const moBefore = await halfOf(one, ids.admin1, ids.acorn, mo.one);
+    const acornSetting = (enabled: boolean) => call(one, "PUT", `/api/companies/${ids.acorn}/primary-agents-cross-company`, asSession(ids.olivia), { enabled });
+    expect([(await acornSetting(false)).status, (await acornSetting(true)).status]).toEqual([200, 200]);
+    const adminStop = await call(one, "POST", `${links(ids.acorn)}/${moBefore.id}/admin-stop`, asSession(ids.admin1), {});
+    const adminRestart = await call(one, "POST", `${links(ids.acorn)}/${moBefore.id}/admin-restart`, asSession(ids.admin1), {});
+    // Mo's half named under Dogwood: not found, and nothing changes.
+    const foreign = await call(one, "POST", `${links(dogwood)}/${moBefore.id}/admin-stop`, asSession(ids.admin1), {});
+    expect([adminStop.status, adminRestart.status, foreign.status]).toEqual([200, 200, 404]);
+    const moAfter = await halfOf(one, ids.admin1, ids.acorn, mo.one);
+    expect([moAfter.stopGeneration - moBefore.stopGeneration, moAfter.stoppedBy]).toEqual([4, null]);
+    expect(await dogwoodState()).toEqual(before);
+    expect(before.halves.map((half: any) => half[0])).toEqual(["open", "open"]);
+  }, 180_000);
 });
