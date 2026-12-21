@@ -78,10 +78,11 @@ import type {
 import type { DurableRecoveryCoreCommand } from "../control-plane/prp-transport-types.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { NATIVE_ADOPTED_RUNNER_EXITED_CODE, NativeNotificationTransportFailure, NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
+  PersistedHarnessProcessIdentity,
   PersistedHarnessProviderIdentity,
 } from "../contracts/harness-driver.js";
 import {
@@ -1367,6 +1368,9 @@ function runnerProcessSettledWithin(handle: RunnerProcessHandle, timeoutMs: numb
   });
 }
 
+type RunnerCloseWaitPhase = "warm_close.release" | "warm_close.retire_controller" | "warm_close.checkpoint";
+type RunnerCloseWaitTiming = { phase: RunnerCloseWaitPhase; ms: number };
+
 async function releaseRunnerProcessOwnership(input: {
   runnerSettled: boolean;
   checkpoint:
@@ -1374,18 +1378,35 @@ async function releaseRunnerProcessOwnership(input: {
   forceKill: () => Promise<void> | void;
   release: (() => Promise<void> | void) | null;
   retireController?: () => Promise<void>;
+  /** Reports each completed wait in order, with its phase name and whole milliseconds. Timing only. */
+  onWait?: (wait: RunnerCloseWaitTiming) => void;
 }): Promise<void> {
+  const reportWait = (phase: RunnerCloseWaitPhase, startedAt: number) => {
+    try { input.onWait?.({ phase, ms: Math.max(0, Date.now() - startedAt) }); } catch { /* never changes the close */ }
+  };
   let releaseFailure: unknown;
-  try {
-    if (input.release !== null) await input.release();
-  } catch (error) {
-    releaseFailure = error;
+  if (input.release !== null) {
+    const startedAt = Date.now();
+    try {
+      await input.release();
+    } catch (error) {
+      releaseFailure = error;
+    } finally {
+      reportWait("warm_close.release", startedAt);
+    }
   }
   let checkpointFailure: unknown;
   try {
     // External ingress must stop reconnecting before admitted journal writes
     // can be joined. A failed retirement cannot authorize a new checkpoint.
-    await input.retireController?.();
+    if (input.retireController !== undefined) {
+      const startedAt = Date.now();
+      try {
+        await input.retireController();
+      } finally {
+        reportWait("warm_close.retire_controller", startedAt);
+      }
+    }
     if (input.checkpoint !== null) {
       // Release only the authenticated control route first. In provider-ingress
       // mode this stops its reconnect loop; it does not release the sandbox
@@ -1393,7 +1414,12 @@ async function releaseRunnerProcessOwnership(input: {
       // observe the remote exec before this route has fully quiesced, while the
       // exact durable state becomes readable only after it has. Keep the
       // independently verified checkpoint ahead of process containment.
-      await input.checkpoint(input.runnerSettled ? "settled" : "unsettled");
+      const startedAt = Date.now();
+      try {
+        await input.checkpoint(input.runnerSettled ? "settled" : "unsettled");
+      } finally {
+        reportWait("warm_close.checkpoint", startedAt);
+      }
     }
   } catch (error) {
     checkpointFailure = error;
@@ -2161,6 +2187,8 @@ export interface CapabilityRunnerdCodexTransportOptions extends RunnerExecutionD
   onDiagnostic?: (message: string) => void;
   /** After a close that settled: the step durations in ms (stop, drain, suspend, probes, checkpoint, release, total). Numbers only. */
   onCloseTimings?: (timings: Readonly<Record<string, number>>) => void;
+  /** Each release, retire_controller and checkpoint wait of a close, in order, with its phase name and milliseconds. Timing only. */
+  onCloseWait?: (wait: RunnerCloseWaitTiming) => void;
   /** After an in-run recovery is watched: how the replaced runnerd ended. Never its output, which onDiagnostic carried. */
   onRunnerReplaced?: (exit: { code: number | null; signal: NodeJS.Signals | null }) => void;
   onEvidence?: (evidence: Readonly<CapabilityRunnerdProcessEvidence>) => void;
@@ -6215,6 +6243,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     };
   }
 
+  processEvidence(): PersistedHarnessProcessIdentity | undefined {
+    // Only this authenticated local adoption can name a child in the controller's PID space.
+    const { adoptExistingRunner, provider = "codex", runnerFilesystemRoot, prepareLaunch } = this.options;
+    const { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt } = this.#evidence;
+    if (!adoptExistingRunner || !this.#adoptedRunnerAuthenticated || runnerFilesystemRoot !== undefined || prepareLaunch
+      || (provider !== "codex" && provider !== "pi_rpc") || !runnerPid || runnerPid !== adoptExistingRunner.pid
+      || !providerPid || providerPid === runnerPid) return undefined;
+    return { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt };
+  }
+
   async #publishSpawnedProcess(handle: RunnerProcessHandle): Promise<void> {
     this.#evidence.runnerPid = handle.child.pid ?? null;
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
@@ -7026,6 +7064,15 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     let processStopFailed = false;
     let retirementFailed = false;
     this.#closeReleasedRunner = true;
+    const reportCloseWait = (wait: RunnerCloseWaitTiming) => {
+      timings[wait.phase === "warm_close.release" ? "releaseMs"
+        : wait.phase === "warm_close.retire_controller" ? "retireMs" : "checkpointMs"] = wait.ms;
+      if (this.options.onCloseWait) {
+        try { this.options.onCloseWait(wait); } catch { /* never changes the close */ }
+      } else {
+        this.#diagnostic(`native_close_wait ${JSON.stringify(wait)}`);
+      }
+    };
     try {
       await releaseRunnerProcessOwnership({
         runnerSettled,
@@ -7033,14 +7080,11 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         // that never authenticated to this controller (for example after an
         // executable upgrade). Retain its prior checkpoint without rewriting it.
         checkpoint: checkpoint && (async (settlement) => {
-          const checkpointStartedAt = Date.now();
           try {
             await checkpoint(settlement);
           } catch (error) {
             checkpointFailed = true;
             throw error;
-          } finally {
-            timings.checkpointMs = Date.now() - checkpointStartedAt;
           }
         }),
         forceKill: async () => {
@@ -7064,27 +7108,22 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerSignal = result.signal as NodeJS.Signals | null;
         },
         release: release && (async () => {
-          const releaseStartedAt = Date.now();
           try {
             await release();
           } catch (error) {
             releaseFailed = true;
             throw error;
-          } finally {
-            timings.releaseMs = Date.now() - releaseStartedAt;
           }
         }),
         retireController: async () => {
-          const retireStartedAt = Date.now();
           try {
             await this.#stopAndDrainAuthority(closeDeadline);
           } catch (error) {
             retirementFailed = true;
             throw error;
-          } finally {
-            timings.retireMs = Date.now() - retireStartedAt;
           }
         },
+        onWait: reportCloseWait,
       });
     } catch (error) {
       // A refused stop leaves the Runner below; a lost owner retries nothing.
@@ -7536,12 +7575,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: resolve(this.#root, "control-plane"),
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
+      onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
@@ -8108,12 +8148,13 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     this.#captureRetainedSourceIdentity();
     const core = new DurablePrpControlPlane({
       stateDirectory: controlPlaneDirectory,
+      beforeMonitorReconnect: () => this.#handle?.beforeMonitorReconnect?.(),
       onCommandJournalFull: (error) => this.#failTransport(error),
       identity,
       expectedRunnerVersion: runnerArtifact.version,
       expectedRunnerDigest: runnerArtifact.digest,
       onProtocolIntegrityError: (error) => this.#failTransport(error),
-      onAuthenticatedDisconnect: () => this.#handle?.requestExitVerification?.(),
+      onAuthenticatedDisconnect: intact => this.#handle?.requestExitVerification?.(false, (): boolean => this.#core === core && intact()),
       // The runner process is up once it authenticates; provider work follows.
       onAuthenticatedConnection: () => this.#startupSteps?.advance("runner.process.launch", "provider.session.load"),
       get authorityRunId() { return authorityRunId(); },
@@ -10604,7 +10645,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#publish();
           this.#failTransport(
-            new Error(
+            new NativeNotificationTransportFailure(
+              NATIVE_ADOPTED_RUNNER_EXITED_CODE,
               "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
             ),
           );

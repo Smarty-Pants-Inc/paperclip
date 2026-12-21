@@ -217,6 +217,10 @@ const support = await getEmbeddedPostgresTestSupport();
 
   it("keeps a running verification when only instructions change", async () => {
     const { environmentId, work } = await agentEnvironment();
+    // This test fabricates a verifying row and invokes configuration directly. Keep the
+    // registered test worker stopped: requestHire/updateConfiguration wake it, and it
+    // would claim the unleased row and finish verification while the assertions run.
+    await work.stop();
     const lifecycle = createAgentLifecycle(db);
     const id = randomUUID();
     await lifecycle.requestHire(companyId, { id, name: "Verified", adapterType: "paperclip_runner",

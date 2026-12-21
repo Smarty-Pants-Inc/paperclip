@@ -357,7 +357,7 @@ resolveAntigravityCliLaunch(options?: {
 ```
 
 The result has `version`, `build`, `target`, `commandDigest`, the exact
-`arguments`, the pinned `environment` (`AGY_CLI_DISABLE_AUTO_UPDATE=1`),
+`arguments`, the pinned `environment` (`AGY_CLI_DISABLE_AUTO_UPDATE=true`),
 `environmentFor(base)`, which merges the pins over a driver environment, and
 `installation`. `installation.openCommand()` admits the sealed verified store
 copy, and each spawn re-hashes the executable it runs. The call fails with

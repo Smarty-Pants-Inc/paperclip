@@ -420,7 +420,9 @@ export interface DurablePrpControlPlaneOptions {
   /** Diagnostic only: called synchronously after each runner connection is authenticated. */
   onAuthenticatedConnection?: () => void;
   /** Called synchronously when the last authenticated runner connection closes. Not proof of exit. */
-  onAuthenticatedDisconnect?: () => void;
+  onAuthenticatedDisconnect?: (resultsIntact: () => boolean) => void;
+  /** Extra host check only while the process owner's monitor grace is open. */
+  beforeMonitorReconnect?: RunnerProcessHandle["beforeMonitorReconnect"];
   connectionLeaseTtlMs?: number;
 }
 
@@ -1341,7 +1343,9 @@ export interface RunnerProcessHandle {
   startedAt?: string;
   isExitConfirmed?(): boolean;
   /** Check the process now. `exitCommitted`: keep checking until its exit is verified. */
-  requestExitVerification?(exitCommitted?: boolean): void;
+  requestExitVerification?(exitCommitted?: boolean, resultsIntact?: () => boolean): void;
+  /** A pending monitor read may be superseded only by this connection's completed admission. */
+  beforeMonitorReconnect?(): Promise<{ isCurrent(): boolean; authenticated(): void }> | undefined;
   /** Relaunches the same process specification with a fresh ticket and current authority. */
   restart?: ((ticket: string, identity?: DurableRecoveryIdentity, connection?: RunnerProcessConnection) => RunnerProcessHandle) | null;
 }
@@ -3394,6 +3398,7 @@ export class DurablePrpControlPlane {
   #onProtocolIntegrityError?: DurablePrpControlPlaneOptions["onProtocolIntegrityError"];
   #onAuthenticatedConnection?: DurablePrpControlPlaneOptions["onAuthenticatedConnection"];
   #onAuthenticatedDisconnect?: DurablePrpControlPlaneOptions["onAuthenticatedDisconnect"];
+  #beforeMonitorReconnect?: DurablePrpControlPlaneOptions["beforeMonitorReconnect"];
   readonly #runnerExitListeners = new Set<() => void>();
   #protocolIntegrityError: NativeSessionProtocolIntegrityError | null = null;
   #eventDeliveryStall: { runId: string; ackedSourceSeq: number; since: number; failures: number } | null = null;
@@ -3473,6 +3478,7 @@ export class DurablePrpControlPlane {
     this.#onProtocolIntegrityError = options.onProtocolIntegrityError;
     this.#onAuthenticatedConnection = options.onAuthenticatedConnection;
     this.#onAuthenticatedDisconnect = options.onAuthenticatedDisconnect;
+    this.#beforeMonitorReconnect = options.beforeMonitorReconnect;
     this.#connectionLeaseTtlMs = options.connectionLeaseTtlMs ?? 60_000;
   }
 
@@ -5123,7 +5129,9 @@ export class DurablePrpControlPlane {
         this.#connections.delete(connection);
         if (connection.secureChannel !== null && this.activeRunnerConnectionCount() === 0) {
           this.#runnerDisconnectedAt ??= Date.now();
-          try { this.#onAuthenticatedDisconnect?.(); } catch {}
+          // Only a previously authenticated connection can grant this observation window.
+          // Check again at the probe: persistence can fail after the socket closes.
+          try { this.#onAuthenticatedDisconnect?.(() => !this.#semanticResultPersistenceFailed); } catch {}
         }
       },
     });
@@ -5782,8 +5790,10 @@ export class DurablePrpControlPlane {
       connection.close();
       return;
     }
-    if (this.#beforeAuthenticatedConnection) {
-      await this.#beforeAuthenticatedConnection({
+    const reconnect = this.#beforeMonitorReconnect?.();
+    const monitor = reconnect && await reconnect;
+    if (this.#beforeAuthenticatedConnection || reconnect) {
+      await this.#beforeAuthenticatedConnection?.({
         identity: structuredClone(
           pending.requestedIdentity ?? pending.authorization.identity,
         ),
@@ -5802,7 +5812,7 @@ export class DurablePrpControlPlane {
       )
         return;
       authorization = this.#reauthorizePendingChallenge(pending, Date.now());
-      if (authorization === null) {
+      if (authorization === null || (monitor && !monitor.isCurrent())) {
         connection.close();
         return;
       }
@@ -5953,6 +5963,8 @@ export class DurablePrpControlPlane {
         active.close();
     }
     this.#welcome(connection, leaseToken);
+    // A failed welcome journal write closes the connection instead of returning a live owner.
+    if (monitor && this.#protocolIntegrityError === null && this.#connections.has(connection)) monitor.authenticated();
   }
 
   #welcome(connection: AuthorityConnection, leaseToken: string | null): void {
@@ -6907,6 +6919,19 @@ function runnerEnvironment(
     }
     Object.assign(environment, githubCredentialEnvironment(explicitSource), configuredEnvironment(taskEnvironmentSource));
   }
+  // This is a runner policy, not a provider setting. Apply it after both
+  // provider filtering and the task's configured environment projection.
+  const intervalKey = "PAPERCLIP_RUN_EVENT_COALESCE_MS";
+  if (environment.PAPERCLIP_CONFIGURED_ENV_KEYS) {
+    const names: string[] = JSON.parse(environment.PAPERCLIP_CONFIGURED_ENV_KEYS);
+    const kept = names.filter(name => name.toUpperCase() !== intervalKey);
+    if (kept.length !== names.length) {
+      for (const name of names) if (name.toUpperCase() === intervalKey) delete environment[name];
+      environment.PAPERCLIP_CONFIGURED_ENV_KEYS = JSON.stringify(kept);
+    }
+  }
+  const interval = process.env[intervalKey]?.trim();
+  if (interval && /^\d+$/.test(interval)) environment[intervalKey] = interval;
   return environment;
 }
 

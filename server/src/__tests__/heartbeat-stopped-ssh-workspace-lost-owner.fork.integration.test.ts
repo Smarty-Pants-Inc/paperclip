@@ -1,0 +1,4 @@
+// test-budget:allow-standalone-db: the API and controller are separate processes sharing real leases.
+import { describeStoppedSshWorkspace } from "./helpers/stopped-ssh-workspace-scenarios.js";
+
+describeStoppedSshWorkspace(["lost owner", "repair refused"]);

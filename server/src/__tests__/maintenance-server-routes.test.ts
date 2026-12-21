@@ -373,6 +373,12 @@ describeMaintenanceDatabase("assembled maintenance server production wiring", ()
         const company = await server.api<{ id: string }>("POST", "/companies", { name: "Drain activation" });
         await server.api("PATCH", "/instance/settings/experimental", { enableExternalObjects: true });
         await server.advance(30_000); await server.settled();
+        // A fast skill-package upload's deferred controller-lease stamp can fire
+        // during the advance above under the fake clock; let its lease holding
+        // check and the following idle check (controller-instance-lease.ts)
+        // settle before opening the idle-drain window.
+        await server.advance(30_000); await server.settled();
+        await server.advance(30_000); await server.settled();
         await fixture.$client.unsafe(`create or replace function maintenance_hold_issue() returns trigger language plpgsql as $$begin
           if new.title = 'First write during idle drain' then perform pg_advisory_xact_lock(913701); end if;
           return new; end$$`);

@@ -160,6 +160,7 @@ export class HarnessDriverBackend implements NativeSessionBackend {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.process === undefined ? {} : { process: structuredClone(snapshot.process) }),
       ...(snapshot.awaitingProviderTurn === true ? { awaitingProviderTurn: true } : {}),
       ...(snapshot.transcriptSourceSeq === undefined ? {} : { transcriptSourceSequence: snapshot.transcriptSourceSeq }),
     };
@@ -231,6 +232,7 @@ function completedSemanticTurn(
   const terminalTurns = snapshot.terminalTurns ?? [];
   for (let index = terminalTurns.length - 1; index >= 0; index -= 1) {
     const terminal = terminalTurns[index]!;
+    if (snapshot.activeSemanticTurnId && snapshot.activeSemanticTurnId === snapshot.activeTurnId && terminal.turnId !== snapshot.activeTurnId) continue;
     try {
       const value: unknown = JSON.parse(terminal.fingerprint);
       const record = plainRecord(value);
@@ -951,6 +953,8 @@ class HarnessNativeSession implements NativeSession {
         : (snapshot.semanticResult?.result ?? null),
       ...(this.#explicitlyCancelled || snapshot.semanticResult?.sourceSeq === undefined
         ? {} : { semanticResultSourceSeq: snapshot.semanticResult.sourceSeq }),
+      ...(!this.#explicitlyCancelled && snapshot.activeTurnId && snapshot.semanticResult?.turnId === snapshot.activeTurnId
+        ? { activeSemanticTurnId: snapshot.activeTurnId } : {}),
       terminal: this.#terminal,
       // Harness snapshots use an explicit null to record a settled turn. Keep
       // the semantic-result fallback solely for legacy snapshots that omitted
@@ -968,6 +972,7 @@ class HarnessNativeSession implements NativeSession {
       pendingRuntimeRequests: snapshot.pendingRuntimeRequests ?? [],
       goal: snapshot.goal ?? null,
       lineage: snapshot.lineage ?? [],
+      ...(snapshot.process === undefined ? {} : { process: structuredClone(snapshot.process) }),
       ...(snapshot.awaitingProviderTurn === true && !this.#providerTurnWaitEnded ? { awaitingProviderTurn: true } : {}),
     };
   }

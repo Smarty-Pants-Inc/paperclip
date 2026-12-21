@@ -6,6 +6,7 @@ import { grokBotApi } from "@/api/grokBot";
 import { GrokBotWorkSummary } from "@/components/GrokBotWorkSummary";
 import { AssignPrimaryAgentControl } from "@/components/primary-agent/AssignPrimaryAgentControl";
 import { PrimaryAgentCrownButton } from "@/components/primary-agent/PrimaryAgentPresentation";
+import { SmartiesListingControl } from "@/components/primary-agent/SmartiesListingControl";
 import { AGENT_NAME_FIXED_REASON, useAgentNameFixed } from "@/components/SidebarPrimaryAgents";
 import { AiConnectionPoolRunDetails } from "@/components/ai-connections/AiConnectionPoolRunDetails";
 import { findManagedAiHarnessForAgent } from "@/components/ai-connections/managed-harness";
@@ -493,6 +494,11 @@ export function AgentDetail() {
   // termination, and a terminated agent's short name resolves to no agent.
   const agentRefConfirmed = agentQuery.isSuccess && !agentQuery.isFetching
     && (agentQuery.isFetchedAfterMount || !agentQuery.isStale);
+  const canonicalTab = activeView === "run-detail" ? "overview" : activeView;
+  const agentRouteCanonical = agentRefConfirmed
+    && !isRedirectingToDefaultTab
+    && routeAgentRef === canonicalAgentRef
+    && (urlRunId ? true : urlTab === agentDetailSegment(canonicalTab));
   const handleLegacyTabChange = useCallback((next: string) => {
     if (!prepareAgentNavigation()) return;
     navigate(`/agents/${canonicalAgentRef || routeAgentRef}/${next}`);
@@ -671,7 +677,7 @@ export function AgentDetail() {
   );
   const reportsToAgent = (allAgents ?? []).find((a) => a.id === agent?.reportsTo);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const nameFixed = useAgentNameFixed(agent);
+  const nameFixed = useAgentNameFixed(agent, { enabled: agentRouteCanonical });
   const headerUpdate = useMutation({
     mutationFn: ({ target, patch }: { target: AgentDetailRecord; patch: Record<string, unknown> }) =>
       agentsApi.update(target.id, patch, resolvedCompanyId ?? undefined),
@@ -1100,7 +1106,7 @@ export function AgentDetail() {
               />
             )}
             <PrimaryAgentCrownButton agent={agent} />
-            <AssignPrimaryAgentControl agent={agent} />
+            <AssignPrimaryAgentControl agent={agent} enabled={agentRouteCanonical} />
             <AgentPausePill state={showPausePill ? pauseState : undefined} />
           </div>
           <div className="mt-1 flex min-w-0 items-center gap-2 text-sm leading-5 text-muted-foreground">
@@ -1347,7 +1353,8 @@ export function AgentDetail() {
       )}
 
       {activeView === "instructions" && (
-        <div><PromptsTab
+        <div><SmartiesListingControl agent={agent} />
+        <PromptsTab
           agent={agent}
           companyId={resolvedCompanyId ?? undefined}
           showSaveNotice={false}

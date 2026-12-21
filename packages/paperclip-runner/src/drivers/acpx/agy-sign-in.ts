@@ -44,19 +44,32 @@ export function agyAcpArguments(args: readonly string[] = []): readonly string[]
   return ["--settings", '{"useG1Credits":false}', "acp", ...args];
 }
 
-/** Startup can remove a default-valued key. Only this command's sealed override can replace it. */
+export type AgyCreditsState = "off" | "on" | "unconfirmed";
+
+/** Google documents useG1Credits as off by default and drops default-valued keys from settings.json at startup
+ * (https://antigravity.google/docs/settings, read 2026-12-21). So an omitted useG1Credits is off for a check that gates
+ * no model request (no ACP command) and for an ACP command with the sealed override. An ACP command without that
+ * override still needs the explicit false, in case a later agy changes the default. The shared
+ * userSettings.useAiCredits must always be explicitly false. `on` is an explicit true; anything else unread, invalid or
+ * missing is `unconfirmed`. */
+export async function agyCreditsState(home: string, command?: VerifiedAcpxCommandLease): Promise<AgyCreditsState> {
+  // Never echo account file contents or a parse error.
+  const read = (path: string) => settings(path).then(value => value, () => null);
+  const root = join(home, ".gemini");
+  const cli = await read(join(root, "antigravity-cli", "settings.json"));
+  const config = await read(join(root, "config", "config.json"));
+  const shared = config?.userSettings;
+  const useAiCredits = shared && typeof shared === "object" && !Array.isArray(shared)
+    ? (shared as Record<string, unknown>).useAiCredits : undefined;
+  if (cli?.useG1Credits === true || useAiCredits === true) return "on";
+  if (!cli || useAiCredits !== false) return "unconfirmed";
+  const args = command?.fixedArguments;
+  const defaultApplies = !command || agyAcpArguments().every((arg, i) => args?.[i] === arg);
+  return cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && defaultApplies) ? "off" : "unconfirmed";
+}
+
 export async function assertAgyCreditsOff(home: string, command?: VerifiedAcpxCommandLease): Promise<void> {
-  try {
-    const root = join(home, ".gemini");
-    const cli = await settings(join(root, "antigravity-cli", "settings.json"));
-    const args = command?.fixedArguments;
-    const overridesDefault = args && agyAcpArguments().every((arg, i) => args[i] === arg);
-    if (cli.useG1Credits === false || (!Object.hasOwn(cli, "useG1Credits") && overridesDefault)) {
-      const config = await settings(join(root, "config", "config.json"));
-      const shared = config.userSettings as Record<string, unknown> | undefined;
-      if (shared?.useAiCredits === false) return;
-    }
-  } catch { /* Never echo account file contents or a parse error. */ }
+  if (await agyCreditsState(home, command) === "off") return;
   throw refusal("AGY_CREDITS_NOT_OFF", "Check the signed-in user's settings. Antigravity requires useG1Credits and userSettings.useAiCredits off.");
 }
 
@@ -119,6 +132,7 @@ export async function agyVersion(agy: InstalledAgy, signal?: AbortSignal): Promi
 
 export async function runAgyAccountCommand(osUser: string, home: string, command: "status" | "usage", signal?: AbortSignal, agyPath?: string): Promise<string> {
   const agy = await installedAgy(osUser, home, agyPath);
+  await assertAgyCreditsOff(agy.home);
   await agyVersion(agy, signal);
   return accountCommand(agy, command, signal);
 }
@@ -126,12 +140,14 @@ export async function runAgyAccountCommand(osUser: string, home: string, command
 export async function checkAgySignIn(agy: InstalledAgy, signal?: AbortSignal, command?: VerifiedAcpxCommandLease): Promise<string> {
   await assertAgyCreditsOff(agy.home, command);
   const version = await agyVersion(agy, signal);
-  await accountCommand(agy, "status", signal);
+  await accountCommand(agy, "status", signal, command);
   return version;
 }
 
 /** Never capture login output or stderr. All commands use the same descriptor check as ACP. */
-export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal): Promise<string> {
+export async function accountCommand(agy: InstalledAgy, command: "status" | "usage" | "version", signal?: AbortSignal, acpLease?: VerifiedAcpxCommandLease): Promise<string> {
+  // Status and usage launches are never allowed before the credits check.
+  if (command !== "version") await assertAgyCreditsOff(agy.home, acpLease);
   const args = command === "version" ? ["--version"] : command === "status" ? ["login", "--status"] : ["usage", "--json"];
   const { home } = agy;
   const lease = await openInstalledNativeCommand(agy.path, agy.sha256, agy.size, args);
@@ -165,7 +181,17 @@ export async function accountCommand(agy: InstalledAgy, command: "status" | "usa
     } finally { abort.removeEventListener("abort", cancel); }
     if (failed || abort.aborted || child.exitCode !== 0 || size > maxOutput) {
       if (command === "version") throw refusal("AGY_VERSION_UNAVAILABLE", "Could not verify the installed agy version.");
-      if (command === "status") throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+      if (command === "status") {
+        // Google documents `agy login --status` as exiting 0 when signed in and 1 otherwise. Only that definite 1,
+        // from a check that started and ended by itself, says the account is signed out. A cancelled run stops here;
+        // a timeout, a spawn failure or any other ending says nothing about the account and stays retryable.
+        signal?.throwIfAborted();
+        if (!failed && !deadline.aborted && child.exitCode === 1) {
+          throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+        }
+        throw Object.assign(new Error("AGY_SIGN_IN_STATUS_UNKNOWN: Could not confirm the Antigravity sign-in on this host."),
+          { code: "AGY_SIGN_IN_STATUS_UNKNOWN", retryable: true });
+      }
       throw new Error("Antigravity usage is unavailable.");
     }
     return Buffer.concat(chunks).toString("utf8");
