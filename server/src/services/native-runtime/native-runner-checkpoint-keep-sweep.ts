@@ -545,6 +545,9 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
   result.exportedRuns += 1;
   result.exportedBytes += put.byteSize;
 
+  // Set by the last statement of the transaction body. Once it is set, an error can only come from COMMIT or later,
+  // so the delete may have applied and the object must stay.
+  let bodyDone = false;
   try {
     const deleted = await db.transaction(async (tx: Tx) => {
       await assertDeletable(tx, candidate, { lock: true, now: options.now });
@@ -556,12 +559,20 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
         where company_id = ${candidate.companyId}::uuid and issue_id = ${candidate.issueId}::uuid and run_id = ${candidate.runId}::uuid
         returning part`)];
       if (removed.length !== locked.length) throw new SweepFailure("delete_count_mismatch");
-      return { rows: locked.length, bytes: locked.reduce((sum, row) => sum + row.storedBytes, 0) };
+      const done = { rows: locked.length, bytes: locked.reduce((sum, row) => sum + row.storedBytes, 0) };
+      bodyDone = true;
+      return done;
     });
     result.deletedRuns += 1;
     result.deletedRows += deleted.rows;
     result.deletedBytes += deleted.bytes;
   } catch (error) {
+    if (bodyDone) {
+      count(result.notDeleted, "delete_commit_unknown");
+      logger.warn({ code: "export_attempt_kept_commit_unknown", cause: safeCode(error), runId: candidate.runId, objectKey },
+        "native checkpoint keep sweep could not confirm a run's delete; its export is kept");
+      return;
+    }
     if (error instanceof KeptRun) count(result.kept, error.reason);
     else {
       const reason = error instanceof SweepFailure && /^(export_[a-z_]+|delete_count_mismatch)$/.test(error.code)

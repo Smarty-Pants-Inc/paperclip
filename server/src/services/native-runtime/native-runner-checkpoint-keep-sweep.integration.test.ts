@@ -323,6 +323,35 @@ type StoredRow = { part: string; material: string };
     expect(readdirSync(sessionDir).flatMap(runId => readdirSync(join(sessionDir, runId)))).toEqual([]);
   });
 
+  it("keeps the export when the delete's COMMIT fails after the transaction body finished", async () => {
+    const runs = await fourSettledRuns();
+    const oldest = runs[0]!;
+    const before = await snapshot(runs);
+    const { root, storage } = localStore();
+    // A deferred constraint trigger raises only at COMMIT, after the body deleted the oldest run's rows.
+    await db.execute(sql.raw(`
+      create function keep_sweep_test_fail_commit() returns trigger language plpgsql as $$
+      begin
+        if old.run_id = '${oldest.runId}'::uuid then raise exception 'made-up commit failure'; end if;
+        return null;
+      end $$;
+      create constraint trigger keep_sweep_test_fail_commit after delete on native_runner_checkpoints
+        deferrable initially deferred for each row execute function keep_sweep_test_fail_commit();`));
+    let result: Awaited<ReturnType<typeof sweep>>;
+    try {
+      result = await sweep("on", storage);
+    } finally {
+      await db.execute(sql.raw(`drop trigger keep_sweep_test_fail_commit on native_runner_checkpoints;
+        drop function keep_sweep_test_fail_commit();`));
+    }
+    const kept = archives(root, oldest)[oldest.runId] ?? [];
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.archive.parts.map(part => ({ part: part.part, material: part.material }))).toEqual(before[oldest.runId]);
+    expect(await rows(oldest.runId)).toEqual(before[oldest.runId]);
+    expect(result.notDeleted).toEqual({ delete_commit_unknown: 1 });
+    expect(result.deletedRuns).toBe(1);
+  });
+
   it("keeps an unused export when the run's rows are gone by the time the sweep would delete them", async () => {
     const runs = await fourSettledRuns();
     const oldest = runs[0]!;
