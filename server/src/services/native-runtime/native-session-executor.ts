@@ -24808,6 +24808,30 @@ async function createRunnerdBackendWithinSessionClaim(
     return false;
   };
 
+  /** The one server->target pack installer shared by the cold path and warm recovery. */
+  const stageProviderPackFromServer = async () => {
+    if (!expectedProviderPackManifest || !stagedRemoteProviderPackRoot) return false;
+    const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
+    const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
+    const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
+    const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
+    const prepared = await prepareRemoteProviderPackOnTarget({
+      target: remoteTarget!, runner: remoteCommandRunner!, configuredProviderPackRoot,
+      manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
+      trace: input.trace, onLog: input.onLog,
+      signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
+      acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
+        authoritySelectable: providerPackAuthority !== null }),
+    });
+    if (prepared.manifest.digest !== expectedProviderPackManifest.digest) {
+      providerPackAuthority!.select(prepared.manifest);
+      expectedProviderPackManifest = prepared.manifest;
+    }
+    activeRemoteProviderPackRoot = prepared.root;
+    providerPackVerified = true;
+    return true;
+  };
+
   const prepareRemoteRunnerAssets = async (
     requiredMode: RemoteRunnerTransportMode,
   ) => {
@@ -24839,13 +24863,19 @@ async function createRunnerdBackendWithinSessionClaim(
         if (stagedRemoteProviderPackRoot) {
           try {
             await verifyRemoteProviderPack(stagedRemoteProviderPackRoot);
+            activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
           } catch (error) {
-            if (immutableRejection && isMissingProviderPackBinaryError(error)) {
-              throw immutableRejection;
+            if (input.remoteWarmRecovery) {
+              await stageProviderPackFromServer();
+            } else {
+              if (immutableRejection && isMissingProviderPackBinaryError(error)) {
+                throw immutableRejection;
+              }
+              throw error;
             }
-            throw error;
           }
-          activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
+        } else if (input.remoteWarmRecovery) {
+          await stageProviderPackFromServer();
         } else if (immutableRejection) {
           throw immutableRejection;
         }
@@ -24865,30 +24895,7 @@ async function createRunnerdBackendWithinSessionClaim(
       remotePrepared = true;
       return;
     }
-    if (
-      requiresRemoteProviderPack &&
-      expectedProviderPackManifest &&
-      stagedRemoteProviderPackRoot
-    ) {
-      const sourceRunId = sessionToolAuthorityEpochs.get(sessionScopeId)?.runId ?? input.execution.binding.runId;
-      const startupSignal = nativeSessionStartups.get(sourceRunId)?.providerPackSourceAbort.signal;
-      const contextSignal = input.executionContext?.active ? input.executionContext.signal : undefined;
-      const sourceSignals = [startupSignal, contextSignal].filter((signal): signal is AbortSignal => !!signal);
-      const prepared = await prepareRemoteProviderPackOnTarget({
-        target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
-        manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
-        trace: input.trace, onLog: input.onLog,
-        signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
-        acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
-          authoritySelectable: providerPackAuthority !== null }),
-      });
-      if (prepared.manifest.digest !== expectedProviderPackManifest.digest) {
-        providerPackAuthority!.select(prepared.manifest);
-        expectedProviderPackManifest = prepared.manifest;
-      }
-      activeRemoteProviderPackRoot = prepared.root;
-      providerPackVerified = true;
-    }
+    if (requiresRemoteProviderPack) await stageProviderPackFromServer();
     remotePrepared = true;
   };
 
