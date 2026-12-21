@@ -5,7 +5,7 @@ import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
 import { authorizeExternalBotOperator, externalBotEnabled } from "../external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../agent-configuration-transaction.js";
-import { instanceSettingsService } from "../instance-settings.js";
+import { instanceSettingsService, isOperatorManagedInstance } from "../instance-settings.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { canConfigureAgentConnection } from "../../modules/agent-lifecycle/index.js";
 import { and, eq, gt, inArray, isNull, lt, lte, notExists, sql } from "drizzle-orm";
@@ -159,11 +159,17 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
+    // On an operator-managed instance, a personal connection with explicit
+    // configuration consent carries the person's instance administrator rights,
+    // while still reading and writing only the explicitly consented company.
+    const isInstanceAdmin = access.isInstanceAdmin
+      && membership.membershipRole !== "viewer"
+      && grant.scopes.includes("paperclip:configure")
+      && await isOperatorManagedInstance(queryDb);
     return {
       type: "board", source: "mcp_oauth", userId: grant.userId,
       userName: access.user.name, userEmail: access.user.email,
-      // Even instance administrators get only the explicitly consented company.
-      companyIds: [grant.companyId], memberships: [membership], isInstanceAdmin: false,
+      companyIds: [grant.companyId], memberships: [membership], isInstanceAdmin,
     };
   }
 
@@ -260,17 +266,26 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     }
   }
 
-  async function consentContext(actor: Request["actor"], requestedCompanyId: string | null) {
+  async function consentContext(actor: Request["actor"], requestedCompanyId: string | null, requestedScopes: string[] = []) {
     const signedIn = actor.type === "board" && !!actor.userId && ["session", "cloud_tenant"].includes(actor.source ?? "");
     const access = signedIn ? await boardAuth.resolveBoardAccess(actor.userId!) : null;
     const available = access?.user && access.companyIds.length ? await db.select({ id: companies.id, name: companies.name, status: companies.status, logoAssetId: companyLogos.assetId })
       .from(companies).leftJoin(companyLogos, eq(companyLogos.companyId, companies.id)).where(inArray(companies.id, access.companyIds)) : [];
-    return { requiresSignIn: !access?.user, companies: available.flatMap((company) => {
+    const availableCompanies = available.flatMap((company) => {
       if (requestedCompanyId && company.id !== requestedCompanyId) return [];
       const membership = access?.memberships.find((m) => m.companyId === company.id);
       return membership?.status === "active" && company.status !== "archived"
         ? [{ id: company.id, name: company.name, logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null, canWrite: membership.membershipRole !== "viewer" }] : [];
-    }) };
+    });
+    const instanceAdminRights = Boolean(
+      !agentConnection
+      && access?.user
+      && access.isInstanceAdmin
+      && requestedScopes.includes("paperclip:configure")
+      && availableCompanies.some((company) => company.canWrite)
+      && await isOperatorManagedInstance(db),
+    );
+    return { requiresSignIn: !access?.user, instanceAdminRights, companies: availableCompanies };
   }
 
   async function approveGrant(tx: Db, actor: Request["actor"], request: { requestedCompanyId: string | null; clientId: string; resource: string; scopes: string[] }, input: { companyId?: string; allowWrites: boolean; allowConfiguration?: boolean }) {
@@ -491,7 +506,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!row || row.request.resource !== config.resource) throw new McpOAuthError("invalid_request", "This code is expired, already decided, or invalid. Start a new connection from your assistant.", 404);
       return { agentConnection, id: row.request.id, clientName: row.client.name, redirectOrigin: "", clientOrigin: row.client.id.startsWith("https://") ? new URL(row.client.id).origin : null,
         requestedConfigure: row.request.scopes.includes("paperclip:configure"), requestedWrite: row.request.scopes.includes("paperclip:write"), offlineAccess: row.request.scopes.includes("offline_access"), requestedCompanyId: row.request.requestedCompanyId,
-        setupUrl: null, ...await consentContext(actor, row.request.requestedCompanyId) };
+        setupUrl: null, ...await consentContext(actor, row.request.requestedCompanyId, row.request.scopes) };
     },
     async consentDevice(userCode: string, actor: Request["actor"], input: { decision: "approve" | "deny"; companyId?: string; allowWrites: boolean; allowConfiguration?: boolean }) {
       await assertEnabled();
@@ -597,7 +612,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         clientOrigin: row.client.id.startsWith("https://") ? new URL(row.client.id).origin : null,
         requestedConfigure: row.request.scopes.includes("paperclip:configure"), requestedWrite: row.request.scopes.includes("paperclip:write"), offlineAccess: row.request.scopes.includes("offline_access"),
         requestedCompanyId: row.request.requestedCompanyId,
-        ...await consentContext(actor, row.request.requestedCompanyId), setupUrl,
+        ...await consentContext(actor, row.request.requestedCompanyId, row.request.scopes), setupUrl,
       };
     },
     async consent(id: string, actor: Request["actor"], input: { decision: "approve" | "deny"; companyId?: string; allowWrites: boolean; allowConfiguration?: boolean }) {
