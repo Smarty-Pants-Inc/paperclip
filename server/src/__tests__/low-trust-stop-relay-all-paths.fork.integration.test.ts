@@ -445,20 +445,21 @@ describePostgres("low-trust child stop relay on every path", () => {
     expect(await read()).toEqual({ kind: "unresolved" });
   });
 
-  it.each(["route", "native", "recovery", "parent and dependent", "last child cancelled", "last child cancelled without edge"])("delivers the %s stop once, even across two drains", async path => {
-    const f = await seedRelayFixture({ nativeRun: path === "native" });
+  it.each(["route", "native", "recovery", "parent and dependent", "last child cancelled", "last child cancelled without edge",
+    "native dual", "recovery dual"])("delivers the %s stop once, even across two drains", async path => {
+    const f = await seedRelayFixture({ nativeRun: path.startsWith("native") });
     // The process exits without setting a disposition. Give the parent a
     // real waiting path so unrelated disposition recovery doesn't start it.
     await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + 3_600_000) }).where(eq(issues.id, f.parentId));
     const cancelled = path.startsWith("last child cancelled");
-    const dependent = path === "parent and dependent" || path === "last child cancelled";
+    const dependent = path === "parent and dependent" || path === "last child cancelled" || path.endsWith(" dual");
     if (dependent) await db.insert(issueRelations).values({
       companyId: f.companyId, issueId: f.childId, relatedIssueId: f.parentId, type: "blocks",
     });
     const heartbeat = heartbeatService(db);
-    if (path === "native") {
+    if (path.startsWith("native")) {
       await commitNativeStatus(f as NativeRelayFixture, "blocked");
-    } else if (path === "recovery") {
+    } else if (path.startsWith("recovery")) {
       const [child] = await db.select().from(issues).where(eq(issues.id, f.childId));
       await recoveryService(db, { enqueueWakeup: heartbeat.wakeup }).escalateStrandedRecoveryIssueInPlace({
         issue: child!, previousStatus: "in_progress", latestRun: null,
