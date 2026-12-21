@@ -1,5 +1,7 @@
 export const DEFERRED_WAKE_CONTEXT_KEY = "_paperclipWakeContext";
 export const WAKE_COMMENT_IDS_KEY = "wakeCommentIds";
+/** Comment ids an Unblock copied from skipped peer receipts before admission validated them. */
+export const CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY = "carriedBlockedPeerCommentIds";
 /** The external chat conversation a wake answers. An issue can have several
  * conversations, but a batch must answer only one of them. */
 export const CHAT_CONVERSATION_ID_KEY = "chatConversationId";
@@ -57,6 +59,10 @@ export function returnedWakeCardClose(payloadValue: unknown): Record<string, unk
 
 export function queuedCommentIdsFromRunContext(contextValue: unknown): string[] {
   return uniqueIds(parseObject(contextValue)[WAKE_COMMENT_IDS_KEY]);
+}
+
+export function carriedBlockedPeerCommentIdsFromContext(contextValue: unknown): string[] {
+  return uniqueIds(parseObject(contextValue)[CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY]);
 }
 
 export function withQueuedCommentIdsInWakePayload(

@@ -549,6 +549,7 @@ import {
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
+import { CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY, carriedBlockedPeerCommentIdsFromContext, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -19044,7 +19045,32 @@ export function issueRoutes(
           if (wakeIssueId === issue.id && issue.externalConversationState && issue.identifier) {
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: issue.identifier };
           }
-          wakeups.set(`${agentId}:${wakeIssueId}`, { agentId, wakeup });
+          const wakeKey = `${agentId}:${wakeIssueId}`;
+          const earlier = wakeups.get(wakeKey);
+          if (earlier) {
+            const incomingContext = wakeup.contextSnapshot ?? {};
+            const incomingOwnId =
+              (typeof incomingContext.wakeCommentId === "string" && incomingContext.wakeCommentId) ||
+              (typeof incomingContext.commentId === "string" && incomingContext.commentId) ||
+              null;
+            const mergedCommentIds = [...new Set([
+              ...queuedCommentIdsFromRunContext(earlier.wakeup.contextSnapshot),
+              ...queuedCommentIdsFromRunContext(incomingContext),
+              ...(incomingOwnId ? [incomingOwnId] : []),
+            ])];
+            const mergedCarriedIds = [...new Set([
+              ...carriedBlockedPeerCommentIdsFromContext(earlier.wakeup.contextSnapshot),
+              ...carriedBlockedPeerCommentIdsFromContext(incomingContext),
+            ])];
+            if (mergedCommentIds.length > 0 || mergedCarriedIds.length > 0) {
+              wakeup.contextSnapshot = {
+                ...incomingContext,
+                ...(mergedCommentIds.length > 0 ? { wakeCommentIds: mergedCommentIds } : {}),
+                ...(mergedCarriedIds.length > 0 ? { [CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY]: mergedCarriedIds } : {}),
+              };
+            }
+          }
+          wakeups.set(wakeKey, { agentId, wakeup });
         };
         const addDependencyResolvedWakeup = async (input: {
           agentId: string;
@@ -19161,6 +19187,39 @@ export function issueRoutes(
           issue.assigneeAgentId &&
           !(await assigneeWakeHeldByWorkspace(issue.assigneeAgentId))
         ) {
+          // An explicit Unblock is the only place skipped peer comments from
+          // this Block rejoin the task's wake inputs. Person comments keep
+          // their own handling. These skipped receipts stay unconsumed here and
+          // are marked only when a run is durably admitted under the issue lock.
+          const carriedBlockedCommentIds =
+            statusChangedFromBlockedToTodo && !reopened && req.body.status !== undefined
+              ? await (async () => {
+                  const rows = await db
+                    .select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+                    .from(agentWakeupRequests)
+                    .where(and(
+                      eq(agentWakeupRequests.companyId, issue.companyId),
+                      eq(agentWakeupRequests.agentId, issue.assigneeAgentId!),
+                      eq(agentWakeupRequests.status, "skipped"),
+                      inArray(agentWakeupRequests.reason, ["issue_blocked", "issue_dependencies_blocked"]),
+                      sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                      sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
+                      sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+                      sql`nullif(btrim(${agentWakeupRequests.payload}->>'commentId'), '') is not null`,
+                    ))
+                    .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+                  const commentIds: string[] = [];
+                  const seen = new Set<string>();
+                  for (const row of rows) {
+                    const commentId = (row.payload as Record<string, unknown> | null)?.commentId;
+                    if (typeof commentId !== "string" || !commentId) continue;
+                    if (seen.has(commentId)) continue;
+                    seen.add(commentId);
+                    commentIds.push(commentId);
+                  }
+                  return commentIds;
+                })()
+              : [];
           addWakeup(issue.assigneeAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -19178,6 +19237,9 @@ export function issueRoutes(
             contextSnapshot: {
               issueId: issue.id,
               source: "issue.status_change",
+              ...(carriedBlockedCommentIds.length > 0
+                ? { wakeCommentIds: carriedBlockedCommentIds, [CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY]: carriedBlockedCommentIds }
+                : {}),
               ...(resumeRequested === true
                 ? { resumeIntent: true, followUpRequested: true }
                 : {}),
