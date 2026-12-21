@@ -4,6 +4,7 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { expect, test, type APIRequestContext, type Browser, type BrowserContext, type Page } from "@playwright/test";
 
@@ -150,7 +151,7 @@ test("agent-only saved chat clears and never shows saved text after server-side 
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
     const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const { default: postgres } = await import("../../packages/db/node_modules/postgres/src/index.js");
+    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
     db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
@@ -306,7 +307,7 @@ test("confirmed owner sees the saved agent-only chat while other reads are held 
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
     const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const { default: postgres } = await import("../../packages/db/node_modules/postgres/src/index.js");
+    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
     db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
@@ -425,7 +426,7 @@ test("explicit sign-out removes the agent-only saved chat records from browser s
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
     const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const { default: postgres } = await import("../../packages/db/node_modules/postgres/src/index.js");
+    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
     db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
@@ -515,7 +516,7 @@ test("account switch never shows the previous account's saved agent-only chat", 
       return response?.ok && (await response.json()).deploymentMode;
     }, { timeout: 90_000 }).toBe("authenticated");
     const parsedConfig = JSON.parse(await (await import("node:fs/promises")).readFile(config, "utf8"));
-    const { default: postgres } = await import("../../packages/db/node_modules/postgres/src/index.js");
+    const postgres = createRequire(path.resolve("packages/db/package.json"))("postgres");
     db = postgres(parsedConfig.database.connectionString, { max: 1 });
 
     const ownerContext = await browser.newContext({ serviceWorkers: "block" });
