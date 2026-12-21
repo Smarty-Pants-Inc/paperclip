@@ -4,8 +4,9 @@ import { mkdtemp, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { and, eq } from "drizzle-orm";
-import { createDb, agents, agentTaskSessions, authUsers, channels, companies, companyMemberships, heartbeatRuns, issues, projects } from "@paperclipai/db";
+import { createDb, agents, agentTaskSessions, authUsers, channels, companies, companyMemberships, heartbeatRuns, issues, issueThreadInteractions, projects } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
+import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
@@ -116,9 +117,8 @@ async function publishFirstAutomationRun(fixture: Fixture, runtime: Runtime, bin
   const prepared = await prepareHeartbeatSession(db, await preparationFor(fixture, {
     runId, createdAt: new Date(now.getTime() - 60_000), responsibleUserId: alice, runtime, binding, taskSession: null, runState,
   }) as never);
-  const carry = (prepared.sessionConfigMetadata as Record<string, unknown>).sharedAudience as
-    { continued: boolean; previous: unknown } | undefined;
-  const record = await sharedAudienceForSave(db, { companyId, runId, carry: carry ?? { continued: false, previous: null } as never });
+  const carry = prepared.sessionConfigMetadata.sharedAudience ?? { continued: false, previous: null };
+  const record = await sharedAudienceForSave(db, { companyId, runId, carry });
   const params = attachPaperclipSessionMetadataToSessionParams(
     { sessionId },
     prepared.configuredModel,
@@ -178,7 +178,7 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     }, `personal-${fixture.companyId}`);
     return { provider: "anthropic", method: "api_key", mode: "delegated", ...connection } as Record<string, unknown>;
   };
-  it.each(["open project and channel", "private channel", "private project", "private task", "private parent", "dashboard", "child", "full"])(
+  it.each(["open project and channel", "private channel", "private project", "private task", "private parent", "dashboard", "child", "question", "monitor", "full"])(
     "the actual overview determines whether a different member can resume: %s", async scope => {
       fixture = await companyFixture("scope");
       const { companyId, agentId, issueId, alice, bob } = fixture;
@@ -200,8 +200,16 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
       }
       if (scope === "dashboard") { settings.originKind = "responsibility_dashboard"; settings.originId = alice; }
       if (scope === "child") await db.insert(issues).values({ companyId, parentId: issueId, title: "Child" });
+      if (scope === "question") await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "ask_user_questions",
+        title: "Which color?", payload: { version: 1, questions: [{ id: "color", prompt: "Which color?",
+          options: [{ id: "amber", label: "Amber" }, { id: "red", label: "Red" }] }] } });
+      if (scope === "monitor") {
+        const check = new Date(Date.now() + 3_600_000);
+        settings.monitorNextCheckAt = check;
+        settings.executionPolicy = { mode: "normal", commentRequired: true, stages: [], monitor: { nextCheckAt: check.toISOString(), notes: "Recheck" } };
+      }
       await db.update(issues).set(settings).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-      if (!open && scope !== "full" && scope !== "child") {
+      if (scope.startsWith("private") || scope === "dashboard") {
         const visible = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
           await issueReadSqlCondition(db, { type: "board", userId: bob })));
         expect(visible).toHaveLength(0);
@@ -213,6 +221,8 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
       runtimes.push(b);
       const first = await publishFirstAutomationRun(fixture, a, binding, runState(), scope === "full" ? "full" : undefined);
       if (settings.channelId) expect(first.result).toMatchObject({ activeTask: { channelPath: "team-room" } });
+      if (scope === "question") expect(first.result).toMatchObject({ taskQuestionContext: { questions: [{ title: "Which color?" }] } });
+      if (scope === "monitor") expect(first.result).toMatchObject({ completionContinuation: { kind: "monitor" } });
       const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding, taskSession: first.saved, runState: runState() });
       expect({ marked: first.record.personScopedReads, resumes: second.taskResumeSessionId === first.sessionId })
         .toEqual({ marked: !open, resumes: open });
@@ -224,8 +234,9 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     fixture = await companyFixture("org");
     const binding = await shared();
     const runtimeA = await prepareRuntime(fixture, fixture.alice, binding);
+    runtimes.push(runtimeA);
     const runtimeB = await prepareRuntime(fixture, fixture.bob, binding);
-    runtimes.push(runtimeA, runtimeB);
+    runtimes.push(runtimeB);
     const first = await publishFirstAutomationRun(fixture, runtimeA, binding, runState());
     const second = await prepareSecondOnDemandRun(fixture, {
       responsibleUserId: fixture.bob, runtime: runtimeB, binding, taskSession: first.saved, runState: runState(),
@@ -241,17 +252,8 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     const runtimeA = await prepareRuntime(fixture, fixture.alice, binding);
     runtimes.push(runtimeA);
     const first = await publishFirstAutomationRun(fixture, runtimeA, binding, runState());
-    let refusal: unknown = null;
-    let second: Awaited<ReturnType<typeof prepareSecondOnDemandRun>> | null = null;
-    try {
-      const runtimeB = await prepareRuntime(fixture, fixture.bob, binding);
-      runtimes.push(runtimeB);
-      second = await prepareSecondOnDemandRun(fixture, {
-        responsibleUserId: fixture.bob, runtime: runtimeB, binding, taskSession: first.saved, runState: runState(),
-      });
-    } catch (error) {
-      refusal = error;
-    }
-    expect(refusal !== null || (second !== null && (second.credentialIdentityResetRunId !== null || second.taskResumeSessionId !== first.sessionId))).toBe(true);
+    expect(first.record.personScopedReads).toBe(false);
+    const refusal = await prepareRuntime(fixture, fixture.bob, binding).then(runtime => { runtimes.push(runtime); return null; }, error => error);
+    expect(readAiConnectionConfigurationFailure(refusal)).toBe("ai_connection_credential_not_shared");
   }, 120_000);
 });
