@@ -10,12 +10,14 @@ import { createLocalDiskStorageProvider } from "../../storage/local-disk-provide
 import { createStorageService } from "../../storage/service.js";
 import { currentControllerProcessStamp } from "../controller-process-identity.js";
 import { createDecisionWakeOriginAgent } from "../decision-wakeup.js";
+import { boardAuthService } from "../board-auth.js";
 import { findAutomaticSteeringHead } from "../../modules/wake-queue/adapters/queued-comment-board-postgres.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "./retries.js";
 import { SERVER_RESTART_RETRY_MAX_ATTEMPTS } from "../execution-recovery-attempt.js";
 import { waitForCondition } from "../../__tests__/helpers/native-restart.js";
 import { cp, mkdir, readFile, writeFile } from "node:fs/promises";
 import { scopedRunnerdStateRoot } from "../native-runtime/native-session-executor.js";
+import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { materializeNativeResumeRefusedContinuation } from "../native-runtime/native-provider-capacity-retry.js";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
@@ -497,19 +499,150 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       authReady: true, authPublicBaseUrl: origin, companyDeletionEnabled: false, instanceId: randomUUID(),
       localPluginDir: join(root, "plugins"), managedPluginAutoInstall: [], decisionServiceOptions: { wakeOriginAgent: createDecisionWakeOriginAgent(heartbeat.wakeup) },
       betterAuthHandler: createBetterAuthHandler(auth), resolveSession: req => resolveBetterAuthSession(auth, req) });
-    return async (userId: string, path: string, body: Record<string, unknown>) => {
+    const signIn = async (userId: string) => {
       const [user] = await db.select().from(authUsers).where(eq(authUsers.id, userId));
       const password = randomUUID();
       await db.insert(authAccounts).values({ id: randomUUID(), issuer: "local:credential", accountId: userId, providerId: "credential",
         userId, password: await hashPassword(password), createdAt: new Date(), updatedAt: new Date() });
       const browser = request.agent(api!).set("Origin", origin);
       await browser.post("/api/auth/sign-in/email").send({ email: user!.email, password }).expect(200);
-      const response = await browser.post(`/api/${path}`).send(body);
+      return browser;
+    };
+    const boardKey = async (userId: string) => {
+      const { token } = await boardAuthService(db).createNamedBoardApiKey({ userId, companyId, name: "Conversation" });
+      return request.agent(api!).set("Origin", origin).set("Authorization", `Bearer ${token}`);
+    };
+    return Object.assign(async (userId: string, path: string, body: Record<string, unknown>) => {
+      const response = await (await signIn(userId)).post(`/api/${path}`).send(body);
       expect(response.status).toBeLessThan(300);
       expect(response.body.id).toBeTruthy();
       return response.body.id as string;
-    };
+    }, { signIn, boardKey });
   }
+
+  const taskWakes = (issueId: string) => db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
+    eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`)).orderBy(asc(agentWakeupRequests.requestedAt));
+
+  realProcessIt.each([true, false])("a queued revision keeps the authority of exactly the saved text (edited: %s)", async edited => {
+    const board = await openBoard();
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    const release = await occupySlot();
+    await deliver();
+    await drain();
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier.status).toBe("queued");
+    const browser = await (edited ? board.signIn(commenter) : board.boardKey(commenter));
+    const path = `/api/issues/${f.issueId}/queued-comments`;
+    const { body: queue } = await browser.get(path).expect(200);
+    expect(queue.entries).toMatchObject([{ comment: { id: f.commentId }, canEdit: true }]);
+    const body = edited ? "The edited instruction replaces the earlier one." : queue.entries[0].comment.body;
+    await browser.patch(`${path}/${f.commentId}`).send({ queueId: queue.queueId, revision: queue.revision, body }).expect(200);
+    await release();
+    await drain();
+    const current = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
+    const person = edited ? commenter : owner;
+    expect.soft(current).toMatchObject({ status: "succeeded", responsibleUserId: person });
+    const account = current.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined;
+    expect.soft(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, person]);
+    const accepted = await db.select({ user: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause })
+      .from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.runId, carrier.id),
+        eq(runIdentityContexts.messageId, f.commentId), eq(runIdentityContexts.status, "accepted")));
+    expect.soft(accepted).toEqual([{ user: person, cause: edited ? "instruction" : "restart_recovery" }]);
+    const submitted = await db.select({ carried: sql<boolean>`position(${body as string} in ${heartbeatRunEvents.payload}::text) > 0` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        eq(heartbeatRunEvents.runId, carrier.id)));
+    expect(submitted).toEqual([{ carried: true }]);
+  }, 60_000);
+
+  realProcessIt("a failed Pi setup hands the recovered instruction back to its author once", async () => {
+    const board = await openBoard();
+    pi = true;
+    const setPi = (level: string) => db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn", piRpcThinkingLevel: level } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await setPi("medium");
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    await setPi("not-a-thinking-level");
+    await deliver();
+    await drain();
+    const failed = (await runs(f.issueId)).at(-1)!;
+    expect(failed).toMatchObject({ status: "failed", resultJson: { executionRecovery: { providerWorkStarted: false } } });
+    expect(failed.error).toContain("pi_thinking_level_invalid");
+    expect(await opens()).toHaveLength(1);
+    const handbacks = async () => (await taskWakes(f.issueId)).filter(w => w.payload?.preDispatchSourceRunId === failed.id);
+    expect.soft(await handbacks()).toMatchObject([{ status: "deferred_issue_execution", runId: null,
+      requestedByActorType: "user", requestedByActorId: commenter, payload: { preDispatchInputOnly: true, commentId: f.commentId } }]);
+    await requeueNativePreDispatchInput(db, { id: failed.id, companyId });
+    expect(await handbacks()).toHaveLength(1);
+    await setPi("medium");
+    const browser = await board.boardKey(commenter);
+    const note = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "Carry the waiting message now." }).expect(201);
+    await waitForCondition("author's Send", async () => (await taskWakes(f.issueId)).some(w => w.payload?.commentId === note.body.id));
+    await drain();
+    const followup = (await runs(f.issueId)).at(-1)!;
+    expect(followup).toMatchObject({ status: "succeeded", responsibleUserId: commenter });
+    expect(followup.contextSnapshot?.parkedInputTaken).toMatchObject({ commentIds: [f.commentId] });
+    expect(await handbacks()).toMatchObject([{ status: "coalesced", runId: followup.id }]);
+  }, 60_000);
+
+  realProcessIt.each(["send first", "resume first"] as const)("a refused Resume cannot consume a deferred Send: %s", async order => {
+    const board = await openBoard();
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    const release = await occupySlot();
+    await deliver();
+    await drain();
+    const browser = await board.boardKey(commenter);
+    const deferred = async () => (await taskWakes(f.issueId)).filter(w => w.status === "deferred_issue_execution");
+    const resume = () => browser.post(`/api/agents/${agentId}/wakeup`).send({ source: "on_demand", triggerDetail: "manual",
+      reason: "resume_process_lost_run", payload: { issueId: f.issueId, taskId: f.issueId, resumeFromRunId: f.runId } }).expect(202);
+    if (order === "resume first") await resume();
+    const note = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "A note independent of Resume." }).expect(201);
+    await waitForCondition("receipt for the independent message", async () => (await taskWakes(f.issueId)).some(w => w.payload?.commentId === note.body.id));
+    if (order === "send first") await resume();
+    const waiting = await deferred();
+    expect.soft(waiting.map(w => [w.payload?.resumeFromRunId ?? null, w.payload?.commentId ?? null])).toEqual(
+      expect.arrayContaining([[f.runId, null], [null, note.body.id]]));
+    await release();
+    await drain();
+    await drain();
+    const all = await runs(f.issueId);
+    const resumed = all.filter(r => r.contextSnapshot?.resumeFromRunId === f.runId);
+    expect.soft(resumed.every(r => !r.contextSnapshot?.wakeCommentIds)).toBe(true);
+    const sends = all.filter(r => (r.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(note.body.id));
+    expect(sends.map(r => [r.status, r.responsibleUserId, r.contextSnapshot?.resumeFromRunId ?? null])).toEqual([["succeeded", commenter, null]]);
+  }, 60_000);
+
+  realProcessIt("a Send before promotion cannot overtake or append the saved recovery input", async () => {
+    const postAs = await openBoard();
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    const release = await occupySlot();
+    const browser = await postAs.boardKey(commenter);
+    const reply = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "Follow up before recovery promotion." }).expect(201);
+    const later = reply.body.id;
+    await waitForCondition("new comment admission", async () => (await taskWakes(f.issueId)).some(w => w.payload?.commentId === later));
+    await deliver();
+    await drain();
+    await release();
+    await drain();
+    await drain();
+    const consumers = (await runs(f.issueId)).filter(r => r.id !== f.priorRunId && r.id !== f.runId);
+    const submissions = await db.select({ runId: heartbeatRunEvents.runId,
+      later: sql<boolean>`position('Follow up before recovery promotion' in ${heartbeatRunEvents.payload}::text) > 0` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`${heartbeatRunEvents.runId} <> ${f.priorRunId}`)).orderBy(asc(heartbeatRunEvents.id));
+    expect.soft(submissions).toEqual([{ runId: consumers[0]?.id, later: false }, { runId: consumers[1]?.id, later: true }]);
+    expect.soft(consumers.map(r => [r.status, r.responsibleUserId, r.contextSnapshot?.wakeCommentIds])).toEqual([
+      ["succeeded", owner, [f.commentId]], ["succeeded", commenter, [later]],
+    ]);
+    for (const run of consumers) {
+      const claimed = run.contextSnapshot?.firstTurnQueuedInput as { commentIds?: string[] } | undefined;
+      expect(claimed?.commentIds ?? []).not.toContain(f.commentId);
+    }
+  }, 60_000);
 
   realProcessIt("keeps a later HTTP instruction separate from the task owner's recovered input", async () => {
     const postAs = await openBoard();
