@@ -13,6 +13,7 @@ import { notifyDeferredExecutionWork } from "../../../services/deferred-executio
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
+import { boundRunIssueId, boundRunIssueIdSql } from "../../../services/run-task-binding.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
 import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
@@ -1952,7 +1953,9 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
         if (input.resumeStrandedQueue && (!run.finishedAt || !["succeeded", "failed", "cancelled", "timed_out", "interrupted"].includes(run.status))) {
           return { outcome: { kind: "released" }, postCommitEffects: [], run: runSnapshot };
         }
-        const contextIssueId = readNonEmptyString(parseObject(run.contextSnapshot).issueId);
+        const contextIssueId = input.resumeStrandedQueue
+          ? boundRunIssueId(run)
+          : readNonEmptyString(parseObject(run.contextSnapshot).issueId);
 
         const lockedRows = await tx.execute<{ id: string }>(
           contextIssueId
@@ -2148,8 +2151,7 @@ export function createPostgresWakeQueueAdapter(db: Db, deps: WakeQueuePostgresAd
           settledHoldWakeIds?.length ? sql`(${heartbeatRuns.status} = 'cancelled'
             and ${heartbeatRuns.resultJson}->'savedReceiptReturned' = 'true'::jsonb
             and ${inArray(heartbeatRuns.wakeupRequestId, settledHoldWakeIds)}) is not true` : undefined,
-          or(eq(heartbeatRuns.nativeIssueId, issueRow.id),
-            sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issueRow.id}`),
+          eq(boundRunIssueIdSql(), issueRow.id),
           or(inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
             input.resumeStrandedQueue ? sql`(${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (
               SELECT source.created_at, source.id FROM heartbeat_runs source
