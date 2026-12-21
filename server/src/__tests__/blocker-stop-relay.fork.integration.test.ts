@@ -16,6 +16,7 @@ import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../s
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { CONTINUATION_CAP } from "../services/recovery/assigned-work-invariant.js";
 import { routeApp, seedCompanyWithBoardAccess, useEmbeddedPostgres } from "./helpers/route-test-harness.js";
+import { acknowledgeBlockedNotice } from "./helpers/stop-relay.fork.js";
 
 const HOUR = 60 * 60_000;
 const opaqueKey = /^dependency-stop:[0-9a-f]{64}$/;
@@ -378,6 +379,15 @@ describe("blocker stop relay for dependents", () => {
     const [comment] = await f.comments(f.cId);
     expect(await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId)))
       .toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
+  });
+
+  it.each(["checkout", "response_wake"])("preserves the board's replacement instruction through %s", async path => {
+    const f = await seed();
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [],
+      unblockDescriptor: { owner: "board", action: "Wait for signature" } }).expect(200);
+    await acknowledgeBlockedNotice(ctx.db, f.companyId, f.cId, path);
   });
 
   it.each(["failed setup", "skipped"])("retries only the generic cap comment after %s", async failure => {
