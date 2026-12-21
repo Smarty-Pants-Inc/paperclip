@@ -111,10 +111,13 @@ describe("stalled native run Stop retries", () => {
     const checkpoint = await port.loadSessionCheckpoint();
     expect(persisted.nativeSessionId).toBe(sessionId);
     // A provider save, not admission alone, advances the pointer. Rebinding clears the cursor.
-    async function publish(providerSessionId: string, cursor: string) {
+    async function saveCheckpoint(providerSessionId: string, cursor: string) {
       await port.checkpointSession({ backendKind: "runner", driverKind: persisted.driverKind, sessionId: providerSessionId,
         providerSessionId, cursor, identity, semanticResult: null, terminal: null, activeTurnId: "turn-1", terminalTurns: [],
         pendingRuntimeRequests: [] });
+    }
+    async function publish(providerSessionId: string, cursor: string) {
+      await saveCheckpoint(providerSessionId, cursor);
       const published = await state.upsertTaskSession({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
         sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId }, prepared.configuredModel, prepared.sessionConfigMetadata),
         sessionDisplayId: providerSessionId, lastRunId: id, lastError: null });
@@ -123,11 +126,11 @@ describe("stalled native run Stop retries", () => {
     const started = () => port.appendEvent({ schema: "paperclip.prp.event.v1", schemaVersion: 1, sourceEventId: `${sourceInstanceId}:1`,
       sourceInstanceId, sourceSeq: 1, sourceKind: "runner", runId: id, normalizedSessionId: sessionId,
       eventType: "session.started", priority: 0, emittedAt: new Date().toISOString(), payload: {} });
-    return { sessionId, checkpoint, publish, started, resumeId: prepared.taskResumeSessionId };
+    return { sessionId, checkpoint, saveCheckpoint, publish, started, resumeId: prepared.taskResumeSessionId };
   }
 
   // The tool has not returned. The provider acknowledged the steer but never read the message.
-  async function stalledTurn(provider?: "pi_rpc" | "codex", waiting = true) {
+  async function stalledTurn(provider?: "pi_rpc" | "codex", waiting = true, checkpointOnly = false) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID(), runId = randomUUID();
     const opening = randomUUID(), commentId = randomUUID(), wakeId = randomUUID();
     const progress = new Date(Date.now() - 31 * 60_000), ack = new Date(progress.getTime() + 60_000);
@@ -158,7 +161,11 @@ describe("stalled native run Stop retries", () => {
     await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, issueId));
     const saved = provider ? await admit(runId, issueId) : null;
     const providerSessionId = randomUUID();
-    await saved?.publish(providerSessionId, "42");
+    if (saved && checkpointOnly) {
+      await saved.saveCheckpoint(providerSessionId, "42");
+      // The run has its own checkpoint, but the task has only the empty session row.
+      await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId });
+    } else await saved?.publish(providerSessionId, "42");
     await db.insert(heartbeatRunEvents).values([
       { companyId, runId, agentId, seq: 1, eventType: "item.started", sourceEventId: "tool", createdAt: progress,
         payload: { prpEvent: { turnId: "turn-1", itemId: "call-1", payload: { kind: "builtinToolCall" } } } },
@@ -188,8 +195,8 @@ describe("stalled native run Stop retries", () => {
     return runs.filter(row => row.contextSnapshot?.issueId === issueId && row.contextSnapshot.previousRunId === runId);
   }
 
-  async function start(provider: "pi_rpc" | "codex", waiting = true, mismatch?: "pointer" | "checkpoint") {
-    const f = await stalledTurn(provider, waiting);
+  async function start(provider: "pi_rpc" | "codex", waiting = true, mismatch?: "pointer" | "checkpoint" | "unpublished") {
+    const f = await stalledTurn(provider, waiting, mismatch === "unpublished");
     const { runId, issueId, companyId, agentId, commentId, wakeId } = f;
     if (mismatch === "checkpoint") await db.update(heartbeatRuns).set({
       runnerProfileJson: sql`jsonb_set(${heartbeatRuns.runnerProfileJson}, '{sessionCheckpoint,identity,runId}', to_jsonb(${randomUUID()}::text))`,
@@ -238,6 +245,15 @@ describe("stalled native run Stop retries", () => {
     await expectOneSuccessor(f);
   }, 60_000);
 
+  it("names the missing task save when only the stalled run has a checkpoint", async () => {
+    const f = await start("pi_rpc", true, "unpublished");
+    expect(f.next.contextSnapshot?.forceFreshSession).toBe(true);
+    const [action] = await actions(f.issueId);
+    expect(action?.nextAction).toContain("stalled_session_not_saved");
+    expect(action?.nextAction).toContain("The stopped run's conversation was never saved to the task, so it cannot be resumed.");
+    expect(action?.nextAction).not.toContain("no longer points");
+  }, 60_000);
+
   it.each(["pointer", "checkpoint"] as const)("starts fresh and names a mismatched %s", async mismatch => {
     const f = await start("pi_rpc", true, mismatch);
     const code = mismatch === "pointer" ? "stalled_session_pointer_mismatch" : "stalled_checkpoint_mismatch";
@@ -245,8 +261,11 @@ describe("stalled native run Stop retries", () => {
     const launch = await admit(f.next.id, f.issueId);
     expect(launch.sessionId).not.toBe(f.saved.sessionId);
     expect(launch.checkpoint).toBeFalsy();
-    expect(await actions(f.issueId)).toMatchObject([{ nextAction: expect.stringContaining(code),
+    const decisions = await actions(f.issueId);
+    expect(decisions).toMatchObject([{ nextAction: expect.stringContaining(code),
       evidence: { freshContinuation: { sessionKeepRefusal: { code } } } }]);
+    if (mismatch === "pointer")
+      expect(decisions[0]?.nextAction).toContain("The task no longer points to the stopped run's saved conversation.");
   }, 60_000);
 
   it("names a later configuration refusal on the task when the new session starts", async () => {

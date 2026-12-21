@@ -9,6 +9,7 @@ import { nativeSha256 } from "./native-runtime/canonical.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
 import { FRESH_CONTINUATION_SCHEMA } from "./recovery/continuation-ledger.js";
 import { readRunCancellation } from "./run-cancellation.js";
+import { boundRunIssueIdSql } from "./run-task-binding.js";
 
 type Run = typeof heartbeatRuns.$inferSelect;
 type Source = Pick<Run, "id" | "companyId" | "agentId" | "nativeIssueId" | "nativeSessionId" | "runtimeMode" |
@@ -50,12 +51,24 @@ async function publishedPoint(db: Db, run: Source, issueId: string): Promise<{ p
     typeof checkpoint.providerSessionId !== "string" || !checkpoint.providerSessionId ||
     typeof checkpoint.cursor !== "string" || !Number.isSafeInteger(cursor) || cursor <= 0 || String(cursor) !== checkpoint.cursor)
     return { refusal: { code: "stalled_checkpoint_mismatch", detail: "No committed checkpoint matched the stopped run." } };
-  const [pointer] = await db.select({ id: agentTaskSessions.id }).from(agentTaskSessions).where(and(
-    eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
-    eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId),
-    eq(agentTaskSessions.lastRunId, run.id), sql`${agentTaskSessions.sessionParamsJson}->>'sessionId' = ${sessionId}`));
-  return pointer ? { point: { nativeSessionId: sessionId, cursor, digest: nativeSha256(checkpoint) } }
-    : { refusal: { code: "stalled_session_pointer_mismatch", detail: "The task no longer points to the stopped run's saved conversation." } };
+  // A checkpoint on the run does not mean the conversation was published to the task.
+  const stoppedCreatedAt = db.select({ createdAt: heartbeatRuns.createdAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.id, run.id)));
+  const [pointer] = await db.select({
+    lastRunId: agentTaskSessions.lastRunId,
+    sessionId: sql<string | null>`${agentTaskSessions.sessionParamsJson}->>'sessionId'`,
+    laterRunId: heartbeatRuns.id,
+  }).from(agentTaskSessions)
+    .leftJoin(heartbeatRuns, and(eq(heartbeatRuns.id, agentTaskSessions.lastRunId),
+      eq(heartbeatRuns.companyId, run.companyId), eq(heartbeatRuns.agentId, run.agentId),
+      eq(boundRunIssueIdSql(), issueId), gt(heartbeatRuns.createdAt, stoppedCreatedAt)))
+    .where(and(eq(agentTaskSessions.companyId, run.companyId), eq(agentTaskSessions.agentId, run.agentId),
+      eq(agentTaskSessions.adapterType, "paperclip_runner"), eq(agentTaskSessions.taskKey, issueId)));
+  if (pointer?.lastRunId === run.id && pointer.sessionId === sessionId)
+    return { point: { nativeSessionId: sessionId, cursor, digest: nativeSha256(checkpoint) } };
+  if (!pointer?.sessionId?.trim() || (pointer.lastRunId !== run.id && !pointer.laterRunId))
+    return { refusal: { code: "stalled_session_not_saved", detail: "The stopped run's conversation was never saved to the task, so it cannot be resumed." } };
+  return { refusal: { code: "stalled_session_pointer_mismatch", detail: "The task no longer points to the stopped run's saved conversation." } };
 }
 
 // Both carriers persist a wake bound to the successor. A copied context or a bare previousRunId is not a delivery.
