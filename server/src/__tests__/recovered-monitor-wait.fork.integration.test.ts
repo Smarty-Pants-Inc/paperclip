@@ -1,10 +1,10 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { mkdir, rename, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companyMemberships, environmentLeases, environments, heartbeatRuns, issueRecoveryActions,
-  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions } from "@paperclipai/db";
+  issueComments, issueRelations, issues, nativeRunFinalizations, nativeRunResults, plugins, statusDecisions, workAssessments } from "@paperclipai/db";
 import type { Environment, EnvironmentLease, PaperclipPluginManifestV1 } from "@paperclipai/shared";
 import { createMaintenanceS3Boundary } from "./helpers/maintenance/s3-boundary.js";
 import { resolveEnvironmentExecutionTarget } from "../services/environment-execution-target.js";
@@ -27,6 +27,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
   const fixture = nativeRestartFixture();
 
   async function recover(status: "in_progress" | "in_review", scenario: string) {
+    const chat = scenario === "chat" || scenario === "chat after reconciliation";
     const { db, runId, issueId, native } = await fixture.seedRun(randomUUID());
     const { companyId, agentId, runtimeRoot, temporary } = fixture.current;
     vi.stubEnv("DATABASE_URL", temporary.connectionString);
@@ -91,9 +92,9 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, status: "active", membershipRole: "member" });
     await db.update(agents).set({ status: "idle", runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
     await db.update(issues).set({ status, responsibleUserId: userId, checkoutRunId: runId,
-      ...(scenario === "chat" ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 1 } : {}),
+      ...(chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active", conversationSessionGeneration: 1 } : {}),
     }).where(eq(issues.id, issueId));
-    if (scenario === "chat") {
+    if (chat) {
       const [message] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: userId,
         conversationSessionGeneration: 1, body: "Check again later." }).returning();
       await db.update(heartbeatRuns).set({ responsibleUserId: userId,
@@ -129,9 +130,12 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       serverFingerprint, canonicalSha256, schemaStatus: "accepted", resultJson }).returning();
     await db.update(nativeRunFinalizations).set({ phase: "result_accepted", resultId: result.id }).where(eq(nativeRunFinalizations.runId, runId));
     await db.update(heartbeatRuns).set({ nativePhase: "result_accepted" }).where(eq(heartbeatRuns.id, runId));
-    if (scenario === "dependency") {
-      const [prerequisite] = await db.insert(issues).values({ companyId, title: "Review prerequisite", status: "todo" }).returning();
-      await db.insert(issueRelations).values({ companyId, issueId: prerequisite.id, relatedIssueId: issueId, type: "blocks" });
+    const reopen = scenario === "reopened prerequisite";
+    const prerequisiteId = randomUUID();
+    if (scenario === "dependency" || reopen) {
+      await db.insert(issues).values({ companyId, id: prerequisiteId, title: "Review prerequisite",
+        status: reopen ? "done" : "todo", completedAt: reopen ? new Date() : null });
+      await db.insert(issueRelations).values({ companyId, issueId: prerequisiteId, relatedIssueId: issueId, type: "blocks" });
     }
     const offline = prepared.remoteRoot + ".offline";
     await rename(prepared.remoteRoot, offline);
@@ -159,13 +163,28 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeTruthy();
     expect(await resumePreservedResultFinalization(db, companyId, runId)).toBe(true);
-    if (scenario === "due" || scenario === "chat") {
+    if (scenario === "due" || chat || reopen) {
       // The schedule elapsed during recovery. Advance only the clock, not the receipt or monitor.
       vi.setSystemTime(new Date(Date.parse(monitor.nextCheckAt) + 1));
       onTestFinished(() => { vi.useRealTimers(); });
     }
     const settle = () => finalizeNativeRun({ db, runId, workspaceFinalizeStatus: "succeeded", projectRunStatus: true });
-    await settle();
+    if (reopen) {
+      // Stop the first assessment INSERT, after arbitration read readiness but before the decision locks the task.
+      const { settling } = await db.transaction(async tx => {
+        await tx.execute(sql`lock table ${workAssessments} in share mode`);
+        const settling = settle();
+        await expect.poll(async () => {
+          const [row] = await tx.execute<{ waiting: boolean }>(sql`select exists(select 1 from pg_locks
+            where relation = 'work_assessments'::regclass and mode = 'RowExclusiveLock' and not granted
+              and pg_backend_pid() = any(pg_blocking_pids(pid))) as waiting`);
+          return row.waiting;
+        }, { timeout: 10_000 }).toBe(true);
+        await issueService(db).update(prerequisiteId, { status: "todo", actorUserId: userId });
+        return { settling };
+      });
+      await settling;
+    } else await settle();
     const [owner] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const decisions = () => db.select().from(statusDecisions).where(eq(statusDecisions.runId, runId));
     const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
@@ -173,7 +192,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     return { db, issueId, agentId, userId, companyId, monitor, owner, task, settle, decisions, holds, resultJson, run };
   }
 
-  it.each([["in_progress", "chat"], ["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
+  it.each([["in_progress", "chat"], ["in_progress", "chat after reconciliation"], ["in_review", "due"], ["in_progress", "future"], ["in_review", "person reopens"]] as const)(
     "settles the preserved %s schedule once: %s", async (status, scenario) => {
       const f = await recover(status, scenario);
       expect.soft(f.owner).toMatchObject({ phase: "committed", failureCode: null });
@@ -184,7 +203,7 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       expect.soft(decisions).toMatchObject([{ reasonCode: "scheduled_monitor_preserved" }]);
       await f.settle();
       expect(await f.decisions()).toEqual(decisions);
-      if (scenario === "chat") {
+      if (scenario === "chat" || scenario === "chat after reconciliation") {
         const binding = { companyId: f.companyId, issueId: f.issueId, runId: f.run.id };
         await recoverCommittedNativeChatResponse(f.db, binding);
         await recoverCommittedNativeChatResponse(f.db, binding);
@@ -218,6 +237,10 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
         // Hold capacity so the durable wake can be counted before a provider runs.
         const [busy] = await f.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "running" }).returning();
         const heartbeat = heartbeatService(f.db);
+        if (scenario === "chat after reconciliation") {
+          await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+          expect.soft(await f.task()).toMatchObject({ status, conversationState: "active" });
+        }
         const tick = await heartbeat.tickIssueMonitors();
         expect.soft(tick.triggered).toBe(scenario === "future" ? 0 : 1);
         await heartbeat.tickIssueMonitors();
@@ -228,12 +251,28 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
       }
     }, 60_000);
 
-  it("commits a dependency wait instead of restoring progress over an open prerequisite", async () => {
-    const f = await recover("in_progress", "dependency");
-    expect(f.owner).toMatchObject({ phase: "committed", failureCode: null });
-    expect(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
-    expect(await f.decisions()).toMatchObject([{ reasonCode: "durable_dependency_blocker_bound" }]);
-    expect(await f.holds()).toHaveLength(0);
+  it.each([["in_progress", "dependency"], ["in_review", "reopened prerequisite"]] as const)(
+    "commits a dependency wait instead of restoring %s over a blocker: %s", async (status, scenario) => {
+      const f = await recover(status, scenario);
+      expect(f.owner).toMatchObject({ phase: "committed", failureCode: null });
+      expect.soft(await f.task()).toMatchObject({ status: "blocked", monitorNextCheckAt: new Date(f.monitor.nextCheckAt) });
+      expect(await f.decisions()).toMatchObject([{ reasonCode: "durable_dependency_blocker_bound" }]);
+      expect(await f.holds()).toHaveLength(0);
+      expect((await heartbeatService(f.db).tickIssueMonitors()).triggered).toBe(0);
+    }, 60_000);
+
+  it("parks the answered chat normally if a person clears the recovered schedule before reconciliation", async () => {
+    const f = await recover("in_progress", "chat");
+    await recoverCommittedNativeChatResponse(f.db, { companyId: f.companyId, issueId: f.issueId, runId: f.run.id });
+    await f.db.transaction(async tx => {
+      const [task] = await tx.select().from(issues).where(eq(issues.id, f.issueId)).for("update");
+      const patch = prepareIssueMonitorUpdate(task, null, { type: "board", userId: f.userId });
+      await tx.update(issues).set(patch).where(eq(issues.id, f.issueId));
+    });
+    const heartbeat = heartbeatService(f.db);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+    expect(await f.task()).toMatchObject({ status: "in_review", conversationState: "waiting", monitorNextCheckAt: null });
+    expect((await heartbeat.tickIssueMonitors()).triggered).toBe(0);
   }, 60_000);
 
   it("still settles a saved response wake without scheduling a monitor", async () => {
