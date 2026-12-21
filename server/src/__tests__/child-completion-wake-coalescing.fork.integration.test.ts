@@ -305,6 +305,20 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     });
   }, 60_000);
 
+  async function prompts(f: Company, run: Awaited<ReturnType<typeof readRun>>) {
+    const previousRunId = randomUUID();
+    const issue = { title: "Parent", description: null };
+    const wakePayload = await buildPaperclipWakePayload({
+      db: ctx.db, companyId: f.companyId, agentId: f.agentId, runId: run.id,
+      contextSnapshot: run.contextSnapshot!,
+      executionContinuationPromise: Promise.resolve({ version: 1, objective: issue.title, messages: [],
+        resumeDelta: { baseRunId: previousRunId, messages: [] } }),
+    });
+    const compact = buildNativeContinuationPrompt({ wakePayload, issue, previousIssue: issue, previousRunId });
+    expect(compact).not.toBeNull();
+    return [renderPaperclipWakePrompt(wakePayload), compact!];
+  }
+
   it("caps merged child summaries at the per-wake limit while keeping every child id once", async () => {
     const f = await seedCompany("Coalesced summaries over cap");
     const parent = await addParentWithQueuedRecovery(f, { identifier: "CAP-1", issueNumber: 1, title: "Parent" });
@@ -351,19 +365,7 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     expect(new Set(snapshot.childIssueIds).size).toBe(childCount);
     expect(snapshot.summaryIds.length).toBeLessThanOrEqual(summaryCap);
     expect(runs[0]!.contextSnapshot?.childIssueSummaryTruncated).toBe(true);
-    const render = async () => {
-      const previousRunId = randomUUID();
-      const issue = { title: "Parent", description: null };
-      const wakePayload = await buildPaperclipWakePayload({
-        db: ctx.db, companyId: f.companyId, agentId: f.agentId, runId: parent.runId,
-        contextSnapshot: runs[0]!.contextSnapshot!,
-        executionContinuationPromise: Promise.resolve({ version: 1, objective: issue.title, messages: [],
-          resumeDelta: { baseRunId: previousRunId, messages: [] } }),
-      });
-      const compact = buildNativeContinuationPrompt({ wakePayload, issue, previousIssue: issue, previousRunId });
-      expect(compact).not.toBeNull();
-      return [renderPaperclipWakePrompt(wakePayload), compact!];
-    };
+    const render = () => prompts(f, runs[0]!);
     for (const prompt of await render()) {
       expect.soft(prompt).toContain("Child 21 report.");
       expect.soft(prompt).toContain(childIds[19]);
@@ -403,6 +405,61 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
     expect(prompt).toContain("Report 21.");
     expect(prompt).toContain(ids[19]);
     expect(prompt.match(/Report \d+\./g)).toHaveLength(20);
+  }, 60_000);
+
+  it.each(["run", "agent"])("honors the %s trust boundary for detached reports and overflow IDs", async source => {
+    const f = await seedCompany("Restricted reader");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "TR-1", issueNumber: 1, title: "Parent" });
+    const ids = await Promise.all(Array.from({ length: 22 }, (_, i) => createChild(f, parent.parentId, {
+      identifier: `TR-${i + 2}`, issueNumber: i + 2, title: `Child ${i + 1}`, report: `Report ${i + 1}.`,
+    })));
+    await ctx.db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, f.companyId),
+      eq(issues.parentId, parent.parentId), inArray(issues.id, ids.slice(0, 21))));
+    await patchIssue(f, ids[21]!, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, ids[21]!);
+    const policy = { trustPreset: LOW_TRUST_REVIEW_PRESET, authorizationPolicy: {
+      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: parent.parentId },
+    } };
+    if (source === "agent") await ctx.db.update(agents).set({ permissions: policy })
+      .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)));
+    else await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...(await readRun(parent.runId)).contextSnapshot, executionPolicy: policy,
+    } }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, parent.runId)));
+    const run = await readRun(parent.runId);
+    for (const prompt of await prompts(f, run)) {
+      expect(prompt).toContain(ids[20]);
+      expect(prompt).toContain("Report 22.");
+    }
+    for (const id of ids.slice(-2)) await patchIssue(f, id, { parentId: null });
+    for (const prompt of await prompts(f, run)) {
+      expect.soft(prompt).not.toContain(ids[20]);
+      expect.soft(prompt).not.toContain(ids[21]);
+      expect.soft(prompt).not.toMatch(/TR-2[23]|(?:Report|Child) 2[12]\b/);
+      expect(prompt).toContain(ids[19]);
+      expect(prompt).toContain("Report 19.");
+    }
+  }, 60_000);
+
+  it("withholds tagged low-trust bodies before clipping both ordinary and finishing reports", async () => {
+    const f = await seedCompany("Quarantined completion");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "TAG-1", issueNumber: 1, title: "Parent" });
+    const ids = await Promise.all(Array.from({ length: 21 }, (_, i) => createChild(f, parent.parentId, {
+      identifier: `TAG-${i + 2}`, issueNumber: i + 2, title: `Child ${i + 1}`,
+      report: i === 0 || i === 20 ? `UNPROMOTED-${i}-${"x".repeat(2048)}` : `Report ${i + 1}.`,
+      quarantined: i === 0 || i === 20,
+    })));
+    await ctx.db.update(issues).set({ status: "done" }).where(and(eq(issues.companyId, f.companyId),
+      eq(issues.parentId, parent.parentId), inArray(issues.id, ids.slice(0, 20))));
+    await patchIssue(f, ids[20]!, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, ids[20]!);
+    const run = await readRun(parent.runId);
+    for (const prompt of await prompts(f, run)) {
+      expect.soft(prompt.includes("UNPROMOTED-")).toBe(false);
+      expect.soft(prompt.split(LOW_TRUST_QUARANTINED_BODY)).toHaveLength(3);
+      expect(prompt).toContain("Report 19.");
+      expect(prompt).toContain("TAG-22");
+    }
+    expect.soft(childSnapshot(run).summaries.filter(row => row.summary === LOW_TRUST_QUARANTINED_BODY)).toHaveLength(2);
   }, 60_000);
 
   it("control: one child completing alone keeps its single id and summary", async () => {
