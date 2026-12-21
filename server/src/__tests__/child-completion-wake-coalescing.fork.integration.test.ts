@@ -6,6 +6,7 @@ import { expect, it } from "vitest";
 import {
   agents,
   agentWakeupRequests,
+  authUsers,
   heartbeatRuns,
   issueComments,
   issues,
@@ -66,6 +67,9 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
 
   async function seedCompany(label: string) { // guard run keeps queued recovery parked
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(ctx.db, label);
+    // The run's responsible-user check requires a live account as well as the board membership.
+    await ctx.db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`,
+      createdAt: new Date(), updatedAt: new Date() });
     const [agent] = await ctx.db
       .insert(agents)
       .values({
