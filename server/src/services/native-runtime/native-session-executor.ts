@@ -6721,10 +6721,7 @@ async function assertCleanupActivationCommitted(
   rmSync(path);
 }
 
-/** Read-only admission evidence for an explicit retry of a terminal failed
- * run. Never migrate/archive state, release an owner, or contact a provider.
- * Normal executor admission independently verifies the state again. */
-export function nativeFailedRunRetryStateIsSafe(input: {
+export type NativeFailedRunRetryStateInput = {
   execution: unknown;
   companyId: string;
   issueId: string;
@@ -6738,7 +6735,29 @@ export function nativeFailedRunRetryStateIsSafe(input: {
   processGroupId: number | null;
   recoveryMode: "bootstrap_retry" | "exact_checkpoint_resume";
   allowVerifiedBackup: boolean;
-}): boolean {
+};
+
+export const NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL = "native_harness_backup_restore_unavailable";
+/** A local retry-state miss could not be restored from a verified store copy.
+ * Admission refuses retryably instead of treating the missing copy as a fresh
+ * conversation. */
+export class NativeHarnessBackupRestoreRefusalError extends Error {
+  readonly code = NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL;
+  readonly retryable = true;
+  constructor(readonly reason: string, options?: ErrorOptions) {
+    super(NATIVE_HARNESS_BACKUP_RESTORE_REFUSAL, options);
+    this.name = "NativeHarnessBackupRestoreRefusalError";
+  }
+}
+
+type NativeFailedRunRetryState =
+  | { kind: "safe" }
+  | { kind: "denied" }
+  | { kind: "missing_backup"; execution: NativeExecutionInput; root: string };
+
+function evaluateNativeFailedRunRetryState(input: NativeFailedRunRetryStateInput): NativeFailedRunRetryState {
+  const denied = { kind: "denied" } as const;
+  const safe = { kind: "safe" } as const;
   try {
     const execution = parseNativeExecutionInput(input.execution);
     if (
@@ -6749,25 +6768,25 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       nativeSessionKey(execution) !== input.nativeSessionId ||
       !input.runnerInstanceId
     )
-      return false;
+      return denied;
     const scope = nativeSessionScopeKey(execution);
     if (
       executingRunnerdSessionScopes.has(scope) ||
       initializingSessionToolAuthorities.has(scope) ||
       warmNativeSessions.has(scope)
     )
-      return false;
+      return denied;
     for (const [id, group] of [
       [input.processPid, false],
       [input.processGroupId, true],
     ] as const) {
       if (id === null) continue;
-      if (!Number.isSafeInteger(id) || id <= 0) return false;
+      if (!Number.isSafeInteger(id) || id <= 0) return denied;
       try {
         process.kill(group ? -id : id, 0);
-        return false;
+        return denied;
       } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return false;
+        if ((error as NodeJS.ErrnoException).code !== "ESRCH") return denied;
       }
     }
     const root = scopedRunnerdStateRoot(execution);
@@ -6781,11 +6800,11 @@ export function nativeFailedRunRetryStateIsSafe(input: {
           throwIfNoEntry: false,
         })
       )
-        return false;
+        return denied;
       // A missing root after quarantine is not proof of a clean bootstrap.
       const quarantine = resolve(runnerdStateBase(), "quarantine");
       if (lstatSync(quarantine, { throwIfNoEntry: false })) {
-        if (!isSafeNativeStateDirectory(quarantine)) return false;
+        if (!isSafeNativeStateDirectory(quarantine)) return denied;
         const directory = opendirSync(quarantine);
         try {
           const prefixes = [
@@ -6800,13 +6819,13 @@ export function nativeFailedRunRetryStateIsSafe(input: {
               count >= 4096 ||
               prefixes.some((prefix) => entry.name.startsWith(prefix))
             )
-              return false;
+              return denied;
           }
         } finally {
           directory.closeSync();
         }
       }
-      return true;
+      return safe;
     }
     const identity = readRunnerdDurableIdentity(root);
     if (
@@ -6814,7 +6833,7 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       !durableIdentityMatchesExecution(identity, execution) ||
       identity.runnerInstanceId !== input.runnerInstanceId
     )
-      return false;
+      return denied;
     let stateRoot = root;
     const direct = runnerdAuthorityLifecycle(root, identity);
     if (direct === "absent" && input.allowVerifiedBackup) {
@@ -6823,11 +6842,11 @@ export function nativeFailedRunRetryStateIsSafe(input: {
         execution,
         runnerInstanceId: input.runnerInstanceId,
       });
-      if (!backup) return false;
+      if (!backup) return { kind: "missing_backup", execution, root };
       stateRoot = backup.root;
     }
     if (runnerdAuthorityLifecycle(stateRoot, identity) !== "suspended")
-      return false;
+      return denied;
     const runnerState = record(
       JSON.parse(
         readBoundedNativeFile(
@@ -6847,13 +6866,13 @@ export function nativeFailedRunRetryStateIsSafe(input: {
       !Array.isArray(runnerState.outbox) ||
       runnerState.outbox.length !== 0
     )
-      return false;
+      return denied;
     const providerFile = resolve(
       stateRoot,
       "runner",
       runnerProviderStateFilename(execution),
     );
-    if (input.recoveryMode === "bootstrap_retry") return false;
+    if (input.recoveryMode === "bootstrap_retry") return denied;
     const providerState = record(
       JSON.parse(
         readBoundedNativeFile(
@@ -6872,20 +6891,59 @@ export function nativeFailedRunRetryStateIsSafe(input: {
         0 ||
       providerState.activeProviderResultFingerprint != null
     )
-      return false;
+      return denied;
     const providerIdentity = providerSessionIdentityFromDurableProviderState({
       execution,
       providerState,
     });
-    return (
-      !!input.providerSessionId &&
+    return !!input.providerSessionId &&
       providerIdentity.providerSessionId === input.providerSessionId &&
       providerIdentity.providerBackendSessionId ===
         input.providerBackendSessionId
-    );
+      ? safe
+      : denied;
   } catch {
-    return false;
+    return denied;
   }
+}
+
+/** Read-only admission evidence for an explicit retry of a terminal failed
+ * run. Never migrate/archive state, release an owner, or contact a provider.
+ * Normal executor admission independently verifies the state again. */
+export function nativeFailedRunRetryStateIsSafe(input: NativeFailedRunRetryStateInput): boolean {
+  return evaluateNativeFailedRunRetryState(input).kind === "safe";
+}
+
+/** Retry admission checks the local suspended state first. On a local miss,
+ * restore the same integrity-checked store copy through the existing store
+ * restore path, then re-check the exact retry proof. A missing or corrupt copy
+ * is a typed, retryable refusal and never a fresh conversation. */
+export async function restoreNativeHarnessBackupForFailedRunRetry(
+  db: Db,
+  input: NativeFailedRunRetryStateInput,
+): Promise<boolean> {
+  const initial = evaluateNativeFailedRunRetryState(input);
+  if (initial.kind === "safe") return true;
+  if (initial.kind !== "missing_backup") return false;
+  const storage = durableNativeHarnessStorage();
+  if (!storage) throw new NativeHarnessBackupRestoreRefusalError("storage_unavailable");
+  let restored: boolean;
+  try {
+    restored = await restoreDurableNativeHarnessBackup({
+      db,
+      storage,
+      companyId: initial.execution.binding.companyId,
+      scopeDigest: createHash("sha256").update(nativeSessionScopeKey(initial.execution)).digest("hex"),
+      backupRoot: harnessBackupRoot(initial.root),
+      replaceLocal: true,
+      downloadIdleTimeoutMs: NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified", { cause: error });
+  }
+  if (!restored) throw new NativeHarnessBackupRestoreRefusalError("store_copy_missing");
+  if (evaluateNativeFailedRunRetryState(input).kind === "safe") return true;
+  throw new NativeHarnessBackupRestoreRefusalError("store_copy_unverified");
 }
 
 /** Physical half of retrying a request rejected before provider admission.

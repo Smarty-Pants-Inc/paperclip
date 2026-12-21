@@ -74,9 +74,10 @@ import {
 } from "@paperclipai/shared";
 
 import {
-  nativeFailedRunRetryStateIsSafe,
+  NativeHarnessBackupRestoreRefusalError,
   nativePreProviderRetryAfterCleanupStateIsSafe,
   nativeProviderRecoveryEvidence,
+  restoreNativeHarnessBackupForFailedRunRetry,
 } from "../native-runtime/native-session-executor.js";
 
 import {
@@ -803,7 +804,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
       (checkpoint?.providerSessionId != null &&
         (typeof checkpoint.providerSessionId !== "string" ||
           checkpoint.providerSessionId.trim().length === 0)) ||
-      !nativeFailedRunRetryStateIsSafe({
+      !(await restoreNativeHarnessBackupForFailedRunRetry(tx as unknown as Db, {
         execution: run.runnerProfileJson?.nativeExecutionInput,
         companyId,
         issueId: source.issueId,
@@ -825,7 +826,7 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           | "bootstrap_retry"
           | "exact_checkpoint_resume",
         allowVerifiedBackup: leases.length > 0,
-      })
+      }))
     )
       throw failedChatRetryDenied();
   }
@@ -2114,6 +2115,22 @@ export function createChatFailedRunRetry(db: Db, options: ChatFailedRunRetryOpti
           "chat_failed_run_retry_not_authorized",
           "chat_action_authorization_changed",
         ].includes(String(error.details.code));
+      if (error instanceof NativeHarnessBackupRestoreRefusalError) {
+        const retryable = Number.isSafeInteger(previousAttemptCount) && previousAttemptCount >= 0 && previousAttemptCount < 8;
+        return settle(retryable ? "issued" : "failed", {
+          code: "failed_chat_retry_backup_unavailable",
+          reason: error.reason,
+          retryable,
+          attemptCount,
+          ...(retryable
+            ? {
+                retryAt: new Date(
+                  Date.now() + Math.min(5_000, attemptCount * 250),
+                ).toISOString(),
+              }
+            : {}),
+        });
+      }
       if (receipt) {
         if (denied && typeof claimed.payload.taskRetryIntentId === "string" &&
             receipt.status === "deferred_issue_execution" && !receipt.runId &&
