@@ -1517,7 +1517,7 @@ const mcpSkillsBoardOperations = [
 
 // These operations require a board connection manager, not delegated agent access.
 const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
-  reason: z.enum(["session_bus", "status_unanswered"]).optional() }).strict();
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
 const agyBoardOperations = [
   ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
     z.array(z.object({
@@ -4153,6 +4153,7 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
+  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it for anyone but an instance admin.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
