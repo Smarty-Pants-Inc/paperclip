@@ -21,6 +21,8 @@ type NoticeOptions = {
 };
 export type InboundWakeNoticeScope = { companyId: string; issueId?: string };
 export type InboundWakeNoticeCursor = { createdAt: string; id: string };
+export type InboundWakeNoticeScopeRow = { companyId: string; issueId: string };
+export type InboundWakeNoticeScopePage = { rows: InboundWakeNoticeScopeRow[]; complete: boolean; nextCursor: InboundWakeNoticeCursor | null };
 type NoticeCandidate = { action: typeof chatActions.$inferSelect; cursorCreatedAt: string };
 
 export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
@@ -135,16 +137,49 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     return Boolean(link);
   }
 
-  function noticeCandidateQuery(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+  // Keep UUID columns indexable. Match only canonical lowercase UUID text,
+  // preserving the old comparison while malformed payloads match nothing.
+  const payloadUuid = (value: SQL) =>
+    sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
+  const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
+  const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
+  const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
+  const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
+
+  // Fork: every candidate query starts from chat_actions' own partial index.
+  // The materialized CTE fixes the candidate set and its (created_at, id) order
+  // before the planner sees the joins, so it cannot drive the join from
+  // chat_endpoints/chat_conversations and rebuild chat_actions_provider_action_uq
+  // per conversation. The literal predicates let a generic plan prove
+  // chat_actions_wake_notice_created_idx.
+  function noticeCandidateSource(cursor: InboundWakeNoticeCursor | null, scope?: InboundWakeNoticeScope) {
+    const companyFilter = scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``;
+    const cursorFilter = cursor
+      ? sql`and (${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
+      : sql``;
+    return sql`(
+      with "chat_action_candidates" as materialized (
+        select * from ${chatActions}
+        where ${chatActions.kind} = 'inbound_wakeup'
+          and ${chatActions.status} in ('processed', 'failed')
+          and "payload"->>'version' = '1'
+          and "principal_id" is not null
+          and (case when "payload"->>'issueId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then ("payload"->>'issueId')::uuid end) is not null
+          and (case when "payload"->>'agentId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then ("payload"->>'agentId')::uuid end) is not null
+          ${companyFilter}
+          ${cursorFilter}
+        order by ${chatActions.createdAt} asc, ${chatActions.id} asc
+      )
+      select * from "chat_action_candidates"
+    ) as "chat_actions"`;
+  }
+
+  function noticeCandidateQuery(
+    cursor: InboundWakeNoticeCursor | null,
+    scope?: InboundWakeNoticeScope,
+    source: SQL = noticeCandidateSource(cursor, scope),
+  ) {
     const owner = alias(agentWakeupRequests, "chat_notice_owner");
-    // Keep UUID columns indexable. Match only canonical lowercase UUID text,
-    // preserving the old comparison while malformed payloads match nothing.
-    const payloadUuid = (value: SQL) =>
-      sql<string>`(case when ${value} ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (${value})::uuid end)`;
-    const payloadIssueId = payloadUuid(sql`${chatActions.payload}->>'issueId'`);
-    const payloadAgentId = payloadUuid(sql`${chatActions.payload}->>'agentId'`);
-    const payloadCommentId = payloadUuid(sql`${chatActions.payload}->>'commentId'`);
-    const coalescedOwnerId = sql`${agentWakeupRequests.payload}->>'coalescedIntoWakeupRequestId'`;
     const removedCommentState = db
       .select({ ok: sql<boolean>`true`.as("notice_source_removed") })
       .from(issueComments)
@@ -188,9 +223,26 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     // A bounded keyset sweep, not an in-memory work queue. Advancing even past
     // revoked candidates prevents an inaccessible old message starving others.
     return db
-      .select({ action: chatActions, cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`,
-        issueId: payloadIssueId.as("notice_issue_id") })
-      .from(chatActions)
+      .select({
+        action: {
+          id: sql<string>`${chatActions.id}`.as("id"),
+          companyId: sql<string>`${chatActions.companyId}`.as("company_id"),
+          endpointId: sql<string>`${chatActions.endpointId}`.as("endpoint_id"),
+          deliveryId: sql<string | null>`${chatActions.deliveryId}`.as("delivery_id"),
+          conversationId: sql<string | null>`${chatActions.conversationId}`.as("conversation_id"),
+          principalId: sql<string | null>`${chatActions.principalId}`.as("principal_id"),
+          kind: sql<string>`${chatActions.kind}`.as("kind"),
+          providerActionId: sql<string>`${chatActions.providerActionId}`.as("provider_action_id"),
+          payload: sql<Record<string, unknown>>`${chatActions.payload}`.as("payload"),
+          status: sql<string>`${chatActions.status}`.as("status"),
+          result: sql<Record<string, unknown> | null>`${chatActions.result}`.as("result"),
+          createdAt: sql<Date>`${chatActions.createdAt}`.mapWith(chatActions.createdAt).as("created_at"),
+          updatedAt: sql<Date>`${chatActions.updatedAt}`.mapWith(chatActions.updatedAt).as("updated_at"),
+        },
+        cursorCreatedAt: sql<string>`${chatActions.createdAt}::text`.as("cursor_created_at"),
+        issueId: payloadIssueId.as("notice_issue_id"),
+      })
+      .from(source)
       .innerJoin(
         agentWakeupRequests,
         eq(agentWakeupRequests.id, chatActions.id),
@@ -404,12 +456,94 @@ export function createInboundWakeNotices(db: Db, options: NoticeOptions) {
     return retryInserted + (await projectNotices(candidates)).inserted;
   }
 
-  async function loadInboundWakeNoticeScopes(scope?: InboundWakeNoticeScope, signal?: AbortSignal) {
+  // Fork: the unscoped discovery is a bounded keyset page. The candidate page
+  // is materialized from chat_actions_wake_notice_created_idx with literal
+  // predicates, ordered by (created_at, id), and limited to one page; the
+  // remaining joins then qualify only that page. Callers that need the page
+  // contract pass the page options; the two-argument API keeps its array result.
+  async function loadInboundWakeNoticeScopePage(
+    scope: InboundWakeNoticeScope | undefined,
+    page: { cursor?: InboundWakeNoticeCursor | null; limit?: number },
+  ): Promise<InboundWakeNoticeScopePage> {
+    const limit = Math.max(1, Math.min(page.limit ?? 200, 200));
+    const cursor = page.cursor ?? null;
+    const pageCursorFilter = cursor
+      ? sql`and (${chatActions.createdAt}, ${chatActions.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
+      : sql``;
+    const pageCompanyFilter = scope ? sql`and ${chatActions.companyId} = ${scope.companyId}` : sql``;
+    const qualifying = noticeCandidateQuery(null, scope, sql`"inbound_notice_page" as "chat_actions"`);
+    const rows = await db.execute(sql`
+      with "inbound_notice_page" as materialized (
+        select ${chatActions}.* from ${chatActions}
+        where ${chatActions.kind} = 'inbound_wakeup'
+          and ${chatActions.status} in ('processed', 'failed')
+          ${pageCompanyFilter}
+          ${pageCursorFilter}
+        order by ${chatActions.createdAt} asc, ${chatActions.id} asc
+        limit ${limit + 1}
+      ),
+      "qualifying" as materialized (
+        ${qualifying}
+      )
+      select
+        page."id"::text as "id",
+        page."created_at"::text as "cursor_created_at",
+        page."company_id"::text as "company_id",
+        (case when page."payload"->>'issueId' ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then (page."payload"->>'issueId')::uuid end)::text as "notice_issue_id",
+        (qualifying."id" is not null) as "qualifies"
+      from "inbound_notice_page" page
+      left join "qualifying" on "qualifying"."id" = page."id"
+      order by page."created_at" asc, page."id" asc
+    `);
+    const raw = rows as unknown as Array<{
+      id: string;
+      cursor_created_at: string;
+      company_id: string;
+      notice_issue_id: string | null;
+      qualifies: boolean;
+    }>;
+    const pageRows = raw.slice(0, limit);
+    const scopes = new Map<string, InboundWakeNoticeScopeRow>();
+    for (const row of pageRows) {
+      if (!row.qualifies || !row.notice_issue_id) continue;
+      scopes.set(`${row.company_id}:${row.notice_issue_id}`, {
+        companyId: row.company_id,
+        issueId: row.notice_issue_id,
+      });
+    }
+    const hasMore = raw.length > limit;
+    const last = pageRows.at(-1);
+    return {
+      rows: [...scopes.values()],
+      complete: !hasMore,
+      nextCursor: hasMore && last
+        ? { createdAt: last.cursor_created_at, id: last.id }
+        : null,
+    };
+  }
+
+  async function loadInboundWakeNoticeScopes(scope?: InboundWakeNoticeScope, signal?: AbortSignal): Promise<InboundWakeNoticeScopeRow[]>;
+  async function loadInboundWakeNoticeScopes(
+    scope: InboundWakeNoticeScope | undefined,
+    signal: AbortSignal | undefined,
+    page: { cursor?: InboundWakeNoticeCursor | null; limit?: number },
+  ): Promise<InboundWakeNoticeScopePage>;
+  async function loadInboundWakeNoticeScopes(
+    scope?: InboundWakeNoticeScope,
+    signal?: AbortSignal,
+    page?: { cursor?: InboundWakeNoticeCursor | null; limit?: number },
+  ): Promise<InboundWakeNoticeScopeRow[] | InboundWakeNoticeScopePage> {
     signal?.throwIfAborted();
-    if (scope?.issueId) return [{ companyId: scope.companyId, issueId: scope.issueId }];
-    const candidates = noticeCandidateQuery(null, scope).as("inbound_notice_candidates");
-    return db.selectDistinct({ companyId: candidates.action.companyId, issueId: candidates.issueId })
-      .from(candidates);
+    if (scope?.issueId) {
+      const rows = [{ companyId: scope.companyId, issueId: scope.issueId }];
+      return page ? { rows, complete: true, nextCursor: null } : rows;
+    }
+    if (page) return loadInboundWakeNoticeScopePage(scope, page);
+    const candidates = noticeCandidateQuery(null, scope);
+    return db.selectDistinct({
+      companyId: sql<string>`"inbound_notice_candidates"."company_id"`,
+      issueId: sql<string>`"inbound_notice_candidates"."notice_issue_id"`,
+    }).from(sql`(${candidates}) as "inbound_notice_candidates"`);
   }
 
   async function reconcileInboundWakeNotices(input: {
