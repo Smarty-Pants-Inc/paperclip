@@ -909,6 +909,7 @@
     "server/src/__tests__/photon/runtime-shutdown.test.ts": 5035,
     "server/src/__tests__/photon/stop-and-cold-start.test.ts": 10957,
     "server/src/__tests__/photon/transport-resources.test.ts": 795,
+    "server/src/__tests__/pi-checkpoint-handoff.fork.integration.test.ts": 37600,
     "server/src/__tests__/pi-local-adapter-environment.test.ts": 2478,
     "server/src/__tests__/pi-local-execute.test.ts": 3079,
     "server/src/__tests__/pi-local-skill-sync.test.ts": 2794,

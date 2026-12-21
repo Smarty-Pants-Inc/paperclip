@@ -9,6 +9,7 @@ import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
 import { managedAiTaskSessionCompatible, readSharedAudience, readsAreCounted, runsAsPortableTask } from "../managed-ai-session-personal-use.js";
+import { piCheckpointAllowsCarry, PI_NEW_SESSION_REASON, piSessionCarryState } from "../pi-session-carry.js";
 import { createNativeSessionHandoffLoader } from "../native-runtime/native-session-handoff.js";
 import { queuedCommentIdsFromRunContext } from "../../lib/queued-comment-context.js";
 import { agentInstructionsService } from "../agent-instructions.js";
@@ -457,6 +458,22 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (!resetTaskSession && await runContentDeletedPromise) {
     resetTaskSession = true;
     sessionResetReasons.push(DELETED_RUN_CONTENT_RESET_REASON);
+  }
+  // Use the admitted choice, not a later edit. This can only take a session
+  // out of consideration; it never authorizes a resume or a different route.
+  const selection = parseObjectValue(context.aiSelection);
+  const act = parseObjectValue(selection.personPick).act;
+  if (piSession && issueRef && taskSession && taskSession.lastRunId !== run.id && !explicitResume &&
+      context.requireSameSession !== true && !resetForWake && !workspaceSelectionChanged &&
+      !runsAsPortableTask(agent.adapterType, selectedEnvironmentForConfig?.driver) &&
+      isNativeSessionId(taskSessionId) && (act === "pick" || act === "reset")) {
+    const state = await piSessionCarryState(db, { companyId: agent.companyId, agentId: agent.id,
+      issueId: issueRef.id, sessionParamsJson: taskSession.sessionParamsJson, currentRunId: run.id });
+    if (!piCheckpointAllowsCarry(state, { connectionId: readNonEmptyString(selection.connectionId),
+      model: readNonEmptyString(selection.model) })) {
+      resetTaskSession = true;
+      sessionResetReasons.unshift(PI_NEW_SESSION_REASON);
+    }
   }
   const sessionResetReason = sessionResetReasons.join("; ") || null;
   const taskSessionForRun = resetTaskSession ? null : taskSession;

@@ -17,6 +17,7 @@
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
+  "server/src/__tests__/pi-checkpoint-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-continuation.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",

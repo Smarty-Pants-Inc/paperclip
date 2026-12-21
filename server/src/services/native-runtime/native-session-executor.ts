@@ -117,7 +117,8 @@ import { materializeNativeResumeRefusedContinuation } from "./native-provider-ca
 import { nativeResumeRefusedMessage } from "./native-resume-refused-continuation.js";
 import { savedRunCurrent } from "../saved-receipt-authority.js";
 import { automaticTurnStillOwned, crashTurnTaskFields, firstPiCrashSession, isAmbiguousNativeInterruption, readKeptPiCrash, type KeptPiCrash } from "./native-terminal-hold.js";
-import { findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
+import { bindRefusedPiSession } from "./pi-checkpoint.js";
+import { guardPiRecovery, PI_CHECKPOINT_IDENTITY_REFUSED, findNativeCheckpointResumeRefusal, NATIVE_CHECKPOINT_RESUME_REFUSED, NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION,
   nativeCheckpointRefusalInRecovery, NativeCheckpointResumeRefusedError } from "./native-checkpoint-resume-stop.js";
 import { findNativePredecessorRetirementUnproven, NATIVE_PREDECESSOR_RETIREMENT_UNPROVEN_CODE, NativePredecessorRetirementDirectoryBusyError, NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import {
@@ -17928,7 +17929,7 @@ async function executePaperclipNativeSessionAttempt(
               && input.restartRecovery.runId === input.execution.binding.runId,
             turnTimeoutMs: input.turnTimeoutMs,
             backend:
-              input.backend ??
+              (input.backend && input.execution.provider.kind === "pi_rpc" ? guardPiRecovery(input.backend) : input.backend) ??
               runnerdBackend ??
               createNativeSessionBackend(input.execution, {
                 runnerInstanceId: input.runnerInstanceId,
@@ -19007,8 +19008,12 @@ async function executePaperclipNativeSessionAttempt(
       const originalMessage = redactOutputText(
         error instanceof Error ? error.message : String(error),
       ).slice(0, 2_000);
-      const message = nativeStartupFailureMessage(sourceFailureCode,
-        redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+      const checkpointStop = sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED && input.execution.provider.kind === "pi_rpc"
+        ? findNativeCheckpointResumeRefusal(error) : null;
+      const identityRefused = checkpointStop?.reason === PI_CHECKPOINT_IDENTITY_REFUSED;
+      const message = identityRefused ? redactOutputText(checkpointStop.message).slice(0, 2_000)
+        : nativeStartupFailureMessage(sourceFailureCode, redactOutputText(attemptFailure.message).slice(0, 2_000), providerFailure);
+      const checkpointAction = identityRefused ? message : NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION;
       // The stderr tail keeps the error that ended the attempt for diagnostics.
       const sanitizedStderrTail = originalMessage.slice(-4_096);
       const remoteRunnerRecovery = readRemoteRunnerRecoveryError(error);
@@ -19199,6 +19204,10 @@ async function executePaperclipNativeSessionAttempt(
           if (!stillWritable) rejectStaleFailureOwner();
           throw unsettledFailure;
         }
+        if (identityRefused && executionStatusDeliveryId && updatedRun.nativeSessionId && updatedRun.nativeIssueId) {
+          await bindRefusedPiSession(tx, { companyId: updatedRun.companyId, agentId: updatedRun.agentId,
+            issueId: updatedRun.nativeIssueId, sessionId: updatedRun.nativeSessionId, runId: updatedRun.id });
+        }
         // A run that left running wakes its workspace-busy waiters once this
         // transaction commits, never under its run lock.
         if (runBeforeWrite?.status === "running" && executionStatusDeliveryId !== null)
@@ -19317,7 +19326,7 @@ async function executePaperclipNativeSessionAttempt(
                   : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                     ? NATIVE_SANDBOX_DISK_FULL_ACTION
                   : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                    ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                    ? checkpointAction
                   : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                     ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
                   : sourceFailureCode === "native_provider_terminal_failed"
@@ -19544,7 +19553,7 @@ async function executePaperclipNativeSessionAttempt(
               : sourceFailureCode === NATIVE_SANDBOX_DISK_FULL
                 ? NATIVE_SANDBOX_DISK_FULL_ACTION
               : sourceFailureCode === NATIVE_CHECKPOINT_RESUME_REFUSED
-                ? NATIVE_CHECKPOINT_RESUME_REFUSED_ACTION
+                ? checkpointAction
               : sourceFailureCode === NATIVE_RUN_PAYLOAD_TOO_LARGE
                 ? NATIVE_RUN_PAYLOAD_TOO_LARGE_ACTION
               : sourceFailureCode === "native_provider_terminal_failed"

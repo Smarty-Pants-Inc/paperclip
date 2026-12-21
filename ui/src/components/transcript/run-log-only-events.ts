@@ -33,5 +33,6 @@ export function isRunLogOnlyProviderEvent(
     && payload.schema === "paperclip.provider.notice.v1"
     && payload.severity === "warning"
     && payload.category === "warning"
-    && payload.summary === "ignored unrelated provider information";
+    && (payload.summary === "ignored unrelated provider information" ||
+      (payload.scope === "turn" && typeof payload.summary === "string" && payload.summary.startsWith("pi_session_checkpoint: ")));
 }

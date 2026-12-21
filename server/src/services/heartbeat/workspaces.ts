@@ -2180,6 +2180,7 @@ const SESSION_NOTICE_OWED_KEY = "__paperclipNoticeOwed";
 const PAPERCLIP_SESSION_METADATA_KEYS = new Set([
   "__paperclipConnectionSources",
   "__paperclipConnectionSourceRunId",
+  "paperclipPiCheckpoint",
   SESSION_NOTICE_OWED_KEY,
   SESSION_AI_CREDENTIAL_IDENTITY_KEY,
   SESSION_CONFIGURED_MODEL_KEY,

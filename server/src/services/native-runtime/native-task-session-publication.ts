@@ -2,6 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { agentTaskSessions, heartbeatRuns, nativeRunResults, type Db, type issues } from "@paperclipai/db";
 import { validatePrpStructuredRunResult, type PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
 import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
+import { withPiCheckpoint } from "./pi-checkpoint.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
@@ -142,7 +143,7 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
       && run.contextSnapshot?.conversationSessionGeneration !== issue.conversationSessionGeneration) return receipt("suppressed_reset");
   if (issue.executionRunId && issue.executionRunId !== binding.runId) return receipt("suppressed_newer");
   const [session] = await tx.select({ id: agentTaskSessions.id, goalSourceId: agentTaskSessions.goalSourceId,
-    lastRunId: agentTaskSessions.lastRunId }).from(agentTaskSessions).where(and(
+    lastRunId: agentTaskSessions.lastRunId, params: agentTaskSessions.sessionParamsJson }).from(agentTaskSessions).where(and(
     eq(agentTaskSessions.companyId, binding.companyId), eq(agentTaskSessions.agentId, binding.agentId),
     eq(agentTaskSessions.adapterType, context.adapterType), eq(agentTaskSessions.taskKey, context.taskKey),
   )).for("update").limit(1);
@@ -155,8 +156,13 @@ export async function publishNativeTaskSessionInTransaction(tx: Transaction, inp
   if (!session.goalSourceId || !boundSources.includes(session.goalSourceId)) return receipt("suppressed_newer");
   if (!await taskSessionLinkReplaceable(tx, session.lastRunId, { companyId: binding.companyId, agentId: binding.agentId,
     issueId: binding.issueId, runId: binding.runId, startedAt: run.startedAt })) return receipt("suppressed_newer");
+  const params = { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId };
+  const published = snapshot.driverKind === "pi_rpc" ? await withPiCheckpoint(tx, {
+    companyId: binding.companyId, agentId: binding.agentId, taskKey: context.taskKey,
+    lastRunId: binding.runId, sessionParamsJson: params,
+  }, session.params) : params;
   await tx.update(agentTaskSessions).set({
-    sessionParamsJson: await sharedAudienceSessionParams(tx, { ...context.sessionParamsJson, sessionId: snapshot.identity.sessionId },
+    sessionParamsJson: await sharedAudienceSessionParams(tx, published ?? params,
       context.sharedAudience, { companyId: binding.companyId, runId: binding.runId }),
     sessionDisplayId: snapshot.providerSessionId ?? snapshot.sessionId, lastRunId: binding.runId,
     lastError: null, updatedAt: new Date(),
