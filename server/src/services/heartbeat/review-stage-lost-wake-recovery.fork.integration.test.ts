@@ -448,10 +448,34 @@ describe("lost review-stage wake recovery (fork)", () => {
     await setWakes(true);
     await Promise.all([pass(), pass()]);
     await heartbeat.drainActiveRunExecutions();
+    const runs = await reviewerRuns(f.companyId, f.reviewerId);
+    expect(runs).toHaveLength(1);
     expect(startedRunIds).toHaveLength(1);
-    const [run] = await reviewerRuns(f.companyId, f.reviewerId);
+    const [run] = runs;
     expect(run!.contextSnapshot?.executionStage).toEqual(original.payload!.executionStage);
     expect((await reviewerWakes(f.companyId, f.reviewerId)).filter(w => w.status !== "skipped")).toHaveLength(1);
+  });
+
+  it("does not start the original board request again when it arrives after repair", async () => {
+    const f = await seedReviewTask();
+    await finishNativeDone(f);
+    await loseReviewWake(f);
+    const { heartbeat, startedRunIds } = makeHeartbeatProbe();
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId });
+    await heartbeat.drainActiveRunExecutions();
+    const [issue] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    const [original] = await reviewerWakes(f.companyId, f.reviewerId);
+    const executionStage = { ...original!.payload!.executionStage as object,
+      stageAttemptId: issue!.executionState!.currentStageAttemptId };
+    await heartbeat.wakeup(f.reviewerId, {
+      source: "assignment", triggerDetail: "system", reason: "execution_review_requested",
+      payload: { issueId: f.issueId, mutation: "update", executionStage },
+      requestedByActorType: "user", requestedByActorId: f.userId,
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, source: "issue.execution_stage", executionStage },
+    });
+    await heartbeat.drainActiveRunExecutions();
+    expect(startedRunIds).toHaveLength(1);
+    expect(await reviewerRuns(f.companyId, f.reviewerId)).toHaveLength(1);
   });
 
   it("does not admit a stale recovery if the same reviewer enters another attempt", async () => {
