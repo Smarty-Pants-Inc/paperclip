@@ -3,7 +3,7 @@ import { issueComments, issues, issueThreadInteractions, type Db } from "@paperc
 import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { normalizedContentHash } from "@paperclipai/shared/portability-hash";
 import { publishActivity, type ActivityPublication } from "./activity-log.js";
-import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_WITHHELD, PROVIDER_INPUT_ID_HOLDS_VALUE, isProviderInputIdHoldsValueError, providerInputRedactor, writeUnmaskableAnswerNotice, type ProviderExcerpts } from "./provider-input-redaction.js";
 import { carriedAnswerInteractionIds, failRefusedWakeAnswers } from "./question-response-delivery.js";
 import { isAssignmentRefusal } from "./project-access-denial.js";
 
@@ -61,7 +61,7 @@ export async function leaveOutRefusedSelection<Payload>(db: Db, scope: { company
       mask(value);
       return false;
     } catch (error) {
-      if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+      if (!isProviderInputIdHoldsValueError(error)) throw error;
       return true;
     }
   };
@@ -124,7 +124,7 @@ function maskEachLeavingOutRefused<T extends Record<string, unknown>>(mask: <V>(
     try {
       kept.push(mask(item));
     } catch (error) {
-      if (!(error instanceof Error) || error.message !== PROVIDER_INPUT_ID_HOLDS_VALUE) throw error;
+      if (!isProviderInputIdHoldsValueError(error)) throw error;
       left.push(idOf(item));
     }
   }
@@ -231,7 +231,7 @@ export async function withStoredContinuationProjection<T extends { companyId: st
   const served = (value: unknown) => {
     try { return projection.value(value); }
     catch (error) {
-      if (error instanceof Error && error.message === PROVIDER_INPUT_ID_HOLDS_VALUE) return null;
+      if (isProviderInputIdHoldsValueError(error)) return null;
       throw error;
     }
   };

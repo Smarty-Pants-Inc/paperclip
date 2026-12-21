@@ -22,7 +22,7 @@ export async function providerInputRedactor(db: Db, input: {
   /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
   extraValues?: readonly string[];
   providerExcerpts?: ProviderExcerpts;
-}): Promise<(<T>(value: T) => T) & { values: string[] }> {
+}): Promise<(<T>(value: T) => T) & { values: string[]; at(root: string): <T>(value: T) => T }> {
   // Every read uses this one connection: a caller inside a transaction passes it, so no second pool connection waits
   // on the locks it holds.
   const executor = db;
@@ -56,8 +56,16 @@ export async function providerInputRedactor(db: Db, input: {
   const values = [...new Set([...[...byRun.values()].flat(), ...(input.extraValues ?? []).filter(value => typeof value === "string" && value)])]
     .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
-  if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
-  return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts), { values });
+  if (values.length === 0) {
+    return Object.assign(<T>(value: T): T => value, { values,
+      at: (_root: string) => <T>(value: T): T => value });
+  }
+  const makeMask = (root?: string) => Object.assign(
+    <T>(value: T): T => maskProviderText(value, values, input.providerExcerpts, undefined, false, root),
+    { values },
+  );
+  // `.at(root)` labels the refused field path with the context key the caller is masking.
+  return Object.assign(makeMask(), { at: (root: string) => makeMask(root) });
 }
 
 type SourceRange = { start: number; end: number };
@@ -176,6 +184,37 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
 export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
 
+/** The refusal carries only the safe field path, never the registered value or input text. The message stays the
+ * stable code so existing callers and persisted delivery codes keep matching; `fieldPath` is the new detail. */
+export class ProviderInputRefusalError extends Error {
+  readonly code = PROVIDER_INPUT_ID_HOLDS_VALUE;
+  readonly fieldPath: string;
+  constructor(fieldPath: string) {
+    super(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    this.name = "ProviderInputRefusalError";
+    this.fieldPath = fieldPath;
+  }
+}
+
+/** Whether an error is the masker's refusal for an id or key that holds a registered value. */
+export function isProviderInputIdHoldsValueError(error: unknown): boolean {
+  return error instanceof ProviderInputRefusalError
+    || (error instanceof Error && error.message === PROVIDER_INPUT_ID_HOLDS_VALUE)
+    || (typeof error === "object" && error !== null
+      && (error as { code?: unknown }).code === PROVIDER_INPUT_ID_HOLDS_VALUE);
+}
+
+/** The safe field path carried by a refusal, including through a wrapper's cause chain. */
+export function providerInputRefusalFieldPath(error: unknown): string | null {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth++) {
+    const candidate = current as { fieldPath?: unknown; cause?: unknown };
+    if (typeof candidate.fieldPath === "string" && candidate.fieldPath.length > 0) return candidate.fieldPath;
+    current = candidate.cause;
+  }
+  return null;
+}
+
 /** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
  * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
 function holdsRegisteredValue(text: string, values: string[]) {
@@ -213,28 +252,33 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false, path = ""): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
     // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
-    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values))
+      throw new ProviderInputRefusalError(path || key);
     return value;
   }
   // Only schema fields can open a data map. Its keys (including a question named "metadata"
   // or "answers") are data, not field names. An array at the same path contains records.
   const dataMap = DATA_KEYED.has(key ?? "");
-  if (Array.isArray(value)) return value.map(item => maskProviderText(item, values, sources,
-    dataMap ? undefined : key, inMetadata)) as T;
+  if (Array.isArray(value)) return value.map((item, index) => maskProviderText(item, values, sources,
+    dataMap ? undefined : key, inMetadata, `${path}[${index}]`)) as T;
   if (value === null || typeof value !== "object" || value instanceof Date) return value;
   const fields = sources?.get(value);
   const copy = Object.fromEntries(Object.entries(value).map(([entryKey, entry]) => {
-    if ((inMetadata || dataMap || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values))
-      throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    const childPath = path ? `${path}.${entryKey}` : entryKey;
+    if ((inMetadata || dataMap || !FIELD_NAME.test(entryKey)) && dataHoldsRegisteredValue(entryKey, values)) {
+      // A data key can itself be the value, so the path names only its parent field, never the key.
+      const parentPath = path ? `${path}.[data key]` : "[data key]";
+      throw new ProviderInputRefusalError(parentPath);
+    }
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
     return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata")];
+      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata", childPath)];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
@@ -288,6 +332,7 @@ export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_
 
 /** A log reason for a failed masking: one of this module's own codes, never an error's message text (it can quote input). */
 export function providerInputFailureCode(error: unknown) {
+  if (isProviderInputIdHoldsValueError(error)) return PROVIDER_INPUT_ID_HOLDS_VALUE;
   const message = error instanceof Error ? error.message : "";
   return [PROVIDER_INPUT_ID_HOLDS_VALUE, "provider_input_run_unavailable", "provider_input_scope_unavailable"].includes(message)
     ? message : "provider_input_mask_failed";
@@ -302,16 +347,26 @@ export function providerInputFailureCode(error: unknown) {
 /** The reason of a notice about an answer a later run leaves out (withheld-answers.ts): it may have been sent before. */
 export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
 
-export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: string; issueId: string; interactionId: string;
-  /** The default covers any reason the answer could not be masked safely. */
-  reason?: string }, publications: ActivityPublication[]) {
-  const key = `unmaskable-answer:${input.interactionId}`;
+export async function writeUnmaskableAnswerNotice(tx: Db, input: {
+  companyId: string; issueId: string; reason?: string; fieldPath?: string;
+  interactionId?: string; commentId?: string;
+}, publications: ActivityPublication[]) {
+  const isCommentWake = typeof input.commentId === "string" && input.commentId.length > 0;
+  const targetId = isCommentWake ? input.commentId! : input.interactionId;
+  if (!targetId) throw new Error("unmaskable_notice_target_missing");
+  const key = isCommentWake ? `unmaskable-comment:${targetId}` : `unmaskable-answer:${targetId}`;
   const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
     eq(issueComments.companyId, input.companyId), eq(issueComments.issueId, input.issueId), eq(issueComments.clientRequestId, key),
   )).limit(1);
   if (existing) return;
   const { issueService } = await import("./issues.js");
-  const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
+  const fieldPath = input.fieldPath?.trim();
+  const commentBody = fieldPath
+    ? `Your message was not sent to the agent: the field ${fieldPath} holds one of this task's secret values, which ` +
+      "would reach the agent with it. Change that field so it no longer holds the secret, then send the message again."
+    : "Your message was not sent to the agent because it could not be sent safely. Change the message so it does not " +
+      "hold a secret value, then send it again.";
+  const body = isCommentWake ? commentBody : input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."
     : input.reason === PROVIDER_INPUT_ANSWER_TOO_LARGE
@@ -328,12 +383,14 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   const notice = await issueService(tx).addComment(input.issueId, body, {}, {
     authorType: "system", clientRequestId: key,
     presentation: { kind: "system_notice", tone: "warning", detailsDefaultOpen: true, density: "compact",
-      title: input.reason === PROVIDER_INPUT_ANSWER_WITHHELD ? "Answer not passed to the agent" : "Answer not sent" },
+      title: isCommentWake ? "Message not sent"
+        : input.reason === PROVIDER_INPUT_ANSWER_WITHHELD ? "Answer not passed to the agent" : "Answer not sent" },
   }, tx);
   await logActivity(tx, {
-    companyId: input.companyId, actorType: "system", actorId: "question-response-delivery", action: "issue.comment_added",
-    entityType: "issue", entityId: input.issueId,
-    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE, interactionId: input.interactionId },
+    companyId: input.companyId, actorType: "system", actorId: isCommentWake ? "heartbeat" : "question-response-delivery",
+    action: "issue.comment_added", entityType: "issue", entityId: input.issueId,
+    details: { commentId: notice.id, source: input.reason ?? PROVIDER_INPUT_UNMASKABLE,
+      ...(isCommentWake ? { wakeCommentId: targetId, ...(fieldPath ? { fieldPath } : {}) } : { interactionId: targetId }) },
   }, publications);
 }
 
