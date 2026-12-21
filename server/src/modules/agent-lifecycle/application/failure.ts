@@ -79,12 +79,15 @@ const configurationFailures = new Set([
   "ai_connection_required", "harness_auth_failed", "harness_model_unavailable",
   "harness_command_unavailable", "harness_cwd_invalid", "harness_probe_unexpected_output",
 ]);
+const configurationEnvironmentChecks = new Set(["environment_target_unsupported"]);
 
 export function lifecycleVerificationNeedsRetry(context: LifecycleFailure, error: unknown): boolean {
   const code = lifecycleFailureCode(error) ?? "";
+  const environmentCheck = lifecycleEnvironmentCheck(error);
   return ["verifying", "resuming"].includes(context.phase ?? "") && context.stage === "host"
     && (readAiConnectionConfigurationFailure(error) !== null || context.phase === "verifying"
-      && (configurationFailures.has(code) || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
+      && (configurationFailures.has(code) || (environmentCheck !== undefined && configurationEnvironmentChecks.has(environmentCheck))
+        || (code === "harness_test_failed" && (context.verificationFailures ?? 0) >= 3)));
 }
 
 export function lifecycleFailureCode(error: unknown): string | undefined {
@@ -116,10 +119,13 @@ export function lifecycleFailureMessage(context: LifecycleFailure, error: unknow
     : ["save_plugins", "complete_host", "complete_plugin", "transition"].includes(context.stage)
       ? `${phase}: saving progress` : phase;
   const code = lifecycleFailureCode(error);
-  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
-    : code && Object.hasOwn(reasons, code) ? reasons[code as keyof typeof reasons]
-    : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   const check = lifecycleEnvironmentCheck(error);
+  const reason = code && Object.hasOwn(connectionReasons, code) ? connectionReasons[code as keyof typeof connectionReasons]
+    : code && Object.hasOwn(reasons, code)
+      ? check !== undefined && configurationEnvironmentChecks.has(check) && lifecycleVerificationNeedsRetry(context, error)
+        ? "The test environment is unavailable. Check the agent's environment in Configuration."
+        : reasons[code as keyof typeof reasons]
+      : "Paperclip could not complete this step. It will retry automatically. If this continues, contact your instance administrator.";
   // Only known checks add words; any other check code is kept on the operation, not shown.
   const why = check && Object.hasOwn(environmentChecks, check) ? `${environmentChecks[check as keyof typeof environmentChecks]} ` : "";
   return `${step} failed. ${why}${reason}${lifecycleVerificationNeedsRetry(context, error)
