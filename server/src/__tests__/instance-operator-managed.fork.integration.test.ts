@@ -1,9 +1,11 @@
 // test-budget:allow-standalone-db: fork-only real-Postgres case for the instance operator-managed marker; the general-settings route has no fork-owned integration suite.
 import { randomUUID } from "node:crypto";
+import { hashPassword } from "better-auth/crypto";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import {
+  authAccounts,
   authUsers,
   companies,
   companyMemberships,
@@ -13,6 +15,8 @@ import {
 } from "@paperclipai/db";
 import { DEFAULT_BACKUP_RETENTION } from "@paperclipai/shared";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+import { createBetterAuthHandler, createBetterAuthInstance, resolveBetterAuthSession } from "../auth/better-auth.js";
+import type { Config } from "../config.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { instanceSettingsRoutes } from "../routes/instance-settings.js";
@@ -20,6 +24,21 @@ import { boardAuthService } from "../services/board-auth.js";
 import { instanceSettingsService } from "../services/instance-settings.js";
 import { invalidateInstanceSettingsCache } from "../services/instance-settings-cache.js";
 import * as instanceSettingsModule from "../services/instance-settings.js";
+
+const ORIGIN = "http://127.0.0.1:41997";
+const BOARD_PASSWORD = "correct-horse-battery-staple";
+
+function testConfig(): Config {
+  return {
+    deploymentMode: "authenticated",
+    deploymentExposure: "private",
+    authBaseUrlMode: "explicit",
+    authPublicBaseUrl: ORIGIN,
+    authDisableSignUp: true,
+    allowedHostnames: ["127.0.0.1"],
+    port: 41997,
+  } as unknown as Config;
+}
 
 const support = await getEmbeddedPostgresTestSupport();
 const suite = support.supported ? describe : describe.skip;
@@ -31,17 +50,31 @@ suite("instance operator-managed marker", () => {
   let adminId = "";
   let memberId = "";
   let restrictedKeyToken = "";
+  let auth!: ReturnType<typeof createBetterAuthInstance>;
+  let adminCookie = "";
+  let memberCookie = "";
+  const originalAuthEnv = {
+    secret: process.env.BETTER_AUTH_SECRET,
+    rateLimit: process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED,
+  };
 
   beforeAll(async () => {
+    process.env.BETTER_AUTH_SECRET = "instance-operator-managed-test-secret";
+    process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = "false";
     temporary = await startEmbeddedPostgresTestDatabase("paperclip-operator-managed-");
     db = createDb(temporary.connectionString);
     companyId = randomUUID();
     adminId = `admin-${randomUUID()}`;
     memberId = `member-${randomUUID()}`;
     const now = new Date();
+    const passwordHash = await hashPassword(BOARD_PASSWORD);
     await db.insert(authUsers).values([
       { id: adminId, name: "Instance Admin", email: `${adminId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
       { id: memberId, name: "Board Member", email: `${memberId}@example.test`, emailVerified: true, createdAt: now, updatedAt: now },
+    ]);
+    await db.insert(authAccounts).values([
+      { id: randomUUID(), issuer: "local:credential", accountId: adminId, providerId: "credential", userId: adminId, password: passwordHash, createdAt: now, updatedAt: now },
+      { id: randomUUID(), issuer: "local:credential", accountId: memberId, providerId: "credential", userId: memberId, password: passwordHash, createdAt: now, updatedAt: now },
     ]);
     await db.insert(instanceUserRoles).values({ userId: adminId, role: "instance_admin" });
     await db.insert(companies).values({
@@ -59,11 +92,18 @@ suite("instance operator-managed marker", () => {
       name: "Company restricted key",
       companyId,
     })).token;
+    auth = createBetterAuthInstance(db, testConfig(), [ORIGIN]);
+    adminCookie = await signIn(adminId);
+    memberCookie = await signIn(memberId);
   }, 120_000);
 
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
+    if (originalAuthEnv.secret === undefined) delete process.env.BETTER_AUTH_SECRET;
+    else process.env.BETTER_AUTH_SECRET = originalAuthEnv.secret;
+    if (originalAuthEnv.rateLimit === undefined) delete process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED;
+    else process.env.PAPERCLIP_AUTH_RATE_LIMIT_ENABLED = originalAuthEnv.rateLimit;
   });
 
   beforeEach(async () => {
@@ -73,26 +113,34 @@ suite("instance operator-managed marker", () => {
 
   function app() {
     const server = express();
+    server.all("/api/auth/{*authPath}", createBetterAuthHandler(auth));
     server.use(express.json());
     server.use(actorMiddleware(db, {
       deploymentMode: "authenticated",
-      resolveSession: async (req) => {
-        const userId = req.header("x-test-user-id");
-        if (userId !== adminId && userId !== memberId) return null;
-        return {
-          session: { id: `session-${userId}`, userId },
-          user: { id: userId, name: userId, email: `${userId}@example.test` },
-        };
-      },
+      resolveSession: (req) => resolveBetterAuthSession(auth, req),
     }));
     server.use("/api", instanceSettingsRoutes(db));
     server.use(errorHandler);
     return server;
   }
 
+  async function signIn(userId: string) {
+    const response = await request(app())
+      .post("/api/auth/sign-in/email")
+      .set("origin", ORIGIN)
+      .send({ email: `${userId}@example.test`, password: BOARD_PASSWORD });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    const raw = response.headers["set-cookie"];
+    const cookies = (Array.isArray(raw) ? raw : raw ? [raw] : [])
+      .filter((cookie) => cookie.includes("session_token"))
+      .map((cookie) => cookie.split(";")[0]);
+    expect(cookies.length).toBeGreaterThan(0);
+    return cookies.join("; ");
+  }
+
   const generalPath = "/api/instance/settings/general";
-  const asMember = (req: request.Test) => req.set("x-test-user-id", memberId);
-  const asAdmin = (req: request.Test) => req.set("x-test-user-id", adminId);
+  const asMember = (req: request.Test) => req.set("cookie", memberCookie);
+  const asAdmin = (req: request.Test) => req.set("cookie", adminCookie);
   const asRestrictedKey = (req: request.Test) => req.set("authorization", `Bearer ${restrictedKeyToken}`);
 
   function exportedOperatorManagedRead(): ((database: typeof db) => Promise<boolean>) | undefined {
@@ -102,6 +150,11 @@ suite("instance operator-managed marker", () => {
 
   it("control: existing general settings keep their defaults and round-trip", async () => {
     const server = app();
+    const oldHeaderOnly = await request(server)
+      .patch(generalPath)
+      .set("x-test-user-id", adminId)
+      .send({ censorUsernameInLogs: true });
+    expect(oldHeaderOnly.status, "the retired test header does not sign in a board user").toBe(403);
     const defaults = await asMember(request(server).get(generalPath));
     expect(defaults.status, JSON.stringify(defaults.body)).toBe(200);
     expect(defaults.body).toMatchObject({
