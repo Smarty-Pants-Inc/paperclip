@@ -213,8 +213,11 @@ export async function resolveGitHubWorkspacePrepareCredentials(
     agentId: string;
     runId: string;
     remoteUrl: string;
+    /** Operation repository (owner/name), so a shared GitHub App installation is routed as for a run's own Git. */
+    repository?: string;
   },
 ) {
+  const receivedAt = Date.now();
   const { run, context } = await captureRunIdentityWithRetry(db, input, { readScope: "github_credentials" });
   if (!context) throw forbidden("This run predates managed GitHub credentials");
   const trustContext = await loadRunTrustContext(db, run);
@@ -223,6 +226,8 @@ export async function resolveGitHubWorkspacePrepareCredentials(
       authorized: true,
       saveSummary: true,
       allowAbsentFallback: true,
+      repository: input.repository,
+      receivedAt,
     });
   }
   const prepareAllowed = trustContext
@@ -267,6 +272,8 @@ export async function resolveGitHubWorkspacePrepareCredentials(
     authorized: true,
     saveSummary: false,
     allowAbsentFallback: false,
+    repository: input.repository,
+    receivedAt,
   });
 }
 

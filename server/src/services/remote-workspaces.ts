@@ -1544,9 +1544,17 @@ export function createSavedWorkspaceLoader(db: Db, storage: StorageService = get
   };
 }
 
+/**
+ * The controller's own clone into the sandbox, before the agent starts. Without this purpose a
+ * low-trust run is refused as if its agent had asked, and a private repository in its boundary
+ * cannot be cloned. The agent's own Git requests stay refused.
+ */
+const createWorkspacePrepareGitAuth: typeof createGitRemoteAuthProvider = (db, companyId, context, deps) =>
+  createGitRemoteAuthProvider(db, companyId, { ...context, purpose: "workspace_prepare" }, deps);
+
 /** Bind credentials to the current run's identity, including shared workspace users. */
 export async function createRemoteWorkspaceGitAuth(db: Db, companyId: string, runId: string,
-  create: typeof createGitRemoteAuthProvider = createGitRemoteAuthProvider) {
+  create: typeof createGitRemoteAuthProvider = createWorkspacePrepareGitAuth) {
   const [run] = await db.select({ agentId: heartbeatRuns.agentId, responsibleUserId: heartbeatRuns.responsibleUserId,
     nativeIssueId: heartbeatRuns.nativeIssueId, issueId: heartbeatRuns.issueId, status: heartbeatRuns.status,
     contextIssueId: sql<unknown>`${heartbeatRuns.contextSnapshot}->'issueId'`,

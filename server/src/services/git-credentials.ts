@@ -366,6 +366,7 @@ export function createGitRemoteAuthProvider(
                 runId: context.heartbeatRunId,
                 agentId: context.agentId,
                 remoteUrl,
+                repository,
               })
             : await resolveGitHubOperationCredentials(db, {
                 companyId,
