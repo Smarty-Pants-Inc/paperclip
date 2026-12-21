@@ -9,6 +9,7 @@ import {
   isIssueWithinLowTrustBoundary,
 } from "./trust-preset-resolver.js";
 
+// Fork: the boundary reads also run inside a caller's open transaction.
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 export const LOW_TRUST_RUNTIME_MANAGEMENT_TOOL_CLASS = "runtime.manage";
@@ -18,6 +19,7 @@ export function isLowTrustRuntimeManagementAllowed(resolution: TrustPresetResolu
     (resolution.boundary.allowedToolClasses ?? []).includes(LOW_TRUST_RUNTIME_MANAGEMENT_TOOL_CLASS);
 }
 
+// Fork: accepts the caller's open transaction.
 async function issueIdIsDescendantOf(db: Db | DbTransaction, issueId: string, rootIssueId: string, companyId: string) {
   let cursor: string | null = issueId;
   // Keep the runtime preflight aligned with authorization while bounding DB work.

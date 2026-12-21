@@ -17,6 +17,7 @@ type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 /** Read the project requirements of the next selected workspace, without
  * admitting execution or moving files. Batch only the tasks needing a denial
  * presentation; policies and boundary roots are also batched, never read per task. */
+// Fork: accepts the caller's open transaction.
 export async function taskWorkspaceProjectRequirements(db: Db | DbTransaction, companyId: string, issueIds: string[]) {
   const result = new Map<string, { projectIds: string[]; available: boolean; trust: TrustPresetResolution; outsideBoundary: string[] }>();
   if (!issueIds.length) return result;

@@ -153,6 +153,7 @@ export async function createChannelPost(
   /** Runs before any write with the agent the post would be assigned to; throws to refuse. */
   options: {
     assertMayAssignAgent?: (agentId: string) => Promise<void>;
+    // Fork: the assignee trust-boundary check, run on the caller's open transaction.
     assertTaskInAssigneeTrustBoundary?: (
       db: DbOrTx,
       agentId: string,
@@ -327,6 +328,7 @@ export async function createChannelPost(
     originId,
     requestHash,
     assertMayAssignAgent: options.assertMayAssignAgent,
+    // Fork: the assignee trust-boundary check, run on the caller's open transaction.
     assertTaskInAssigneeTrustBoundary: options.assertTaskInAssigneeTrustBoundary,
   };
 

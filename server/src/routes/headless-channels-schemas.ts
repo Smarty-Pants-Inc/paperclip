@@ -415,6 +415,7 @@ export function headlessChannelsSchemasRoutes(
         ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
           assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
         }),
+        // Fork: the assignee trust-boundary check, run on the caller's open transaction.
         assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
           assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
       });
@@ -556,6 +557,7 @@ export function headlessChannelsSchemasRoutes(
           ...(primaryAgentRuleAlwaysAllows(req.actor) ? {} : {
             assertMayAssignAgent: (agentId: string) => assertMayControlPrimaryAgent(db, req, { companyId, agentId }, "tasks:assign"),
           }),
+          // Fork: the assignee trust-boundary check, run on the caller's open transaction.
           assertTaskInAssigneeTrustBoundary: (tx: DbOrTx, agentId: string, task: { projectId: string | null; parentId: string | null }) =>
             assertAgentTaskInAssigneeTrustBoundary(tx, req.actor, companyId, agentId, task),
         },

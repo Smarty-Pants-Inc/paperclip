@@ -290,6 +290,7 @@ export async function createBatchIssuesPlan(
   /** Runs before any write with each agent a task would be assigned to; throws to refuse. */
   options: {
     assertMayAssignAgent?: (agentId: string) => Promise<void>;
+    // Fork: the assignee trust-boundary check, run on the caller's open transaction.
     assertTaskInAssigneeTrustBoundary?: (
       db: DbOrTx,
       agentId: string,
@@ -410,6 +411,7 @@ export async function createBatchIssuesPlan(
       });
       if (assigneeAgentId) {
         await options.assertMayAssignAgent?.(assigneeAgentId);
+        // Fork: the assignee trust-boundary check, run on the caller's open transaction.
         await options.assertTaskInAssigneeTrustBoundary?.(tx, assigneeAgentId, {
           projectId: taskProjectId,
           parentId: null,
