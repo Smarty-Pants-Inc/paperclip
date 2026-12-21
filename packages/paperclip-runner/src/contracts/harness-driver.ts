@@ -602,19 +602,27 @@ const LINUX_CRASH_SIGNALS: Readonly<Record<string, string>> = { 4: "SIGILL", 5: 
  * (process_signal:<SIG>, process_exit[:<code>]) or, for Pi, its startup
  * category timeout. Else the Runner's own fixed phrase in its authenticated
  * command result. Never the provider's text. */
-export function providerStartFailure(failure: ProviderFailure | null | undefined, error?: unknown): ProviderStartFailure | null {
+export function providerStartFailure(failure: ProviderFailure | null | undefined, error?: unknown, driverKind?: string): ProviderStartFailure | null {
   const signal = providerStartupCrashSignal(failure);
   if (signal) return { kind: "signal", signal, failedStage: null };
   if (failure?.phase === "startup" && failure.provider === "pi_rpc") {
     if (PROVIDER_PROCESS_EXIT_CODE.test(failure.providerCode ?? "")) return { kind: "exit", signal: null, failedStage: null };
     if (failure.category === "timeout") return { kind: "timeout", signal: null, failedStage: null };
   }
-  return failure ? null : runnerProviderStartFailure(error);
+  return failure ? null : runnerProviderStartFailure(error, driverKind);
 }
-function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFailure | null {
+// Fork: only Runner's own Codex thread-open timeout, not initialize, a
+// transport deadline or an arbitrary provider's diagnostic mentioning one.
+const CODEX_THREAD_TIMEOUT = /^(?:failed to (?:start|resume) Codex provider: )?failed to start codex provider: Codex thread\/(?:resume|start) response timed out(?: stderrTail=|$)/;
+function runnerProviderStartFailure(error: unknown, driverKind?: string, depth = 0): ProviderStartFailure | null {
   if (!error || typeof error !== "object" || depth > 5) return null;
   const value = error as Record<string, unknown>;
-  const detail = (value.runnerCommandResult as Record<string, unknown> | undefined)?.result as Record<string, unknown> | undefined;
+  const command = value.runnerCommandResult as Record<string, unknown> | undefined;
+  const detail = command?.result as Record<string, unknown> | undefined;
+  if (driverKind === "codex_app_server" && command?.commandType === "run.attach" && command.status === "failed" &&
+      detail?.code === "command_execution_failed" && typeof detail.message === "string" && CODEX_THREAD_TIMEOUT.test(detail.message)) {
+    return { kind: "timeout", failedStage: "thread_open", signal: null };
+  }
   const match = detail?.code === "command_execution_failed" && typeof detail.message === "string"
     ? RUNNER_PI_START_NO_ANSWER.exec(detail.message) : null;
   if (match) {
@@ -622,7 +630,7 @@ function runnerProviderStartFailure(error: unknown, depth = 0): ProviderStartFai
     if (match[3]) return { kind: "signal", signal: LINUX_CRASH_SIGNALS[match[3]] ?? `SIG${match[3]}`, failedStage };
     return { kind: match[2]?.startsWith("process exited") ? "exit" : "timeout", signal: null, failedStage };
   }
-  return runnerProviderStartFailure(value.cause, depth + 1);
+  return runnerProviderStartFailure(value.cause, driverKind, depth + 1);
 }
 
 export type RunnerRecoveryFailureClass =

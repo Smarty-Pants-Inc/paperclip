@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { and, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns,
-  issueComments, issues } from "@paperclipai/db";
+  issueComments, issueRecoveryActions, issues } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
@@ -12,12 +12,14 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
 import { heartbeatService } from "../heartbeat.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
+import { applyProviderCrashHistory } from "./native-session-executor.js";
+import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./native-session-resume.js";
 
 // Fork: real persisted task pointer, native selection, app-server driver, Runner and PRP.
 // Only the app-server process is a fixture. Record the requests even if no reply arrives.
 describeEmbeddedPostgres("Codex conversation recovery", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["answered", "state unavailable", "no answer"] as const)("thread/resume: %s", async fault => {
+  realProcessIt.each(["answered", "state unavailable", "no answer", "repeat"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -33,7 +35,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
 createInterface({input:process.stdin}).on('line', line => {
   const {method, params} = JSON.parse(line);
   if (['thread/start','thread/resume','turn/start'].includes(method)) appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
-  if (method === 'thread/resume' && ${fault === "no answer"} && !existsSync(withheld)) {
+  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault === "no answer"} && !existsSync(withheld)))) {
     writeFileSync(withheld, 'first');
     return;
   }
@@ -85,8 +87,19 @@ child.on('exit', code => process.exit(code ?? 0));
         recoverSession: async (snapshot, options) => {
           const result = await (await backend).recoverSession!(snapshot, options);
           if (fault === "state unavailable") expect(result.failureClass).toBe("provider_state_incompatible");
-          if (fault === "no answer" && !result.recovered) expect.soft(result.reason).toContain("thread/resume response timed out");
-          return result;
+          if ((fault === "no answer" || fault === "repeat") && !result.recovered) {
+            expect.soft(result.reason).toContain("thread/resume response timed out");
+            expect.soft(result).toMatchObject({ failureClass: "provider_process_crashed", providerFailedStage: "thread_open", providerStartFailureKind: "timeout" });
+          }
+          const counted = await applyProviderCrashHistory(db, execution, snapshot, null, result);
+          if (fault === "repeat" && !counted.recovered && counted.repeatedProviderCrash) {
+            // Even two real timeouts do not authorize a different thread or a forbidden replacement.
+            for (const other of [{ ...snapshot, providerSessionId: randomUUID() },
+              { ...snapshot, providerRecoveryPolicy: "same_session_only" as const }]) {
+              expect(await applyProviderCrashHistory(db, execution, other, null, result)).not.toHaveProperty("repeatedProviderCrash", true);
+            }
+          }
+          return counted;
         },
       };
     } });
@@ -108,8 +121,10 @@ child.on('exit', code => process.exit(code ?? 0));
     const methods = (await readFile(calls, "utf8")).trim().split("\n");
     const events = await db.select({ type: heartbeatRunEvents.eventType }).from(heartbeatRunEvents).where(and(
       eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.runId, next.id)));
-    const notices = await db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
-      sql`${issueComments.presentation}->>'kind' = 'system_notice'`, sql`${issueComments.metadata}->>'sourceRunId' = ${next.id}`));
+    const notice = (id: string) => db.select().from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      sql`${issueComments.presentation}->>'kind' = 'system_notice'`, sql`${issueComments.metadata}->>'sourceRunId' = ${id}`));
+    const notices = await notice(next.id);
+    if (fault !== "state unavailable") expect(notices).toHaveLength(0);
     const opened = methods.filter(call => call.startsWith("thread/"));
     const resume = `thread/resume:${checkpoint.sessionId}`;
     expect(next.nativeSessionId).toBe(first.nativeSessionId);
@@ -129,20 +144,46 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(next.status, next.error ?? "resumed").toBe("succeeded");
       expect(events).toContainEqual({ type: "session.resumed" });
     } else {
-      expect.soft(next).toMatchObject({ status: "failed", resultJson: { providerCrash: { kind: "timeout", failedStage: "thread_open" } } });
+      expect.soft(next).toMatchObject({ status: "failed", errorCode: "native_session_interrupted",
+        resultJson: { providerCrash: { provider: "codex", kind: "timeout", failedStage: "thread_open" } } });
+      const holds = () => db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, companyId),
+        eq(issueRecoveryActions.sourceIssueId, issueId)));
+      expect(await holds()).toMatchObject([{ ownerType: "system", cause: "native_session_interrupted" }]);
       expect.soft(await readProviderAttemptOutcome(db, { runId: next.id, sinceSeq: 0 })).toBe("provider_not_started");
       expect(methods.filter(call => call.startsWith("turn/start"))).toHaveLength(1);
       const pointers = await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
         eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId), eq(agentTaskSessions.adapterType, "paperclip_runner")));
       expect(pointers).toMatchObject([{ lastRunId: first.id, sessionParamsJson: { sessionId: first.nativeSessionId } }]);
       await settleUnrecoverableExecutions(db);
+      expect(await holds()).toMatchObject([{ status: "resolved", ownerType: "system", evidence: { freshContinuation: {
+        session: "kept", sourceRunId: next.id }, continuationDelivery: "pending" } }]);
+      const source = await findNativeSessionResumeRun(db, { companyId, agentId, issueId,
+        normalizedSessionId: first.nativeSessionId!, beforeCreatedAt: new Date() });
+      expect(source?.id).toBe(first.id);
+      // The superseded writer itself is still refused, even with the same identity.
+      const failed = await run(next.id);
+      expect(failed.resultJson?.freshContinuationSupersededAt).toBeTruthy();
+      expect(rebindNativeSessionCheckpoint({ previousRun: { ...failed, supersededByFreshContinuation: true },
+        currentExecution: next.runnerProfileJson!.nativeExecutionInput as NativeExecutionInput })).toBeNull();
       await deliverReconciledExecutions(db, heartbeat.wakeup);
       await drain();
       const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
         eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.retryOfRunId, next.id)));
       expect(successors).toMatchObject([{ status: "succeeded", nativeSessionId: first.nativeSessionId }]);
       expect(successors[0]!.contextSnapshot?.forceFreshSession).not.toBe(true);
-      expect((await readFile(calls, "utf8")).trim().split("\n").filter(c => c.startsWith("thread/"))).toEqual(["thread/start:-", resume, resume]);
+      const retried = successors[0]!;
+      const finalCalls = (await readFile(calls, "utf8")).trim().split("\n").filter(c => c.startsWith("thread/"));
+      if (fault === "repeat") {
+        expect(finalCalls).toEqual(["thread/start:-", resume, resume, "thread/start:-"]);
+        const reason = "Codex did not answer two consecutive attempts to resume the saved conversation.";
+        expect(retried.runnerProfileJson?.sessionContinuity).toMatchObject({ reason });
+        expect((await notice(retried.id)).map(row => row.metadata?.sections)).toMatchObject([
+          [{ rows: [expect.objectContaining({ type: "key_value", value: reason }), expect.anything()] }],
+        ]);
+      } else {
+        expect(finalCalls).toEqual(["thread/start:-", resume, resume]);
+        expect(retried.runnerProfileJson?.sessionContinuity).toBeUndefined();
+      }
     }
   }, 180_000);
 });
