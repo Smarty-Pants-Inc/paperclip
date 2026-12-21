@@ -11,7 +11,7 @@ its matching PostgreSQL URL, with a database name ending in `_test`:
 
 ```sh
 PAPERCLIP_ISSUE_PERF_BASE_URL=http://127.0.0.1:3221 \
-PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_CHAT_PERF_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
   pnpm exec playwright test --config tests/perf/agent-chat/playwright.config.ts
 ```
 
@@ -134,7 +134,7 @@ an edit, starts an agent run or calls a model.
 
 ```sh
 PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3221 \
-PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:55503/fast_chat_preview_test \
+PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:55503/fast_chat_preview_test \
 PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
 PAPERCLIP_OPEN_TIMER_CHAT_PATH='/<company prefix>/chats/<agent url key>' \
 PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
@@ -147,6 +147,12 @@ PAPERCLIP_OPEN_TIMER_DOWN_BPS=1125000 PAPERCLIP_OPEN_TIMER_UP_BPS=187500 \
 PAPERCLIP_OPEN_TIMER_REQUEST_LOG=test-results/agent-chat/open-timer \
   node tests/perf/agent-chat/open-timer.mjs > test-results/agent-chat/open-timer.jsonl
 ```
+
+Use a bare HTTP(S) loopback origin and a local chat path. The examples omit
+passwords. Configuration errors identify settings, not their contents. Variant
+labels (letters, digits, underscores, hyphens and non-leading dots), kinds and
+request paths appear in the results; keep them synthetic. Request diagnostics
+omit URL credentials, queries and fragments.
 
 - **Fixture text.** Before each open the timer adds one agent row to the chat.
   `PAPERCLIP_OPEN_TIMER_ITALIC=1` (the default) requests an italic run in that

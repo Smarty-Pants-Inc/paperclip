@@ -4,6 +4,18 @@ import { expect, test, type Page } from "@playwright/test";
 import { longChatFixture, type ChatFixture } from "./agent-chat-fixture";
 import { coordinatorTaskQuestion, coordinatorTaskQuestionAttention } from "../../../ui/src/fixtures/coordinatorTaskQuestion";
 
+function requestUrl(value: string) {
+  const url = URL.parse(value);
+  if (!url) throw new Error("Invalid browser request URL");
+  return url;
+}
+
+// Assertions and JSON artifacts need the route and whether it had a query, not the query itself.
+function recordedPath(value: string) {
+  const url = URL.parse(value);
+  return url && ["http:", "https:"].includes(url.protocol) ? url.pathname + (url.search ? "?" : "") : "[redacted]";
+}
+
 let fixture: ChatFixture;
 let chatPath: string;
 const scroller = (page: Page) => page.getByTestId("task-chat-scroller");
@@ -61,9 +73,13 @@ test.beforeAll(async ({ request }) => {
 test("cold long chat reveals one recent window without full-history reads or redraws", async ({ page, request }, info) => {
   const snapshot = await request.get(`/api/issues/${fixture.issue.id}/recent-comments`);
   const latestId = (await snapshot.json()).latestCommentId;
-  const reads: string[] = [], failures: string[] = [];
-  page.on("request", request => { if (request.url().includes(`/api/issues/${fixture.issue.id}/`)) reads.push(request.url()); });
-  page.on("pageerror", error => failures.push(error.message));
+  const reads: string[] = [];
+  let failures = 0;
+  page.on("request", request => {
+    const path = recordedPath(request.url());
+    if (path.includes(`/api/issues/${fixture.issue.id}/`)) reads.push(path);
+  });
+  page.on("pageerror", () => { failures++; });
   await page.addInitScript(() => {
     const frames: { height: number; latest: number; rows: number }[] = [];
     Object.assign(window, { chatFrames: frames });
@@ -88,7 +104,7 @@ test("cold long chat reveals one recent window without full-history reads or red
   await page.waitForTimeout(500);
   expect(reads.filter(url => /\/comments\?/.test(url))).toEqual([]);
   expect(reads.filter(url => /\/(activity|runs)$/.test(url))).toEqual([]);
-  expect(failures).toEqual([]);
+  expect(failures).toBe(0);
   const frames = await page.evaluate(() => (window as unknown as { chatFrames: { height: number; latest: number; rows: number }[] }).chatFrames);
   expect(new Set(frames.map(frame => frame.rows)).size).toBe(1);
   expect(Math.max(...frames.map(frame => frame.height)) - Math.min(...frames.map(frame => frame.height))).toBeLessThanOrEqual(2);
@@ -134,7 +150,7 @@ test("upward scrolling loads one delayed page and preserves the row, viewport an
   const held = new Promise<void>(resolve => { release = resolve; });
   let pageReads = 0;
   await page.route(`**/api/issues/${fixture.issue.id}/comments?**`, async route => {
-    if (new URL(route.request().url()).searchParams.get("order") === "desc") { pageReads++; await held; }
+    if (requestUrl(route.request().url()).searchParams.get("order") === "desc") { pageReads++; await held; }
     await route.continue();
   });
   await page.goto(chatPath); await ready(page);
@@ -190,7 +206,7 @@ test("Back restores paged history and the reading position", async ({ page }) =>
     ? page.getByRole("navigation", { name: "Mobile navigation" })
     : page.getByRole("navigation", { name: "Workspace navigation" });
   await navigation.getByRole("link", { name: "Tasks", exact: true }).click();
-  await expect(page).toHaveURL(/\/issues(?:\?|$)/);
+  await expect.poll(() => /\/issues(?:\?|$)/.test(page.url())).toBe(true);
   await page.goBack(); await ready(page);
   await expect(page.locator('[id^="comment-"]')).toHaveCount(70);
   expect(Math.abs(await offset(page, saved.id) - saved.top)).toBeLessThanOrEqual(2);
@@ -198,7 +214,10 @@ test("Back restores paged history and the reading position", async ({ page }) =>
 
 test("an older comment link keeps compact loading and a usable target", async ({ page }) => {
   const fullReads: string[] = [];
-  page.on("request", request => { if (/\/(comments|activity|runs)$/.test(new URL(request.url()).pathname) && !new URL(request.url()).search) fullReads.push(request.url()); });
+  page.on("request", request => {
+    const path = recordedPath(request.url());
+    if (/\/(comments|activity|runs)$/.test(path)) fullReads.push(path);
+  });
   await page.goto(`${chatPath}#comment-${fixture.comments[5].id}`); await ready(page);
   await expect(page.locator(`[id="comment-${fixture.comments[5].id}"]`)).toBeVisible();
   await expect(page.locator('[id^="comment-"]')).toHaveCount(21);
@@ -228,7 +247,7 @@ test("live updates keep an unpinned reader and draft, and the saved message appe
     headers: { authorization: `Bearer ${key.token}`, "x-paperclip-run-id": sourceRunId! }, data: { body },
   });
   await request.delete(`/api/agents/${fixture.agent.id}/keys/${key.id}`);
-  expect(response.ok(), await response.text()).toBeTruthy();
+  expect(response.ok(), `Save reply: HTTP ${response.status()}`).toBeTruthy();
   const message = await response.json();
   await expect(page.locator(`[id="comment-${message.id}"]`)).toBeAttached({ timeout: 15_000 });
   expect(Math.abs(await offset(page, saved.id) - saved.top)).toBeLessThanOrEqual(2);
@@ -248,16 +267,18 @@ test("sending before the first upward scroll leaves earlier history reachable", 
   const body = `Saved before paging ${randomUUID()}`;
   await editor(page).fill(body);
   const posted = page.waitForResponse(response => response.request().method() === "POST"
-    && new URL(response.url()).pathname === `/api/issues/${own.issue.id}/comments`);
+    && requestUrl(response.url()).pathname === `/api/issues/${own.issue.id}/comments`);
   await page.getByTestId("task-chat-composer-send").click();
   const receipt = await posted;
-  expect(receipt.ok(), await receipt.text()).toBeTruthy();
+  expect(receipt.ok(), `Send reply: HTTP ${receipt.status()}`).toBeTruthy();
   await expect(page.getByTestId("chat-history-status")).toHaveText("Scroll up for earlier messages");
-  const older = page.waitForResponse(response => new URL(response.url()).pathname === `/api/issues/${own.issue.id}/comments`
-    && new URL(response.url()).searchParams.get("order") === "desc");
+  const older = page.waitForResponse(response => {
+    const url = requestUrl(response.url());
+    return url.pathname === `/api/issues/${own.issue.id}/comments` && url.searchParams.get("order") === "desc";
+  });
   await scrollUp(page);
   const pageResponse = await older;
-  expect(new URL(pageResponse.url()).searchParams.get("after")).toBe(oldest);
+  expect(requestUrl(pageResponse.url()).searchParams.get("after") === oldest).toBe(true);
   await expect(page.locator(`[id="comment-${own.comments.at(-21)!.id}"]`)).toBeAttached();
 });
 
@@ -277,12 +298,12 @@ test("successive older pages hydrate each message and run id only once", async (
   const chatPath = `/${fixture.company.issuePrefix}/chats/${fixture.agent.id}`;
   const nativeIds: string[] = [];
   page.on("response", response => {
-    const match = new URL(response.url()).pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
+    const match = requestUrl(response.url()).pathname.match(/^\/api\/heartbeat-runs\/([^/]+)\/events$/);
     if (match && response.status() === 200) nativeIds.push(match[1]);
   });
   const seen: Record<string, string[]> = { commentIds: [], runIds: [] };
   page.on("request", request => {
-    const url = new URL(request.url());
+    const url = requestUrl(request.url());
     if (!url.pathname.startsWith(`/api/issues/${fixture.issue.id}/`)) return;
     for (const field of ["commentIds", "runIds"]) seen[field].push(...(url.searchParams.get(field)?.split(",") ?? []));
   });
@@ -299,12 +320,12 @@ test("successive older pages hydrate each message and run id only once", async (
   await expect.poll(() => seen.commentIds.length - secondPageStart.commentIds).toBe(50);
   await expect.poll(() => new Set(nativeIds.filter(id => !firstPageNative.has(id))).size).toBe(25);
   await page.waitForLoadState("networkidle");
-  expect(nativeIds.slice(firstPageReads).filter(id => firstPageNative.has(id))).toEqual([]);
+  expect(nativeIds.slice(firstPageReads).filter(id => firstPageNative.has(id)).length).toBe(0);
   for (const [key, ids] of Object.entries(seen)) {
     const secondPage = ids.slice(secondPageStart[key]);
     const previous = new Set(ids.slice(0, secondPageStart[key]));
     expect(new Set(secondPage).size).toBe(secondPage.length);
-    expect(secondPage.filter(id => previous.has(id))).toEqual([]);
+    expect(secondPage.filter(id => previous.has(id)).length).toBe(0);
   }
 });
 
@@ -323,7 +344,9 @@ for (const pinned of [true, false]) test(`a delayed image preserves ${pinned ? "
     await page.goto(`/${own.company.issuePrefix}/chats/${own.agent.id}`); await ready(page);
     await scrollUp(page, 1200);
     const images = await page.locator('img[alt="Delayed evidence"]').evaluateAll(nodes => nodes.map(node => ({ src: (node as HTMLImageElement).src, complete: (node as HTMLImageElement).complete, rect: node.getBoundingClientRect().toJSON() })));
-    await fs.writeFile(info.outputPath("image-before-release.json"), JSON.stringify({ images }));
+    await fs.writeFile(info.outputPath("image-before-release.json"), JSON.stringify({
+      images: images.map(image => ({ ...image, src: recordedPath(image.src) })),
+    }));
     await pendingImage;
     await page.getByRole("button", { name: "Scroll to latest", exact: true }).click();
     await expect.poll(() => scroller(page).evaluate(root => root.scrollHeight - root.scrollTop - root.clientHeight)).toBeLessThanOrEqual(2);

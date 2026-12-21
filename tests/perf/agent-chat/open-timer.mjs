@@ -5,7 +5,7 @@
 //
 // Usage (see README.md, "Open timer"):
 //   PAPERCLIP_OPEN_TIMER_ORIGIN=http://127.0.0.1:3199 \
-//   PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip:paperclip@127.0.0.1:54329/paperclip \
+//   PAPERCLIP_OPEN_TIMER_DATABASE_URL=postgres://paperclip@127.0.0.1:54329/paperclip \
 //   PAPERCLIP_OPEN_TIMER_FIXTURE=test-results/agent-chat/fixture-600.json \
 //   PAPERCLIP_OPEN_TIMER_CHAT_PATH=/LON/chats/history-fixture \
 //   PAPERCLIP_OPEN_TIMER_COOKIE_JAR=/tmp/board.jar \
@@ -20,6 +20,7 @@
 // PAPERCLIP_OPEN_TIMER_CHROME (binary, default google-chrome), PAPERCLIP_OPEN_TIMER_CHROME_CPUS (taskset list).
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, symlinkSync, renameSync, unlinkSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -27,23 +28,47 @@ import { join } from "node:path";
 
 const env = (name, fallback) => process.env[`PAPERCLIP_OPEN_TIMER_${name}`] ?? fallback;
 const required = (name) => { const v = env(name); if (!v) throw new Error(`Set PAPERCLIP_OPEN_TIMER_${name}`); return v; };
-const LOOPBACK = ["localhost", "127.0.0.1", "[::1]"];
-const origin = new URL(required("ORIGIN")).origin;
-const databaseUrl = required("DATABASE_URL");
-if (!LOOPBACK.includes(new URL(origin).hostname) || !LOOPBACK.includes(new URL(databaseUrl).hostname))
-  throw new Error("The open timer writes rows into the chat: use a disposable loopback server and database only");
-const fixture = JSON.parse(readFileSync(required("FIXTURE"), "utf8"));
-const [CO, AG, ISSUE] = [fixture.company.id, fixture.agent.id, fixture.issue.id];
+// Never forward the original error or its cause: URL inputs, paths and driver options can contain credentials.
+function withSetting(name, read) {
+  try { return read(); } catch { throw new Error(`Check PAPERCLIP_OPEN_TIMER_${name}`); }
+}
+function loopbackUrl(name, protocols) {
+  const url = URL.parse(required(name));
+  if (!url || !protocols.includes(url.protocol) || !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname))
+    throw new Error(`PAPERCLIP_OPEN_TIMER_${name} must use a disposable loopback URL`);
+  return url;
+}
+const server = loopbackUrl("ORIGIN", ["http:", "https:"]);
+if (server.username || server.password || server.search || server.hash || server.pathname !== "/")
+  throw new Error("PAPERCLIP_OPEN_TIMER_ORIGIN must be an origin without credentials, path, query or fragment");
+const origin = server.origin;
+const databaseUrl = loopbackUrl("DATABASE_URL", ["postgres:", "postgresql:"]).href;
+const [CO, AG, ISSUE] = withSetting("FIXTURE", () => {
+  const fixture = JSON.parse(readFileSync(required("FIXTURE"), "utf8"));
+  return [fixture.company.id, fixture.agent.id, fixture.issue.id];
+});
 const chatPath = required("CHAT_PATH");
+if (!chatPath.startsWith("/") || chatPath.startsWith("//") || chatPath.includes("\\") || URL.parse(chatPath, origin)?.origin !== origin)
+  throw new Error("PAPERCLIP_OPEN_TIMER_CHAT_PATH must be a local path");
 const link = required("UI_DIST_LINK");
 const kinds = env("KINDS", "afterbuild,nostore,saved").split(",");
+if (kinds.some(kind => !["afterbuild", "nostore", "saved"].includes(kind)))
+  throw new Error("Check PAPERCLIP_OPEN_TIMER_KINDS");
 const rounds = Number(env("ROUNDS", 5));
 const italic = env("ITALIC", "1") !== "0";
 const PHONE = env("PHONE") === "1", CPU = Number(env("CPU", 1));
 const LAT = Number(env("LATENCY_MS", 0)), DOWN = Number(env("DOWN_BPS", -1)), UP = Number(env("UP_BPS", -1));
 const REQLOG = env("REQUEST_LOG");
-if (REQLOG) mkdirSync(REQLOG, { recursive: true });
-const entryOf = (html) => html.match(/<script[^>]+src="(\/assets\/index-[^"]+\.js)"/)?.[1] ?? null;
+if (REQLOG) withSetting("REQUEST_LOG", () => mkdirSync(REQLOG, { recursive: true }));
+const entryOf = (html) => html.match(/<script[^>]+src="(\/assets\/index-[\w.-]+\.js)"/)?.[1] ?? null;
+
+// Keep paths for request evidence, not credentials, query strings, fragments or opaque URL payloads.
+function requestPath(value) {
+  const url = URL.parse(value);
+  if (!url || !["http:", "https:"].includes(url.protocol)) return "[redacted]";
+  return url.origin === origin ? url.pathname : url.origin + url.pathname;
+}
+const failure = text => /^net::ERR_[A-Z0-9_]+$/.test(text) ? text : "failed";
 // readBrandedStaticIndexHtml replaces the contents of these three marked blocks. Keep
 // their boundaries and every byte outside them, including whitespace and preload links.
 function htmlSha256(html) {
@@ -59,17 +84,20 @@ function servedIdentity(html) {
   const nonce = /(?:(<head\b[^>]*>)\n    |^)<meta property="csp-nonce" nonce="[A-Za-z0-9+/]{22}==" \/>/i;
   return htmlSha256(html.replace(nonce, "$1"));
 }
-const variants = required("VARIANTS").split(",").map(s => {
-  const [name, dir] = s.split("="); const dist = realpathSync(dir);
+const variants = withSetting("VARIANTS", () => required("VARIANTS").split(",").map(s => {
+  const [name, dir] = s.split("=");
+  if (!/^[\w-][\w.-]*$/.test(name)) throw new Error("Invalid variant label");
+  const dist = realpathSync(dir);
   return { name, dist, sha256: htmlSha256(readFileSync(join(dist, "index.html"), "utf8")) };
-});
+}));
 if (new Set(variants.map(v => v.sha256)).size !== variants.length)
-  throw new Error("UI variants are indistinguishable after server transforms; use distinct index.html files");
-if (new Set(variants.map(v => v.name)).size !== variants.length) throw new Error("Use distinct variant names");
+  throw new Error("PAPERCLIP_OPEN_TIMER_VARIANTS: indistinguishable builds; use distinct index.html files");
+if (new Set(variants.map(v => v.name)).size !== variants.length) throw new Error("PAPERCLIP_OPEN_TIMER_VARIANTS: use distinct names");
 
 const postgres = createRequire(new URL("../../../packages/db/package.json", import.meta.url))("postgres");
-const sql = postgres(databaseUrl, { max: 1 });
-const cookies = readFileSync(required("COOKIE_JAR"), "utf8").split("\n").filter(l => l.includes("\t")).map(l => {
+const sql = withSetting("DATABASE_URL", () => postgres(databaseUrl, { max: 1, onnotice() {} }));
+const jar = withSetting("COOKIE_JAR", () => readFileSync(required("COOKIE_JAR"), "utf8"));
+const cookies = jar.split("\n").filter(l => l.includes("\t")).map(l => {
   const f = l.replace(/^#HttpOnly_/, "").split("\t");
   return { name: f[5], value: f[6], path: f[2], httpOnly: l.startsWith("#HttpOnly_") };
 });
@@ -78,22 +106,37 @@ const runId = Date.now().toString(36);
 const work = mkdtempSync(join(tmpdir(), "open-timer-"));
 
 // The server reads index.html per request and /assets/ names are hashed, so flipping the link switches builds.
-function pointAt(dist) { const tmp = `${link}.tmp`; try { unlinkSync(tmp); } catch {} symlinkSync(dist, tmp); renameSync(tmp, link); }
+function pointAt(dist) {
+  withSetting("UI_DIST_LINK", () => {
+    const tmp = `${link}.tmp`;
+    try { unlinkSync(tmp); } catch {}
+    symlinkSync(dist, tmp);
+    renameSync(tmp, link);
+  });
+}
 
 async function launch(userDir = mkdtempSync(join(work, "cold-"))) {
-  mkdirSync(userDir, { recursive: true });
+  withSetting("VARIANTS", () => mkdirSync(userDir, { recursive: true }));
   const port = 9300 + Math.floor(Math.random() * 500);
   const args = ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${userDir}`, "--no-first-run",
     "--no-default-browser-check", "--disable-gpu", "--no-sandbox", PHONE ? "--window-size=390,844" : "--window-size=1440,900", "about:blank"];
   const bin = env("CHROME", "google-chrome"), cpus = env("CHROME_CPUS");
-  const chrome = cpus ? spawn("taskset", ["-c", cpus, bin, ...args], { stdio: "ignore" }) : spawn(bin, args, { stdio: "ignore" });
+  let chrome;
+  try {
+    chrome = cpus ? spawn("taskset", ["-c", cpus, bin, ...args], { stdio: "ignore" }) : spawn(bin, args, { stdio: "ignore" });
+    await once(chrome, "spawn");
+  } catch { throw new Error("Check PAPERCLIP_OPEN_TIMER_CHROME and PAPERCLIP_OPEN_TIMER_CHROME_CPUS"); }
   let wsUrl;
   for (let i = 0; i < 100 && !wsUrl; i++) {
     await sleep(200);
     try { wsUrl = (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl; } catch {}
   }
+  if (!wsUrl) {
+    chrome.kill();
+    throw new Error("Browser did not start; check PAPERCLIP_OPEN_TIMER_CHROME and PAPERCLIP_OPEN_TIMER_CHROME_CPUS");
+  }
   // Browser-level, flat sessions: service workers are attached too, so their own fetches are seen and throttled.
-  const ws = new WebSocket(wsUrl);
+  const ws = withSetting("CHROME", () => new WebSocket(wsUrl));
   await new Promise(r => ws.addEventListener("open", r, { once: true }));
   let id = 0, pageSession = null, pageReady; const pending = new Map(), listeners = new Set(), swSessions = new Set();
   const attached = new Promise(r => { pageReady = r; });
@@ -166,7 +209,9 @@ let markerN = 0;
 async function addRow() {
   const marker = `QQ${runId}M${++markerN}QQ`, at = new Date();
   const body = italic ? `Status update ${marker}: the branch is *green, drawn in italic* and the review is next.` : `Status update ${marker}: the branch is green and the review is next.`;
-  await sql`insert into issue_comments ${sql({ company_id: CO, issue_id: ISSUE, author_agent_id: AG, author_type: "agent", body, created_at: at, updated_at: at })}`;
+  try {
+    await sql`insert into issue_comments ${sql({ company_id: CO, issue_id: ISSUE, author_agent_id: AG, author_type: "agent", body, created_at: at, updated_at: at })}`;
+  } catch { throw new Error("Insert failed; check PAPERCLIP_OPEN_TIMER_DATABASE_URL and PAPERCLIP_OPEN_TIMER_FIXTURE"); }
   return marker;
 }
 async function arm(b, A, B) {
@@ -215,14 +260,14 @@ async function probeComposer(b) {
 }
 
 // Track only this company's live stream, not an unrelated socket or an earlier, closed connection.
-const liveUrl = new URL(`/api/companies/${encodeURIComponent(CO)}/events/ws`, origin.replace(/^http/, "ws"));
+const liveUrl = withSetting("FIXTURE", () => new URL(`/api/companies/${encodeURIComponent(CO)}/events/ws`, origin.replace(/^http/, "ws")));
 function trackLiveSocket() {
   const sockets = new Map();
   return {
     observe(method, p) {
       if (method === "Network.webSocketCreated") {
-        const url = new URL(p.url);
-        if (url.origin === liveUrl.origin && url.pathname === liveUrl.pathname) sockets.set(p.requestId, null);
+        const url = URL.parse(p.url);
+        if (url?.origin === liveUrl.origin && url.pathname === liveUrl.pathname) sockets.set(p.requestId, null);
       } else if (method === "Network.webSocketHandshakeResponseReceived" && sockets.has(p.requestId) && p.response.status === 101) {
         sockets.set(p.requestId, p.timestamp);
       } else if (method === "Network.webSocketClosed" || method === "Network.webSocketFrameError" ||
@@ -318,19 +363,19 @@ for (let round = 1; round <= rounds; round++) {
           if (m.method === "Network.requestWillBeSent") swReqs.set(k, { url: p.request.url, method: p.request.method, t0: p.timestamp, bytes: 0, status: null, src: "sw-fetch" });
           else if (m.method === "Network.responseReceived") { const r = swReqs.get(k); if (r) { r.status = p.response.status; if (p.response.fromDiskCache) r.src = "sw-fetch+disk"; } }
           else if (m.method === "Network.loadingFinished") { const r = swReqs.get(k); if (r) { r.bytes = p.encodedDataLength; r.tEnd = p.timestamp; } }
-          else if (m.method === "Network.loadingFailed") { const r = swReqs.get(k); if (r) r.failed = p.errorText; }
+          else if (m.method === "Network.loadingFailed") { const r = swReqs.get(k); if (r) r.failed = failure(p.errorText); }
           return;
         }
         if (m.method === "Network.requestWillBeSent") {
           reqs.set(p.requestId, { url: p.request.url, method: p.request.method, t0: p.timestamp, type: p.type, cached: false, bytes: 0, status: null, src: null });
-          if (p.type === "Document" && p.frameId === frameId && new URL(p.request.url).origin === origin) { docT0 = p.timestamp; docId = p.requestId; }
+          if (p.type === "Document" && p.frameId === frameId && URL.parse(p.request.url)?.origin === origin) { docT0 = p.timestamp; docId = p.requestId; }
         } else if (m.method === "Network.requestServedFromCache") { const r = reqs.get(p.requestId); if (r) { r.cached = true; r.src = "memory"; } }
         else if (m.method === "Network.responseReceived") {
           const r = reqs.get(p.requestId); if (!r) return; r.status = p.response.status;
           const s = p.response.fromServiceWorker ? "sw" : p.response.fromDiskCache ? "disk" : p.response.fromPrefetchCache ? "prefetch" : null;
           if (s) r.src = r.src ? `${r.src}+${s}` : s; if (s === "disk" || s === "prefetch") r.cached = true;
         } else if (m.method === "Network.loadingFinished") { const r = reqs.get(p.requestId); if (r) { r.bytes = p.encodedDataLength; r.tEnd = p.timestamp; } }
-        else if (m.method === "Network.loadingFailed") { const r = reqs.get(p.requestId); if (r) { r.failed = p.errorText; r.canceled = p.canceled; } }
+        else if (m.method === "Network.loadingFailed") { const r = reqs.get(p.requestId); if (r) { r.failed = failure(p.errorText); r.canceled = p.canceled; } }
         else if (m.method?.startsWith("Network.webSocket")) live.observe(m.method, p);
       };
       b.listeners.add(onMsg);
@@ -345,10 +390,9 @@ for (let round = 1; round <= rounds; round++) {
       const ital = await italicCheck(b, B);
       const ms = (t) => (t != null && docT0 != null ? Math.round((t - docT0) * 1000) : null);
       const wsOpen = ms(c.wsOpenTs), fresh = c.bVis == null || wsOpen == null ? null : Math.max(c.bVis, wsOpen);
-      const path = u => { try { const x = new URL(u); return x.origin === origin ? x.pathname : x.origin + x.pathname; } catch { return u; } };
       const list = [...reqs.values()].filter(r => !r.url.startsWith("data:")), swl = [...swReqs.values()];
       const wire = [...list.filter(r => !r.cached && !(r.src ?? "").includes("sw")), ...swl.filter(r => r.src === "sw-fetch")];
-      const failed = [...list.filter(r => r.failed && !r.canceled), ...swl.filter(r => r.failed)].map(r => `${path(r.url)}:${r.failed}`);
+      const failed = [...list.filter(r => r.failed && !r.canceled), ...swl.filter(r => r.failed)].map(r => `${requestPath(r.url)}:${r.failed}`);
       const errors = [...list, ...swl].filter(r => r.status >= 400);
       // This standing chat has no plan document. Keep that known 404 in the evidence.
       const expectedPlan = `/api/issues/${encodeURIComponent(ISSUE)}/documents/plan`;
@@ -360,7 +404,7 @@ for (let round = 1; round <= rounds; round++) {
       if (c.wsOpenTs == null) invalidReasons.push("socket");
       if (c.input == null) invalidReasons.push("composer");
       if (failed.length) invalidReasons.push("failedRequest");
-      if (errors.some(r => r.method !== "GET" || r.status !== 404 || path(r.url) !== expectedPlan)) invalidReasons.push("httpError");
+      if (errors.some(r => r.method !== "GET" || r.status !== 404 || requestPath(r.url) !== expectedPlan)) invalidReasons.push("httpError");
       const valid = invalidReasons.length === 0;
       const out = { variant: v.name, servedEntry, servedHtmlSha256, expectedHtmlSha256: v.sha256, artifactOk,
         kind, round, italic, phone: PHONE, cpu: CPU, latencyMs: LAT, downBps: DOWN,
@@ -368,12 +412,17 @@ for (let round = 1; round <= rounds; round++) {
         valid, invalidReasons, ready: valid ? Math.round(Math.max(c.input, fresh)) : null,
         requests: list.length, wireKB: Math.round(wire.reduce((a, r) => a + (r.bytes || 0), 0) / 1024),
         fontKB: Math.round(wire.filter(r => /\.woff2?$/.test(r.url)).reduce((a, r) => a + (r.bytes || 0), 0) / 1024),
-        fonts: [...list, ...swl].filter(r => /\.woff2?$/.test(r.url)).map(r => `${path(r.url)}:${r.src ?? "net"}:${Math.round(r.bytes / 1024)}K@${ms(r.t0)}-${ms(r.tEnd)}`),
-        failed, httpErrors: errors.map(r => `${path(r.url)}:${r.status}`),
+        fonts: [...list, ...swl].filter(r => /\.woff2?$/.test(r.url)).map(r => `${requestPath(r.url)}:${r.src ?? "net"}:${Math.round(r.bytes / 1024)}K@${ms(r.t0)}-${ms(r.tEnd)}`),
+        failed, httpErrors: errors.map(r => `${requestPath(r.url)}:${r.status}`),
         unfinished: [...list, ...swl].filter(r => r.tEnd == null && !r.failed && !r.cached).length, ...ital };
       console.log(JSON.stringify(out)); samples.push(out);
-      if (REQLOG) writeFileSync(join(REQLOG, `${v.name}-${kind}-r${round}.json`), JSON.stringify([...list, ...swl].map(r => ({
-        path: path(r.url), type: r.type ?? "sw-fetch", status: r.status, src: r.src, bytes: r.bytes, startMs: ms(r.t0), endMs: ms(r.tEnd), failed: r.failed ?? null })), null, 1));
+      if (REQLOG) withSetting("REQUEST_LOG", () => {
+        const requests = [...list, ...swl].map(r => ({
+          path: requestPath(r.url), type: r.type ?? "sw-fetch", status: r.status, src: r.src,
+          bytes: r.bytes, startMs: ms(r.t0), endMs: ms(r.tEnd), failed: r.failed ?? null,
+        }));
+        writeFileSync(join(REQLOG, `${v.name}-${kind}-r${round}.json`), JSON.stringify(requests, null, 1));
+      });
       lastB = B;
       if (b !== keep) await b.close();
       await sleep(1000);
@@ -381,7 +430,7 @@ for (let round = 1; round <= rounds; round++) {
     if (keep) await keep.close();
   }
 }
-await sql.end();
+try { await sql.end(); } catch { throw new Error("Close failed; check PAPERCLIP_OPEN_TIMER_DATABASE_URL"); }
 
 // Paired summary against the first variant: per kind, each other variant's Ready minus the first one's, per round.
 const base = variants[0].name;
