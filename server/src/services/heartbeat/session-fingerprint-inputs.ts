@@ -1,4 +1,5 @@
 import { normalizePaperclipRunnerAdapterConfig } from "@paperclipai/adapter-utils/server-utils";
+import { aiRoutingHarness, aiRoutingModel, type AiProviderRouting } from "@paperclipai/shared";
 import { PI_SESSION_THINKING_LEVELS } from "../native-runtime/native-session-resume.js";
 import { isUnchosenPiTaskLevel, PaperclipRunnerProviderProfileError, piRpcThinking, PI_TASK_LEVEL_KEYS } from "../native-runtime/provider-profile.js";
 import {
@@ -151,8 +152,26 @@ function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Recor
   return result;
 }
 
+function sessionStableManagedAiRouting(config: Record<string, unknown>): Record<string, unknown> {
+  const routing = config.managedAiRouting;
+  const selectedModel = typeof config.model === "string" && config.model.length > 0 ? config.model : null;
+  if (!isRecord(routing) || !Array.isArray(routing.models) || selectedModel === null) return config;
+  if (routing.models.length > 0) {
+    const harness = aiRoutingHarness("paperclip_runner", config.provider, config.acpxAgent);
+    const listed = routing.models.some((entry) =>
+      isRecord(entry) && typeof entry.id === "string"
+        && aiRoutingModel(routing as unknown as AiProviderRouting, harness, entry.id) === selectedModel);
+    // A list that no longer offers the selected model is a real configuration change.
+    if (!listed) return config;
+  }
+  // Which other models the connection lists does not change the conversation whose own model
+  // stays available. Keep only the routing fields that affect this session.
+  const { models: _models, ...stableRouting } = routing;
+  return { ...config, managedAiRouting: stableRouting };
+}
+
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>): Record<string, unknown> {
-  const result = omitKeys(config, RUNNER_EXCLUDED_KEYS);
+  const result = sessionStableManagedAiRouting(omitKeys(config, RUNNER_EXCLUDED_KEYS));
   const provider = config.provider ?? "codex";
   if (!isPaperclipRunnerProvider(provider)) return result;
   const active = PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES[provider];
