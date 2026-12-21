@@ -419,6 +419,27 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     }
   });
 
+  it.each(["terminated", "paused"])("does not cover a future review monitor when its assignee is %s", async (status) => {
+    const { companyId, workerId } = await seedCompany();
+    const blockerId = await h.insertIssue({ companyId, identifier: "RM-4", title: "Monitor whose owner stopped",
+      status: "in_review", assigneeAgentId: workerId });
+    const dependents = await blockTwoDependents(companyId, blockerId, "RM-S");
+    await scheduleReviewMonitor(companyId, blockerId, new Date(Date.now() + 30 * 60_000));
+    await h.db.update(agents).set({ status }).where(eq(agents.id, workerId));
+
+    for (const dependentId of dependents) {
+      expect.soft(await coverage(companyId, dependentId)).toMatchObject({
+        state: "stalled", reason: "stalled_review", blockingTreeLive: false,
+        unresolvedBlockerCount: 1, coveredBlockerCount: 0, stalledBlockerCount: 1,
+        attentionBlockerCount: 0, terminalBlockerIssueId: blockerId,
+      });
+    }
+    const blockerCards = (await cards(companyId)).filter(item => item.sourceKind === "blocker_attention");
+    expect.soft(blockerCards).toHaveLength(1);
+    expect.soft(blockerCards[0]).toMatchObject({ subject: { id: blockerId },
+      whyNow: "Blocks 2 tasks; choose the next owner or action." });
+  });
+
   it("does not cover an in_review blocker with no monitor, or with a monitor owned by a different agent", async () => {
     const { companyId, workerId, reviewerId } = await seedCompany();
     const unmonitoredId = await h.insertIssue({ companyId, identifier: "RM-2", title: "No monitor",
