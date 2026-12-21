@@ -28,7 +28,7 @@ export function assertPersonMayPick(issue: Chooser, userId: string | null | unde
     ? "Only the owner of this chat can choose its model and connection."
     : chooser
       ? "Only the person responsible for this task can choose its model and connection."
-      : "This task needs a responsible person before a connection can be chosen.";
+      : "This task needs a responsible person before a model, level or connection can be chosen.";
   throw forbidden(message, { code: "person_pick_not_allowed" });
 }
 
@@ -63,7 +63,10 @@ export function assertPickWrite(issue: PickIssue, submitted: Overrides, userId: 
   if (!userId && hasPersonPick(saved)) {
     throw forbidden("Only a person can change or clear this model choice.", { code: "person_pick_locked" });
   }
-  if (issue.conversationAgentId || submitted?.aiConnection != null || hasPersonPick(saved)) {
+  // A partial preflight may not project task responsibility. The writer
+  // always supplies it, including an explicit null for an unowned task.
+  if (issue.conversationAgentId || submitted?.aiConnection != null || hasPersonPick(saved)
+    || (userId && issue.responsibleUserId !== undefined)) {
     assertPersonMayPick(issue, userId);
   }
   return true;
@@ -116,7 +119,10 @@ export async function preparePickWrite(
 ): Promise<Overrides | undefined> {
   if (reassigned) submitted = handoffOverrides(issue.assigneeAdapterOverrides ?? null, submitted);
   if (submitted === undefined) return undefined;
-  const baseline = reassigned ? { ...issue, assigneeAdapterOverrides: null } : issue;
+  const baseline = {
+    ...issue, responsibleUserId: issue.responsibleUserId ?? null,
+    assigneeAdapterOverrides: reassigned ? null : issue.assigneeAdapterOverrides,
+  };
   const changed = assertPickWrite(baseline, submitted, userId);
   // The settings PATCH preflights a person's selection. Creation and direct
   // tool/plug-in writes must use that same check, not just a provider label.
@@ -124,7 +130,10 @@ export async function preparePickWrite(
   const selection = issueChatSelection(submitted);
   const chooser = issue.conversationAgentId ? issue.conversationUserId : issue.responsibleUserId;
   const record = baseline.assigneeAdapterOverrides?.personPick;
-  if (userId && userId === chooser && !reassigned && (changed || (!record && selection) || submitted === null)) {
+  // A handoff itself is never a reset. A new model explicitly chosen for
+  // the incoming assignee, unlike the cleared settings, is a person's act.
+  const explicitChoice = changed || (!record && selection) || (!reassigned && submitted === null);
+  if (userId && userId === chooser && explicitChoice) {
     return { ...submitted, personPick: { act: selection ? "pick" : "reset", userId, at: new Date().toISOString() } };
   }
   if (!changed && record) return { ...submitted, personPick: record };

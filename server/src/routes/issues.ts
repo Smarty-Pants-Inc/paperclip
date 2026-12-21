@@ -46,9 +46,9 @@ import { validatePiTaskSelection } from "../services/pi-selection-eligibility.js
 import { piSelectionEnvironment } from "../services/pi-selection-environment.js";
 import { releaseProviderLimitWaits } from "../services/heartbeat/provider-limit-wait.js";
 import { requestHeldNativeConfigurationEnd } from "../services/native-runtime/held-native-turn.js";
-import { piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
+import { PaperclipRunnerProviderProfileError, piRpcThinking, projectPaperclipRunnerTaskConfig } from "../services/native-runtime/provider-profile.js";
 import { prepareRestrictedWorkspaceRetry } from "../services/restricted-workspace-retry.js";
-import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
+import { ISSUE_SUMMARIES_MAX_IDS, issueChatBootstrapQuerySchema, issueChatSelection, issueSummariesQuerySchema, type IssueSummary } from "@paperclipai/shared";
 import {
   createChatBootstrapConcurrencyLimiter,
   readIssueChatBootstrapItems,
@@ -16917,20 +16917,27 @@ export function issueRoutes(
           throw unprocessable("Choose an agent before selecting an AI connection.", { code: "pi_selection_connection_unavailable" });
         }
         if (modelAgent?.companyId === existing.companyId) {
-          updateFields.assigneeAdapterOverrides = checkAccount ? await validatePiTaskSelection(db, {
-            companyId: existing.companyId, issueId: existing.id, agent: modelAgent, refreshGateway: true,
-            responsibleUserId: existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
-            environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId),
-          }, updateFields.assigneeAdapterOverrides) : normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
-          if (modelAgent.adapterType === "paperclip_runner" && parseObject(modelAgent.adapterConfig).provider === "pi_rpc") {
-            let previous = existing.assigneeAdapterOverrides;
-            // Invalid old rows must remain repairable with a qualified pick.
-            try { previous = normalizePiIssueModelSelection(modelAgent, previous); } catch { /* compare the invalid old value */ }
+          // Reset clears the choice. It does not send a turn on the inherited settings.
+          if (issueChatSelection(updateFields.assigneeAdapterOverrides)) {
+            updateFields.assigneeAdapterOverrides = checkAccount ? await validatePiTaskSelection(db, {
+              companyId: existing.companyId, issueId: existing.id, agent: modelAgent, refreshGateway: true,
+              responsibleUserId: existing.responsibleUserId ?? authenticatedActorResponsibleUserId(req) ?? null,
+              environmentId: () => managedPiSelectionEnvironment(existing, modelAgent, updateFields.executionWorkspaceSettings?.environmentId),
+            }, updateFields.assigneeAdapterOverrides) : normalizePiIssueModelSelection(modelAgent, updateFields.assigneeAdapterOverrides);
+          }
+          if (isNativePiAgent(modelAgent)) {
             const selection = (overrides: unknown) => {
               const config = projectPaperclipRunnerTaskConfig("pi_rpc", modelAgent.adapterConfig, parseObject(parseObject(overrides).adapterConfig));
               return [config.model ?? null, piRpcThinking(config), parseObject(overrides).aiConnection ?? null];
             };
-            endPiHeldTurn = !isDeepStrictEqual(selection(previous), selection(updateFields.assigneeAdapterOverrides));
+            try {
+              const previous = normalizePiIssueModelSelection(modelAgent, existing.assigneeAdapterOverrides);
+              endPiHeldTurn = !isDeepStrictEqual(selection(previous), selection(updateFields.assigneeAdapterOverrides));
+            } catch (error) {
+              // An invalid old choice or default must not prevent a repair or keep its held turn.
+              if (!(error instanceof PaperclipRunnerProviderProfileError) && !(error instanceof HttpError && error.status === 422)) throw error;
+              endPiHeldTurn = true;
+            }
           }
         }
       }
@@ -22686,7 +22693,7 @@ export function issueRoutes(
         assertPersonMayPick(issue, req.actor.userId);
         if (!req.body.clientRequestId) throw unprocessable("Chat messages require a clientRequestId for safe retries");
         if (!(await assertAgentIssueCommentAllowed(req, res, issue))) return;
-        const isReset = req.body.body.trim() === "/new";
+        const isReset = isConversationReset(req.body.body);
         const sendHold = isReset ? null : await treeControlSvc.getActivePauseHoldGate(issue.companyId, issue.id);
         const actor = getActorInfo(req);
         const userId = req.actor.userId;
@@ -22720,8 +22727,8 @@ export function issueRoutes(
           // An accepted request keeps its receipt even if the chat is now paused or its settings changed.
           if (!existing && sendHold) return null;
           const agent = sendState?.agent;
-          if (!existing && lockedSelection) {
-            if (!isReset && (req.body.chatSelection !== undefined || isNativePiAgent(agent))) {
+          if (!existing && !isReset && lockedSelection) {
+            if (req.body.chatSelection !== undefined || isNativePiAgent(agent)) {
               assertChatSelection(lockedSelection.assigneeAdapterOverrides, req.body.chatSelection ?? null);
             }
             if (!agent && parseObject(lockedSelection.assigneeAdapterOverrides).aiConnection != null) {

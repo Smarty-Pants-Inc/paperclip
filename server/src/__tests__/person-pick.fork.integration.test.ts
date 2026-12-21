@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
-  agentApiKeys, agents, authUsers, companies, companyMemberships, environments, instanceSettings, issues, issueComments, principalPermissionGrants,
+  agentApiKeys, agents, authUsers, companies, companyMemberships, environments, instanceSettings, issues, issueComments, principalPermissionGrants, toolConnectionInstalls,
 } from "@paperclipai/db";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { companyPortabilityService } from "../services/company-portability.js";
@@ -271,6 +271,91 @@ describe("a person's task and chat model selection", () => {
     expect(await save(id, fixture.userId!, null)).toMatchObject({ status: 200 });
     expect((await send()).result.id).toBe(accepted.result.id);
     expect(await comments()).toEqual([{ id: accepted.result.id }]);
+  });
+
+  async function newChat(saved: ReturnType<typeof picked> | null) {
+    const { companyId } = fixture, user = fixture.userId!, agentId = randomUUID();
+    const [source] = await server.db.select().from(agents).where(eq(agents.id, worker));
+    await server.db.insert(agents).values({ id: agentId, companyId, name: "Chat " + agentId, status: "idle",
+      adapterType: source!.adapterType, adapterConfig: source!.adapterConfig, defaultEnvironmentId: source!.defaultEnvironmentId,
+      runtimeConfig: source!.runtimeConfig });
+    await server.db.insert(toolConnectionInstalls).values({ companyId, connectionId: account.connectionId,
+      targetType: "agent", targetId: agentId, createdByUserId: user });
+    const id = await task({ assigneeAgentId: agentId, conversationAgentId: agentId, conversationUserId: user,
+      conversationState: "active", status: "in_progress", assigneeAdapterOverrides: saved });
+    return { id, user, agentId };
+  }
+
+  it.each(["saved", "just selected", "stale draft"])("accepts /new with a %s connection and keeps the choice", async state => {
+    const { id, user } = await newChat(state === "just selected" ? null : picked());
+    if (state === "just selected") expect((await save(id, user, selection())).status).toBe(200);
+    const before = await read(id);
+    expect(before).toMatchObject({ ...selection(), personPick: { act: "pick", userId: user } });
+    const command = { body: "/new", clientRequestId: randomUUID(),
+      ...(state === "stale draft" ? { chatSelection: { adapterConfig: other } } : {}) };
+    const reset = () => call(id + "/comments", user, "POST", command);
+    const receipt = await reset();
+    expect(receipt.status, receipt.result.error).toBe(201);
+    expect(receipt.result.body).toBe("/new");
+    expect((await reset()).result.id).toBe(receipt.result.id);
+    expect(await read(id)).toEqual(before);
+  });
+
+  it("can reset saved settings even when the inherited level needs repair", async () => {
+    const { id, user, agentId } = await newChat(null);
+    expect((await save(id, user, selection())).status).toBe(200);
+    await server.db.update(agents).set({ adapterConfig: { provider: "pi_rpc", ...other, piRpcThinkingLevel: "obsolete" } })
+      .where(eq(agents.id, agentId));
+    const cleared = await call(id, user, "PATCH", { expectedChatSelection: selection(), assigneeAdapterOverrides: null });
+    expect(cleared.status, cleared.result.error).toBe(200);
+    expect(await read(id)).toEqual({ personPick: { act: "reset", userId: user, at: expect.any(String) } });
+  });
+
+  it.each([{ model: choice.model }, { effort: "high" }])("reserves a first task edit %j for the responsible person", async adapterConfig => {
+    const id = await task();
+    expect(await save(id, editor, { adapterConfig })).toMatchObject({ status: 403, result: { code: "person_pick_not_allowed" } });
+    expect(await read(id)).toBeNull();
+    const userId = fixture.userId!;
+    expect((await save(id, userId, { adapterConfig })).status).toBe(200);
+    expect(await read(id)).toEqual({ adapterConfig, personPick: { act: "pick", userId, at: expect.any(String) } });
+  });
+
+  it("an editor cannot erase the responsible person's reset with a model-only write", async () => {
+    const id = await task(), userId = fixture.userId!;
+    expect((await save(id, userId, selection())).status).toBe(200);
+    expect((await save(id, userId, null)).status).toBe(200);
+    const reset = await read(id);
+    expect(reset).toEqual({ personPick: { act: "reset", userId, at: expect.any(String) } });
+    expect.soft((await save(id, editor, { adapterConfig: other })).status).toBe(403);
+    expect(await read(id)).toEqual(reset);
+  });
+
+  it.each([true, false])("protects a model with no prior record (responsible person present: %s)", async assigned => {
+    const userId = fixture.userId!, saved = { adapterConfig: other };
+    const id = await task({ responsibleUserId: assigned ? userId : null, assigneeAdapterOverrides: saved });
+    expect((await save(id, editor, null)).status).toBe(403);
+    expect(await read(id)).toEqual(saved);
+    if (assigned) {
+      expect((await save(id, userId, null)).status).toBe(200);
+      expect(await read(id)).toEqual({ personPick: { act: "reset", userId, at: expect.any(String) } });
+    }
+  });
+
+  it("does not let an assignment editor choose the new agent's model for someone else", async () => {
+    const id = await task({ assigneeAgentId: fixture.agentId, responsibleUserId: editor });
+    const assigned = await call(id, fixture.userId!, "PATCH", {
+      assigneeAgentId: worker, assigneeAdapterOverrides: { adapterConfig: choice },
+    });
+    expect(assigned).toMatchObject({ status: 403, result: { code: "person_pick_not_allowed" } });
+    const after = await call(id, fixture.userId!, "GET");
+    expect(after.result).toMatchObject({ assigneeAgentId: fixture.agentId, assigneeAdapterOverrides: null });
+  });
+
+  it("records a new model chosen when assigning a task without a previous pick", async () => {
+    const id = await task({ assigneeAgentId: null }), userId = fixture.userId!;
+    const assigned = await call(id, userId, "PATCH", { assigneeAgentId: worker, assigneeAdapterOverrides: { adapterConfig: choice } });
+    expect(assigned.status, assigned.result.error).toBe(200);
+    expect(await read(id)).toEqual({ adapterConfig: choice, personPick: { act: "pick", userId, at: expect.any(String) } });
   });
 
   it("drops both company-specific fields when importing a company", async () => {
