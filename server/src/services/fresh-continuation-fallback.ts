@@ -46,6 +46,7 @@ import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-to
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision, SESSION_CANNOT_CONTINUE_CODES } from "./native-runtime/retry-keeps-session.js";
 import { currentRunFailureText } from "./native-runtime/native-exact-resume-failure.js";
+import { failedAtRunnerStageUpload, pinKeptRestart } from "./native-runtime/kept-restart-source.fork.js";
 import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
@@ -196,15 +197,7 @@ export function requiresCrashResume(evidence: Record<string, unknown>): boolean 
   return evidence.crashSession !== undefined || object(evidence.freshContinuation).failureCode === NATIVE_PROVIDER_CRASH_HOLD_CAUSE;
 }
 
-// Fork: the sandbox provider's refusal of the Runner stage upload, recorded whole as the run's error under
-// 'native_session_interrupted'. It ends the run before the Runner starts, so before any turn of the task's session.
-// The add-on's later wordings (a refused transfer, a deadline) name the same stage failure.
-const RUNNER_STAGE_UPLOAD_REFUSED = /^Boat (?:signed upload failed(?:: the transfer was refused|: deadline reached)?|private staging upload failed\.)$/;
-
-/** Fork: a native run that ended at the Runner stage upload, before the Runner started. */
-export function failedAtRunnerStageUpload(run: { errorCode: string | null; error?: string | null }): boolean {
-  return run.errorCode === "native_session_interrupted" && RUNNER_STAGE_UPLOAD_REFUSED.test(run.error ?? "");
-}
+export { failedAtRunnerStageUpload } from "./native-runtime/kept-restart-source.fork.js";
 
 /**
  * A native run that failed only because a controller's lease or hand-over did not complete (`failedOnlyOnControllerLease`),
@@ -280,7 +273,7 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   sessionKept: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
-  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, author: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -297,6 +290,7 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
+  if (head.author) return { id: head.id, author: head.author, ids: queuedCommentIdsFromWakePayload(payload) };
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
@@ -1007,8 +1001,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // same session instead of starting a fresh one.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
   // Fork: a recorded restart without waiting input can also keep its verified conversation.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run)
-    || (delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run));
+  const untouched = !providerCrash && await nativeSessionUntouchedByRun(tx, run);
+  const restart = !providerCrash && !untouched && delivery === "recorded" && !savedWakes.length && await restartCanKeepSession(tx, run);
+  const sessionKept = providerCrash || untouched || restart;
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
@@ -1026,7 +1021,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           ? `The previous workspace of run ${run.id} could not be reused (${workspaceProviderFailure.reason}), so the continuation starts in a new isolated workspace.`
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
+  // Fork: keep the supersession fence. Record the exact writer and session
+  // on the decision that can let its own successor read the checkpoint.
+  const savedWake = delivery === "saved_input" ? await markSavedInputContinuation(tx, { companyId, issueId: issue.id,
+    agentId: run.agentId, sourceRunId: run.id, sessionKept }) : undefined;
+  const stage = untouched && failedAtRunnerStageUpload(run);
+  const keptCheckpoint = restart || (stage && (delivery === "recorded" || savedWake))
+    ? await pinKeptRestart(tx, run, run.runnerProfileJson?.sessionCheckpoint, stage, savedWake) : undefined;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
+    ...(keptCheckpoint ? { keptCheckpoint } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     recordedAt: now.toISOString(), isolation,
@@ -1056,8 +1059,6 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyDeliveryWork(tx, DELIVERY_QUEUES.agentTimers);
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
-  if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
-    sourceRunId: run.id, sessionKept });
   if (delivery === "saved_input") {
     // The recovery hold these saved wakes waited on is settled here. The wait
     // stays as it was; it is marked due now, so the person's input resumes at
