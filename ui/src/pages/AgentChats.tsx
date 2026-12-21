@@ -18,7 +18,8 @@ export function AgentChats() {
   const sessionView = useQueryView(session);
   const listViews = [agentsView, chatsView, sessionView];
   const terminalError = listViews.some((view) => view.kind === "error");
-  const loading = listViews.some((view) => view.kind === "loading" || view.kind === "reconnecting");
+  // The Chat page is the roster list, so a settled roster is ready while chat history is still loading.
+  const loading = [agentsView, sessionView].some((view) => view.kind === "loading" || view.kind === "reconnecting");
   const phase: AgentChatsPhase = !loaded
     ? "config-loading"
     : !enabled

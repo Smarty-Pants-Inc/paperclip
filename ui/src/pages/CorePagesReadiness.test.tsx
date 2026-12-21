@@ -225,7 +225,8 @@ vi.mock("@/hooks/useResourceMemberships", () => ({
 
 vi.mock("@/components/AgentChatPin", () => ({
   AgentChatPin: () => null,
-  useAgentChatPins: () => ({}),
+  // Fork fixture shape (Ruling C, signed): the stand-in returns the fork hook's real shape; the real hook always returns an array.
+  useAgentChatPins: () => ({ orderedKeys: [], error: null, reorder: vi.fn() }),
 }));
 
 vi.mock("@/components/agents/AgentRosterFilters", () => ({
@@ -751,8 +752,9 @@ describe("Core pages content readiness gates", () => {
 
     state.chatRecentIds = ["agent-1"];
     await renderPage(<AgentChats />);
-    expect(state.navigate).toHaveBeenCalledWith("/chats/builder", { replace: true });
-    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 1 });
+    // Fork design difference (Ruling C, signed): the fork's Chat page is the list of chats with no recent-chat redirect (91630db5), so the gate is ready on the list.
+    expect(state.navigate).not.toHaveBeenCalled();
+    expect(readPageContentGates()).toMatchObject({ contentCount: 1, pendingContentCount: 0 });
 
     await act(async () => root.unmount());
     root = createRoot(container);
