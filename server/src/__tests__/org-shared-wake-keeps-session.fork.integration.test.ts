@@ -10,6 +10,8 @@ import { createDb, agents, agentTaskSessions, authUsers, channelAccessMembers, c
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { headlessChannelsSchemasRoutes } from "../routes/headless-channels-schemas.js";
+import { headlessQueuesEventsRoutes } from "../routes/headless-queues-events.js";
+import { issueRoutes } from "../routes/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { readAiConnectionConfigurationFailure } from "../services/ai-connection-configuration-failure.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
@@ -384,6 +386,69 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     expect({ withdrawals: withdrawals.length, bobResumes: bobWake.taskResumeSessionId === first.sessionId,
       aliceResumes: aliceWake.taskResumeSessionId === first.sessionId })
       .toEqual({ withdrawals: 1, bobResumes: false, aliceResumes: true });
+  }, 60_000);
+
+  it.each(["same-channel handoff removes a label", "board PATCH clears structured output"]) (
+    "a public overview with labels and structured output never lets another member continue after %s", async removal => {
+    fixture = await companyFixture("overview-content");
+    const { companyId, agentId, issueId, alice, bob } = fixture;
+    const admin = `admin-${companyId.slice(0, 8)}`;
+    await db.insert(authUsers).values({ id: admin, name: admin, email: `${admin}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companyMemberships).values({ companyId, principalId: admin, principalType: "user", status: "active", membershipRole: "owner" });
+    const app = express();
+    app.use(express.json());
+    app.use(actorMiddleware(db, { deploymentMode: "authenticated",
+      resolveSession: async req => {
+        const uid = req.header("x-test-user-id");
+        return uid ? { session: { id: `sess-${uid}`, userId: uid }, user: { id: uid, name: uid, email: `${uid}@example.test` } } : null;
+      } }));
+    app.use("/api", headlessQueuesEventsRoutes(db, { deploymentMode: "authenticated" }));
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+
+    const [channel] = await db.insert(channels).values({ companyId, path: "label-room", visibility: "open",
+      createdByUserId: alice, createdByAgentId: agentId }).returning();
+    const blocks = [{ schema: "finding", version: 1, data: { severity: "high", title: "Removed finding" } }];
+    await db.update(issues).set({ channelId: channel!.id, scope: "channel", responsibleUserId: alice,
+      kvLabels: { stage: "triage" }, schemaBlocks: blocks })
+      .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+
+    const binding = await shared();
+    const a = await prepareRuntime(fixture, alice, binding);
+    runtimes.push(a);
+    const b = await prepareRuntime(fixture, bob, binding);
+    runtimes.push(b);
+    const first = await publishFirstAutomationRun(fixture, a, binding, runState());
+    expect(first.result).toMatchObject({ activeTask: { channelId: channel!.id, kvLabels: { stage: "triage" }, schemaBlocks: blocks } });
+    await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+
+    if (removal.startsWith("same-channel")) {
+      const handedOff = await request(app)
+        .post(`/api/issues/${issueId}/handoff`)
+        .set("x-test-user-id", admin)
+        .send({ status: "in_review", unsetLabels: ["stage"] })
+        .expect(200);
+      expect(handedOff.body).toMatchObject({ id: issueId, channelId: channel!.id, kvLabels: {} });
+    } else {
+      const cleared = await request(app)
+        .patch(`/api/issues/${issueId}`)
+        .set("x-test-user-id", admin)
+        .send({ schemaBlocks: [] })
+        .expect(200);
+      expect(cleared.body).toMatchObject({ id: issueId, schemaBlocks: [] });
+    }
+    const [after] = await db.select({ channelId: issues.channelId, kvLabels: issues.kvLabels, schemaBlocks: issues.schemaBlocks })
+      .from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+    expect(after).toMatchObject(removal.startsWith("same-channel")
+      ? { channelId: channel!.id, kvLabels: {}, schemaBlocks: blocks } : { channelId: channel!.id, kvLabels: { stage: "triage" }, schemaBlocks: [] });
+
+    const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding,
+      taskSession: first.saved, runState: runState() });
+    expect(second.taskResumeSessionId).toBeNull();
+    // The original writer alone still continues her own conversation.
+    const own = await prepareSecondOnDemandRun(fixture, { responsibleUserId: alice, runtime: a, binding,
+      taskSession: first.saved, runState: runState() });
+    expect(own.taskResumeSessionId).toBe(first.sessionId);
   }, 60_000);
 
   afterEach(async () => { for (const runtime of runtimes.splice(0)) await runtime.cleanup(); });
