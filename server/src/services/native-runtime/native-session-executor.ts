@@ -133,6 +133,7 @@ import { applyObservabilityEnvironment, type ProviderObservabilityLaunch } from 
 import { museRunnerBroker } from "../muse-runner-broker.js";
 import { assertExternalNativeRunAuthority } from "./external-native-authority.js";
 import { stageRemoteLaunchAssets } from "./remote-launch-assets.js";
+// Fork: refused Boat signed transfers on the checkpoint, restore and staging paths get a bounded retry.
 import { retryBoatSignedTransfer, signedTransferRetryLogLine } from "./boat-signed-transfer-retry.js";
 import { READ_PROVIDER_CHECKPOINT_SCRIPT } from "./remote-file-checks.js";
 import {
