@@ -1,7 +1,7 @@
 import { notifyDeliveryWork, DELIVERY_QUEUES } from "./delivery-work-notifications.js";
 import { notifyNativeResponsePresentation } from "./native-response-presentation-notifications.js";
 import { readNativeResponsePresentationCandidates } from "./native-runtime/native-response-presentation-query.js";
-import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, or, sql } from "drizzle-orm";
 import { agents, agentWakeupRequests, chatCompletionDeliveries as deliveries, chatTaskHandoffs as handoffs,
   heartbeatRunEvents, heartbeatRuns, issueComments, issueDocuments, issueThreadInteractions, issues, type Db } from "@paperclipai/db";
 import { extractIssueReferenceMatches } from "@paperclipai/shared";
@@ -40,6 +40,10 @@ function ids(run: Run): string[] {
 }
 function completionWakeKey(id: string, attempts: number, cancelRequeues: number) {
   return cancelRequeues > 0 ? `chat-completion:${id}:${attempts}:r${cancelRequeues}` : `chat-completion:${id}:${attempts}`;
+}
+/** A parked report waits for independent chat activity, guard clearance, or its deadline. */
+function notParked() {
+  return sql`coalesce(${deliveries.error}, '') <> ${PARKED_AFTER_CANCEL}`;
 }
 
 export class ChatCompletionSupersededError extends Error {
@@ -102,18 +106,54 @@ function isNonAgentCancelledRun(run: Run): boolean {
   return run.errorCode === "operator_interrupted" || run.errorCode === "agent_paused";
 }
 
-/** The conversation's turn ended (any outcome). A report held for it goes now, as a deferred wake would be promoted at
- * run end, instead of after its claim lease. Only deliveries this hold marked are released; backoff stays. */
-export async function releaseHeldChatCompletionReports(db: Db, input: { companyId: string; conversationId: string }) {
+/** A parked report is released by independent chat activity (a person's message or a completed turn),
+ * not by every run end; another completion report's guard cancellation must keep the park. */
+async function runReleasesParkedReport(db: Db, companyId: string, endedRunId: string | undefined): Promise<boolean> {
+  if (!endedRunId) return false;
+  const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, endedRunId),
+    eq(heartbeatRuns.companyId, companyId)));
+  if (!run) return false;
+  // A turn in this conversation that is not a completion report is a person's message or another turn settling.
+  if (ids(run).length === 0) return true;
+  // A completion turn that finished without cancellation cleared the guard that cancelled earlier runs.
+  return run.status === "succeeded";
+}
+
+/** The conversation's turn ended. A held report goes now, as a deferred wake would be promoted at run end.
+ * A parked report is released only once by independent chat activity; backoff stays. */
+export async function releaseHeldChatCompletionReports(db: Db, input: { companyId: string; conversationId: string; endedRunId?: string }) {
+  const releaseParked = await runReleasesParkedReport(db, input.companyId, input.endedRunId);
   await db.transaction(async tx => {
     const released = await tx.update(deliveries).set({ nextAttemptAt: new Date(), error: null }).where(and(
       eq(deliveries.companyId, input.companyId), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
-      inArray(deliveries.error, [HELD_FOR_TURN, PARKED_AFTER_CANCEL]),
+      inArray(deliveries.error, releaseParked ? [HELD_FOR_TURN, PARKED_AFTER_CANCEL] : [HELD_FOR_TURN]),
       sql`"chat_completion_deliveries"."task_id" in (select held.task_id from chat_task_handoffs held
         where held.conversation_id = ${input.conversationId})`)).returning({ id: deliveries.id });
     // The delivery worker is signalled only from inside the transaction that made the work due.
     if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
   });
+}
+
+/** Guard clearance (an agent pause lifted) releases each parked report for that agent once. */
+export async function releaseParkedChatCompletionReportsForAgent(db: Db, input: { companyId: string; agentId: string }) {
+  await db.transaction(async tx => {
+    const released = await tx.update(deliveries).set({ nextAttemptAt: new Date(), error: null }).where(and(
+      eq(deliveries.companyId, input.companyId), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+      eq(deliveries.error, PARKED_AFTER_CANCEL),
+      sql`"chat_completion_deliveries"."task_id" in (select held.task_id from chat_task_handoffs held
+        where held.company_id = ${input.companyId} and held.agent_id = ${input.agentId})`)).returning({ id: deliveries.id });
+    if (released.length) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
+  });
+}
+
+/** An expired park is never retried again: it becomes exhausted like a spent report and shows the notice. */
+async function expireParkedDelivery(db: Db, id: string): Promise<void> {
+  const updated = await db.update(deliveries).set({ status: "exhausted", targetRunId: null })
+    .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+      eq(deliveries.error, PARKED_AFTER_CANCEL))).returning({ id: deliveries.id });
+  if (!updated.length) return;
+  await ensureChatCompletionExhaustedNotice(db, id)
+    .catch(err => logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed"));
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -418,7 +458,7 @@ export async function prepareChatCompletionTurn(db: Db, run: Run, restartRecover
     const rows = await tx.select({ delivery: deliveries }).from(deliveries).innerJoin(handoffs, eq(handoffs.taskId, deliveries.taskId))
       .where(and(eq(deliveries.companyId, run.companyId), eq(handoffs.conversationId, issueId),
         eq(handoffs.agentId, run.agentId), eq(handoffs.sessionGeneration, source.conversationSessionGeneration),
-        inArray(deliveries.status, [...pending]),
+        inArray(deliveries.status, [...pending]), notParked(),
         sql`(${deliveries.targetRunId} is null or ${deliveries.targetRunId} = ${run.id})`))
       .orderBy(asc(deliveries.createdAt)).limit(20);
     const updates: Awaited<ReturnType<typeof taskResult>>[] = [];
@@ -503,6 +543,10 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date())))
       .returning().then(rows => rows[0]);
     if (!claimed) return;
+    if (claimed.error === PARKED_AFTER_CANCEL) {
+      await expireParkedDelivery(db, id);
+      return;
+    }
     const key = completionWakeKey(id, claimed.attempts, claimed.cancelRequeues);
     try {
       const row = await loadAudience(db, id);
@@ -614,7 +658,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         .innerJoin(handoffs, eq(handoffs.taskId, deliveries.taskId))
         .leftJoin(heartbeatRuns, eq(heartbeatRuns.id, deliveries.targetRunId))
         .where(and(eq(deliveries.companyId, claimed.companyId), eq(handoffs.conversationId, row.handoff.conversationId),
-          eq(handoffs.sessionGeneration, row.handoff.sessionGeneration), inArray(deliveries.status, [...pending])))
+          eq(handoffs.sessionGeneration, row.handoff.sessionGeneration), inArray(deliveries.status, [...pending]), notParked()))
         .orderBy(asc(deliveries.createdAt), asc(deliveries.id));
       if (siblings.some(s => s.run && activeRuns.includes(s.run.status) &&
         !Array.isArray(s.run.contextSnapshot?.chatCompletionUpdates))) return;
@@ -661,15 +705,31 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
     }
   }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {
+    const now = new Date();
+    const scopeFilter = scope ? [eq(deliveries.companyId, scope.companyId), eq(deliveries.taskId, scope.taskId)] : [];
+    // A parked report is never eligible for a new wake. Past its deadline it is exhausted instead.
+    const expired = await db.select({ id: deliveries.id }).from(deliveries)
+      .where(and(inArray(deliveries.status, [...pending]), eq(deliveries.error, PARKED_AFTER_CANCEL),
+        isNull(deliveries.targetRunId), lte(deliveries.nextAttemptAt, now), ...scopeFilter))
+      .orderBy(asc(deliveries.nextAttemptAt)).limit(100);
+    for (const row of expired) await expireParkedDelivery(db, row.id);
     const due = await db.select({ id: deliveries.id }).from(deliveries)
-      .where(and(inArray(deliveries.status, [...pending]), lte(deliveries.nextAttemptAt, new Date()),
-        ...(scope ? [eq(deliveries.companyId, scope.companyId), eq(deliveries.taskId, scope.taskId)] : [])))
+      .where(and(inArray(deliveries.status, [...pending]), notParked(), lte(deliveries.nextAttemptAt, new Date()),
+        ...scopeFilter))
       .orderBy(asc(deliveries.nextAttemptAt)).limit(100);
     for (const row of due) await deliver(row.id);
   }
   async function hasPending() {
     return (await db.select({ id: deliveries.id }).from(deliveries)
-      .where(inArray(deliveries.status, [...pending])).limit(1)).length > 0;
+      .where(and(inArray(deliveries.status, [...pending]),
+        or(notParked(), lte(deliveries.nextAttemptAt, new Date())))).limit(1)).length > 0;
   }
-  return { deliver, sweepPending, hasPending };
+  async function nextRunAt() {
+    const [parked] = await db.select({ at: deliveries.nextAttemptAt }).from(deliveries)
+      .where(and(inArray(deliveries.status, [...pending]), eq(deliveries.error, PARKED_AFTER_CANCEL),
+        isNull(deliveries.targetRunId)))
+      .orderBy(asc(deliveries.nextAttemptAt)).limit(1);
+    return parked ? parked.at.getTime() : null;
+  }
+  return { deliver, sweepPending, hasPending, nextRunAt };
 }
