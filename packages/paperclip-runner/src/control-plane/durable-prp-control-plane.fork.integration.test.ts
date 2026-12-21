@@ -4,6 +4,7 @@ import {
   createHash,
   createHmac,
 } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { connect, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -13,11 +14,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   DurablePrpControlPlane,
+  captureLegacyDurablePrpCheckpoint,
   decodeDurablePrpCheckpoint,
-  type DurablePrpControlPlaneStore,
-  durableRecoveryInternals,
-} from "./durable-prp-control-plane.js";
-import type { DurableRecoveryIdentity } from "./prp-transport-types.js";
+  type DurablePrpCheckpoint,
+  type DurableRecoveryIdentity,
+} from "../index.js";
 
 // Fork: the checkpoint reader accepts a split completed-warm-transition-command part, so a later
 // build may write that shape. These fork-only cases live here to keep the upstream test file as base.
@@ -397,7 +398,7 @@ async function authenticate(
 }
 
 describe("DurablePrpControlPlane", () => {
-  async function captureCompletedWarmTransitionCheckpoint(): Promise<{
+  async function captureCompletedWarmTransitionCheckpoint(staged = false): Promise<{
     records: Map<string, string>;
     state: Record<string, unknown>;
   }> {
@@ -419,6 +420,8 @@ describe("DurablePrpControlPlane", () => {
     let successor: AuthenticatedClient | null = null;
     try {
       core = new DurablePrpControlPlane(options);
+      const template = { provider: { kind: "mock", run: "next" }, authorizedTools: {} };
+      if (staged) core.stageRunAttachment(nextIdentity, template);
       await core.start();
       peer = await authenticate(core, core.issueBootstrapTicket());
       expect(peer).not.toBeNull();
@@ -426,8 +429,7 @@ describe("DurablePrpControlPlane", () => {
       const command = core.queueCommand(
         "run.attach",
         {
-          provider: { kind: "mock", run: "next" },
-          authorizedTools: {},
+          ...template,
           paperclipNextAuthority: {
             identity: nextIdentity,
             connection: { mode: "connect", connectUrl: core.connectUrl },
@@ -461,6 +463,8 @@ describe("DurablePrpControlPlane", () => {
       peer = null;
       await core.stop();
       core = new DurablePrpControlPlane(options);
+      let checkpoint!: DurablePrpCheckpoint;
+      if (staged) core.setCheckpointPersistence(async saved => { checkpoint = saved; });
       await core.start();
       successor = await authenticate(
         core,
@@ -480,16 +484,16 @@ describe("DurablePrpControlPlane", () => {
         kind: "warm_transition_activated_ack",
         payload: { transitionId },
       });
-      expect(core.store.state.completedWarmTransition).toBeDefined();
-      expect(core.store.state.warmTransition).toBeUndefined();
-      const state = JSON.parse(
-        readFileSync(core.store.path, "utf8"),
-      ) as Record<string, unknown>;
-      const saved = durableRecoveryInternals.captureCheckpoint(
-        state as unknown as DurablePrpControlPlaneStore["state"],
-        expectedRunnerVersion,
-        expectedRunnerDigest,
-      );
+      const savedRoot = staged ? resolve(root, "snapshot") : root;
+      if (staged) {
+        await core.flushCheckpoint();
+        checkpoint.restoreSessionDirectory(savedRoot);
+      }
+      const contents = readFileSync(resolve(savedRoot, "control-plane", "control-plane-state.json"), "utf8");
+      const state = JSON.parse(contents) as Record<string, unknown>;
+      expect(state.completedWarmTransition).toBeDefined();
+      expect(state.warmTransition).toBeUndefined();
+      const saved = staged ? checkpoint : captureLegacyDurablePrpCheckpoint(contents, nextIdentity);
       return {
         records: new Map(saved.records),
         state: { ...state, checkpointEventPolicy: "control-v1" },
@@ -525,6 +529,64 @@ describe("DurablePrpControlPlane", () => {
     split.set("header", JSON.stringify(header));
     return split;
   }
+
+  it("recognizes a completed staged attachment in both inline and split headers after restart", async () => {
+    const { records, state } = await captureCompletedWarmTransitionCheckpoint(true);
+    const split = splitCompletedWarmTransitionCheckpoint(records);
+    const inline = JSON.parse(records.get("header")!);
+    const header = JSON.parse(split.get("header")!);
+    const { receipt } = header.state.completedWarmTransition;
+    const wrongSource = structuredClone(header);
+    wrongSource.state.stagedRunAttachment.sourceIdentity.turnId = "other-turn";
+    const wrongTarget = structuredClone(header);
+    wrongTarget.state.identity = header.state.stagedRunAttachment.sourceIdentity;
+    const wrongCommand = structuredClone(header);
+    wrongCommand.state.stagedRunAttachment.commandId = "other-attachment";
+    const badReceipt = structuredClone(header);
+    badReceipt.state.completedWarmTransition.receipt.resultDigest = "0".repeat(64);
+    const duplicate = { ...inline, hasCompletedWarmTransitionCommandPart: true };
+    const unflagged = structuredClone(header);
+    delete unflagged.hasCompletedWarmTransitionCommandPart;
+
+    // Start a fresh reader with only the saved headers, not the controller or its command records.
+    const [original, separated, ...invalid] = JSON.parse(execFileSync(process.execPath, [
+      "--import", "tsx", "--input-type=module", "--eval", `
+        import { readFileSync } from "node:fs";
+        import { inspectDurablePrpCheckpointHeader, inspectStagedRunAttachmentHeader } from "./src/index.ts";
+        const headers = JSON.parse(readFileSync(0, "utf8"));
+        process.stdout.write(JSON.stringify(headers.map(header => ({
+          identity: inspectDurablePrpCheckpointHeader(header),
+          staged: inspectStagedRunAttachmentHeader(header),
+        }))));
+      `,
+    ], {
+      cwd: new URL("../../", import.meta.url),
+      input: JSON.stringify([
+        inline, header, wrongCommand, wrongSource, wrongTarget, badReceipt, duplicate, unflagged,
+        { ...header, hasCompletedWarmTransitionCommandPart: false },
+        { ...header, runnerDigest: "sha256:" + "b".repeat(64) },
+      ].map(value => JSON.stringify(value))),
+      encoding: "utf8",
+    }));
+    expect(original.identity).toEqual(state.identity);
+    expect(original.staged).toEqual({
+      phase: "completed", receipt, protocolIdentity: state.identity,
+      attachment: state.stagedRunAttachment, runnerVersion: expectedRunnerVersion, runnerDigest: expectedRunnerDigest,
+    });
+    expect.soft(separated.identity, "inspectDurablePrpCheckpointHeader").toEqual(original.identity);
+    expect.soft(separated.staged, "inspectStagedRunAttachmentHeader").toEqual(original.staged);
+    expect(invalid).toHaveLength(8);
+    for (const refused of invalid) expect.soft(refused).toEqual({ identity: null, staged: null });
+
+    // Header evidence cannot substitute for a missing or mismatched command at restore.
+    expect([...decodeDurablePrpCheckpoint(split).records]).toEqual([...records]);
+    split.delete("completed-warm-transition-command");
+    expect(() => decodeDurablePrpCheckpoint(split)).toThrow("native_runner_checkpoint_incomplete");
+    const command = inline.state.completedWarmTransition.command;
+    command.payload.provider.run = "different";
+    split.set("completed-warm-transition-command", JSON.stringify(command));
+    expect(() => decodeDurablePrpCheckpoint(split)).toThrow("native_runner_checkpoint_invalid");
+  });
 
   it("restores a split completed-warm-transition command part", async () => {
     const { records, state } = await captureCompletedWarmTransitionCheckpoint();
