@@ -4418,6 +4418,8 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   identity: RunnerdDurableIdentity;
   execution: NativeExecutionInput;
   allowVerifiedBackup: boolean;
+  /** Fork: only the state migration's own quarantine check may accept a predecessor's suspended save. */
+  acceptSuspendedPredecessor?: boolean;
 }): Promise<"suspended" | "not_suspended" | "indeterminate"> {
   const direct = runnerdAuthorityLifecycle(input.root, input.identity);
   if (direct !== "absent") return direct;
@@ -4434,7 +4436,7 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     input.identity,
   );
   // Fork: accept the intact predecessor save as suspended authority for this new authority epoch.
-  if (backupLifecycle === "indeterminate"
+  if (backupLifecycle === "indeterminate" && input.acceptSuspendedPredecessor === true
     && await verifiedBackupNamesSuspendedPriorRun({ db: input.db, backupRoot: backup.root, identity: input.identity, execution: input.execution })) return "suspended";
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
@@ -8987,6 +8989,9 @@ async function migrateRunnerdStateRoot(input: {
           identity,
           execution: input.execution,
           allowVerifiedBackup: input.allowVerifiedBackup,
+          // Fork: a plain re-prepare of a kept session. A run with a restart or retired-Runner claim keeps
+          // that claim's own proof (inspectRemoteWarmSessionRecovery and the reattach checks).
+          acceptSuspendedPredecessor: input.restartRecovery === undefined && !input.convertedRetiredRunner,
         }) === "indeterminate"
       ) {
         if (input.restartRecovery?.kind !== "reattach_existing_runner") {
