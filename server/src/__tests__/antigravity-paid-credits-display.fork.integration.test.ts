@@ -1,8 +1,8 @@
 // Fork-only. Paid Google AI credits are off unless the connection turned them on, and the board shows the setting the
-// runtime uses. A Google sign-in saved without a paid-credits choice (a company that allows paid use leaves it unset)
+// runtime uses. An older Google sign-in saved without a paid-credits choice
 // lists as off; an explicit false or true lists as saved. The real routes and service read an embedded database.
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -38,15 +38,14 @@ describe("Google sign-in paid credits on the board", () => {
     { label: "a sign-in with paid credits off", stored: { usePaidCredits: false }, listed: false },
     { label: "a sign-in with paid credits on", stored: { usePaidCredits: true }, listed: true },
   ])("lists $label with usePaidCredits $listed", async ({ stored, listed }) => {
-    // A real, credential-free shared grant, then the connection fields the save path writes for a Google sign-in. The
-    // save path leaves usePaidCredits out when the company allows paid use and nobody chose.
+    // A real, credential-free shared grant, then Google sign-in fields including the legacy unset case.
     const { body: { connectionId } } = await request(app).post(`${base}/ai-connections`).send({
       name: "Google", ownership: "shared", provider: "openai", method: "api_key", allAgents: true,
       routing: { kind: "local", protocol: "responses", baseUrl: "http://localhost:5555", auth: "none" },
     }).expect(201);
     await db.update(toolConnections).set({ config: {
       ai: { provider: "google", method: "subscription", ...stored }, aiIsolatedSubscription: true,
-    } }).where(eq(toolConnections.id, connectionId));
+    } }).where(and(eq(toolConnections.companyId, companyId), eq(toolConnections.id, connectionId)));
     const { body } = await request(app).get(`${base}/ai-connections`).expect(200);
     expect((body.connections as Array<Record<string, unknown>>).find(account => account.id === connectionId)).toMatchObject({
       provider: "google", method: "subscription", usePaidCredits: listed,

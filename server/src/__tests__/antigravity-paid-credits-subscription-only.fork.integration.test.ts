@@ -6,7 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, authUsers, companies, companyMemberships, createDb, toolConnections, type Db } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
@@ -73,7 +73,7 @@ describe("Google sign-in paid credits under Subscription only", () => {
     // A sign-in saved before every save recorded a choice: the stored connection has no usePaidCredits.
     const earlier = await f.save();
     await db.update(toolConnections).set({ config: sql`${toolConnections.config} #- '{ai,usePaidCredits}'` })
-      .where(eq(toolConnections.id, earlier.connectionId));
+      .where(and(eq(toolConnections.companyId, f.companyId), eq(toolConnections.id, earlier.connectionId)));
     const paid = await f.save();
     await f.connections.updateSettings(f.companyId, f.userId, paid.connectionId, { usePaidCredits: true }, { canManageShared: true });
     await companyService(db).update(f.companyId, { aiBillingPolicy: "subscription_only" });
@@ -90,7 +90,7 @@ describe("Google sign-in paid credits under Subscription only", () => {
     const paid = await f.save();
     await f.connections.updateSettings(f.companyId, f.userId, paid.connectionId, { usePaidCredits: true }, { canManageShared: true });
     await db.update(toolConnections).set({ config: sql`${toolConnections.config} #- '{ai,usePaidCredits}'` })
-      .where(eq(toolConnections.id, earlier.connectionId));
+      .where(and(eq(toolConnections.companyId, f.companyId), eq(toolConnections.id, earlier.connectionId)));
     await db.update(companies).set({ aiBillingPolicy: "subscription_only" }).where(eq(companies.id, f.companyId));
     const refused = { status: 422, details: expect.objectContaining({ code: "ai_billing_policy_subscription_only" }) };
     await expect(f.admit(earlier)).rejects.toMatchObject(refused);
