@@ -412,6 +412,42 @@ describe("blocker stop relay for dependents", () => {
         : { status: "blocked", unblockDescriptor, blockedTransitionAt: before!.blockedTransitionAt });
   });
 
+  it.each(["passed over", "refused", "immediate repair", "new work"])("binds a system continuation without a scheduled retry: %s", async path => {
+    const f = await seed();
+    const db = ctx.db, worker = heartbeatService(db), app = routeApp(db, f.actor, issueRoutes);
+    await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
+    const unblockDescriptor = { owner: "board", action: "Wait for signature" };
+    await request(app).patch(`/api/issues/${f.cId}`).send({ blockedByIssueIds: [], unblockDescriptor }).expect(200);
+    await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    const status = path === "new work" ? "succeeded" : path === "passed over" ? "cancelled" : "failed";
+    const [source] = await db.update(heartbeatRuns).set({ status, finishedAt: new Date() })
+      .where(eq(heartbeatRuns.issueId, f.cId)).returning();
+    await db.update(agentWakeupRequests).set({ status: status === "succeeded" ? "completed" : status, finishedAt: new Date() })
+      .where(eq(agentWakeupRequests.id, source!.wakeupRequestId!));
+    await db.update(issues).set({ executionRunId: null, monitorNextCheckAt: new Date(Date.now() + HOUR) }).where(eq(issues.id, f.cId));
+    // These are the two direct system admission shapes. Neither used to
+    // persist a retry link. A later independent check is not a redelivery.
+    const repair = path === "immediate repair";
+    const reason = repair ? "issue_disposition_repair" : "issue_continuation_needed";
+    const next = await worker.wakeup(f.cAgentId, { source: "automation", triggerDetail: "system", reason,
+      requestedByActorType: "system", requestedByActorId: null,
+      payload: { issueId: f.cId, ...(repair ? { retryOfRunId: source!.id } : { mutation: "assigned_work_invariant" }) },
+      contextSnapshot: { issueId: f.cId, taskId: f.cId, wakeReason: reason,
+        ...(repair ? { source: "issue.deliberate_wait_disposition_repair", retryOfRunId: source!.id, retryReason: reason }
+          : { source: "issue.assigned_work_invariant", previousRunId: source!.id,
+            ...(path === "passed over" ? { replacesStalledRunId: source!.id } : {}) }) } });
+    expect(next).toBeTruthy();
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, next!.id));
+    if (path === "new work") {
+      expect(receipt?.payload?.deliveryMode).toBeUndefined();
+      return;
+    }
+    expect(receipt?.payload?.deliveryMode).toBe("notice_only");
+    expect(next!.retryOfRunId).toBe(source!.id);
+    await expect(issueService(db).checkout(f.cId, f.cAgentId, ["blocked"], next!.id)).rejects.toThrow("checkout conflict");
+    expect(await f.issue(f.cId)).toMatchObject({ status: "blocked", unblockDescriptor });
+  });
+
   it.each(["workspace_busy", "ai_connection_busy", "ai then workspace"])("keeps a person's Retry separate from a waiting notice: %s", async path => {
     const f = await seed();
     const db = ctx.db, worker = heartbeatService(db), app = routeApp(db, f.actor, issueRoutes);
@@ -420,6 +456,9 @@ describe("blocker stop relay for dependents", () => {
       unblockDescriptor: { owner: "board", action: "Wait for signature" } }).expect(200);
     await worker.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
     const retry = await scheduleNoticeRetry(db, f.companyId, f.cId, path === "workspace_busy" ? path : "ai_connection_busy", false);
+    // The process adapter exits without a disposition. A monitor owns that
+    // separate repair so the only two turns here are the notice and the click.
+    await db.update(issues).set({ monitorNextCheckAt: new Date(Date.now() + HOUR) }).where(eq(issues.id, f.cId));
     const click = { idempotencyKey: randomUUID(), observedRunId: retry.id };
     const response = await request(app).post(`/api/issues/${f.cId}/retry`).send(click).expect(202);
     expect(response.body.accepted).toBe(true);
@@ -443,6 +482,8 @@ describe("blocker stop relay for dependents", () => {
     expect(turns).toHaveLength(2);
     const [notice] = turns.filter(r => r.contextSnapshot?.stopRelay === true);
     expect(notice).toBeDefined();
+    const [noticeWake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, notice!.wakeupRequestId!));
+    expect(noticeWake?.payload?.deliveryMode).toBe("notice_only");
     const person = await receipt();
     expect(person.runId).toBeTruthy();
     expect(person.runId).not.toBe(notice!.id);
