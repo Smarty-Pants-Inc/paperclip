@@ -282,6 +282,8 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       commentIds: readmit.map(comment => comment.id) });
     const readmittedKey = paused ? "pauseReturnedReadmitted" : "personStopReadmitted";
     const readmitted = { ...(asRecord(current.resultJson?.[readmittedKey]) ?? {}) };
+    const releases = { ...(asRecord(current.resultJson?.steeredWakeReleases) ?? {}) };
+    const acknowledgements = asRecord(current.resultJson?.queuedSteeringAcknowledgements) ?? {};
     const pauseReturned: typeof comments = [];
     for (const comment of readmit) {
       if (delivered.has(comment.id)) continue;
@@ -289,6 +291,29 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         && (wake.runId ? wake.runId !== run.id : ["queued", "deferred_issue_execution"].includes(wake.status)));
       if (queued) { readmitted[comment.id] = queued.id; continue; }
       if (paused) { pauseReturned.push(comment); continue; }
+      // A channel's message was steered into this run on its own chat receipt: the verified inbound delivery's id, conversation,
+      // provider and source (github/inbound-steering.ts coalesces that receipt into the run). It goes back to that receipt, as a
+      // run's end releases an unanswered steer (steered-wake-release.ts): the chat's own owner admits it again with that identity
+      // and in its saved order, and `steeredWakeReleases` keeps this run from counting it delivered. A plain comment wake would
+      // lose the identity, and a later message could join an earlier one's run and be lost with its stale request.
+      if (!comment.typed) {
+        const queueId = asRecord(acknowledgements[comment.id])?.queueId;
+        const receipt = wakes.find(wake => wake.runId === run.id && wake.status === "coalesced"
+          && wake.idempotencyKey?.startsWith("chat-inbound:") === true
+          && (wake.id === queueId || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id)
+            || asRecord(wake.payload)?.wakeCommentId === comment.id));
+        if (receipt) {
+          const kept = { ...(asRecord(receipt.payload) ?? {}) };
+          delete kept.githubSteering;
+          const now = new Date();
+          await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null,
+            updatedAt: now, payload: { ...kept, steeredWakeReleasedFromRun: run.id } })
+            .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId)));
+          readmitted[comment.id] = receipt.id;
+          if (!releases[comment.id]) releases[comment.id] = { wakeId: receipt.id, at: now.toISOString(), personStop: true };
+          continue;
+        }
+      }
       // A marker is custody, not proof of an answer: a cancelled/skipped/failed
       // unbound wake can be replaced. A wake bound to another run is never
       // re-admitted, including while its provider receipt is still in flight.
@@ -322,6 +347,7 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
         jsonb_build_object('pauseReturnedReadmitted', ${JSON.stringify(readmitted)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
     } else await tx.update(heartbeatRuns).set({ resultJson: sql`coalesce(${heartbeatRuns.resultJson}, '{}'::jsonb) ||
+      ${Object.keys(releases).length ? sql`jsonb_build_object('steeredWakeReleases', ${JSON.stringify(releases)}::jsonb) ||` : sql``}
       jsonb_build_object('personStopReadmitted', ${JSON.stringify(readmitted)}::jsonb, 'personStop',
         (${heartbeatRuns.resultJson}->'personStop') || ${mergePersonStopReturned(mine, "provider")})` })
       .where(eq(heartbeatRuns.id, run.id));
