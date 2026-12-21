@@ -423,6 +423,16 @@ describe.skipIf(!recoveryPostgresSupport.supported)("pre-provider setup failure 
     await retryParkedSetup(f);
   }, 60_000);
 
+  it.each(["aged", "refused"] as const)("does not reassign a todo task to repeat %s setup instead of handing off", async reason => {
+    const f = await parkedSetup(reason);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, f.issueId));
+    await f.stranded();
+    await f.assigned();
+    await f.hb.drainActiveRunExecutions();
+    expect((await f.runs()).map(row => row.id)).toEqual([f.run.id]);
+    expect(await f.holds()).toHaveLength(1);
+  });
+
   it("takes the parked comment on Retry even without a recovery pass", async () => {
     await retryParkedSetup(await parkedSetup("refused", true));
   }, 60_000);
