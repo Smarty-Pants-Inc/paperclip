@@ -4138,6 +4138,34 @@
       "when": 1797876182515,
       "tag": "0599_held_interrupted_preparation_index",
       "breakpoints": true
+    },
+    {
+      "idx": 600,
+      "version": "7",
+      "when": 1797876182516,
+      "tag": "0600_reasoning_display_choices",
+      "breakpoints": true
+    },
+    {
+      "idx": 601,
+      "version": "7",
+      "when": 1797876182517,
+      "tag": "0601_activity_log_acted_via",
+      "breakpoints": true
+    },
+    {
+      "idx": 602,
+      "version": "7",
+      "when": 1797876182518,
+      "tag": "0602_company_retry_of_index",
+      "breakpoints": true
+    },
+    {
+      "idx": 603,
+      "version": "7",
+      "when": 1797876182519,
+      "tag": "0603_google_sign_in_credits_off",
+      "breakpoints": true
     }
   ]
 }

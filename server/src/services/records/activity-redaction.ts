@@ -35,6 +35,15 @@ function redactRecordActivityDetails(
     : { redacted: true };
 }
 
+/** A record activity row as a reader without access sees it: its details redacted, and no origin beside its actor. */
+function withRedactedRecordActivity<T extends { details: Record<string, unknown> | null }>(row: T): T {
+  return {
+    ...row,
+    details: redactRecordActivityDetails(row.details),
+    ...("actedVia" in row ? { actedVia: null } : {}),
+  };
+}
+
 /**
  * Redacts restricted record metadata from record-related activity rows
  * (`record`, `record_database`, `record_column`, `record_view`) whenever the
@@ -79,7 +88,7 @@ export async function redactUnauthorizedRecordActivityRows<
   if (!recordActor) {
     return rows.map((row) =>
       RECORD_ACTIVITY_ENTITY_TYPES.has(row.entityType)
-        ? { ...row, details: redactRecordActivityDetails(row.details) }
+        ? withRedactedRecordActivity(row)
         : row,
     );
   }
@@ -163,7 +172,7 @@ export async function redactUnauthorizedRecordActivityRows<
       return row;
     }
     changed = true;
-    return { ...row, details: redactRecordActivityDetails(row.details) };
+    return withRedactedRecordActivity(row);
   });
   return changed ? result : rows;
 }

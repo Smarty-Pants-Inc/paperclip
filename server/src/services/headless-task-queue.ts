@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
+import { withActedVia } from "./activity-origin.js";
 import { and, eq, gte, inArray, isNull, ne, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -754,7 +755,7 @@ export async function claimTask(
         .returning();
 
       const actorInfo = activityActorFields(actor);
-      await tx.insert(activityLog).values({
+      await tx.insert(activityLog).values(withActedVia({
         companyId,
         ...actorInfo,
         action: "issue.claimed",
@@ -766,7 +767,7 @@ export async function claimTask(
           leaseExpiresAt: leaseExpiresAt.toISOString(),
           holderProfile: updated!.claimHolderProfile,
         },
-      });
+      }));
 
       const event = await appendBoardEvent(tx, {
         companyId,
@@ -1091,7 +1092,7 @@ export async function releaseTaskClaim(
     }
 
     const actorInfo = activityActorFields(actor);
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...actorInfo,
       action: "issue.claim_released",
@@ -1102,7 +1103,7 @@ export async function releaseTaskClaim(
         status: nextStatus,
         ...(finalChannel ? { channel: finalChannel.path } : {}),
       },
-    });
+    }));
 
     const releasedEvent = await appendBoardEvent(tx, {
       companyId: issue.companyId,
@@ -1370,7 +1371,7 @@ export async function completeTaskClaim(
       .returning();
 
     const actorInfo = activityActorFields(actor);
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...actorInfo,
       action: "issue.completed",
@@ -1380,7 +1381,7 @@ export async function completeTaskClaim(
         claimEpoch: Number(updated!.claimEpoch ?? 0),
         ...(input.prUrl ? { prUrl: input.prUrl } : {}),
       },
-    });
+    }));
 
     // Check and lock dependent issues BEFORE acquiring the company board_events advisory lock
     // so all issue row locks precede the board_events lock consistently across transactions.
@@ -1769,7 +1770,7 @@ export async function failTaskClaim(
       .returning();
 
     const actorInfo = activityActorFields(actor);
-    await tx.insert(activityLog).values({
+    await tx.insert(activityLog).values(withActedVia({
       companyId: issue.companyId,
       ...actorInfo,
       action: shouldRequeue ? "issue.claim_failed_requeued" : "issue.claim_poison_blocked",
@@ -1781,7 +1782,7 @@ export async function failTaskClaim(
         claimAttemptCount: attemptCount,
         maxAttempts,
       },
-    });
+    }));
 
     const eventsToPublish: BoardEventView[] = [];
     const failedEvent = await appendBoardEvent(tx, {

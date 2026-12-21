@@ -29,6 +29,11 @@ const SUMMARY_ACTOR_KEY_REGISTRY = {
   canManageExperimentalSettings: true,
   supportSession: true,
   keyId: true,
+  // Labels for the activity log only; they never change what the actor may read.
+  keyName: true,
+  grantId: true,
+  clientId: true,
+  clientName: true,
   keyScope: true,
   keyCompanyId: true,
   keyLockedProfile: true,
