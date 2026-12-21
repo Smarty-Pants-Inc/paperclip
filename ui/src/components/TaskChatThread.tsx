@@ -7082,7 +7082,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           onAdd={handleThreadAdd}
                           modelRetryControl={props.modelRetryControl}
                           deliveryRun={conversationMode && onInterruptQueued && liveRun?.status === "running" && !tailEnded && !stopPending && !stoppingReply
-                            ? { id: liveRun.id, canSteer: props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
+                            ? { id: liveRun.id, canSteer: props.chatSendWouldSteer ?? props.chatSteeringDisposition === "available", waitsForReply: props.chatSteeringDisposition === "unsupported", hasBacklog,
                               // The server steers a plain Send into this live reply by default (no countdown), where it says it would.
                               steersByDefault: !queuedMessageAutoSteerDelayMs && plainSendSteers,
                               // Steer is offered only where the server would take it into this reply now.

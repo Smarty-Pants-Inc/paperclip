@@ -170,8 +170,16 @@ test("B: while the live reply holds a steered message, the next message goes str
   // Unchanged: one message during a live reply stays in the feed, through to "Sent into this reply".
   await expect(page.getByText("Sent into this reply")).toBeVisible({ timeout: 30_000 });
   await steerTaken;
+  // The menu and the plain Send agree: the server says a Send would not steer, so Steer is not offered.
+  await editor.click();
+  await editor.fill(third);
+  await page.getByTestId("task-chat-composer-send-menu").click();
+  await expect(page.getByTestId("task-chat-send-mode-queue")).toBeVisible();
+  await expect(page.getByTestId("task-chat-send-mode-steer")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await editor.click();
   const thirdListed = queueListing(page, third);
-  await send(page, editor, third);
+  await page.keyboard.press("Enter");
   await thirdListed;
   await expect(page.locator('[data-testid="task-chat-queued-messages"]')).toContainText("Queued for next run");
 
