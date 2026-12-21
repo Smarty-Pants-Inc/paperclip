@@ -12,6 +12,8 @@ export const MODEL_HIDDEN_RUN_ID_KEYS: ReadonlySet<string> = new Set([
   "requestedSourceRunId",
   "requeueSourceRunId",
   "resolvedByRunId",
+  // Fork: the board's selected Resume source is dispatch provenance, not model-facing history.
+  "resumeFromRunId",
   "resumeSourceRunId",
   "retryOfRunId",
   "reviewerRunId",

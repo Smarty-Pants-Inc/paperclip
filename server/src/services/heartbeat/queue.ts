@@ -63,6 +63,7 @@ import { assertTaskRetryConversationAllowed, PERSON_COMMENT_RETRY_WAITS, readTas
 import { buildAcceptedConfirmationWakeFields, readStrandedAcceptedConfirmation } from "../stopped-accepted-confirmation.js";
 import { applyPiChatModelCorrection, type PiChatModelRetrySelection } from "../native-runtime/pi-chat-model-retry.js";
 import { insertIssueComment } from "../issue-comment-writes.js";
+import { policyRefusalBlocksAgentComment } from "../issue-comment-wakeup.js";
 import { runLinkRow, systemNoticePresentation } from "../recovery/notice-format.js";
 import { recordedUserStop, userStopBoundaryAt } from "../run-cancellation.js";
 import { heldPersonDecision, returnedPersonRetry, savedDecision, savedReceiptCurrent, savedRunCurrent, type SavedDecision } from "../saved-receipt-authority.js";
@@ -195,7 +196,7 @@ import {
 } from "../../lib/queued-comment-context.js";
 import { parseObject } from "../../adapters/utils.js";
 import { isExternalChatWaitAuthorizationContention } from "../native-runtime/chat-attachment-reuse.js";
-import { stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
+import { personStartupStopDidNoProviderWork, stoppedFollowerDidNoProviderWork } from "../native-runtime/stopped-follower.js";
 import { emitAgentTaskRun } from "../agent-task-run-telemetry.js";
 import {
   CHAT_CONTROL_RECOVERY_ADMISSION_KEY,
@@ -5601,6 +5602,14 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Fork: recheck late comments, not confirmations or answers sharing
+          // the issue_commented reason. Mention-only wakes already exit above.
+          if (payload?.mutation === "comment" && opts.requestedByActorType === "agent" && issue.assigneeAgentId === agentId &&
+              [reason, enrichedContextSnapshot.wakeReason].some(value => value === "issue_commented" || value === "issue_reopened_via_comment") &&
+              await policyRefusalBlocksAgentComment(tx, issue)) {
+            return { kind: "skipped" as const };
+          }
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -7214,9 +7223,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // saved comments. Do not promote their carrier as another primary.
             if (savedPerson?.kind === "comment") savedPerson = null;
             // A follow-up stopped before any provider work left the session as its
-            // predecessor did: no reset is added for it. A reset the wake asked for stays.
+            // predecessor did: no reset is added for it. Nor for the person's own next
+            // message after their Stop landed while the run was still starting. A reset
+            // the wake asked for stays.
+            const startupStopper = opts.requestedByActorType === "user" && opts.requestedByActorId
+              && explicitContinuation.commentId && !explicitContinuation.taskRetryRequestId
+              ? { userId: opts.requestedByActorId, commentId: explicitContinuation.commentId } : null;
             if (!taskRetryKeepsSession && !await stoppedFollowerDidNoProviderWork(tx as unknown as Db,
-              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })) enrichedContextSnapshot.forceFreshSession = true;
+              { companyId: issue.companyId, runId: explicitContinuation.previousRunId })
+              && !(startupStopper && await personStartupStopDidNoProviderWork(tx as unknown as Db,
+                { companyId: issue.companyId, runId: explicitContinuation.previousRunId, ...startupStopper })))
+              enrichedContextSnapshot.forceFreshSession = true;
             enrichedContextSnapshot.previousRunId = explicitContinuation.previousRunId;
             enrichedContextSnapshot.explicitUserContinuation = explicitContinuation;
             if (!personRetryQuestionSource && wakeCommentId && !opts.queuedCommentInterruptId && opts.requestedByActorType === "user" && opts.requestedByActorId)
