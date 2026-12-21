@@ -5,7 +5,7 @@ import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
-import { saveReturnedCardClose } from "./steered-wake-release.js";
+import { releaseSteer, saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
 import { postgresErrorCode, retryTransientLockContention } from "./transient-lock-contention.js";
 import { notifyDeferredWakesForIssue } from "./deferred-execution-notifications.js";
@@ -292,12 +292,25 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
       if (queued) { readmitted[comment.id] = queued.id; continue; }
       if (paused) { pauseReturned.push(comment); continue; }
       // A channel's message was steered into this run on its own chat receipt: the verified inbound delivery's id, conversation,
-      // provider and source (github/inbound-steering.ts coalesces that receipt into the run). It goes back to that receipt, as a
-      // run's end releases an unanswered steer (steered-wake-release.ts): the chat's own owner admits it again with that identity
-      // and in its saved order, and `steeredWakeReleases` keeps this run from counting it delivered. A plain comment wake would
-      // lose the identity, and a later message could join an earlier one's run and be lost with its stale request.
+      // provider and source (github/inbound-steering.ts coalesces that receipt into the run; a person's Steer cancels it, with
+      // the provider's ACK naming it). It goes back to that receipt, as a run's end releases an unanswered steer
+      // (steered-wake-release.ts): the chat's own owner admits it again with that identity and in its saved order, and
+      // `steeredWakeReleases` keeps this run from counting it delivered. A plain comment wake would lose the identity, and a
+      // later message could join an earlier one's run and be lost with its stale request.
       if (!comment.typed) {
-        const queueId = asRecord(acknowledgements[comment.id])?.queueId;
+        const ack = asRecord(acknowledgements[comment.id]);
+        const queueId = ack?.status === "acknowledged" && typeof ack.queueId === "string" ? ack.queueId : null;
+        // The ACK-linked receipt a Steer left (cancelled, or still waiting with other messages), given back as a run's end does.
+        const acked = queueId ? wakes.find(wake => wake.id === queueId && !wake.runId
+          && ["cancelled", "deferred_issue_execution"].includes(wake.status)) : undefined;
+        const now = new Date();
+        const released = acked ? await releaseSteer(tx, { companyId: run.companyId, runId: run.id, queueId: acked.id,
+          commentId: comment.id, now }) : null;
+        if (released) {
+          readmitted[comment.id] = released;
+          if (!releases[comment.id]) releases[comment.id] = { wakeId: released, at: now.toISOString(), personStop: true };
+          continue;
+        }
         const receipt = wakes.find(wake => wake.runId === run.id && wake.status === "coalesced"
           && wake.idempotencyKey?.startsWith("chat-inbound:") === true
           && (wake.id === queueId || queuedCommentIdsFromWakePayload(wake.payload).includes(comment.id)
@@ -305,7 +318,6 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         if (receipt) {
           const kept = { ...(asRecord(receipt.payload) ?? {}) };
           delete kept.githubSteering;
-          const now = new Date();
           await tx.update(agentWakeupRequests).set({ status: "deferred_issue_execution", runId: null, finishedAt: null, error: null,
             updatedAt: now, payload: { ...kept, steeredWakeReleasedFromRun: run.id } })
             .where(and(eq(agentWakeupRequests.id, receipt.id), eq(agentWakeupRequests.companyId, run.companyId)));

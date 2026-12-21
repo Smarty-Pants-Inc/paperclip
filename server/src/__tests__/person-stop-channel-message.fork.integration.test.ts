@@ -129,7 +129,7 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
    * inbound delivery: its id, conversation, provider and source; github/inbound-steering.ts coalesces it into the run). The
    * person the channel posts as presses Stop, and Pi hands back both.
    */
-  async function steeredGitHubReview() {
+  async function steeredGitHubReview(options: { steer?: "github" | "manual" } = {}) {
     const companyId = randomUUID(), agentId = randomUUID(), channelUser = `user-${randomUUID()}`;
     const startedAt = new Date(Date.now() - 120_000);
     await db.insert(authUsers).values({ id: channelUser, name: "Setup account", email: `${channelUser}@example.test`,
@@ -166,7 +166,7 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
         chatConversationId: conversation!.id, commentId: opening.id, wakeCommentId: opening.id, wakeCommentIds: [opening.id] } }).returning();
     await db.update(issues).set({ executionRunId: run!.id, executionLockedAt: startedAt }).where(eq(issues.id, task!.id));
     /** A push: its comment, the channel's delivery and inbound action, and its receipt, steered into the running review. */
-    const push = async (label: string, at: Date) => {
+    const push = async (label: string, at: Date, state: "steered" | "waiting" = "steered") => {
       const comment = await channelComment(`GitHub review request. Review the updated commits (${label}).`, at);
       const [delivery] = await db.insert(chatDeliveries).values({ companyId, endpointId: endpoint!.id, conversationId: conversation!.id,
         principalId: principal!.id, providerEventId: randomUUID(), deduplicationKey: randomUUID(), eventKind: "message",
@@ -178,12 +178,18 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
           requestedByActorType: "user", requestedByActorId: channelUser } }).returning();
       const { idempotencyKey } = createDurableChatWakeupRequest({ id: action!.id, companyId, agentId, issueId: task!.id,
         commentId: comment.id, requestedByActorType: "user", requestedByActorId: channelUser, requestedAt: at, authorize: async () => {} });
-      // Its receipt as the steer leaves it: coalesced into the running review, with the steering marker.
+      // Its receipt as the steer leaves it. GitHub's own steer coalesces it into the running review, with the steering
+      // marker. A person's Steer cancels it once the provider ACKs (queued-comment-board-postgres.ts); the ACK names it.
+      // A push that was not steered still waits on it.
+      const manual = options.steer === "manual";
       await db.insert(agentWakeupRequests).values({ id: action!.id, idempotencyKey, companyId, agentId, source: "assignment",
-        triggerDetail: "system", reason: "External chat message received", status: "coalesced", runId: run!.id, finishedAt: at,
-        requestedByActorType: "user", requestedByActorId: channelUser, createdAt: at, requestedAt: at,
+        triggerDetail: "system", reason: "External chat message received", requestedByActorType: "user", requestedByActorId: channelUser,
+        createdAt: at, requestedAt: at,
+        ...(state === "waiting" ? { status: "deferred_issue_execution" }
+          : manual ? { status: "cancelled", finishedAt: at } : { status: "coalesced", runId: run!.id, finishedAt: at }),
         payload: { issueId: task!.id, mutation: "chat_message_received", wakeCommentId: comment.id,
-          githubSteering: { runId: run!.id, identityId: randomUUID(), commentUpdatedAt: at.toISOString(), commentDigest: "0".repeat(64) },
+          ...(state === "steered" && !manual ? { githubSteering: { runId: run!.id, identityId: randomUUID(),
+            commentUpdatedAt: at.toISOString(), commentDigest: "0".repeat(64) } } : {}),
           _paperclipWakeContext: { issueId: task!.id, taskId: task!.id, source: "chat:github", wakeReason: "External chat message received",
             chatConversationId: conversation!.id, commentId: comment.id, wakeCommentId: comment.id, wakeCommentIds: [comment.id] } } });
       return { comment, action: action!, delivery: delivery! };
@@ -210,7 +216,7 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
         (error as { details?: { code?: string } }).details?.code === "chat_action_authorization_changed",
       redactError: error => String(error), fetchImpl: async () => { throw new Error("unused"); }, heartbeat,
     } as Parameters<typeof createInboundWakeups>[1]);
-    return { companyId, agentId, task: task!, run: run!, conversation: conversation!, a, b, owner };
+    return { companyId, agentId, channelUser, task: task!, run: run!, conversation: conversation!, a, b, owner, push };
   }
 
   it("gives each handed-back push its own chat receipt again, and runs each once in order with its own request", async () => {
@@ -286,6 +292,115 @@ describe.skipIf(!support.supported)("a person's Stop on a chat-channel task with
       await promote();
       expect(await carrying(f.a.comment.id), "push A is delivered exactly once").toHaveLength(1);
       expect(await carrying(f.b.comment.id), "push B is delivered exactly once").toHaveLength(1);
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  type Review = Awaited<ReturnType<typeof steeredGitHubReview>>;
+  const reviewRun = async (f: Review) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.run.id)))[0]!;
+  const wakeRow = async (id: string) => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, id)))[0]!;
+  const copiesOf = async (f: Review, commentId: string) => (await db.select().from(agentWakeupRequests)
+    .where(eq(agentWakeupRequests.companyId, f.companyId))).filter(wake => queuedCommentIdsFromWakePayload(wake.payload).includes(commentId));
+  const successorRuns = async (f: Review) => (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, f.companyId)))
+    .filter(run => run.id !== f.run.id && run.status !== "cancelled")
+    .sort((x, y) => x.createdAt.getTime() - y.createdAt.getTime() || x.id.localeCompare(y.id));
+  const wakeCommentIdsOf = (run: { contextSnapshot: unknown }) =>
+    ((run.contextSnapshot as { wakeCommentIds?: unknown[] } | null)?.wakeCommentIds ?? []) as string[];
+  /** The production promotion: the stranded sweep (the chat owner's recovery sweep) and the deferred-receipt resume. */
+  const promoteAll = async (f: Review) => {
+    for (let pass = 0; pass < 3; pass += 1) {
+      await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId });
+      await db.update(agentWakeupRequests).set({ updatedAt: sql`${agentWakeupRequests.updatedAt} - interval '120 seconds'` })
+        .where(and(eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
+      await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    }
+  };
+  /** A run ends and lets the task go (run admission is closed here, so the test ends each admitted run itself). */
+  const endRun = async (f: Review, runId: string) => {
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, runId));
+    await db.update(issues).set({ executionRunId: null, executionLockedAt: null }).where(eq(issues.id, f.task.id));
+  };
+
+  it("gives a push a person's Steer took back to its own chat receipt, which the provider's ACK names", async () => {
+    // A person's Steer cancels the push's chat receipt once the provider ACKs it; it is not coalesced into the run.
+    const f = await steeredGitHubReview({ steer: "manual" });
+    try {
+      const handBack = async () => settleProviderReturnedStopInput(db, await reviewRun(f), [f.a.comment.id, f.b.comment.id]);
+      await handBack();
+      const result = (await reviewRun(f)).resultJson as Record<string, Record<string, unknown> | undefined>;
+      for (const push of [f.a, f.b]) {
+        expect(await wakeRow(push.action.id), "the push waits again on its own chat receipt").toMatchObject({
+          status: "deferred_issue_execution", runId: null, finishedAt: null, payload: { steeredWakeReleasedFromRun: f.run.id,
+            _paperclipWakeContext: { source: "chat:github", chatConversationId: f.conversation.id, wakeCommentId: push.comment.id } } });
+        expect(result.steeredWakeReleases?.[push.comment.id], "the stopped run records the release").toMatchObject({ wakeId: push.action.id });
+        const copies = await copiesOf(f, push.comment.id);
+        expect(copies.map(wake => wake.id), "no plain wake without the conversation's identity").toEqual([push.action.id]);
+      }
+      await handBack();
+      expect((await copiesOf(f, f.b.comment.id)).map(wake => wake.id), "a replay adds nothing").toEqual([f.b.action.id]);
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  it("keeps a board follow-up sent during the Stop off a handed-back push's receipt, so it is not left behind", async () => {
+    const f = await steeredGitHubReview();
+    try {
+      await settleProviderReturnedStopInput(db, await reviewRun(f), [f.a.comment.id, f.b.comment.id]);
+      // While the stopped run still holds the task, the person adds a follow-up on the board: the issue comment route's wake.
+      const at = new Date();
+      const [followUp] = await db.insert(issueComments).values({ companyId: f.companyId, issueId: f.task.id, authorType: "user",
+        authorUserId: f.channelUser, body: "Also look at the error handling.", createdAt: at, updatedAt: at }).returning();
+      await heartbeat.wakeup(f.agentId, { source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: f.task.id, commentId: followUp!.id, mutation: "comment" },
+        requestedByActorType: "user", requestedByActorId: f.channelUser,
+        contextSnapshot: { issueId: f.task.id, taskId: f.task.id, commentId: followUp!.id, wakeCommentId: followUp!.id,
+          source: "issue.comment", wakeReason: "issue_commented" } });
+      for (const push of [f.a, f.b]) {
+        expect(queuedCommentIdsFromWakePayload((await wakeRow(push.action.id)).payload), "the push's receipt holds only its own request")
+          .toEqual([push.comment.id]);
+      }
+      const holders = await copiesOf(f, followUp!.id);
+      expect(holders, "the follow-up waits on a wake of its own").toHaveLength(1);
+      expect([f.a.action.id, f.b.action.id]).not.toContain(holders[0]!.id);
+
+      // The stopped run ends; every request is delivered once: A, B and the follow-up.
+      await endRun(f, f.run.id);
+      const seen = new Map<string, number>();
+      for (let round = 0; round < 4; round += 1) {
+        await promoteAll(f);
+        for (const run of await successorRuns(f)) {
+          if (run.status === "succeeded") continue;
+          for (const id of wakeCommentIdsOf(run)) seen.set(id, (seen.get(id) ?? 0) + 1);
+          await endRun(f, run.id);
+        }
+      }
+      expect(seen.get(followUp!.id), "the follow-up is delivered once").toBe(1);
+      expect(seen.get(f.a.comment.id), "push A is delivered once").toBe(1);
+      expect(seen.get(f.b.comment.id), "push B is delivered once").toBe(1);
+    } finally { f.owner.unregisterDeferredWakeOwner(); }
+  }, 120_000);
+
+  it("admits each handed-back push on its own when the review task has closed, apart from another sender's request", async () => {
+    const f = await steeredGitHubReview();
+    try {
+      // Another sender's request on the same pull request, not steered: it still waits on its own receipt.
+      const c = await f.push("C", new Date(Date.now() - 5_000), "waiting");
+      await settleProviderReturnedStopInput(db, await reviewRun(f), [f.a.comment.id, f.b.comment.id]);
+      // The stopped run ends and the review task is closed: closed-task recovery admits the waiting receipts (one-hour window).
+      await endRun(f, f.run.id);
+      await db.update(issues).set({ status: "done", completedAt: new Date() }).where(eq(issues.id, f.task.id));
+      const pushes = [f.a.comment.id, f.b.comment.id, c.comment.id];
+      const order: string[] = [];
+      for (let round = 0; round < 4; round += 1) {
+        await promoteAll(f);
+        for (const run of await successorRuns(f)) {
+          if (run.status === "succeeded") continue;
+          const carried = wakeCommentIdsOf(run).filter(id => pushes.includes(id));
+          expect(carried, "a run carries one request: a handed-back push never rides under another's").toHaveLength(1);
+          order.push(carried[0]!);
+          await endRun(f, run.id);
+        }
+      }
+      expect([...order].sort(), "each request is delivered once").toEqual([...pushes].sort());
+      expect(order.indexOf(f.a.comment.id), "push A before push B").toBeLessThan(order.indexOf(f.b.comment.id));
     } finally { f.owner.unregisterDeferredWakeOwner(); }
   }, 120_000);
 });

@@ -484,6 +484,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
         sql`${agentWakeupRequests.idempotencyKey} like 'chat-inbound:%'`,
         sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
+        // A receipt a run gave back is admitted on its own, in its saved order (below): it never rides on another's batch.
+        sql`${agentWakeupRequests.payload}->>'steeredWakeReleasedFromRun' is null`,
         gte(agentWakeupRequests.createdAt, new Date(Date.now() - CLOSED_TASK_CHAT_WAKE_REOPEN_WINDOW_MS)),
         eq(chatActions.kind, "inbound_wakeup"), eq(chatActions.status, "processed"),
         action.conversationId ? eq(chatActions.conversationId, action.conversationId) : isNull(chatActions.conversationId),
@@ -540,7 +542,8 @@ export function createInboundWakeups(db: Db, options: WakeupOptions) {
         && receipt.createdAt.getTime() <= task.cancelledAt.getTime()) return { settle: "task_closed" };
     }
     const candidates: Awaited<ReturnType<typeof recentClosedTaskChatWakes>> = [];
-    if (closed) {
+    // Nor does it take others into its own batch: it would carry their requests under its own (the batch's latest).
+    if (closed && typeof releasedFrom !== "string") {
       for (const candidate of await recentClosedTaskChatWakes(scope, source)) {
         if (candidate.receipt.id !== receipt.id && !(await recoverGitHubSteeredWake(db, candidate.action))) candidates.push(candidate);
       }
