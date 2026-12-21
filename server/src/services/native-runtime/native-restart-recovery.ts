@@ -181,15 +181,20 @@ export function persistedWarmLifecyclePolicy(profile: unknown): { idleTimeoutMs:
 
 /**
  * The warm owner's own record that it closed the run's warm session (its idle or hand-over close succeeded and
- * saved the session). Written by that controller on the run's coordinator row, beside the controller identity the
- * live-owner wait checks; `updatedAt` is left as it is, since the owner proof reads it.
+ * saved the session), or, with `notHeld`, that it holds no warm session of the run when a waiting run asked.
+ * Written by that controller on the run's coordinator row, beside the controller identity the live-owner wait
+ * checks; `updatedAt` is left as it is, since the owner proof reads it.
  */
-export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date }) {
-  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString() };
+export async function recordWarmSessionOwnerClosed(db: Db, input: { companyId: string; runId: string; controllerBootId: string; at?: Date;
+  notHeld?: true }) {
+  const closed = { controllerBootId: input.controllerBootId, at: (input.at ?? new Date()).toISOString(),
+    ...(input.notHeld ? { notHeld: true } : {}) };
   await db.update(nativeRunFinalizations)
     .set({ failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({ warmSessionClosed: closed })}::jsonb` })
     .where(and(eq(nativeRunFinalizations.companyId, input.companyId), eq(nativeRunFinalizations.runId, input.runId),
-      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId)));
+      eq(nativeRunFinalizations.controllerBootId, input.controllerBootId),
+      // An answer never replaces a record already there: a real close keeps its own provenance.
+      input.notHeld ? sql`${nativeRunFinalizations.failureDetail} -> 'warmSessionClosed' is null` : undefined));
 }
 
 /** True when the live controller that holds this run's warm session has recorded that it closed it. */
