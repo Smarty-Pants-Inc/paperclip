@@ -229,10 +229,11 @@ function withCarriers<T extends AnswerCarrierRun>(
   run: T,
   carriers: AnswerCarrier[] | undefined,
   complete: boolean,
-): T & { answerCarriersComplete: boolean } {
+): T & { answerCarriersComplete?: false } {
+  // Only a failed read is marked; the thread reads the flag as `=== false`.
   return {
     ...run,
-    answerCarriersComplete: complete,
+    ...(complete ? {} : { answerCarriersComplete: false as const }),
     ...(carriers && carriers.length > 0 ? { answerCarriers: carriers } : {}),
   };
 }
@@ -243,7 +244,7 @@ export async function attachAnswerCarriersForIssue<T extends AnswerCarrierRun>(
   companyId: string,
   issueId: string,
   runs: T[],
-): Promise<Array<T & { answerCarriersComplete: boolean }>> {
+): Promise<Array<T & { answerCarriersComplete?: false }>> {
   if (runs.length === 0) return [];
   try {
     const carriersByRun = await readAnswerCarriersForIssue(db, companyId, issueId, runs);
@@ -258,7 +259,7 @@ export async function attachAnswerCarriersForIssues<T extends AnswerCarrierRun>(
   db: Pick<Db, "select">,
   companyId: string,
   runsByIssue: ReadonlyMap<string, T[]>,
-): Promise<Map<string, Array<T & { answerCarriersComplete: boolean }>>> {
+): Promise<Map<string, Array<T & { answerCarriersComplete?: false }>>> {
   const targets = [...runsByIssue.entries()].map(([issueId, runs]) => ({ issueId, runs }));
   if (targets.length === 0) return new Map();
   try {
