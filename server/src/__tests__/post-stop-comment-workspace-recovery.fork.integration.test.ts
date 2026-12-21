@@ -426,11 +426,116 @@ describe("a person's message after a startup Stop starts a run once the task's r
 
     // The successor is queued; the stopped run's record, events and log read back as they were.
     const after = await trace();
-    expect(after.events).toEqual(before.events);
+    // Each earlier event reads back unchanged, one by one; any later event comes after them.
+    const events = (body: unknown) => (Array.isArray(body) ? body : (body as { events?: unknown[] }).events ?? []) as
+      Array<Record<string, unknown>>;
+    expect(events(before.events)).toHaveLength(2);
+    events(before.events).forEach((event, index) => expect(events(after.events)[index]).toEqual(event));
     expect(after.log).toEqual(before.log);
     for (const key of ["id", "status", "errorCode", "startedAt", "finishedAt", "logStore", "logRef"])
       expect(after.run[key]).toEqual(before.run[key]);
     await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
+  for (const [label, second] of [["one author", PERSON], ["two authors", OTHER]] as const) {
+    it(`two messages during the save (${label}) reach the next run in the order they were written`, async () => {
+      const f = await stoppedPiStartup();
+      const first = await savedWhileRepairing(f);
+      const correction = await comment(f, second, "Actually, March and April.");
+
+      await completeSave(f);
+      await passes(f);
+
+      const queued = (await laterRuns(f)).filter(run => run.status === "queued");
+      expect(queued).toHaveLength(1);
+      // The correction is the latest message; the earlier request is not moved after it.
+      expect(queued[0]!.contextSnapshot).toMatchObject({ wakeCommentIds: [first.commentId, correction],
+        wakeCommentId: correction, commentId: correction });
+      await expectRecordsKept(f, { [first.commentId]: "Only April, please.", [correction]: "Actually, March and April." });
+    });
+  }
+
+  it("a later run that owns the task when the save is verified: nothing is lifted, and the message stays saved", async () => {
+    const f = await stoppedPiStartup();
+    const { commentId, wakeId } = await savedWhileRepairing(f);
+    // A later run of the agent holds the task's execution (the executor writes this run and the lock).
+    const [owner] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
+      status: "running", runtimeMode: "native", invocationSource: "assignment", contextSnapshot: { issueId: f.issueId },
+      startedAt: new Date() }).returning();
+    await db.update(issues).set({ executionRunId: owner!.id }).where(eq(issues.id, f.issueId));
+
+    await completeSave(f);
+
+    expect(await taskOf(f)).toMatchObject({ status: "blocked" });
+    expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      sql`${activityLog.details}->>'reason' = 'saved_message_after_workspace_save'`))).toEqual([]);
+    expect(await commentRuns(f, commentId)).toEqual([]);
+    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { executionWait: { recoveryActionId: f.holdId } } });
+  });
+
+  for (const [label, change] of [["block", { status: "blocked", unblockDescriptor: { owner: "board", action: "Check the saved files first." } }],
+    ["finish", { status: "done" }]] as const) {
+    it(`a later finished run's release does not start a message older than a person's ${label}`, async () => {
+      const f = await stoppedPiStartup();
+      const { commentId, wakeId } = await savedWhileRepairing(f);
+      // A later run of the agent on this task has finished (the executor writes this run); the task's saved queue is
+      // then released from it, not from the stopped run.
+      const finished = new Date();
+      const [later] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, nativeIssueId: f.issueId,
+        status: "failed", runtimeMode: "native", invocationSource: "assignment", errorCode: "process_failed",
+        contextSnapshot: { issueId: f.issueId }, createdAt: finished, startedAt: finished, finishedAt: finished }).returning();
+      await db.insert(nativeRunFinalizations).values({ companyId: f.companyId, issueId: f.issueId, runId: later!.id,
+        phase: "committed", attempt: 0, controllerGeneration: 0 });
+      await app(PERSON).patch(`/api/issues/${f.issueId}`).send(change).expect(200);
+
+      await completeSave(f);
+      await passes(f);
+
+      expect(await commentRuns(f, commentId)).toEqual([]);
+      expect((await laterRuns(f)).filter(run => run.id !== later!.id)).toEqual([]);
+      expect(await taskOf(f)).toMatchObject({ status: change.status });
+      expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    });
+  }
+
+  it("a person's block after the run is queued: once dispatch drops the run, later passes do not start the message", async () => {
+    const f = await stoppedPiStartup();
+    const { commentId, wakeId } = await savedWhileRepairing(f);
+    await completeSave(f);
+    await passes(f);
+    const [queued] = await commentRuns(f, commentId);
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    await app(PERSON).patch(`/api/issues/${f.issueId}`).send({ status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Check the saved files first." } }).expect(200);
+    expect(await createPostgresRunDispatchAdapter(db).cancelStaleQueuedRun({ companyId: f.companyId, runId: queued!.id,
+      expectedStatus: "queued", now: new Date() })).toMatchObject({ outcome: "cancelled" });
+
+    // The periodic passes and the callback run again, as the server schedules them.
+    await passes(f);
+    await callback(f);
+    await passes(f);
+
+    expect((await laterRuns(f)).filter(run => run.id !== queued!.id)).toEqual([]);
+    expect(await taskOf(f)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { executionWait: { recoveryActionId: f.holdId } } });
+    await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
+  it("a stopped run whose native log cannot be made final yet keeps the message saved", async () => {
+    const f = await stoppedPiStartup();
+    // Its native log was opened in object storage and its byte count is not recorded; this server has no object storage.
+    await db.update(heartbeatRuns).set({ logStore: "s3_segments", logRef: `${f.companyId}/${f.agentId}/${f.runId}` })
+      .where(eq(heartbeatRuns.id, f.runId));
+    const { commentId, wakeId } = await savedWhileRepairing(f);
+
+    await completeSave(f);
+    await passes(f);
+
+    expect(await commentRuns(f, commentId)).toEqual([]);
+    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]).toMatchObject({ logBytes: null });
   });
 
   it("control: a message while the save is still unverified waits, even when the worker calls back", async () => {

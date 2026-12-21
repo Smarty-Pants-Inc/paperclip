@@ -5262,8 +5262,13 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               if (!pending || pending.id !== opts.queuedCommentRequestId || !lockedIssue || pending.runId ||
                   !savedMessageMayStart(lockedIssue.status) || lockedIssue.statusVersion !== opts.savedStopRelease.statusVersion)
                 return { kind: "deferred" as const };
+              // The wait keeps the lifted version: if dispatch returns this request, the release drain
+              // promotes it again only while the task is still as the lift left it.
               savedPerson = { wakeId: pending.id, sourceRunId: opts.savedStopRelease.sourceRunId, kind: "comment",
-                wait: parseObject(pending.payload?.executionWait), originalReason: pending.reason,
+                wait: { ...parseObject(pending.payload?.executionWait),
+                  savedStopRelease: { statusVersion: opts.savedStopRelease.statusVersion,
+                    sourceRunId: opts.savedStopRelease.sourceRunId } },
+                originalReason: pending.reason,
                 status: lockedIssue.status, statusVersion: lockedIssue.statusVersion,
                 lastStatusDecisionId: lockedIssue.lastStatusDecisionId };
               if (!await savedReceiptCurrent(tx as unknown as Db, lockedIssue, agentId, savedPerson))

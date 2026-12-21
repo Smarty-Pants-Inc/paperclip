@@ -15,7 +15,7 @@ import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.j
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
 import { recordExecutionWait } from "../../../services/execution-wait.js";
 import { ISSUE_BLOCKERS_RESOLVED_WAKE_REASON } from "../../../services/issue-dependency-wakeups.js";
-import { explicitRetryAt, heldPersonDecision, savedDecision, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
+import { explicitRetryAt, heldPersonDecision, savedDecision, savedMessageMayStart, savedReceiptCurrent, type SavedDecision } from "../../../services/saved-receipt-authority.js";
 import { logActivityAfterCommit, type ActivityPublication } from "../../../services/activity-log.js";
 import { notifyQueuedRunCommitted, notifyQueuedRunDispatch, notifyRunDispatch } from "../../../services/run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "../../../services/status-card-notifications.js";
@@ -422,6 +422,22 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
               !row.idempotencyKey?.startsWith("chat-inbound:") && candidate.wakeReason === "issue_commented") {
             decision = await heldPersonDecision(tx, task, row);
             if (!decision) return null;
+          } else if (row.requestedByActorType === "user" && (wait.savedStopRelease !== undefined ||
+              (wait.reason === "workspace_repair_required" && typeof wait.recoveryActionId === "string"))) {
+            // A person's message saved behind a stopped run's workspace hold, or given back by dispatch after that
+            // hold's block was lifted for it: promote it only while the locked task may still start it (and, once
+            // lifted, keeps the version the lift left), and bind the run to that decision so dispatch checks it again.
+            const lifted = parseObject(wait.savedStopRelease);
+            if (!savedMessageMayStart(task.status) ||
+                (wait.savedStopRelease !== undefined && task.statusVersion !== lifted.statusVersion)) return null;
+            const holdId = readNonEmptyString(wait.recoveryActionId);
+            const [hold] = !lifted.sourceRunId && holdId && isUuidLike(holdId)
+              ? await tx.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+                eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, holdId)))
+              : [];
+            decision = { wakeId: row.id, kind: "comment", wait, originalReason: row.reason,
+              sourceRunId: readNonEmptyString(lifted.sourceRunId) ?? readNonEmptyString(hold?.evidence?.runId) ?? null,
+              status: task.status, statusVersion: task.statusVersion, lastStatusDecisionId: task.lastStatusDecisionId };
           }
           if (decision) {
             if (run.status === "succeeded" && run.agentId === row.agentId && decision.kind !== "dependency") {

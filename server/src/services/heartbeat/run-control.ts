@@ -1385,6 +1385,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         if (!comment?.body.trim()) continue;
         if (stoppedNativeContinuation && fencedBeforeProviderTurn &&
             readNonEmptyString(parseObject(payload.executionWait).recoveryActionId)) {
+          // A later run that owns the task takes its saved messages itself: lift nothing for it.
+          if (ownerLive) break;
           // The stopped run's trace is kept first: no successor until its log is final.
           if (!await stoppedRunLogFinal(run.companyId, run.id)) continue;
           // The message waited behind this run's hold. It enters admission only when the hold's block was
@@ -1465,7 +1467,8 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     const [{ recoverSettledNativeRunLog }, { getRunLogStore }] = await Promise.all([
       import("../native-runtime/native-run-log-recovery.js"), import("../run-log-store.js")]);
     await recoverSettledNativeRunLog(db, getRunLogStore(), row.logRef)
-      .catch(err => logger.warn({ err, runId }, "stopped run log is not final yet; its saved message waits"));
+      .catch(() => logger.warn({ runId, reason: "native_run_log_recovery_incomplete" },
+        "stopped run log is not final yet; its saved message waits"));
     return final(await read());
   }
 

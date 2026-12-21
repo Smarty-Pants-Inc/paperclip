@@ -154,7 +154,9 @@ resolved before the message, still owns the Blocked status, Paperclip lifts it
 and the saved request enters admission. Admission takes it only while the
 locked task is in a status where a saved message may start (not Blocked, Done,
 Cancelled or Backlog) and keeps the status version the lift left. The run then
-carries that saved decision, and dispatch checks it again. A block that the
+carries that saved decision, and dispatch checks it again; if dispatch gives
+the request back, the release drain promotes it again only under the same
+check. While a later run owns the task, nothing is lifted. A block that the
 lift cannot release, such as one a person set, a person's cancel, finish or
 move to the backlog after the message, or any status decision made since the
 lift, keeps the message saved. The hold keeps refusing replay of the stopped
