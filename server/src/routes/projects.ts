@@ -58,7 +58,7 @@ import {
 import { assertCanManageProjectWorkspaceRuntimeServices } from "./workspace-runtime-service-authz.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { appendWithCap } from "../adapters/utils.js";
-import { secretService } from "../services/secrets.js";
+import { assertAgentEnvBindingChangesAllowed, secretService } from "../services/secrets.js";
 
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
@@ -498,6 +498,9 @@ export function projectRoutes(db: Db) {
         projectData.env,
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
+      if (req.actor.type === "agent") {
+        assertAgentEnvBindingChangesAllowed(null, projectData.env);
+      }
     }
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
@@ -629,6 +632,9 @@ export function projectRoutes(db: Db) {
         strictMode: strictSecretsMode,
         fieldPath: "env",
       });
+      if (req.actor.type === "agent") {
+        assertAgentEnvBindingChangesAllowed(existing.env, body.env);
+      }
     }
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
