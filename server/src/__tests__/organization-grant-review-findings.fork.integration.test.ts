@@ -72,12 +72,12 @@ type RecordedRequest = {
   body: Record<string, unknown> | null;
 };
 
-async function startRecordingMcpServer() {
+async function startRecordingMcpServer(accepts: (headers: Record<string, unknown>) => boolean | Promise<boolean> = () => true) {
   const requests: RecordedRequest[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-    req.on("end", () => {
+    req.on("end", async () => {
       const raw = Buffer.concat(chunks).toString("utf8");
       let body: Record<string, unknown> | null = null;
       try {
@@ -86,6 +86,11 @@ async function startRecordingMcpServer() {
         body = null;
       }
       requests.push({ url: req.url ?? "", headers: req.headers, body });
+      if (!(await accepts(req.headers))) {
+        res.statusCode = 401;
+        res.end();
+        return;
+      }
       if (!body || body.id === undefined) {
         res.statusCode = 202;
         res.end();
@@ -1587,14 +1592,19 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
 
   // A local OAuth server with dynamic client registration and a public client
   // (no client secret), whose MCP endpoint answers only the token it issued.
-  async function startOAuthMcpServer() {
+  async function startOAuthMcpServer(hooks: { onRefresh?: () => Promise<unknown>; onMcp?: () => Promise<unknown> } = {}) {
     const accessToken = synthetic();
+    const refreshedToken = synthetic();
+    let refused = false;
+    let refreshes = 0;
+    let receivedRefreshedToken = false;
+    const authorizations: string[] = [];
     const refreshToken = synthetic();
     let origin = "";
     const server = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-      req.on("end", () => {
+      req.on("end", async () => {
         const body = Buffer.concat(chunks).toString("utf8");
         const path = new URL(req.url ?? "/", origin).pathname;
         const json = (value: unknown, status = 200) => {
@@ -1619,11 +1629,20 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
           return;
         }
         if (path === "/token") {
-          json({ access_token: accessToken, refresh_token: refreshToken, expires_in: 3600, token_type: "Bearer", scope: "tools.read offline_access" });
+          const issue = (token: string) => json({ access_token: token, refresh_token: refreshToken, expires_in: 3600, token_type: "Bearer", scope: "tools.read offline_access" });
+          if (new URLSearchParams(body).get("grant_type") !== "refresh_token") {
+            issue(accessToken);
+            return;
+          }
+          refreshes += 1;
+          void Promise.resolve(hooks.onRefresh?.()).then(() => issue(refreshedToken), () => json({ error: "server_error" }, 500));
           return;
         }
         if (path === "/mcp") {
-          if (req.headers.authorization !== `Bearer ${accessToken}`) {
+          authorizations.push(String(req.headers.authorization ?? null));
+          await hooks.onMcp?.();
+          if (req.headers.authorization === `Bearer ${refreshedToken}`) receivedRefreshedToken = true;
+          else if (refused || req.headers.authorization !== `Bearer ${accessToken}`) {
             res.setHeader("www-authenticate", `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"`);
             json({}, 401);
             return;
@@ -1647,6 +1666,11 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
     origin = `http://127.0.0.1:${address.port}`;
     return {
       origin,
+      refreshedToken,
+      refuseIssuedTokens: () => { refused = true; },
+      refreshes: () => refreshes,
+      receivedRefreshedToken: () => receivedRefreshedToken,
+      authorizations: () => [...authorizations],
       close: () => new Promise<void>((resolve, reject) => {
         server.closeAllConnections();
         server.close((error) => (error ? reject(error) : resolve()));
@@ -2181,6 +2205,208 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         }).toEqual({ check: 200, code: null, healthStatus: "ok", sentTheKeyLeft: true });
       } finally {
         await remote.close();
+      }
+    });
+  });
+
+  // The header's name and prefix and the server's URL are on the connection
+  // row; the key is in the grant. An edit that keeps the header's path leaves
+  // no missing ref to notice, so a check that took the row from before the
+  // edit and the key from after it would use a request nobody configured: a
+  // new key under an old header, or at the old server. The check is held as in
+  // section 28, and the edit's writes, its binding included, commit meanwhile.
+  describe("29 and 30: a check that an edit overtakes where the header keeps its path", () => {
+    async function overtakenBy<T>(check: () => PromiseLike<T>, writes: (tx: Pick<Db, "execute" | "update">) => Promise<unknown>) {
+      let checked!: Promise<T>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table tool_applications in access exclusive mode`);
+        checked = Promise.resolve(check());
+        await untilLockWaiters(1);
+        await writes(tx);
+      });
+      return checked;
+    }
+
+    // What an edit naming another secret on the header stores: both lists, the
+    // default organization grant and the binding.
+    async function storeHeader(tx: Pick<Db, "execute" | "update">, connectionId: string, header: ReturnType<typeof headerRef>, previousId: string) {
+      await tx.update(toolConnections).set({
+        credentialRefs: [header], credentialSecretRefs: [secretRef(header.secretId)], updatedAt: new Date(),
+      }).where(eq(toolConnections.id, connectionId));
+      await tx.update(connectionGrants).set({ credentialSecretRefs: [secretRef(header.secretId)], updatedAt: new Date() })
+        .where(and(eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization"),
+          eq(connectionGrants.isDefault, true), eq(connectionGrants.status, "active")));
+      await tx.update(companySecretBindings).set({ secretId: header.secretId })
+        .where(and(eq(companySecretBindings.targetId, connectionId), eq(companySecretBindings.secretId, previousId)));
+    }
+
+    const checks = (["health-check", "catalog/refresh"] as const)
+      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [route, policy] as const));
+
+    const shapes = {
+      "prefix": { header: (id: string) => headerRef(id, HEADER_PATH, "Authorization", "Token "), sent: { authorization: "Token new", "x-api-key": null } },
+      "header name": { header: (id: string) => headerRef(id, HEADER_PATH, "X-Api-Key", null), sent: { authorization: null, "x-api-key": "new" } },
+    } as const;
+
+    it.each((["prefix", "header name"] as const).flatMap((shape) => checks.map((row) => [shape, ...row] as const)))("29 (%s and secret, %s, %s): every request the check makes carries the edited header with the edited key, and it answers 200", async (shape, route, policy) => {
+      const company = await createCompany(db);
+      const oldKey = synthetic(), newKey = synthetic();
+      const label = (value: unknown) => typeof value === "string" ? value.replaceAll(oldKey, "old").replaceAll(newKey, "new") : null;
+      const used = (headers: Record<string, unknown>) => ({ authorization: label(headers.authorization), "x-api-key": label(headers["x-api-key"]) });
+      const configured: unknown[] = [{ authorization: "Bearer old", "x-api-key": null }, shapes[shape].sent];
+      const remote = await startRecordingMcpServer((headers) => configured.some((entry) => isDeepStrictEqual(entry, used(headers))));
+      try {
+        const first = await createSecretThroughRoute(db, company.id, oldKey);
+        const second = await createSecretThroughRoute(db, company.id, newKey);
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialPolicy: policy, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
+        });
+        const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        expect((await run()).status).toBe(200);
+        const before = remote.requestCount();
+        const checked = await overtakenBy(run, (tx) => storeHeader(tx, connection.id, shapes[shape].header(second.id), first.id));
+        const requests = remote.requestsSince(before).map((entry) => used(entry.headers));
+        expect({
+          check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
+          healthStatus: (await connectionRow(db, connection.id)).healthStatus,
+          requests: requests.filter((entry, index) => requests.findIndex((other) => isDeepStrictEqual(other, entry)) === index),
+        }).toEqual({ check: 200, code: null, healthStatus: "ok", requests: [shapes[shape].sent] });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(checks)("30 (server URL and secret, %s, %s): the old server receives nothing, the new one the edited key, and the check answers 200", async (route, policy) => {
+      const company = await createCompany(db);
+      const oldKey = synthetic(), newKey = synthetic();
+      const oldServer = await startRecordingMcpServer(), newServer = await startRecordingMcpServer();
+      const keys = (entries: RecordedRequest[]) => [...new Set(entries.map((entry) => String(entry.headers.authorization ?? null)
+        .replaceAll(oldKey, "old").replaceAll(newKey, "new")))];
+      try {
+        const first = await createSecretThroughRoute(db, company.id, oldKey);
+        const second = await createSecretThroughRoute(db, company.id, newKey);
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: oldServer.url }, credentialPolicy: policy, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
+        });
+        const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        expect((await run()).status).toBe(200);
+        const before = oldServer.requestCount();
+        const checked = await overtakenBy(run, async (tx) => {
+          await tx.update(toolConnections).set({ config: { url: newServer.url }, transportConfig: { url: newServer.url } })
+            .where(eq(toolConnections.id, connection.id));
+          await storeHeader(tx, connection.id, headerRef(second.id), first.id);
+        });
+        expect({
+          check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
+          healthStatus: (await connectionRow(db, connection.id)).healthStatus,
+          oldServer: keys(oldServer.requestsSince(before)), newServer: keys(newServer.requestsSince(0)),
+        }).toEqual({ check: 200, code: null, healthStatus: "ok", oldServer: [], newServer: ["Bearer new"] });
+      } finally {
+        await oldServer.close();
+        await newServer.close();
+      }
+    });
+  });
+
+  // A check whose sign-in token the server refuses refreshes it and lists
+  // again. The refresh is a request of its own, long enough for an edit to
+  // commit during it: the refreshed token must then go to the server the
+  // connection names now, never to the one it named when the check began. The
+  // sign-in service itself stores the edit while it answers the refresh.
+  describe("31: an edit that commits while a check refreshes a refused sign-in token", () => {
+    it.each((["health-check", "catalog/refresh"] as const)
+      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [route, policy] as const)))("(server URL, %s, %s) the old server never receives the refreshed token, and the check answers from the new server", async (route, policy) => {
+      const company = await createCompany(db);
+      await db.insert(companyMemberships).values({
+        companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
+      });
+      const newServer = await startRecordingMcpServer();
+      let connectionId = "";
+      const oldServer = await startOAuthMcpServer({
+        onRefresh: async () => {
+          await db.execute(sql`update tool_connections set config = jsonb_set(config, '{url}', to_jsonb(${newServer.url}::text)),
+            transport_config = jsonb_set(transport_config, '{url}', to_jsonb(${newServer.url}::text)), updated_at = now() where id = ${connectionId}`);
+        },
+      });
+      try {
+        const app = toolAccessApp(db);
+        const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`)
+          .send({ link: `${oldServer.origin}/mcp`, name: `Signed in ${randomUUID()}`, grantKind: "organization" });
+        expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+        connectionId = connected.body.connectionId as string;
+        const state = new URL(connected.body.auth.startUrl).searchParams.get("state");
+        const completed = await request(app).get("/api/tools/oauth/callback").query({ state, code: "synthetic-code", iss: oldServer.origin });
+        expect(completed.status, JSON.stringify(completed.body?.error ?? null)).toBe(200);
+        const finished = await request(app).post(`/api/companies/${company.id}/tools/apps/${connectionId}/finish`)
+          .send({ enabledCatalogEntryIds: completed.body.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" });
+        expect(finished.status, JSON.stringify(finished.body?.error ?? null)).toBe(200);
+        if (policy !== "shared") expect((await patchConnection(db, connectionId, { credentialPolicy: policy })).status).toBe(200);
+
+        oldServer.refuseIssuedTokens();
+        const checked = await request(app).post(`/api/tool-connections/${connectionId}/${route}`).send({});
+        const received = newServer.requestsSince(0);
+        expect({
+          check: checked.status, code: checked.body?.details?.code ?? checked.body?.code ?? null,
+          refreshes: oldServer.refreshes(), oldServerReceivedRefreshedToken: oldServer.receivedRefreshedToken(),
+          newServerReceivedOnlyRefreshedToken: received.length > 0 && received.every((entry) => entry.headers.authorization === `Bearer ${oldServer.refreshedToken}`),
+        }).toEqual({ check: 200, code: null, refreshes: 1, oldServerReceivedRefreshedToken: false, newServerReceivedOnlyRefreshedToken: true });
+      } finally {
+        await oldServer.close();
+        await newServer.close();
+      }
+    });
+  });
+
+  // A check records what it learned on the connection when its request is
+  // over. An edit that commits while the server is still answering has stored
+  // another URL and another key by then: recording must leave both in place.
+  // Putting the earlier URL back beside the new key would make the next
+  // request carry that key to the server the edit replaced.
+  describe("32: an edit that commits while the server answers a check", () => {
+    it.each((["accepts the request", "asks for a sign-in"] as const).flatMap((answer) => (["health-check", "catalog/refresh"] as const)
+      .flatMap((route) => (["shared", "per_user_with_fallback"] as const).map((policy) => [answer, route, policy] as const))))("(the server %s, %s, %s) the edit keeps its URL and key, and the next check uses both", async (answer, route, policy) => {
+      const company = await createCompany(db);
+      const oldKey = synthetic(), newKey = synthetic();
+      const label = (value: unknown) => String(value ?? null).replaceAll(oldKey, "old").replaceAll(newKey, "new");
+      let edit: (() => Promise<{ status: number }>) | null = null;
+      let edited: number | null = null;
+      const editOnce = async () => {
+        const run = edit;
+        edit = null;
+        if (run) edited = (await run()).status;
+        return true;
+      };
+      const newServer = await startRecordingMcpServer();
+      const accepting = answer === "accepts the request" ? await startRecordingMcpServer(editOnce) : null;
+      const refusing = accepting ? null : await startOAuthMcpServer({ onMcp: editOnce });
+      const oldUrl = accepting?.url ?? `${refusing!.origin}/mcp`;
+      const oldServerKeys = () => [...new Set((accepting ? accepting.requestsSince(0).map((entry) => entry.headers.authorization) : refusing!.authorizations()).map(label))];
+      try {
+        const first = await createSecretThroughRoute(db, company.id, oldKey);
+        const second = await createSecretThroughRoute(db, company.id, newKey);
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: oldUrl }, credentialPolicy: policy, credentialRefs: [headerRef(first.id)], credentialSecretRefs: [secretRef(first.id)],
+        });
+        const run = () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({});
+        // The protocol is on record before the check under test, as on any connection in use.
+        if (accepting) expect((await run()).status).toBe(200);
+        edit = () => patchConnection(db, connection.id, {
+          config: { url: newServer.url }, credentialRefs: [headerRef(second.id)], credentialSecretRefs: [secretRef(second.id)],
+        });
+        await run();
+        const stored = await connectionRow(db, connection.id);
+        const next = await run();
+        expect({
+          edited, config: stored.config.url, transportConfig: stored.transportConfig.url,
+          secretIds: stored.credentialSecretRefs.map((ref) => ref.secretId), next: next.status,
+          oldServer: oldServerKeys(), newServer: [...new Set(newServer.requestsSince(0).map((entry) => label(entry.headers.authorization)))],
+        }).toEqual({
+          edited: 200, config: newServer.url, transportConfig: newServer.url, secretIds: [second.id], next: 200,
+          oldServer: ["Bearer old"], newServer: ["Bearer new"],
+        });
+      } finally {
+        await (accepting ?? refusing!).close();
+        await newServer.close();
       }
     });
   });
