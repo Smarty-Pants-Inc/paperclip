@@ -136,8 +136,30 @@ test("an open sidebar follows the operator's mark of principal agents, set, empt
     }
     await shot("3-empty");
 
-    // Clearing the mark lists every other person's main agent again.
+    // Clearing the mark lists every other person's main agent again, even while an older list read is still out on
+    // Bea's desktop. A repeat of the empty mark makes her page read the list; the server answers that read (no other
+    // person) before the clear, and the answer reaches the page only after the page has handled the clear's live event.
+    // That event also rereads Bea's own main agent in the same step, so that reread shows the event was handled.
+    const listPath = `/api/companies/${company.id}/primary-agents`;
+    const mePath = `/api/companies/${company.id}/primary-agent/me`;
+    let releaseHeld!: () => void;
+    const held = new Promise<void>((resolve) => { releaseHeld = resolve; });
+    let heldRead!: () => void;
+    const listReadOut = new Promise<void>((resolve) => { heldRead = resolve; });
+    await desktop.route((url) => url.pathname === listPath, async (route) => {
+      const answer = await route.fetch();
+      heldRead();
+      await held;
+      await route.fulfill({ response: answer });
+    }, { times: 1 });
+    const meAfterRepeat = desktop.waitForResponse((response) => new URL(response.url()).pathname === mePath);
+    expect((await mark([])).status).toBe(200);
+    await listReadOut;
+    await meAfterRepeat;
+    const meAfterClear = desktop.waitForRequest((request) => new URL(request.url()).pathname === mePath);
     expect((await mark(null)).status).toBe(200);
+    await meAfterClear;
+    releaseHeld();
     for (const [, page] of views) {
       await expect(listedRow(page, "Ann's main agent", ann.name)).toBeVisible({ timeout: 30_000 });
       await expect(listedRow(page, "Cal's helper", cal.name)).toBeVisible({ timeout: 30_000 });
