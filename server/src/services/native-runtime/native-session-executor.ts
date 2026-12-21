@@ -427,7 +427,7 @@ import {
   NATIVE_PROVIDER_PROCESS_CRASHED, NATIVE_PROVIDER_SIDE_EFFECT_PENDING, NATIVE_PROVIDER_STATE_INCOMPATIBLE,
   matchesNativeSessionProviderLevelVariant, nativeRuntimeContextsMatch, nativeRuntimeContractForProvider, piSkillVersionsOnlyChanged, piConnectionNoticeMoved,
   piInstructionsOnlyChanged, piSkillVersionsAndInstructionsChanged,
-  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piRuntimePromptRefreshMatches,
+  nativeSessionProvidersMatchAcrossPiSelections, nativeToolContractFingerprintForTarget, piLiveAppComparison, piRuntimePromptRefreshMatches,
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
@@ -10114,6 +10114,7 @@ type NativeSessionContinuationMatchOptions = {
   codeModeEnabled: boolean;
   recordedPreviousToolContractFingerprint?: string;
   recordedCurrentToolContractFingerprint?: string;
+  piLegacyMcpDigest?: string;
   /** The checkpoint selection's verified notice or change in available connections. */
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's own authorizations for replay at the next launch. */
@@ -10129,6 +10130,8 @@ function matchesNativeSessionContinuation(
 ): boolean {
   if (nativeSessionScopeKey(previous) !== nativeSessionScopeKey(current)) return false;
   const { executionTargetKind, toolRefreshOnResume, allowPiConnectionNotice } = options;
+  // Fork: the selection's proof permits cold continuation, not process reuse.
+  previous = piLiveAppComparison(previous, current, options);
   if (usesLiveApps(previous) !== usesLiveApps(current)) return false;
   // Same-run recovery can validate its recorded usage. A new turn needs fresh declarations.
   if (previous.binding.runId !== current.binding.runId && usesLiveApps(current) && !toolRefreshOnResume) return false;
@@ -14232,6 +14235,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  piLegacyMcpDigest?: string;
   db: Db;
   execution: NativeExecutionInput;
   /** Private server preparation proof; never persisted or accepted from a tool. */
@@ -15406,6 +15410,7 @@ async function executePaperclipNativeSessionAttempt(
             allowPiConnectionNotice: input.allowPiConnectionNotice,
             allowPiInstructionChange: input.allowPiInstructionChange,
             allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+            piLegacyMcpDigest: input.piLegacyMcpDigest,
           },
         ),
         loadCheckpoint: (previous, previousProfile) => loadWarmNativeCheckpoint(
@@ -23202,6 +23207,7 @@ export async function createRunnerdBackend(input: {
   allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
+  piLegacyMcpDigest?: string;
   db: Db;
   providerPackAdmissionSource?: NativeProviderPackAdmissionSource;
   controllerPersistence?: { bootId: string; runnerArtifact?: { version: string; digest: string };
@@ -23960,6 +23966,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  piLegacyMcpDigest: input.piLegacyMcpDigest,
                 })
               : matchesNativeSessionContinuation(previous, input.execution, {
                   executionTargetKind: target.kind,
@@ -23968,6 +23975,7 @@ async function createRunnerdBackendWithinSessionClaim(
                   allowPiConnectionNotice: input.allowPiConnectionNotice,
                   allowPiInstructionChange: input.allowPiInstructionChange,
                   allowPiSkillVersionChange: input.allowPiSkillVersionChange,
+                  ...(input.piLegacyMcpDigest ? { piLegacyMcpDigest: input.piLegacyMcpDigest, toolRefreshOnResume: input.toolRefreshOnResume } : {}),
                 });
         },
       })

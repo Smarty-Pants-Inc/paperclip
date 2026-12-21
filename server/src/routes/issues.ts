@@ -428,7 +428,7 @@ import {
   isCloudTrialWorkGateExecutableStatus,
   isCloudTrialWorkGateExemptOriginKind,
 } from "../services/cloud-trial-inference.js";
-import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
+import { policyRefusalBlocksAgentComment, shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { agentTaskWorkspaceHoldRefusesStart } from "../services/remote-workspace-writer-hold.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import {
@@ -17123,11 +17123,13 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
-      const claudeCodeBlocksCommentWake = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
-        Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides));
+      // Fork: an agent's note cannot reopen a task awaiting a person's policy decision.
+      const commentWakeBlocked = isBlocked && !!commentBody && requestedAssigneeAgentId === existing.assigneeAgentId &&
+        (Boolean(await readTaskClaudeCodeRetryBlock(db, existing, updateFields.assigneeAdapterOverrides)) ||
+          (actor.actorType === "agent" && await policyRefusalBlocksAgentComment(db, existing)));
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
-        !claudeCodeBlocksCommentWake &&
+        !commentWakeBlocked &&
         !(isBlocked && !!commentBody && (await getExecutionBlocker(db, existing.companyId, existing.id))?.workspaceRepairRequired) &&
         (explicitMoveToTodoRequested ||
           (!!commentBody &&
@@ -19274,7 +19276,7 @@ export function issueRoutes(
             assigneeId &&
             !assigneeChanged &&
             !goalCommentSteered &&
-            !claudeCodeBlocksCommentWake &&
+            !commentWakeBlocked &&
             shouldWakeAssigneeForComment &&
             !(await assigneeWakeHeldByWorkspace(assigneeId))
           ) {
@@ -22905,16 +22907,18 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
         });
-      const [claudeCodeRetryBlock, executionBlocker] = isBlocked
+      // Fork: keep the comment, but not its request to restart a refused task.
+      const [claudeCodeRetryBlock, executionBlocker, policyRefused] = isBlocked
         ? await Promise.all([
             readTaskClaudeCodeRetryBlock(db, issue),
             getExecutionBlocker(db, issue.companyId, issue.id),
+            actor.actorType === "agent" && policyRefusalBlocksAgentComment(db, issue),
           ])
-        : [null, null];
-      const claudeCodeBlocksCommentWake = Boolean(claudeCodeRetryBlock);
+        : [null, null, false];
+      const commentWakeBlocked = Boolean(claudeCodeRetryBlock) || policyRefused;
       const effectiveMoveToTodoRequested =
         !assigneeSelfCommentOnTerminal &&
-        !claudeCodeBlocksCommentWake &&
+        !commentWakeBlocked &&
         !executionBlocker?.workspaceRepairRequired &&
         (explicitMoveToTodoRequested ||
           shouldImplicitlyMoveCommentedIssueToTodo({
@@ -23489,7 +23493,7 @@ export function issueRoutes(
       let lostReviewPathRef: string | null = null;
       const inHandAssigneeIdForWake = currentIssue.assigneeAgentId;
       const prefetchedWakeHeldByWorkspacePromise =
-        inHandAssigneeIdForWake && !claudeCodeBlocksCommentWake
+        inHandAssigneeIdForWake && !commentWakeBlocked
           ? agentWakeHeldByWorkspace(db, {
               actorType: actor.actorType,
               companyId: currentIssue.companyId,
@@ -23672,7 +23676,7 @@ export function issueRoutes(
             );
             return null;
           }),
-          inHandAssigneeId && !goalCommentSteered && !claudeCodeBlocksCommentWake
+          inHandAssigneeId && !goalCommentSteered && !commentWakeBlocked
             ? inHandAssigneeId === inHandAssigneeIdForWake
               ? prefetchedWakeHeldByWorkspacePromise
               : agentWakeHeldByWorkspace(db, {
@@ -23705,7 +23709,7 @@ export function issueRoutes(
         const wakeHeldByWorkspace =
           assigneeId &&
           !goalCommentSteered &&
-          !claudeCodeBlocksCommentWake &&
+          !commentWakeBlocked &&
           shouldWakeAssigneeForComment
             ? prefetchedWakeHeldByWorkspace !== undefined && assigneeId === inHandAssigneeId
               ? prefetchedWakeHeldByWorkspace
@@ -23722,7 +23726,7 @@ export function issueRoutes(
         if (
           assigneeId &&
           !goalCommentSteered &&
-          !claudeCodeBlocksCommentWake &&
+          !commentWakeBlocked &&
           shouldWakeAssigneeForComment &&
           !wakeHeldByWorkspace
         ) {

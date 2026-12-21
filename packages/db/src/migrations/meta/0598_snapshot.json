@@ -1,5 +1,5 @@
 {
-  "id": "7671aaad-ada5-4fa2-9a94-d2d2aaf19c85",
+  "id": "9c37617b-34e8-40b1-ba99-d5f19d46163e",
   "prevId": "b6e49dd2-b18d-41b2-8a4c-187fddc205e8",
   "version": "7",
   "dialect": "postgresql",
@@ -19719,6 +19719,13 @@
           "type": "text",
           "primaryKey": false,
           "notNull": false
+        },
+        "service_account_user_ids": {
+          "name": "service_account_user_ids",
+          "type": "text[]",
+          "primaryKey": false,
+          "notNull": true,
+          "default": "'{}'::text[]"
         },
         "require_board_approval_for_new_agents": {
           "name": "require_board_approval_for_new_agents",
@@ -44408,22 +44415,6 @@
           "method": "btree",
           "where": "CASE WHEN jsonb_typeof(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') = 'array' THEN jsonb_array_length(\"heartbeat_runs\".\"context_snapshot\" -> 'paperclipSecretRedactions') > 0 ELSE false END",
           "concurrently": true
-        },
-        "heartbeat_runs_held_interrupted_preparation_idx": {
-          "name": "heartbeat_runs_held_interrupted_preparation_idx",
-          "columns": [
-            {
-              "expression": "id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "where": "\"heartbeat_runs\".\"status\" in ('interrupted', 'failed') AND \"heartbeat_runs\".\"runtime_mode\" = 'legacy' AND \"heartbeat_runs\".\"runtime_mode_resolved_at\" IS NULL AND \"heartbeat_runs\".\"execution_stage\" = 'preparing'",
-          "concurrently": true,
-          "method": "btree",
-          "with": {}
         }
       },
       "foreignKeys": {
@@ -84290,6 +84281,7 @@
   },
   "enums": {},
   "schemas": {},
+  "views": {},
   "sequences": {
     "public.chat_telegram_draft_ids": {
       "name": "chat_telegram_draft_ids",
@@ -84304,7 +84296,6 @@
   },
   "roles": {},
   "policies": {},
-  "views": {},
   "_meta": {
     "columns": {},
     "schemas": {},

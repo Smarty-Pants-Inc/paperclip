@@ -185,6 +185,7 @@ export async function loadLatestInterruptionRuns(
     "personStop" jsonb,
     "queuedCommentInterruptQueueId" jsonb,
     "nativeCancellation" jsonb,
+    "finalizationReasonCode" jsonb,
     "providerFailure" jsonb,
     "providerAccountRefusal" jsonb,
     "setupCommandFailure" jsonb,
@@ -373,6 +374,7 @@ export async function loadLatestInterruptionRuns(
           'dispatched', coalesce(${rjCol("nativeCancellation")}->'dispatched' = 'true'::jsonb, false),
           'intentAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'intentAuditId'`, 160)},
           'acknowledgementAuditId', ${boundedJsonString(sql`${rjCol("nativeCancellation")}->'acknowledgementAuditId'`, 160)}),
+        'finalizationReasonCode', ${boundedJsonString(rjCol("finalizationReasonCode"), 80)},
         'providerFailure', coalesce(${rjCol("providerFailure")}, case when ${predNeedsProvider} then "pred_rj"."providerFailure" end),
         -- The typed account refusal that ended the run, beside its first failure: the account repair reads it first.
         'providerAccountRefusal', ${rjCol("providerAccountRefusal")},
