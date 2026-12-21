@@ -27,6 +27,7 @@ import { boundOriginalMessage, describeRefusedExactResume, interruptedExactResum
 import { settledResponsePublicationSql } from "../native-runtime/native-response-publication-receipt.js";
 import { materializeCommittedSteeredChatReplies } from "../native-runtime/native-run-finalizer.js";
 import { acknowledgedSteering } from "../native-runtime/native-steered-chat-replies.js";
+import { isLowTrustQuarantined } from "../source-trust.js";
 import { retryNativeChatReviewPresentation } from "../native-runtime/native-chat-review-presentation.js";
 import { persistValidFencedSchemaBlocksOnComment } from "../native-runtime/native-task-metadata.js";
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
@@ -1284,7 +1285,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             entityId: issueId,
             details: {
               commentId: comment.id,
-              bodySnippet: comment.body.slice(0, 120),
+              ...(isLowTrustQuarantined(comment.sourceTrust) ? {} : { bodySnippet: comment.body.slice(0, 120) }),
               identifier: issueRef?.identifier ?? null,
               issueTitle: issueRef?.title ?? null,
               authorizationReason: presentationAuthorizationReason,

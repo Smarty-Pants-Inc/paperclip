@@ -44,7 +44,7 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { issueService } from "./issues.js";
-import { REDACT_READER } from "./source-trust.js";
+import { isLowTrustQuarantined, REDACT_READER } from "./source-trust.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
@@ -2817,7 +2817,7 @@ export function buildHostServices(
           details: {
             identifier: issue.identifier,
             commentId: comment.id,
-            bodySnippet: comment.body.slice(0, 120),
+            ...(isLowTrustQuarantined(comment.sourceTrust) ? {} : { bodySnippet: comment.body.slice(0, 120) }),
           },
         });
 

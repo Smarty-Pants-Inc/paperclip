@@ -3848,6 +3848,9 @@ export function issueRoutes(
   subscribeIssueListInvalidation();
   const router = Router();
   const svc = issueService(db);
+  function commentActivityBodySnippetField(comment: { body: string; sourceTrust?: SourceTrustMetadata | null }) {
+    return isLowTrustQuarantined(comment.sourceTrust) ? {} : { bodySnippet: comment.body.slice(0, 120) };
+  }
   async function sourceTrustReaderForRequest(
     req: Request,
     issue: SourceTrustIssueContext,
@@ -9023,6 +9026,7 @@ export function issueRoutes(
           issue.companyId,
           issue.id,
           recentComments.comments.map((comment) => comment.id).sort(),
+          sourceTrustReader,
         ),
       })),
       activitySvc.forIssue(issue.id, 50, issue.companyId).then(rows => activitySvc.withActorNames(rows)),
@@ -12322,7 +12326,7 @@ export function issueRoutes(
           documentKey: keyParsed.data,
           threadId: comment.threadId,
           commentId: comment.id,
-          bodySnippet: comment.body.slice(0, 120),
+          ...commentActivityBodySnippetField(comment),
           ...summarizeIssueReferenceActivityDetails({
             addedReferencedIssues: referenceDiff.addedReferencedIssues.map(
               summarizeIssueRelationForActivity,
@@ -18100,7 +18104,7 @@ export function issueRoutes(
           entityId: issue.id,
           details: {
             commentId: comment.id,
-            bodySnippet: comment.body.slice(0, 120),
+            ...commentActivityBodySnippetField(comment),
             identifier: issue.identifier,
             issueTitle: issue.title,
             authorizationReason: issueMutationAuthorizationReason,
@@ -21035,7 +21039,7 @@ export function issueRoutes(
         entityId: issue.id,
         details: {
           commentId: removed.id,
-          bodySnippet: removed.body.slice(0, 120),
+          ...commentActivityBodySnippetField(removed),
           identifier: issue.identifier,
           issueTitle: issue.title,
           source: "queue_cancel",
@@ -21528,7 +21532,7 @@ export function issueRoutes(
               responsibleUserIdOverride: receipt.onBehalfOfUserId ?? userId,
               action: "issue.comment_added", entityType: "issue", entityId: issue.id,
               details: {
-                commentId: receipt.id, bodySnippet: receipt.body.slice(0, 120),
+                commentId: receipt.id, ...commentActivityBodySnippetField(receipt),
                 identifier: issue.identifier, issueTitle: issue.title,
                 authorizationReason: commentAuthorizationReason, source: "comment_receipt_recovery",
                 ...summarizeIssueReferenceActivityDetails({
@@ -22091,7 +22095,7 @@ export function issueRoutes(
         entityId: currentIssue.id,
         details: {
           commentId: comment.id,
-          bodySnippet: comment.body.slice(0, 120),
+          ...commentActivityBodySnippetField(comment),
           identifier: currentIssue.identifier,
           issueTitle: currentIssue.title,
           authorizationReason: commentAuthorizationReason,

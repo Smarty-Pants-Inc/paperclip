@@ -15,6 +15,7 @@ import { contextCompactionService } from "../services/context-compaction.js";
 import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { caseActivityReadSqlCondition } from "../services/case-activity-access.js";
+import { buildSourceTrustReader } from "../services/source-trust.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -374,7 +375,12 @@ export function activityRoutes(db: Db) {
         typeof req.query.commentIds === "string" && req.query.commentIds ? req.query.commentIds.split(",") : [],
       );
       if (!parsed.success) throw badRequest("commentIds must contain at most 100 UUIDs");
-      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data));
+      const reader = await buildSourceTrustReader({
+        db,
+        issue,
+        actor: getActorInfo(req),
+      });
+      res.json(await svc.inputFactsForIssue(issue.companyId, issue.id, parsed.data, reader));
       return;
     }
     const result = await (req.query.view === "recent" ? svc.forIssue(issue.id, 50, issue.companyId) : svc.forIssue(issue.id, undefined, issue.companyId));

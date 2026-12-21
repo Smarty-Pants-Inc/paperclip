@@ -36,6 +36,12 @@ import { activityRoutes } from "../routes/activity.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { activityService } from "../services/activity.js";
+import {
+  buildLowTrustSourceTrust,
+  LOW_TRUST_QUARANTINED_BODY,
+  REDACT_READER,
+} from "../services/source-trust.js";
 
 const externalTestDatabaseUrl = resolveExternalTestDatabaseUrl(
   "PAPERCLIP_LOW_TRUST_TEST_DATABASE_URL",
@@ -552,6 +558,109 @@ describeEmbeddedPostgres(
         JSON.stringify(activityRead.body),
         "standard agent comment-inputs activity leaked quarantined low-trust comment text",
       ).not.toContain(COMMENT_TEXT);
+    });
+
+    it("a batch of 100 comment ids issues one sourceTrust lookup", async () => {
+      const fixture = await seedFixture(db);
+      const commentIds = Array.from({ length: 100 }, () => randomUUID());
+      const bodies = commentIds.map((_, index) => `QPROBE-BATCH-${index}`);
+      await db.insert(issueComments).values(commentIds.map((id, index) => ({
+        id,
+        companyId: fixture.company.id,
+        issueId: fixture.issues.target.id,
+        body: bodies[index]!,
+        authorType: "agent" as const,
+        authorAgentId: fixture.agents.lowTrust.id,
+        sourceTrust: buildLowTrustSourceTrust({
+          issueId: fixture.issues.target.id,
+          runId: fixture.runs.lowTrust.id,
+          agentId: fixture.agents.lowTrust.id,
+        }),
+      })));
+      await db.insert(activityLog).values(commentIds.map((id, index) => ({
+        companyId: fixture.company.id,
+        actorType: "agent",
+        actorId: fixture.agents.lowTrust.id,
+        action: "issue.comment_added",
+        entityType: "issue",
+        entityId: fixture.issues.target.id,
+        details: { commentId: id, bodySnippet: bodies[index]! },
+      })));
+
+      let selectCalls = 0;
+      const countingDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "select") {
+            return (...args: unknown[]) => {
+              selectCalls += 1;
+              return (target.select as (...a: unknown[]) => unknown)(...args);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      const facts = await activityService(countingDb as Db).inputFactsForIssue(
+        fixture.company.id,
+        fixture.issues.target.id,
+        commentIds,
+        REDACT_READER,
+      );
+
+      expect(facts).toHaveLength(100);
+      expect(selectCalls, "one batch sourceTrust lookup").toBe(1);
+      for (const fact of facts) {
+        expect((fact.details as { bodySnippet?: string }).bodySnippet).toBe(
+          LOW_TRUST_QUARANTINED_BODY,
+        );
+      }
+      expect(JSON.stringify(facts)).not.toContain("QPROBE-BATCH-");
+    });
+
+    it("a positively low-trust reader of its own boundary still sees its own raw text", async () => {
+      const fixture = await seedFixture(db);
+      const { lowTrustApp, comment } = await writeLowTrustOutputs(db, fixture);
+
+      const activityRead = await request(lowTrustApp)
+        .get(`/api/issues/${fixture.issues.target.id}/activity`)
+        .query({ view: "comment-inputs", commentIds: comment.id });
+      expect(
+        activityRead.status,
+        `low-trust comment-inputs activity read failed: ${JSON.stringify(activityRead.body)}`,
+      ).toBe(200);
+      expect(JSON.stringify(activityRead.body)).toContain(COMMENT_TEXT);
+    });
+
+    it("a new activity row for a quarantined comment holds no raw snippet", async () => {
+      const fixture = await seedFixture(db);
+      const { comment } = await writeLowTrustOutputs(db, fixture);
+
+      const rows = await db
+        .select({ action: activityLog.action, details: activityLog.details })
+        .from(activityLog)
+        .where(eq(activityLog.entityId, fixture.issues.target.id));
+      const commentRow = rows.find((row) =>
+        row.action === "issue.comment_added"
+        && (row.details as { commentId?: string } | null)?.commentId === comment.id);
+      expect(commentRow).toBeDefined();
+      const details = commentRow!.details as Record<string, unknown>;
+      expect(details.bodySnippet).toBeUndefined();
+      expect(JSON.stringify(details)).not.toContain(COMMENT_TEXT);
+    });
+
+    it("standard agent chat bootstrap omits quarantined low-trust comment text", async () => {
+      const fixture = await seedFixture(db);
+      await writeLowTrustOutputs(db, fixture);
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+
+      const bootstrapRead = await request(standardApp).get(
+        `/api/issues/${fixture.issues.target.id}/chat-bootstrap`,
+      );
+      expect(
+        bootstrapRead.status,
+        `standard agent chat bootstrap failed: ${JSON.stringify(bootstrapRead.body)}`,
+      ).toBe(200);
+      expect(JSON.stringify(bootstrapRead.body)).not.toContain(COMMENT_TEXT);
     });
   },
 );

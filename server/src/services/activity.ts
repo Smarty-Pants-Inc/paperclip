@@ -35,6 +35,7 @@ import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
+import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, RAW_READER, type SourceTrustReader } from "./source-trust.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -515,12 +516,17 @@ export function activityService(db: Db) {
         .then((rows) => rows.map((r) => r.activityLog));
     },
 
-    inputFactsForIssue: async (companyId: string, issueId: string, commentIds: string[]) => {
+    inputFactsForIssue: async (
+      companyId: string,
+      issueId: string,
+      commentIds: string[],
+      reader: SourceTrustReader = RAW_READER,
+    ) => {
       if (!commentIds.length) return [];
       const commentId = sql<string>`case when ${activityLog.action} = 'issue.conversation_session_started'
         then ${activityLog.details}->>'boundaryCommentId'
         else ${activityLog.details}->>'commentId' end`;
-      return db.selectDistinctOn([commentId, activityLog.action])
+      const rows = await db.selectDistinctOn([commentId, activityLog.action])
         .from(activityLog)
         .where(and(
           eq(activityLog.companyId, companyId),
@@ -531,6 +537,62 @@ export function activityService(db: Db) {
           sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
         ))
         .orderBy(commentId, activityLog.action, asc(activityLog.createdAt), asc(activityLog.id));
+      if (!rows.length) return rows;
+
+      const referencedCommentId = (row: { action: string; details: unknown }) => {
+        const details = asRecord(row.details);
+        if (!details) return null;
+        if (row.action === "issue.conversation_session_started" && typeof details.boundaryCommentId === "string") {
+          return details.boundaryCommentId;
+        }
+        return typeof details.commentId === "string" ? details.commentId : null;
+      };
+      const referencedIds = [...new Set(rows
+        .map(referencedCommentId)
+        .filter((id): id is string => Boolean(id)))];
+      if (!referencedIds.length) return rows;
+
+      // One batch lookup for every comment the returned facts reference.
+      const commentRows = await db
+        .select({
+          id: issueComments.id,
+          body: issueComments.body,
+          sourceTrust: issueComments.sourceTrust,
+        })
+        .from(issueComments)
+        .where(and(
+          eq(issueComments.companyId, companyId),
+          eq(issueComments.issueId, issueId),
+          inArray(issueComments.id, referencedIds),
+        ));
+      const commentsById = new Map(commentRows.map((comment) => [comment.id, comment]));
+
+      return rows.map((row) => {
+        const id = referencedCommentId(row);
+        const comment = id ? commentsById.get(id) : null;
+        if (!comment || !isLowTrustQuarantined(comment.sourceTrust)) return row;
+        const details = asRecord(row.details);
+        if (!details) return row;
+        if (reader.allowsRaw) {
+          // New rows store no raw snippet; restore it for a reader that may see raw output.
+          if (
+            row.action === "issue.comment_added"
+            && (typeof details.bodySnippet !== "string" || details.bodySnippet === LOW_TRUST_QUARANTINED_BODY)
+          ) {
+            return { ...row, details: { ...details, bodySnippet: comment.body.slice(0, 120) } };
+          }
+          return row;
+        }
+        let redacted = false;
+        const nextDetails: Record<string, unknown> = { ...details };
+        for (const key of ["bodySnippet", "commentExcerpt", "bodyPreview", "excerpt"]) {
+          if (typeof nextDetails[key] === "string") {
+            nextDetails[key] = LOW_TRUST_QUARANTINED_BODY;
+            redacted = true;
+          }
+        }
+        return redacted ? { ...row, details: nextDetails } : row;
+      });
     },
 
     /** Adds actorName to each row; agents and API readers name the actor without its raw id. */

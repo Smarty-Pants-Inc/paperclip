@@ -44,6 +44,14 @@ vi.mock("../services/activity.js", () => ({
   },
 }));
 
+vi.mock("../services/source-trust.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/source-trust.js")>();
+  return {
+    ...actual,
+    buildSourceTrustReader: vi.fn(async () => actual.REDACT_READER),
+  };
+});
+
 vi.mock("../services/index.js", () => ({
   accessService: () => mockAccessService,
   issueService: () => mockIssueService,
@@ -162,7 +170,12 @@ describe("activity routes", () => {
     const app = await createApp({ type: "agent", companyId: "company-1", agentId: "agent-1" });
     const res = await requestApp(app, baseUrl => request(baseUrl).get(`/api/issues/TEST-1/activity?view=comment-inputs&commentIds=${commentId}`));
     expect(res.status).toBe(200);
-    expect(mockActivityService.inputFactsForIssue).toHaveBeenCalledWith("company-1", "issue-1", [commentId]);
+    expect(mockActivityService.inputFactsForIssue).toHaveBeenCalledWith(
+      "company-1",
+      "issue-1",
+      [commentId],
+      expect.objectContaining({ allowsRaw: false }),
+    );
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:read" }));
     const invalid = await requestApp(app, baseUrl => request(baseUrl).get("/api/issues/TEST-1/activity?view=comment-inputs&commentIds=invalid"));
     expect(invalid.status).toBe(400);
