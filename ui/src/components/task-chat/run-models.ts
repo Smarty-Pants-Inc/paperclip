@@ -1,6 +1,7 @@
 import { createContext, useMemo } from "react";
-import { skipToken, useQuery } from "@tanstack/react-query";
+import { skipToken, useQuery, type QueryClient } from "@tanstack/react-query";
 import { activityApi } from "@/api/activity";
+import { issuesApi } from "@/api/issues";
 import { collectKnownBootstrapAliases } from "@/lib/issue-alias-cache";
 import { knownRecentIssueRuns, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "@/lib/issue-chat-history-queries";
 import { queryKeys } from "@/lib/queryKeys";
@@ -11,6 +12,32 @@ import { EFFORT_LABELS, piModelName } from "./composer-run-settings";
 type Runs = ReadonlyMap<string, { agentId: string; admittedModel?: IssueRunModel }>;
 
 export const RunModelContext = createContext<ReadonlyMap<string, string>>(new Map());
+
+function recentRuns(client: QueryClient, issueId: string) {
+  return collectKnownBootstrapAliases(client, issueId, []).flatMap(ref =>
+    knownRecentIssueRuns(client.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref))),
+  );
+}
+
+/** A compact task can start at the question that switched models. Include
+ * the answer just before that question so the first switch has both anchors. */
+export function useSwitchPredecessor(
+  issueId: string | null,
+  questionId: string | undefined,
+  replyRunId: string | null | undefined,
+) {
+  return useQuery({
+    queryKey: [...queryKeys.issues.comments(issueId ?? ""), "switch-predecessor", questionId, replyRunId],
+    queryFn: issueId && questionId && replyRunId ? async ({ client, signal }) => {
+      const visit = recentRuns(client, issueId).find(run => run.runId === replyRunId);
+      if (visit?.admittedModel?.source !== "person_pick" || visit.wakeCommentId !== questionId) return null;
+      const [prior] = await issuesApi.listComments(issueId, { order: "desc", after: questionId, limit: 1 }, { signal });
+      return prior?.authorType === "agent" && !prior.deletedAt && prior.origin !== "fast_response"
+        && prior.authorAgentId === visit.agentId && prior.createdByRunId && prior.createdByRunId !== replyRunId
+        ? prior : null;
+    } : skipToken,
+  });
+}
 
 /** A compact task hides earlier work, not its saved replies. Join only the
  * model records for those replies; never add their work to the timeline. */
@@ -30,11 +57,8 @@ export function useReplyModelRuns(issueId: string | null, items: TaskChatItem[],
       // The recent window already includes the predecessor on a cold open.
       const pending = new Set(ids);
       const rows = [];
-      for (const ref of collectKnownBootstrapAliases(client, issueId, [])) {
-        const window = client.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref));
-        for (const run of knownRecentIssueRuns(window)) {
-          if (run.admittedModel && pending.delete(run.runId)) rows.push(run);
-        }
+      for (const run of recentRuns(client, issueId)) {
+        if (run.admittedModel && pending.delete(run.runId)) rows.push(run);
       }
       if (pending.size) rows.push(...await activityApi.runsByIdsForIssue(issueId, [...pending]));
       return rows.map(({ runId, agentId, admittedModel }) => ({ runId, agentId, admittedModel }));

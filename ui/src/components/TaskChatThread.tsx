@@ -98,7 +98,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
-import { RunModelContext, runModelFooters, useReplyModelRuns, withModelSwitches } from "@/components/task-chat/run-models";
+import { RunModelContext, runModelFooters, useReplyModelRuns, useSwitchPredecessor, withModelSwitches } from "@/components/task-chat/run-models";
 import { commentsToTaskChatItems, replyCopyText } from "@/components/task-chat/task-chat-adapter";
 import {
   taskChatStatusRelevance,
@@ -1166,10 +1166,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     Boolean(comment && comment.issueId === issueId));
   const joinedQuestionKey = joinedQuestions.map(comment => `${comment.id}:${comment.updatedAt}`).join(",");
   // Query observers produce a fresh array; only changed server rows invalidate projection.
-  const comments = useSharedRows(useMemo<TaskChatThreadProps["comments"]>(() => [...suppliedComments, ...joinedQuestions]
+  const windowComments = useMemo<TaskChatThreadProps["comments"]>(() => [...suppliedComments, ...joinedQuestions]
     .sort((a, b) => toMs(a.createdAt) - toMs(b.createdAt) || a.id.localeCompare(b.id)),
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  [suppliedComments, joinedQuestionKey]), comment => comment.id);
+  [suppliedComments, joinedQuestionKey]);
+  const [question, reply] = windowComments;
+  const predecessor = useSwitchPredecessor(
+    props.compactHistory && !conversationMode && props.historyControl && linkedRuns?.length ? issueId : null,
+    question?.authorType === "user" ? question.id : undefined,
+    reply?.authorType === "agent" ? replyRunId(reply) : undefined,
+  );
+  const comments = useSharedRows(useMemo<TaskChatThreadProps["comments"]>(
+    () => predecessor.data ? [predecessor.data, ...windowComments] : windowComments,
+    [predecessor.data, windowComments],
+  ), comment => comment.id);
   const commentsById = useSameEntries(useMemo(() => new Map(comments.map(comment => [comment.id, comment])), [comments]));
   const {
     data: planDocument,
@@ -4994,7 +5004,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
   const modelRuns = useReplyModelRuns(props.compactHistory && !conversationMode ? issueId : null, threadBody, linkedRunMetaById);
-  const footerModels = useMemo(() => runModelFooters(modelRuns), [modelRuns]);
+  const footerModels = useSameEntries(useMemo(() => runModelFooters(modelRuns), [modelRuns]));
+  const linkedRunIds = useSameEntries(useMemo(() => new Set(linkedRunMetaById.keys()), [linkedRunMetaById]));
   const threadItems = useMemo(() => withModelSwitches(threadBody, modelRuns), [threadBody, modelRuns]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
@@ -6067,11 +6078,11 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         />
       );
       // Saved bubbles without a linked turn have no TaskChatAnswerFooter.
-      return item.sourceRunId && !linkedRunMetaById.has(item.sourceRunId)
+      return item.sourceRunId && !linkedRunIds.has(item.sourceRunId)
         ? <><ReplyModelLabel runId={item.sourceRunId} />{actions}</> : actions;
     },
     [
-      linkedRunMetaById, stopMarkerCommentIds, failureNoticeIds, retryRefusedRunIds, props.taskRetryControl, props.onRetryPlacementChange, commentsById,
+      linkedRunIds, stopMarkerCommentIds, failureNoticeIds, retryRefusedRunIds, props.taskRetryControl, props.onRetryPlacementChange, commentsById,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,
@@ -6517,6 +6528,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     planError && "plan",
     transcriptHistoryErrors.size > 0 && `run activity for ${transcriptHistoryErrors.size} ${transcriptHistoryErrors.size === 1 ? "turn" : "turns"}`,
     questionReads.some(read => read.isError) && "referenced questions",
+    predecessor.isError && "previous reply",
   ].filter(Boolean);
   const historyError = failedHistorySources.length > 0;
   const scrollCommentId = scrollTarget?.startsWith("comment-") ? scrollTarget.slice("comment-".length) : null;
@@ -6693,6 +6705,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     retryLogs?.();
     retryNativeEvents?.();
     for (const read of questionReads) if (read.isError) void read.refetch();
+    if (predecessor.isError) void predecessor.refetch();
     void retryPlan();
   };
 
