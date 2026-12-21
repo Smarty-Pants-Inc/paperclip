@@ -8,7 +8,7 @@ import {
   EXECUTION_RECONCILIATION_CAUSES, isUuidLike, readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema, type ExecutionReconciliation,
 } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { resolveTaskOwnerUserId } from "./heartbeat/task-owner.js";
+import { resolveTaskOwnerUserId, savedInputRevision } from "./heartbeat/task-owner.js";
 import { logActivity } from "./activity-log.js";
 import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds } from "./queued-comment-delivery.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -295,14 +295,15 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
   const payload = object(head.payload);
-  const ownerUserId = input.restart ? await resolveTaskOwnerUserId(tx, input.companyId, input.issueId) : null;
+  const revision = input.restart ? await savedInputRevision(tx, input.companyId, input.issueId, queuedCommentIdsFromWakePayload(payload)) : null;
+  const ownerUserId = revision ? await resolveTaskOwnerUserId(tx, input.companyId, input.issueId) : null;
   const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
     previousRunId: input.sourceRunId,
     ...(ownerUserId ? { responsibleUserId: ownerUserId } : {}),
     [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId, wakeId: head.id } };
   await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
-  return head.id;
+  return { savedWakeId: head.id, savedInputRevision: revision };
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
@@ -1035,11 +1036,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
   // Fork: bind the recovery identity to this exact receipt, not later comments on the task.
   const restart = run.runtimeMode === "native" && RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode);
-  const savedWakeId = delivery === "saved_input" ? await markSavedInputContinuation(tx, {
+  const savedBinding = delivery === "saved_input" ? await markSavedInputContinuation(tx, {
     companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id, sessionKept, restart,
   }) : null;
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    ...(restart && savedWakeId ? { savedWakeId } : {}),
+    ...(restart && savedBinding?.savedInputRevision ? savedBinding : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(sessionKeepRefusal ? { sessionKeepRefusal } : {}),
