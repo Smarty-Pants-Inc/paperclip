@@ -4,45 +4,87 @@ import { eq } from "drizzle-orm";
 import express from "express";
 import request from "supertest";
 import { expect } from "vitest";
-import { agentApiKeys, agents, agentWakeupRequests, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentApiKeys, agents, agentWakeupRequests, heartbeatRuns, issueComments, issueQuestionResponseDeliveries, issues } from "@paperclipai/db";
 import { actorMiddleware } from "../middleware/auth.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { issueRoutes } from "../routes/issues.js";
 import { boardAuthService } from "../services/board-auth.js";
 import { issueService } from "../services/issues.js";
+import { issueThreadInteractionService } from "../services/issue-thread-interactions.js";
 import { closeProcessRunAdmission, resetProcessRunAdmissionForTests } from "../services/heartbeat/run-admission.js";
 import { describeEmbeddedPostgres, realProcessIt, waitForCondition } from "./helpers/native-restart.js";
 import { piCrashFixture } from "./helpers/pi-crash-continuation.fork.js";
 
 describeEmbeddedPostgres("comments on a task held after a Pi policy refusal", () => {
   const task = piCrashFixture();
+
+  async function heldTask(who: string) {
+    const t = await task("policy");
+    const { db, issueId, agentId, companyId, owner } = t;
+    const issue = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
+    const held = await issue();
+    expect(held).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    const person = who.startsWith("person"), patch = who.startsWith("PATCH");
+    const sender = who.includes("peer") ? randomUUID() : agentId;
+    const actorRun = randomUUID(), otherIssue = randomUUID();
+    const key = person ? (await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: owner, name: "Person" })).token : randomUUID();
+    if (!person) {
+      if (sender !== agentId) await db.insert(agents).values({ id: sender, companyId, name: "Peer", role: "engineer", adapterType: "process", status: "idle" });
+      await db.insert(agentApiKeys).values({ agentId: sender, companyId, responsibleUserId: owner,
+        keyHash: createHash("sha256").update(key).digest("hex"), name: "Sender" });
+      await db.insert(issues).values({ id: otherIssue, companyId, title: "Report", status: "in_progress", assigneeAgentId: sender, responsibleUserId: owner });
+      await db.insert(heartbeatRuns).values({ id: actorRun, companyId, agentId: sender, issueId: otherIssue, invocationSource: "assignment",
+        status: "running", startedAt: new Date(), responsibleUserId: owner, contextSnapshot: { issueId: otherIssue } });
+    }
+    const app = express();
+    app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
+    app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    const url = `/api/issues/${issueId}`;
+    const notes = () => db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
+    const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
+      .filter(w => w.payload?.issueId === issueId && w.reason !== "manual");
+    return { t, issue, held, person, patch, sender, actorRun, key, app, url, notes, wakes };
+  }
+
+  realProcessIt.each(["request_confirmation", "ask_user_questions"] as const)(
+    "delivers an agent's resolution of %s while ordinary agent comments are held", async kind => {
+      const { t, issue, held, sender, actorRun, key, app, url, wakes } = await heldTask("peer");
+      const { db, companyId, issueId, agentId } = t;
+      const question = kind === "ask_user_questions";
+      const card = await issueThreadInteractionService(db).create({ id: issueId, companyId }, question ? {
+        kind, continuationPolicy: "wake_assignee", payload: { version: 1, questions: [{ id: "scope", prompt: "Which report?",
+          selectionMode: "single", required: true, options: [{ id: "current", label: "Current" }, { id: "all", label: "All" }] }] },
+      } : { kind, continuationPolicy: "wake_assignee_on_accept", payload: { version: 1, prompt: "Use the current report?" } }, { agentId });
+      expect(card.effectiveResolverPolicy).toBe("anyone");
+      const status = question ? "answered" : "accepted";
+      closeProcessRunAdmission();
+      try {
+        const result = await request(app).post(`${url}/interactions/${card.id}/${question ? "respond" : "accept"}`)
+          .set("Authorization", `Bearer ${key}`).set("X-Paperclip-Run-Id", actorRun)
+          .send(question ? { answers: [{ questionId: "scope", optionIds: ["current"] }] } : {}).expect(200);
+        expect(result.body.status).toBe(status);
+        await t.heartbeat.drainActiveRunExecutions();
+        expect(await issue()).toMatchObject({ status: "blocked", lastStatusDecisionId: held.lastStatusDecisionId, statusVersion: held.statusVersion });
+        const receipts = await wakes();
+        expect.soft(receipts).toMatchObject([{ reason: "issue_commented", requestedByActorType: "agent", requestedByActorId: sender,
+          payload: { mutation: "interaction", interactionId: card.id, interactionStatus: status }, runId: expect.any(String) }]);
+        if (question) {
+          const [delivery] = await db.select().from(issueQuestionResponseDeliveries).where(eq(issueQuestionResponseDeliveries.interactionId, card.id));
+          expect.soft(delivery?.lastErrorCode).not.toBe("question_response_wake_skipped");
+          expect.soft(delivery).toMatchObject({ status: "fallback_queued", targetRunId: receipts[0]?.runId });
+        }
+      } finally { resetProcessRunAdmissionForTests(); }
+      const runs = await t.drain();
+      expect(runs).toHaveLength(3);
+      expect(runs[2]).toMatchObject({ status: "succeeded", wakeupRequestId: (await wakes())[0]?.id, contextSnapshot: { interactionId: card.id } });
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+    }, 60_000);
+
   realProcessIt.each(["assignee", "peer", "assignee resume", "peer resume", "PATCH resume", "PATCH peer", "PATCH peer resume", "person", "person resume"])(
     "keeps the note and lets only the person resume: %s", async who => {
-      const t = await task("policy");
-      const { db, issueId, agentId, companyId, owner, heartbeat } = t;
-      const issue = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
-      const held = await issue();
-      expect(held).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
-      const person = who.startsWith("person"), patch = who.startsWith("PATCH");
-      const sender = who.includes("peer") ? randomUUID() : agentId;
-      const actorRun = randomUUID(), otherIssue = randomUUID();
-      const key = person ? (await boardAuthService(db).createNamedBoardApiKey({ companyId, userId: owner, name: "Person" })).token : randomUUID();
-      if (!person) {
-        if (sender !== agentId) await db.insert(agents).values({ id: sender, companyId, name: "Peer", role: "engineer", adapterType: "process", status: "idle" });
-        await db.insert(agentApiKeys).values({ agentId: sender, companyId, responsibleUserId: owner,
-          keyHash: createHash("sha256").update(key).digest("hex"), name: "Sender" });
-        await db.insert(issues).values({ id: otherIssue, companyId, title: "Report", status: "in_progress", assigneeAgentId: sender, responsibleUserId: owner });
-        await db.insert(heartbeatRuns).values({ id: actorRun, companyId, agentId: sender, issueId: otherIssue, invocationSource: "assignment",
-          status: "running", startedAt: new Date(), responsibleUserId: owner, contextSnapshot: { issueId: otherIssue } });
-      }
-      const app = express();
-      app.use(express.json(), actorMiddleware(db, { deploymentMode: "authenticated" }));
-      app.use("/api", issueRoutes(db, {} as Parameters<typeof issueRoutes>[1]));
-      app.use(errorHandler);
-      const url = `/api/issues/${issueId}`;
-      const notes = () => db.select().from(issueComments).where(eq(issueComments.issueId, issueId));
-      const wakes = async () => (await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)))
-        .filter(w => w.payload?.issueId === issueId && w.reason !== "manual");
+      const { t, issue, held, person, patch, sender, actorRun, key, app, url, notes, wakes } = await heldTask(who);
+      const { db, owner, heartbeat } = t;
       // Observe durable admission first. The native fixture dispatches the queued run below.
       closeProcessRunAdmission();
       try {
