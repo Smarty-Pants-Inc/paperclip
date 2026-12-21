@@ -496,7 +496,8 @@ export function isHumanGate(hold: Pick<typeof issueRecoveryActions.$inferSelect,
 }
 
 const isRestoreHold = (hold: typeof issueRecoveryActions.$inferSelect) =>
-  hold.evidence.workspaceRestoreFailure !== undefined || hold.evidence.workspaceRestoreRecovery !== undefined;
+  hold.evidence.workspaceRestoreFailure !== undefined || hold.evidence.workspaceRestoreRecovery !== undefined
+  || hold.evidence.systemRecovery !== undefined;
 const blocksExecution = (hold: typeof issueRecoveryActions.$inferSelect) =>
   ["active", "escalated"].includes(hold.status) || object(hold.evidence.automaticRecovery).replay === "blocked";
 
@@ -507,10 +508,12 @@ function isOwnedReconciliationHold(hold: typeof issueRecoveryActions.$inferSelec
     || isSystemHeldProviderCrash(hold)
     // An older release held this controller launch gap as a pack incompatibility.
     || isLegacyLaunchUnpreparedFailure(hold.cause, run));
-  if ((!(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause) && !interruption) || !blocksExecution(hold)) return false;
+  const restore = isRestoreHold(hold);
+  if (((!(EXECUTION_RECONCILIATION_CAUSES as readonly string[]).includes(hold.cause) && !interruption) && !restore)
+    || !blocksExecution(hold)) return false;
   if (isHumanGate(hold)) return false;
   // A restore hold is owned only once its saved-work recovery completed.
-  return !isRestoreHold(hold) || readSystemRecovery(hold.evidence)?.state === "complete";
+  return !restore || readSystemRecovery(hold.evidence)?.state === "complete";
 }
 
 /**
@@ -781,7 +784,11 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   if (filesWait) return filesWait;
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
-  if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed")
+  // A terminal failure coordinator has no live lease and cannot commit (its
+  // claim refuses it): it no longer blocks a fresh continuation, though a
+  // restore hold that workspace recovery still owns does (below).
+  if (coordinator?.leaseOwner
+    || (coordinator?.resultId && !["committed", "terminal_failure"].includes(coordinator.phase))
     || (coordinator?.nextAttemptAt && coordinator.nextAttemptAt > now))
     waits.push(pending("native_finalizer_active",
       coordinator?.nextAttemptAt && coordinator.nextAttemptAt > now ? coordinator.nextAttemptAt : recheck));

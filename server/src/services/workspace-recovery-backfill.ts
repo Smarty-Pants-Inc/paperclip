@@ -42,12 +42,19 @@ export async function adoptHistoricalWorkspaceRecoveries(db: Db) {
     const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, run.companyId),
       eq(heartbeatRuns.id, run.id))).for("no key update");
     if (!current || current.resultJson?.systemRecoveryAdoption) return;
+    // Adopt the run's one files hold, deterministically: the native files hold
+    // first, and never the continuation hold. The continuation hold is a
+    // disposition about the task, not ownership of the workspace's files.
+    const filesFingerprint = `native-workspace:${run.id}`;
     const [existing] = await tx.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`,
+      sql`${issueRecoveryActions.fingerprint} <> ${`native-continuation:${run.id}`}`,
       sql`(${issueRecoveryActions.evidence}->'workspaceRestoreRecovery'->>'schema' = 'paperclip.workspace-restore-recovery.v1'
         or ${inArray(issueRecoveryActions.cause, [...workspaceExportCauses,
-          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`)).limit(1);
+          "legacy_execution_requires_reconciliation", "native_continuation_requires_reconciliation"])})`))
+      .orderBy(sql`case when ${issueRecoveryActions.fingerprint} = ${filesFingerprint} then 0 else 1 end`,
+        asc(issueRecoveryActions.id)).limit(1);
     const [active] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issue.id),
       inArray(issueRecoveryActions.status, ["active", "escalated"]))).limit(1);
