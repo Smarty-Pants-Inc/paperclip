@@ -1369,6 +1369,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         ));
         requestedByActorId = author?.id ?? null;
       }
+      let savedStopRelease: { statusVersion: number } | null = null;
       if (legacyContinuation || stoppedNativeContinuation) {
         if (!commentId || !run.finishedAt || !requestedByActorId ||
             !isUserCommentContinuationReason(reason)) continue;
@@ -1381,8 +1382,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             ? parseObject(run.resultJson?.personStop).requestedAt : null}::timestamptz, ${userStopBoundaryAt(run)?.toISOString() ?? null}::timestamptz)`,
         ));
         if (!comment?.body.trim()) continue;
-        if (stoppedNativeContinuation && fencedBeforeProviderTurn)
-          await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
+        if (stoppedNativeContinuation && fencedBeforeProviderTurn &&
+            readNonEmptyString(parseObject(payload.executionWait).recoveryActionId)) {
+          // The message waited behind this run's hold. It enters admission only when the hold's block
+          // was lifted for it, or the task is not blocked; any other block keeps it saved as it is.
+          savedStopRelease = await liftSavedStopBlock(run, issueId, payload, comment.createdAt, wake.id);
+          if (!savedStopRelease) continue;
+        }
       } else if (!(commentId && requestedByActorId && wake.requestedByActorType === "user"
         && await gitStateRestoredWait(run.companyId, issueId))) {
         let wait = { reason: "execution_recovery", message: "Waiting for execution recovery. Your message is saved." };
@@ -1412,7 +1418,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       await enqueueWakeup(run.agentId, { source: wake.source as WakeupOptions["source"], triggerDetail: (wake.triggerDetail ?? undefined) as WakeupOptions["triggerDetail"],
         reason, payload, contextSnapshot: context,
         requestedByActorType: "user", requestedByActorId,
-        queuedCommentRequestId: wake.id,
+        queuedCommentRequestId: wake.id, ...(savedStopRelease ? { savedStopRelease } : {}),
         idempotencyKey: `remote-stop-comment:${run.id}:${wake.id}` }, wake.id);
       break;
     }
@@ -1423,20 +1429,23 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
    * repair is unverified. Once the save is verified, lift the block that the run's own no-replay hold still
    * owns, as the route would have, so ordinary admission takes the message with every gate. Only a message
    * written after the Stop and after that hold was resolved; the hold keeps refusing replay of the stopped
-   * work. A dispatched Stop keeps its earlier path: no fault is shown for it. */
+   * work. A dispatched Stop keeps its earlier path: no fault is shown for it. Returns the status version
+   * admission must still find, unblocked, under its task lock; null keeps the message saved. */
   async function liftSavedStopBlock(run: Pick<typeof heartbeatRuns.$inferSelect, "id" | "companyId" | "agentId" | "finishedAt">,
     issueId: string, payload: Record<string, unknown>, commentAt: Date, requestId: string) {
     const holdId = readNonEmptyString(parseObject(payload.executionWait).recoveryActionId);
-    if (!holdId || !isUuidLike(holdId)) return;
+    if (!holdId || !isUuidLike(holdId)) return null;
     const [task] = await db.select().from(issues).where(and(eq(issues.companyId, run.companyId), eq(issues.id, issueId)));
-    if (task?.status !== "blocked" || task.assigneeAgentId !== run.agentId || task.assigneeUserId) return;
+    if (!task) return null;
+    if (task.status !== "blocked") return { statusVersion: task.statusVersion };
+    if (task.assigneeAgentId !== run.agentId || task.assigneeUserId) return null;
     const [hold] = await db.select().from(issueRecoveryActions).where(and(
       eq(issueRecoveryActions.companyId, run.companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
       eq(issueRecoveryActions.id, holdId), eq(issueRecoveryActions.status, "resolved"),
       eq(issueRecoveryActions.outcome, "blocked"), lt(issueRecoveryActions.resolvedAt, commentAt),
       sql`${issueRecoveryActions.evidence}->>'runId' = ${run.id}`));
-    if (!hold) return;
-    await liftInterruptionBlock(db, task, [hold], [run], null, { reason: "saved_message_after_workspace_save", requestId });
+    if (!hold) return null;
+    return liftInterruptionBlock(db, task, [hold], [run], null, { reason: "saved_message_after_workspace_save", requestId });
   }
 
   /** R53: the task waits for a person's message after a refused Git-state Retry restored

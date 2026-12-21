@@ -151,7 +151,11 @@ still being saved, waits because the task's workspace repair is unverified.
 When the save is verified, the message gets the reopening the comment would
 have had: if the run's own no-replay hold, resolved before the message, still
 owns the Blocked status, Paperclip lifts it and the saved request enters
-ordinary admission. The hold keeps refusing replay of the stopped work.
+ordinary admission. Admission takes it only while the locked task is not
+Blocked and keeps the status version the lift left. A block that the lift
+cannot release, such as one a person set, or any status decision made since
+the lift, keeps the message saved. The hold keeps refusing replay of the
+stopped work.
 
 Preparation can initialize an object run log before provider dispatch. A finalized
 log with zero bytes and the SHA-256 digest of empty content is compatible with

@@ -5255,6 +5255,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             ));
             // The issue lock serializes cleanup callbacks and periodic workers.
             // An adopted, discarded, or edited receipt is no longer authority.
+            // A saved message whose stopped run's block was lifted for it: a block set since, by anyone,
+            // or any newer status decision, keeps it saved.
+            if (opts.savedStopRelease && (!pending || pending.id !== opts.queuedCommentRequestId || !lockedIssue ||
+                lockedIssue.status === "blocked" || lockedIssue.statusVersion !== opts.savedStopRelease.statusVersion))
+              return { kind: "deferred" as const };
             const isAnnotationQuestionReceipt = isHumanAnnotationQuestionWake()
               && pending?.payload?.mutation === "annotation_reaction"
               && readNonEmptyString(pending.payload.annotationCommentId) === readNonEmptyString(enrichedContextSnapshot.annotationCommentId);

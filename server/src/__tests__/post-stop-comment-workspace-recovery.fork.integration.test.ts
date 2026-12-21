@@ -283,6 +283,60 @@ describe("a person's message after a startup Stop starts a run once the task's r
     expect((await commentRuns(f, commentId)).map(run => run.status)).toEqual(["queued"]);
   });
 
+  it("a person's block set after the message keeps the message saved once the save is verified", async () => {
+    const f = await stoppedPiStartup();
+    const { commentId, wakeId } = await savedWhileRepairing(f);
+    // A person blocks the task again, after the message and before the save completes.
+    await app(PERSON).patch(`/api/issues/${f.issueId}`).send({ status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Check the saved files first." } }).expect(200);
+
+    await completeSave(f);
+    await passes(f);
+
+    // That block is newer than the message: the message stays saved and starts no run.
+    expect(await commentRuns(f, commentId)).toEqual([]);
+    expect(await laterRuns(f)).toEqual([]);
+    expect(await taskOf(f)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { executionWait: { recoveryActionId: f.holdId } } });
+    await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
+  it("a person's block that lands after the release and before admission keeps the message saved", async () => {
+    const f = await stoppedPiStartup();
+    const { commentId, wakeId } = await savedWhileRepairing(f);
+    // The only point between the release and admission's task lock is the release's own record. The
+    // route cannot be called there without a fixed wait, so a trigger writes what the route writes for
+    // a board block (status and unblock action); the status-version trigger bumps the version.
+    const fn = `post_stop_block_${randomUUID().replaceAll("-", "")}`;
+    await db.execute(sql.raw(`create function ${fn}() returns trigger language plpgsql as $$ begin
+      if new.details->>'reason' = 'saved_message_after_workspace_save' then
+        update issues set status = 'blocked',
+          unblock_descriptor = '{"owner":"board","action":"Check the saved files first."}'::jsonb
+          where id::text = new.entity_id;
+      end if;
+      return new; end $$`));
+    await db.execute(sql.raw(`create trigger ${fn} after insert on activity_log for each row execute function ${fn}()`));
+    try {
+      await completeSave(f);
+      await passes(f);
+    } finally {
+      await db.execute(sql.raw(`drop trigger if exists ${fn} on activity_log`));
+      await db.execute(sql.raw(`drop function if exists ${fn}()`));
+    }
+
+    expect(await commentRuns(f, commentId)).toEqual([]);
+    expect(await laterRuns(f)).toEqual([]);
+    expect((await wakesOf(f)).find(row => row.id === wakeId)).toMatchObject({ status: "deferred_issue_execution", runId: null,
+      payload: { executionWait: { reason: "workspace_repair_required", recoveryActionId: f.holdId } } });
+    // The release lifted the stopped run's block and recorded it; the person's block landed after it.
+    const [lift] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.companyId),
+      eq(activityLog.entityId, f.issueId), sql`${activityLog.details}->>'reason' = 'saved_message_after_workspace_save'`));
+    expect(lift).toMatchObject({ details: { status: "todo", previousStatus: "blocked", requestId: wakeId } });
+    expect(await taskOf(f)).toMatchObject({ status: "blocked", unblockDescriptor: { owner: "board" } });
+    await expectRecordsKept(f, { [commentId]: "Only April, please." });
+  });
+
   it("control: a message while the save is still unverified waits, even when the worker calls back", async () => {
     const f = await stoppedPiStartup();
     const { commentId, wakeId } = await savedWhileRepairing(f);
