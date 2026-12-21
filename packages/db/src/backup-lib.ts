@@ -544,8 +544,6 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
   // No connection lifetime: the driver would otherwise end this connection at a random 30 to 60 minutes, and a
   // backup's transaction holds its one connection for as long as the backup runs.
   const backupConnectionOptions = { max: 1, connect_timeout: connectTimeout, max_lifetime: null };
-  // Long enough for a connection attempt that runs to its own timeout, a second one and the driver's setup queries.
-  const copySessionAcquireMs = (connectTimeout * 2 + 5) * 1000;
   let sql: ReturnType<typeof postgres> = connectPostgres(opts.connectionString, backupConnectionOptions);
   let sqlClosed = false;
   const closeSql = async () => {
@@ -990,31 +988,37 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           if (!copySnapshot) throw new Error("The backup's snapshot was not exported, so a table cannot be copied in it");
           // The table is counted and copied only on this client, in the backup's snapshot. The backup's own transaction
           // takes no lock on it, so a lock request queued on the table waits for this client alone, which ends here.
-          const copyClient = connectPostgres(opts.connectionString, { max: 1, connect_timeout: connectTimeout, max_lifetime: null });
-          let copySql: Awaited<ReturnType<typeof copyClient.reserve>> | undefined;
+          // Each physical connection of this client that closes before the client is ended fails the table, and with
+          // it the backup: every step below races the close, and no step starts once it has happened. The driver
+          // would otherwise run a later query on a new session, outside the imported snapshot, and a query it wrote
+          // to a connection that was closing could be left unanswered. The client fetches no types, so the first
+          // query it sends is the backup's BEGIN; a connection lost while the driver is still opening it is opened
+          // again before any query runs, and once a query has been sent, a close fails the table.
+          let copyClientEnding = false;
+          let copySessionLost: Error | null = null;
+          let rejectCopySessionLost: (error: Error) => void = () => undefined;
+          const copySessionLostSignal = new Promise<never>((_, reject) => { rejectCopySessionLost = reject; });
+          copySessionLostSignal.catch(() => undefined);
+          const copyClient = connectPostgres(opts.connectionString, {
+            max: 1, connect_timeout: connectTimeout, max_lifetime: null, fetch_types: false,
+            onclose: () => {
+              if (copyClientEnding || copySessionLost) return;
+              copySessionLost = new Error(
+                `The backup's database session copying ${schema_name}.${tablename} closed before it finished, so the backup stopped`,
+              );
+              rejectCopySessionLost(copySessionLost);
+            },
+          });
+          const onCopySession = <T>(step: () => PromiseLike<T>): Promise<T> => {
+            if (copySessionLost) return Promise.reject(copySessionLost);
+            return Promise.race([Promise.resolve(step()), copySessionLostSignal]);
+          };
           try {
-            // Every query below runs on one reserved session. If its connection closes, even while it waits between the
-            // count and the COPY, each later query on it fails: the driver does not open a new session outside the
-            // imported snapshot for it, so a lost copy session fails the backup instead of mixing two snapshots.
-            // Getting the reservation is bounded: if the connection drops while the driver is still setting it up, the
-            // driver can reconnect without handing the reservation over, and the backup must fail, not wait for ever.
-            let acquireTimer: ReturnType<typeof setTimeout> | undefined;
-            try {
-              copySql = await Promise.race([
-                copyClient.reserve(),
-                new Promise<never>((_, reject) => {
-                  acquireTimer = setTimeout(
-                    () => reject(new Error("The backup could not open a database session to copy a table in time")),
-                    copySessionAcquireMs,
-                  );
-                }),
-              ]);
-            } finally {
-              clearTimeout(acquireTimer);
-            }
-            await copySql.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
-            await copySql.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`);
-            const copyCount = await copySql.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`);
+            await onCopySession(() => copyClient.unsafe("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY"));
+            await onCopySession(() => copyClient.unsafe(`SET TRANSACTION SNAPSHOT '${copySnapshot.replaceAll("'", "''")}'`));
+            const copyCount = await onCopySession(
+              () => copyClient.unsafe<{ n: number }[]>(`SELECT count(*)::int AS n FROM ${qualifiedTableName}`),
+            );
             if ((copyCount[0]?.n ?? 0) === 0) continue;
             const copyCols = await sql<{ column_name: string }[]>`
               SELECT column_name
@@ -1026,19 +1030,24 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
             emit(`-- Data for: ${schema_name}.${tablename} (${copyCount[0]!.n} rows)`);
             emit(`COPY ${qualifiedTableName} (${copyColNames}) FROM stdin;`);
             await writer.writeRaw("\n");
-            const copyStream = await copySql
-              .unsafe(`COPY ${qualifiedTableName} (${copyColNames}) TO STDOUT`)
-              .readable();
-            for await (const chunk of copyStream) {
+            const copyStream = await onCopySession(
+              () => copyClient.unsafe(`COPY ${qualifiedTableName} (${copyColNames}) TO STDOUT`).readable(),
+            );
+            const copyChunks = copyStream[Symbol.asyncIterator]();
+            for (;;) {
+              const next = await onCopySession(() => copyChunks.next());
+              if (next.done) break;
+              const chunk: unknown = next.value;
               await writer.writeRaw(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
             }
+            // The rows are read; a close from here on is the client's own end.
+            copyClientEnding = true;
             await writer.writeRaw("\\.\n");
             emitStatementBoundary();
             emit("");
           } finally {
-            // Bounded, and no further query on this client: its read-only transaction ends with it. The reservation is
-            // let go first, as the driver ends a reserved connection only once it is released.
-            copySql?.release();
+            // Bounded, and no further query on this client: its read-only transaction ends with it.
+            copyClientEnding = true;
             await copyClient.end({ timeout: 5 });
           }
           continue;

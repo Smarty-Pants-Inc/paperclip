@@ -1464,15 +1464,15 @@ describe("what is kept while connection content deletion is off, and its limit, 
     }
   }, 180_000);
 
-  it("fails a COPY backup whose copy connection drops while the driver sets it up, and keeps no archive", async () => {
+  it("fails a COPY backup whose copy connection drops at its first query's answer, and keeps no archive", async () => {
     // The backup reaches the database through a relay in this test. Its first connection is the backup's own session;
     // each later one is a table's copy session. On the first copy connection, the relay closes the connection when the
-    // database answers the driver's setup query (its read of the array types), before the answer reaches the driver,
-    // and lets every later connection through. The driver then reconnects; the backup must still settle within the
+    // database answers the first query sent on it (a driver's read of the array types, or the backup's BEGIN), before
+    // the answer reaches the driver, and lets every later connection through. The backup must settle within the
     // deadline, failed, with no archive, no partial file and no check before pruning, rather than wait for ever.
     const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-setup-"));
     const target = new URL(database.connectionString);
-    const setupQuery = Buffer.from("select b.oid, b.typarray");
+    const firstQueries = [Buffer.from("select b.oid, b.typarray"), Buffer.from("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")];
     const sockets = new Set<Socket>();
     let connections = 0;
     let dropped = false;
@@ -1487,13 +1487,13 @@ describe("what is kept while connection content deletion is off, and its limit, 
       client.on("data", (chunk: Buffer) => {
         if (copyConnection && !dropped && !armed) {
           sent = Buffer.concat([sent, chunk]).subarray(-4096);
-          if (sent.includes(setupQuery)) armed = true;
+          if (firstQueries.some((query) => sent.includes(query))) armed = true;
         }
         upstream.write(chunk);
       });
       upstream.on("data", (chunk: Buffer) => {
         if (armed && !dropped) {
-          // The setup query's answer is withheld, and the connection closes as a dropped one would.
+          // The first query's answer is withheld, and the connection closes as a dropped one would.
           dropped = true;
           client.destroy();
           upstream.destroy();
@@ -1520,11 +1520,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
       }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
       const deadline = Date.now() + DEADLINE_MS;
       while (!settled) {
-        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection dropped during its setup");
+        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection dropped at its first query");
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
       await backup;
-      expect(dropped, "the relay dropped a copy connection during the driver's setup query").toBe(true);
+      expect(dropped, "the relay dropped a copy connection at its first query's answer").toBe(true);
       expect(failure, "the backup succeeded").not.toBeNull();
       expect(verified, "no archive reached the check before pruning").toBe(0);
       expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
@@ -1534,6 +1534,89 @@ describe("what is kept while connection content deletion is off, and its limit, 
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);
+
+  it("waits for a copy connection whose first answer is late, finishes, and leaves none of its connections open", async () => {
+    // The same relay holds, on the first copy connection, the database's answer to the first query sent on it for
+    // eight seconds, then passes it on. The backup runs with a one-second connect timeout. It must finish within the
+    // deadline, and once it has, every connection it opened through the relay must close: no connection may be opened
+    // again for a request the backup has given up.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-copy-late-"));
+    const target = new URL(database.connectionString);
+    const firstQueries = [Buffer.from("select b.oid, b.typarray"), Buffer.from("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")];
+    const sockets = new Set<Socket>();
+    let connections = 0;
+    let open = 0;
+    let held = false;
+    const relay = createNetServer((client) => {
+      sockets.add(client);
+      connections += 1;
+      open += 1;
+      client.once("close", () => { open -= 1; });
+      const copyConnection = connections === 2;
+      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+      sockets.add(upstream);
+      let sent = Buffer.alloc(0);
+      let holding: Buffer[] | null = null;
+      let armed = false;
+      client.on("data", (chunk: Buffer) => {
+        if (copyConnection && !held && !armed) {
+          sent = Buffer.concat([sent, chunk]).subarray(-4096);
+          if (firstQueries.some((query) => sent.includes(query))) armed = true;
+        }
+        upstream.write(chunk);
+      });
+      upstream.on("data", (chunk: Buffer) => {
+        if (holding) { holding.push(chunk); return; }
+        if (armed && !held) {
+          held = true;
+          holding = [chunk];
+          const releaseAt = Date.now() + 8_000;
+          void (async () => {
+            while (Date.now() < releaseAt && !client.destroyed) await new Promise((resolve) => setTimeout(resolve, 50));
+            const late = Buffer.concat(holding!);
+            holding = null;
+            if (!client.destroyed) client.write(late);
+          })();
+          return;
+        }
+        client.write(chunk);
+      });
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", close);
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = new URL(database.connectionString);
+    relayed.hostname = "127.0.0.1";
+    relayed.port = String((relay.address() as AddressInfo).port);
+    try {
+      let settled = false;
+      let failure: unknown = null;
+      const backup = runDatabaseBackup({
+        connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"], connectTimeoutSeconds: 1,
+      }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
+      const deadline = Date.now() + DEADLINE_MS;
+      while (!settled) {
+        if (Date.now() > deadline) throw new Error("The backup did not settle after a copy connection's late first answer");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await backup;
+      expect(held, "the relay held a copy connection's first answer").toBe(true);
+      const closedBy = Date.now() + DEADLINE_MS;
+      while (open > 0) {
+        if (Date.now() > closedBy) {
+          throw new Error(`${open} of the backup's connections stayed open after it settled (${failure ? "failed" : "finished"})`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      expect(failure, "the backup failed").toBeNull();
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 240_000);
 
   it("returns from a manual backup whose connection outlived its lifetime and then dropped, and takes the next one", async () => {
     // A second server runs on a database of its own (a second embedded PostgreSQL, migrated), with a connection string that asks the driver for a one-second
