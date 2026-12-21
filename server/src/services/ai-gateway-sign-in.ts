@@ -1,9 +1,7 @@
-import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import {
   AI_GATEWAY_SIGN_IN_ACCOUNT_PATTERN,
-  isUuidLike,
   type AiGatewaySignInProvider,
   type AiGatewaySignInStartResult,
   type AiGatewaySignInState,
@@ -24,13 +22,19 @@ const GATEWAY_RELAY_BASE_URL_ENV = "PAPERCLIP_AI_GATEWAY_RELAY_BASE_URL";
 const GATEWAY_RELAY_TOKEN_ENV = "PAPERCLIP_AI_GATEWAY_RELAY_TOKEN";
 const GATEWAY_RELAY_TOKEN_SECRET_ID_ENV = "PAPERCLIP_AI_GATEWAY_RELAY_TOKEN_SECRET_ID";
 const GATEWAY_ALLOWED_ACCOUNTS_ENV = "PAPERCLIP_AI_GATEWAY_ALLOWED_ACCOUNTS";
+const GATEWAY_EMAIL_DOMAIN_ENVS = [
+  "PAPERCLIP_AI_GATEWAY_EMAIL_DOMAIN",
+  "PAPERCLIP_AI_GATEWAY_EXPECT_EMAIL_DOMAIN",
+  "PAPERCLIP_AI_GATEWAY_DOMAIN",
+] as const;
+const DEFAULT_GATEWAY_EMAIL_DOMAIN = "example.invalid";
 const GATEWAY_MANAGEMENT_KEY_ENVS = [
   "PAPERCLIP_AI_GATEWAY_MANAGEMENT_KEY",
   "PAPERCLIP_GATEWAY_MANAGEMENT_KEY",
 ] as const;
 
 export type GatewayRelayConfig = {
-  /** Loopback or remote relay origin, e.g. http://127.0.0.1:4010. */
+  /** Loopback or remote relay origin, e.g. http://127.0.0.1:8318. */
   baseUrl: string;
   /** Narrow relay sign-in token. Never the gateway management key. */
   token: string | null;
@@ -90,6 +94,21 @@ export function isGatewaySignInAvailable(env: NodeJS.ProcessEnv = process.env): 
   return readGatewayRelayConfig(env) !== null;
 }
 
+fn gatewayEmailDomain(env: NodeJS.ProcessEnv = process.env): string {
+  for (const name of GATEWAY_EMAIL_DOMAIN_ENVS) {
+    const value = nonEmpty(env[name]);
+    if (value) return value.replace(/^@+/, "").toLowerCase();
+  }
+  return DEFAULT_GATEWAY_EMAIL_DOMAIN;
+}
+
+export function gatewayExpectedEmail(
+  account: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return `${account.toLowerCase()}@${gatewayEmailDomain(env)}`;
+}
+
 const allowedAccountsSchema = z.record(
   z.string(),
   z.array(z.string().regex(AI_GATEWAY_SIGN_IN_ACCOUNT_PATTERN)).max(500),
@@ -117,12 +136,16 @@ export function gatewayAccountAllowed(account: string, allowed: ReadonlySet<stri
   return AI_GATEWAY_SIGN_IN_ACCOUNT_PATTERN.test(account) && allowed.has(account);
 }
 
-/** The saved provider email must have exactly the requested devNN local part. */
+/** The saved provider email must equal the expected devNN@domain address. */
 export function gatewayEmailMatchesAccount(email: string, account: string): boolean {
   const normalized = email.trim().toLowerCase();
   const at = normalized.lastIndexOf("@");
   if (at <= 0 || at === normalized.length - 1) return false;
   return normalized.slice(0, at) === account.toLowerCase();
+}
+
+export function gatewayEmailMatchesExpected(email: string, expected: string): boolean {
+  return email.trim().toLowerCase() === expected.trim().toLowerCase();
 }
 
 async function relayFor(db: Db, companyId: string): Promise<GatewayRelayClient | null> {
@@ -153,20 +176,40 @@ async function relayFor(db: Db, companyId: string): Promise<GatewayRelayClient |
 }
 
 function relayErrorCode(error: unknown): string {
-  return error instanceof GatewayRelayError ? error.code : "gateway_relay_unavailable";
+  if (!(error instanceof GatewayRelayError)) return "gateway_relay_unavailable";
+  if (error.status === 410) return "expired";
+  if (error.status === 409) return "conflict";
+  if (error.status === 404) return "not_found";
+  if (error.status === 400) return "bad_request";
+  if (error.status === 401) return "unauthorized";
+  if (error.status === 502) return "upstream";
+  return error.code;
+}
+
+function relayFailure(error: unknown, operation: "start" | "code" | "cancel"): HttpError {
+  if (!(error instanceof GatewayRelayError)) {
+    return new HttpError(503, "gateway_relay_unavailable", { code: "gateway_relay_unavailable" });
+  }
+  if (error.status === undefined) {
+    return new HttpError(503, error.code, { code: error.code });
+  }
+  if (operation === "start" && error.status === 409) {
+    return new HttpError(409, "attempt_pending", { code: "attempt_pending" });
+  }
+  if (error.status === 410) {
+    return new HttpError(410, "expired", { code: "expired" });
+  }
+  const code = relayErrorCode(error);
+  return new HttpError(error.status, code, { code });
 }
 
 function unavailableStartError(): HttpError {
-  return new HttpError(503, "Gateway sign-in is temporarily unavailable", {
-    code: "gateway_unavailable",
-  });
+  return new HttpError(503, "gateway_unavailable", { code: "gateway_unavailable" });
 }
 
-function parseRelayExpiry(value: string | undefined, now: Date): Date {
-  if (value) {
-    const parsed = new Date(value);
-    if (Number.isFinite(parsed.getTime()) && parsed.getTime() > now.getTime()) return parsed;
-  }
+function parseRelayExpiry(value: string, now: Date): Date {
+  const parsed = new Date(value);
+  if (Number.isFinite(parsed.getTime())) return parsed;
   return new Date(now.getTime() + AI_GATEWAY_ATTEMPT_TTL_MS);
 }
 
@@ -196,7 +239,7 @@ async function markFailed(
   extra: { email?: string | null; emailMatches?: boolean | null; inferenceOk?: boolean | null } = {},
 ) {
   const now = new Date();
-  const email = extra.email ?? attempt.email;
+  const email = extra.email === undefined ? attempt.email : extra.email;
   const emailMatches = extra.emailMatches === undefined ? attempt.emailMatches : extra.emailMatches;
   const inferenceOk = extra.inferenceOk === undefined ? attempt.inferenceOk : extra.inferenceOk;
   await db
@@ -226,13 +269,13 @@ async function markFailed(
 }
 
 export function aiGatewaySignInService(db: Db) {
-  async function loadAttempt(companyId: string, userId: string, sessionId: string) {
-    if (!sessionId || !isUuidLike(sessionId)) throw notFound("Gateway sign-in attempt not found");
+  async function loadAttempt(companyId: string, userId: string, attemptId: string) {
+    if (!attemptId) throw notFound("Gateway sign-in attempt not found");
     const [attempt] = await db
       .select()
       .from(aiGatewaySignInAttempts)
       .where(and(
-        eq(aiGatewaySignInAttempts.id, sessionId),
+        eq(aiGatewaySignInAttempts.id, attemptId),
         eq(aiGatewaySignInAttempts.companyId, companyId),
         eq(aiGatewaySignInAttempts.startedByUserId, userId),
       ))
@@ -259,27 +302,26 @@ export function aiGatewaySignInService(db: Db) {
       }
       const relay = await relayFor(db, input.companyId);
       if (!relay) throw unavailableStartError();
-      const sessionId = randomUUID();
+      const relayProvider = input.provider === "anthropic" ? "claude" : "codex";
+      const expectEmail = gatewayExpectedEmail(input.account);
       let relayStart;
       try {
         relayStart = await relay.start({
-          sessionId,
-          provider: input.provider,
-          account: input.account,
+          provider: relayProvider,
+          expectEmail,
         });
       } catch (error) {
-        throw new HttpError(503, "Gateway sign-in is temporarily unavailable", {
-          code: relayErrorCode(error),
-        });
+        throw relayFailure(error, "start");
       }
       const now = new Date();
       const expiresAt = parseRelayExpiry(relayStart.expiresAt, now);
       await db.insert(aiGatewaySignInAttempts).values({
-        id: sessionId,
+        id: relayStart.attemptId,
         companyId: input.companyId,
         startedByUserId: input.userId,
         provider: input.provider,
         account: input.account,
+        expectEmail,
         status: "waiting",
         expiresAt,
         createdAt: now,
@@ -290,16 +332,14 @@ export function aiGatewaySignInService(db: Db) {
         ...input.audit,
         action: "ai_connection.gateway_sign_in_started",
         entityType: "ai_gateway_sign_in_attempt",
-        entityId: sessionId,
+        entityId: relayStart.attemptId,
         details: { provider: input.provider },
       });
-      const result: AiGatewaySignInStartResult = {
-        sessionId,
+      return {
+        sessionId: relayStart.attemptId,
+        authorizationUrl: relayStart.link,
         expiresAt: expiresAt.toISOString(),
       };
-      if (relayStart.authorizationUrl !== undefined) result.authorizationUrl = relayStart.authorizationUrl;
-      if (relayStart.userCode !== undefined) result.userCode = relayStart.userCode;
-      return result;
     },
 
     async submitCode(input: {
@@ -310,15 +350,11 @@ export function aiGatewaySignInService(db: Db) {
       audit: GatewayAuditContext;
     }): Promise<void> {
       const attempt = await loadAttempt(input.companyId, input.userId, input.sessionId);
-      if (attempt.provider !== "anthropic") {
-        throw badRequest("Code submission is only available for Claude gateway sign-ins.");
-      }
-      if (attempt.status === "failed" || attempt.status === "verified" || attempt.status === "cancelled") {
-        throw conflict("This sign-in attempt is no longer waiting for a code.");
-      }
-      if (attempt.expiresAt.getTime() <= Date.now()) {
-        await markFailed(db, input.companyId, attempt, "expired", input.audit);
-        throw conflict("This sign-in attempt has expired.");
+      if (attempt.expiresAt.getTime() <= Date.now() || attempt.errorCode === "expired") {
+        if (attempt.status !== "verified" && attempt.status !== "cancelled") {
+          await markFailed(db, input.companyId, attempt, "expired", input.audit);
+        }
+        throw new HttpError(410, "expired", { code: "expired" });
       }
       if (
         input.code.length < 1 ||
@@ -327,14 +363,21 @@ export function aiGatewaySignInService(db: Db) {
       ) {
         throw badRequest("Enter the sign-in code.");
       }
+      if (attempt.status === "verified" || attempt.status === "cancelled" || attempt.status === "failed") {
+        throw new HttpError(409, "conflict", { code: "conflict" });
+      }
+      if (attempt.status === "checking") {
+        throw new HttpError(409, "conflict", { code: "conflict" });
+      }
       const relay = await relayFor(db, input.companyId);
       if (!relay) throw unavailableStartError();
       try {
         await relay.submitCode(attempt.id, input.code);
       } catch (error) {
-        throw new HttpError(503, "Gateway sign-in is temporarily unavailable", {
-          code: relayErrorCode(error),
-        });
+        if (error instanceof GatewayRelayError && error.status === 410) {
+          await markFailed(db, input.companyId, attempt, "expired", input.audit);
+        }
+        throw relayFailure(error, "code");
       }
       await db
         .update(aiGatewaySignInAttempts)
@@ -388,26 +431,49 @@ export function aiGatewaySignInService(db: Db) {
       } catch (error) {
         return markFailed(db, input.companyId, attempt, relayErrorCode(error), input.audit);
       }
-      if (relayStatus.status === "waiting" || relayStatus.status === "checking") {
-        if (relayStatus.status !== attempt.status) {
+      if (relayStatus.state === "pending" || relayStatus.state === "exchanging") {
+        const localStatus = relayStatus.state === "pending" ? "waiting" : "checking";
+        if (localStatus !== attempt.status) {
           await db
             .update(aiGatewaySignInAttempts)
-            .set({ status: relayStatus.status, updatedAt: new Date() })
+            .set({ status: localStatus, updatedAt: new Date() })
             .where(and(
               eq(aiGatewaySignInAttempts.id, attempt.id),
               eq(aiGatewaySignInAttempts.companyId, input.companyId),
             ));
         }
-        return presentState(relayStatus.status, {});
+        return presentState(localStatus, {});
       }
-      if (relayStatus.status === "failed") {
-        return markFailed(db, input.companyId, attempt, "gateway_sign_in_failed", input.audit);
+      if (relayStatus.state === "expired") {
+        return markFailed(db, input.companyId, attempt, "expired", input.audit);
       }
-      const email = relayStatus.email?.trim() || undefined;
-      const emailMatches = Boolean(email && gatewayEmailMatchesAccount(email, attempt.account));
+      if (relayStatus.state === "mismatch") {
+        return markFailed(
+          db,
+          input.companyId,
+          attempt,
+          relayStatus.errorCode ?? "email_mismatch",
+          input.audit,
+          { email: null, emailMatches: false },
+        );
+      }
+      if (relayStatus.state === "error") {
+        return markFailed(
+          db,
+          input.companyId,
+          attempt,
+          relayStatus.errorCode ?? "gateway_sign_in_error",
+          input.audit,
+        );
+      }
+      const savedEmail = relayStatus.savedEmail?.trim() || undefined;
+      const expectedEmail = attempt.expectEmail || gatewayExpectedEmail(attempt.account);
+      const emailMatches = Boolean(
+        savedEmail && gatewayEmailMatchesExpected(savedEmail, expectedEmail),
+      );
       if (!emailMatches) {
         return markFailed(db, input.companyId, attempt, "email_mismatch", input.audit, {
-          email: email ?? null,
+          email: null,
           emailMatches: false,
         });
       }
@@ -415,14 +481,20 @@ export function aiGatewaySignInService(db: Db) {
       try {
         verify = await relay.verify(attempt.id);
       } catch (error) {
+        if (error instanceof GatewayRelayError && error.status === 410) {
+          return markFailed(db, input.companyId, attempt, "expired", input.audit, {
+            email: savedEmail,
+            emailMatches: true,
+          });
+        }
         return markFailed(db, input.companyId, attempt, relayErrorCode(error), input.audit, {
-          email,
+          email: savedEmail,
           emailMatches: true,
         });
       }
-      if (verify.inferenceOk !== true) {
+      if (verify.verdict !== "pass") {
         return markFailed(db, input.companyId, attempt, "inference_failed", input.audit, {
-          email,
+          email: savedEmail,
           emailMatches: true,
           inferenceOk: false,
         });
@@ -432,7 +504,7 @@ export function aiGatewaySignInService(db: Db) {
         .update(aiGatewaySignInAttempts)
         .set({
           status: "verified",
-          email,
+          email: savedEmail,
           emailMatches: true,
           inferenceOk: true,
           errorCode: null,
@@ -451,7 +523,7 @@ export function aiGatewaySignInService(db: Db) {
         entityId: attempt.id,
         details: { provider: attempt.provider },
       });
-      return presentState("verified", { email, emailMatches: true, inferenceOk: true });
+      return presentState("verified", { email: savedEmail, emailMatches: true, inferenceOk: true });
     },
 
     async cancel(input: {
@@ -461,8 +533,18 @@ export function aiGatewaySignInService(db: Db) {
       audit: GatewayAuditContext;
     }): Promise<{ ok: true }> {
       const attempt = await loadAttempt(input.companyId, input.userId, input.sessionId);
-      if (attempt.status === "verified" || attempt.status === "failed" || attempt.status === "cancelled") {
+      if (attempt.status === "cancelled") {
         return { ok: true };
+      }
+      const relay = await relayFor(db, input.companyId);
+      if (relay) {
+        try {
+          await relay.cancel(attempt.id);
+        } catch (error) {
+          if (!(error instanceof GatewayRelayError && error.status === 404)) {
+            throw relayFailure(error, "cancel");
+          }
+        }
       }
       const now = new Date();
       await db

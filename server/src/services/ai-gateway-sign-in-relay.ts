@@ -1,94 +1,143 @@
 import { z } from "zod";
 
 /**
- * Server-side client for the gateway sign-in relay.
+ * Server-side client for the gateway sign-in relay v1 contract.
  *
- * Relay contract shapes (JSON, bearer-authenticated with the narrow relay token,
- * never the gateway management key):
+ * All calls carry the narrow relay bearer token (never the gateway management
+ * key). Shapes are the relay's v1 shapes exactly:
  *
- *   POST {baseUrl}/v1/sign-in/attempts
- *     request  { sessionId, provider: "anthropic" | "openai", account: "devNN" }
- *     response { authorizationUrl?: string, userCode?: string, expiresAt?: ISO string }
+ *   POST {baseUrl}/signin/v1/attempts
+ *     request  { provider: "claude" | "codex", expect_email: "devNN@domain" }
+ *     201      { attempt_id, provider, expires_at, link }
  *
- *   POST {baseUrl}/v1/sign-in/attempts/{sessionId}/code
+ *   POST {baseUrl}/signin/v1/attempts/{attemptId}/code
  *     request  { code }
- *     response 200/202 (body ignored)
+ *     202      { state: "exchanging" }
  *
- *   GET {baseUrl}/v1/sign-in/attempts/{sessionId}
- *     response { status: "waiting" | "checking" | "verified" | "failed",
- *                email?: string, inferenceOk?: boolean }
+ *   GET {baseUrl}/signin/v1/attempts/{attemptId}
+ *     200      { state: "pending" | "exchanging" | "saved" | "mismatch" | "error" | "expired",
+ *                saved_email?, credential_name?, error_code? }
  *
- *   POST {baseUrl}/v1/sign-in/attempts/{sessionId}/verify
- *     response { inferenceOk: boolean, email?: string }
+ *   POST {baseUrl}/signin/v1/attempts/{attemptId}/verify
+ *     200      { verdict: "pass" | "fail", model, http_status }
  *
- * Error responses are never surfaced beyond a fixed local code. The client
- * never includes a request body, response body, bearer token or URL in an
- * error message.
+ *   DELETE {baseUrl}/signin/v1/attempts/{attemptId}
+ *     204
+ *
+ * Relay errors are JSON { error, message } with status codes 400, 401, 404,
+ * 409, 410 or 502. This client preserves the status and the short error code,
+ * and never puts a request body, response body, bearer token, URL or relay
+ * message into an Error.
  */
-export type GatewayRelayQuery = "waiting" | "checking" | "verified" | "failed";
+export type GatewayRelayProvider = "claude" | "codex";
+export type GatewayRelayState =
+  | "pending"
+  | "exchanging"
+  | "saved"
+  | "mismatch"
+  | "error"
+  | "expired";
 
 export interface GatewayRelayStartInput {
-  sessionId: string;
-  provider: "anthropic" | "openai";
-  account: string;
+  provider: GatewayRelayProvider;
+  expectEmail: string;
 }
 
 export interface GatewayRelayStartResult {
-  authorizationUrl?: string;
-  userCode?: string;
-  expiresAt?: string;
+  attemptId: string;
+  provider: GatewayRelayProvider;
+  expiresAt: string;
+  link: string;
 }
 
 export interface GatewayRelayStatusResult {
-  status: GatewayRelayQuery;
-  email?: string;
-  inferenceOk?: boolean;
+  state: GatewayRelayState;
+  savedEmail?: string;
+  credentialName?: string;
+  errorCode?: string;
 }
 
 export interface GatewayRelayVerifyResult {
-  inferenceOk: boolean;
-  email?: string;
+  verdict: "pass" | "fail";
+  model: string;
+  httpStatus: number;
 }
 
 export interface GatewayRelayClient {
   start(input: GatewayRelayStartInput): Promise<GatewayRelayStartResult>;
-  submitCode(sessionId: string, code: string): Promise<void>;
-  status(sessionId: string): Promise<GatewayRelayStatusResult>;
-  verify(sessionId: string): Promise<GatewayRelayVerifyResult>;
+  submitCode(attemptId: string, code: string): Promise<void>;
+  status(attemptId: string): Promise<GatewayRelayStatusResult>;
+  verify(attemptId: string): Promise<GatewayRelayVerifyResult>;
+  cancel(attemptId: string): Promise<void>;
 }
 
 export type GatewayRelayErrorCode =
   | "gateway_relay_unavailable"
   | "gateway_relay_timeout"
-  | "gateway_relay_rejected"
   | "gateway_relay_invalid_response";
 
 export class GatewayRelayError extends Error {
-  constructor(readonly code: GatewayRelayErrorCode) {
+  readonly status: number | undefined;
+  readonly relayError: string | undefined;
+
+  constructor(code: GatewayRelayErrorCode | string, status?: number, relayError?: string) {
     super(code);
     this.name = "GatewayRelayError";
+    this.status = status;
+    this.relayError = relayError;
   }
 }
 
 const startResponseSchema = z.object({
-  authorizationUrl: z.string().max(8192).optional(),
-  userCode: z.string().max(512).optional(),
-  expiresAt: z.string().max(64).optional(),
+  attempt_id: z.string().min(1).max(256),
+  provider: z.enum(["claude", "codex"]),
+  expires_at: z.string().max(64),
+  link: z.string().min(1).max(8192),
 });
+
+const codeResponseSchema = z.object({
+  state: z.literal("exchanging"),
+});
+
 const statusResponseSchema = z.object({
-  status: z.enum(["waiting", "checking", "verified", "failed"]),
-  email: z.string().max(320).optional(),
-  inferenceOk: z.boolean().optional(),
+  state: z.enum(["pending", "exchanging", "saved", "mismatch", "error", "expired"]),
+  saved_email: z.string().max(320).optional(),
+  credential_name: z.string().max(512).optional(),
+  error_code: z.string().max(128).optional(),
 });
+
 const verifyResponseSchema = z.object({
-  inferenceOk: z.boolean(),
-  email: z.string().max(320).optional(),
+  verdict: z.enum(["pass", "fail"]),
+  model: z.string().max(256),
+  http_status: z.number().int(),
 });
 
 const START_TIMEOUT_MS = 10_000;
 const SUBMIT_TIMEOUT_MS = 10_000;
 const STATUS_TIMEOUT_MS = 10_000;
 const VERIFY_TIMEOUT_MS = 30_000;
+const CANCEL_TIMEOUT_MS = 10_000;
+
+function relayErrorForStatus(status: number): string {
+  switch (status) {
+    case 400:
+      return "bad_request";
+    case 401:
+      return "unauthorized";
+    case 404:
+      return "not_found";
+    case 409:
+      return "conflict";
+    case 410:
+      return "expired";
+    case 502:
+      return "upstream";
+    default:
+      return "gateway_relay_rejected";
+  }
+}
+
+const SAFE_RELAY_ERROR = /^[a-z][a-z0-9_]{0,63}$/;
 
 export function createGatewayRelayClient(options: {
   baseUrl: string;
@@ -99,11 +148,11 @@ export function createGatewayRelayClient(options: {
   const fetchImpl = options.fetchImpl ?? fetch;
 
   async function request(
-    method: "GET" | "POST",
+    method: "GET" | "POST" | "DELETE",
     path: string,
     timeoutMs: number,
     body?: unknown,
-  ): Promise<unknown> {
+  ): Promise<{ status: number; json: unknown }> {
     let response: Response;
     try {
       response = await fetchImpl(`${baseUrl}${path}`, {
@@ -125,66 +174,120 @@ export function createGatewayRelayClient(options: {
           : "gateway_relay_unavailable",
       );
     }
+
     if (!response.ok) {
-      await response.body?.cancel().catch(() => undefined);
-      throw new GatewayRelayError("gateway_relay_rejected");
+      let relayError = relayErrorForStatus(response.status);
+      try {
+        const text = await response.text();
+        if (text && text.length <= 8192) {
+          const parsed: unknown = JSON.parse(text);
+          if (
+            parsed &&
+            typeof parsed === "object" &&
+            typeof (parsed as { error?: unknown }).error === "string" &&
+            SAFE_RELAY_ERROR.test((parsed as { error: string }).error)
+          ) {
+            relayError = (parsed as { error: string }).error;
+          }
+        }
+      } catch {
+        // Keep the status-derived code; never surface response text.
+      }
+      throw new GatewayRelayError(relayError, response.status, relayError);
     }
-    if (method === "POST" && path.endsWith("/code")) {
+
+    if (method === "DELETE" || response.status === 204) {
       await response.body?.cancel().catch(() => undefined);
-      return undefined;
+      return { status: response.status, json: undefined };
     }
-    let parsed: unknown;
+
+    let text = "";
     try {
-      parsed = await response.json();
+      text = await response.text();
     } catch {
-      throw new GatewayRelayError("gateway_relay_invalid_response");
+      throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
     }
-    return parsed;
+    if (!text) return { status: response.status, json: undefined };
+    try {
+      return { status: response.status, json: JSON.parse(text) as unknown };
+    } catch {
+      throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
+    }
   }
 
   return {
     async start(input) {
-      const raw = await request("POST", "/v1/sign-in/attempts", START_TIMEOUT_MS, input);
-      const parsed = startResponseSchema.safeParse(raw);
-      if (!parsed.success) throw new GatewayRelayError("gateway_relay_invalid_response");
-      const result: GatewayRelayStartResult = {};
-      if (parsed.data.authorizationUrl !== undefined) result.authorizationUrl = parsed.data.authorizationUrl;
-      if (parsed.data.userCode !== undefined) result.userCode = parsed.data.userCode;
-      if (parsed.data.expiresAt !== undefined) result.expiresAt = parsed.data.expiresAt;
-      return result;
+      const response = await request("POST", "/signin/v1/attempts", START_TIMEOUT_MS, {
+        provider: input.provider,
+        expect_email: input.expectEmail,
+      });
+      const parsed = startResponseSchema.safeParse(response.json);
+      if (!parsed.success) {
+        throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
+      }
+      return {
+        attemptId: parsed.data.attempt_id,
+        provider: parsed.data.provider,
+        expiresAt: parsed.data.expires_at,
+        link: parsed.data.link,
+      };
     },
-    async submitCode(sessionId, code) {
-      await request(
+
+    async submitCode(attemptId, code) {
+      const response = await request(
         "POST",
-        `/v1/sign-in/attempts/${encodeURIComponent(sessionId)}/code`,
+        `/signin/v1/attempts/${encodeURIComponent(attemptId)}/code`,
         SUBMIT_TIMEOUT_MS,
         { code },
       );
+      if (response.json !== undefined) {
+        const parsed = codeResponseSchema.safeParse(response.json);
+        if (!parsed.success) {
+          throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
+        }
+      }
     },
-    async status(sessionId) {
-      const raw = await request(
+
+    async status(attemptId) {
+      const response = await request(
         "GET",
-        `/v1/sign-in/attempts/${encodeURIComponent(sessionId)}`,
+        `/signin/v1/attempts/${encodeURIComponent(attemptId)}`,
         STATUS_TIMEOUT_MS,
       );
-      const parsed = statusResponseSchema.safeParse(raw);
-      if (!parsed.success) throw new GatewayRelayError("gateway_relay_invalid_response");
-      const result: GatewayRelayStatusResult = { status: parsed.data.status };
-      if (parsed.data.email !== undefined) result.email = parsed.data.email;
-      if (parsed.data.inferenceOk !== undefined) result.inferenceOk = parsed.data.inferenceOk;
+      const parsed = statusResponseSchema.safeParse(response.json);
+      if (!parsed.success) {
+        throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
+      }
+      const result: GatewayRelayStatusResult = { state: parsed.data.state };
+      if (parsed.data.saved_email !== undefined) result.savedEmail = parsed.data.saved_email;
+      if (parsed.data.credential_name !== undefined) result.credentialName = parsed.data.credential_name;
+      if (parsed.data.error_code !== undefined) result.errorCode = parsed.data.error_code;
       return result;
     },
-    async verify(sessionId) {
-      const raw = await request(
+
+    async verify(attemptId) {
+      const response = await request(
         "POST",
-        `/v1/sign-in/attempts/${encodeURIComponent(sessionId)}/verify`,
+        `/signin/v1/attempts/${encodeURIComponent(attemptId)}/verify`,
         VERIFY_TIMEOUT_MS,
       );
-      const parsed = verifyResponseSchema.safeParse(raw);
-      if (!parsed.success) throw new GatewayRelayError("gateway_relay_invalid_response");
-      const result: GatewayRelayVerifyResult = { inferenceOk: parsed.data.inferenceOk };
-      if (parsed.data.email !== undefined) result.email = parsed.data.email;
-      return result;
+      const parsed = verifyResponseSchema.safeParse(response.json);
+      if (!parsed.success) {
+        throw new GatewayRelayError("gateway_relay_invalid_response", response.status);
+      }
+      return {
+        verdict: parsed.data.verdict,
+        model: parsed.data.model,
+        httpStatus: parsed.data.http_status,
+      };
+    },
+
+    async cancel(attemptId) {
+      await request(
+        "DELETE",
+        `/signin/v1/attempts/${encodeURIComponent(attemptId)}`,
+        CANCEL_TIMEOUT_MS,
+      );
     },
   };
 }

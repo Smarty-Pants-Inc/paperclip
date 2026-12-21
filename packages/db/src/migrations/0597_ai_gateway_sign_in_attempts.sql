@@ -1,10 +1,11 @@
 -- paperclip:migration-compat online_compatible: one new table no earlier release reads or writes; the previous release runs unchanged.
 CREATE TABLE IF NOT EXISTS "ai_gateway_sign_in_attempts" (
-	"id" uuid PRIMARY KEY DEFAULT gen_random_uuid() NOT NULL,
+	"id" text PRIMARY KEY NOT NULL,
 	"company_id" uuid NOT NULL,
 	"started_by_user_id" text NOT NULL,
 	"provider" text NOT NULL,
 	"account" text NOT NULL,
+	"expect_email" text NOT NULL,
 	"status" text DEFAULT 'waiting' NOT NULL,
 	"email" text,
 	"email_matches" boolean,

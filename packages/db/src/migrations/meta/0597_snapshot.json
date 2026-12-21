@@ -5740,10 +5740,9 @@
       "columns": {
         "id": {
           "name": "id",
-          "type": "uuid",
+          "type": "text",
           "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
+          "notNull": true
         },
         "company_id": {
           "name": "company_id",
@@ -5765,6 +5764,12 @@
         },
         "account": {
           "name": "account",
+          "type": "text",
+          "primaryKey": false,
+          "notNull": true
+        },
+        "expect_email": {
+          "name": "expect_email",
           "type": "text",
           "primaryKey": false,
           "notNull": true

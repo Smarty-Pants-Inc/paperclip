@@ -294,6 +294,12 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
     if (!userId) throw forbidden("A responsible user is required");
     return userId;
   }
+  function gatewayBoardOnly(req: Request): void {
+    assertBoardOrAgent(req);
+    if (req.actor.type === "agent") {
+      throw forbidden("Gateway sign-in is available only in the browser.");
+    }
+  }
   router.get("/companies/:companyId/ai-connections/gateway/availability", managementGuard("connections:configure", "GET /companies/:companyId/ai-connections/gateway/availability", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
     assertBoardOrAgent(req);
@@ -303,7 +309,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   });
   router.post("/companies/:companyId/ai-connections/gateway/attempts", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/gateway/attempts", { personal: true }), validate(aiGatewaySignInStartSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoardOrAgent(req);
+    gatewayBoardOnly(req);
     assertCompanyAccess(req, companyId);
     const userId = gatewayUser(req);
     const body = aiGatewaySignInStartSchema.parse(req.body);
@@ -318,7 +324,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   });
   router.post("/companies/:companyId/ai-connections/gateway/attempts/:sessionId/code", managementGuard("connections:configure", "POST /companies/:companyId/ai-connections/gateway/attempts/:sessionId/code", { personal: true }), validate(aiGatewaySignInCodeSchema), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoardOrAgent(req);
+    gatewayBoardOnly(req);
     assertCompanyAccess(req, companyId);
     const userId = gatewayUser(req);
     const body = aiGatewaySignInCodeSchema.parse(req.body);
@@ -334,7 +340,7 @@ export function aiConnectionRoutes(db: Db, options: Parameters<typeof supportsLo
   });
   router.get("/companies/:companyId/ai-connections/gateway/attempts/:sessionId", managementGuard("connections:configure", "GET /companies/:companyId/ai-connections/gateway/attempts/:sessionId", { personal: true }), async (req, res) => {
     const companyId = req.params.companyId as string;
-    assertBoardOrAgent(req);
+    gatewayBoardOnly(req);
     assertCompanyAccess(req, companyId);
     const userId = gatewayUser(req);
     res.setHeader("Cache-Control", "no-store");

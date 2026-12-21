@@ -2,20 +2,22 @@ import { boolean, index, pgTable, text, timestamp, uuid } from "drizzle-orm/pg-c
 import { companies } from "./companies.js";
 
 /**
- * Durable attempt state for gateway sign-in. The browser code and the
- * authorization link are deliberately absent: they exist only in the HTTP
- * exchange with the user's browser and the single relay request.
+ * Durable attempt state for gateway sign-in. The relay mints the text
+ * attempt id. The browser code and the authorization link are deliberately
+ * absent: they exist only in the HTTP exchange with the user's browser and the
+ * single relay request.
  */
 export const aiGatewaySignInAttempts = pgTable(
   "ai_gateway_sign_in_attempts",
   {
-    id: uuid("id").primaryKey().defaultRandom(),
+    id: text("id").primaryKey().notNull(),
     companyId: uuid("company_id")
       .notNull()
       .references(() => companies.id, { onDelete: "cascade" }),
     startedByUserId: text("started_by_user_id").notNull(),
     provider: text("provider").$type<"anthropic" | "openai">().notNull(),
     account: text("account").notNull(),
+    expectEmail: text("expect_email").notNull(),
     status: text("status")
       .$type<"waiting" | "checking" | "verified" | "failed" | "cancelled">()
       .notNull()

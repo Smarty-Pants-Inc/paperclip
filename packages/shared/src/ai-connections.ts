@@ -374,7 +374,6 @@ export type AiGatewaySignInStatus = "waiting" | "checking" | "verified" | "faile
 export interface AiGatewaySignInStartResult {
   sessionId: string;
   authorizationUrl?: string;
-  userCode?: string;
   expiresAt: string;
 }
 export interface AiGatewaySignInState {
