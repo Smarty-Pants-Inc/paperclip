@@ -2790,7 +2790,7 @@ export function heartbeatService(
         issueId &&
         issueContext &&
         !saved && !automaticCrash && !removal && !isResolvedInteractionContinuationWakeContext(context) &&
-        !(context.stopRelay === true && await isStopRelayDelivery(db, { companyId: run.companyId,
+        !(issueContext.status === "blocked" && context.stopRelay === true && await isStopRelayDelivery(db, { companyId: run.companyId,
           issueId, agentId: run.agentId, runId: run.id })) &&
         shouldAutoCheckoutIssueForWake({
           contextSnapshot: context,

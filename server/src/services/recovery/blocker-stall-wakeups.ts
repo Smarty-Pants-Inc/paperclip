@@ -448,6 +448,9 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
         const keys = stopKey ? [idempotencyKey, stopKey] : [idempotencyKey];
         const [prior] = await db.select({
           hasStop: stopKey ? sql<boolean>`bool_or(${agentWakeupRequests.idempotencyKey} = ${stopKey})` : sql<boolean>`false`,
+          // Count one outbox, not both the intent and its refused dispatch.
+          skipped: stopKey ? sql<number>`count(*) filter (where ${agentWakeupRequests.idempotencyKey} = ${stopKey}
+            and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer' and ${agentWakeupRequests.status} = 'skipped')::int` : sql<number>`0`,
           delivered: sql<boolean>`coalesce(bool_or(${and(inArray(agentWakeupRequests.status, DELIVERED_OR_PENDING_WAKE_STATUSES),
             stopKey ? sql`not (${agentWakeupRequests.idempotencyKey} = ${stopKey} and ${agentWakeupRequests.status} = 'coalesced'
               and ${agentWakeupRequests.requestedByActorId} = 'native-status-committer')` : undefined)}), false)`,
@@ -467,12 +470,19 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           runs: sql<number>`count(*)::int`,
           lastAt: sql<string | null>`max(coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}))`,
         }).from(heartbeatRuns)
-          .where(and(eq(heartbeatRuns.companyId, stall.companyId), eq(heartbeatRuns.status, "failed"),
+          .where(and(eq(heartbeatRuns.companyId, stall.companyId),
+            stopKey ? inArray(heartbeatRuns.status, ["failed", "timed_out"]) : eq(heartbeatRuns.status, "failed"),
             sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${waiter.id}`,
             carriesStall));
-        const failedRuns = Number(failed?.runs ?? 0);
+        const failedRuns = Number(failed?.runs ?? 0) + Number(prior?.skipped ?? 0);
+        const cap = stopKey ? { companyId: stall.companyId, blockerId: stall.issueId, issueId: waiter.id,
+          agentId: waiter.assigneeAgentId!, actionId: stall.actionId, dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS) } : null;
         if (failedRuns >= MAX_FAILED_STALL_DELIVERIES) {
-          if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
+          if (cap) {
+            const { deliverCapNotice } = await import("./continuation-refusal-relay.js");
+            await deliverCapNotice(db, { ...cap, exhausted: true });
+            result.failed += 1;
+          } else if (maker) await recheckRefusedAssignment(db, { companyId: stall.companyId, sourceIssueId: stall.issueId,
             id: stall.actionId, cause: stall.cause, ownerType: stall.ownerType }, "exhausted");
           else result.alreadyWoken += 1;
           continue;
@@ -505,11 +515,17 @@ export async function wakeWaitersOfStalledIssues(db: Db, enqueueWakeup: BlockerS
           retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
           continue;
         }
-        if (stopKey && prior?.hasStop) {
-          const { retryDependencyStop } = await import("./continuation-refusal-relay.js");
-          if (await retryDependencyStop(db, { companyId: stall.companyId, blockerId: stall.issueId,
-            issueId: waiter.id, agentId: waiter.assigneeAgentId!, idempotencyKey: stopKey,
-            dueBefore: new Date(Date.now() - REFUSED_WAKE_RETRY_MS) })) result.woken += 1;
+        if (cap) {
+          // The first eligible pass can be long after the refusal. Never fall
+          // through to a detailed stall, even if no original wake was written.
+          const { issueTreeControlService } = await import("../issue-tree-control.js");
+          if (await issueTreeControlService(db).getActivePauseHoldGate(cap.companyId, cap.issueId)) {
+            result.deferred += 1;
+            retryAt(Date.now() + REFUSED_WAKE_RETRY_MS);
+            continue;
+          }
+          const { deliverCapNotice } = await import("./continuation-refusal-relay.js");
+          if (await deliverCapNotice(db, cap)) result.woken += 1;
           else result.deferred += 1;
           continue;
         }
