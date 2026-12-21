@@ -34,6 +34,7 @@ import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from 
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
 import { bindAccount } from "@/lib/account-scope";
 import { hasUnverifiedSession } from "@/lib/cached-session";
+import { useHoldUnverifiedSavedPaint, useUnverifiedSession } from "@/hooks/useUnverifiedSession";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
@@ -6481,11 +6482,18 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(() =>
     readyForImmediateReveal ? historyKey : undefined,
   );
+  const sessionUnverified = useUnverifiedSession(queryClient);
+  const holdSavedPaint = useHoldUnverifiedSavedPaint(queryClient);
   // Revealing the cached header also exposes the thread and stays latched
   // after reconnect. A failed health probe cannot verify the saved viewer.
-  const revealCachedHeader = connectionStatus !== "online" && !hasUnverifiedSession(queryClient) && Boolean(threadHeader || pinnedThreadHeader);
+  const revealCachedHeader = connectionStatus !== "online" && !sessionUnverified && Boolean(threadHeader || pinnedThreadHeader);
   const threadHeaderRest = <>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>;
-  const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal;
+  // Restored history is not revealed while the saved session is unverified and the
+  // server is reachable (the identity answer is pending). In a declared outage the
+  // earlier reveal rules apply, including the cached header's own verified check.
+  // A verified owner still reveals the saved chat immediately while other reads are held.
+  const historyRevealed = !holdSavedPaint
+    && (revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal);
   // The still-loading notice reports a first load that outlived its reveal
   // budget. Once that load has finished, the short reads of a later turn (a
   // new run's first activity read, a finished run's refresh) are not a stall.
