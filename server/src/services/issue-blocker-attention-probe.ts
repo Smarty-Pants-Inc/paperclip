@@ -14,10 +14,22 @@ export type BlockedRootProbeRow = {
 
 export type BlockerHoldRuns = Awaited<ReturnType<typeof providerHoldRuns>>;
 
+/** A fresh continuation that backed off to an hourly re-check is the system's
+ * own scheduled work for that same source run, not a reason for a person to
+ * act. A passed nextCheckAt with no run yet, or a check that already decided
+ * it cannot continue, does not cover. */
+function freshContinuationBackoff(nowMs = Date.now()) {
+  const { evidence } = issueRecoveryActions;
+  return sql<boolean>`(${evidence}#>>'{freshContinuationCheck,kind}' = 'backoff'
+    and case when coalesce(${evidence}#>>'{freshContinuationCheck,nextCheckAt}', '') ~ '^[0-9]+$'
+      then (${evidence}#>>'{freshContinuationCheck,nextCheckAt}')::bigint else 0 end > ${nowMs}
+    and coalesce(${evidence}#>>'{freshContinuationCheck,sourceRunId}', ${evidence}->>'runId') = ${evidence}->>'runId')`;
+}
+
 /** A resolved no-replay decision can still owe a file save. Only the system's
  * current adoption of that same source covers the task, not the historical
  * decision itself or an exhausted generation returned to the board. */
-function savingFiles() {
+function savingFiles(nowMs = Date.now()) {
   const { status, outcome, ownerType, evidence } = issueRecoveryActions;
   return sql<boolean>`(${status} = 'resolved' and ${outcome} = 'blocked' and ${ownerType} = 'system'
     and ${evidence} ? 'systemRecovery' and ${evidence}->'siblingWorkspaceRecovery' is null
@@ -27,7 +39,8 @@ function savingFiles() {
     and ${evidence}#>>'{automaticRecovery,runId}' = ${evidence}->>'runId'
     and ${evidence}#>>'{systemRecovery,schema}' = 'paperclip.system-recovery.v1'
     and ${evidence}#>>'{systemRecovery,sourceRunId}' = ${evidence}->>'runId'
-    and ${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running'))`;
+    and (${evidence}#>>'{systemRecovery,state}' in ('scheduled', 'running')
+      or ${freshContinuationBackoff(nowMs)}))`;
 }
 
 export function blockerHoldCondition() {
@@ -41,21 +54,24 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
   const { savedWorkRecoveryPending } = await import("./recovery/assigned-work-invariant.js");
   const { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } = await import("./workspace-recovery-source.js");
   const { evidence } = issueRecoveryActions;
+  const now = new Date();
+  const nowMs = now.getTime();
   const rows = await db.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id,
     runId: heartbeatRuns.id, sourceFinishedAt: heartbeatRuns.finishedAt,
     state: sql<"scheduled" | "running">`${evidence}#>>'{systemRecovery,state}'`,
     nextAttemptAt: sql<unknown>`${evidence}#>'{systemRecovery,nextAttemptAt}'`,
     activeAt: sql<unknown>`${evidence}->'systemRecoveryActiveAt'`,
+    freshContinuationBackoff: freshContinuationBackoff(nowMs),
   }).from(issueRecoveryActions).innerJoin(heartbeatRuns, and(eq(heartbeatRuns.companyId, issueRecoveryActions.companyId),
     eq(heartbeatRuns.id, canonicalExecutionUuid(sql`${evidence}->>'runId'`))))
     // The old run can still owe files after reassignment, but it cannot do the new owner's work.
     .innerJoin(issues, and(eq(issues.companyId, issueRecoveryActions.companyId),
       eq(issues.id, issueRecoveryActions.sourceIssueId), eq(issues.assigneeAgentId, heartbeatRuns.agentId)))
     .where(and(eq(issueRecoveryActions.companyId, companyId), inArray(issueRecoveryActions.id, actionIds),
-      savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
-  const now = new Date();
+      savingFiles(nowMs), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
   const epoch = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
-  return rows.filter(row => savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
+  return rows.filter(row => row.freshContinuationBackoff
+      || savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
     .map(row => row.issueId);
 }
 
