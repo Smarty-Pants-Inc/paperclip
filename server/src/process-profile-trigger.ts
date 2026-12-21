@@ -16,10 +16,22 @@ import { resolvePaperclipHomeDir } from "./home-paths.js";
 // every instance's data and agent workspaces). Any other directory is refused
 // once, in the log, and nothing runs. The request file must be a regular file of
 // this user with no group or other write access, at most 1 KiB; the same file is
-// read again only after it changes. Before a capture, the directory's files of
-// this trigger must hold under PROCESS_PROFILE_DIR_MAX_BYTES and the disk must
-// keep PROCESS_PROFILE_MIN_FREE_BYTES free; a profile that would pass the budget
-// is not written.
+// read again only after it changes.
+//
+// The directory's budget, PROCESS_PROFILE_DIR_MAX_BYTES, holds across all the
+// server's processes with no lock. Before a capture a process writes its own
+// reservation, <id>-<pid>.reserve, for one capture's two files (profile and summary,
+// PROCESS_PROFILE_CAPTURE_RESERVE_BYTES), and only then counts the directory:
+// every capture counts as the larger of its files and its live reservation. If
+// the count passes the budget, the process removes its reservation and does not
+// capture. Of any two processes, at least one counts the other's reservation, so
+// together they never pass the budget; two racing near the limit may both refuse.
+// A capture's files are written only if both fit its reservation, and the
+// reservation is removed after both are published. A reservation from a process
+// that was killed expires PROCESS_PROFILE_RESERVATION_GRACE_MS after its capture
+// would have ended: from then on it is neither counted nor kept. Partial files
+// left by a killed capture still count, because they use the disk; the operator
+// removes them. The disk must also keep PROCESS_PROFILE_MIN_FREE_BYTES free.
 //
 // Every ten
 // seconds each server process checks for `<dir>/request`, a JSON file such as
@@ -44,9 +56,12 @@ const DEFAULT_SECONDS = 60;
 const SAMPLING_INTERVAL_US = 1_000;
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,47}$/;
 export const PROCESS_PROFILE_DIR_MAX_BYTES = 512 * 1024 * 1024;
+/** One capture's two files. A 60 s capture of a loaded server measured 4.1 MB with a 4.3 KB summary; 48 MiB leaves room for 300 s on a busier process. */
+export const PROCESS_PROFILE_CAPTURE_RESERVE_BYTES = 48 * 1024 * 1024;
+export const PROCESS_PROFILE_RESERVATION_GRACE_MS = 5 * 60_000;
 export const PROCESS_PROFILE_MIN_FREE_BYTES = 1024 * 1024 * 1024;
 const REQUEST_MAX_BYTES = 1024;
-const OUTPUT_RE = /^[a-z0-9][a-z0-9-]{0,47}-\d+\.(?:cpuprofile|json)(?:\.partial)?$/;
+const OUTPUT_RE = /^([a-z0-9][a-z0-9-]{0,47}-\d+)\.(cpuprofile|json|reserve)(?:\.partial)?$/;
 
 /** Why the directory may not be used, or null when it is the operator's own private directory. */
 export async function refuseProfileDir(dir: string, home = resolvePaperclipHomeDir()): Promise<string | null> {
@@ -64,23 +79,39 @@ export async function refuseProfileDir(dir: string, home = resolvePaperclipHomeD
   return null;
 }
 
-/** Bytes left under PROCESS_PROFILE_DIR_MAX_BYTES, counting only this trigger's files in the directory. */
-async function remainingBudget(dir: string): Promise<number> {
-  let used = 0;
-  for (const name of await readdir(dir)) {
-    if (!OUTPUT_RE.test(name)) continue;
-    const st = await lstat(join(dir, name)).catch(() => null);
-    if (st?.isFile()) used += st.size;
-  }
-  return PROCESS_PROFILE_DIR_MAX_BYTES - used;
+/** When a reservation stops counting: from its own record, or from its file's time if the record is unreadable. */
+async function reservationExpiry(path: string, mtimeMs: number): Promise<number> {
+  const fallback = mtimeMs + PROCESS_PROFILE_MAX_SECONDS * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS;
+  try {
+    const value = JSON.parse(await readFile(path, "utf8")) as { expiresAt?: unknown };
+    return typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt) ? Math.min(value.expiresAt, fallback) : fallback;
+  } catch { return fallback; }
 }
 
-/** Why a capture may not start for lack of room, or null. */
-async function refuseForDisk(dir: string): Promise<string | null> {
-  if (await remainingBudget(dir) <= 0) return "directory_budget_full";
+/** Bytes this trigger holds in the directory: for each capture, the larger of its files and its live reservation. */
+async function directoryUse(dir: string, now = Date.now()): Promise<number> {
+  const captures = new Map<string, { files: number; reserved: number }>();
+  for (const name of await readdir(dir)) {
+    const match = OUTPUT_RE.exec(name);
+    if (!match) continue;
+    const capture = captures.get(match[1]!) ?? { files: 0, reserved: 0 };
+    captures.set(match[1]!, capture);
+    const path = join(dir, name);
+    const st = await lstat(path).catch(() => null);
+    if (!st?.isFile()) continue;
+    if (match[2] !== "reserve" || name.endsWith(".partial")) { capture.files += st.size; continue; }
+    // An expired reservation belongs to a capture that cannot still be writing: drop it.
+    if (await reservationExpiry(path, st.mtimeMs) <= now) { await unlink(path).catch(() => undefined); continue; }
+    capture.reserved += PROCESS_PROFILE_CAPTURE_RESERVE_BYTES;
+  }
+  let used = 0;
+  for (const capture of captures.values()) used += Math.max(capture.files, capture.reserved);
+  return used;
+}
+
+async function freeDiskBytes(dir: string): Promise<number> {
   const fsStat = await statfs(dir);
-  if (Number(fsStat.bavail) * Number(fsStat.bsize) < PROCESS_PROFILE_MIN_FREE_BYTES) return "disk_nearly_full";
-  return null;
+  return Number(fsStat.bavail) * Number(fsStat.bsize);
 }
 
 type ProfileRequest = { id: string; seconds: number };
@@ -144,12 +175,6 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
     const windowMs = performance.now() - t0;
     const used = process.cpuUsage(cpu);
     const profileText = JSON.stringify(profile);
-    // The claimed .partial is still empty, so the budget counts only finished files.
-    if (Buffer.byteLength(profileText) > await remainingBudget(dir)) throw new Error("process_profile_directory_budget_full");
-    await profileFile.writeFile(profileText);
-    await profileFile.close();
-    profilePartial = false;
-    await publish(`${base}.cpuprofile`);
     const summary = {
       schema: "paperclip.process-profile.v1",
       id: request.id, pid: process.pid, title: process.title, buildRevision: readBuildCommit(),
@@ -163,9 +188,17 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
       resourceUsage: process.resourceUsage(),
       uptimeSeconds: Math.round(process.uptime()),
     };
+    const summaryText = JSON.stringify(summary, null, 2);
+    // Both files must fit the capture's reservation, which the budget already counted.
+    if (Buffer.byteLength(profileText) + Buffer.byteLength(summaryText) > PROCESS_PROFILE_CAPTURE_RESERVE_BYTES)
+      throw new Error("process_profile_larger_than_reservation");
+    await profileFile.writeFile(profileText);
+    await profileFile.close();
+    profilePartial = false;
+    await publish(`${base}.cpuprofile`);
     const jsonFile = await open(`${base}.json.partial`, "wx", 0o600);
     jsonPartial = true;
-    try { await jsonFile.writeFile(JSON.stringify(summary, null, 2)); } finally { await jsonFile.close(); }
+    try { await jsonFile.writeFile(summaryText); } finally { await jsonFile.close(); }
     jsonPartial = false;
     await publish(`${base}.json`);
     log("process profile written", { id: request.id, seconds: request.seconds, file: `${base}.cpuprofile` });
@@ -219,9 +252,20 @@ export function startProcessProfileTrigger(options: {
       // At most one attempt for each id in this process, whether it works or not.
       if (answered.has(request.id)) return;
       answered.add(request.id);
-      const diskRefusal = await refuseForDisk(dir);
-      if (diskRefusal) { options.log("process profile request refused", { reason: diskRefusal, id: request.id }); return; }
-      await profileOnce(dir, request, options.log);
+      // Reserve first, count second: see the note at the top of this file.
+      const reservation = join(dir, `${request.id}-${process.pid}.reserve`);
+      const reserved = await open(reservation, "wx", 0o600);
+      try {
+        try {
+          await reserved.writeFile(JSON.stringify({ schema: "paperclip.process-profile-reservation.v1", pid: process.pid,
+            bytes: PROCESS_PROFILE_CAPTURE_RESERVE_BYTES,
+            expiresAt: Date.now() + request.seconds * 1000 + PROCESS_PROFILE_RESERVATION_GRACE_MS }));
+        } finally { await reserved.close(); }
+        const refusal = await directoryUse(dir) > PROCESS_PROFILE_DIR_MAX_BYTES ? "directory_budget_full"
+          : await freeDiskBytes(dir) < PROCESS_PROFILE_MIN_FREE_BYTES ? "disk_nearly_full" : null;
+        if (refusal) { options.log("process profile request refused", { reason: refusal, id: request.id }); return; }
+        await profileOnce(dir, request, options.log);
+      } finally { await unlink(reservation).catch(() => undefined); }
     } catch (error) {
       options.log("process profile failed", { error: error instanceof Error ? error.message : String(error) });
     } finally {
