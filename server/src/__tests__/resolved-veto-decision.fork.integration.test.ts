@@ -123,9 +123,9 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     const runs = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), ne(heartbeatRuns.id, runId),
       sql`${heartbeatRuns.contextSnapshot}->>'wakeReason' is distinct from 'issue_disposition_repair'`));
     const approve = () => db.update(approvals).set({ status: "approved" }).where(eq(approvals.id, approval!.id));
-    async function sweep(drainFirst = false) {
+    async function sweep(drainFirst = false, checkAssignedWork = true) {
       const worker = heartbeatService(db);
-      await worker.checkAssignedWorkInvariant(scope);
+      if (checkAssignedWork) await worker.checkAssignedWorkInvariant(scope);
       await settleUnrecoverableExecutions(db);
       await continueHeldExecutions(db);
       if (drainFirst) await worker.resumeDeferredExecutionReceipts({ companyId });
@@ -618,7 +618,30 @@ describeAttentionEmbeddedPostgres("board review of terminal refusals after recov
     if (scenario !== "no crash") await h.db.update(heartbeatRuns).set({ errorCode: crash })
       .where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, f.runId)));
     await f.approve();
-    if (scenario !== "no receipt") await f.intent();
+    if (scenario === "no receipt") {
+      // The assigned-work sweep may itself create a skipped reconciliation
+      // receipt when its process budget is free. Test the no-receipt boundary
+      // before that independent writer, without relying on other tests' pacing.
+      for (let pass = 0; pass < 2; pass++) {
+        resetBacklogContinuationPacingForTests(h.db);
+        await f.sweep(pass === 1, false);
+        expect(await f.wakes()).toEqual([]);
+        expect((await f.readAction()).status).toBe("resolved");
+        expect(await f.cards()).toHaveLength(0);
+        expect(await f.runs()).toHaveLength(0);
+      }
+      // Give the independent worker its own explicit diagnostic, irrespective
+      // of process pacing. It can now surface a decision, never start a run.
+      await f.submit();
+      await f.sweep();
+      await f.sweep(true);
+      expect(await f.wakes()).toContainEqual(expect.objectContaining({ status: "skipped", reason: "execution_reconciliation_required",
+        payload: expect.objectContaining({ executionWait: expect.objectContaining({ recoveryActionId: f.actionId }) }) }));
+      expect(await f.cards()).toHaveLength(1);
+      expect(await f.runs()).toHaveLength(0);
+      return;
+    }
+    await f.intent();
     if (scenario === "Stop") await h.db.insert(personStopReceipts).values({ runId: f.runId });
     await f.sweep();
     resetBacklogContinuationPacingForTests(h.db);
