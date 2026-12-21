@@ -18,7 +18,13 @@ export function managedAiSessionFingerprintConfig(
   config: Record<string, unknown>,
   managedHome: string | undefined,
 ): Record<string, unknown> {
-  if (!managedHome) return config;
+  const routing = config.managedAiRouting;
+  let fingerprintRouting: Record<string, unknown> | undefined;
+  if (routing && typeof routing === "object" && !Array.isArray(routing)) {
+    const { models: _models, ...withoutModels } = routing as Record<string, unknown>;
+    fingerprintRouting = withoutModels;
+  }
+  if (!managedHome) return fingerprintRouting ? { ...config, managedAiRouting: fingerprintRouting } : config;
   const env = { ...(config.env as Record<string, unknown> | undefined) };
   const stable = managedAiHomeEnvironment("<managed-ai-home>");
   for (const [key, value] of Object.entries(managedAiHomeEnvironment(managedHome))) {
@@ -41,6 +47,7 @@ export function managedAiSessionFingerprintConfig(
   return {
     ...config,
     env,
+    ...(fingerprintRouting ? { managedAiRouting: fingerprintRouting } : {}),
     ...(managed?.sessionIdentity
       ? { managedAiConnection: { ...managed, identity: managed.sessionIdentity } }
       : {}),
