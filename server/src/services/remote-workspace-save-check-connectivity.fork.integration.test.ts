@@ -10,6 +10,8 @@ import { agents, companies, createDb, executionWorkspaces, heartbeatRunEvents, h
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { finishWorkspaceSaveCheck, WORKSPACE_SAVE_CHECK_EVENT_TYPE } from "./native-runtime/native-workspace-save-check.js";
+import { workspaceSaveRestCause } from "./native-runtime/native-workspace-failure.js";
+import { remoteWorkspaceFailureCause } from "./remote-workspace-transport.js";
 import {
   readRemoteWorkspaceSaveCheck,
   remoteWorkspaceCaptureFailureMessage,
@@ -88,10 +90,13 @@ describe.skipIf(process.platform === "win32")("the finish save check runs the ca
     const workspace = await missingBlobsWithoutPromisor("missing-blobs");
     expect(await missingObjects(workspace)).toHaveLength(3);
     await expect(check(workspace)).rejects.toThrow(/^remote_workspace_archive_git_object_missing$/);
-    await expect(capture(workspace, path.join(root, "missing.pcws")))
-      .rejects.toThrow(/^remote_workspace_archive_git_object_missing$/);
+    const refusal = await capture(workspace, path.join(root, "missing.pcws")).then(() => null, (error: Error) => error);
+    expect(refusal?.message).toBe("remote_workspace_archive_git_object_missing");
     expect(remoteWorkspaceCaptureFailureMessage({ message: "remote_workspace_archive_git_object_missing" }))
       .toBe("remote_workspace_archive_git_object_missing");
+    // The save's failure survives transport redaction, names the cause, and rests for the agent instead of a retry.
+    expect(remoteWorkspaceFailureCause(refusal)).toBe("remote_workspace_archive_git_object_missing");
+    expect(workspaceSaveRestCause(refusal)).toBe("git_object_missing");
 
     // The real check script runs workspaceArchive in a sandbox-like process; the finish reads its refusal back.
     const { stdout } = await run(process.execPath, ["-e", remoteWorkspaceCheckScript(), workspace], {
