@@ -106,12 +106,18 @@ export function createOAuthCatalogCompletion(db: Db, finishGalleryAppConnection:
           )
         : [],
     );
+    // A custom remote MCP server has no reviewed gallery defaults. Its OAuth
+    // completion enables read tools only; write and destructive tools wait for
+    // the board's finish step to enable them or make them ask-first.
+    const customRemoteMcp = input.connection.transport === "mcp_remote"
+      && !input.connection.config.sourceTemplateKey;
     // A managed setup activates what it held, because no person reviews it one tool at a time. A new write tool that a refresh found on
     // a retained catalog is not part of that setup: nobody has seen it, so it stays quarantined for a person's review.
     const enabledCatalog = input.catalog.filter(
       (entry) =>
-        entry.status === "active" ||
-        (input.activateQuarantined === true && entry.status === "quarantined" && entry.quarantineReason !== NEW_WRITE_TOOL_REASON),
+        (!customRemoteMcp || entry.riskLevel === "read") &&
+        (entry.status === "active" ||
+          (input.activateQuarantined === true && entry.status === "quarantined" && entry.quarantineReason !== NEW_WRITE_TOOL_REASON)),
     );
     const finished = await finishGalleryAppConnection(
       input.connection.companyId,
