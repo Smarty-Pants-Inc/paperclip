@@ -5,6 +5,7 @@ import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRu
   nativeRunFinalizations } from "@paperclipai/db";
 import { createIsolatedTestHome } from "../../__tests__/helpers/isolated-test-home.js";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { isAiAuthenticationActionRequired } from "../ai-auth-failure.js";
 import { heartbeatService } from "../heartbeat.js";
 
 // An Antigravity launch that refuses for an account setting (credits not off
@@ -178,6 +179,47 @@ describe("Google Antigravity account refusal at session.open", () => {
       attempt: { ...received, message: String(received.message).replace(CANARY, "***REDACTED***") },
     });
     expect(JSON.stringify({ runs: result.runs, coordinator: result.coordinator, holds: result.holds })).not.toContain(CANARY);
+  }, 120_000);
+
+  // providerFailure keeps the first attempt's failure, as for any retried run. A typed account refusal that then ends
+  // the run is stored beside it, and the account repair reads that.
+  const typedSignIn = typedFailure("AGY_SIGN_IN_REQUIRED", "authentication", "Google Antigravity sign-in is required on this host.");
+  const storedRefusal = {
+    failure: { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+      category: "authentication", retryability: "requires_action", providerCode: "AGY_SIGN_IN_REQUIRED",
+      message: expect.stringMatching(/sign-in is required/) },
+    observedAt: expect.any(String),
+  };
+  it("keeps an earlier untyped failure and stores the typed sign-in refusal beside it", async () => {
+    const { issueId } = await newAgentAndIssue("typed-after-untyped");
+    const result = await runToRest(issueId, open => open === 1
+      ? refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in status check gave no answer.")
+      : refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.", { sent: typedSignIn }));
+    const run = result.runs[0]!;
+    const resultJson = run.resultJson as Record<string, unknown> | null;
+    expect(result.opens).toBe(2);
+    expect(run.errorCode).toBe("native_provider_startup_rejected");
+    expect(resultJson?.providerFailure).toMatchObject({ provider: "antigravity", phase: "startup", category: "unknown",
+      message: expect.stringMatching(/gave no answer/) });
+    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal);
+    expect(resultJson?.receivedProviderFailure).toEqual(typedSignIn);
+    expect(isAiAuthenticationActionRequired(run)).toBe(true);
+  }, 120_000);
+
+  it("keeps an earlier Antigravity RPC timeout unchanged when a typed sign-in refusal ends the run", async () => {
+    const { issueId } = await newAgentAndIssue("typed-after-rpc-timeout");
+    // What the Runner sends for an ACP request that got no answer: an untyped startup failure.
+    const timeout = { schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+      category: "unknown", message: "Antigravity did not answer session/new in time.", retryability: "unknown" };
+    const result = await runToRest(issueId, open => open === 1
+      ? refusalError("ANTIGRAVITY_RPC_TIMEOUT", "Antigravity did not answer session/new in time.", { sent: timeout })
+      : refusalError("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.", { sent: typedSignIn }));
+    const run = result.runs[0]!;
+    const resultJson = run.resultJson as Record<string, unknown> | null;
+    expect(result.opens).toBe(2);
+    expect(resultJson?.providerFailure).toEqual(timeout);
+    expect(resultJson?.providerAccountRefusal).toMatchObject(storedRefusal);
+    expect(isAiAuthenticationActionRequired(run)).toBe(true);
   }, 120_000);
 
   it("retries an older Runner's sign-in refusal that has no typed evidence, as a timeout may have caused it", async () => {
