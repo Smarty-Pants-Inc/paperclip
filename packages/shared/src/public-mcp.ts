@@ -19,6 +19,8 @@ export interface McpConnectionRequest {
   agentConnection?: boolean;
   requestedWrite: boolean;
   requestedConfigure?: boolean;
+  /** True when this personal connection carries the signed-in person's instance administrator rights. */
+  instanceAdminRights?: boolean;
   offlineAccess: boolean;
   requiresSignIn: boolean;
   /** Fixed by the authorization request; null permits direct-instance selection. */
