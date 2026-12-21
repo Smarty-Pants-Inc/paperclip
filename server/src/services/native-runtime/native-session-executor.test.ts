@@ -18684,7 +18684,6 @@ describe("native session bounded recovery", () => {
         { category: "rate_limit", httpStatus: 429 },
         { category: "quota_exhausted", retryability: "requires_action", providerCode: "usageLimitExceeded",
           retryAt: new Date(Date.now() + 60_000).toISOString() },
-        { category: "model_unavailable", retryability: "requires_action" },
         { phase: "turn", category: "authentication", retryability: "requires_action" },
       ]) {
         const failure = sessionOpenFailure(startupFailure(fields));
@@ -18696,6 +18695,12 @@ describe("native session bounded recovery", () => {
       expect(nativeSessionFailureDisposition(3, new Date(), "provider_session_open_rejected")).toEqual({
         phase: "terminal_failure", failureCode: "native_session_retry_exhausted", nextAttemptAt: null,
       });
+      // A model refusal needs a different model on a local target too: no retry.
+      const refusal = sessionOpenFailure(startupFailure({ category: "model_unavailable", retryability: "requires_action" }));
+      expect(nativeRemoteStartupRejectionCode(nativeSessionFailureSourceCode(refusal), refusal, false))
+        .toBe("native_provider_model_rejected");
+      expect(nativeSessionFailureDisposition(1, new Date(), "native_provider_model_rejected"))
+        .toEqual({ phase: "terminal_failure", failureCode: "native_provider_model_rejected", nextAttemptAt: null });
     });
 
     it("settles a typed swarm or request-contract refusal at session.open without same-run retries", () => {
