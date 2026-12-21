@@ -25,7 +25,7 @@ import { afterEach, beforeEach, expect, vi } from "vitest";
 import {
   activityLog, agentTaskSessions, agentWakeupRequests, agents, authAccounts, authUsers, companies,
   companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
-  issueRecoveryActions, issues, nativeRunFinalizations, runIdentityContexts,
+  issueRecoveryActions, issues, nativeRunFinalizations, principalPermissionGrants, runIdentityContexts,
 } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -386,12 +386,11 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(next!.sessionIdBefore).toBe(f.sessionId);
   }, 60_000);
 
-  // (d) The saved person wake (the newest commenter's own deferred message) is the continuation carrier. It must not
-  // be rewritten to force a fresh session when the task's conversation is kept; it continues the kept conversation.
-  realProcessIt("does not rewrite a saved person wake to force a fresh session when the task has a kept conversation", async () => {
+  // A parked message is the person's own instruction, even with an intact checkpoint.
+  realProcessIt("keeps the saved wake's own author and fresh-session policy after an interrupted turn", async () => {
     const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed" });
     const context = await saveAndRecoverComment(f);
-    expect(context.forceFreshSession).not.toBe(true);
+    expect(context.forceFreshSession).toBe(true);
     expect(context.previousRunId).toBe(f.runId);
     expect(context.savedInputFreshContinuation).toMatchObject({ sourceRunId: f.runId });
     await occupySlot();
@@ -402,9 +401,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`,
       sql`${heartbeatRuns.id} <> ${f.priorRunId}`));
     expect(next, "the saved-input continuation run").toBeDefined();
-    expect(next!.contextSnapshot?.forceFreshSession).not.toBe(true);
-    expect(next!.sessionIdBefore).toBe(f.sessionId);
-    expect(next!.responsibleUserId, "the saved-input continuation acts for the task owner, not the commenter").toBe(owner);
+    expect(next!.contextSnapshot?.forceFreshSession).toBe(true);
+    expect(next!.responsibleUserId).toBe(commenter);
   }, 60_000);
 
   // A checkpoint that cannot be accepted (it names another session) must not silently be called kept: the task records
@@ -438,10 +436,10 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     return (wake!.payload as { _paperclipWakeContext?: Record<string, unknown> })._paperclipWakeContext ?? {};
   }
 
-  realProcessIt("a restart before provider work resumes the prior writer's unrevoked checkpoint", async () => {
+  realProcessIt("a restart without parked input resumes the prior writer's unrevoked checkpoint", async () => {
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
-    const context = await saveAndRecoverComment(f);
-    expect.soft(context.forceFreshSession).not.toBe(true);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
     await deliver();
     await drain();
     const all = await runs(f.issueId);
@@ -453,13 +451,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   realProcessIt("acts for the task owner after a forced start-over and resumes that conversation on the next ordinary run", async () => {
     const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed",
       checkpointSessionId: randomUUID(), issueStatus: "blocked" });
-    const context = await saveAndRecoverComment(f);
-    expect(context.forceFreshSession).toBe(true);
-    expect.soft(context.responsibleUserId).toBe(owner);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
     await deliver();
     await drain();
     const [startOver] = (await runs(f.issueId)).filter(run => run.id !== f.runId && run.id !== f.priorRunId);
-    expect(startOver?.status).toBe("succeeded");
+    expect(startOver).toMatchObject({ status: "succeeded", contextSnapshot: { forceFreshSession: true } });
     expect.soft(startOver!.responsibleUserId).toBe(owner);
     const saved = await pointer(f.issueId);
     expect(saved.lastRunId).toBe(startOver!.id);
@@ -622,7 +619,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     if (other) expect(accepted).toContainEqual({ id: other.id, user: owner, cause: "instruction" });
   }, 60_000);
 
-  realProcessIt.each([true, false])("a saved owner message keeps the previous session only at the recorded revision (edited: %s)", async edit => {
+  realProcessIt.each([true, false])("a saved owner message stays on the ordinary fresh path (edited: %s)", async edit => {
     const board = edit ? await openBoard() : null;
     const f = await keptConversationTask({ failedAfterTurn: true, realPrior: true });
     await db.update(issueComments).set({ authorUserId: owner }).where(and(eq(issueComments.companyId, companyId), eq(issueComments.id, f.commentId)));
@@ -642,8 +639,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await drain();
     const next = (await runs(f.issueId)).at(-1)!;
     expect(next.status, next.error ?? "saved owner input").toBe("succeeded");
-    expect(next.nativeSessionId === f.sessionId).toBe(!edit);
-    expect((await opens()).at(-1)).toBe(`${edit ? "thread/start" : "thread/resume"}:thread-${next.nativeSessionId}`);
+    expect(next.nativeSessionId).not.toBe(f.sessionId);
+    expect((await opens()).at(-1)).toBe(`thread/start:thread-${next.nativeSessionId}`);
   }, 60_000);
 
   realProcessIt("a valid queued Resume never gets a later Send as history, objective or turn input", async () => {
@@ -671,7 +668,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(submit).toEqual([{ runId: followup!.id }]);
   }, 60_000);
 
-  realProcessIt.each([true, false])("a queued revision keeps the authority of exactly the saved text (edited: %s)", async edited => {
+  realProcessIt.each([true, false])("a queued revision keeps the commenter's identity and account (edited: %s)", async edited => {
     const board = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
     await saveAndRecoverComment(f);
@@ -689,18 +686,74 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await release();
     await drain();
     const current = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
-    const person = edited ? commenter : owner;
-    expect.soft(current).toMatchObject({ status: "succeeded", responsibleUserId: person });
+    expect.soft(current).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { forceFreshSession: true } });
     const account = current.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined;
-    expect.soft(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, person]);
+    expect.soft(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, commenter]);
     const accepted = await db.select({ user: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause })
       .from(runIdentityContexts).where(and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.runId, carrier.id),
         eq(runIdentityContexts.messageId, f.commentId), eq(runIdentityContexts.status, "accepted")));
-    expect.soft(accepted).toEqual([{ user: person, cause: edited ? "instruction" : "restart_recovery" }]);
+    expect.soft(accepted).toEqual([{ user: commenter, cause: "instruction" }]);
     const submitted = await db.select({ carried: sql<boolean>`position(${body as string} in ${heartbeatRunEvents.payload}::text) > 0` })
       .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
         eq(heartbeatRunEvents.runId, carrier.id)));
     expect(submitted).toEqual([{ carried: true }]);
+  }, 60_000);
+
+  realProcessIt.each([true, false])("a saved opening and a later Send are submitted once under the commenter (edited: %s)", async edit => {
+    const board = await openBoard();
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    const release = await occupySlot();
+    await deliver();
+    await drain();
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier.status).toBe("queued");
+    const browser = await (edit ? board.signIn(commenter) : board.boardKey(commenter));
+    const path = `/api/issues/${f.issueId}/queued-comments`;
+    const { body: queue } = await browser.get(path).expect(200);
+    const opening = edit ? "Include the revised budget." : "The latest person input on this task.";
+    const later = "Append the December breakdown.";
+    if (edit) await browser.patch(`${path}/${f.commentId}`).send({ queueId: queue.queueId, revision: queue.revision, body: opening }).expect(200);
+    const sent = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: later }).expect(201);
+    await waitForCondition("Send admitted after edit", async () => (await taskWakes(f.issueId)).some(w => w.payload?.commentId === sent.body.id));
+    await release();
+    await drain();
+    await drain();
+    const submitted = await db.select({ runId: heartbeatRunEvents.runId,
+      opening: sql<boolean>`position(${opening} in ${heartbeatRunEvents.payload}::text) > 0`,
+      later: sql<boolean>`position(${later} in ${heartbeatRunEvents.payload}::text) > 0` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`${heartbeatRunEvents.runId} <> ${f.priorRunId}`));
+    expect.soft(submitted).toEqual([{ runId: carrier.id, opening: true, later: true }]);
+    const completed = (await runs(f.issueId)).filter(r => r.id !== f.runId && r.id !== f.priorRunId);
+    expect(completed).toMatchObject([{ id: carrier.id, status: "succeeded", responsibleUserId: commenter,
+      contextSnapshot: { aiConnection: { sessionIdentity: expect.stringContaining(`${grantId}:${commenter}:`) } } }]);
+  }, 60_000);
+
+  realProcessIt("a manual Pause before Pi dispatch keeps the saved opening for its commenter", async () => {
+    pi = true;
+    const board = await openBoard();
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
+      adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } })
+      .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    await saveAndRecoverComment(f);
+    await occupySlot();
+    await deliver();
+    await drain();
+    const carrier = (await runs(f.issueId)).at(-1)!;
+    expect(carrier.status).toBe("queued");
+    await db.insert(principalPermissionGrants).values({ companyId, principalType: "user", principalId: owner, permissionKey: "agents:create" });
+    const browser = await board.signIn(owner);
+    const pause = await browser.post(`/api/agents/${agentId}/pause`).send({});
+    expect([200, 202], pause.body.error).toContain(pause.status);
+    const cancelled = (await runs(f.issueId)).find(r => r.id === carrier.id)!;
+    expect(cancelled.status).toBe("cancelled");
+    expect.soft(cancelled.responsibleUserId).toBe(commenter);
+    expect(await opens()).toHaveLength(1);
+    const saved = (await taskWakes(f.issueId)).filter(w => w.status === "deferred_issue_execution" && w.payload?.commentId === f.commentId);
+    expect(saved).toMatchObject([{ runId: null, requestedByActorType: "user", requestedByActorId: commenter,
+      payload: { executionWait: { trigger: "pause_lifted" } } }]);
   }, 60_000);
 
   realProcessIt("a failed Pi setup hands the recovered instruction back to its author once", async () => {
@@ -745,7 +798,8 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   realProcessIt.each(["send first", "resume first"] as const)("a refused Resume cannot consume a deferred Send: %s", async order => {
     const board = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
-    await saveAndRecoverComment(f);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
     const release = await occupySlot();
     await deliver();
     await drain();
@@ -781,7 +835,7 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     expect(sends.map(r => [r.status, r.responsibleUserId, r.contextSnapshot?.resumeFromRunId ?? null])).toEqual([["succeeded", commenter, null]]);
   }, 60_000);
 
-  realProcessIt("a Send before promotion cannot overtake or append the saved recovery input", async () => {
+  realProcessIt("a Send before promotion folds in the same author's saved input once", async () => {
     const postAs = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
     await saveAndRecoverComment(f);
@@ -800,9 +854,9 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
       later: sql<boolean>`position('Follow up before recovery promotion' in ${heartbeatRunEvents.payload}::text) > 0` })
       .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
         sql`${heartbeatRunEvents.runId} <> ${f.priorRunId}`)).orderBy(asc(heartbeatRunEvents.id));
-    expect.soft(submissions).toEqual([{ runId: consumers[0]?.id, later: false }, { runId: consumers[1]?.id, later: true }]);
+    expect.soft(submissions).toEqual([{ runId: consumers[0]?.id, later: true }]);
     expect.soft(consumers.map(r => [r.status, r.responsibleUserId, r.contextSnapshot?.wakeCommentIds])).toEqual([
-      ["succeeded", owner, [f.commentId]], ["succeeded", commenter, [later]],
+      ["succeeded", commenter, [f.commentId, later]],
     ]);
     for (const run of consumers) {
       const claimed = run.contextSnapshot?.firstTurnQueuedInput as { commentIds?: string[] } | undefined;
@@ -810,20 +864,24 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     }
   }, 60_000);
 
-  realProcessIt("keeps a later HTTP instruction separate from the task owner's recovered input", async () => {
+  realProcessIt.each(["owner", "commenter"])("keeps a later HTTP instruction separate from a no-input restart: %s", async author => {
+    const sender = author === "owner" ? owner : commenter;
     const postAs = await openBoard();
     const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
-    await saveAndRecoverComment(f);
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
     const release = await occupySlot();
     await deliver();
     await drain();
     const carrier = (await runs(f.issueId)).at(-1)!;
     expect.soft(carrier).toMatchObject({ status: "queued", responsibleUserId: owner });
-    const later = await postAs(commenter, `issues/${f.issueId}/comments`, { body: "A separate instruction for the worker." });
+    const browser = await postAs.boardKey(sender);
+    const { body: { id: later } } = await browser.post(`/api/issues/${f.issueId}/comments`)
+      .send({ body: "A separate instruction for the worker." }).expect(201);
     const receipt = async () => (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, companyId),
       eq(agentWakeupRequests.agentId, agentId), sql`${agentWakeupRequests.payload}->>'commentId' = ${later}`)))[0];
     await waitForCondition("later wake", async () => Boolean(await receipt()));
-    expect.soft(await receipt()).toMatchObject({ requestedByActorId: commenter, status: "deferred_issue_execution" });
+    expect.soft(await receipt()).toMatchObject({ requestedByActorId: sender, status: "deferred_issue_execution" });
     inspectSteeringFor = carrier.id;
     await release();
     await drain();
@@ -831,12 +889,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const completed = await runs(f.issueId);
     const recovered = completed.find(r => r.id === carrier.id)!;
     expect.soft(recovered, recovered.error ?? "recovered input").toMatchObject({ status: "succeeded", responsibleUserId: owner });
-    expect.soft(recovered.contextSnapshot?.wakeCommentIds).toEqual([f.commentId]);
+    expect.soft(recovered.contextSnapshot?.wakeCommentIds ?? []).toEqual([]);
     const followupId = (await receipt())?.runId;
     expect.soft(followupId).not.toBe(carrier.id);
     const followup = completed.find(r => r.id === followupId);
-    expect.soft(followup).toMatchObject({ status: "succeeded", responsibleUserId: commenter, contextSnapshot: { wakeCommentIds: [later] } });
-    for (const [run, person] of [[recovered, owner], [followup, commenter]] as const) {
+    expect.soft(followup).toMatchObject({ status: "succeeded", responsibleUserId: sender, contextSnapshot: { wakeCommentIds: [later] } });
+    for (const [run, person] of [[recovered, owner], [followup, sender]] as const) {
       const account = run?.contextSnapshot?.aiConnection as { sessionIdentity?: string } | undefined;
       expect.soft(account?.sessionIdentity?.split(":").slice(0, 2)).toEqual([grantId, person]);
     }
@@ -849,12 +907,12 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const identities = await db.select({ runId: runIdentityContexts.runId, messageId: runIdentityContexts.messageId,
       user: runIdentityContexts.responsibleUserId, cause: runIdentityContexts.cause }).from(runIdentityContexts)
       .where(and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.status, "accepted"),
-        sql`${runIdentityContexts.messageId} in (${f.commentId}, ${later})`));
+        sql`${runIdentityContexts.runId} in (${carrier.id}, ${followupId ?? null})`));
     expect.soft(identities.filter(i => i.runId === carrier.id)).toEqual([
-      { runId: carrier.id, messageId: f.commentId, user: owner, cause: "restart_recovery" },
+      { runId: carrier.id, messageId: null, user: owner, cause: "restart_recovery" },
     ]);
     expect(identities.filter(i => i.messageId === later)).toEqual([
-      { runId: followupId, messageId: later, user: commenter, cause: "instruction" },
+      { runId: followupId, messageId: later, user: sender, cause: "instruction" },
     ]);
   }, 60_000);
 

@@ -7179,22 +7179,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // A just-finished run may have left older person input deferred.
           // Serialize this decision with admission, not with a later sweep: a
           // new comment must not create an old-session run ahead of /new.
-          // Fork: an ordinary task normally folds in earlier comments. A saved
-          // recovery has its own identity, so dispatch that receipt first, as
-          // for an older chat message, before accepting a different opening.
-          if (opts.requestedByActorType === "user" && wakeCommentId) {
+          // Chats only: an ordinary task's new comment takes the saved ones
+          // with it on the normal path, so holding it there answers twice.
+          if (opts.requestedByActorType === "user" && wakeCommentId && isConversation(issue)) {
             const incomingReceiptId = executionWaitRequestId ?? receiptRequest?.id;
             const older = await tx.select().from(agentWakeupRequests).where(and(
               eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, agentId),
               eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
               eq(agentWakeupRequests.requestedByActorType, "user"),
               sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-              isConversation(issue) ? undefined :
-                sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,savedInputFreshContinuation,wakeId}' = ${agentWakeupRequests.id}::text`,
-              // Order stored receipts against each other. A new task Send has
-              // no slot yet and must not overtake an already committed recovery.
               incomingReceiptId ? wakeDispatchesBefore(incomingReceiptId, issue.companyId)
-                : isConversation(issue) ? wakeDispatchesBeforeNewReceipt(incomingRequestedAt) : undefined,
+                : wakeDispatchesBeforeNewReceipt(incomingRequestedAt),
               // Input-only handbacks join this run's first turn; they do not
               // block a new person's request behind an exhausted retry budget.
               sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,

@@ -3554,8 +3554,8 @@ export function createHeartbeatRunPreparation(db: Db) {
       : readNonEmptyString(input.contextSnapshot.wakeCommentId)
         ? [String(input.contextSnapshot.wakeCommentId)]
         : [];
-    // Fork: a recorded restart carries already-saved input; it is not a new instruction from its author.
-    if (input.issueContext && (input.contextSnapshot.savedInputFreshContinuation || input.contextSnapshot.source === "execution.reconciled")) {
+    // Fork: only a recorded restart with no saved input can act for the task owner.
+    if (input.issueContext && input.contextSnapshot.source === "execution.reconciled") {
       const owner = await restartContinuationOwner(input.reader ?? db, input.companyId, input.issueContext.id, input.contextSnapshot);
       if (owner) return owner;
     }

@@ -453,16 +453,14 @@ export async function buildExecutionContinuation(input: {
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
   // Fork: splitting the wake is not enough. A restart reads task history at claim,
-  // after another person's instruction may have arrived. Only the original opening
-  // and earlier history can enter the task owner's turn, not the next user's text.
-  const savedWakeId = string(object(input.context.savedInputFreshContinuation).wakeId);
-  const [opening] = input.runId && (savedWakeId || input.context.source === "execution.reconciled")
+  // after another person's instruction may have arrived. Only earlier history
+  // can enter the task owner's turn, not the next user's text.
+  const [opening] = input.runId && input.context.source === "execution.reconciled"
     ? await db.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests)
       .innerJoin(runIdentityContexts, and(eq(runIdentityContexts.companyId, companyId), eq(runIdentityContexts.runId, input.runId),
         eq(runIdentityContexts.correlationId, "dispatch"), eq(runIdentityContexts.cause, "restart_recovery")))
       .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, input.agentId),
-        eq(agentWakeupRequests.runId, input.runId), savedWakeId ? sql`${agentWakeupRequests.id}::text = ${savedWakeId}`
-          : eq(agentWakeupRequests.requestedByActorId, "execution-recovery"))).limit(1)
+        eq(agentWakeupRequests.runId, input.runId), eq(agentWakeupRequests.requestedByActorId, "execution-recovery"))).limit(1)
     : [];
   // Fork: a selected Resume has a separate receipt from Send. The latter
   // must not also supply the resumed turn's history, objective or criteria.

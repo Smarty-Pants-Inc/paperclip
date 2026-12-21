@@ -6,7 +6,7 @@ import {
   withQueuedCommentIdsInRunContext,
   withQueuedCommentIdsInWakePayload,
 } from "../../../lib/queued-comment-context.js";
-import { hasInteractionContinuationWakeContext, hasRecoveryOpening, isInteractionResolutionWakePayload } from "../domain/context.js";
+import { hasInteractionContinuationWakeContext, isInteractionResolutionWakePayload } from "../domain/context.js";
 import { parseObject, readNonEmptyString } from "../domain/values.js";
 import type { DurableWakeAdmissionReceipt, WakeReceiptSeed } from "./ports.js";
 
@@ -116,7 +116,7 @@ function isOrdinaryBoardComment(wake: DeferredCommentCandidate): boolean {
   // Durable chat and interaction wakes carry their own actor, source, and session.
   return !wake.idempotencyKey?.startsWith("chat-inbound:") &&
     !isInteractionResolutionWakePayload(payload) &&
-    !hasRecoveryOpening(context) && !hasInteractionContinuationWakeContext(context) &&
+    !hasInteractionContinuationWakeContext(context) &&
     ["issue_commented", "issue_reopened_via_comment"].includes(String(context.wakeReason ?? wake.reason)) &&
     payload.preDispatchInputOnly !== true &&
     queuedCommentIdsFromWakePayload(payload).length > 0;
@@ -177,9 +177,6 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const savedId = input.savedPersonId;
     if (savedId && (savedId !== requiredReceiptId || savedId !== executionWaitRequestId)) return undefined;
     if (requiredReceiptId && !candidates.some(wake => wake.id === requiredReceiptId)) return undefined;
-    // A saved-input carrier already has its opening. A recorded recovery has
-    // none yet: it must still collect input parked behind the original hold.
-    const collectParked = !input.retryOnlySource && !contextSnapshot.savedInputFreshContinuation;
     // One person's input per run: the held-input author, else the person whose saved message this run was asked to send
     // (the required receipt), else the requesting person, else the author of the first saved comment.
     const userOf = (wake: DeferredCommentCandidate | undefined) =>
@@ -191,7 +188,7 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
       : null);
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
-      wake.id === input.boardRetryReceiptId || (collectParked && isOrdinaryBoardComment(wake) &&
+      wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake) &&
         (!onlyAuthorId || (wake.requestedByActorType === "user" && wake.requestedByActorId === onlyAuthorId)))))
       // Every adopted person's wake, a by-id one included, is that one person's; another person's stays saved for its
       // own turn. System and agent wakes are unchanged.

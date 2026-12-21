@@ -295,10 +295,10 @@ export async function initializeRunIdentity(
         .where(eq(runIdentityContexts.id, run.activeIdentityContextId));
       return current!;
     }
-    // Fork: the queue's owner seed alone is not enough. Initializing from a carried message or a retry parent
-    // would put that person's identity back. Recheck this run's restart receipt under the task lock.
+    // Fork: only a no-input restart can displace a retry parent's identity.
+    // Recheck the exact receipt under the task lock; never override a message's author.
     const operator = await explicitOperatorRunIdentity(tx, run);
-    const owner = !operator && input.issueId && input.issueId === boundRunIssueId(run) && !input.interactionId
+    const owner = !operator && !input.messageIds?.length && input.issueId && input.issueId === boundRunIssueId(run) && !input.interactionId
       ? await restartContinuationOwner(tx, run.companyId, input.issueId, run.contextSnapshot ?? {}, run) : null;
     const operatorIdentity = operator ?? (owner ? { actorId: owner, cause: "restart_recovery" } : null);
     let retryOrigin: string | null = null;

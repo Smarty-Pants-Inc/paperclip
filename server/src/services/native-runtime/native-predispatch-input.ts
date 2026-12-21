@@ -392,17 +392,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     // Messages, not the system retry's requester, carry the person's authority.
     // Re-read authors/generation/boundary and chronology, never arbitrary IDs
     // copied into a run context. Stop-returned inputs were removed above.
-    // Fork: restart can execute for the owner, but its unread input belongs to
-    // the person on the bound wake. The comment query below verifies that author.
-    const savedId = parseObject(contextSnapshot.savedInputFreshContinuation).wakeId;
-    const [saved] = !pauseStopped && !issue.conversationAgentId && typeof savedId === "string" && isUuidLike(savedId)
-      ? await tx.select({ author: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests).where(and(
-          eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.agentId, row.run.agentId),
-          eq(agentWakeupRequests.id, savedId), eq(agentWakeupRequests.runId, scope.id), eq(agentWakeupRequests.requestedByActorType, "user"),
-          sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
-          sql`${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,savedInputFreshContinuation,wakeId}' = ${savedId}`)) : [];
-    const savedAuthor = saved?.author;
-    const person = issue.conversationUserId ?? savedAuthor ?? row.run.responsibleUserId;
+    const person = issue.conversationUserId ?? row.run.responsibleUserId;
     if (!ids.length || (!person && !stopper)) return;
     const comments = await tx.select({ id: issueComments.id, author: issueComments.authorUserId,
       created: sql<string>`${issueComments.createdAt}::text` }).from(issueComments).where(and(
@@ -417,7 +407,7 @@ export async function requeueNativePreDispatchInput(db: Db, scope: { id: string;
     const remaining = comments.filter(comment => !owned.has(comment.id) && !delivered.has(comment.id));
     if (!remaining.length) return;
     // One receipt per author, in a single transaction. The first keeps the run's replay key.
-    const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [savedAuthor ?? row.run.responsibleUserId];
+    const authors = stopper ? [...new Set(remaining.map(comment => comment.author))] : [row.run.responsibleUserId];
     for (const [index, author] of authors.entries()) {
       const batch = remaining.filter(comment => !stopper || comment.author === author);
       const input = batch.map(comment => comment.id);
