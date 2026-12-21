@@ -20969,6 +20969,8 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   trace?: NativeRunTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => void | Promise<void>;
   acceptProvenanceDifferences?: boolean;
+  db?: Db;
+  companyId?: string;
 }): Promise<{ root: string; manifest: RemoteProviderPackManifest; source: "staged" | "preinstalled" | "uploaded" }> {
   const remoteTarget = input.target, remoteCommandRunner = input.runner;
   const configuredProviderPackRoot = input.configuredProviderPackRoot;
@@ -20977,7 +20979,8 @@ export async function prepareRemoteProviderPackOnTarget(input: {
   let activeRemoteProviderPackRoot: string | null = null;
   let preinstalledProviderPackRoots: string[] = [];
   let selectedProviderPackManifest = expectedProviderPackManifest;
-  const seal = remoteProviderPackSeal(remoteTarget);
+  const sealTarget = remoteProviderPackSeal(remoteTarget);
+  const seal = sealTarget && input.db && input.companyId ? { ...sealTarget, db: input.db, companyId: input.companyId } : sealTarget;
   const verifyRemoteProviderPack = (packRoot: string, acceptProvenance = false) =>
     verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner, cwd: remoteTarget.remoteCwd, packRoot,
       manifest: expectedProviderPackManifest, ...(input.provider ? { provider: input.provider } : {}),
@@ -24761,7 +24764,8 @@ async function createRunnerdBackendWithinSessionClaim(
     if (providerPackVerified && packRoot === activeRemoteProviderPackRoot) return;
     if (!remoteTarget || !remoteCommandRunner || !expectedProviderPackManifest)
       return;
-    const seal = remoteProviderPackSeal(remoteTarget);
+    const sealTarget = remoteProviderPackSeal(remoteTarget);
+    const seal = sealTarget && input.db ? { ...sealTarget, db: input.db, companyId: input.execution.binding.companyId } : sealTarget;
     await verifyRemoteProviderPackIdentity({ runner: remoteCommandRunner,
       cwd: remoteTarget.remoteCwd, packRoot, manifest: expectedProviderPackManifest,
       ...(packProvider ? { provider: packProvider } : {}), ...(seal ? { seal } : {}) });
@@ -24946,6 +24950,7 @@ async function createRunnerdBackendWithinSessionClaim(
       const prepared = await prepareRemoteProviderPackOnTarget({
         target: remoteTarget, runner: remoteCommandRunner, configuredProviderPackRoot,
         manifest: expectedProviderPackManifest, ...(packProvider ? { provider: packProvider } : {}),
+        db: input.db, companyId: input.execution.binding.companyId,
         trace: input.trace, onLog: input.onLog,
         signal: sourceSignals.length ? AbortSignal.any(sourceSignals) : undefined,
         acceptProvenanceDifferences: providerPackProvenanceReuseAllowed({ retainProviderPack, explicitProviderPackSelection,
