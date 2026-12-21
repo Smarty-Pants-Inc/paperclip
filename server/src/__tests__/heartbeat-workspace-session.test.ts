@@ -3014,6 +3014,8 @@ describe("stripPaperclipSessionMetadataFromSessionParams", () => {
         __paperclipConfigFingerprintVersion: 1,
         __paperclipConfigCategories: ["adapterConfig"],
         __paperclipConfigCategoryFingerprints: { adapterConfig: "v1:sha256:def" },
+        // Fork: EL-76 reader first: a later build saves this key; this build strips it before the adapter and ignores it.
+        __paperclipConfigFingerprintSecretIndependent: "v1:sha256:0ab",
       }),
     ).toEqual({
       sessionId: "thread-1",
