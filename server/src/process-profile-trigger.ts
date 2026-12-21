@@ -1,5 +1,5 @@
 import { Session } from "node:inspector/promises";
-import { open, readFile, rename, stat } from "node:fs/promises";
+import { link, open, readFile, unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { PerformanceObserver, constants, performance } from "node:perf_hooks";
 import { getHeapSpaceStatistics, getHeapStatistics } from "node:v8";
@@ -16,9 +16,13 @@ import { readBuildCommit } from "./build-commit.js";
 //   <id>-<pid>.cpuprofile  the profile, which Chrome DevTools and speedscope open;
 //   <id>-<pid>.json        heap and heap-space statistics, memory and processor
 //                          use, and the garbage collections in the same window;
-// and then renames the .json from a .partial name, so a reader never sees half
-// a file. A profile holds function names and source positions, not data. No
-// heap snapshot is taken: it pauses the process and holds data.
+// The .json is written under a .partial name and then linked to its own name,
+// so a reader never sees half a file and no file is ever replaced. Each process
+// answers each id at most once, whether the capture worked or failed: it keeps
+// the ids it answered in memory, not in the output files. A process that
+// starts again has a new pid and may answer an id again. A profile holds
+// function names and source positions, not data. No heap snapshot is taken: it
+// pauses the process and holds data.
 export const PROCESS_PROFILE_DIR_ENV = "PAPERCLIP_PROCESS_PROFILE_DIR";
 export const PROCESS_PROFILE_POLL_MS = 10_000;
 export const PROCESS_PROFILE_MAX_SECONDS = 300;
@@ -37,10 +41,6 @@ export function parseProfileRequest(text: string): ProfileRequest | null {
   if (seconds === undefined) return { id, seconds: DEFAULT_SECONDS };
   if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 1 || seconds > PROCESS_PROFILE_MAX_SECONDS) return null;
   return { id, seconds };
-}
-
-async function exists(path: string) {
-  try { await stat(path); return true; } catch { return false; }
 }
 
 async function writeNew(path: string, text: string) {
@@ -68,6 +68,10 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
       totals.count++; totals.ms += entry.duration;
     }
   });
+  // Claim the profile's name first: an unwritable directory or a name already
+  // taken fails here, before any sampling.
+  const profileFile = await open(`${base}.cpuprofile`, "wx", 0o600);
+  let profileWritten = false;
   const session = new Session();
   session.connect();
   const startedAt = new Date().toISOString();
@@ -84,7 +88,8 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
     observer.disconnect();
     const windowMs = performance.now() - t0;
     const used = process.cpuUsage(cpu);
-    await writeNew(`${base}.cpuprofile`, JSON.stringify(profile));
+    await profileFile.writeFile(JSON.stringify(profile));
+    profileWritten = true;
     const summary = {
       schema: "paperclip.process-profile.v1",
       id: request.id, pid: process.pid, title: process.title, buildRevision: readBuildCommit(),
@@ -99,12 +104,15 @@ async function profileOnce(dir: string, request: ProfileRequest, log: (message: 
       uptimeSeconds: Math.round(process.uptime()),
     };
     await writeNew(`${base}.json.partial`, JSON.stringify(summary, null, 2));
-    await rename(`${base}.json.partial`, `${base}.json`);
+    // link, not rename: it refuses to replace a file that is already there.
+    try { await link(`${base}.json.partial`, `${base}.json`); } finally { await unlink(`${base}.json.partial`).catch(() => undefined); }
     log("process profile written", { id: request.id, seconds: request.seconds, file: `${base}.cpuprofile` });
   } finally {
     observer.disconnect();
     await session.post("Profiler.disable").catch(() => undefined);
     session.disconnect();
+    await profileFile.close().catch(() => undefined);
+    if (!profileWritten) await unlink(`${base}.cpuprofile`).catch(() => undefined);
   }
 }
 
@@ -116,6 +124,7 @@ export function startProcessProfileTrigger(options: {
   const dir = options.dir?.trim();
   if (!dir) return { stop: () => undefined };
   let stopped = false, running = false, refused: string | null = null;
+  const answered = new Set<string>();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const tick = async () => {
     if (stopped || running) return;
@@ -130,9 +139,9 @@ export function startProcessProfileTrigger(options: {
         refused = text;
         return;
       }
-      // One answer for each id and process: the .json is written last.
-      if (await exists(join(dir, `${request.id}-${process.pid}.json`))) return;
-      if (await exists(join(dir, `${request.id}-${process.pid}.cpuprofile`))) return;
+      // At most one attempt for each id in this process, whether it works or not.
+      if (answered.has(request.id)) return;
+      answered.add(request.id);
       await profileOnce(dir, request, options.log);
     } catch (error) {
       options.log("process profile failed", { error: error instanceof Error ? error.message : String(error) });
