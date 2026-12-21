@@ -27,6 +27,18 @@ export const createTaskKvLabelsSchema = {
   }
 } as const;
 
+const deferredWakeSchema = {
+  "type": "object",
+  "description": "Present when the committed assignment wake was deferred because the assignee is temporarily unavailable.",
+  "properties": {
+    "status": { "const": "deferred" },
+    "reason": { "type": "string", "minLength": 1 },
+    "message": { "type": "string" }
+  },
+  "required": ["status", "reason", "message"],
+  "additionalProperties": false
+} as const;
+
 /** Canonical definition and documentation for `create_task`. */
 export const createTaskAction = {
   "id": "create_task",
@@ -264,6 +276,7 @@ export const createTaskAction = {
             "maxItems": 200,
             "uniqueItems": true
           },
+          "wake": deferredWakeSchema,
           "task": {
             "type": "object",
             "properties": {
