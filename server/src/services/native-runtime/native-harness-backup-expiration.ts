@@ -185,6 +185,7 @@ export type NativeHarnessBackupDependencies = {
 type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
 
 
+// Fork: a verified per-run checkpoint archive is written and read back before expiration deletes checkpoint rows.
 const NATIVE_CHECKPOINT_ARCHIVE_SCHEMA = "paperclip.native-runner-checkpoint-archive.v1";
 const NATIVE_CHECKPOINT_ARCHIVE_PREFIX = "native-runner-checkpoint-archive/v1";
 
@@ -567,6 +568,7 @@ export function nativeHarnessBackupExpirationService(
     { closedBefore: options.closedBefore, checkpoint: true });
     let processed = 0;
     let removed = 0;
+    // Fork: runs archived in this pass (see writeVerifiedCheckpointArchive).
     const archivedRunIds = new Set<string>();
     let resolvedStorage: StorageService | null | undefined;
     const getStorage = () => resolvedStorage === undefined
@@ -602,6 +604,7 @@ export function nativeHarnessBackupExpirationService(
           if (resume) return false;
           result.checkpointCandidates++;
           if (options.dryRun) return false;
+          // Fork: archive and verify every run's checkpoints before any delete; a failed or unequal read-back aborts.
           const storage = getStorage();
           if (!storage) throw new Error("native_checkpoint_archive_storage_unavailable");
           const family = await tx.select({
