@@ -22,6 +22,7 @@ import { stopFailedNativeRun } from "../lib/native-run-stop";
 import { agentRuntimeStateQueryOptions } from "../lib/agent-runtime-state-query";
 import { instanceSettingsApi } from "../api/instanceSettings";
 import { ApiError } from "../api/client";
+import { AgentSaveCancelled, saveAgentSettings } from "../lib/agent-configuration/update";
 import { ChartCard, RunActivityChart, PriorityChart, IssueStatusChart, SuccessRateChart } from "../components/ActivityCharts";
 import { SHOW_TASK_PRIORITY_UI } from "../lib/ui-flags";
 import { activityApi } from "../api/activity";
@@ -1637,7 +1638,7 @@ export function ConfigurationTab({
   });
 
   const updateAgent = useMutation({
-    mutationFn: (data: Record<string, unknown>) => agentsApi.update(agent.id, data, companyId),
+    mutationFn: (data: Record<string, unknown>) => saveAgentSettings(agent.id, data, companyId),
     onMutate: () => {
       setAwaitingRefreshAfterSave(true);
     },
@@ -1652,6 +1653,7 @@ export function ConfigurationTab({
     },
     onError: (err) => {
       setAwaitingRefreshAfterSave(false);
+      if (err instanceof AgentSaveCancelled) return;
       const message =
         err instanceof ApiError
           ? err.message
