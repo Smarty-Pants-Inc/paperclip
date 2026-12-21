@@ -6000,6 +6000,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               }
               return deferBlockedExecution(continuationHold());
             }
+            if (fresh && (fresh.kind === "continued" || fresh.kind === "already_continued")) {
+              const [record] = await tx.select({ decision: sql<Record<string, unknown> | null>`${issueRecoveryActions.evidence}->'freshContinuationDecision'` })
+                .from(issueRecoveryActions).where(and(eq(issueRecoveryActions.companyId, issue.companyId),
+                  eq(issueRecoveryActions.id, fresh.recoveryActionId)));
+              if (record?.decision && typeof record.decision === "object") enrichedContextSnapshot.freshContinuationDecision = record.decision;
+            }
             return { kind: "skipped" as const };
           }
 
@@ -7375,6 +7381,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          if (newRun.wakeupRequestId && enrichedContextSnapshot.freshContinuationDecision
+              && typeof enrichedContextSnapshot.freshContinuationDecision === "object") {
+            await tx.update(heartbeatRuns).set({ contextSnapshot: sql`jsonb_set(coalesce(${heartbeatRuns.contextSnapshot}, '{}'::jsonb),
+              '{freshContinuationDecision,wakeId}', to_jsonb(${newRun.wakeupRequestId}::text))` })
+              .where(and(eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.id, newRun.id)));
+          }
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {
