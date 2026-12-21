@@ -1587,8 +1587,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   );
   useSeenCardDraftCleanup(interactions, seenHiddenIds, currentUserId);
   const seenCards = useMemo(
-    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, submit: onSubmitInteractionAnswers }),
-    [seenByMessageId, seenHiddenIds, onSubmitInteractionAnswers],
+    () => ({ byMessageId: seenByMessageId, hiddenIds: seenHiddenIds, userId: currentUserId, submit: onSubmitInteractionAnswers }),
+    [seenByMessageId, seenHiddenIds, currentUserId, onSubmitInteractionAnswers],
   );
   const projectedComments = useMemo(
     () => {

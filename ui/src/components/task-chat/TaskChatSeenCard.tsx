@@ -6,6 +6,7 @@ import { acknowledgementOfCard, questionSetForInteraction } from "@/lib/question
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { Link } from "@/lib/router";
 import { interactionQuestionDraftKey, retireQuestionDraft } from "@/lib/question-draft";
+import { questionImages } from "./question-images";
 import { describeInteractionResolutionFailure } from "@/lib/interaction-resolution-error";
 
 // Ours: a "Seen" card is an acknowledgement question the agent raised in the same run as a chat message.
@@ -26,6 +27,7 @@ export type TaskChatSeenCards = {
   byMessageId: ReadonlyMap<string, readonly AskUserQuestionsInteraction[]>;
   /** Every such card, answered or not: none of them is drawn as a card or a receipt elsewhere. */
   hiddenIds: ReadonlySet<string>;
+  userId?: string | null;
   submit?: (interaction: AskUserQuestionsInteraction, answers: AskUserQuestionsAnswer[]) => Promise<void> | void;
 };
 
@@ -104,6 +106,9 @@ function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
       await seen.submit(card, [{ questionId: question.id, optionIds: [option.id] }]);
       // The card goes with its record. Focus the message it hung under, never the composer: on a phone that raises the keyboard.
       group?.focus({ preventScroll: true });
+      // Plain Paperclip's own send clears the files staged for the card once it succeeds (QuestionForm.tsx), under the form's own key. The line has
+      // no form, so it makes that same call, only after the answer went through, and a clear that fails is dropped: the card is answered.
+      void questionImages(interactionQuestionDraftKey(card, seen.userId) ?? card.id).clear().catch(() => undefined);
     } catch (cause) {
       // A card that was already answered, cancelled or expired goes on the refetch the page makes: no error.
       const failure = describeInteractionResolutionFailure(cause);

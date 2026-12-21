@@ -205,6 +205,41 @@ test("a saved answer draft of a Seen card is gone once the card is answered from
   } finally { await f.restore(); }
 });
 
+test("a file staged for a Seen card is gone once the card is answered from the thin line", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await say(page, "How did the week go?");
+    const line = page.getByRole("group", { name: "Seen card: Weekly report" });
+    await expect(line).toBeVisible({ timeout: 60_000 });
+    const [card] = await f.pending();
+    // On this build no action stages a file for a one-button card. The build before this change did when a person attached an image to "Other" in
+    // the form and did not send it; a person who did that and later answers from the thin line is the case. This writes the entry that build wrote
+    // in a real run: the file list, under the form's key for the card (local_trusted gives the person the id "local-board"). It is not an action of this build.
+    const key = `paperclip:question-images:paperclip:question:${JSON.stringify([f.company.id, "local-board", card.id])}`;
+    const store = (action: "put" | "get", k: string) => page.evaluate(([a, id]) => new Promise<unknown>((resolve, reject) => {
+      const open = indexedDB.open("paperclip:issue-draft-files", 1);
+      open.onupgradeneeded = () => open.result.createObjectStore("files");
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const files = open.result.transaction("files", "readwrite").objectStore("files");
+        const done = a === "put"
+          ? files.put([{ id: crypto.randomUUID(), file: new File([new Uint8Array([137, 80, 78, 71])], "screenshot.png", { type: "image/png" }), kind: "attachment" }], id)
+          : files.get(id);
+        done.onsuccess = () => { open.result.close(); resolve(a === "get" ? (done.result === undefined ? null : "staged") : true); };
+        done.onerror = () => reject(done.error);
+      };
+    }), [action, k] as const);
+    await store("put", key);
+    expect(await store("get", key), "the file is staged before the answer").not.toBeNull();
+    await line.getByRole("button", { name: "Seen: Weekly report" }).click();
+    await expect.poll(async () => (await json(await request.get(`/api/issues/${f.chat.id}/interactions`))).find((c: any) => c.id === card.id).status).toBe("answered");
+    await expect(line).toHaveCount(0);
+    // The browser keeps no staged file for the answered card (waits on the record, not on a timer).
+    await expect.poll(() => store("get", key)).toBeNull();
+  } finally { await f.restore(); }
+});
+
 test.describe("on a phone, 390 by 844 with touch", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 
