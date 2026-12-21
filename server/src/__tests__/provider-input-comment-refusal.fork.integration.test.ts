@@ -263,6 +263,53 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     for (const row of notices) expect(row.body.includes(f.issueId)).toBe(false);
   }, 60_000);
 
+  it("leaves one system-owned notice after a board move rebuilds a task-field refusal action", async () => {
+    const f = await fixture();
+    const item = { id: f.issueId, vaultId: f.issueId };
+    const values = onePasswordSecretValues("onepassword_get_item", {
+      ...item, fields: [{ fieldType: "Concealed", value: f.issueId }],
+    });
+    expect(values).toHaveLength(1);
+    await createRunSecretRedactionRegistry(ctx.db).registerToolValues(f.companyId, f.earlierRunId, values);
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, f.earlierRunId, values);
+    const hb = heartbeatService(ctx.db);
+    const fieldPath = "paperclipWake.executionContinuation.issueId";
+    await request(f.app).post(`/api/issues/${f.issueId}/comments`).send({ body: "Please continue." }).expect(201);
+    await expect.poll(async () => (await f.runs()).map(row => row.status), { timeout: 15_000 }).toEqual(["failed"]);
+    await hb.drainActiveRunExecutions();
+    const [failed] = await f.runs();
+    expect(failed).toMatchObject({ errorCode: "setup_failed", error: REFUSAL_CODE });
+    expect(failed?.resultJson?.providerInputRefusal).toEqual({ code: REFUSAL_CODE, fieldPath });
+    const notices = async () => (await ctx.db.select().from(issueComments).where(and(
+      eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, f.issueId),
+      eq(issueComments.authorType, "system"),
+    ))).filter(row => row.presentation?.title === "Message not sent");
+    const initialNotices = await notices();
+    expect.soft(initialNotices).toHaveLength(1);
+    expect.soft(initialNotices[0]?.metadata?.recoveryResponsibility).toBe("system");
+    const actions = async () => ctx.db.select().from(issueRecoveryActions).where(and(
+      eq(issueRecoveryActions.companyId, f.companyId),
+      eq(issueRecoveryActions.sourceIssueId, f.issueId)));
+    const [initialHold] = (await actions()).filter(action => action.status === "active");
+    expect.soft(initialHold).toBeDefined();
+    expect.soft((await ctx.db.select().from(issues).where(eq(issues.id, f.issueId)))[0]?.status).toBe("blocked");
+
+    // A board move Blocked -> In progress resolves the hold; recovery then rebuilds the
+    // action from the same failed run at attempt 1.
+    await request(f.app).patch(`/api/issues/${f.issueId}`).send({ status: "in_progress" }).expect(200);
+    await hb.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId: f.issueId, skipRelatedRecovery: true });
+    await hb.checkAssignedWorkInvariant({ companyId: f.companyId, issueId: f.issueId });
+    await hb.drainActiveRunExecutions();
+    const rebuilt = (await actions()).filter(action => action.status === "active");
+    expect.soft(rebuilt).toHaveLength(1);
+    expect.soft(rebuilt[0]?.id).not.toBe(initialHold?.id);
+    expect.soft(rebuilt[0]?.attemptCount).toBe(1);
+    const finalNotices = await notices();
+    expect.soft(finalNotices).toHaveLength(1);
+    expect.soft(finalNotices[0]?.metadata?.recoveryResponsibility).toBe("system");
+    expect.soft(finalNotices[0]?.body).toContain(fieldPath);
+  }, 60_000);
+
   it("still masks an ordinary text field and sends it", async () => {
     const f = await fixture();
     const body = `Continue with ${f.secretValue} as ordinary text.`;
