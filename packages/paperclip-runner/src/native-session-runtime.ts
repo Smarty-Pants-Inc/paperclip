@@ -3157,7 +3157,14 @@ export async function executeNativeSession(
     const admission = await options.controlPlane.admitTurnDispatch?.();
     if (admission) pendingTurnAdmissions.push(admission);
     try {
-      return await session.startTurn(...args);
+      const started = await session.startTurn(...args);
+      // The provider accepted this turn. Its pre-dispatch admission stays in the
+      // run history; only attempts that never got accepted are abandoned below.
+      if (admission) {
+        const index = pendingTurnAdmissions.indexOf(admission);
+        if (index >= 0) pendingTurnAdmissions.splice(index, 1);
+      }
+      return started;
     } catch (error) {
       if (admission) {
         const index = pendingTurnAdmissions.indexOf(admission);
@@ -4259,6 +4266,7 @@ export async function executeNativeSession(
     executionFailure = { error };
     throw error;
   } finally {
+    // Only admissions whose turn start never resolved as accepted remain here.
     for (const admission of pendingTurnAdmissions) {
       try { await admission.abandon?.(); } catch { /* Unclaimed admission cleanup cannot replace the run outcome. */ }
     }

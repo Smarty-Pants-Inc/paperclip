@@ -7,7 +7,7 @@ import { isNativeResponseEvidence, notifyNativeResponsePresentation } from "./na
 import { isSafeNativeChatProgressEventType } from "./safe-native-chat-progress.js";
 import { chatNativeProgressCommitNotification, notifyChatNativeProgress, publishChatNativeProgressSettled } from "./chat-native-progress-notifications.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
-import { and, eq, getTableColumns, is, sql, type SQL } from "drizzle-orm";
+import { and, eq, getTableColumns, is, isNotNull, sql, type SQL } from "drizzle-orm";
 import { PgDialect, PgTransaction } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import { heartbeatRunEvents, heartbeatRuns, primeDatabaseWorkTransactionId } from "@paperclipai/db";
@@ -140,6 +140,22 @@ export async function insertNativeTurnDispatchAdmission(
     },
   });
   return { admissionId, rowId: Number(persisted.row.id), createdAt: persisted.row.createdAt };
+}
+
+/** Whether the provider's canonical acceptance event is durably persisted for this turn. */
+export async function nativeTurnDispatchAccepted(
+  db: Db,
+  input: { companyId: string; runId: string; agentId: string; turnId: string },
+): Promise<boolean> {
+  const [accepted] = await db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents).where(and(
+    eq(heartbeatRunEvents.companyId, input.companyId),
+    eq(heartbeatRunEvents.runId, input.runId),
+    eq(heartbeatRunEvents.agentId, input.agentId),
+    eq(heartbeatRunEvents.eventType, "turn.accepted"),
+    isNotNull(heartbeatRunEvents.sourceEventId),
+    sql`${heartbeatRunEvents.payload} -> 'prpEvent' ->> 'turnId' = ${input.turnId}`,
+  )).limit(1);
+  return accepted !== undefined;
 }
 
 /** Remove an admission marker that never reached provider acceptance. */
