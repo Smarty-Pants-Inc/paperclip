@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
-import { activityLog, heartbeatRuns, type Db } from "@paperclipai/db";
+import { activityLog, environmentLeases, heartbeatRuns, type Db } from "@paperclipai/db";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity } from "../activity-log.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 import { REMOTE_RECOVERY_PROCESS_CHECK_SCRIPT } from "./remote-runner-recovery-diagnostics.js";
 
@@ -25,23 +26,28 @@ export const SANDBOX_RUNNER_HOLDER_LIST_SCRIPT = [
   "exec node -e '",
   'const fs=require("fs"),path=require("path"),hash=require("crypto").createHash("sha256");let count=0;',
   'for(const identity of process.argv.slice(1)){',
-  'let encodedIdentity="";try{encodedIdentity=fs.readFileSync(identity).toString("base64")}catch{}',
+  'let rawIdentity="",encodedIdentity="";try{const bytes=fs.readFileSync(identity);rawIdentity=bytes.toString("utf8");encodedIdentity=bytes.toString("base64")}catch{}',
+  'const identityParts=rawIdentity.trim().split("\\n");const pid=Number(identityParts[1]||"0");let program="unknown";',
+  'if(Number.isSafeInteger(pid)&&pid>0){for(const source of ["/proc/"+pid+"/cmdline","/proc/"+pid+"/comm"]){try{',
+  'const raw=source.endsWith("cmdline")?fs.readFileSync(source).toString("utf8").split("\\0")[0]:fs.readFileSync(source).toString("utf8").trim();',
+  'const base=path.basename(raw||"");if(/^[A-Za-z0-9._-]{1,64}$/.test(base)){program=base;break}}catch{}}}',
   'const statePath=path.join(path.dirname(identity),"runner-state.json");let raw,state=null;',
   'try{if(fs.lstatSync(statePath).isFile())raw=fs.readFileSync(statePath)}catch{}',
   'try{const v=JSON.parse(raw?.toString("utf8")||"");if(v&&typeof v==="object"&&!Array.isArray(v))state=v}catch{}',
   'const compact=state&&{runId:typeof state.runId==="string"?(state.runId.length<=36?state.runId:"invalid-run-id"):undefined,',
   'runnerInstanceId:typeof state.runnerInstanceId==="string"?state.runnerInstanceId:undefined,',
+  'environmentLeaseId:typeof state.environmentLeaseId==="string"&&state.environmentLeaseId.length<=64?state.environmentLeaseId:undefined,',
   'outbox:Array.isArray(state.outbox)?(state.outbox.length?[true]:[]):undefined,',
   'pendingTerminalDelivery:state.pendingTerminalDelivery===null?null:true,',
   'pendingProviderCleanup:state.pendingProviderCleanup==null?undefined:true,warmTransition:state.warmTransition==null?undefined:true};',
   'const encodedState=compact?Buffer.from(JSON.stringify(compact)).toString("base64"):"";',
-  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\n";hash.update(row);process.stdout.write(row);count++;',
+  'const row=identity+"\\t"+encodedIdentity+"\\t"+encodedState+"\\t"+program+"\\n";hash.update(row);process.stdout.write(row);count++;',
   '}',
   'process.stdout.write("END\\t"+count+"\\t"+hash.digest("hex")+"\\n");',
   "' -- \"$@\"",
 ].join("\n");
 
-const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "cancelled"]);
+const RETIRABLE_HOLDER_RUN_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "interrupted"]);
 const RUN_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type SandboxRunnerHolder = {
@@ -51,6 +57,8 @@ export type SandboxRunnerHolder = {
   runnerInstanceId: string;
   processStartFingerprint: string | null;
   runId: string | null;
+  program: string;
+  environmentLeaseId: string | null;
   idle: boolean;
 };
 
@@ -70,7 +78,7 @@ function parseObject(value: string | null): Record<string, unknown> | null {
 export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[] {
   const holders: SandboxRunnerHolder[] = [];
   for (const line of stdout.split("\n")) {
-    const [identityPath, encodedIdentity, encodedState] = line.split("\t");
+    const [identityPath, encodedIdentity, encodedState, rawProgram] = line.split("\t");
     const identity = decode(encodedIdentity)?.trim().split("\n");
     if (!identityPath || !identity) continue;
     const [nonce, rawPid, startedAt, runnerInstanceId, fingerprint] = identity;
@@ -79,9 +87,13 @@ export function parseSandboxRunnerHolders(stdout: string): SandboxRunnerHolder[]
       || !runnerInstanceId || (fingerprint !== undefined && !/^linux:[0-9a-f-]+:[0-9]+$/.test(fingerprint))) continue;
     const state = parseObject(decode(encodedState));
     const runId = typeof state?.runId === "string" && state.runnerInstanceId === runnerInstanceId ? state.runId : null;
+    const program = rawProgram && /^[A-Za-z0-9._-]{1,64}$/.test(rawProgram) ? rawProgram : "unknown";
+    const environmentLeaseId = typeof state?.environmentLeaseId === "string"
+      && /^[A-Za-z0-9._:-]{1,64}$/.test(state.environmentLeaseId) ? state.environmentLeaseId : null;
     const idle = state !== null && Array.isArray(state.outbox) && state.outbox.length === 0
       && state.pendingTerminalDelivery === null && state.pendingProviderCleanup == null && state.warmTransition == null;
-    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, idle });
+    holders.push({ identityPath, nonce, pid, runnerInstanceId, processStartFingerprint: fingerprint ?? null, runId, program,
+      environmentLeaseId, idle });
   }
   return holders;
 }
@@ -410,6 +422,49 @@ async function waitUntilGone(runner: CommandManagedRuntimeRunner, holder: Sandbo
   }
 }
 
+type HolderObservation = {
+  holder: SandboxRunnerHolder;
+  holderRunId: string | null;
+  holderLeaseId: string | null;
+  holderStatus: string | null;
+  outcome: "stopped" | "killed" | "held";
+  reason?: string;
+};
+
+function holderObservationDetails(observation: HolderObservation) {
+  return {
+    holderRunId: observation.holderRunId,
+    holderRunnerInstanceId: observation.holder.runnerInstanceId,
+    holderPid: observation.holder.pid,
+    program: observation.holder.program,
+    holderLeaseId: observation.holderLeaseId,
+    holderStatus: observation.holderStatus,
+    outcome: observation.outcome,
+    ...(observation.reason ? { reason: observation.reason } : {}),
+  };
+}
+
+/** Name the holder in the current run's events and activity without ever exposing its command line or environment. */
+async function recordHolderObservation(db: Db, input: {
+  companyId: string; agentId: string; runId: string; providerLeaseId: string | null;
+}, observation: HolderObservation) {
+  const details = holderObservationDetails(observation);
+  const verb = observation.outcome === "held" ? "is still live and holds" : `was ${observation.outcome} while holding`;
+  const summary = `${observation.holder.program} (pid ${observation.holder.pid}) of run ${observation.holderRunId ?? "unknown"}`
+    + ` and lease ${observation.holderLeaseId ?? "unknown"} ${verb} this sandbox's Runner ingress port`
+    + `${observation.reason ? ` (${observation.reason})` : ""}.`;
+  await appendHeartbeatRunEvent(db, {
+    companyId: input.companyId, runId: input.runId, agentId: input.agentId,
+    eventType: observation.outcome === "held" ? "native.runner_port_holder_held" : "native.runner_port_holder_stopped",
+    stream: "system", level: observation.outcome === "held" ? "warn" : "info",
+    message: summary, payload: { ...details, providerLeaseId: input.providerLeaseId },
+  }).catch(error => {
+    logger.warn({ err: error, runId: input.runId, holderRunId: observation.holderRunId },
+      "could not record the sandbox Runner ingress port holder event");
+  });
+  return details;
+}
+
 export async function retireSandboxRunnerPortHolders(input: {
   db: Db;
   companyId: string;
@@ -445,18 +500,80 @@ export async function retireSandboxRunnerPortHolders(input: {
     if (initial === "gone") continue;
     const unproven = (reason: string) => new NativePredecessorRetirementUnprovenError(holder.runId, input.providerLeaseId,
       new Error(`runner_port_holder_${reason}`));
-    if (initial === "unproven") throw unproven("unverifiable");
-    if (holder.runId && await input.retireInProcess(holder.runId)) {
-      if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
-      retired.push(holder.runId);
-      continue;
+    const recordHold = async (reason: string, inputDetails: {
+      leaseId?: string | null; holderStatus?: string | null;
+    } = {}) => {
+      const details = await recordHolderObservation(input.db, input, {
+        holder, holderRunId: holder.runId, holderLeaseId: inputDetails.leaseId ?? holder.environmentLeaseId,
+        holderStatus: inputDetails.holderStatus ?? null, outcome: "held", reason,
+      });
+      await persistActivity(input.db, {
+        companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
+        action: "native.runner_port_holder_held", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
+        details: { ...details, providerLeaseId: input.providerLeaseId },
+      }).catch(error => logger.warn({ err: error, runId: input.runId, holderRunId: holder.runId },
+        "could not record the sandbox Runner ingress port holder hold"));
+    };
+    if (initial === "unproven") {
+      await recordHold("unverifiable");
+      throw unproven("unverifiable");
     }
-    if (!holder.runId || !RUN_ID_PATTERN.test(holder.runId)) throw unproven("unknown_owner");
+    if (!holder.runId || !RUN_ID_PATTERN.test(holder.runId)) {
+      await recordHold("unknown_owner");
+      throw unproven("unknown_owner");
+    }
     const [owner] = await input.db.select({ status: heartbeatRuns.status, agentId: heartbeatRuns.agentId }).from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, holder.runId))).limit(1);
-    if (!owner) throw unproven("unknown_owner");
-    if (!RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status) || owner.agentId !== input.agentId || !holder.idle) {
+    if (!owner) {
+      await recordHold("unknown_owner");
+      throw unproven("unknown_owner");
+    }
+    const holderLeaseId = holder.environmentLeaseId;
+    const leaseSelect = { id: environmentLeases.id, status: environmentLeases.status,
+      releasedAt: environmentLeases.releasedAt, heartbeatRunId: environmentLeases.heartbeatRunId };
+    let lease: { id: string; status: string; releasedAt: Date | null; heartbeatRunId: string | null } | null = null;
+    if (holderLeaseId) {
+      const [byId] = await input.db.select(leaseSelect).from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.id, holderLeaseId))).limit(1);
+      lease = byId ?? null;
+    }
+    if (!lease) {
+      const [byRun] = await input.db.select(leaseSelect).from(environmentLeases)
+        .where(and(eq(environmentLeases.companyId, input.companyId), eq(environmentLeases.heartbeatRunId, holder.runId))).limit(1);
+      lease = byRun ?? null;
+    }
+    const ownerEnded = RETIRABLE_HOLDER_RUN_STATUSES.has(owner.status);
+    const leaseHeld = lease !== null && (lease.status === "active" || lease.releasedAt === null);
+    const leaseReleasedForHolder = lease !== null && lease.status !== "active" && lease.releasedAt !== null
+      && lease.heartbeatRunId === holder.runId;
+    const legacySameAgentSettled = ownerEnded && holder.idle && holderLeaseId === null && lease === null
+      && (owner.status === "succeeded" || owner.status === "cancelled") && owner.agentId === input.agentId;
+    // Check the owner and its lease before any stop, including the in-process warm owner retirement:
+    // a live Runner of another run is never touched.
+    const retirable = ownerEnded && holder.idle && !leaseHeld && (leaseReleasedForHolder || legacySameAgentSettled);
+    if (!retirable) {
+      const reason = !ownerEnded ? "owner_not_settled" : !holder.idle ? "owner_not_idle"
+        : leaseHeld ? "lease_still_active" : "lease_unverified";
+      await recordHold(reason, { leaseId: lease?.id, holderStatus: owner.status });
       throw unproven("owner_not_settled");
+    }
+    const holderLeaseRef = lease?.id ?? holderLeaseId;
+    if (await input.retireInProcess(holder.runId)) {
+      if (await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500) !== "gone") throw unproven("still_running");
+      const details = await recordHolderObservation(input.db, input, {
+        holder, holderRunId: holder.runId, holderLeaseId: holderLeaseRef, holderStatus: owner.status, outcome: "stopped",
+      });
+      await persistActivity(input.db, {
+        companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
+        action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
+        details: { ...details, providerLeaseId: input.providerLeaseId },
+      }).catch(error => logger.warn({ err: error, runId: input.runId, holderRunId: holder.runId },
+        "could not record the sandbox Runner ingress port holder retirement"));
+      await input.onLog?.("stdout",
+        `[paperclip-runner] Stopped the ended run ${holder.runId}'s idle Runner ${holder.program} (pid ${holder.pid}, lease ${holderLeaseRef ?? "unknown"}) in process while it held this sandbox's Runner ingress port (stopped).\n`)
+        .catch(() => undefined);
+      retired.push(holder.runId);
+      continue;
     }
     let outcome: "stopped" | "killed" = "stopped";
     let probe = await probeHolder(input.runner, holder, "TERM");
@@ -466,15 +583,20 @@ export async function retireSandboxRunnerPortHolders(input: {
       probe = await probeHolder(input.runner, holder, "KILL");
       if (probe === "alive") probe = await waitUntilGone(input.runner, holder, input.waitMs ?? 10_000, input.pollMs ?? 500);
     }
-    if (probe !== "gone") throw unproven("stop_unconfirmed");
+    if (probe !== "gone") {
+      await recordHold("stop_unconfirmed", { leaseId: lease?.id, holderStatus: owner.status });
+      throw unproven("stop_unconfirmed");
+    }
+    const details = await recordHolderObservation(input.db, input, {
+      holder, holderRunId: holder.runId, holderLeaseId: holderLeaseRef, holderStatus: owner.status, outcome,
+    });
     await persistActivity(input.db, {
       companyId: input.companyId, actorType: "system", actorId: "native-runtime", agentId: input.agentId,
       action: "native.runner_port_holder_retired", entityType: "heartbeat_run", entityId: input.runId, runId: input.runId,
-      details: { holderRunId: holder.runId, holderRunnerInstanceId: holder.runnerInstanceId, holderStatus: owner.status, outcome,
-        providerLeaseId: input.providerLeaseId },
+      details: { ...details, providerLeaseId: input.providerLeaseId },
     });
     await input.onLog?.("stdout",
-      `[paperclip-runner] Stopped the finished run ${holder.runId}'s idle Runner that still held this sandbox's Runner port (${outcome}).\n`)
+      `[paperclip-runner] Stopped the ended run ${holder.runId}'s idle Runner ${holder.program} (pid ${holder.pid}, lease ${holderLeaseRef ?? "unknown"}) that still held this sandbox's Runner ingress port (${outcome}).\n`)
       .catch(() => undefined);
     retired.push(holder.runId);
   }
