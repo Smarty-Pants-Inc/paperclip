@@ -1,4 +1,5 @@
 import { privateRequestActor } from "./private-request-actor.js";
+import { assertAgentActorHoldsAddedEnvSecretRefs } from "../services/agent-held-secrets.js";
 import { requestHeldNativeConfigurationEndForTargets } from "../services/native-runtime/held-native-turn.js";
 import { projectEnvironmentOptions } from "../services/project-environments.js";
 import { listProtectedEnvironmentKeyHolders, protectedEnvironmentKeyWarnings } from "../services/protected-environment-keys.js";
@@ -461,6 +462,9 @@ export function projectRoutes(db: Db) {
         projectData.env,
         { strictMode: strictSecretsMode, fieldPath: "env" },
       );
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId, nextEnv: projectData.env, previousEnv: null, target: "project",
+      });
     }
     const configurationWarnings = projectData.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), projectData.env, "env") : [];
@@ -591,6 +595,9 @@ export function projectRoutes(db: Db) {
       body.env = await secretsSvc.normalizeEnvBindingsForPersistence(existing.companyId, body.env, {
         strictMode: strictSecretsMode,
         fieldPath: "env",
+      });
+      await assertAgentActorHoldsAddedEnvSecretRefs(db, req.actor, {
+        companyId: existing.companyId, nextEnv: body.env, previousEnv: existing.env, target: "project",
       });
     }
     const configurationWarnings = body.env !== undefined
