@@ -4,6 +4,7 @@ import { isUuidLike } from "@paperclipai/shared";
 import { claimedAdapterType } from "./conversation-continuation.js";
 import { executionStartedEventPredicate } from "./pre-dispatch-execution-evidence.js";
 import { readFirstTurnQueuedInputReceipt } from "./native-runtime/first-turn-queued-input.js";
+import { effectivePersonStopPresses } from "./native-runtime/person-stop-presses.js";
 import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 import { saveReturnedCardClose } from "./steered-wake-release.js";
 import { logger } from "../middleware/logger.js";
@@ -239,8 +240,15 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
     const paused = typeof stop?.requestedAt !== "string" && typeof asRecord(current?.resultJson?.pauseTurnStop)?.requestedAt === "string";
     if (!current || (typeof stop?.requestedAt !== "string" && !paused)) return;
     const ids = [...new Set(returnedIds.filter(isUuidLike))];
+    // A joined Stop shares the first person's mark. Compare each message with its own
+    // author's presses, including every press that joined the same interrupt.
+    const cutoffs = paused ? [] : effectivePersonStopPresses(current).flatMap(press => press.userId ? [{
+      user_id: press.userId, pressed_at: Number.isFinite(Date.parse(press.pressedAt)) ? press.pressedAt : null }] : []);
+    const beforePress = paused ? sql<boolean>`false`
+      : sql<boolean>`exists (select 1 from jsonb_to_recordset(${JSON.stringify(cutoffs)}::jsonb) press(user_id text, pressed_at timestamptz)
+          where press.user_id = ${issueComments.authorUserId} and (press.pressed_at is null or ${issueComments.createdAt} <= press.pressed_at))`;
     const comments = ids.length ? await tx.select({ id: issueComments.id, authorUserId: issueComments.authorUserId,
-      beforePress: paused ? sql<boolean>`false` : sql<boolean>`${issueComments.createdAt} <= ${stop?.requestedAt}::timestamptz` }).from(issueComments).where(and(inArray(issueComments.id, ids),
+      beforePress }).from(issueComments).where(and(inArray(issueComments.id, ids),
       eq(issueComments.companyId, run.companyId), eq(issueComments.issueId, issueId), eq(issueComments.authorType, "user"),
       isNull(issueComments.deletedAt))) : [];
     // A task Pause (a subtree pause hold) ends the turn with Stop's interrupt. Unlike a Stop, nothing goes
@@ -260,11 +268,12 @@ export async function settleProviderReturnedStopInput(db: Db, run: Run, returned
         jsonb_build_object('treeHoldReturned', ${JSON.stringify(merged)}::jsonb)` }).where(eq(heartbeatRuns.id, run.id));
       return;
     }
-    const eligible = new Set(comments.filter(comment => comment.beforePress && comment.authorUserId === stop?.userId).map(comment => comment.id));
+    const eligible = new Set(comments.filter(comment => comment.beforePress).map(comment => comment.id.toLowerCase()));
     const mine = ids.map(id => id.toLowerCase()).filter(id => eligible.has(id));
-    // Only the stopper's own earlier messages go back to their input box. Another person's earlier
-    // message was steered into the stopped turn too: it is admitted again like a later one, never dropped.
-    const readmit = comments.filter(comment => !comment.beforePress || !eligible.has(comment.id));
+    // Only a stopper's own earlier messages go back to their input box, for every joined press.
+    // Another person's message (or any message sent after its author's press) was steered into
+    // the stopped turn too: it is admitted again like a later one, never dropped.
+    const readmit = comments.filter(comment => !eligible.has(comment.id.toLowerCase()));
     // The issue lock serializes admission and replay. Lock only this issue's
     // wakes, once, in id order; never sweep an agent's other issues under it.
     const wakes = readmit.length ? await tx.select().from(agentWakeupRequests).where(and(
