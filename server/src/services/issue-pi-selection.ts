@@ -1,10 +1,10 @@
 import type { IssuePiSelectionRow } from "@paperclipai/shared";
-import type { listPiSelectionRows } from "./pi-selection-eligibility.js";
+import type { PiSelectionRow } from "./pi-selection-eligibility.js";
 
 /** Eligibility, grouping and connection precedence belong to the selection service.
  * Only add the consequences of moving a chat of this size. */
 export function presentPiSelectionRows(
-  rows: Awaited<ReturnType<typeof listPiSelectionRows>>,
+  rows: PiSelectionRow[],
   usedTokens: number | null,
 ): IssuePiSelectionRow[] {
   return rows.map(row => {
