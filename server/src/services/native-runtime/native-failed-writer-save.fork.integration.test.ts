@@ -6,7 +6,7 @@
 // Real PostgreSQL. The entries are the ones the failure path, Retry and a person's message, the orphan lease
 // sweep, workspace reservation and the durable preservation work call.
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { activityLog, agents, companies, completionContracts, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments,
   executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations, nativeRunResults,
@@ -20,6 +20,7 @@ import { preparePredecessorRetirementFallback, releaseUnchangedFallbackWorkspace
 import { proveRemoteWorkspaceUnchanged, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-proof.js";
 import { readRemoteWorkspaceWriterHold, remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
 import { readSystemRecovery } from "../system-recovery-state.js";
+import { adoptHistoricalWorkspaceRecoveries } from "../workspace-recovery-backfill.js";
 import { hasRequiredWorkspaceRecovery, LEGACY_WORKSPACE_RECOVERY_SCHEMA, WORKSPACE_RESTORE_RETENTION_KEY,
   workspaceRestoreResult } from "../workspace-restore-recovery-state.js";
 import { endUnstartedNativeCoordinator, preserveNativeFailedWorkspace, preserveOrphanedNativeWorkspace,
@@ -156,6 +157,10 @@ describe("an ended native writer whose save was not recorded still gets a system
     const holds = await holdsOf(f);
     expect(holds).toHaveLength(1);
     expect(holds[0]!.evidence).toMatchObject(facts);
+    // A controller that only reads the stored result needs this source before historical adoption runs.
+    expect(holds[0]!.evidence.historicalWorkspaceSource).toEqual(recordedBy === "late"
+      ? { schema: "paperclip.historical-workspace-source.v1", runId: f.runId, leaseIds: facts.workspaceRestoreRecovery.leaseIds }
+      : undefined);
     expect(holds[0]).toMatchObject({ ownerType: "system", fingerprint: `native-workspace:${f.runId}` });
     expect(readSystemRecovery(holds[0]!.evidence)).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
     expect(await coordinatorOf(f)).toMatchObject({ phase: "terminal_failure", leaseOwner: null, resultId: null });
@@ -183,6 +188,53 @@ describe("an ended native writer whose save was not recorded still gets a system
     expect((await db.select().from(heartbeatRunEvents).where(eq(heartbeatRunEvents.runId, f.runId))).map(event => event.message))
       .toEqual([RETIREMENT_FAILURE]);
   }
+
+  // Compare the text PostgreSQL stores for each value, including whole nested objects. Read the
+  // retention keys separately because adoption extends that one profile entry on a late save.
+  async function storedRow(f: Writer) {
+    const keyText = (record: SQL) => sql<Record<string, string>>`(select coalesce(jsonb_object_agg(k, (${record} -> k)::text), '{}'::jsonb)
+      from jsonb_object_keys(${record}) as keys(k))`;
+    return (await db.select({
+      resultText: sql<string>`result_json::text`,
+      result: keyText(sql`result_json`),
+      profile: keyText(sql`runner_profile_json`),
+      retention: keyText(sql`runner_profile_json -> 'workspaceRestoreRetention'`),
+      deliveryId: heartbeatRuns.executionStatusDeliveryId,
+      updatedAt: sql<string>`updated_at::text`,
+      otherColumns: sql<string>`(to_jsonb(heartbeat_runs) - array['result_json', 'runner_profile_json',
+        'execution_status_delivery_id', 'updated_at'])::text`,
+    }).from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0]!;
+  }
+
+  it.each(["late", "inline"] as const)("the %s save and historical adoption keep every earlier run field", async timing => {
+    const f = await resumedWriter({ endedAgoMs: 1_000, claim: "live" });
+    const failed = await failBeforeProviderWork(f, PROMOTED_RECORD);
+    expect(await endUnstartedNativeCoordinator(db, failed)).toBe(true);
+    const before = await storedRow(f);
+    expect(before.retention).toEqual({});
+    const late = timing === "late";
+    expect(await preserveNativeFailedWorkspace(db, failed, late ? { keepRunResult: true } : { allowPreterminal: true })).toBeTruthy();
+    const saved = await storedRow(f);
+    const [hold] = await holdsOf(f);
+    await adoptHistoricalWorkspaceRecoveries(db);
+    const adopted = await storedRow(f);
+
+    const facts = { workspaceRestoreFailure: '"restore_failed"', workspaceRestoreRecovery: expect.any(String) };
+    const profile = { ...before.profile, workspaceRestoreRetention: expect.any(String) };
+    const note = { systemRecoveryAdoption: expect.any(String) };
+    expect(saved.deliveryId).not.toBe(before.deliveryId);
+    expect(saved.updatedAt).not.toBe(before.updatedAt);
+    expect(saved).toEqual({ ...before, deliveryId: expect.any(String), updatedAt: expect.any(String),
+      ...(late ? { profile, retention: facts } : { resultText: expect.any(String), result: { ...before.result, ...facts } }) });
+    expect(adopted).toEqual({ ...saved,
+      ...(late ? { profile, retention: { ...saved.retention, ...note } }
+        : { resultText: expect.any(String), result: { ...saved.result, ...note } }) });
+    const run = await readRun(f);
+    expect(late ? run.runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY] : run.resultJson).toMatchObject({
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [f.leaseId] },
+      systemRecoveryAdoption: { policyVersion: 1, actionId: hold!.id },
+    });
+  });
 
   it.each(TERMINAL_RECORDS)("a writer the failure path left without a save gets it from the durable preservation work (run %s)", async (_shape, record) => {
     // An hour after the failure, past the workspace-busy cutoff.
@@ -322,9 +374,10 @@ describe("an ended native writer whose save was not recorded still gets a system
     await expectRecordKept(f, recordBefore, resultBefore);
     expect(remoteWorkspaceHoldRefusesStart(await holdForNextRun(f))).toBe(false);
     // The durable work and the failure path's own save, arriving after it, record nothing more and still change nothing.
+    const holds = await holdsOf(f);
     await preservationPass();
     expect(await preserveNativeFailedWorkspace(db, await readRun(f), { allowPreterminal: true })).toBeTruthy();
-    expect(await holdsOf(f)).toHaveLength(1);
+    expect(await holdsOf(f)).toEqual(holds);
     await expectRecordKept(f, recordBefore, resultBefore);
   });
 
@@ -396,6 +449,9 @@ describe("an ended native writer whose save was not recorded still gets a system
     expect(holds).toHaveLength(1);
     // An accepted result's files that were not put back: the hold is the board's, as on the failure path.
     expect(holds[0]).toMatchObject({ ownerType: "board", fingerprint: `native-workspace:${f.runId}`, evidence: facts });
+    expect(holds[0]!.evidence.historicalWorkspaceSource).toEqual({
+      schema: "paperclip.historical-workspace-source.v1", runId: f.runId, leaseIds: facts.workspaceRestoreRecovery.leaseIds,
+    });
     await expectFilesKept(f);
     await expectRecordKept(f, recordBefore, resultBefore);
     // It is no longer the work's candidate; another check records nothing twice.

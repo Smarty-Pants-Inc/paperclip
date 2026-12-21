@@ -326,11 +326,11 @@ export async function terminalizeLegacyExecution(input: {
     const retainedLeaseIds = await preserveLegacyWorkspaceRestoreSources(tx as unknown as Db,
       input.recordRestoreFailureOnly ? { ...updated, status: "failed", ...(keptFacts ? { resultJson: keptFacts } : {}) } : updated,
       input.workspaceRestoreSource);
-    if (keptFacts && retainedLeaseIds.length) {
-      const retention = {
-        workspaceRestoreFailure: keptFacts.workspaceRestoreFailure,
-        workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [...retainedLeaseIds].sort() },
-      };
+    const retention = keptFacts && retainedLeaseIds.length ? {
+      workspaceRestoreFailure: keptFacts.workspaceRestoreFailure,
+      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [...retainedLeaseIds].sort() },
+    } : null;
+    if (retention) {
       const recorded = updated.runnerProfileJson?.[WORKSPACE_RESTORE_RETENTION_KEY] as Record<string, unknown> | undefined;
       // Only the retention facts change; an adoption already recorded beside them stays.
       const [retained] = await tx.update(heartbeatRuns).set({
@@ -410,6 +410,10 @@ export async function terminalizeLegacyExecution(input: {
         originalFailureCode: updated.errorCode,
         workspaceRestoreFailure: facts!.workspaceRestoreFailure,
         workspaceRestoreRecovery: facts!.workspaceRestoreRecovery,
+        // Older controllers look here when the stored result has no lease list. They can take
+        // the hold before historical adoption runs, even for a lease kept under a reusable policy.
+        ...(retention ? { historicalWorkspaceSource: { schema: "paperclip.historical-workspace-source.v1",
+          runId: run.id, leaseIds: retention.workspaceRestoreRecovery.leaseIds } } : {}),
         executionReconciliation: undefined,
         continuationDelivery: "invalidated",
         automaticRecovery: { policy: "preserve_without_replay_v1", runId: run.id, replay: "blocked",
