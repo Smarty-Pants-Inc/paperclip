@@ -219,6 +219,7 @@ import {
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
 import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
+  buildIssueBlockersResolvedWakeIdempotencyKey,
   findExistingIssueBlockersResolvedWakeForReadyState,
   isDependencyResolvedWakePayload,
   dependencyResolvedWakePayloadSql,
@@ -4360,7 +4361,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect;
+      completion?: { blockerId: string; handOff(tx: HeartbeatTx, actionId: string): Promise<void> } }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -5706,6 +5708,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           delete enrichedContextSnapshot.savedPersonDecision;
           delete enrichedContextSnapshot.crashStatusVersion;
           delete enrichedContextSnapshot.crashStatusDecisionId;
+          let releasedDependency: { statusVersion: number; lastStatusDecisionId: string | null } | undefined;
           let reconciledRecoveryActionId: string | null = null;
           let reconciledRestoreRetryCount: number | null = null;
           if (executionReconciliationWake) {
@@ -5817,21 +5820,28 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // recorded (active or already finished, from a person's Retry or
             // saved input) consumes it, and a task that moved to review gets none.
             keptCrash = requiresCrashResume(action.evidence);
-            const staleCrash = keptCrash && !crashDecisionCurrent(issue, action.evidence);
+            const freshEvidence = parseObject(action.evidence.freshContinuation);
+            const release = parseObject(freshEvidence.dependencyRelease);
+            const staleDecision = (keptCrash && !crashDecisionCurrent(issue, action.evidence)) ||
+              (freshEvidence.dependencyRelease !== undefined && (issue.status !== "todo" ||
+                issue.statusVersion !== release.statusVersion || issue.lastStatusDecisionId !== release.lastStatusDecisionId));
+            if (freshEvidence.dependencyRelease !== undefined) releasedDependency = {
+              statusVersion: issue.statusVersion, lastStatusDecisionId: issue.lastStatusDecisionId,
+            };
             // A run stood down before any work (a dispatch refusal or a
             // pre-dispatch resource wait) never continued it.
-            const freshRecordedAt = readNonEmptyString(parseObject(action.evidence.freshContinuation).recordedAt);
-            if (freshRecordedAt || staleCrash) {
+            const freshRecordedAt = readNonEmptyString(freshEvidence.recordedAt);
+            if (freshRecordedAt || staleDecision) {
               const [intervening] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
                 eq(heartbeatRuns.companyId, issue.companyId), sql`${heartbeatRuns.id}::text <> ${sourceRunId}`,
                 or(eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.issueId, issue.id),
                   sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}::text`),
                 sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
                 sql`${heartbeatRuns.createdAt} >= ${freshRecordedAt}::timestamptz`)).limit(1);
-              if (intervening || issue.status === "in_review" || staleCrash) {
+              if (intervening || issue.status === "in_review" || staleDecision) {
                 await tx.update(issueRecoveryActions).set({ evidence: sql`${issueRecoveryActions.evidence} || ${JSON.stringify(
                   intervening ? { continuationDelivery: "delivered", continuationRunId: intervening.id, continuationSupersededByRun: true }
-                    : { continuationDelivery: "invalidated", continuationInvalidatedReason: staleCrash ? "task_changed" : "in_review" })}::jsonb` })
+                    : { continuationDelivery: "invalidated", continuationInvalidatedReason: staleDecision ? "task_changed" : "in_review" })}::jsonb` })
                   .where(and(eq(issueRecoveryActions.companyId, issue.companyId), eq(issueRecoveryActions.id, action.id)));
                 await settleCoalescedFreshContinuationHolds(tx as unknown as Db, { companyId: issue.companyId, primaryId: action.id,
                   delivery: intervening ? "delivered" : "invalidated", continuationRunId: intervening?.id ?? null });
@@ -5980,7 +5990,12 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             // gate (daily limit, slots, pause, budget), a skip or a crash can
             // never consume it. This system wake is coalesced into it.
             const fresh = freshSourceRunId ? await continueFreshInTransaction(tx as unknown as Db, {
-              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record" }) : null;
+              companyId: issue.companyId, runId: freshSourceRunId, trigger: "continuation_wake", delivery: "record",
+              dependencyCompletion: admission?.completion && executionBlocker?.recoveryActionId ? {
+                issueId: issue.id, agentId, blockerId: admission.completion.blockerId, actionId: executionBlocker.recoveryActionId,
+              } : undefined }) : null;
+            if (fresh?.kind === "continued" && fresh.releasedDependency)
+              await admission?.completion?.handOff(tx, fresh.recoveryActionId);
             if (fresh?.kind === "person_owned" && fresh.reason === CAP_START_REFUSED) return { kind: "skipped" as const };
             if (fresh?.kind !== "continued" && fresh?.kind !== "already_continued") {
               // R53: a save the workspace's Git state refuses clears only by a
@@ -7336,6 +7351,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             retryOfRunId: authorizedRetryRunId ?? automaticParentRunId,
             authorizedRetryRunId,
             reconciledActionId: reconciledRecoveryActionId,
+            releasedDependency,
             contextSnapshot: savedPerson ? { ...enrichedContextSnapshot, savedPersonDecision: savedPerson }
               : workspaceWait ? { ...enrichedContextSnapshot, ...workspaceWaitContext(workspaceWait) } : enrichedContextSnapshot,
             resolveSessionIdBefore: () => resolveSessionBefore(tx),
@@ -8031,6 +8047,19 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       );
       const matchingClaim = and(claimedIntent,
         eq(agentWakeupRequests.companyId, candidate.companyId), eq(agentWakeupRequests.claimedAt, now));
+      // Fork: only a native completion, not a caller-supplied wake context, can
+      // release a stall hold. Retire its intent in the transaction recording
+      // the continuation: a crash or paced delivery must not leave two owners.
+      const blockerId = readNonEmptyString(payload.resolvedBlockerIssueId);
+      let continuationId: string | undefined;
+      const completion = issueId && blockerId && candidate.reason === ISSUE_BLOCKERS_RESOLVED_WAKE_REASON &&
+        candidate.idempotencyKey === buildIssueBlockersResolvedWakeIdempotencyKey({ dependentIssueId: issueId, resolvedBlockerIssueId: blockerId })
+        ? { blockerId, async handOff(tx: HeartbeatTx, actionId: string) {
+          const [claimed] = await tx.update(agentWakeupRequests).set({ status: "coalesced", finishedAt: now, updatedAt: now })
+            .where(matchingClaim).returning({ id: agentWakeupRequests.id });
+          if (!claimed) throw conflict("The dependency completion claim changed.");
+          continuationId = actionId;
+        } } : undefined;
       let heldForCompanyPause = false;
       try {
         const wakeRun = await enqueueWakeup(candidate.agentId, {
@@ -8054,7 +8083,22 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           },
         }, undefined, candidate.payload?.interactionOrigin, nativeReviewRepair
           ? { onCompanyPaused: () => { heldForCompanyPause = true; }, onAgentPaused: () => { heldForCompanyPause = true; } }
-          : removal ? { removal: candidate } : undefined);
+          : removal ? { removal: candidate } : { completion });
+
+        if (continuationId) {
+          const { deliverReconciledExecutions } = await import("../execution-recovery-resolution.js");
+          await deliverReconciledExecutions(db, trackWakeup, { companyId: candidate.companyId, actionId: continuationId });
+          const [delivery] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+            eq(issueRecoveryActions.companyId, candidate.companyId), eq(issueRecoveryActions.id, continuationId)));
+          const runId = readNonEmptyString(delivery?.evidence.continuationRunId);
+          if (runId) {
+            await db.update(agentWakeupRequests).set({ runId, updatedAt: new Date() }).where(and(
+              eq(agentWakeupRequests.companyId, candidate.companyId), eq(agentWakeupRequests.id, candidate.id),
+              eq(agentWakeupRequests.status, "coalesced"), isNull(agentWakeupRequests.runId)));
+            dispatched += 1;
+          } else deferred += 1;
+          continue;
+        }
 
         if (heldForCompanyPause) {
           await db.transaction(async tx => {
