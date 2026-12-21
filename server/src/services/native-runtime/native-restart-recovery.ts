@@ -1797,22 +1797,26 @@ export async function claimNativeRestartRecoveries(input: {
             sql`not ${endedBeforeStartingWorkSql("heartbeat_runs")}`,
           )).limit(1);
         if (newer) {
-          if (lockLostBootstrapRetry) {
-            if (input.liveRunExecutions?.has(row.run.id)) {
-              return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
-            }
-            return await retireRetryableNativeRun(tx as unknown as Db, {
-              run: row.run,
-              coordinator: row.coordinator,
-              controller,
-              restartKind: input.restartKind,
-              recoveryRequestId: input.recoveryRequestId ?? null,
-              now,
-              outcome: { kind: "superseded", successorRunId: newer.id },
-            });
+          if (input.liveRunExecutions?.has(row.run.id)) {
+            return { kind: "awaiting_evidence", runId: row.run.id, reason: "current_controller_preparing" } as const;
           }
-          const deferred = await deferRemoteRetry("native_retry_source_superseded", true);
-          if (deferred) return deferred;
+          if (failedRemoteRetry) {
+            const existingDeadline = Math.max(row.coordinator.nextAttemptAt?.getTime() ?? 0,
+              row.coordinator.leaseOwner ? row.coordinator.leaseExpiresAt?.getTime() ?? 0 : 0);
+            if (existingDeadline > now.getTime()) {
+              return { kind: "blocked", runId: row.run.id, reason: "native_retry_source_superseded",
+                retryAt: new Date(existingDeadline), transitionUnchanged: true } as const;
+            }
+          }
+          return await retireRetryableNativeRun(tx as unknown as Db, {
+            run: row.run,
+            coordinator: row.coordinator,
+            controller,
+            restartKind: input.restartKind,
+            recoveryRequestId: input.recoveryRequestId ?? null,
+            now,
+            outcome: { kind: "superseded", successorRunId: newer.id },
+          });
         }
       }
       const resumptionAgent = needsResumptionAdmission
