@@ -24,6 +24,8 @@ it.each([false, true])("serves the next GitHub run from the host (one failed mar
   let commandCount = 0;
   let resuming = false;
   let attempts = 0;
+  let writingMarker = false;
+  let cleanupDuringWrite = false;
   const execute: CommandManagedRuntimeRunner["execute"] = async (command) => {
     commandCount++;
     const script = command.args?.[1] ?? "";
@@ -37,6 +39,9 @@ it.each([false, true])("serves the next GitHub run from the host (one failed mar
         });
       }
     }
+    const writesMarker = queue && script.includes(`response_path='${queue}/inactive'`);
+    if (writesMarker) writingMarker = true;
+    if (writingMarker && script.startsWith("rm -rf -- ")) cleanupDuringWrite = true;
     const startedAt = new Date().toISOString();
     const child = promisify(execFile)(command.command, command.args ?? [], {
       cwd: command.cwd ?? directory, env: { ...process.env, ...command.env },
@@ -44,7 +49,7 @@ it.each([false, true])("serves the next GitHub run from the host (one failed mar
     });
     child.child.stdin?.on("error", () => undefined);
     child.child.stdin?.end(command.stdin ?? "");
-    const result = await child;
+    const result = await child.finally(() => { if (writesMarker) writingMarker = false; });
     if (queue && script.includes(`${queue}/requests'/*.json`)) scans++;
     return { ...result, startedAt, exitCode: 0, signal: null, timedOut: false, pid: null };
   };
@@ -87,7 +92,11 @@ it.each([false, true])("serves the next GitHub run from the host (one failed mar
     expect(hostRuns).toEqual([runB]);
     expect(attempts).toBe(failOnce ? 2 : 1);
     expect(existsSync(marker)).toBe(false);
+    // Immediate teardown must not let a late marker recreate the launcher root.
     releaseB();
+    await broker.stop();
+    expect(cleanupDuringWrite).toBe(false);
+    expect(existsSync(env.PAPERCLIP_GITHUB_LAUNCHER_DIR)).toBe(false);
   } finally {
     await broker?.stop();
     vi.unstubAllEnvs();
