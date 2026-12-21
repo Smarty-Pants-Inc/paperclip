@@ -99,7 +99,7 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue } from "./source-trust.js";
+import { resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
@@ -11432,6 +11432,7 @@ export function issueService(db: Db) {
               .select({
                 issueId: issueComments.issueId,
                 body: issueComments.body,
+                sourceTrust: issueComments.sourceTrust,
                 createdAt: issueComments.createdAt,
               })
               .from(issueComments)
@@ -11447,7 +11448,8 @@ export function issueService(db: Db) {
       const latestCommentByIssueId = new Map<string, string>();
       for (const comment of commentRows) {
         if (!latestCommentByIssueId.has(comment.issueId)) {
-          latestCommentByIssueId.set(comment.issueId, comment.body);
+          // The saved wake can reach a different reader. Redact before clipping or merging.
+          latestCommentByIssueId.set(comment.issueId, sanitizeQuarantinedCommentForHigherTrust(comment).body);
         }
       }
       const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren

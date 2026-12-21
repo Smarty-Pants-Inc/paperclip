@@ -8,7 +8,9 @@ import { currentBlockerStall } from "../recovery/blocker-stall-wakeups.js";
 import { buildReviewPathRecoveryDisposition } from "../recovery/review-path-recovery.js";
 import type { StrandedWorkspaceRetry } from "../recovery/service.js";
 import { readByEarlierTurnCommentIds } from "../queued-comment-delivery.js";
-import { issueReadSqlCondition, type AuthorizationActor } from "../authorization.js";
+import type { AuthorizationActor } from "../authorization.js";
+import { readableNativeTaskContextIssueIds } from "../native-runtime/native-task-context-access.js";
+import { buildRunnerChannelActor } from "../native-runtime/native-task-channels.js";
 import { spekoToolsForSession } from "../voice/speko-agent-tools.js";
 import { githubConfiguredInstructionSources } from "../chat-github-review-policy.js";
 import { resolveGitHubReviewInstructions } from "../chat-channels/github/review-instructions.js";
@@ -2563,7 +2565,7 @@ async function visibleChildCompletions(input: {
     ...reports.map(report => parseObject(report).id),
   ].filter(id => isUuidLike(id)))];
   if (!ids.length) return none;
-  const [run] = await db.select({ responsible: heartbeatRuns.responsibleUserId,
+  const [run] = await db.select({ responsible: heartbeatRuns.responsibleUserId, name: agents.name, role: agents.role,
     provider: sql<string>`${agents.adapterConfig}->>'provider'`, operator: museAgentBindings.operatorId,
   }).from(heartbeatRuns)
     .innerJoin(agents, and(eq(agents.companyId, companyId), eq(agents.id, heartbeatRuns.agentId)))
@@ -2572,12 +2574,15 @@ async function visibleChildCompletions(input: {
     .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
       eq(heartbeatRuns.id, runId), eq(boundRunIssueIdSql(), issueId)));
   if (!run || (run.provider === "muse" && !run.operator)) return none;
-  const readable = await issueReadSqlCondition(db, { type: "agent", companyId, agentId, runId, source: "agent_jwt",
-    onBehalfOfUserId: run.responsible, authorizingUserId: run.provider === "muse" ? run.operator : null });
-  const rows = await db.select({ id: issues.id }).from(issues).where(and(
-    eq(issues.companyId, companyId), inArray(issues.id, ids), readable,
-  ));
-  const visible = new Set(rows.map(row => row.id));
+  const authorizingUserId = run.provider === "muse" ? run.operator! : undefined;
+  // Open tasks may still lie outside the retained run's trust boundary.
+  const visible = await readableNativeTaskContextIssueIds(db, {
+    companyId, requireReadDecision: true,
+    actor: { type: "agent", companyId, agentId, runId, source: "agent_jwt",
+      onBehalfOfUserId: run.responsible, authorizingUserId, keyScope: { kind: "standard" } },
+    channelActor: buildRunnerChannelActor({ companyId, agentId, agentName: run.name, agentRole: run.role,
+      responsibleUserId: run.responsible, museRuntime: run.provider === "muse", externalAuthorizingUserId: authorizingUserId }),
+  }, ids);
   const childIssueSummaries = reports.filter(report => visible.has(parseObject(report).id as string));
   const shown = new Set(childIssueSummaries.map(report => parseObject(report).id));
   return { childIssueSummaries, omittedChildIssueIds: ids.filter(id => visible.has(id) && !shown.has(id)) };
