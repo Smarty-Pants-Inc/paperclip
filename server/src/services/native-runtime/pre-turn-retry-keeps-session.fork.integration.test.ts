@@ -237,7 +237,8 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       expect(recovered.recovered, recovered.reason).toBe(true);
       expect((await recovered.session!.snapshot()).activeTurnId).toBe(checkpoint!.activeTurnId);
       await recovered.session!.detachControllerForRestart!();
-      expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+      // Both controllers reopened the same thread. Only the first sent a turn.
+      expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
       expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\n");
     } finally {
       for (const bundle of t.transports.splice(0)) await stopOwnedProcessGroup(bundle.evidence().runnerPid, t.root);

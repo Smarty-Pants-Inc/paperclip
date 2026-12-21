@@ -227,13 +227,20 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
-  context: Record<string, unknown> }) {
-  const sourceRunId = await savedInputContinuationSource(tx, input);
-  if (!sourceRunId) return;
+  receivingRunId: string; context: Record<string, unknown> }) {
+  delete input.context.preTurnRetrySession;
+  const decision = await savedInputContinuationDecision(tx, input);
+  if (!decision) return;
+  const { sourceRunId, evidence } = decision;
   const [wake] = await tx.select({ payload: agentWakeupRequests.payload, actorType: agentWakeupRequests.requestedByActorType,
     actorId: agentWakeupRequests.requestedByActorId }).from(agentWakeupRequests)
     .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, input.wakeId)));
   if (!wake || wake.actorType !== "user" || !wake.actorId) return;
+  // Release promotes a new comment, not a Retry. Pin it to the decision's
+  // writer, never to the current pointer or a field copied from the wake.
+  if (freshContinuationKeepsSession(evidence) && input.context.forceFreshSession !== true) {
+    input.context.preTurnRetrySession = { ...object(object(evidence.freshContinuation).preTurnWriter), receivingRunId: input.receivingRunId };
+  }
   const { personRetryOwedQuestionIds } = await import("./fresh-continuation-retry-fold.js");
   const owed = await personRetryOwedQuestionIds(tx, { companyId: input.companyId, issueId: input.issueId, agentId: input.agentId,
     sourceRunId, userId: wake.actorId, unstopped: true }) ?? [];
@@ -248,14 +255,18 @@ export async function bindSavedInputContinuation(tx: Db, input: { companyId: str
 
 export async function savedInputContinuationSource(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> })
   : Promise<string | null> {
+  return (await savedInputContinuationDecision(db, input))?.sourceRunId ?? null;
+}
+
+async function savedInputContinuationDecision(db: Db, input: { companyId: string; issueId: string; context: Record<string, unknown> }) {
   const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
   if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
-  const [record] = await db.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+  const [record] = await db.select({ evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,delivery}' = 'saved_input'`)).limit(1);
-  return record ? sourceRunId : null;
+  return record ? { sourceRunId, evidence: record.evidence } : null;
 }
 
 function holdRunId(evidence: Record<string, unknown>): string | null {
