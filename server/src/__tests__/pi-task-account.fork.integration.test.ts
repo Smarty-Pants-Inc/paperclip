@@ -1,48 +1,25 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { createServer } from "node:http";
+import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { agents, authUsers, companies, companyMemberships, environments, heartbeatRuns, instanceSettings, instanceUserRoles, issueComments, issues } from "@paperclipai/db";
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { startRunnerApiTestServer } from "./helpers/runner-api-server.js";
+import { taskGateway, taskRunnerBinary, taskWorker } from "./helpers/pi-task-account.js";
+import { writeSelectionCatalog } from "./helpers/selection-catalog.js";
 
 const defaultModel = "paperclip/claude-sample";
 const pickedModel = "paperclip/gpt-sample";
-const gateway = createServer((req, res) => {
-  if (req.url?.endsWith("/models")) {
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ data: [defaultModel, pickedModel].map(model => ({ id: model.split("/")[1] })) }));
-    return;
-  }
-  res.writeHead(401, { "content-type": "application/json" });
-  res.end(JSON.stringify({ error: { type: "authentication_error", message: "Reconnect this account." } }));
-});
+const gateway = taskGateway();
+let dispatch: Awaited<ReturnType<typeof taskWorker>>;
 let server: Awaited<ReturnType<typeof startRunnerApiTestServer>>;
 let baseUrl: string;
 const original = { ...process.env };
 let environmentId: string;
 
-async function pinCatalog(root: string) {
-  const { PROVIDER_PACK_SCHEMA, canonicalJson } = await import(
-    pathToFileURL(join(import.meta.dirname, "../../../scripts/runner-image-layout.mjs")).href
-  );
-  const sha = (value: string) => "sha256:" + createHash("sha256").update(value).digest("hex");
-  const artifact = (path: string) => ({ path, sha256: sha(path) });
-  const payload = {
-    compatibility: { pi_rpc: 1 }, pins: { nodeMinimum: "24.11.0" }, target: { platform: "linux", architecture: "x64" },
-    runnerSourceRevision: "a".repeat(40), distDigest: sha("dist"),
-    artifacts: { nodeCommand: artifact("node_modules/node/bin/node"), productionLock: artifact("pnpm-lock.yaml") },
-    pi_rpc: { version: "test", runtime: artifact("pi-runtime"), resources: artifact("pi-resources"),
-      chatModels: { openai: { "gpt-sample": ["low"] }, anthropic: { "claude-sample": ["high"] } } },
-  };
-  await writeFile(join(root, "provider-pack.json"), JSON.stringify({
-    schema: PROVIDER_PACK_SCHEMA, payload, digest: sha(canonicalJson(payload)),
-  }));
-}
 beforeAll(async () => {
+  const binary = await taskRunnerBinary();
   const home = await mkdtemp(join(tmpdir(), "task-account-"));
   Object.assign(process.env, {
     PAPERCLIP_HOME: home,
@@ -53,31 +30,32 @@ beforeAll(async () => {
     PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: randomUUID(),
     PAPERCLIP_DECISION_SIGNING_SECRET: randomUUID(),
   });
-  gateway.listen(0, "127.0.0.1");
-  await once(gateway, "listening");
-  const address = gateway.address();
+  gateway.http.listen(0, "127.0.0.1");
+  await once(gateway.http, "listening");
+  const address = gateway.http.address();
   if (!address || typeof address === "string") throw new Error("Gateway not listening");
   baseUrl = `http://127.0.0.1:${address.port}`;
   server = await startRunnerApiTestServer({ humanSessions: true });
   await server.db.insert(environments).values({ name: "Local", driver: "local" }).onConflictDoNothing();
   const [local] = await server.db.$client`select id from environments where driver = 'local'`;
   environmentId = local.id;
-  await pinCatalog(home);
+  await writeSelectionCatalog(home, [pickedModel.split("/")[1]], [defaultModel.split("/")[1]]);
+  dispatch = await taskWorker(server.db, home, binary, baseUrl);
   process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = JSON.stringify({ [environmentId]: home });
   await server.db.$client.unsafe(`
     create function notify_task_run() returns trigger language plpgsql as $$
     begin
-      perform pg_notify('task_run', new.agent_id::text || ':' || new.run_id::text);
+      perform pg_notify('task_run', new.agent_id::text || ':' || new.id::text);
       return new;
     end $$;
-    create trigger task_run after insert on heartbeat_run_events for each row
-    when (new.message = 'task.run.measured') execute function notify_task_run();
+    create trigger task_run after insert on heartbeat_runs for each row
+    when (new.status = 'queued') execute function notify_task_run();
   `);
 }, 120_000);
 
 afterAll(async () => {
   await server?.close();
-  gateway.close();
+  gateway.http.close();
   for (const key of Object.keys(process.env)) if (!(key in original)) delete process.env[key];
   Object.assign(process.env, original);
 });
@@ -101,10 +79,12 @@ async function setup(chat = false) {
     return value;
   }
   async function connect(provider: "openai" | "anthropic", protocol: "responses" | "messages", model: string) {
+    const apiKey = randomUUID();
     const { connectionId, grantId } = await api(`/companies/${companyId}/ai-connections`, "POST", {
-      name: protocol, provider, method: "api_key", apiKey: randomUUID(), ownership: "shared", allAgents: true,
+      name: protocol, provider, method: "api_key", apiKey, ownership: "shared", allAgents: true,
       routing: { kind: "gateway", baseUrl: baseUrl + "/" + protocol, protocol, models: [{ id: model.split("/")[1] }] },
     });
+    gateway.accounts.set("Bearer " + apiKey, { protocol, model: model.split("/")[1], connectionId });
     return { provider, mode: "shared" as const, method: "api_key" as const, connectionId, grantId };
   }
   const own = await connect("anthropic", "messages", defaultModel);
@@ -115,20 +95,19 @@ async function setup(chat = false) {
     [environmentId]: process.env.PAPERCLIP_HOME, [catalog.id]: process.env.PAPERCLIP_HOME,
   });
   await db.insert(agents).values({ id: agentId, companyId, name: "Writer", role: "engineer", adapterType: "paperclip_runner",
-    status: "idle", defaultEnvironmentId: catalog.id, adapterConfig: { provider: "pi_rpc", model: defaultModel, piRpcThinkingLevel: "high" },
+    status: "idle", defaultEnvironmentId: catalog.id, adapterConfig: { provider: "pi_rpc", model: defaultModel, piRpcThinkingLevel: "high", lifecycleMode: "per_turn" },
     runtimeConfig: { aiConnection: own, heartbeat: { enabled: false, wakeOnDemand: true } } });
   await db.insert(issues).values({ id: issueId, companyId, issueNumber: 1, title: "Choose an account", status: chat ? "in_progress" : "backlog",
     responsibleUserId: userId, assigneeAgentId: agentId, ...(chat ? { conversationAgentId: agentId,
       conversationUserId: userId, conversationState: "waiting" as const } : {}) });
   const path = "/issues/" + issueId;
   const overrides = { aiConnection: pick, adapterConfig: { model: pickedModel, piRpcThinkingLevel: "low" } };
-  const save = async () => {
-    const saved = await api(path, "PATCH", { assigneeAdapterOverrides: overrides });
-    // Move to a test host serving the same pack. Dispatch must still check the chosen account.
-    await db.$client`update agents set default_environment_id = ${environmentId} where id = ${agentId} and company_id = ${companyId}`;
-    return saved;
-  };
-  return { companyId, agentId, issueId, userId, api, own, pick, path, save, connect, overrides };
+  // Selection needs a sandbox catalog. The local worker uses the same
+  // catalog, but runs the provider as a child of the native Runner.
+  const useHost = () => db.$client`update agents set default_environment_id = ${environmentId}
+    where id = ${agentId} and company_id = ${companyId}`;
+  const save = () => api(path, "PATCH", { assigneeAdapterOverrides: overrides });
+  return { companyId, agentId, issueId, userId, api, own, pick, path, save, connect, overrides, useHost };
 }
 
 async function nextRun(f: Awaited<ReturnType<typeof setup>>, action: () => Promise<unknown>) {
@@ -140,9 +119,15 @@ async function nextRun(f: Awaited<ReturnType<typeof setup>>, action: () => Promi
     if (agentId === f.agentId) notify(runId!);
   });
   try {
-    await action();
-    const signal = AbortSignal.timeout(30_000);
-    const id = await Promise.race([ready, once(signal, "abort").then(() => { throw new Error("Task run did not settle"); })]);
+    await dispatch(f.companyId, f.agentId, async () => {
+      await action();
+      // A comment can enqueue after the HTTP response. Wait for the insert,
+      // not a timer, before letting the local worker claim the saved request.
+      const signal = AbortSignal.timeout(30_000);
+      await Promise.race([ready, once(signal, "abort").then(() => { throw new Error("Task run not queued"); })]);
+      await f.useHost();
+    });
+    const id = await ready;
     const run = await f.api("/heartbeat-runs/" + id);
     console.info("Task run", id, run.status, run.errorCode, run.error?.slice(0, 180), run.contextSnapshot?.aiSelection, run.contextSnapshot?.aiConnection?.grantId);
     return run;
@@ -151,18 +136,60 @@ async function nextRun(f: Awaited<ReturnType<typeof setup>>, action: () => Promi
   }
 }
 
+type Fixture = Awaited<ReturnType<typeof setup>>;
+
+async function completedTurn(f: Fixture, pick: "pick" | "own", action: () => Promise<unknown>) {
+  const before = gateway.calls.length;
+  const run = await nextRun(f, action);
+  const { connectionId, grantId, provider } = f[pick];
+  const picked = pick === "pick";
+  const protocol = picked ? "responses" : "messages";
+  const model = picked ? pickedModel : defaultModel;
+  expect(run.status, run.error ?? run.errorCode).toBe("succeeded");
+  expect(run.issueId).toBe(f.issueId);
+  const events: { eventType: string; payload?: { prpEvent?: { turnId: string; payload: { status: string } } } }[] =
+    await f.api("/heartbeat-runs/" + run.id + "/events?limit=500");
+  // The API includes the raw event and its system projection. Only the raw
+  // event binds the terminal to the turn ID sent to the HTTP endpoint.
+  const completed = events.filter(event => event.eventType === "turn.completed" && event.payload?.prpEvent);
+  expect(completed).toHaveLength(1);
+  const { turnId, payload } = completed[0].payload!.prpEvent!;
+  expect(payload.status).toBe("completed");
+  expect(gateway.calls.slice(before)).toEqual([{ connectionId, turnId }]);
+  expect(run.contextSnapshot.aiConnection).toMatchObject({ connectionId, grantId });
+  expect(run.contextSnapshot.aiSelection).toMatchObject({ connectionId, grantId, model, protocol, grantScope: "company",
+    source: picked ? "person_pick" : "agent_default", level: picked ? "low" : "high" });
+  const tokens = picked
+    ? { inputTokens: 110, outputTokens: 12 }
+    : { inputTokens: 105, outputTokens: 16 };
+  expect(run.usageJson).toMatchObject({ accountingReceiptReady: true, provider, model, ...tokens });
+  const { inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens } = run.usageJson;
+  console.info("Provider receipt", JSON.stringify({ id: run.id, issueId: run.issueId, connectionId, grantId,
+    event: completed[0].eventType, turnId, protocol, model, provider, inputTokens, outputTokens, cachedInputTokens, cacheWriteTokens }));
+  return run;
+}
+
 it("dispatches a saved task pick even when the agent default reported a limit", async () => {
   const f = await setup();
   await server.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", startedAt: new Date(),
     finishedAt: new Date(), errorCode: "native_provider_usage_limit", invocationSource: "assignment",
     contextSnapshot: { aiConnection: f.own } });
   expect((await f.save()).assigneeAdapterOverrides.aiConnection).toEqual(f.pick);
-  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  const run = await completedTurn(f, "pick", () => f.api(f.path, "PATCH", { status: "todo" }));
   expect(run.errorCode).not.toBe("provider_limit_wait");
-  expect(run.contextSnapshot.aiSelection).toMatchObject({ source: "person_pick", model: pickedModel, level: "low",
-    connectionId: f.pick.connectionId, grantId: f.pick.grantId, protocol: "responses", grantScope: "company" });
-  expect(run.contextSnapshot.aiConnection.grantId).toBe(f.pick.grantId);
-}, 60_000);
+}, 120_000);
+
+it("sends the next turn on the default protocol after the owner clears a saved pick", async () => {
+  const f = await setup();
+  await f.save();
+  const first = await completedTurn(f, "pick", () => f.api(f.path, "PATCH", { status: "todo" }));
+  await f.api(f.path, "PATCH", { assigneeAdapterOverrides: null });
+  const next = await completedTurn(f, "own", () => f.api(f.path + "/comments", "POST", {
+    body: "Continue and send the result.", reopen: true,
+  }));
+  expect(next.id).not.toBe(first.id);
+  expect(next.contextSnapshot.aiSelection.personPick).toMatchObject({ act: "reset", userId: f.userId });
+}, 240_000);
 
 it("holds a turn on the limited picked grant instead of running on the default", async () => {
   const f = await setup();
@@ -178,12 +205,9 @@ it("does not hold a default turn on a limit from the picked account", async () =
   const f = await setup();
   await server.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, status: "failed", startedAt: new Date(),
     finishedAt: new Date(), errorCode: "native_provider_usage_limit", invocationSource: "assignment", contextSnapshot: { aiConnection: f.pick } });
-  const run = await nextRun(f, () => f.api(f.path, "PATCH", { status: "todo" }));
+  const run = await completedTurn(f, "own", () => f.api(f.path, "PATCH", { status: "todo" }));
   expect(run.errorCode).not.toBe("provider_limit_wait");
-  expect(run.contextSnapshot.aiSelection).toMatchObject({ source: "agent_default", model: defaultModel, level: "high",
-    grantId: f.own.grantId, protocol: "messages" });
-  expect(run.contextSnapshot.aiConnection.grantId).toBe(f.own.grantId);
-}, 60_000);
+}, 120_000);
 
 it("never converts an invalid stored connection to an agent default", async () => {
   const f = await setup();
@@ -266,10 +290,11 @@ it("records the account with a model correction and rejects a conflicting replay
   const retry = { observedRunId: failed.id, idempotencyKey: randomUUID(),
     modelCorrection: { model: pickedModel, effort: "low", aiConnection: f.pick } };
   const path = f.path + "/retry";
-  const run = await nextRun(f, () => f.api(path, "POST", retry));
-  expect(run.contextSnapshot.aiSelection).toMatchObject({ grantId: f.pick.grantId, model: pickedModel, level: "low" });
+  await completedTurn(f, "pick", () => f.api(path, "POST", retry));
+  const count = gateway.calls.length;
   await f.api(path, "POST", retry);
   await f.api(path, "POST", { ...retry, modelCorrection: { ...retry.modelCorrection, aiConnection: f.own } }, 409);
   const task = await f.api(f.path);
+  expect(gateway.calls).toHaveLength(count);
   expect(task.assigneeAdapterOverrides).toMatchObject({ aiConnection: f.pick, personPick: { act: "pick", userId } });
-}, 60_000);
+}, 120_000);
