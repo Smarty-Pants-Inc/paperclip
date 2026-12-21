@@ -245,6 +245,16 @@ export function readAdoptedEarlyAgentChatBootstrap(
   };
 }
 
+function sameInteractionCards(
+  previous: IssueChatBootstrapEntry["interactions"],
+  next: IssueChatBootstrapEntry["interactions"],
+) {
+  return previous.length === next.length && previous.every((card, index) => {
+    const other = next[index];
+    return other?.id === card.id && other.status === card.status && other.updatedAt === card.updatedAt;
+  });
+}
+
 /**
  * The socket refreshes active queries. A late chat mount can still see the
  * document's inactive seed, and events before subscription aren't replayed.
@@ -309,7 +319,11 @@ export async function reconcileEarlyAgentChat(
       };
     }),
     // Interactions have no cursor: read this one conversation's list.
-    check(queryKeys.issues.interactions, () => issuesApi.listInteractions(chat.id)),
+    check(queryKeys.issues.interactions, async () => {
+      const interactions = await issuesApi.listInteractions(chat.id);
+      if (sameInteractionCards(bootstrap.interactions, interactions)) return;
+      return interactions;
+    }),
   ]);
 }
 
