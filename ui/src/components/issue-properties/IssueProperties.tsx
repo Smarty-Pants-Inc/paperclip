@@ -820,6 +820,7 @@ export function IssueProperties({
   const piChoices = usePiModelChoices(piAgent ? issue.id : null, assignee?.id ?? "", assigneeOptionsOpen && supportsAssigneeOverrides);
   const piSelection = readComposerRunSettings(assigneeAdapterOverrides, assignee?.adapterType, assignee?.adapterConfig);
   const piRow = selectedPiRow(piChoices.data, piSelection);
+  const piLevel = piSelection.effort ?? piChoices.data?.find(row => row.isAgentDefault)?.level ?? "";
   const savePiSelection = (settings: ComposerRunSettings) => onUpdate({
     assigneeAdapterOverrides: mergeComposerRunSettings(assigneeAdapterOverrides, assignee?.adapterType,
       settings, false, assignee?.adapterConfig),
@@ -833,8 +834,8 @@ export function IssueProperties({
     typeof assigneePrimaryAdapterConfig.model === "string" ? assigneePrimaryAdapterConfig.model : "";
   const effectiveAssigneeModel = assigneeOverrideModel || assigneePrimaryModel;
   // A native Pi task level reads as the run and the task composer read it: unchosen values show as Default.
-  const assigneeOverrideThinkingEffort = assigneeAdapterType === "paperclip_runner" && assigneePrimaryAdapterConfig.provider === "pi_rpc"
-    ? readComposerRunSettings(assigneeAdapterOverrides, assigneeAdapterType, assignee?.adapterConfig).effort ?? ""
+  const assigneeOverrideThinkingEffort = piAgent
+    ? piSelection.effort ?? ""
     : thinkingEffortValueFor(assigneeAdapterType, assigneeOverrideAdapterConfig);
   const assigneeOverrideChrome = assigneeAdapterType === "claude_local"
     && assigneeOverrideAdapterConfig.chrome === true;
@@ -959,8 +960,9 @@ export function IssueProperties({
         <label className="mt-2 flex items-center justify-between gap-2 text-sm">
           Reasoning level
           <select className="rounded-md border border-border bg-background p-1"
-            value={piSelection.effort ?? piChoices.data.find(row => row.isAgentDefault)?.level ?? ""}
+            value={piLevel}
             onChange={event => savePiSelection(piPick(piRow, event.target.value))}>
+            {!piRow.levels.includes(piLevel) ? <option value={piLevel} disabled>Choose a level</option> : null}
             {piRow.levels.map(level => <option key={level} value={level}>{EFFORT_LABELS[level] ?? level}</option>)}
           </select>
         </label>

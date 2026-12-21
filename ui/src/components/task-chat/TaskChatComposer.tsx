@@ -1091,7 +1091,7 @@ export function TaskChatComposer({
   const agentModel = modelRetry ? modelAgents?.get(assigneeValue.slice(6))?.adapterConfig?.model : undefined;
   const retryChoice = modelRetry && localRunSettings && taskRetryModelCorrectionSchema.safeParse({
     model: localRunSettings.model ?? agentModel, effort: localRunSettings.effort,
-    aiConnection: localRunSettings.aiConnection ?? null,
+    ...(composerCatalogProvider(conversationAgent) === "pi_rpc" ? { aiConnection: localRunSettings.aiConnection ?? null } : {}),
   }).data;
   const namespace = typeof agentModel === "string" && agentModel.includes("/") ? agentModel.split("/")[0] : null;
   const selectedModel = retryChoice && namespace && !retryChoice.model.includes("/") ? `${namespace}/${retryChoice.model}` : retryChoice?.model;

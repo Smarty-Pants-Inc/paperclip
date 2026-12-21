@@ -181,7 +181,7 @@ export function ComposerRunSettingsPicker({
   }, [open, piLevelsFailed, refreshModels]);
   // The server resolves instance-declared models first and otherwise returns the
   // adapter's curated catalog. Do not replace a declared Codex list locally.
-  const models: readonly (AdapterModel & { detail?: string })[] = modelOptionsOverride
+  const models: readonly (AdapterModel & { detail?: string })[] = piIssue ? [] : modelOptionsOverride
     ?? connectionModels?.models ?? fetchedModels;
   const catalogPending = (connectionModels ? connectionModels.isLoading : modelsPending) && !modelOptionsOverride;
   // undefined: not known yet (discovery pending or failed); null: the server lists no pinned catalog.
@@ -309,6 +309,12 @@ export function ComposerRunSettingsPicker({
     onSettingsChange(next);
   };
   const chooseModel = (value: string | null) => {
+    if (value === null && provider === "pi_rpc") {
+      reset();
+      setView("settings");
+      setModelSearch("");
+      return;
+    }
     const effortModel = value ?? configuredModel;
     const nextChoices = composerEfforts(agent, effortModel, knownEffortModels, piLevels);
     const preferred = selected.effort ?? (piLevel ? null : preferredEffort);
@@ -398,6 +404,9 @@ export function ComposerRunSettingsPicker({
         <span className="min-w-0 flex-1 truncate text-right font-medium">{modelName || "Default"}</span>
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
+      {piIssue && changed && defaultRow?.notice ? (
+        <p className="px-2 text-xs text-muted-foreground">Reset: {defaultRow.notice}</p>
+      ) : null}
       {choices.length ? <div className="px-2 pt-1">
         <div className="flex items-center gap-1">
           <label htmlFor="composer-run-effort" className="flex min-w-0 flex-1 items-center justify-between gap-2 text-sm">
@@ -418,7 +427,8 @@ export function ComposerRunSettingsPicker({
               if (nextEffort === null && unsupportedEffort && selected.effort === unsupportedEffort) return;
               if (piIssue && activeRow) {
                 if (!nextEffort && (!defaultEffort || !choices.includes(defaultEffort))) return;
-                onSettingsChange(piPick(activeRow, nextEffort));
+                onSettingsChange(nextEffort === null && activeRow.isAgentDefault
+                  ? DEFAULT_COMPOSER_RUN_SETTINGS : piPick(activeRow, nextEffort));
                 return;
               }
               rememberComposerEffort(companyId, nextEffort);
