@@ -761,7 +761,8 @@ export function remoteWorkspaceRepositoryPath(remoteRoot: string, repository: {
 
 export async function prepareRemoteRepository(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; repoUrl: string; ref: string | null;
-  pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean; resolveGitAuth: GitRemoteAuthProvider;
+  pinnedCommit?: string; restoreBranch?: string | null; verifyOnly?: boolean; savedArchive?: boolean;
+  mergeIntoExistingRoot?: boolean; workspaceExcludes?: boolean; resolveGitAuth: GitRemoteAuthProvider;
 }) {
   const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
   ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
@@ -773,8 +774,8 @@ export async function prepareRemoteRepository(input: {
    await fs.mkdir(parent,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const entry=await fs.lstat(parent);
    if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(parent)!==parent)throw Error('unsafe_repository_parent');}
   stage='inspect';const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});
-  if(existing){if(!existing.isDirectory()||existing.isSymbolicLink())throw Error('unsafe_repository')}
-  else{if(input.verifyOnly||input.savedArchive)throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
+  if(existing){if(!existing.isDirectory()||existing.isSymbolicLink()||await fs.realpath(root)!==root)throw Error('unsafe_repository')}
+  if(!existing||input.mergeIntoExistingRoot){if(!existing&&(input.verifyOnly||input.savedArchive))throw Error('repository_missing');if(input.probeOnly){process.stdout.write(JSON.stringify({cloneRequired:true}));return;}
    stage='stage';const staged=await fs.mkdtemp(root+'.preparing-');try{
     stage='clone';await exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'clone','--no-hardlinks',...(input.blobless?['--filter=blob:none']:[]),'--',input.repoUrl,staged],{env:cloneEnv});
     const git=async args=>exec('git',['-c','core.hooksPath=/dev/null',...input.authArgs,'-C',staged,...args],{env:cloneEnv});
@@ -785,7 +786,8 @@ export async function prepareRemoteRepository(input: {
       await git(['check-ref-format','--branch',input.restoreBranch]);
       await git(['checkout','-B',input.restoreBranch,input.pinnedCommit]);
     }
-    stage='publish';await fs.rename(staged,root);
+    stage='configure';if(input.workspaceExcludes){await fs.mkdir(path.join(staged,'.git','info'),{recursive:true,mode:0o700});await fs.appendFile(path.join(staged,'.git','info','exclude'),'\n/.paperclip-runtime/\n/.paperclip-repositories/\n');}
+    stage='publish';if(existing){for(const name of await fs.readdir(staged)){const dest=path.join(root,name);const prior=await fs.lstat(dest).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(prior)throw Error('reclone_destination_occupied');await fs.rename(path.join(staged,name),dest);}await fs.rm(staged,{recursive:true,force:true});}else await fs.rename(staged,root);
    }finally{await fs.rm(staged,{recursive:true,force:true});}}
   const git=async args=>(await exec('git',['-c','core.hooksPath=/dev/null','-C',root,...args],opts)).stdout.trim();
   stage='verify_origin';if(await fs.realpath(root)!==root)throw Error('unsafe_repository');
@@ -904,6 +906,7 @@ export function remoteWorkspaceSaveMetFullDisk(error: unknown): boolean {
 
 export async function captureRemoteWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  reclone?: Array<{ path: string; repoUrl: string; commit: string; branch?: string | null }>;
   /**
    * Called with the sandbox's immutable capture receipt before the archive is downloaded. When it
    * returns true the caller has proven these exact bytes are already saved, so only the archive's
@@ -966,6 +969,7 @@ const READONLY_VERIFY_MAX_ATTEMPTS = 3;
  * verified against an inventory taken before and after the transfer. */
 export async function captureReadOnlyWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string;
+  reclone?: Array<{ path: string; repoUrl: string; commit: string; branch?: string | null }>;
 }) {
   if (!/^[a-f0-9-]{36}$/.test(input.operationId)) throw new Error("remote_workspace_operation_identity_invalid");
   const inspect = async (timeoutMs = WORKSPACE_COMMAND_TIMEOUT_MS) => {
@@ -1009,7 +1013,8 @@ export async function captureReadOnlyWorkspaceArchive(input: {
     if (!same(received) || !same(await inspectForVerify())) throw new Error("remote_workspace_readonly_capture_changed");
     stage = "archive";
     const captureSignal = AbortSignal.timeout(stageTimeoutMs);
-    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal });
+    const receipt = await captureRemoteWorkspaceDirectory({ cwd: copy, archivePath, exclude: before.exclude, signal: captureSignal,
+      ...(input.reclone?.length ? { reclone: input.reclone } : {}) });
     captureSignal.throwIfAborted();
     stage = "verify";
     if (!same(await inspectForVerify())) throw new Error("remote_workspace_readonly_capture_changed");
@@ -1036,6 +1041,7 @@ export async function captureReadOnlyWorkspaceArchive(input: {
 
 async function captureSandboxWorkspaceArchive(input: {
   target: RemoteWorkspaceTarget; remoteCwd: string; operationId: string; timing?: RemoteWorkspaceSavePhaseTiming;
+  reclone?: Array<{ path: string; repoUrl: string; commit: string; branch?: string | null }>;
   reusesSavedArchive?: (receipt: CapturedWorkspaceReceipt) => Promise<boolean>;
 }) {
   const timing = input.timing ?? {};
@@ -1062,7 +1068,7 @@ async function captureSandboxWorkspaceArchive(input: {
   // Publish the archive and receipt as one immutable directory. Concurrent
   // invocations own separate attempts; no invocation unlinks another's archive.
   const capture = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${CAPTURE_FINGERPRINT}${ROOT_MOUNT}(async()=>{
-   const [helper,root,directory,budget]=process.argv.slice(1),canonical=path.join(directory,'captured');
+   const [helper,root,directory,budget,rawReclone]=process.argv.slice(1),canonical=path.join(directory,'captured');
    const readPair=async(dir,layout,required)=>{
     const st=await fs.lstat(dir).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(!st)return null;
     if(!st.isDirectory()||st.isSymbolicLink()||await fs.realpath(dir)!==dir)throw Error('unsafe_capture');
@@ -1079,7 +1085,7 @@ async function captureSandboxWorkspaceArchive(input: {
     attempt=await fs.mkdtemp(path.join(directory,'capture-'));
     const archive=path.join(attempt,'workspace.pcws'),receipt=path.join(attempt,'receipt.json');
     const before=await treeFingerprint(root,${CAPTURE_FINGERPRINT_BOUND_MS}).catch(()=>null),mounted=await rootMount(root).catch(()=>null);
-    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
+    const captured=await promisify(cp.execFile)(process.execPath,[helper,'capture',root,archive,...(rawReclone?[rawReclone]:[])],{maxBuffer:1048576,env:{...process.env,PAPERCLIP_WORKSPACE_ARCHIVE_BUDGET_MS:budget??''}}).catch(error=>{
      // A refusal on a lazy FUSE restore layer: the caller waits for the real disk and captures once more.
      if(onFuse(mounted)&&/^remote_workspace_archive_changed: check=file_(?:open|read) /.test(String(error?.stderr??'').trim()))throw Error(${JSON.stringify(REMOTE_WORKSPACE_RESTORE_PENDING)});
      throw error;});
@@ -1108,8 +1114,9 @@ async function captureSandboxWorkspaceArchive(input: {
   });`;
   // The capture walks, hashes and verifies the whole tree, Git history included: its budget follows the tree.
   const captureTimeoutMs = remoteWorkspaceArchiveTimeoutMs(staged.treeBytes);
+  const recloneArg = input.reclone?.length ? Buffer.from(JSON.stringify(input.reclone)).toString("base64") : "";
   const runCapture = () => command(input.target, "capture",
-    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs)], undefined, captureTimeoutMs);
+    ["-e", capture, staged.helper, input.remoteCwd, staged.directory, String(captureTimeoutMs), ...(recloneArg ? [recloneArg] : [])], undefined, captureTimeoutMs);
   let output: string;
   try { output = await runCapture(); }
   catch (error) {
