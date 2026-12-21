@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import { authorizationService } from "../services/authorization.js";
+import { wakeWaitersOfStalledIssues } from "../services/recovery/blocker-stall-wakeups.js";
 import { issueService } from "../services/issues.js";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -330,12 +332,65 @@ describe("blocker stop relay for dependents", () => {
     expect(await f.wakes(f.cAgentId)).toHaveLength(0);
   });
 
+  async function drain(f: Awaited<ReturnType<typeof seed>>, agentId: string) {
+    const heartbeat = heartbeatService(ctx.db);
+    await heartbeat.dispatchPendingNativeStatusWakeups({ companyId: f.companyId });
+    resetProcessRunAdmissionForTests();
+    await heartbeat.resumeQueuedRunsForAgent(f.companyId, agentId);
+    await heartbeat.drainActiveRunExecutions();
+  }
+
+  it.each(["stall first", "dispatch first"])("the cap and board stall share one notice and turn (%s)", async order => {
+    const f = await seed({ withRefusalRun: true });
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    const sweep = () => wakeWaitersOfStalledIssues(ctx.db, heartbeatService(ctx.db).wakeup, { companyId: f.companyId });
+    if (order === "stall first") await sweep();
+    await drain(f, f.cAgentId);
+    await sweep();
+    await drain(f, f.cAgentId);
+    const comments = await f.comments(f.cId);
+    expect(comments).toHaveLength(1);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs.map(r => [r.status, r.contextSnapshot?.wakeCommentId])).toEqual([["succeeded", comments[0]!.id]]);
+    expect(JSON.stringify(runs)).not.toContain(raw);
+    expect(await f.wakes(f.cAgentId, "issue_blocker_stalled")).toEqual([]);
+  });
+
+  it.each(["private", "made private before dispatch"])("does not disclose the %s prerequisite through a wider thread", async order => {
+    const f = await seed({ withRefusalRun: true });
+    const [source] = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.wId));
+    const restrict = () => ctx.db.update(issues).set({ visibility: "private" }).where(eq(issues.id, f.wId));
+    if (order === "private") await restrict();
+    await f.priorAttempts(CONTINUATION_CAP, 20 * 60_000);
+    await f.check();
+    if (order !== "private") await restrict();
+    const access = await authorizationService(ctx.db).decide({
+      actor: { type: "agent", agentId: f.cAgentId, companyId: f.companyId, onBehalfOfUserId: f.userId },
+      action: "issue:read", resource: { type: "issue", companyId: f.companyId, issueId: f.wId, projectId: null,
+        parentIssueId: null, assigneeAgentId: f.wAgentId, assigneeUserId: null, status: "blocked" },
+    });
+    expect(access.allowed).toBe(false);
+    await drain(f, f.cAgentId);
+    const [comment] = await f.comments(f.cId);
+    const activities = await ctx.db.select().from(activityLog).where(eq(activityLog.entityId, f.cId));
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.cId));
+    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { wakeCommentId: comment!.id } }]);
+    const visible = JSON.stringify([comment, activities, await f.wakes(f.cAgentId), runs]);
+    for (const secret of [f.wIdentifier, f.wId, f.wAgentId, source!.id, raw, "blockerStatus", "band ", "attempt "])
+      expect(visible).not.toContain(secret);
+  });
+
   it("sends one report to a parent even when it also depends on the child", async () => {
     const f = await seed({ lowTrust: true, parent: true });
     await ctx.db.insert(issueRelations).values({ companyId: f.companyId, issueId: f.wId, relatedIssueId: f.parentId!, type: "blocks" });
     await request(routeApp(ctx.db, f.actor, issueRoutes)).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);
-    await vi.waitFor(async () => expect(await f.wakes(f.parentAgentId)).toHaveLength(1));
-    expect(await f.comments(f.parentId!)).toHaveLength(1);
+    await drain(f, f.parentAgentId);
+    await drain(f, f.parentAgentId);
+    const comments = await f.comments(f.parentId!);
+    expect(comments).toHaveLength(1);
+    const runs = await ctx.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, f.parentId!));
+    expect(runs.map(r => [r.status, r.contextSnapshot?.wakeCommentId])).toEqual([["succeeded", comments[0]!.id]]);
     expect(await f.comments(f.cId)).toHaveLength(1);
     expect(await f.wakes(f.cAgentId)).toHaveLength(1);
   });
