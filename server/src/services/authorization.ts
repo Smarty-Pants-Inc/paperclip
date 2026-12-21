@@ -1871,6 +1871,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     companyId: string;
     agentId: string;
     recurringAssignment?: true;
+    // Fork: an existing routine target keeps the prior rule, without the one-time hand-over waiver.
     existingRoutineTarget?: true;
   }): Promise<AuthorizationDecision | null> {
     if (input.actor.type === "none") return null;
@@ -1881,7 +1882,7 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     // Keep the existing right to direct one's own primary agent, including through a worker.
     if (owners.length === 0 || owners.some((owner) => owner.userId === person)) return null;
-    // Any same-company agent acting for an active member may hand over one-time work,
+    // Fork: any same-company agent acting for an active member may hand over one-time work,
     // but never changes, wakes, comments on or makes recurring work for that main agent.
     if (input.actor.type === "agent" && input.actor.companyId === input.companyId
       && input.action === "tasks:assign" && !input.recurringAssignment && !input.existingRoutineTarget && person
@@ -1899,8 +1900,20 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     });
   }
 
+  /** Fork: the single owner rule for a primary agent's hand-over acceptance and backlog exit. */
+  async function primaryAgentHandoverOwnerRule(input: {
+    actor: AuthorizationActor;
+    companyId: string;
+    agentId: string | null | undefined;
+  }): Promise<{ exempt: boolean; person: string | null; owners: Array<{ userId: string; name: string | null }> }> {
+    const person = primaryAgentRulePerson(input.actor);
+    const exempt = await exemptFromPrimaryAgentRule(input.actor);
+    if (exempt || !input.agentId) return { exempt, person, owners: [] };
+    return { exempt, person, owners: await primaryAgentOwners(db, input.companyId, input.agentId) };
+  }
+
   /**
-   * A one-time task handed by an agent to another person's main agent waits in backlog for that person's
+   * Fork: a one-time task handed by an agent to another person's main agent waits in backlog for that person's
    * acceptance instead of waking the agent. The owner and their own agents never wait.
    */
   async function primaryAgentAssignmentNeedsAcceptance(input: {
@@ -1910,11 +1923,24 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
   }): Promise<boolean> {
     if (input.actor.type !== "agent" || !input.actor.agentId || !input.agentId) return false;
     if (input.actor.companyId !== input.companyId || input.actor.agentId === input.agentId) return false;
-    if (await exemptFromPrimaryAgentRule(input.actor)) return false;
-    const person = primaryAgentRulePerson(input.actor);
+    const { exempt, person, owners } = await primaryAgentHandoverOwnerRule(input);
+    if (exempt) return false;
     if (!person || !(await getActiveMembership(input.companyId, "user", person))) return false;
-    const owners = await primaryAgentOwners(db, input.companyId, input.agentId);
     return owners.length > 0 && !owners.some((owner) => owner.userId === person);
+  }
+
+  /**
+   * Fork: only the main agent's owner or an agent acting for that person may take a waiting
+   * hand-over out of backlog. Returns true when the actor must be refused.
+   */
+  async function primaryAgentHandoverNeedsOwner(input: {
+    actor: AuthorizationActor;
+    companyId: string;
+    agentId: string | null | undefined;
+  }): Promise<boolean> {
+    const { exempt, person, owners } = await primaryAgentHandoverOwnerRule(input);
+    if (exempt) return false;
+    return owners.length > 0 && !(person && owners.some((owner) => owner.userId === person));
   }
 
   /**
@@ -4358,6 +4384,8 @@ function createAuthorizationService(db: Db | DbTransaction, readSnapshot?: ReadA
     decidePrincipalGrant,
     decidePrimaryAgentControl,
     primaryAgentAssignmentNeedsAcceptance,
+    // Fork: backlog exit for a waiting hand-over reuses the same owner rule.
+    primaryAgentHandoverNeedsOwner,
     decidePrimaryAgentChoice,
     exemptFromPrimaryAgentRule,
     decidePrimaryAgentAssignment,

@@ -30,7 +30,7 @@ export function primaryAgentPolicy(db: Db) {
       return { whileCurrent: current };
     },
     async checkRoutineTargets(req: Request, companyId: string, ...agentIds: Array<string | null | undefined>) {
-      // Existing routine targets keep the prior rule: no one-time hand-over waiver, only ordinary peer contact.
+      // Fork: existing routine targets keep the prior rule, with no one-time hand-over waiver.
       for (const agentId of new Set(agentIds)) await assertMayControlPrimaryAgent(
         db, req, { companyId, agentId, existingRoutineTarget: true }, "tasks:assign");
     },
@@ -100,6 +100,7 @@ export async function assertMayControlPrimaryAgent(
     companyId: string;
     agentId: string | null | undefined;
     recurringAssignment?: true;
+    // Fork: an existing routine target keeps the prior rule, without the one-time hand-over waiver.
     existingRoutineTarget?: true;
   },
   action: "agent_config:update" | "agent:wake" | "tasks:assign" = "agent_config:update",
