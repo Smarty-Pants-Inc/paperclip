@@ -1558,6 +1558,14 @@ export interface AskUserQuestionsPayload {
   questionSet?: PaperclipQuestionSetPayload;
   /** Correlates a recovered interaction with the live runtime request it replaces. */
   runtimeRequestId?: string | null;
+  /**
+   * Stored-only stamp for questions whose customAnswer was disabled before
+   * storage. Only normalizeAskUserQuestionsPayloadForStorage writes it.
+   */
+  disabledCustomAnswerStamp?: {
+    stamp: "paperclip.ask_user_questions.v1.disabled-custom-answer";
+    questionIds: string[];
+  };
 }
 
 export interface AskUserQuestionsAnswer {

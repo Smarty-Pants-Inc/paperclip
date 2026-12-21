@@ -1,31 +1,33 @@
-import type { AskUserQuestionsAnswer, AskUserQuestionsPayload, IssueThreadInteraction, PaperclipQuestionSetPayload } from "@paperclipai/shared";
+import { DISABLED_CUSTOM_ANSWER_STORAGE_STAMP, type AskUserQuestionsAnswer, type AskUserQuestionsPayload, type IssueThreadInteraction, type PaperclipQuestionSetPayload } from "@paperclipai/shared";
 import { parsePaperclipQuestionResponse, type PaperclipQuestionResponse } from "../vendor/paperclip-runner/index.js";
 import { isAppQuestionCardKey } from "./mcp-elicitation.js";
 import { validateQuestionPatterns } from "./question-pattern-validation.js";
 
 export function pendingReviewQuestionPayload(payload: AskUserQuestionsPayload, idempotencyKey?: string | null) {
   if (payload.runtimeRequestId || isAppQuestionCardKey(idempotencyKey) || idempotencyKey?.startsWith("paperclip-runner-question:")) return payload;
-  const canonical = new Map(payload.questionSet?.questions.map(question => [question.id, question]));
-  const storage = new Map(payload.questions.map(question => [question.id, question]));
-  // Stored question cards drop customAnswer {enabled:false} for rollback safety
-  // and keep an omitted legacy allowOther flag as the closed-choice marker.
-  const closedByStorageMarker = (question: PaperclipQuestionSetPayload["questions"][number]) => {
-    if (question.answerMode === "text" || question.customAnswer) return false;
-    const legacy = storage.get(question.id);
-    return legacy !== undefined && !("allowOther" in legacy);
-  };
+  const { disabledCustomAnswerStamp, ...basePayload } = payload;
+  const closedQuestionIds = new Set(
+    disabledCustomAnswerStamp?.stamp === DISABLED_CUSTOM_ANSWER_STORAGE_STAMP
+      ? disabledCustomAnswerStamp.questionIds
+      : [],
+  );
+  const canonical = new Map(basePayload.questionSet?.questions.map(question => [question.id, question]));
+  // Stored disabled custom answers drop customAnswer {enabled:false} for rollback
+  // safety. Only the exact normalizer stamp means closed; a missing key stays open.
+  const closedByStorageMarker = (question: PaperclipQuestionSetPayload["questions"][number]) =>
+    closedQuestionIds.has(question.id);
   return {
-    ...payload,
-    questions: payload.questions.map(question => {
+    ...basePayload,
+    questions: basePayload.questions.map(question => {
       const source = canonical.get(question.id);
       const allowOther = source
         ? closedByStorageMarker(source) ? false : source.customAnswer?.enabled !== false
         : question.allowOther !== false;
       return { ...question, allowOther };
     }),
-    ...(payload.questionSet ? { questionSet: {
-      ...payload.questionSet,
-      questions: payload.questionSet.questions.map(question => {
+    ...(basePayload.questionSet ? { questionSet: {
+      ...basePayload.questionSet,
+      questions: basePayload.questionSet.questions.map(question => {
         if (question.answerMode === "text" || question.customAnswer) return question;
         return closedByStorageMarker(question)
           ? { ...question, customAnswer: { enabled: false } }
@@ -47,8 +49,8 @@ function parserQuestionSets(questionSet: PaperclipQuestionSetPayload, storageQue
     ...questionSet,
     questions: questionSet.questions.map((question) => {
       const storage = storageQuestions.find((entry) => entry.id === question.id);
-      if (question.answerMode !== "text" && !question.customAnswer
-        && (storage?.allowOther === true || storage?.options.some((option) => option.freeText))) {
+      if (question.answerMode !== "text" && !question.customAnswer && storage !== undefined
+        && (storage.allowOther !== false || storage.options.some((option) => option.freeText))) {
         return { ...question, customAnswer: { enabled: true as const } };
       }
       return question;
