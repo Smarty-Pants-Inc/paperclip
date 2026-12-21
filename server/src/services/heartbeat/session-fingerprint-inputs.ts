@@ -227,10 +227,15 @@ export function sessionPiTurnSettings(adapterConfig: Record<string, unknown>, is
   }
   const projectModel = !retainModel && hasPiModelSelection(adapterConfig, overrides);
   const keys = projectModel ? ["model", ...PI_TASK_LEVEL_KEYS] : PI_TASK_LEVEL_KEYS;
+  // The parsed connection choice includes its actor and a validity flag, even on reset.
+  // Compare the account at the credential gate. Keep every other override, including false.
+  const task = isRecord(issueOverrides) && issueOverrides.aiConnectionInvalid === false
+    ? omitKeys(issueOverrides, ["aiConnection", "aiConnectionInvalid", "personPick"])
+    : issueOverrides;
   return {
     adapterConfig: omitKeys(adapterConfig, keys),
-    issueOverrides: (projectModel || keys.some(key => Object.hasOwn(overrides, key)))
-      ? withPiTaskConfig(issueOverrides, omitKeys(overrides, keys)) : issueOverrides,
+    issueOverrides: (task !== issueOverrides || projectModel || keys.some(key => Object.hasOwn(overrides, key)))
+      ? withPiTaskConfig(task, omitKeys(overrides, keys)) : issueOverrides,
   };
 }
 
