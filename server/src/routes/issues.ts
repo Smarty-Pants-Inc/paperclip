@@ -22989,6 +22989,23 @@ export function issueRoutes(
       let reopenFromStatus: string | null = null;
       let interruptedRunId: string | null = null;
       let currentIssue = issue;
+      // Clear the reopen-pending flag if this comment leaves the issue terminal, so
+      // the rebuilt worktree does not leak. A comment reopens the workspace but only
+      // moves the issue out of the terminal state when it resumes the work. The
+      // guard reads `currentIssue` when the response ends, so it covers a rejected
+      // move, a thrown error, and a comment that keeps the issue terminal. It clears
+      // only the fence this request installed, keyed by its generation. Install it
+      // before awaiting the recovery lookup below: a client can disconnect during
+      // that lookup, and a guard installed afterwards would miss the response's
+      // close event and let its keepalive refresh the flag forever.
+      guardReopenedWorkspaceConsumption({
+        req,
+        res,
+        issue,
+        workspace: reopenedWorkspace,
+        generation: reopenedGeneration,
+        finalIssueStatus: () => currentIssue.status,
+      });
       let activeRecoveryActionBeforeCommentWrite:
         | Awaited<ReturnType<typeof recoveryActionsSvc.getActiveForIssue>>
         | null = null;
@@ -23004,20 +23021,6 @@ export function issueRoutes(
           "failed to snapshot active recovery action before comment write",
         );
       }
-      // Clear the reopen-pending flag if this comment leaves the issue terminal, so
-      // the rebuilt worktree does not leak. A comment reopens the workspace but only
-      // moves the issue out of the terminal state when it resumes the work. The
-      // guard reads `currentIssue` when the response ends, so it covers a rejected
-      // move, a thrown error, and a comment that keeps the issue terminal. It clears
-      // only the fence this request installed, keyed by its generation.
-      guardReopenedWorkspaceConsumption({
-        req,
-        res,
-        issue,
-        workspace: reopenedWorkspace,
-        generation: reopenedGeneration,
-        finalIssueStatus: () => currentIssue.status,
-      });
       let issueBeforeCommentDecision = issue;
       let commentDecisionStageWakeup: ReturnType<
         typeof buildExecutionStageWakeup
