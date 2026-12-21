@@ -226,6 +226,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
     return kind === "loading" || kind === "reconnecting";
   });
   const sidebarError = [agents, chats, session].find((query) => queryViewKind(query) === "error")?.error ?? null;
+  const chatsPending = chats.data === undefined && !sidebarLoading && !sidebarError;
   const handleRetry = useCallback(() => {
     void agents.refetch();
     void chats.refetch();
@@ -271,7 +272,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
         loading={sidebarLoading}
         error={sidebarError}
         onRetry={handleRetry}
-        historyLoading={historyLoading}
+        historyLoading={historyLoading || chatsPending}
         historyError={historyError}
         onRetryHistory={handleRetryHistory}
         onAddChat={compact || mobileSwitcher ? undefined : handleAddChat}
@@ -301,6 +302,7 @@ export function AgentConversationsSidebar({ compact = false, mobileSwitcher = fa
       sidebarError,
       handleRetry,
       historyLoading,
+      chatsPending,
       historyError,
       handleRetryHistory,
       handleAddChat,
