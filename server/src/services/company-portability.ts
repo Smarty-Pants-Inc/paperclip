@@ -101,7 +101,7 @@ import { instanceSettingsService } from "./instance-settings.js";
 import { projectService } from "./projects.js";
 import { workProductService } from "./work-products.js";
 import { routineService } from "./routines.js";
-import { secretService } from "./secrets.js";
+import { secretService, assertAgentEnvBindingChangesAllowed } from "./secrets.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
 import {
   PORTABLE_CATALOG_PROVENANCE_STRING_KEYS,
@@ -5865,6 +5865,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             runner,
             existingImportAgent?.defaultEnvironmentId,
           );
+          if (actorAgentId) {
+            assertAgentEnvBindingChangesAllowed(
+              isPlainRecord(existingImportAgent?.adapterConfig) ? existingImportAgent.adapterConfig.env : null,
+              isPlainRecord(normalizedAdapter.adapterConfig) ? normalizedAdapter.adapterConfig.env : null,
+            );
+          }
           const patch = {
             name: planAgent.plannedName,
             role: manifestAgent.role,
@@ -6069,6 +6075,12 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 },
               )
             : null;
+          if (actorAgentId) {
+            const existingProjectEnv = planProject.action === "update" && planProject.existingProjectId
+              ? (await projects.getById(planProject.existingProjectId))?.env ?? null
+              : null;
+            assertAgentEnvBindingChangesAllowed(existingProjectEnv, normalizedProjectEnv);
+          }
           const projectPatch = {
             name: planProject.plannedName,
             description: manifestProject.description,

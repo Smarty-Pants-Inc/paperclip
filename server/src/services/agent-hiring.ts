@@ -15,7 +15,7 @@ import { agentRecordQueries, isPlainRecord, configPatchFromApprovalPayload, norm
 import { CEO_HIRING_DENIAL_KEY, normalizeAgentPermissions, permissionsImplyLowTrust, NEW_STANDARD_AGENT_DEFAULT_GRANT_KEYS,
   newStandardAgentGrantScope } from "../lib/agent-permissions.js";
 import { readBuiltInAgentMarker } from "../lib/built-in-agent-metadata.js";
-import { secretService, assertClaudeOAuthBindingInvariant } from "./secrets.js";
+import { secretService, assertClaudeOAuthBindingInvariant, assertAgentEnvBindingChangesAllowed } from "./secrets.js";
 import { agentCredentialService } from "./agent-credentials.js";
 import { agentIdentityService } from "./agent-identity.js";
 import { hireMaySetPrimary } from "../lib/request-attribution.js";
@@ -29,6 +29,9 @@ export async function prepareAgentHire(db: Db, companyId: string, input: CreateA
   // First, before any agent row lock: serialize with a manager's retirement and refuse a retired manager.
   if (input.reportsTo) await lockAgentWork(db, companyId, input.reportsTo);
   assertNoInitialAgentInteractionPermissions(input.permissions);
+  if (options?.createdByAgentId && !options.skipAgentEnvBindingCheck && isPlainRecord(input.adapterConfig)) {
+    assertAgentEnvBindingChangesAllowed(null, input.adapterConfig.env ?? null);
+  }
   await assertAgentInteraction(db, { companyId, actorAgentId: options?.createdByAgentId, actorCompanyId: options?.createdByAgentCompanyId,
     operation: "mention", texts: [JSON.stringify(input), ...(options?.interactionTexts ?? [])], lock: "update" });
   await notifyAttentionRetentionWork(db, { companyId });
