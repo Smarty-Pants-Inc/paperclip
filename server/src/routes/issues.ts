@@ -23050,7 +23050,7 @@ export function issueRoutes(
           isClosed || (isBlocked && !hasUnresolvedFirstClassBlockers);
         const reopenedIssue = reopensClosedOrUnblockedTask && resumeRequested === true
           ? await withIssueReopenResumeEvidence({
-              issueId: id,
+              issueId: issue.id,
               reopenedFrom: issue.status,
               actorType: actor.actorType,
               actorId: actor.actorId,
