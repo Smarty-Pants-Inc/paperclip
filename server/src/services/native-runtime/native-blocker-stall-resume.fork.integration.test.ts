@@ -148,6 +148,15 @@ describe("same-run handover for a blocked task's stall notification", () => {
     expect(await read(tx)).toMatchObject({ issue: { status: "blocked", executionRunId: null }, run: { status: "cancelled" } });
   }));
 
+  it("keeps the native stall exception after deferred promotion renamed its notification", () => withWaiter(async tx => {
+    // Deferred promotion renames the receipt reason while leaving its
+    // idempotency key, payload and saved stall context intact.
+    await tx.update(agentWakeupRequests).set({ reason: "issue_execution_promoted" })
+      .where(eq(agentWakeupRequests.id, requestId));
+    expect((await read(tx)).wake).toMatchObject({ reason: "issue_execution_promoted", status: "claimed", runId });
+    expect((await due(tx)).map(claim => claim.runId)).toEqual([runId]);
+  }));
+
   it("checks the saved notification again when access changes after claim but before dispatch", () => withWaiter(async tx => {
     const [claim] = await due(tx);
     expect(claim?.runId).toBe(runId);

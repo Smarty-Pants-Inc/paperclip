@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, environmentLeases, environments,
   executionWorkspaces, heartbeatRuns, issueRecoveryActions, issueRelations, issues } from "@paperclipai/db";
@@ -19,7 +19,7 @@ import { abandonUnverifiedRemoteWorkspaceEpoch } from "../services/remote-worksp
 import { notifyEnvironmentCleanup } from "../services/environment-cleanup-notifications.js";
 import { notifyAgentStatusDispatch } from "../services/run-dispatch-notifications.js";
 import { notifyAgentRecovery, notifyCompanyRecovery } from "../services/issue-recovery-notifications.js";
-import { issueBlockerStalledWakeKey } from "../services/recovery/blocker-stall-wakeups.js";
+import { issueBlockerStalledWakeKey, wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "../services/recovery/blocker-stall-wakeups.js";
 import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
 import { prepareSandboxStopAndRetain, settleStopOnlyCleanup } from "../services/sandbox-stop-and-retain.js";
@@ -378,6 +378,40 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(await stalledWakes(f.companyId, f.waiterId)).toHaveLength(1);
     await heartbeat.drainActiveRunExecutions();
     expect(errors).toEqual([]);
+  }, 60_000);
+
+  it("attributes a refused stall wake's backoff to the throwing enqueue's own saved receipt", async () => {
+    const f = await baseFixture("todo");
+    const managerId = randomUUID();
+    await db.insert(agents).values({ id: managerId, companyId: f.companyId, name: "Manager", status: "terminated", role: "manager",
+      adapterType: "process", adapterConfig: { command: "true" } });
+    await db.update(agents).set({ reportsTo: managerId }).where(eq(agents.id, f.agentId));
+    heartbeat = heartbeatService(db);
+    const key = issueBlockerStalledWakeKey({ waiterIssueId: f.waiterId, stalledIssueId: f.blockerId, recoveryActionId: f.actionId });
+    const refusals = () => db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.idempotencyKey, key)))
+      .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+    const enqueue: BlockerStallWakeup = async (id, wake) => {
+      // The sweep's own enqueue is the real broken-manager-chain admission:
+      // it saves a skipped refusal, then throws. A concurrent refusal for the
+      // same waiter lands before the sweep reads its receipt back.
+      const failure = await heartbeat!.wakeup(id, wake).then(() => null, error => error);
+      if (!failure) throw new Error("expected the broken manager chain to refuse the stall wake");
+      const [throwing] = await refusals();
+      expect(throwing).toMatchObject({ status: "skipped", runId: null, reason: "agent.not_invokable" });
+      await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+        source: "automation", triggerDetail: "system", reason: "agent.not_invokable",
+        payload: { issueId: f.waiterId }, status: "skipped", runId: null, idempotencyKey: key,
+        requestedAt: new Date(throwing!.requestedAt.getTime() + 5 * 60_000), finishedAt: new Date() });
+      throw failure;
+    };
+    const result = await wakeWaitersOfStalledIssues(db, enqueue, { companyId: f.companyId });
+    const rows = await refusals();
+    expect(rows).toHaveLength(2);
+    const [throwing, newer] = rows;
+    expect(newer!.requestedAt.getTime()).toBe(throwing!.requestedAt.getTime() + 5 * 60_000);
+    expect(result).toMatchObject({ woken: 0, failed: 0, deferred: 1, alreadyWoken: 0 });
+    expect(result.retryAt).toBe(throwing!.requestedAt.getTime() + 10 * 60_000);
   }, 60_000);
 
   it("does not sweep unrelated waiters when one agent becomes eligible", async () => {
