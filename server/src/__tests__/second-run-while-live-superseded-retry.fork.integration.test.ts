@@ -49,7 +49,8 @@ describe("a second run waiting on a busy saved-work workspace while the first na
 
   it.each(["parked", "legacy", "native", "turn.started", PROCESS_START_REQUESTED, "provider work", "unproven", "unrelated retry",
     "legacy success", "transient refused", "transient started", "transient cancelled", "reservation", "checkpoint", "other agent",
-    "parked after process start", "waiter after process start"])("checks the later attempt before refusing the original retry: %s", async variant => {
+    "parked after process start", "waiter after process start", "chain parked once", "chain parked twice", "chain refused",
+    "chain unrelated", "chain with process start"])("checks the later attempt before refusing the original retry: %s", async variant => {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const environmentId = randomUUID(), workspaceId = randomUUID();
     const firstRunId = randomUUID(), endedWriterId = randomUUID();
@@ -181,7 +182,33 @@ describe("a second run waiting on a busy saved-work workspace while the first na
       .where(eq(nativeRunFinalizations.runId, firstRunId));
     const claim = () => claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [firstRunId] });
     const task = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!;
-    if (variant.endsWith("after process start")) {
+    if (variant.startsWith("chain ")) {
+      // The workspace retry and up to two transient successors are each
+      // refused before dispatch. Check either transient while it still owns the lock.
+      const chain = [waiting.id, randomUUID(), randomUUID()];
+      const parked = variant !== "chain refused";
+      const length = variant === "chain parked once" ? 2 : 3;
+      for (let index = 0; index < length; index++) {
+        const id = chain[index]!;
+        const parent = index === 2 && variant === "chain unrelated" ? endedWriterId : chain[index - 1];
+        if (index) await db.insert(heartbeatRuns).values({ id, companyId, agentId, issueId, status: "scheduled_retry",
+          retryOfRunId: parent, scheduledRetryReason: "transient_failure", scheduledRetryAttempt: index,
+          invocationSource: "automation", contextSnapshot: { issueId, wakeReason: "transient_failure_retry" } });
+        if (!parked || index < length - 1) await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(),
+          errorCode: "execution_reconciliation_required" }).where(eq(heartbeatRuns.id, id));
+      }
+      const owner = parked ? chain[length - 1]! : null;
+      await db.update(issues).set({ executionRunId: owner }).where(eq(issues.id, issueId));
+      if (variant === "chain with process start") await db.insert(heartbeatRunEvents).values({ companyId, agentId,
+        runId: chain[1]!, seq: 99, eventType: PROCESS_START_REQUESTED });
+      if (variant.startsWith("chain parked")) {
+        expect(await claim()).toMatchObject([{ kind: "blocked", reason: "issue_execution_lock_changed" }]);
+        expect((await task()).executionRunId).toBe(owner);
+        await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date(), errorCode: "execution_reconciliation_required" })
+          .where(eq(heartbeatRuns.id, owner!));
+        await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, issueId));
+      }
+    } else if (variant.endsWith("after process start")) {
       await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId: variant.startsWith("parked") ? waiting.id : waiter.id,
         seq: 99, eventType: PROCESS_START_REQUESTED });
     } else if (variant === "unrelated retry") {
@@ -224,7 +251,7 @@ describe("a second run waiting on a busy saved-work workspace while the first na
         });
       }
     }
-    if (!["parked", "native", "legacy", "transient refused"].includes(variant)) {
+    if (!["parked", "native", "legacy", "transient refused", "chain parked once", "chain parked twice", "chain refused"].includes(variant)) {
       expect(await claim()).toMatchObject([{ kind: "blocked", reason: "native_retry_source_superseded" }]);
       return;
     }
