@@ -24,7 +24,7 @@ export async function agentPermissionGrantActor(
   // A concurrent PATCH permission-grants write must wait on the grant row until the decision commits.
   if (options.lockGrant) {
     await db.select({ id: agents.id }).from(agents)
-      .where(eq(agents.id, agent.agentId)).for("key share");
+      .where(and(eq(agents.id, agent.agentId), eq(agents.companyId, agent.companyId))).for("key share");
   }
   const grantQuery = db.select({ userId: companyMemberships.principalId, membershipRole: companyMemberships.membershipRole })
     .from(principalPermissionGrants)
