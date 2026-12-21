@@ -20,15 +20,20 @@ const recoveryContextKeys = [
 ] as const;
 
 export const recoveryRunContextColumn = sql<Record<string, unknown> | null>`
+  /* Fork: jsonb_each expands the whole snapshot, including unkept payloads, and spills to a temp file; list keys and read only kept values instead. */
   case when ${heartbeatRuns.contextSnapshot} is null then null else (
-    select coalesce(jsonb_object_agg(field.key, case field.key
+    select coalesce(jsonb_object_agg(filtered.key, case filtered.key
       when 'paperclipWake' then jsonb_build_object(
-        'externalInteractionContinuation', field.value->'externalInteractionContinuation')
-      when 'paperclipWorkspace' then jsonb_build_object('mode', field.value->'mode')
-      else field.value end), '{}'::jsonb)
-    from jsonb_each(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
-      then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key, value)
-    where field.key in (${sql.join(recoveryContextKeys.map(key => sql`${key}`), sql`, `)})
+        'externalInteractionContinuation', filtered.value->'externalInteractionContinuation')
+      when 'paperclipWorkspace' then jsonb_build_object('mode', filtered.value->'mode')
+      else filtered.value end), '{}'::jsonb)
+    from (
+      select field.key, snapshot_value.value->field.key as value
+      from jsonb_object_keys(case when jsonb_typeof(${heartbeatRuns.contextSnapshot}) = 'object'
+        then ${heartbeatRuns.contextSnapshot} else '{}'::jsonb end) as field(key)
+      cross join lateral (select ${heartbeatRuns.contextSnapshot} as value) snapshot_value
+      where field.key in (${sql.join(recoveryContextKeys.map(key => sql`${key}`), sql`, `)})
+    ) filtered
   ) end
 `;
 
