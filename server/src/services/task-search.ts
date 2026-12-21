@@ -2,6 +2,7 @@ import { issueDisplayStatusSql } from "./issue-display-status.js";
 import { sql, type SQL } from "drizzle-orm";
 import { COMPANY_SEARCH_MAX_QUERY_LENGTH, COMPANY_SEARCH_MAX_TOKENS } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import { sourceTrustVisibleToReaderSql, type SourceTrustReader } from "./source-trust.js";
 
 // Only grammatical filler is ignored, only in multi-term queries, and never
 // inside quotes. Keep negation and domain words (API, UI, PR, etc.) meaningful.
@@ -156,6 +157,11 @@ export type TaskSearchCtesOptions = {
    * that do not inspect `comment_match`/`document_match` on fuzzy fallback rows.
    */
   literalCandidateIds?: readonly string[];
+  /**
+   * Request-scoped trust reader. When it does not allow raw output, quarantined
+   * low-trust comment and document rows are excluded before text matching.
+   */
+  sourceTrustReader?: SourceTrustReader;
 };
 
 export function taskSearchIssueBitmask(search: TaskSearch): SQL<number> {
@@ -174,11 +180,19 @@ export function taskSearchContextMaskQueries(
   options?: {
     includeContext?: boolean;
     literalCandidateIds?: readonly string[];
+    sourceTrustReader?: SourceTrustReader;
   },
 ): { comments: SQL; documents: SQL } {
   const n = search.tokens.length;
   const includeContext = options?.includeContext !== false;
   const literalCandidateIds = options?.literalCandidateIds;
+  const sourceTrustReader = options?.sourceTrustReader;
+  const commentSourceTrustGuard = sourceTrustReader && !sourceTrustReader.allowsRaw
+    ? sql`AND ${sourceTrustVisibleToReaderSql(sql`c.source_trust`, sourceTrustReader)}`
+    : sql``;
+  const documentSourceTrustGuard = sourceTrustReader && !sourceTrustReader.allowsRaw
+    ? sql`AND ${sourceTrustVisibleToReaderSql(sql`body.source_trust`, sourceTrustReader)}`
+    : sql``;
   const commentIssueGuard = literalCandidateIds !== undefined
     ? literalCandidateIds.length === 0
       ? sql`AND false`
@@ -202,6 +216,7 @@ export function taskSearchContextMaskQueries(
           FROM issue_comments c
           WHERE c.company_id = ${companyId} AND c.deleted_at IS NULL
             ${commentIssueGuard}
+            ${commentSourceTrustGuard}
             AND ${taskSearchTermMatch(sql`c.body`, search, index)}
           GROUP BY c.issue_id
         `),
@@ -217,6 +232,7 @@ export function taskSearchContextMaskQueries(
           JOIN documents body ON body.id = d.document_id AND body.company_id = d.company_id
           WHERE d.company_id = ${companyId}
             ${documentIssueGuard}
+            ${documentSourceTrustGuard}
             AND (${taskSearchTermMatch(sql`body.title`, search, index)} OR ${taskSearchTermMatch(sql`body.latest_body`, search, index)})
           GROUP BY d.issue_id
         `),
@@ -320,6 +336,7 @@ export function taskSearchCtes(
   const { comments, documents } = taskSearchContextMaskQueries(companyId, search, {
     includeContext,
     literalCandidateIds,
+    sourceTrustReader: options?.sourceTrustReader,
   });
 
   const titleTerms = taskSearchTitleTerms(search);

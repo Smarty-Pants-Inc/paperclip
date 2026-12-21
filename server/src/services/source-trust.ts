@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns, projects } from "@paperclipai/db";
 import {
@@ -107,6 +107,23 @@ export const REDACT_READER: SourceTrustReader = Object.freeze({
 
 /** Internal system reads that legitimately need raw comment/document shapes. */
 export const SYSTEM_READER: SourceTrustReader = RAW_READER;
+
+/**
+ * SQL predicate for a `source_trust` jsonb column. It is true when the row may
+ * be matched/returned to the reader. Readers that may see raw output skip the
+ * predicate; all other readers exclude quarantined low-trust rows before any
+ * text matching so the query cannot probe quarantined text.
+ */
+export function sourceTrustVisibleToReaderSql(
+  column: SQL,
+  reader: SourceTrustReader,
+): SQL<boolean> {
+  if (reader.allowsRaw) return sql<boolean>`true`;
+  return sql<boolean>`(
+    coalesce(${column}->>'preset', '') <> ${LOW_TRUST_REVIEW_PRESET}
+    OR coalesce(${column}->>'disposition', '') <> 'quarantined'
+  )`;
+}
 
 /**
  * Builds the single actor-aware read policy for quarantined low-trust output.

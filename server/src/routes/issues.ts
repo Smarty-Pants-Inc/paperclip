@@ -604,12 +604,12 @@ type CompanySearchService = {
   extract(
     companyId: string,
     query: CompanySearchExtractQuery,
-    options?: { issueReadCondition?: SQL<boolean> },
+    options?: { issueReadCondition?: SQL<boolean>; sourceTrustReader?: SourceTrustReader },
   ): Promise<CompanySearchExtractResponse>;
   search(
     companyId: string,
     query: CompanySearchQuery,
-    options?: { issueReadCondition?: SQL<boolean>; projectReadCondition?: SQL<boolean> },
+    options?: { issueReadCondition?: SQL<boolean>; projectReadCondition?: SQL<boolean>; sourceTrustReader?: SourceTrustReader },
   ): Promise<CompanySearchResponse>;
 };
 type ActivityIssueRelationSummary = {
@@ -3858,6 +3858,19 @@ export function issueRoutes(
     return buildSourceTrustReader({
       db,
       issue,
+      actor: getActorInfo(req),
+    });
+  }
+  async function companySearchSourceTrustReader(
+    req: Request,
+    companyId: string,
+  ): Promise<SourceTrustReader> {
+    // Company search spans issues with different policies; resolve the
+    // request-scoped actor policy from company/agent/run context. Board and
+    // positively low-trust readers keep raw search; other agents fail closed.
+    return buildSourceTrustReader({
+      db,
+      issue: { id: companyId, companyId },
       actor: getActorInfo(req),
     });
   }
@@ -8707,6 +8720,7 @@ export function issueRoutes(
     }
     const result = await getSearchService().extract(companyId, parsedQuery.data, {
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
+      sourceTrustReader: await companySearchSourceTrustReader(req, companyId),
     });
     res.json(result);
   });
@@ -8758,6 +8772,7 @@ export function issueRoutes(
     const result = await getSearchService().search(companyId, query, {
       issueReadCondition: await issueReadSqlCondition(db, req.actor),
       projectReadCondition: await projectReadSqlCondition(db, req.actor),
+      sourceTrustReader: await companySearchSourceTrustReader(req, companyId),
     });
     res.json(result);
   });

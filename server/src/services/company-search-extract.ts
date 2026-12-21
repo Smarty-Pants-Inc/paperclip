@@ -10,6 +10,11 @@ import {
   type CompanySearchExtractSourceRef,
 } from "@paperclipai/shared";
 import { visibleIssueCondition } from "./issue-visibility.js";
+import {
+  RAW_READER,
+  sourceTrustVisibleToReaderSql,
+  type SourceTrustReader,
+} from "./source-trust.js";
 
 const EXCERPT_MAX_CHARS = 180;
 const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>"'`]+|(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}\/[^\s<>"'`]+/giu;
@@ -154,10 +159,17 @@ export function companySearchExtractService(db: Db) {
     extract: async (
       companyId: string,
       query: CompanySearchExtractQuery,
-      options?: { issueReadCondition?: SQL<boolean> },
+      options?: { issueReadCondition?: SQL<boolean>; sourceTrustReader?: SourceTrustReader },
     ): Promise<CompanySearchExtractResponse> => {
       const containsPattern = `%${escapeLikePattern(query.contains)}%`;
       const urlPattern = urlContainsPattern(query.contains);
+      const sourceTrustReader = options?.sourceTrustReader ?? RAW_READER;
+      const commentSourceTrustGuard = sourceTrustReader.allowsRaw
+        ? sql``
+        : sql`AND ${sourceTrustVisibleToReaderSql(sql`extract_comments.source_trust`, sourceTrustReader)}`;
+      const documentSourceTrustGuard = sourceTrustReader.allowsRaw
+        ? sql``
+        : sql`AND ${sourceTrustVisibleToReaderSql(sql`extract_documents.source_trust`, sourceTrustReader)}`;
       const scopeConditions: SQL[] = [];
       if (scopeIncludes(query.scope, "issues")) {
         scopeConditions.push(or(
@@ -172,6 +184,7 @@ export function companySearchExtractService(db: Db) {
           WHERE extract_comments.company_id = ${companyId}
             AND extract_comments.issue_id = ${issues.id}
             AND extract_comments.deleted_at IS NULL
+            ${commentSourceTrustGuard}
             AND ${query.kind === "url"
               ? sql`extract_comments.body ~* ${urlPattern}`
               : sql`extract_comments.body ILIKE ${containsPattern}`}
@@ -186,6 +199,7 @@ export function companySearchExtractService(db: Db) {
             AND extract_documents.company_id = extract_issue_documents.company_id
           WHERE extract_issue_documents.company_id = ${companyId}
             AND extract_issue_documents.issue_id = ${issues.id}
+            ${documentSourceTrustGuard}
             AND (
               ${query.kind === "url"
                 ? sql`extract_documents.title ~* ${urlPattern}`
@@ -265,6 +279,9 @@ export function companySearchExtractService(db: Db) {
             eq(issueComments.companyId, companyId),
             inArray(issueComments.issueId, issueIds),
             isNull(issueComments.deletedAt),
+            ...(sourceTrustReader.allowsRaw
+              ? []
+              : [sourceTrustVisibleToReaderSql(sql`${issueComments.sourceTrust}`, sourceTrustReader)]),
             contentMatch(issueComments.body, query, containsPattern, urlPattern),
           ))
           .orderBy(asc(issueComments.createdAt), asc(issueComments.id));
@@ -296,6 +313,9 @@ export function companySearchExtractService(db: Db) {
           .where(and(
             eq(issueDocuments.companyId, companyId),
             inArray(issueDocuments.issueId, issueIds),
+            ...(sourceTrustReader.allowsRaw
+              ? []
+              : [sourceTrustVisibleToReaderSql(sql`${documents.sourceTrust}`, sourceTrustReader)]),
             or(
               contentMatch(documents.title, query, containsPattern, urlPattern),
               contentMatch(documents.latestBody, query, containsPattern, urlPattern),

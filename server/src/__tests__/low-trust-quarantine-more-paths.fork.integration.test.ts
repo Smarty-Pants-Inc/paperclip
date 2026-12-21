@@ -24,7 +24,7 @@ import {
   principalPermissionGrants,
   projects,
 } from "@paperclipai/db";
-import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { LOW_TRUST_REVIEW_PRESET, companySearchQuerySchema } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -37,8 +37,10 @@ import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { activityService } from "../services/activity.js";
+import { companySearchService } from "../services/company-search.js";
 import {
   buildLowTrustSourceTrust,
+  buildSourceTrustReader,
   LOW_TRUST_QUARANTINED_BODY,
   REDACT_READER,
 } from "../services/source-trust.js";
@@ -392,6 +394,31 @@ async function expectStandardMayReadTarget(db: Db, fixture: Fixture) {
   return standardApp;
 }
 
+const PUBLIC_COMMENT_TEXT = "QPROBE public non-quarantined comment";
+
+async function addNonQuarantinedComment(db: Db, fixture: Fixture) {
+  const [comment] = await db
+    .insert(issueComments)
+    .values({
+      companyId: fixture.company.id,
+      issueId: fixture.issues.target.id,
+      authorType: "user",
+      authorUserId: "board-user",
+      body: PUBLIC_COMMENT_TEXT,
+    })
+    .returning();
+  return comment!;
+}
+
+function searchCountsTotal(body: {
+  countsByType?: Record<string, number>;
+}) {
+  return Object.values(body.countsByType ?? {}).reduce(
+    (sum, value) => sum + Number(value ?? 0),
+    0,
+  );
+}
+
 describeEmbeddedPostgres(
   "low-trust quarantine on additional read paths",
   () => {
@@ -540,6 +567,177 @@ describeEmbeddedPostgres(
           "standard agent company search leaked raw quarantined low-trust comment text",
         )
         .not.toContain(COMMENT_TEXT);
+    });
+
+    it("standard agent company search treats quarantined-only words as zero hits with an unchanged total", async () => {
+      const fixture = await seedFixture(db);
+      await writeLowTrustOutputs(db, fixture);
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+
+      const searchTerm = await request(standardApp)
+        .get(`/api/companies/${fixture.company.id}/search`)
+        .query({ q: SEARCH_TERM });
+      expect(searchTerm.status).toBe(200);
+      expect(searchTerm.body.results).toEqual([]);
+      expect(searchCountsTotal(searchTerm.body)).toBe(0);
+      expect(searchTerm.body.countsByType).toMatchObject({
+        issue: 0,
+        comment: 0,
+        document: 0,
+        artifact: 0,
+        agent: 0,
+        project: 0,
+      });
+      expect(searchTerm.body.filterOptionCounts.status).toEqual({});
+      expect(searchTerm.body.hasMore).toBe(false);
+
+      for (const uniqueTerm of [DOCUMENT_TEXT, COMMENT_TEXT]) {
+        const read = await request(standardApp)
+          .get(`/api/companies/${fixture.company.id}/search`)
+          .query({ q: uniqueTerm });
+        expect(read.status, uniqueTerm).toBe(200);
+        expect(read.body.results, uniqueTerm).toEqual([]);
+        expect(searchCountsTotal(read.body), uniqueTerm).toBe(0);
+        expect(JSON.stringify(read.body.results), uniqueTerm).toBe("[]");
+      }
+    });
+
+    it("standard agent company search matches only the non-quarantined copy while the board and low-trust reader search raw", async () => {
+      const fixture = await seedFixture(db);
+      await writeLowTrustOutputs(db, fixture);
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardRead = await request(boardApp)
+        .get(`/api/companies/${fixture.company.id}/search`)
+        .query({ q: SEARCH_TERM });
+      expect(boardRead.status).toBe(200);
+      const boardSerialized = JSON.stringify(boardRead.body);
+      expect(boardSerialized).toContain(DOCUMENT_TEXT);
+      expect(boardSerialized).toContain(COMMENT_TEXT);
+      const boardIssue = boardRead.body.results.find(
+        (result: { type: string; id: string }) =>
+          result.type === "issue" && result.id === fixture.issues.target.id,
+      );
+      expect(boardIssue?.matchedFields).toEqual(
+        expect.arrayContaining(["comment", "document"]),
+      );
+      expect(boardRead.body.countsByType).toMatchObject({
+        comment: 1,
+        document: 1,
+        artifact: 1,
+      });
+
+      const lowTrustReader = await buildSourceTrustReader({
+        db,
+        issue: fixture.issues.target,
+        actor: {
+          actorType: "agent",
+          actorId: fixture.agents.lowTrust.id,
+          agentId: fixture.agents.lowTrust.id,
+          runId: fixture.runs.lowTrust.id,
+        },
+      });
+      expect(lowTrustReader.allowsRaw).toBe(true);
+      const lowTrustResult = await companySearchService(db).search(
+        fixture.company.id,
+        companySearchQuerySchema.parse({ q: SEARCH_TERM }),
+        { sourceTrustReader: lowTrustReader },
+      );
+      const lowTrustSerialized = JSON.stringify(lowTrustResult);
+      expect(lowTrustSerialized).toContain(DOCUMENT_TEXT);
+      expect(lowTrustSerialized).toContain(COMMENT_TEXT);
+
+      await addNonQuarantinedComment(db, fixture);
+      const standardRead = await request(standardApp)
+        .get(`/api/companies/${fixture.company.id}/search`)
+        .query({ q: SEARCH_TERM });
+      expect(standardRead.status).toBe(200);
+      const standardSerialized = JSON.stringify(standardRead.body);
+      expect(standardSerialized).not.toContain(DOCUMENT_TEXT);
+      expect(standardSerialized).not.toContain(COMMENT_TEXT);
+      expect(standardRead.body.results).toHaveLength(1);
+      expect(standardRead.body.results[0].type).toBe("issue");
+      expect(standardRead.body.results[0].matchedFields).toEqual(["comment"]);
+      expect(standardRead.body.results[0].snippets.length).toBeGreaterThan(0);
+      for (const snippet of standardRead.body.results[0].snippets) {
+        expect(snippet.field).toBe("comment");
+        expect(snippet.text).toContain(PUBLIC_COMMENT_TEXT);
+      }
+      expect(standardRead.body.countsByType).toMatchObject({
+        issue: 0,
+        comment: 1,
+        document: 0,
+        artifact: 0,
+      });
+    });
+
+    it("standard agent company search extract obeys the quarantined-text pre-match rule", async () => {
+      const fixture = await seedFixture(db);
+      await writeLowTrustOutputs(db, fixture);
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+
+      const quarantinedOnly = await request(standardApp)
+        .get(`/api/companies/${fixture.company.id}/search/extract`)
+        .query({ contains: SEARCH_TERM });
+      expect(quarantinedOnly.status).toBe(200);
+      expect(quarantinedOnly.body.results).toEqual([]);
+      expect(quarantinedOnly.body.hasMore).toBe(false);
+      expect(quarantinedOnly.body.truncated).toBe(false);
+      const quarantinedSerialized = JSON.stringify(quarantinedOnly.body);
+      expect(quarantinedSerialized).not.toContain(DOCUMENT_TEXT);
+      expect(quarantinedSerialized).not.toContain(COMMENT_TEXT);
+
+      await addNonQuarantinedComment(db, fixture);
+      const withPublicComment = await request(standardApp)
+        .get(`/api/companies/${fixture.company.id}/search/extract`)
+        .query({ contains: SEARCH_TERM });
+      expect(withPublicComment.status).toBe(200);
+      expect(withPublicComment.body.results).toHaveLength(1);
+      const publicSerialized = JSON.stringify(withPublicComment.body);
+      expect(publicSerialized).toContain(PUBLIC_COMMENT_TEXT);
+      expect(publicSerialized).not.toContain(DOCUMENT_TEXT);
+      expect(publicSerialized).not.toContain(COMMENT_TEXT);
+      expect(withPublicComment.body.results[0].matches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            field: "comment",
+            excerpt: PUBLIC_COMMENT_TEXT,
+          }),
+        ]),
+      );
+      expect(
+        withPublicComment.body.results[0].matches.every(
+          (match: { field: string }) => match.field === "comment",
+        ),
+      ).toBe(true);
+
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardDocumentExtract = await request(boardApp)
+        .get(`/api/companies/${fixture.company.id}/search/extract`)
+        .query({ contains: DOCUMENT_TEXT });
+      expect(boardDocumentExtract.status).toBe(200);
+      expect(boardDocumentExtract.body.results).toHaveLength(1);
+      expect(JSON.stringify(boardDocumentExtract.body)).toContain(
+        DOCUMENT_TEXT,
+      );
+      expect(boardDocumentExtract.body.results[0].matches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ field: "document_body" }),
+        ]),
+      );
+
+      const boardCommentExtract = await request(boardApp)
+        .get(`/api/companies/${fixture.company.id}/search/extract`)
+        .query({ contains: COMMENT_TEXT });
+      expect(boardCommentExtract.status).toBe(200);
+      expect(boardCommentExtract.body.results).toHaveLength(1);
+      expect(JSON.stringify(boardCommentExtract.body)).toContain(COMMENT_TEXT);
+      expect(boardCommentExtract.body.results[0].matches).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ field: "comment" }),
+        ]),
+      );
     });
 
     it("standard agent activity comment-inputs view omits quarantined low-trust comment text", async () => {

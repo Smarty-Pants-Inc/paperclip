@@ -43,6 +43,11 @@ import { companySearchExtractService } from "./company-search-extract.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore, taskSearchFieldMatch, taskSearchTermMatch } from "./task-search.js";
 import { listIssueStatusBlockerAttention } from "./issue-status-presentation.js";
+import {
+  RAW_READER,
+  sourceTrustVisibleToReaderSql,
+  type SourceTrustReader,
+} from "./source-trust.js";
 
 const SNIPPET_MAX_CHARS = 240;
 export const COMPANY_SEARCH_BRANCH_FETCH_LIMIT = COMPANY_SEARCH_MAX_OFFSET + COMPANY_SEARCH_MAX_LIMIT + 1;
@@ -562,8 +567,11 @@ export function companySearchService(db: Db) {
       query: CompanySearchQuery,
       options?: { issueReadCondition?: SQL<boolean>; projectReadCondition?: SQL<boolean>; onNextMembershipChange?: (at: Date | null) => void;
         /** Restrict result kinds before pagination; retain the requested text-match scope. */
-        issueResultsOnly?: boolean },
+        issueResultsOnly?: boolean;
+        /** Request-scoped trust policy for quarantined low-trust comment/document text. */
+        sourceTrustReader?: SourceTrustReader },
     ): Promise<CompanySearchResponse> => {
+      const sourceTrustReader = options?.sourceTrustReader ?? RAW_READER;
       const taskSearch = parseTaskSearch(query.q);
       const normalizedQuery = taskSearch.normalizedQuery;
       const hasSearchText = normalizedQuery.length > 0;
@@ -753,7 +761,7 @@ export function companySearchService(db: Db) {
             0::int AS count ${countTail} FROM matched m ${branchWhere([scopeCond, ...facetsAll])}`);
         }
         const resultRows = await db.execute(sql`
-          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition)}
+          ${taskSearchCtes(companyId, taskSearch, scope !== "issues", and(...issueFilters), options?.issueReadCondition, { sourceTrustReader })}
           ${sql.join(branches, sql` UNION ALL `)}
         `) as unknown as Array<SearchAggregateRow & Omit<IssueSearchRow, "commentSnippet" | "commentId" | "documentSnippet" | "documentTitle" | "documentKey">>;
 
@@ -824,6 +832,12 @@ export function companySearchService(db: Db) {
       // page window (<= fetchLimit rows) instead of for every matching row.
       async function enrichIssueSnippets(rows: IssueSearchRow[]): Promise<IssueSearchRow[]> {
         if (!hasSearchText || rows.length === 0) return rows;
+        const commentSourceTrustGuard = sourceTrustReader.allowsRaw
+          ? sql``
+          : sql`AND ${sourceTrustVisibleToReaderSql(sql`search_comments.source_trust`, sourceTrustReader)}`;
+        const documentSourceTrustGuard = sourceTrustReader.allowsRaw
+          ? sql``
+          : sql`AND ${sourceTrustVisibleToReaderSql(sql`search_documents.source_trust`, sourceTrustReader)}`;
         const snippetIds = rows
           .filter((row) => {
             const fields = row.matchedFields ?? [];
@@ -846,6 +860,7 @@ export function companySearchService(db: Db) {
             WHERE search_comments.company_id = ${companyId}
               AND search_comments.issue_id = target.id
               AND search_comments.deleted_at IS NULL
+              ${commentSourceTrustGuard}
               AND (
                 ${taskSearchFieldMatch(sql`search_comments.body`, taskSearch)}
               )
@@ -864,6 +879,7 @@ export function companySearchService(db: Db) {
               AND search_documents.company_id = search_issue_documents.company_id
             WHERE search_issue_documents.company_id = ${companyId}
               AND search_issue_documents.issue_id = target.id
+              ${documentSourceTrustGuard}
               AND (
                 ${taskSearchFieldMatch(sql`search_documents.title`, taskSearch)}
                 OR ${taskSearchFieldMatch(sql`search_documents.latest_body`, taskSearch)}
@@ -968,6 +984,9 @@ export function companySearchService(db: Db) {
             OR coalesce(${issues.identifier}, '') ILIKE ${containsPattern} ESCAPE '\\'
             OR ${issues.title} ILIKE ${containsPattern} ESCAPE '\\'
           )`,
+          ...(sourceTrustReader.allowsRaw
+            ? []
+            : [sourceTrustVisibleToReaderSql(sql`${documents.sourceTrust}`, sourceTrustReader)]),
           ...artifactIssueConditions,
         ];
         const workProductConditions = [
@@ -1040,7 +1059,7 @@ export function companySearchService(db: Db) {
         const result = await companyArtifactsService(db).list(companyId, {
           q: normalizedQuery.slice(0, COMPANY_ARTIFACTS_MAX_QUERY_LENGTH),
           limit: Math.min(fetchLimit, COMPANY_ARTIFACTS_MAX_LIMIT),
-        }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition });
+        }, { issueConditions: issueFilters, readCondition: options?.issueReadCondition, sourceTrustReader });
         return result.artifacts;
       }
 

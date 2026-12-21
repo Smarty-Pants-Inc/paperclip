@@ -30,6 +30,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, notFound } from "../errors.js";
 import type { StorageService } from "../storage/types.js";
+import { sourceTrustVisibleToReaderSql, type SourceTrustReader } from "./source-trust.js";
 
 const TEXT_PREVIEW_BYTES = 4096;
 const PREVIEW_TEXT_MAX_LENGTH = 280;
@@ -332,6 +333,8 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
         userId?: string;
         /** Leave out the `artifact-review-*` documents materialized to review a work product (the work product is listed). */
         excludeArtifactReviewDocuments?: boolean;
+        /** Request-scoped trust policy for quarantined low-trust document text. */
+        sourceTrustReader?: SourceTrustReader;
       } = {},
     ): Promise<CompanyArtifactsResponse> => {
       const query = companyArtifactsQuerySchema.parse(rawQuery);
@@ -369,6 +372,9 @@ export function companyArtifactsService(db: Db, storage?: StorageService) {
           eq(issueDocuments.companyId, companyId),
           eq(documents.companyId, companyId),
           ...issueConditions,
+          ...(options.sourceTrustReader && !options.sourceTrustReader.allowsRaw
+            ? [sourceTrustVisibleToReaderSql(sql`${documents.sourceTrust}`, options.sourceTrustReader)]
+            : []),
           ...(query.starred
             ? [
               eq(documentMemberships.companyId, companyId),
