@@ -66,9 +66,10 @@ function looseText(text: string): string {
  * different destination is a different answer, not a longer copy of this one.
  */
 function holdsWholeLines(text: string, part: string, companyPrefix?: string | null): boolean {
-  const lines = (value: string) => value.split(/\r?\n/).map(line => line.trim().replace(/\s+/g, " ")).filter(Boolean).join("\n");
-  const whole = lines(part);
-  if (!(whole.length > 0 && `\n${lines(text)}\n`.includes(`\n${whole}\n`))) return false;
+  const normalizeLine = (line: string) => line.trim().replace(/\s+/g, " ");
+  const partLines = part.split(/\r?\n/).map(normalizeLine).filter(Boolean);
+  if (partLines.length === 0) return false;
+  const textLines = text.split(/\r?\n/).filter(line => line.trim());
   const destinations = (value: string) => {
     const normalized = exactText(relativizeInventedHostLinks(value, { companyPrefix: companyPrefix ?? null, ownOrigin: null }))
       .replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
@@ -80,9 +81,17 @@ function holdsWholeLines(text: string, part: string, companyPrefix?: string | nu
     }
     return found;
   };
+  // Compare link destinations only of the span that matches `part`, not of
+  // the whole comment: a combined comment carrying another answer's links is
+  // still the same answer for this part.
   const expected = destinations(part);
-  const actual = destinations(text);
-  return expected.length === actual.length && expected.every((destination, index) => destination === actual[index]);
+  for (let start = 0; start + partLines.length <= textLines.length; start += 1) {
+    if (!partLines.every((line, index) => normalizeLine(textLines[start + index]!) === line)) continue;
+    const actual = destinations(textLines.slice(start, start + partLines.length).join("\n"));
+    if (expected.length === actual.length && expected.every((destination, index) => destination === actual[index]))
+      return true;
+  }
+  return false;
 }
 
 /**
