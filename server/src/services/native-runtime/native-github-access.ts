@@ -290,6 +290,9 @@ export async function createNativeGitHubAccess(input: {
           // Until the lazy transport passes its check, the listener serves no credential.
           verified = false;
           let started: Awaited<ReturnType<typeof startTransport>> = null;
+          // Fork: read the bridge startTransport just set through a getter, as the eager path does (currentBridge), so its
+          // mode decides the file-bridge fallback; the guard above narrows the variable itself to null.
+          const startedBridge = () => bridge;
           try {
             started = await (async () => {
               const next = await startTransport(duplexRequested);
@@ -297,7 +300,7 @@ export async function createNativeGitHubAccess(input: {
               return next;
             })();
           } catch (error) {
-            if (stopped || !duplexRequested || bridge?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
+            if (stopped || !duplexRequested || startedBridge()?.env.PAPERCLIP_API_BRIDGE_MODE !== "http2_v1") throw error;
             await stopBridge();
             started = await (async () => {
               const next = await startTransport(false);
