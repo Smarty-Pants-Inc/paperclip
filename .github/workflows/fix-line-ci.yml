@@ -362,11 +362,9 @@ jobs:
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test e2e shard partition
-        # The fork runs 5 hosted e2e shards, not upstream's 16 AWS shards: the fork-only check replaces upstream's
-        # 16-shard test and counts only upstream's specs against its 85 s ceiling (#2207).
-        run: |
-          node "$CI_NODE_TEST" --test-skip-pattern="^16-shard AWS partitioning stays complete, segregated, and balanced under 85s" ./scripts/__tests__/e2e-shard.test.mjs
-          node ./scripts/ci/e2e-aws-ceiling-check.mjs
+        # The same command as the PR workflow's step: its 16-shard test counts only upstream's specs against the
+        # 85 s ceiling (scripts/ci/fork-e2e-specs.mjs), so the line and its pull requests read one rule.
+        run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
 
       - name: Check CI test budget policy
         run: |

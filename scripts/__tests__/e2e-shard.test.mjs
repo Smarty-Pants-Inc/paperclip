@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 import { defaultSuiteWeight, loadShardDurations } from "../general-server-shard.mjs";
+import { isForkSpec } from "../ci/fork-e2e-specs.mjs";
 import {
   DEFAULT_PARALLEL_WORKERS,
   EFFECTIVE_PARALLEL_SPEEDUP,
@@ -342,9 +343,18 @@ test("16-shard AWS partitioning stays complete, segregated, and balanced under 8
     heaviest <= bound,
     `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds the balance bound (${Math.round(bound)}ms)`,
   );
+  // Fork: the 85 s ceiling is upstream's budget for 16 AWS shards, which the fork does not run, so it counts
+  // upstream's specs only (scripts/ci/fork-e2e-specs.mjs).
+  const upstreamShards = partitionE2eShards(specs.filter((file) => !isForkSpec(file)), TARGET_AWS_SHARD_COUNT, durations, {
+    parallelWorkers: EFFECTIVE_PARALLEL_SPEEDUP_4W,
+  });
+  const heaviestUpstream = Math.max(...upstreamShards.map((shard) => {
+    const serialSum = shard.files.reduce((sum, file) => sum + (durations[file] ?? fallbackWeight), 0);
+    return shard.mode === "parallel" ? serialSum / EFFECTIVE_PARALLEL_SPEEDUP_4W : serialSum;
+  }));
   assert.ok(
-    heaviest <= 85_000,
-    `heaviest 16-shard bucket ${Math.round(heaviest)}ms exceeds 85s Phase 5 ceiling`,
+    heaviestUpstream <= 85_000,
+    `heaviest 16-shard bucket ${Math.round(heaviestUpstream)}ms exceeds 85s Phase 5 ceiling`,
   );
 });
 
