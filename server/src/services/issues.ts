@@ -13911,10 +13911,10 @@ export function issueService(db: Db) {
           assertHandedOffRunTaskOwnership(actorRun, receiptExisting);
           // A notification can reply, not move its own task or replace the
           // board's instruction through a direct agent update instead of checkout.
-          if ((patch.status !== undefined || patch.unblockDescriptor !== undefined) &&
+          if ((patch.status !== undefined || patch.unblockDescriptor !== undefined || blockedByIssueIds !== undefined) &&
               await isStopRelayDelivery(tx as unknown as Db, { companyId: receiptExisting.companyId,
                 issueId: id, agentId: actorAgentId, runId: actorRunId })) {
-            throw conflict("This notification cannot change the task status or its unblock instruction.");
+            throw conflict("This notification cannot change the task status, blockers or unblock instruction.");
           }
         }
         if (blockedByIssueIds !== undefined) {

@@ -519,7 +519,7 @@ describe("blocker stop relay for dependents", () => {
     expect(JSON.stringify(runs)).not.toContain(f.wId);
   });
 
-  it.each(["checkout", "response_wake", "retry checkout", "retry response_wake", "PATCH status", "retry PATCH descriptor"])("preserves the board's replacement instruction through %s", async path => {
+  it.each(["checkout", "response_wake", "retry checkout", "retry response_wake", "PATCH status", "retry PATCH descriptor", "PATCH edge"])("preserves the board's replacement instruction through %s", async path => {
     const f = await seed();
     const app = routeApp(ctx.db, f.actor, issueRoutes);
     await request(app).patch(`/api/issues/${f.wId}`).send({ status: "cancelled" }).expect(200);

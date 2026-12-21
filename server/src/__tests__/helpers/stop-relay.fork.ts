@@ -76,7 +76,10 @@ export async function acknowledgeBlockedNotice(db: Db, companyId: string, issueI
     if (path === "checkout") {
       await request(app).post(`/api/issues/${issueId}/checkout`).send({ agentId, expectedStatuses: ["blocked"] }).expect(409);
     } else {
-      const patch = path === "PATCH status" ? { status: "in_progress" }
+      const blockerId = randomUUID();
+      if (path === "PATCH edge") await db.insert(issues).values({ id: blockerId, companyId, title: "Another prerequisite",
+        status: "in_progress", assigneeAgentId: agentId, responsibleUserId: before.responsibleUserId });
+      const patch = path === "PATCH status" ? { status: "in_progress" } : path === "PATCH edge" ? { blockedByIssueIds: [blockerId] }
         : { unblockDescriptor: { owner: { agentId }, action: "Replace the instruction" } };
       const response = await request(app).patch(`/api/issues/${issueId}`).send(patch);
       expect(response.status, response.body.error).toBe(409);
