@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { heldNativeAgentConfigurationInputs } from "./heartbeat/session-fingerprint-inputs.js";
+import { heldNativeAgentConfigurationInputs, isQualifiedPiSessionModel } from "./heartbeat/session-fingerprint-inputs.js";
 import { requestHeldNativeConfigurationEnd } from "./native-runtime/held-native-turn.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import { assertAgentInteraction } from "./agent-interaction-policy.js";
@@ -210,8 +210,18 @@ export async function completeAgentConfiguration(txDb: Db, existing: AgentConfig
 
   const priorAdapterConfig = isPlainRecord(existing.adapterConfig) ? existing.adapterConfig : {};
   const afterConfig = isPlainRecord(updated.adapterConfig) ? updated.adapterConfig : {};
+  // A Pi session applies another qualified model when it opens the saved conversation, so a
+  // model-only change of the same pi_rpc provider keeps the agent's task sessions.
+  const piModelOnlyChange = existing.adapterType === "paperclip_runner"
+    && updated.adapterType === "paperclip_runner"
+    && priorAdapterConfig.provider === "pi_rpc"
+    && afterConfig.provider === "pi_rpc"
+    && priorAdapterConfig.acpxAgent === afterConfig.acpxAgent
+    && priorAdapterConfig.model !== afterConfig.model
+    && isQualifiedPiSessionModel(priorAdapterConfig.model)
+    && isQualifiedPiSessionModel(afterConfig.model);
   const changedExecution = updated.adapterType !== existing.adapterType
-    || (updated.adapterType === "paperclip_runner" && ["provider", "acpxAgent", "model"].some(
+    || (updated.adapterType === "paperclip_runner" && !piModelOnlyChange && ["provider", "acpxAgent", "model"].some(
       (key) => priorAdapterConfig[key] !== afterConfig[key],
     ));
   if (changedExecution) {
