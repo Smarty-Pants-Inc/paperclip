@@ -104,7 +104,7 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     return { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service, run };
   }
   async function fixture(mode: "policy" | "grant", savedVisible: boolean, options: Options = {}) {
-    const { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection } = await task(mode, options);
+    const { db, companyId, agentId, issueId, sessionId, turn, visible, edit, connection, service } = await task(mode, options);
     if (!savedVisible) await visible(false);
     const id = randomUUID();
     const previous = await turn(id, "v1", null);
@@ -127,11 +127,12 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
       const allowPiConnectionNotice = "connectionAvailability" in auth && auth.connectionAvailability
         ? [{ availability: auth.connectionAvailability }] : auth.connectionNoticeReplayed;
       const rebind = () => rebindNativeSessionCheckpoint({ previousRun: saved!, currentExecution: current.execution,
-        allowPiConnectionNotice, allowPiSkillVersionChange: auth.skillVersionsReplayed.length > 0 });
+        allowPiConnectionNotice, allowPiSkillVersionChange: auth.skillVersionsReplayed.length > 0,
+        allowPiConnectionGuidanceChange: current.prepared.connectionGuidanceReplayed });
       const warm = () => matchesRemoteWarmExecution(previous.execution, current.execution, false, allowPiConnectionNotice);
       return { ...current, rebind, warm, sessionId };
     };
-    return { visible, next, edit, companyId, connection, agentId };
+    return { visible, next, edit, companyId, connection, agentId, service };
   }
 
   // Publish the task pointer through the control plane after each accepted turn. A later preparation
@@ -283,10 +284,34 @@ describeToolGatewayEmbeddedPostgres("Pi keeps a task conversation across changes
     await other.visible(true);
     expect((await other.next()).prepared.resetTaskSession).toBe(true);
   });
-  for (const change of ["edit", "hidden edit", "different grant", "reassignment"] as const) it(`resets for ${change}`, async () => {
+  it("keeps the conversation across a prose edit of the same connection and grant, and tells the turn", async () => {
+    const f = await fixture("policy", true);
+    await f.edit("New returns policy.");
+    const current = await f.next();
+    expect(current.prepared.resetTaskSession).toBe(false);
+    expect(current.prepared.taskResumeSessionId).toBe(current.sessionId);
+    expect(current.prepared.connectionGuidanceReplayed).toBe(true);
+    expect(current.prepared.sessionConfigMetadata.noticeCarried).toContain("connectionInstructions");
+    expect(current.rebind()?.sessionId).toBe("provider-thread");
+    expect(current.warm()).toBe(false);
+  });
+  it("changes nothing when guidance changes on another connection the agent does not use", async () => {
+    const f = await fixture("policy", true);
+    await harness.db.update(toolApplications).set({ name: "First ledger" }).where(eq(toolApplications.id, f.connection.applicationId));
+    const other = await createRemoteMcpToolFixture(harness.db, f.companyId);
+    await f.service.updateConnection(other.connection.id, { agentInstructions: { enabled: true, text: "Use another ledger." } });
+    const current = await f.next();
+    expect(current.prepared.resetTaskSession).toBe(false);
+    expect(current.prepared.connectionGuidanceReplayed).toBe(false);
+    expect(current.rebind()?.sessionId).toBe("provider-thread");
+    expect(current.warm()).toBe(true);
+  });
+  for (const change of ["hidden edit", "different grant", "reassignment"] as const) it(`resets for ${change}`, async () => {
     const f = await fixture("policy", change !== "hidden edit");
-    if (change.includes("edit")) await f.edit("New returns policy.");
-    if (change === "hidden edit") await f.visible(true);
+    if (change === "hidden edit") {
+      await f.edit("New returns policy.");
+      await f.visible(true);
+    }
     if (change === "different grant") {
       await harness.db.update(connectionGrants).set({ status: "revoked", isDefault: false }).where(eq(connectionGrants.connectionId, f.connection.id));
       await harness.db.insert(connectionGrants).values({ companyId: f.companyId, connectionId: f.connection.id, kind: "organization", status: "active", isDefault: true });

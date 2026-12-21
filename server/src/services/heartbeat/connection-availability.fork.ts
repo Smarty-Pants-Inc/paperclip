@@ -4,7 +4,7 @@ import { activityLog, connectionGrantDelegations, connectionGrants, heartbeatRun
 import { readPaperclipSkillSyncPreference, writePaperclipSkillSyncPreference, type PaperclipSkillEntry } from "@paperclipai/adapter-utils/server-utils";
 import { isUuidLike, type ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
-import { connectionInstructionBlock, matchingConnectionSources, type InstructionSource } from "../connection-instructions.js";
+import { connectionGuidanceProseOnlyChange, connectionInstructionBlock, matchingConnectionSources, type InstructionSource } from "../connection-instructions.js";
 import { isMcpSkillKey, MCP_SKILL_KEY_PREFIX } from "../mcp-skill-runtime.js";
 import { preparedSkillBundle } from "../native-runtime/skill-asset-cache.js";
 
@@ -151,4 +151,27 @@ export async function connectionAvailabilityReplay(db: Db, input: Binding & {
     removed: removed.map(s => [s.key, s.runtimeName, s.bundle.digest] as const),
     added: added.map(s => [s.key, s.runtimeName, preparedSkillBundle(s)!.digest] as const),
   } };
+}
+
+/**
+ * True only when the exact saved checkpoint's standing guidance differs from this run's guidance by prose alone, on the same
+ * connection sources and the same grant identity, and each current block is the block rendered from the current inventory's
+ * grant. A changed, replaced, added, removed or unverified grant is refused here so the session starts fresh as it did before.
+ */
+export async function connectionGuidanceProseOnlyReplay(db: Db, input: Binding & {
+  issueId: string; sessionId: string; savedRunId: string; inventory: Inventory; candidate: Candidate;
+}) {
+  const { companyId, agentId, issueId, sessionId, savedRunId, inventory, candidate } = input;
+  if (!inventory.size || !Array.isArray(candidate.runtimeSkills)) return false;
+  const [row] = await db.select({
+    instructions: sql<Saved["connectionInstructions"] | null>`${heartbeatRuns.runnerProfileJson} #> '{nativeExecutionInput,runtimeContext,connectionInstructions}'`,
+  }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.agentId, agentId),
+    eq(heartbeatRuns.id, savedRunId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.nativeSessionId, sessionId),
+    sql`${heartbeatRuns.runnerProfileJson} #>> '{nativeExecutionInput,provider,kind}' = 'pi_rpc'`));
+  if (!row) return false;
+  const saved = row.instructions ?? null;
+  const standing = candidate.effectiveAdapterConfig.paperclipConnectionInstructions as ConnectionInstructionsSnapshot | null;
+  if ((saved?.digest ?? null) === (standing?.digest ?? null)) return false;
+  return connectionGuidanceProseOnlyChange(saved, standing,
+    [...inventory.values()].map(item => item.source));
 }

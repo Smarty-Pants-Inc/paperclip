@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, eq, gt, inArray } from "drizzle-orm";
 import { activityLog, heartbeatRuns, toolConnections, type Db } from "@paperclipai/db";
 import {
@@ -47,6 +48,127 @@ export function composeConnectionInstructions(sources: InstructionSource[]): Con
     .map(connectionInstructionBlock).filter(Boolean);
   if (!blocks.length) return null;
   return instructionSnapshot(`${CONNECTION_INSTRUCTIONS_HEADER}\n\n${blocks.join("\n\n---\n\n")}`);
+}
+
+// Fork: EL-85 (a prose-only edit of a connection's guidance keeps a Pi conversation; the primary fingerprint is unchanged).
+type ParsedConnectionInstructionBlock = {
+  provenance: { connectionId: string; connectionName: string; grantId: string } & Record<string, unknown>;
+  text: string;
+  rendered: string;
+};
+
+/** Parse the exact snapshot composition (optional assigned-resource prefix, header, provenance blocks). Anything else fails closed. */
+function parseConnectionInstructionSnapshot(
+  snapshot: ConnectionInstructionsSnapshot | null | undefined,
+): ParsedConnectionInstructionBlock[] | null {
+  if (!snapshot || typeof snapshot.text !== "string") return null;
+  if (instructionSnapshot(snapshot.text).digest !== snapshot.digest) return null;
+  const text = snapshot.text;
+  const header = `${CONNECTION_INSTRUCTIONS_HEADER}\n\n`;
+  let bodyStart: number;
+  if (text.startsWith("## Assigned connector resources\n\n")) {
+    const marker = `\n\n${header}`;
+    const index = text.indexOf(marker);
+    if (index < 0) return null;
+    bodyStart = index + marker.length;
+  } else if (text.startsWith(header)) {
+    bodyStart = header.length;
+  } else {
+    return null;
+  }
+  const body = text.slice(bodyStart);
+  const prefix = CONNECTION_INSTRUCTION_BLOCK_PREFIX;
+  if (!body.startsWith(prefix)) return null;
+  const boundary = `\n\n---\n\n${prefix}`;
+  const blocks: ParsedConnectionInstructionBlock[] = [];
+  let blockStart = 0;
+  while (blockStart < body.length) {
+    if (!body.startsWith(prefix, blockStart)) return null;
+    const lineStart = blockStart + prefix.length;
+    const lineEnd = body.indexOf("\n", lineStart);
+    if (lineEnd < 0 || body.slice(lineEnd, lineEnd + 2) !== "\n\n") return null;
+    const provenanceLine = body.slice(lineStart, lineEnd);
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(provenanceLine);
+    } catch {
+      return null;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    const provenance = parsed as Record<string, unknown>;
+    if (typeof provenance.connectionId !== "string" || !provenance.connectionId
+      || typeof provenance.connectionName !== "string"
+      || typeof provenance.grantId !== "string" || !provenance.grantId) return null;
+    const textStart = lineEnd + 2;
+    const next = body.indexOf(boundary, textStart);
+    const blockEnd = next < 0 ? body.length : next;
+    blocks.push({
+      provenance: provenance as ParsedConnectionInstructionBlock["provenance"],
+      text: body.slice(textStart, blockEnd),
+      rendered: body.slice(blockStart, blockEnd),
+    });
+    if (next < 0) break;
+    blockStart = next + boundary.length - prefix.length;
+  }
+  return blocks.length > 0 ? blocks : null;
+}
+
+export type ConnectionGuidanceSourceSummary = {
+  connectionId: string;
+  grantId: string;
+  template: unknown;
+};
+
+/**
+ * The standing guidance reduced to its verified source list: each block's connection id, grant id and template, no prose.
+ * `null` means no standing guidance; `undefined` means the snapshot does not parse as the exact composition (fail closed).
+ */
+export function connectionGuidanceSourceList(
+  snapshot: ConnectionInstructionsSnapshot | null | undefined,
+): ConnectionGuidanceSourceSummary[] | null | undefined {
+  if (snapshot == null) return null;
+  const blocks = parseConnectionInstructionSnapshot(snapshot);
+  if (!blocks) return undefined;
+  const sources: ConnectionGuidanceSourceSummary[] = [];
+  for (const block of blocks) {
+    const { connectionId, grantId, template } = block.provenance;
+    if (typeof connectionId !== "string" || !connectionId
+      || typeof grantId !== "string" || !grantId) return undefined;
+    sources.push({ connectionId, grantId, template: template ?? null });
+  }
+  return sources;
+}
+
+/**
+ * True only when two standing guidance snapshots differ in the prose of the same connection sources, under the same grant
+ * identity, with every provenance field unchanged. Returns false for an added or removed source, a changed or absent grant,
+ * a malformed or unverifiable block, or an unchanged snapshot. When `sources` is given, each current block must also be the
+ * exact block rendered from that source's current grant.
+ */
+export function connectionGuidanceProseOnlyChange(
+  saved: ConnectionInstructionsSnapshot | null | undefined,
+  current: ConnectionInstructionsSnapshot | null | undefined,
+  sources?: readonly InstructionSource[],
+): boolean {
+  if (!saved || !current) return false;
+  const before = parseConnectionInstructionSnapshot(saved);
+  const after = parseConnectionInstructionSnapshot(current);
+  if (!before || !after || before.length !== after.length) return false;
+  let changed = false;
+  for (let index = 0; index < before.length; index += 1) {
+    const oldBlock = before[index]!;
+    const newBlock = after[index]!;
+    if (oldBlock.provenance.connectionId !== newBlock.provenance.connectionId) return false;
+    if (oldBlock.provenance.grantId !== newBlock.provenance.grantId) return false;
+    if (!isDeepStrictEqual(oldBlock.provenance, newBlock.provenance)) return false;
+    if (oldBlock.text !== newBlock.text) changed = true;
+    if (sources) {
+      const source = sources.find(({ connection }) => connection.id === newBlock.provenance.connectionId);
+      if (!source || source.grantId !== newBlock.provenance.grantId) return false;
+      if (connectionInstructionBlock(source) !== newBlock.rendered) return false;
+    }
+  }
+  return changed;
 }
 
 /** Compare whole, freshly rendered blocks, not delimiters in administrator-written guidance. Connector resources are independent. */

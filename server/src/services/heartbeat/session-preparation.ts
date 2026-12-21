@@ -4,7 +4,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { agentConfigRevisions, heartbeatRuns, type Db, type agents, type agentTaskSessions, type issues, type projects } from "@paperclipai/db";
 import type { AiConnectionBinding, AiRuntimeConnectionBinding, ConnectionInstructionsSnapshot } from "@paperclipai/shared";
 import { addUnavailableConnectionNotice, connectionInstructionsWithUnavailableNotice, verifiedLegacyNoticeOmissions, type ConnectionInstructionOmission } from "../connection-instructions.js";
-import { connectionAvailabilityReplay, connectionInventory, inventoryDigests, previousConnectionSelection } from "./connection-availability.fork.js";
+import { connectionAvailabilityReplay, connectionGuidanceProseOnlyReplay, connectionInventory, inventoryDigests, previousConnectionSelection } from "./connection-availability.fork.js";
 import { getServerAdapter } from "../../adapters/index.js";
 import type { prepareManagedAiRuntime } from "../ai-connection-runtime.js";
 import { aiConnectionSessionCompatibilityInputs, managedAiSessionIdentityCompatible } from "../ai-connection-session.js";
@@ -28,7 +28,10 @@ import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
 import { WORKSPACE_SELECTION_RESET_REASON, DELETED_RUN_CONTENT_RESET_REASON } from "./session-continuity.js";
 
-/** Session categories whose change alone keeps a saved Pi conversation. */
+/**
+ * Session categories whose change alone keeps a saved Pi conversation: only the agent's instructions. Connection guidance
+ * stays in adapterConfig and is carried only when the saved checkpoint proves a prose-only edit under the same source and grant.
+ */
 const PI_SESSION_CARRIED_CATEGORIES = ["instructions"] as const;
 
 type RunState = ReturnType<typeof createHeartbeatRunState>;
@@ -246,6 +249,9 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const availability = inventory && storedFingerprintDiffers && taskSession?.lastRunId && isNativeSessionId(taskSessionId) && issueRef
     ? await connectionAvailabilityReplay(db, { ...binding, inventory, savedDigests: priorSources, legacySourceRunId, issueId: issueRef.id,
       sessionId: taskSessionId, savedRunId: taskSession.lastRunId, candidate: sessionConfigMetadataInput }) : null;
+  const connectionGuidanceProseOnly = inventory && storedFingerprintDiffers && taskSession?.lastRunId && isNativeSessionId(taskSessionId) && issueRef
+    ? await connectionGuidanceProseOnlyReplay(db, { ...binding, inventory, issueId: issueRef.id,
+      sessionId: taskSessionId, savedRunId: taskSession.lastRunId, candidate: sessionConfigMetadataInput }) : false;
   const importedManagedInstructions = Boolean(storedFingerprintDiffers && sessionConfigMetadataInput.managedInstructions?.contentHash);
   if (importedManagedInstructions) {
     compatibleInputs.push({ ...sessionConfigMetadataInput, retainManagedInstructionPaths: true });
@@ -356,6 +362,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
     // saved conversation at its next turn. The native layer resumes it cold: a warm
     // process holding the old text is never reattached (its config digest differs).
     compatibleChangedCategories: piSession ? PI_SESSION_CARRIED_CATEGORIES : undefined,
+    // Fork (pi_rpc): the standing connection guidance stays in adapterConfig, so a prose-only edit shows as an adapterConfig
+    // change. Only the saved checkpoint's verified same-source, same-grant prose edit allows it, and only when the second
+    // stored hash (guidance reduced to its source list) matches the candidate's.
+    connectionGuidanceProseOnly: piSession ? connectionGuidanceProseOnly : undefined,
     // Every compatible candidate (a skill replay, an earlier hashing, an imported managed bundle, any combination) is also
     // compared with the saved session's categories: one that differs in the allowed category alone keeps it.
     candidateConfigMetadata: compatibleConfigMetadata,
@@ -393,6 +403,10 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   const owedBefore = !resetTaskSession && piSession && taskSession ? readSessionNoticeOwed(taskSession.sessionParamsJson) : [];
   const instructionsReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("instructions")
     || owedBefore.includes("instructions"));
+  // The same for the standing connection guidance: only a same-source, same-grant prose edit of the saved checkpoint. It
+  // lives in the adapterConfig category, which preparation allows to be kept only under that verified prose-only change.
+  const connectionGuidanceReplayed = !resetTaskSession && ((sessionConfigFreshness.keptChangedCategories ?? []).includes("adapterConfig")
+    || owedBefore.includes("connectionInstructions"));
   // Only a candidate, as for skills: the native layer resumes only this exact saved session under it.
   const connectionNoticeReplayed = !resetTaskSession && !availability && keptByPriorConnectionComposition ? [...omissions] : [];
   /**
@@ -506,16 +520,17 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
   if (piSession) {
     const carried: SessionNoticeOwedCategory[] = [];
     if (instructionsReplayed) carried.push("instructions");
+    if (connectionGuidanceReplayed) carried.push("connectionInstructions");
     if (taskResumeSessionId && (owedBefore.includes("connectionInstructions") ||
       availability?.lost.some(id => !input.config.connectionInstructionOmissions?.some(omission => omission.id === id)))) {
       addUnavailableConnectionNotice(context);
-      carried.push("connectionInstructions");
+      if (!carried.includes("connectionInstructions")) carried.push("connectionInstructions");
     }
     if (carried.length > 0) sessionConfigMetadata.noticeCarried = carried;
     if (carried.length > 0 && isContextCompactionRun(context)) sessionConfigMetadata.noticeOwed = carried;
   }
   return { sessionConfigMetadata, configuredModel, sessionConfigFreshness, resetTaskSession, sessionResetReason, sessionResetReasons, taskSessionForRun,
-    skillVersionsReplayed, instructionsReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
+    skillVersionsReplayed, instructionsReplayed, connectionGuidanceReplayed, connectionNoticeReplayed, authorizeSavedContext, taskSessionCredentialCompatible, credentialIdentityResetRunId, taskResumeSessionId, getFreshSessionHandoff, previousSessionParams };
 }
 
 export interface HeartbeatAdapterSessionInput {

@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
+import { agents, agentTaskSessions, authUsers, companies, companyMemberships, companySecretBindings, createDb, heartbeatRuns, issues, principalPermissionGrants, toolApplications, toolConnectionInstalls, toolConnections, toolProfileBindings, toolProfiles, type Db } from "@paperclipai/db";
 import { toolPolicies } from "@paperclipai/db";
 import { registerAssignedMcpGateway } from "../services/native-runtime/assigned-mcp-tools.js";
 import { toolAccessService } from "../services/tool-access.js";
@@ -18,7 +18,8 @@ import { agentInstructionRevisionService } from "../services/agent-instruction-r
 import { connectionInstructionsWithUnavailableNotice, type ConnectionInstructionOmission } from "../services/connection-instructions.js";
 import { rebindNativeSessionCheckpoint, nativeToolContractFingerprintForTarget } from "../services/native-runtime/native-session-resume.js";
 import { matchesRemoteWarmExecution, piPackPredecessorMatches } from "../services/native-runtime/native-session-executor.js";
-import { readAgentInstructionsUpdateNotice, selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
+import * as heartbeatRuntimeSelection from "../services/heartbeat/runtime-selection.js";
+import { readAgentInstructionsUpdateNotice, resumeAuthorizationsFor, selectHeartbeatRuntime } from "../services/heartbeat/runtime-selection.js";
 import { resolveHeartbeatNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { issueService } from "../services/issues.js";
 import { materializeNativeAgentBlockerContinuation, materializeNativeEnvironmentBlockerRetry } from "../services/native-runtime/native-provider-capacity-retry.js";
@@ -39,6 +40,7 @@ import { createHeartbeatRunState, getAdapterSessionCodec } from "../services/hea
 import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
 import {
   attachPaperclipSessionMetadataToSessionParams,
+  buildEffectiveRunSessionConfigMetadata,
   sessionConfigMetadataOwingNotice,
 } from "../services/heartbeat/workspaces.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -563,13 +565,6 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       expect(withConfig.session.resetTaskSession).toBe(true);
       expect(withConfig.session.connectionNoticeReplayed).toEqual([]);
 
-      // The notice names a connection that is not the one the saved row's notice meant (the id does not match): not kept, edit or not.
-      const unverified = await legacyNoticeFixture();
-      await editInstructions(unverified.f);
-      const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
-      const withStranger = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
-      expect(withStranger.session.resetTaskSession).toBe(true);
-      expect(withStranger.session.connectionNoticeReplayed).toEqual([]);
     }
   }, 240_000);
 
@@ -646,6 +641,20 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     }
   }, 90_000);
 
+  it("an unverified notice is no authority, and the unverifiable saved guidance resets the session", async () => {
+    // The notice names a connection that is not the one the saved row's notice meant (the id does not match). No notice
+    // authorization is built; the saved block also carries a notice that is not a prose-only composition under a verifiable grant,
+    // so the saved session is refused and starts fresh, as it did before the category existed.
+    const unverified = await legacyNoticeFixture();
+    await editInstructions(unverified.f);
+    const stranger = [{ ...unverified.omissions[0]!, id: randomUUID() }];
+    const next = await prepareRun(unverified.f, { standing: standingBlock, omissions: stranger });
+    expect(next.session.resetTaskSession).toBe(true);
+    expect(next.session.connectionNoticeReplayed).toEqual([]);
+    expect(next.session.connectionGuidanceReplayed).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(false);
+  }, 120_000);
+
   // ---- the native checkpoint gate resumes under the rules together ----
 
   const ids = { company: "10000000-0000-4000-8000-000000000001", issue: "20000000-0000-4000-8000-000000000002",
@@ -687,9 +696,14 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
           activeTurnId: "old-turn", terminalTurns: [{ turnId: "old-turn", state: "completed" }], pendingRuntimeRequests: [], lineage: [{ threadId: "provider-thread-123" }] } } };
     return { source, current: now };
   }
-  type Authority = { toolRefreshOnResume?: boolean; allowPiConnectionNotice?: readonly ConnectionInstructionOmission[]; allowPiSkillVersionChange?: boolean; allowPiInstructionChange?: boolean };
+  type Authority = { toolRefreshOnResume?: boolean; allowPiConnectionNotice?: readonly ConnectionInstructionOmission[]; allowPiSkillVersionChange?: boolean; allowPiInstructionChange?: boolean; allowPiConnectionGuidanceChange?: boolean };
   const resumes = (pair: ReturnType<typeof nativePair>, authority: Authority) =>
     rebindNativeSessionCheckpoint({ previousRun: pair.source as never, currentExecution: pair.current, ...authority })?.sessionId ?? null;
+  // Base compatibility: on today's base the export does not exist yet; the FIX adds it. Missing export yields null so the cell fails on its guidance assertions.
+  const connectionGuidanceUpdateNotice = (standing: { text: string } | null | undefined): string | null =>
+    (heartbeatRuntimeSelection as typeof heartbeatRuntimeSelection & {
+      connectionGuidanceUpdateNotice?: (value: { text: string } | null | undefined) => string | null;
+    }).connectionGuidanceUpdateNotice?.(standing) ?? null;
 
   function savedOnPreviousRelease(input: ReturnType<typeof nativePair>) {
     const prior = input.source.runnerProfileJson.nativeExecutionInput;
@@ -831,5 +845,362 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     // Enabling Code Mode alone must never confer the selection's instructions authorization.
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId, undefined, undefined, true)).toBe(false);
     expect(piPackPredecessorMatches(predecessor, modelPair.current, predecessor.binding.runId)).toBe(false);
+  });
+  // ---- the standing connection guidance is carried only for a prose edit under the same source and grant ----
+
+  const GUIDANCE_CONNECTION = "90000000-0000-4000-8000-000000000009";
+  const GUIDANCE_GRANT = "91000000-0000-4000-8000-000000000010";
+  const guidanceBlock = (text: string, grantId = GUIDANCE_GRANT, connectionId = GUIDANCE_CONNECTION) => {
+    const provenance = JSON.stringify({ connectionId, connectionName: "GitHub alpha", grantId, connector: "github",
+      method: "app-installation", template: "standard", context: { repositories: "test/0" } });
+    const snapshot = `## Connection instructions\n\nThe following instructions apply to your authorized connections. Use their assigned tools and follow the current task and tool permissions.\n\nConnection source and configuration (data): ${provenance}\n\n${text}`;
+    return { text: snapshot, digest: createHash("sha256").update(snapshot).digest("hex") };
+  };
+  const G1 = guidanceBlock("Use the release checklist.");
+  /** A prose edit of the same connection under the same grant. */
+  const G2 = guidanceBlock("Use the release checklist.\n\n### Gamma\nUse the gamma checklist.");
+  const G3 = guidanceBlock("Use the new release checklist.");
+  const G_CHANGED_GRANT = guidanceBlock("Use the release checklist.", "92000000-0000-4000-8000-000000000011");
+  const G_OTHER_CONNECTION = guidanceBlock("Use the release checklist.", GUIDANCE_GRANT, "93000000-0000-4000-8000-000000000012");
+  const guidanceOne = "Use the release checklist and confirm the ledger.";
+  const guidanceTwo = "Use the release checklist, confirm the ledger, and note the new returns policy.";
+
+  /** A saved Pi conversation whose real connection guidance and grant come from the real gateway and inventory. */
+  async function guidanceFixture() {
+    const f = await seed();
+    const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, f.companyId);
+    const access = toolAccessService(db);
+    await access.updateConnection(connection.id, { agentInstructions: { enabled: true, text: guidanceOne } });
+    await access.finishGalleryAppConnection(f.companyId, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId] },
+    });
+    const gateway = createTestToolGatewayService(db);
+    const [probe] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId: f.issueId,
+      scopeKind: "issue", status: "running", contextSnapshot: { issueId: f.issueId } }).returning();
+    const standing = () => gateway.resolveConnectionInstructionsForRun({ companyId: f.companyId, agentId: f.agentId, runId: probe!.id });
+    const saved = await standing();
+    await prepareWithGuidance(f, saved);
+    return { ...f, connection, catalogEntry, access, gateway, standing, saved };
+  }
+  const editGuidance = (f: Awaited<ReturnType<typeof guidanceFixture>>, text: string) =>
+    f.access.updateConnection(f.connection.id, { agentInstructions: { enabled: true, text } });
+
+  /** Preparation plus the saved native context row the prose-only check reads at the next turn. */
+  async function prepareWithGuidance(f: Fixture, standing: { text: string; digest: string } | null, opts: Parameters<typeof prepareRun>[1] = {}) {
+    const ready = await prepareRun(f, { ...opts, standing });
+    await db.update(heartbeatRuns).set({ nativeIssueId: f.issueId, nativeSessionId: f.sessionId,
+      runnerProfileJson: { nativeExecutionInput: { provider: { kind: "pi_rpc", model: "fixture/model" },
+        runtimeContext: { connectionInstructions: standing, skills: [] } } } }).where(eq(heartbeatRuns.id, ready.run.id));
+    return ready;
+  }
+
+  it("a prose edit of the same connection and grant keeps it, alone or with an instructions edit or a skill version", async () => {
+    const edited = await guidanceFixture();
+    await editGuidance(edited, guidanceTwo);
+    const prose = await prepareWithGuidance(edited, await edited.standing());
+    expect(prose.session.resetTaskSession, String(prose.session.sessionResetReason)).toBe(false);
+    expect(prose.session.connectionGuidanceReplayed).toBe(true);
+    expect(prose.session.sessionConfigFreshness.keptChangedCategories).toEqual(["adapterConfig"]);
+
+    const withInstructions = await guidanceFixture();
+    await editInstructions(withInstructions);
+    await editGuidance(withInstructions, guidanceTwo);
+    const both = await prepareWithGuidance(withInstructions, await withInstructions.standing());
+    expect(both.session.resetTaskSession, String(both.session.sessionResetReason)).toBe(false);
+    expect([...both.session.sessionConfigFreshness.keptChangedCategories].sort()).toEqual(["adapterConfig", "instructions"]);
+    expect(both.session.connectionGuidanceReplayed).toBe(true);
+    expect(both.session.instructionsReplayed).toBe(true);
+
+    const withSkill = await guidanceFixture();
+    await bumpSkill(withSkill);
+    await editGuidance(withSkill, guidanceTwo);
+    const skillAndGuidance = await prepareWithGuidance(withSkill, await withSkill.standing());
+    expect(skillAndGuidance.session.resetTaskSession, String(skillAndGuidance.session.sessionResetReason)).toBe(false);
+    expect(skillAndGuidance.session.connectionGuidanceReplayed).toBe(true);
+    expect(skillAndGuidance.session.skillVersionsReplayed).toHaveLength(1);
+
+    // Controls: an adapter setting or an added skill still resets beside the prose edit.
+    const config = await guidanceFixture();
+    const [agent] = await db.select().from(agents).where(eq(agents.id, config.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agent!.adapterConfig, env: { GUIDANCE_PROBE: { type: "plain", value: "1" } } } }).where(eq(agents.id, config.agentId));
+    await editGuidance(config, guidanceTwo);
+    const withConfig = await prepareWithGuidance(config, await config.standing());
+    expect(withConfig.session.resetTaskSession).toBe(true);
+    expect(withConfig.session.connectionGuidanceReplayed).toBe(false);
+
+    const added = await guidanceFixture();
+    const [agentB] = await db.select().from(agents).where(eq(agents.id, added.agentId));
+    await db.update(agents).set({ adapterConfig: { ...agentB!.adapterConfig,
+      paperclipSkillSync: { desiredSkills: [added.skill.key, added.other.key, added.extra.key] } } }).where(eq(agents.id, added.agentId));
+    await editGuidance(added, guidanceTwo);
+    const withSkillAdded = await prepareWithGuidance(added, await added.standing());
+    expect(withSkillAdded.session.resetTaskSession).toBe(true);
+    expect(withSkillAdded.session.connectionGuidanceReplayed).toBe(false);
+  }, 240_000);
+
+  it("a new default grant on the same guided connection resets rather than resuming the old thread", async () => {
+    const f = await guidanceFixture();
+    await f.access.addConnectionInstallation(f.connection.id, { isDefault: true });
+    const next = await prepareWithGuidance(f, await f.standing());
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(true);
+    expect(next.session.taskResumeSessionId).toBeNull();
+    expect(next.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("a newly available guided connection or a changed source resets: only a same-source prose edit is carried", async () => {
+    const f = await guidanceFixture();
+    await db.update(toolApplications).set({ name: "First ledger" }).where(eq(toolApplications.id, f.connection.applicationId));
+    const second = await createRemoteMcpToolFixture(db, f.companyId);
+    await f.access.updateConnection(second.connection.id, { agentInstructions: { enabled: true, text: "Check the second ledger." } });
+    await f.access.finishGalleryAppConnection(f.companyId, second.connection.id, {
+      enabledCatalogEntryIds: [second.catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId] },
+    });
+    const withAdded = await prepareWithGuidance(f, await f.standing());
+    expect(withAdded.session.resetTaskSession, String(withAdded.session.sessionResetReason)).toBe(true);
+    expect(withAdded.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("a removed connection resets the conversation as it did before connection guidance was carried", async () => {
+    const f = await guidanceFixture();
+    await db.update(toolConnections).set({ status: "archived" }).where(eq(toolConnections.id, f.connection.id));
+    const next = await prepareRun(f, { standing: null });
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(true);
+    expect(next.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("the native gate accepts a prose guidance difference only with the selection's authorization, alone or with the other rules", async () => {
+    const pair = (savedSkill: string, currentSkill: string, savedInstr: string, currentInstr: string) =>
+      nativePair({ connection: G1, skill: savedSkill, instructions: savedInstr }, { connection: G2, skill: currentSkill, instructions: currentInstr });
+    const guidance = (value: Authority & { allowPiConnectionGuidanceChange?: boolean }) => value as Authority;
+    const alone = pair("v1", "v1", "one", "one");
+    expect(resumes(alone, guidance({ allowPiConnectionGuidanceChange: true }))).toBe("provider-thread-123");
+    expect(resumes(alone, {})).toBeNull();
+    const withInstructions = pair("v1", "v1", "one", "two");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true, allowPiInstructionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withInstructions, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    expect(resumes(withInstructions, { allowPiInstructionChange: true })).toBeNull();
+    const withSkill = pair("v1", "v2", "one", "one");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true, allowPiSkillVersionChange: true }))).toBe("provider-thread-123");
+    expect(resumes(withSkill, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // A changed or unverified grant, or another connection source, never passes with the guidance authority.
+    const changedGrant = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G_CHANGED_GRANT, skill: "v1", instructions: "one" });
+    expect(resumes(changedGrant, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    const otherConnection = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G_OTHER_CONNECTION, skill: "v1", instructions: "one" });
+    expect(resumes(otherConnection, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // Another part of the runtime context differing (the tool set) is still refused, authority or not.
+    const toolSet = pair("v1", "v1", "one", "one");
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, guidance({ allowPiConnectionGuidanceChange: true }))).toBeNull();
+    // The warm recovery's predecessor match takes the same authorization.
+    const previous = (alone.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown) => boolean;
+    expect(warm(previous, alone.current, { codeModeEnabled: false, allowPiConnectionGuidanceChange: true })).toBe(true);
+    expect(warm(previous, alone.current, { codeModeEnabled: false })).toBe(false);
+    expect(warm(previous, changedGrant.current, { codeModeEnabled: false, allowPiConnectionGuidanceChange: true })).toBe(false);
+  });
+
+  it("the kept turn is told the current guidance, that instructions it no longer names are withdrawn, and that this removes no access", async () => {
+    const notice = connectionGuidanceUpdateNotice(G2)!;
+    expect(notice).toContain("Connection instructions changed");
+    expect(notice).toContain("Use the gamma checklist.");
+    expect(notice).toMatch(/instructions[^.]*withdrawn/i);
+    expect(notice).toMatch(/stop following/i);
+    expect(notice).toMatch(/replaced/);
+    expect(notice).toMatch(/dedicated account/);
+    expect(notice).not.toMatch(/connection or account[^.]*withdrawn/i);
+    expect(notice).not.toMatch(/do not use it/i);
+    expect(notice).toMatch(/does not (itself )?(remove|change) (your )?(access|tools)/i);
+    expect(connectionGuidanceUpdateNotice(null)).toBeNull();
+  });
+
+  // Evidence for the cases the change must not widen: access that was revoked or narrowed, an account that replaced another, a principal
+  // that must not see another's guidance, and a guidance block that disappears. A guidance difference bypasses continuity only: it never
+  // grants a tool, and the notice is built from this run's own standing block alone.
+  const SECRET = "Use the PRIVATE-LEDGER connection for quarterly numbers.";
+  const FULL = guidanceBlock(`${G1.text}\n\n### Ledger\n${SECRET}`);
+
+  it("a guidance difference never grants a tool: the gate refuses a changed tool set, a skill, a connection text or a prompt with the guidance authority", async () => {
+    const authority = { allowPiConnectionGuidanceChange: true } as Authority;
+    const toolSet = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" });
+    expect(resumes(toolSet, authority)).toBe("provider-thread-123"); // the prose edit alone is carried
+    (toolSet.current.runtimeContext.mcp as { digest: string }).digest = "d".repeat(64);
+    toolSet.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(toolSet.current.runtimeContext);
+    expect(resumes(toolSet, authority)).toBeNull();
+    const skills = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v2", instructions: "one" });
+    expect(resumes(skills, authority)).toBeNull();
+    const instructions = nativePair({ connection: FULL, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "two" });
+    expect(resumes(instructions, authority)).toBeNull();
+  });
+
+  it("the last guidance block disappearing is not carried: no notice is built, so no authorization, and the session starts fresh", async () => {
+    expect(connectionGuidanceUpdateNotice(null)).toBeNull();
+    expect(connectionGuidanceUpdateNotice({ text: "   " })).toBeNull();
+    const pair = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" });
+    delete (pair.current.runtimeContext as { connectionInstructions?: unknown }).connectionInstructions;
+    pair.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(pair.current.runtimeContext);
+    expect(resumes(pair, {})).toBeNull();
+    expect(resumes(pair, { allowPiConnectionGuidanceChange: true })).toBeNull();
+  });
+
+  it("a session saved by the serving build (no second stored hash) behaves as on that build: a prose edit resets", async () => {
+    const f = await guidanceFixture();
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    expect(typeof params.__paperclipConfigConnectionGuidanceFingerprint).toBe("string");
+    const withoutSecondHash = { ...params };
+    delete withoutSecondHash.__paperclipConfigConnectionGuidanceFingerprint;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: withoutSecondHash }).where(eq(agentTaskSessions.id, row!.id));
+    await editGuidance(f, guidanceTwo);
+    const next = await prepareWithGuidance(f, await f.standing());
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(true);
+    expect(next.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("the primary fingerprint and all ten category hashes are byte-identical to the serving build's, with and without guidance", async () => {
+    const withGuidance = { adapterType: "paperclip_runner",
+      effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol", paperclipConnectionInstructions: { text: "## Connection instructions\n\nUse the release checklist.", digest: "d1" } } as Record<string, unknown>,
+      agentRuntimeConfig: {}, issueOverrides: null, workspaceConfig: {}, environment: null, environmentEnv: null, projectEnv: null, routineEnv: null, runtimeSkills: [] };
+    const withoutGuidance = { ...withGuidance, effectiveAdapterConfig: { provider: "pi_rpc", model: "paperclip/gpt-6.1-sol" } };
+    const ten = ["adapter", "adapterConfig", "agentRuntimeConfig", "instructions", "issueOverrides", "workspaceConfig", "environment", "envBindings", "secrets", "runtimeSkills"];
+    const base = {
+      with: {
+        fingerprint: "v1:sha256:abf59c68b3ceb4a99fee4e310a65e866c65e35a86f54d522c91591c7f056bdc5",
+        categoryFingerprints: {
+          adapter: "v1:sha256:a5ca0172443735d2c9d87d7070d5f3b7c7a45817bd562e3b51a5339e41ccf619",
+          adapterConfig: "v1:sha256:39380c642f10afdf92c9d48d9a8463526c44696b133f952da3b54dced0be1edc",
+          agentRuntimeConfig: "v1:sha256:e4e550a99254e1ea36f706c8778960d5bf3ac8f1b7215cac090d9c1deabf8bc0",
+          instructions: "v1:sha256:8ab53c8385958d7cc11bcd9833f77cb82f02f6b4061954c5ac2cf9d27630d4f6",
+          issueOverrides: "v1:sha256:54a9d829899ea51ff0fa3b2b7ce8fa0e3f5b46b26862931646c05cc2bb623b48",
+          workspaceConfig: "v1:sha256:c339e1a0750c97b5dc38d4ab291c23223ff7a753d8f09b1bf09f94ab76c25048",
+          environment: "v1:sha256:79c933d19efb74ab7acd936a2ea4b4c8319948dce149ed5ad3c01198b110a1f1",
+          envBindings: "v1:sha256:b070c54c194f7b9edc53976cfbb766dd30f0df9e1c52f360b160adfacb9909d6",
+          secrets: "v1:sha256:3fb261f554e98b180948b2ce7b5cdfd23b1b5db949cd475db9101a8974230868",
+          runtimeSkills: "v1:sha256:a828707815aa80957dd1ab04d2a1f4c0526e8c72dcc23c8dd61085d746539fdc",
+        },
+      },
+      without: {
+        fingerprint: "v1:sha256:5c00e1e33755a58bb2b98e7d53d8011ead232ef327093051f53c3126497b6a23",
+        categoryFingerprints: {
+          adapter: "v1:sha256:a5ca0172443735d2c9d87d7070d5f3b7c7a45817bd562e3b51a5339e41ccf619",
+          adapterConfig: "v1:sha256:77cafda95204e31be85495ac2b648536b9402be8e2e7c461680948294a412b42",
+          agentRuntimeConfig: "v1:sha256:e4e550a99254e1ea36f706c8778960d5bf3ac8f1b7215cac090d9c1deabf8bc0",
+          instructions: "v1:sha256:8ab53c8385958d7cc11bcd9833f77cb82f02f6b4061954c5ac2cf9d27630d4f6",
+          issueOverrides: "v1:sha256:54a9d829899ea51ff0fa3b2b7ce8fa0e3f5b46b26862931646c05cc2bb623b48",
+          workspaceConfig: "v1:sha256:c339e1a0750c97b5dc38d4ab291c23223ff7a753d8f09b1bf09f94ab76c25048",
+          environment: "v1:sha256:79c933d19efb74ab7acd936a2ea4b4c8319948dce149ed5ad3c01198b110a1f1",
+          envBindings: "v1:sha256:b070c54c194f7b9edc53976cfbb766dd30f0df9e1c52f360b160adfacb9909d6",
+          secrets: "v1:sha256:3fb261f554e98b180948b2ce7b5cdfd23b1b5db949cd475db9101a8974230868",
+          runtimeSkills: "v1:sha256:a828707815aa80957dd1ab04d2a1f4c0526e8c72dcc23c8dd61085d746539fdc",
+        },
+      },
+    };
+    for (const [name, input] of [["with", withGuidance], ["without", withoutGuidance]] as const) {
+      const metadata = await buildEffectiveRunSessionConfigMetadata(input);
+      expect(metadata.categories).toEqual(ten);
+      expect(metadata.fingerprint).toBe(base[name].fingerprint);
+      expect(metadata.categoryFingerprints).toEqual(base[name].categoryFingerprints);
+      const stored = attachPaperclipSessionMetadataToSessionParams({ sessionId: "pi-session" }, null, metadata)!;
+      expect(stored.__paperclipConfigFingerprint).toBe(base[name].fingerprint);
+      expect(stored.__paperclipConfigCategoryFingerprints).toEqual(base[name].categoryFingerprints);
+    }
+  });
+
+  it("principal isolation: a prose guidance edit on one agent's session is not carried to another's", async () => {
+    const changed = await guidanceFixture();
+    const untouched = await guidanceFixture();
+    await editGuidance(changed, guidanceTwo);
+    const a = await prepareWithGuidance(changed, await changed.standing());
+    const b = await prepareWithGuidance(untouched, await untouched.standing());
+    expect(a.session.connectionGuidanceReplayed).toBe(true);
+    expect(b.session.connectionGuidanceReplayed).toBe(false);
+    expect(b.session.sessionConfigFreshness.keptChangedCategories).toEqual([]);
+  }, 120_000);
+
+  it("a Compact now turn leaves a prose guidance change owed: the next task turn is still told, and the one after is not", async () => {
+    const f = await guidanceFixture();
+    await editGuidance(f, guidanceTwo);
+    const standing = await f.standing();
+    const compaction = await prepareWithGuidance(f, standing, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.connectionGuidanceReplayed).toBe(true);
+    expect(compaction.session.sessionConfigMetadata.noticeCarried).toEqual(["connectionInstructions"]);
+    expect(compaction.session.sessionConfigMetadata.noticeOwed).toEqual(["connectionInstructions"]);
+    const next = await prepareWithGuidance(f, standing);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.connectionGuidanceReplayed).toBe(true);
+    expect(next.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
+    const after = await prepareWithGuidance(f, standing);
+    expect(after.session.resetTaskSession).toBe(false);
+    expect(after.session.connectionGuidanceReplayed).toBe(false);
+  }, 90_000);
+
+  it("prose G1 to G2, Compact now, and back to G1 before the next turn: the conversation is still told", async () => {
+    const f = await guidanceFixture();
+    await editGuidance(f, guidanceTwo);
+    const compaction = await prepareWithGuidance(f, await f.standing(), { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    await editGuidance(f, guidanceOne);
+    const back = await prepareWithGuidance(f, await f.standing());
+    expect(back.session.resetTaskSession, String(back.session.sessionResetReason)).toBe(false);
+    expect(back.session.connectionGuidanceReplayed).toBe(true);
+  }, 90_000);
+
+  it("a complete row saved by the serving build (no second hash) carries an instructions edit through Compact now, and the next turn is told", async () => {
+    const f = await seed();
+    await prepareRun(f);
+    await prepareRun(f);
+    const [row] = await db.select().from(agentTaskSessions).where(eq(agentTaskSessions.agentId, f.agentId));
+    const params = row!.sessionParamsJson as Record<string, unknown>;
+    const servingShape = { ...params };
+    delete servingShape.__paperclipConfigConnectionGuidanceFingerprint;
+    await db.update(agentTaskSessions).set({ sessionParamsJson: servingShape }).where(eq(agentTaskSessions.id, row!.id));
+    await editInstructions(f);
+    const compaction = await prepareRun(f, { context: { contextCompactionRequestId: randomUUID() } });
+    expect(compaction.session.resetTaskSession, String(compaction.session.sessionResetReason)).toBe(false);
+    expect(compaction.session.instructionsReplayed).toBe(true);
+    const next = await prepareRun(f);
+    expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+    expect(next.session.instructionsReplayed).toBe(true);
+  }, 90_000);
+
+  it("a run that failed before its turn between the saved prose edit run and this one: the guidance debt it kept lets this run resume the saved thread and tell it; without the debt the gate refuses", async () => {
+    const thread = "provider-thread-123";
+    const guidanceEdit = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    for (const [save, kept] of [["failed", true], ["failed-before-the-debt-was-kept", false]] as const) {
+      const f = await guidanceFixture();
+      await editGuidance(f, guidanceTwo);
+      const standing = await f.standing();
+      const failed = await prepareWithGuidance(f, standing, { save });
+      expect(failed.session.resetTaskSession, String(failed.session.sessionResetReason)).toBe(false);
+      expect(failed.session.connectionGuidanceReplayed).toBe(true);
+      const next = await prepareWithGuidance(f, standing);
+      expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
+      expect(next.session.connectionGuidanceReplayed).toBe(kept);
+      const authority = { allowPiConnectionGuidanceChange: next.session.connectionGuidanceReplayed } as Authority;
+      expect(resumes(guidanceEdit, authority)).toBe(kept ? thread : null);
+    }
+  }, 120_000);
+
+  it("a release prompt change together with a prose guidance edit is refused where it was refused before, in the gate and the warm recovery", async () => {
+    const authority = { allowPiConnectionGuidanceChange: true } as Authority;
+    const withNewPrompt = (pair: ReturnType<typeof nativePair>) => {
+      const text = `${pair.current.runtimeContext.prompt.text}\nAn instruction this release added.`;
+      pair.current.runtimeContext.prompt = { revision: "paperclip-execution.v9", text, digest: createHash("sha256").update(text).digest("hex") };
+      pair.current.runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(pair.current.runtimeContext);
+      return pair;
+    };
+    const warm = matchesRemoteWarmExecution as unknown as (a: unknown, b: unknown, c?: unknown) => boolean;
+    const savedOf = (pair: ReturnType<typeof nativePair>) =>
+      (pair.source.runnerProfileJson as { nativeExecutionInput: Parameters<typeof matchesRemoteWarmExecution>[0] }).nativeExecutionInput;
+    const promptOnly = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G1, skill: "v1", instructions: "one" }));
+    expect(resumes(promptOnly, {})).toBe("provider-thread-123");
+    const guidanceOnly = nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" });
+    expect(resumes(guidanceOnly, authority)).toBe("provider-thread-123");
+    const both = withNewPrompt(nativePair({ connection: G1, skill: "v1", instructions: "one" }, { connection: G2, skill: "v1", instructions: "one" }));
+    expect(resumes(both, authority)).toBeNull();
+    expect(resumes(both, {})).toBeNull();
+    expect(warm(savedOf(both), both.current, { codeModeEnabled: false, allowPiConnectionGuidanceChange: true })).toBe(false);
+    expect(warm(savedOf(promptOnly), promptOnly.current, { codeModeEnabled: false })).toBe(true);
   });
 });
