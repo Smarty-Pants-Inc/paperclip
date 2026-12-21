@@ -5487,6 +5487,65 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             return { kind: "skipped" as const };
           }
 
+          // Skipped peer comments carried by an Unblock are validated and
+          // consumed only here, under the issue lock, once a run is durably
+          // admitted. A daily-cap refusal or any other skipped outcome leaves
+          // their receipts unconsumed for the next Unblock. A comment already
+          // delivered by a succeeded run for this revision is dropped.
+          const incomingWakeCommentIds = queuedCommentIdsFromRunContext(enrichedContextSnapshot);
+          const carriedPeerReceiptIds: string[] = [];
+          if (incomingWakeCommentIds.length > 0) {
+            const rows = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+              .from(agentWakeupRequests)
+              .where(and(
+                eq(agentWakeupRequests.companyId, agent.companyId),
+                eq(agentWakeupRequests.agentId, agentId),
+                eq(agentWakeupRequests.status, "skipped"),
+                inArray(agentWakeupRequests.reason, ["issue_blocked", "issue_dependencies_blocked"]),
+                sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+                sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
+                sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+              ))
+              .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
+            const incomingSet = new Set(incomingWakeCommentIds);
+            const carriedCommentIds: string[] = [];
+            for (const row of rows) {
+              const commentId = parseObject(row.payload).commentId;
+              if (typeof commentId !== "string" || !incomingSet.has(commentId)) continue;
+              carriedPeerReceiptIds.push(row.id);
+              if (!carriedCommentIds.includes(commentId)) carriedCommentIds.push(commentId);
+            }
+            if (carriedCommentIds.length > 0) {
+              const delivered = await deliveredQueuedCommentIds(tx as unknown as Db, {
+                companyId: agent.companyId, issueId: issue.id, agentId, commentIds: carriedCommentIds,
+              });
+              if (delivered.size > 0) {
+                const remaining = incomingWakeCommentIds.filter(id => !delivered.has(id));
+                const filteredContext = withQueuedCommentIdsInRunContext(enrichedContextSnapshot, remaining);
+                for (const key of Object.keys(enrichedContextSnapshot)) {
+                  if (!(key in filteredContext)) delete enrichedContextSnapshot[key];
+                }
+                Object.assign(enrichedContextSnapshot, filteredContext);
+                payload = withQueuedCommentIdsInWakePayload(
+                  { ...(payload ?? {}), [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
+                  remaining,
+                  { preserveSource: true },
+                );
+              }
+            }
+          }
+          const consumeCarriedPeerReceipts = async () => {
+            if (carriedPeerReceiptIds.length === 0) return;
+            await tx.update(agentWakeupRequests).set({
+              payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || '{"carriedOnUnblock": true}'::jsonb`,
+            }).where(and(
+              eq(agentWakeupRequests.companyId, agent.companyId),
+              inArray(agentWakeupRequests.id, carriedPeerReceiptIds),
+              eq(agentWakeupRequests.status, "skipped"),
+              sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
+            ));
+          };
+
           // Completion can settle the conversation while admission is outside
           // the issue lock. Recheck the current state before persisting a wake.
           if (
@@ -6904,6 +6963,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             });
 
             if (admission.kind === "coalesced") {
+              await consumeCarriedPeerReceipts();
               return {
                 kind: "coalesced" as const,
                 run: admission.run as typeof heartbeatRuns.$inferSelect,
@@ -7291,6 +7351,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
             },
           });
           if (!newRun) return { kind: "deferred" as const };
+          await consumeCarriedPeerReceipts();
           // The new run is now the latest attempt under this issue lock. Leave
           // one visible record for the person, not a wake or a task-wide hold.
           if (heldRunId && liveRestartIds.length) {

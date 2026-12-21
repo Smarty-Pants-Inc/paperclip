@@ -549,6 +549,7 @@ import {
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
+import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -19044,7 +19045,24 @@ export function issueRoutes(
           if (wakeIssueId === issue.id && issue.externalConversationState && issue.identifier) {
             wakeup.contextSnapshot = { ...wakeup.contextSnapshot, taskKey: issue.identifier };
           }
-          wakeups.set(`${agentId}:${wakeIssueId}`, { agentId, wakeup });
+          const wakeKey = `${agentId}:${wakeIssueId}`;
+          const earlier = wakeups.get(wakeKey);
+          if (earlier) {
+            const incomingContext = wakeup.contextSnapshot ?? {};
+            const incomingOwnId =
+              (typeof incomingContext.wakeCommentId === "string" && incomingContext.wakeCommentId) ||
+              (typeof incomingContext.commentId === "string" && incomingContext.commentId) ||
+              null;
+            const mergedCommentIds = [...new Set([
+              ...queuedCommentIdsFromRunContext(earlier.wakeup.contextSnapshot),
+              ...queuedCommentIdsFromRunContext(incomingContext),
+              ...(incomingOwnId ? [incomingOwnId] : []),
+            ])];
+            if (mergedCommentIds.length > 0) {
+              wakeup.contextSnapshot = { ...incomingContext, wakeCommentIds: mergedCommentIds };
+            }
+          }
+          wakeups.set(wakeKey, { agentId, wakeup });
         };
         const addDependencyResolvedWakeup = async (input: {
           agentId: string;
@@ -19163,8 +19181,8 @@ export function issueRoutes(
         ) {
           // An explicit Unblock is the only place skipped peer comments from
           // this Block rejoin the task's wake inputs. Person comments keep
-          // their own handling, and marking the skipped receipts keeps a later
-          // Block from carrying the same comment again.
+          // their own handling. These skipped receipts stay unconsumed here and
+          // are marked only when a run is durably admitted under the issue lock.
           const carriedBlockedCommentIds =
             statusChangedFromBlockedToTodo && !reopened && req.body.status !== undefined
               ? await (async () => {
@@ -19184,20 +19202,12 @@ export function issueRoutes(
                     .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
                   const commentIds: string[] = [];
                   const seen = new Set<string>();
-                  const claimedRowIds: string[] = [];
                   for (const row of rows) {
                     const commentId = (row.payload as Record<string, unknown> | null)?.commentId;
                     if (typeof commentId !== "string" || !commentId) continue;
-                    claimedRowIds.push(row.id);
                     if (seen.has(commentId)) continue;
                     seen.add(commentId);
                     commentIds.push(commentId);
-                  }
-                  if (claimedRowIds.length > 0) {
-                    await db
-                      .update(agentWakeupRequests)
-                      .set({ payload: sql`coalesce(${agentWakeupRequests.payload}, '{}'::jsonb) || '{"carriedOnUnblock": true}'::jsonb` })
-                      .where(inArray(agentWakeupRequests.id, claimedRowIds));
                   }
                   return commentIds;
                 })()
