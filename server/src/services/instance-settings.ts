@@ -256,7 +256,7 @@ export type InstanceSettingsReadDb = Pick<Db, "select" | "insert" | "update" | "
  * cycle like the other general settings do.
  */
 export async function isOperatorManagedInstance(db: InstanceSettingsReadDb): Promise<boolean> {
-  return (await instanceSettingsService(db).getGeneral()).operatorManaged;
+  return (await instanceSettingsService(db).getGeneral()).operatorManaged ?? false;
 }
 
 export function normalizeExperimentalSettings(raw: unknown): InstanceExperimentalSettings {
