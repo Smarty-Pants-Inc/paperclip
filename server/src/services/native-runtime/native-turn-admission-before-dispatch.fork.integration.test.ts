@@ -58,7 +58,8 @@ async function setupObjectLog() {
 }
 
 function localRunner(db: Db, root: string, proxy: (directory: string, issueId: string) => Promise<string>,
-  transports: ReturnType<typeof createRunnerdCodexTransport>[]): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
+  transports: ReturnType<typeof createRunnerdCodexTransport>[],
+  providerArgs: string[] = []): NonNullable<HeartbeatServiceOptions["nativeSessionBackendFactory"]> {
   return execution => {
     const { companyId, runId } = execution.binding;
     const ready = (async () => {
@@ -79,7 +80,8 @@ function localRunner(db: Db, root: string, proxy: (directory: string, issueId: s
       const launch = () => {
         const bundle = createRunnerdCodexTransport({
           runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxyPath,
-          codexArgs: ["--state-file", join(directory, "provider.json"), "--durable-turn-ids", "--terminal-result-file", resultFile],
+          codexArgs: ["--state-file", join(directory, "provider.json"), "--durable-turn-ids", "--terminal-result-file", resultFile,
+            ...providerArgs],
           stateDirectory: directory, environment, sourceCodexHome: home,
           ...("runtimeContext" in execution ? { runtimeContext: execution.runtimeContext, runnerRuntimeContext: execution.runtimeContext } : {}),
           lifecyclePolicy: execution.session.lifecyclePolicy,
@@ -107,6 +109,8 @@ describeEmbeddedPostgres("native turn admission before provider dispatch", () =>
   type RunCaseOptions = {
     deferredComment?: string;
     beforeNativeRuntimeSelection?: HeartbeatServiceOptions["beforeNativeRuntimeSelection"];
+    providerArgs?: string[];
+    rejectTurnStart?: boolean;
   };
 
   async function runCase(options: RunCaseOptions = {}) {
@@ -127,6 +131,7 @@ const { createInterface } = require('node:readline');
 const postgres = require(${JSON.stringify(postgresModule)});
 const sql = postgres(${JSON.stringify(temporary.connectionString)}, { max: 1, connect_timeout: 5, idle_timeout: 5 });
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, process.argv.slice(2), { stdio: ['pipe', 'pipe', 'inherit'] });
+const rejectTurnStart = ${options.rejectTurnStart === true};
 const report = entry => appendFileSync(${JSON.stringify(reports)}, JSON.stringify(entry) + '\\n');
 const queryAdmission = async () => {
   try {
@@ -153,6 +158,10 @@ createInterface({ input: process.stdin }).on('line', line => {
     let frame = null;
     try { frame = JSON.parse(line); } catch {}
     if (frame && frame.method === 'turn/start') await queryAdmission();
+    if (rejectTurnStart && frame && frame.method === 'turn/start' && frame.id !== undefined) {
+      process.stdout.write(JSON.stringify({ id: frame.id, error: { code: -32000, message: 'dispatch refused' } }) + '\\n');
+      return;
+    }
     child.stdin.write(line + '\\n');
   }).catch(error => { report({ moment: 'proxy-error', error: String(error) }); child.stdin.write(line + '\\n'); });
 });
@@ -166,7 +175,7 @@ child.on('exit', code => { void sql.end({ timeout: 1 }).finally(() => process.ex
     };
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
     const heartbeat = heartbeatService(db, {
-      nativeSessionBackendFactory: localRunner(db, runtimeRoot, modelProxy, transports),
+      nativeSessionBackendFactory: localRunner(db, runtimeRoot, modelProxy, transports, options.providerArgs),
       beforeNativeRuntimeSelection: async runId => {
         if (options.deferredComment) {
           deferredCommentId = randomUUID();
@@ -205,7 +214,7 @@ child.on('exit', code => { void sql.end({ timeout: 1 }).finally(() => process.ex
       .orderBy(asc(heartbeatRunEvents.seq));
     const reportEntries = (await readFile(reports, "utf8")).trim().split("\n").filter(Boolean).map(line => JSON.parse(line) as AdmissionReport);
     return { db, heartbeat, companyId, agentId, issueId, wakeId: wake!.id, transports, run: run!, events, reportEntries,
-      deferredCommentId, deferredWakeId };
+      deferredCommentId, deferredWakeId, connectionString: temporary.connectionString };
   }
 
   async function cleanup(result: Awaited<ReturnType<typeof runCase>>) {
@@ -277,9 +286,39 @@ child.on('exit', code => { void sql.end({ timeout: 1 }).finally(() => process.ex
       expect(started).toBeDefined();
       expect(completed).toBeDefined();
       expect(admissionAtPrompt.seq).toBeLessThan(Number(started!.seq));
+      // Once the provider accepted the turn, the pre-dispatch admission stays in the
+      // run's history after the run ends and when a fresh reader reloads it.
+      const persistedAdmission = result.events.find(row => row.eventType === "turn.dispatch.admitted");
+      expect(persistedAdmission, "persisted pre-dispatch admission").toBeDefined();
+      expect(persistedAdmission!.sourceEventId).toBeNull();
+      const admissionId = (persistedAdmission!.payload as {
+        paperclipTurnDispatchAdmission?: { admissionId?: string };
+      } | null)?.paperclipTurnDispatchAdmission?.admissionId;
+      expect(typeof admissionId).toBe("string");
+      const reloaded = await heartbeatService(createDb(result.connectionString)).listEvents(result.wakeId, 0, 1000);
+      const reloadedAdmission = reloaded.find(row => row.eventType === "turn.dispatch.admitted");
+      expect(reloadedAdmission, "reloaded pre-dispatch admission").toBeDefined();
+      expect((reloadedAdmission!.payload as {
+        paperclipTurnDispatchAdmission?: { admissionId?: string };
+      } | null)?.paperclipTurnDispatchAdmission?.admissionId).toBe(admissionId);
+      expect(reloaded.some(row => row.eventType === "turn.accepted" && row.sourceEventId !== null)).toBe(true);
       // Both timestamps are written by the database; no model clock is compared.
       expect(new Date(accepted[0]!.createdAt).getTime())
         .toBeLessThanOrEqual(new Date(completed!.createdAt).getTime());
+    } finally {
+      await cleanup(result);
+    }
+  }, 120_000);
+
+  realProcessIt("abandons a pre-dispatch admission whose dispatch never got accepted and leaves no published row", async () => {
+    const result = await runCase({ rejectTurnStart: true });
+    try {
+      expect(result.run.status, result.run.error ?? "run status").toBe("failed");
+      expect(result.events.filter(row => row.eventType === "turn.dispatch.admitted")).toEqual([]);
+      expect(result.events.filter(row => row.eventType === "turn.accepted" && row.sourceEventId !== null)).toEqual([]);
+      const reloaded = await heartbeatService(createDb(result.connectionString)).listEvents(result.wakeId, 0, 1000);
+      expect(reloaded.filter(row => row.eventType === "turn.dispatch.admitted")).toEqual([]);
+      expect(reloaded.filter(row => row.eventType === "turn.accepted" && row.sourceEventId !== null)).toEqual([]);
     } finally {
       await cleanup(result);
     }
