@@ -96,6 +96,7 @@ type FreshIssueRunInput = {
   reconciledRestoreRetryCount: number | null;
   initialRunnerProfileJson?: Record<string, unknown>;
   resolveResponsibleUserId(): Promise<string>;
+  authorizeAdoption?(adopted: readonly DeferredCommentCandidate[]): Promise<boolean>;
   recordContinuationDelivery(runId: string): Promise<void>;
 };
 
@@ -169,6 +170,9 @@ export function createFreshIssueRunAdmission<Run extends { id: string }>(store: 
     const adopted = candidates.filter((wake) => wake.id !== savedId && (wake.id === executionWaitRequestId ||
       wake.id === input.queuedCommentInterruptId || wake.id === input.queuedCommentRequestId ||
       wake.id === input.boardRetryReceiptId || (!input.retryOnlySource && isOrdinaryBoardComment(wake))));
+    // Validate precisely the receipts that will be consumed, under the same
+    // issue lock and before saving the new run's primary receipt.
+    if (adopted.length && input.authorizeAdoption && !await input.authorizeAdoption(adopted)) return undefined;
     const adoptedWakeIds = adopted.map((wake) => wake.id);
 
     const primary = promotedPrimary ?? await store.saveReceipt(savedId

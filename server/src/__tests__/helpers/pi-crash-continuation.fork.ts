@@ -3,15 +3,16 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
-import { fakeCodexAppServer, nativeRestartFixture, waitForCondition } from "./native-restart.js";
+import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../../services/heartbeat.js";
 import { attentionService } from "../../services/attention.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
+import { closeWarmNativeSessionsForEnvironment, idleWarmNativeSessionOwners } from "../../services/native-runtime/native-session-executor.js";
 import { contextCompactionService, contextCompactionSupport } from "../../services/context-compaction.js";
 import { models } from "@paperclipai/adapter-codex-local";
 
@@ -19,9 +20,11 @@ import { models } from "@paperclipai/adapter-codex-local";
 // and runner-provider-launch.ts:255-262 is the process boundary. Its frames follow the Pi driver's responses:
 // startup refusal -32000 with typed data.providerFailure, thread identity, initialize and turn. Runner traffic,
 // not sessionIdBefore, proves the requested thread. The release rig separately checks the installed Pi driver.
-export function piCrashFixture() {
+type DuringCrash = "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat";
+
+export function piConversationFixture() {
   const fixture = nativeRestartFixture();
-  async function task(firstFault: "exit" | "timeout" = "exit", duringCrash?: "workspace" | "message" | "publication" | "reset" | "compact" | "compact-ready" | "chat") {
+  async function task(duringCrash?: DuringCrash, taskDirectory = false, warm = false) {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -35,8 +38,11 @@ const { spawn } = require('node:child_process');
 const { appendFileSync, readFileSync } = require('node:fs');
 const { createInterface } = require('node:readline');
 const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JSON.stringify(join(root, "provider.json"))},
-  '--terminal-result-file', ${JSON.stringify(report)}, '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  ...(readFileSync(${JSON.stringify(mode)}, 'utf8') === 'hold' ? ['--hold-turn', '--held-final-message']
+    : readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap' ? [] : ['--terminal-result-file', ${JSON.stringify(report)}]),
+  '--durable-turn-ids'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const requests = new Map();
+let threadId;
 createInterface({input:child.stdout}).on('line', line => {
   const frame = JSON.parse(line);
   const request = requests.get(frame.id);
@@ -46,11 +52,16 @@ createInterface({input:child.stdout}).on('line', line => {
     if (method === 'initialize') frame.result = { user: { sessionId: 'pi' }, serverInfo: { name: 'pi', version: 'fixture' } };
     if (method === 'thread/start' || method === 'thread/resume') {
       const id = frame.result.thread.id;
+      threadId = id;
       frame.result = { thread: { id, sessionId: id, cwd: params.cwd }, model: params.model };
     }
     if (method === 'turn/start') frame.result = { turn: { id: frame.result.turn.id, status: 'inProgress' } };
   }
   process.stdout.write(JSON.stringify(frame)+'\\n');
+  if (frame.method === 'turn/started' && readFileSync(${JSON.stringify(mode)}, 'utf8') === 'cap') {
+    process.stdout.write(JSON.stringify({ method: 'warning', params: { threadId, turnId: frame.params.turn.id,
+      code: 'pi_tool_call_limit_reached', message: 'Paperclip tool-call limit for one run reached (450).' } })+'\\n');
+  }
 });
 createInterface({input:process.stdin}).on('line', line => {
   const {id, method, params} = JSON.parse(line);
@@ -85,12 +96,23 @@ child.on('exit', code => process.exit(code ?? 0));
       adapterType: "paperclip_runner", adapterConfig: { provider: "pi_rpc", model } }).supported) : "example/model";
     if (!model) throw new Error("No catalog model supports Pi compaction");
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
-      adapterConfig: { provider: "pi_rpc", model, lifecycleMode: "per_turn" }, runtimeConfig: {}, permissions: {} });
+      adapterConfig: { provider: "pi_rpc", model, lifecycleMode: warm ? "warm" : "per_turn", ...(warm ? { idleTimeoutMs: 120_000 } : {}) },
+      runtimeConfig: {}, permissions: {} });
+    const [project] = taskDirectory ? await db.insert(projects).values({ companyId, name: "Accounts" }).returning() : [];
     await db.insert(issues).values({ id: issueId, companyId, title: "Check March", status: "in_progress", priority: "medium",
       assigneeAgentId: agentId, responsibleUserId: owner, createdByUserId: owner,
+      ...(project ? { projectId: project.id, executionWorkspacePreference: "reuse_existing", executionWorkspaceSettings: { mode: "isolated_workspace", workspaceStrategy: { type: "project_primary" as const } } } : {}),
       ...(duringCrash === "chat" ? { conversationAgentId: agentId, conversationUserId: owner, conversationState: "active" } : {}) });
+    if (project) {
+      const cwd = join(root, "task");
+      await mkdir(cwd);
+      const [workspace] = await db.insert(executionWorkspaces).values({ companyId, projectId: project.id, sourceIssueId: issueId,
+        mode: "isolated_workspace", strategyType: "project_primary", name: "Task directory", status: "active", cwd, providerType: "local_fs" }).returning();
+      await db.update(issues).set({ executionWorkspaceId: workspace!.id }).where(eq(issues.id, issueId));
+    }
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    const runnersByStateRoot = new Map<string, { runId: string; bundle: ReturnType<typeof createRunnerdCodexTransport> }>();
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -103,21 +125,35 @@ child.on('exit', code => process.exit(code ?? 0));
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
         evidence: [], verification: [], artifacts: [], attentionRequests: review
           ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
+      const stateDirectory = join(root, execution.session.normalizedSessionId!);
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+        // A restarted controller for the same run adopts the live Runner its
+        // detached predecessor left on the shared state root. Launching a
+        // second runnerd over the same runner-state.json races its journal.
+        const prior = runnersByStateRoot.get(stateDirectory);
+        const priorPid = prior?.runId === runId ? prior.bundle.evidence().runnerPid : null;
+        const priorInfo = prior?.runId === runId ? prior.bundle.transport.processInfo?.() : undefined;
+        const adoptExistingRunner = priorPid != null && priorInfo && !priorInfo.exited && processAlive(priorPid)
+          ? { pid: priorPid, processGroupId: priorInfo.processGroupId,
+              startedAt: priorInfo.startedAt, isAlive: () => processAlive(priorPid) }
+          : undefined;
         const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory: join(root, execution.session.normalizedSessionId!),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory,
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+          ...(adoptExistingRunner ? { adoptExistingRunner } : {}),
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
           controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
         });
         transports.push(bundle);
+        runnersByStateRoot.set(stateDirectory, { runId, bundle });
         return bundle.transport;
       } });
     }
     const edits: { holdClaim?: boolean; awaitReview?: boolean; beforeCheckout?: () => Promise<void>; beforeDispatch?: () => Promise<void>;
-      duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void> } = {};
+      duringSetup?: () => Promise<void>; afterOpen?: () => Promise<void>; afterResume?: () => Promise<void>;
+      beforeResume?: (execution: NativeExecutionInput) => Promise<void> } = {};
     const heartbeat = heartbeatService(db, {
       runStartHandover: { isYielding: () => edits.holdClaim === true, refreshIfStale: () => null },
       beforeRunAttempt: async () => edits.beforeCheckout?.(),
@@ -134,6 +170,7 @@ child.on('exit', code => process.exit(code ?? 0));
         return session;
       },
         recoverSession: async (session, options) => {
+          await edits.beforeResume?.(execution);
           const result = await (await backend).recoverSession!(session, options);
           if (result.recovered) await edits.afterResume?.();
           if (result.failureClass === "provider_process_crashed" && (duringCrash === "publication" || duringCrash === "reset")) {
@@ -183,6 +220,15 @@ child.on('exit', code => process.exit(code ?? 0));
     async function drain() {
       await heartbeat.resumeQueuedRuns();
       await heartbeat.drainActiveRunExecutions();
+      if (warm) {
+        const owner = idleWarmNativeSessionOwners().find(row => row.issueId === issueId);
+        if (owner?.environmentId) {
+          const result = await closeWarmNativeSessionsForEnvironment({ db, environmentId: owner.environmentId,
+            ownerRunId: owner.runId, reason: "idle expiry" });
+          expect(result).toMatchObject({ closed: 1, failed: 0 });
+          closed.push(owner.runId);
+        }
+      }
       for (const bundle of transports.splice(0)) await bundle.transport.close();
       return runs();
     }
@@ -191,10 +237,24 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId } });
       return drain();
     }
+    const closed: string[] = [];
     const [first] = await wake();
     expect(first?.status, first?.error ?? "first turn").toBe("succeeded");
     await db.update(issues).set({ status: "in_progress", completedAt: null,
       ...(duringCrash === "chat" ? { conversationState: "active" } : {}) }).where(eq(issues.id, issueId));
+    const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
+    return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, holds, checkpoint, closed, transports, driver,
+      resume: `thread/resume:${checkpoint.sessionId}`, drain, runs, edits, root, calls, turns, mode, wake,
+      opens: async () => (await readFile(calls, "utf8")).trim().split("\n"), earlyPass: () => earlyPass };
+  }
+  return task;
+}
+
+export function piCrashFixture() {
+  const open = piConversationFixture();
+  return async (firstFault: "exit" | "timeout" = "exit", duringCrash?: DuringCrash) => {
+    const t = await open(duringCrash);
+    const { db, heartbeat, companyId, agentId, issueId, owner, first, holds, drain, mode, wake } = t;
     await writeFile(mode, firstFault);
     const compaction = duringCrash === "compact" ? await contextCompactionService(db, { wakeup: heartbeat.wakeup }).request({
       companyId, issue: { id: issueId, assigneeAgentId: agentId, status: "in_progress" }, userId: owner }) : null;
@@ -205,8 +265,6 @@ child.on('exit', code => process.exit(code ?? 0));
     expect(crashed!.error).toContain("run.attach");
     expect(crashed!.error).toContain("thread/resume");
     if (firstFault === "timeout") expect(crashed!.error).toMatch(/response timed out|exceeded its bounded response deadline/);
-    const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string; providerSessionId: string };
-    const resume = `thread/resume:${checkpoint.sessionId}`;
     const status = async () => (await db.select().from(issues).where(eq(issues.id, issueId)))[0]!.status;
     const cards = async () => {
       const feed = await attentionService(db).list(companyId, { userId: owner, view: "all" });
@@ -218,15 +276,12 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(await holds()).toMatchObject([{ status: "resolved", ownerType: "system", evidence: {
         continuationDelivery: "pending", freshContinuation: { session: "kept", sourceRunId: crashed!.id } } }]);
     };
-    return { db, heartbeat, companyId, agentId, issueId, owner, first: first!, crashed: crashed!, holds, checkpoint, resume, status, cards, settle,
-      drain, runs, edits, root, calls, turns, earlyPass: await earlyPass,
-      opens: async () => (await readFile(calls, "utf8")).trim().split("\n"),
+    return { ...t, crashed: crashed!, status, cards, settle, earlyPass: await t.earlyPass(),
       async recover(fault: string) {
         await writeFile(mode, fault);
         await settleUnrecoverableExecutions(db, new Date());
         await deliverReconciledExecutions(db, heartbeat.wakeup);
         return drain();
       } };
-  }
-  return task;
+  };
 }
