@@ -2544,7 +2544,19 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       // apart takes it through onSettlementError.
       if (cancellation.updated && cancelled) await (async () => {
         if (readNativeStartupCleanup(cancelled)) await settleStartupCleanup(cancelled);
-        await setWakeupStatus(run.wakeupRequestId, "cancelled", {
+        // A person's Stop has already parked the primary receipt when another
+        // author's unread message survives it for the next Send.
+        const [primaryWake] = run.wakeupRequestId
+          ? await db.select({ status: agentWakeupRequests.status, payload: agentWakeupRequests.payload })
+              .from(agentWakeupRequests).where(and(
+                eq(agentWakeupRequests.id, run.wakeupRequestId),
+                eq(agentWakeupRequests.companyId, cancelled.companyId),
+              )).limit(1)
+          : [];
+        const primaryParkedForSend = cancelled.resultJson?.cancelledByActorType === "user"
+          && primaryWake?.status === "deferred_issue_execution"
+          && parseObject(primaryWake.payload).preDispatchInputOnly === true;
+        if (!primaryParkedForSend) await setWakeupStatus(run.wakeupRequestId, "cancelled", {
           finishedAt: cancelled.finishedAt ?? new Date(),
           error: reason,
         });

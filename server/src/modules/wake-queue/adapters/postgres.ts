@@ -2302,7 +2302,8 @@ export function createFreshIssueRunStore(
             and coalesce(stopped.native_issue_id, stopped.issue_id) = task.id and stopped.started_at is null
             and stopped.status = 'cancelled' and stopped.result_json->>'cancelledByActorType' = 'user'
             and stopped.result_json#>'{executionRecovery,providerWorkStarted}' = 'false'::jsonb
-            and (stopped.context_snapshot->'queuedCommentSourceWakeIds' ? ${w}.id::text
+            and (stopped.wakeup_request_id = ${w}.id
+              or stopped.context_snapshot->'queuedCommentSourceWakeIds' ? ${w}.id::text
               or (${w}.reason = 'issue_execution_same_name'
                 and stopped.context_snapshot->'wakeCommentIds' ? (${w}.payload->>'commentId')))
             and task.assignee_agent_id = stopped.agent_id and task.status in ('todo','in_progress')

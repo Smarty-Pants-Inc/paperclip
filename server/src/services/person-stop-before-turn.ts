@@ -28,8 +28,11 @@ export async function parkStoppedCommentReceipts(tx: Tx, run: Run, issueId: stri
   if (result?.cancelledByActorType !== "user" || typeof userId !== "string" || !userId || run.startedAt
     || asRecord(result.executionRecovery)?.providerWorkStarted !== false || result.firstTurnDispatchCommitted
     || readFirstTurnQueuedInputReceipt(run)) return;
+  // The primary wake belongs to the run itself and may carry another author's
+  // unread message when someone else presses Stop; riders joined it the same way.
   const scope = and(eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    eq(agentWakeupRequests.runId, run.id), eq(agentWakeupRequests.status, "coalesced"),
+    eq(agentWakeupRequests.runId, run.id),
+    or(eq(agentWakeupRequests.id, run.wakeupRequestId ?? ""), eq(agentWakeupRequests.status, "coalesced")),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
     inArray(agentWakeupRequests.requestedByActorType, ["agent", "user"]),
     inArray(agentWakeupRequests.reason, ["issue_commented", "issue_reopened_via_comment", "issue_execution_same_name"]));
