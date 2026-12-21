@@ -129,9 +129,10 @@ async function company() {
         issueAssigneeOverrides: null, originalAiIssueOverrides: null, managedAiRuntime: prepared, responsibleUserId: run.person,
         aiBinding: binding as never, requestedAiBinding: binding as never, secretManifest: [], runtimeSkillEntries: [], routineEnvContext: { env: null } },
       workspace: { requestedExecutionWorkspaceMode: null, effectiveExecutionWorkspaceMode: null, projectExecutionWorkspacePolicy: null,
-        issueExecutionWorkspaceSettings: null, executionPolicy: null, requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null },
+        issueExecutionWorkspaceSettings: null, executionPolicy: null, requestedReusableExecutionWorkspaceConfig: null, reusableExistingExecutionWorkspace: null } as never,
       environment: { environmentResolution: { source: "none" }, selectedEnvironmentId: null, selectedEnvironmentForConfig: null } as never,
-      getLatestAgentConfigRevision: async () => null,
+      // No agent configuration revision was ever saved for the made-up agent.
+      getLatestAgentConfigRevision: (async () => null) as never,
     });
   };
   /** The task session row as the run's completion saves it: its launch identity, its fingerprint and the audience record it carries. */
