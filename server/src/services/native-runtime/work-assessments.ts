@@ -31,6 +31,8 @@ export async function recordNativeWorkAssessment(input: {
   preservedMonitorWait?: NativePreservedMonitorWait | null;
   supersededMonitorWait?: NativeSupersededMonitorWait | null;
   supersedesAssessmentId?: string | null;
+  /** A retry over an assessment that already committed a decision gets its own assessment. */
+  supersedeCommittedAssessment?: boolean;
 }) {
   const assessmentJson = {
     ...input.assessment,
@@ -55,6 +57,10 @@ export async function recordNativeWorkAssessment(input: {
     policyVersion: input.policyVersion,
     assessment: assessmentJson,
     ...(input.workspaceFinalizeStatus ? { workspaceFinalizeStatus: input.workspaceFinalizeStatus } : {}),
+    // A retry over an assessment that already owns a committed decision needs
+    // its own assessment identity; the old decision keeps the old assessment.
+    ...(input.supersedeCommittedAssessment && input.supersedesAssessmentId
+      ? { supersedesAssessmentId: input.supersedesAssessmentId } : {}),
   });
   const existing = await input.db.select().from(workAssessments).where(and(
     eq(workAssessments.issueId, input.issueId),
