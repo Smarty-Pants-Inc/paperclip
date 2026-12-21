@@ -91,6 +91,7 @@ async function leaseRunnerPort(): Promise<Socket> {
 
 // The only replaced service is the external environment-task/Launcher edge.
 // Runtime, backend, owner, PRP ingress, checkpoint persistence and native Runner are real.
+// Ruling C, signed
 export function registerPluginRunnerReleaseResumeSuite(group: "cached" | "adopted", scenario?: {
   label: string;
   idleTimeoutMs: number;
