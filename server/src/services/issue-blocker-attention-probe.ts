@@ -21,7 +21,7 @@ function savingFiles() {
   const state = sql`${evidence}#>>'{systemRecovery,state}'`;
   const activeSave = sql`(${ownerType} = 'system' and ${state} in ('scheduled', 'running', 'awaiting_evidence'))`;
   const adoptedExport = sql`(${status} = 'active' and ${activeSave}
-    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted'))`;
+    and ${cause} in ('native_workspace_sync_out_unrecoverable', 'native_workspace_sync_out_retry_exhausted', 'native_continuation_requires_reconciliation'))`;
   const afterSave = sql`(${evidence}->'executionReconciliation' is null and ${evidence}->'freshContinuation' is null
     and ${evidence}->'retainedSourceFallback' is null and (
       (${ownerType} = 'system' and ${state} = 'complete' and ${evidence} ? 'freshContinuationCheck')
