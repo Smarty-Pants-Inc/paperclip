@@ -186,8 +186,10 @@ import { isUniqueViolation } from "../../db-errors.js";
 import { publishLiveEvent } from "../live-events.js";
 import { allocateHeartbeatRunEventSeq } from "../heartbeat-run-events.js";
 import {
+  CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY,
   DEFERRED_WAKE_CONTEXT_KEY,
   PARKED_BLOCKED_CHAT_PEER_COMMENT_KEY,
+  carriedBlockedPeerCommentIdsFromContext,
   queuedCommentIdsFromWakePayload,
   returnedWakeCardClose,
   queuedCommentIdsFromRunContext,
@@ -2576,7 +2578,11 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 const comment = commentRows.find((row) => row.id === commentId);
                 return Boolean(comment && !comment.deletedAt && (!closed || (closed.at && comment.createdAt > closed.at)));
               });
-              if (liveIds.length === 0) {
+              // An Unblock status change still starts when its only carried peer
+              // note was deleted; the status change, not the note, owns the wake.
+              const statusOnlyWake = wake.reason === "issue_status_changed" &&
+                parseObject(parseObject(wake.payload)[DEFERRED_WAKE_CONTEXT_KEY]).source === "issue.status_change";
+              if (liveIds.length === 0 && !statusOnlyWake) {
                 const reason = closed ? `The task was ${closed.status} after the agent was paused` : "Queued messages were discarded before dispatch";
                 await notifyChatRunMilestones(tx, { companyId: run.companyId, issueId });
                 await notifyInstructionCollection(tx, { companyId: run.companyId, runId: run.id });
@@ -5490,11 +5496,37 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           // Skipped peer comments carried by an Unblock are validated and
           // consumed only here, under the issue lock, once a run is durably
           // admitted. A daily-cap refusal or any other skipped outcome leaves
-          // their receipts unconsumed for the next Unblock. A comment already
-          // delivered by a succeeded run for this revision is dropped.
+          // their receipts unconsumed for the next Unblock. Revalidate receipt
+          // ownership, live comments and stale pre-lock ids under the lock so a
+          // concurrent Unblock cannot replay an already consumed receipt; a
+          // comment already delivered for the current revision is dropped.
           const incomingWakeCommentIds = queuedCommentIdsFromRunContext(enrichedContextSnapshot);
+          const carriedCandidateIds = carriedBlockedPeerCommentIdsFromContext(enrichedContextSnapshot);
           const carriedPeerReceiptIds: string[] = [];
-          if (incomingWakeCommentIds.length > 0) {
+          const carriedCommentIds: string[] = [];
+          const applyWakeCommentIds = (ids: string[]) => {
+            const updatedContext = withQueuedCommentIdsInRunContext(enrichedContextSnapshot, ids);
+            delete updatedContext[CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY];
+            for (const key of Object.keys(enrichedContextSnapshot)) {
+              if (!(key in updatedContext)) delete enrichedContextSnapshot[key];
+            }
+            Object.assign(enrichedContextSnapshot, updatedContext);
+            payload = withQueuedCommentIdsInWakePayload(
+              { ...(payload ?? {}), [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
+              ids,
+              { preserveSource: true },
+            );
+          };
+          let effectiveWakeCommentIds = incomingWakeCommentIds;
+          if (carriedCandidateIds.length > 0) {
+            const candidateSet = new Set(carriedCandidateIds);
+            const liveComments = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+              eq(issueComments.companyId, agent.companyId),
+              eq(issueComments.issueId, issue.id),
+              isNull(issueComments.deletedAt),
+              inArray(issueComments.id, carriedCandidateIds),
+            ));
+            const liveCommentIds = new Set(liveComments.map(row => row.id));
             const rows = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
               .from(agentWakeupRequests)
               .where(and(
@@ -5506,32 +5538,27 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                 sql`${agentWakeupRequests.requestedByActorType} = 'agent'`,
                 sql`coalesce(${agentWakeupRequests.payload}->>'carriedOnUnblock', 'false') <> 'true'`,
               ))
-              .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id));
-            const incomingSet = new Set(incomingWakeCommentIds);
-            const carriedCommentIds: string[] = [];
+              .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id))
+              .for("update");
+            const ownedCommentIds = new Set<string>();
             for (const row of rows) {
               const commentId = parseObject(row.payload).commentId;
-              if (typeof commentId !== "string" || !incomingSet.has(commentId)) continue;
+              if (typeof commentId !== "string" || !candidateSet.has(commentId)) continue;
               carriedPeerReceiptIds.push(row.id);
-              if (!carriedCommentIds.includes(commentId)) carriedCommentIds.push(commentId);
+              ownedCommentIds.add(commentId);
+              if (liveCommentIds.has(commentId) && !carriedCommentIds.includes(commentId)) carriedCommentIds.push(commentId);
             }
-            if (carriedCommentIds.length > 0) {
-              const delivered = await deliveredQueuedCommentIds(tx as unknown as Db, {
-                companyId: agent.companyId, issueId: issue.id, agentId, commentIds: carriedCommentIds,
-              });
-              if (delivered.size > 0) {
-                const remaining = incomingWakeCommentIds.filter(id => !delivered.has(id));
-                const filteredContext = withQueuedCommentIdsInRunContext(enrichedContextSnapshot, remaining);
-                for (const key of Object.keys(enrichedContextSnapshot)) {
-                  if (!(key in filteredContext)) delete enrichedContextSnapshot[key];
-                }
-                Object.assign(enrichedContextSnapshot, filteredContext);
-                payload = withQueuedCommentIdsInWakePayload(
-                  { ...(payload ?? {}), [DEFERRED_WAKE_CONTEXT_KEY]: { ...enrichedContextSnapshot } },
-                  remaining,
-                  { preserveSource: true },
-                );
-              }
+            effectiveWakeCommentIds = incomingWakeCommentIds.filter(id =>
+              !candidateSet.has(id) || (ownedCommentIds.has(id) && liveCommentIds.has(id)));
+            applyWakeCommentIds(effectiveWakeCommentIds);
+          }
+          if (carriedCommentIds.length > 0) {
+            const delivered = await deliveredQueuedCommentIds(tx as unknown as Db, {
+              companyId: agent.companyId, issueId: issue.id, agentId, commentIds: carriedCommentIds,
+            });
+            if (delivered.size > 0) {
+              effectiveWakeCommentIds = effectiveWakeCommentIds.filter(id => !delivered.has(id));
+              applyWakeCommentIds(effectiveWakeCommentIds);
             }
           }
           const consumeCarriedPeerReceipts = async () => {

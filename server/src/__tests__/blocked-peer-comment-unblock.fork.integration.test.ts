@@ -17,6 +17,7 @@ import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.j
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { continueHeldExecutions, resetBacklogContinuationPacingForTests } from "../services/fresh-continuation-fallback.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { issueService } from "../services/issues.js";
 import { createSystemRecovery } from "../services/system-recovery-state.js";
 import { waitForReal } from "./helpers/deferred-execution-receipt-harness.js";
 import { queuedCommentIdsFromRunContext, queuedCommentIdsFromWakePayload } from "../lib/queued-comment-context.js";
@@ -259,7 +260,7 @@ describeAttentionEmbeddedPostgres("a peer comment skipped during a Block reaches
       const peer = await f.app("peer", await f.reviewRun()).post(`${path}/comments`)
         .send({ body: "Peer update before the capped Unblock." }).expect(201);
       const skipped = await skippedPeerWake(f, peer.body.id);
-      await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxDailyRuns: 1 } } })
+      await h.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxDailyRuns: 0 } } })
         .where(eq(agents.id, f.agentId));
       await f.app().patch(path).send({ status: "todo" }).expect(200);
       await waitForWake(f, w => w.reason === "heartbeat.daily_run_limit" && w.status === "skipped", "daily cap wake");
@@ -432,4 +433,112 @@ describeAttentionEmbeddedPostgres("a peer comment skipped during a Block reaches
       }, { timeout: 10_000 });
     } finally { resetProcessRunAdmissionForTests(); }
   }, 90_000);
+
+  it("RED: deleting the only skipped peer note keeps a status-only Unblock start", async () => {
+    const f = await fixture(), path = `/api/issues/${f.issueId}`;
+    try {
+      closeProcessRunAdmission();
+      await h.db.update(approvals).set({ status: "approved" }).where(eq(approvals.companyId, f.companyId));
+      await continueHeldExecutions(h.db);
+      await f.app().patch(path).send({ status: "blocked", unblockDescriptor: HOLD }).expect(200);
+      const peerRunId = await f.reviewRun();
+      const peer = await f.app("peer", peerRunId).post(`${path}/comments`)
+        .send({ body: "Only skipped peer note." }).expect(201);
+      await skippedPeerWake(f, peer.body.id);
+      const wakesBeforeUnblock = new Set((await f.wakes()).map(w => w.id));
+      await f.app().patch(path).send({ status: "todo" }).expect(200);
+      await waitForWake(f, w => !wakesBeforeUnblock.has(w.id) &&
+        w.reason === "issue_status_changed" && w.status !== "skipped", "unblock wake");
+      await issueService(h.db).tombstoneComment(peer.body.id, { actorType: "agent", agentId: f.sender, runId: peerRunId });
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (runs.length < 1) throw new Error(`status-only Unblock did not start: ${JSON.stringify(await f.describeStarts())}`);
+      }, { timeout: 15_000 });
+      const runs = await f.startedRuns();
+      expect(runs, `status-only Unblock report: ${JSON.stringify(await f.describeStarts())}`).toHaveLength(1);
+      expect(queuedCommentIdsFromRunContext(runs[0]!.contextSnapshot), "deleted peer note stayed on the status-only run")
+        .not.toContain(peer.body.id);
+      expect(queuedCommentIdsFromRunContext(runs[0]!.contextSnapshot)).toEqual([]);
+      expect(runs[0]!.status).toBe("succeeded");
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 90_000);
+
+  it("RED: concurrent Unblocks carry one skipped peer comment once", async () => {
+    const f = await fixture(), path = `/api/issues/${f.issueId}`;
+    try {
+      await savedOpeningThenBlock(f, 1);
+      const peer = await f.app("peer", await f.reviewRun()).post(`${path}/comments`)
+        .send({ body: "Peer update before concurrent Unblocks." }).expect(201);
+      const skipped = await skippedPeerWake(f, peer.body.id);
+      const wakesBefore = new Set((await f.wakes()).map(w => w.id));
+      let signalIssueLocked!: () => void;
+      const issueLocked = new Promise<void>(resolve => { signalIssueLocked = resolve; });
+      let releaseIssue!: () => void;
+      const issueMayRelease = new Promise<void>(resolve => { releaseIssue = resolve; });
+      const locker = h.db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        signalIssueLocked();
+        await issueMayRelease;
+      });
+      await issueLocked;
+      const pending = Promise.all([
+        f.app().patch(path).send({ status: "todo" }),
+        f.app().patch(path).send({ status: "todo" }),
+      ]);
+      await waitForReal(async () => {
+        const rows = await h.db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+          where wait_event_type = 'Lock'`);
+        if (Number(rows[0]?.waiting ?? 0) < 2) throw new Error(`only ${rows[0]?.waiting ?? 0} issue updates wait on the row lock`);
+      }, { timeout: 10_000 });
+      // Hold the issue row again while both route wakeups are submitted. Both
+      // routes already read the skipped receipt before either admission can
+      // consume it, which is the concurrent-Unblock race.
+      let signalAdmissionLocked!: () => void;
+      const admissionLocked = new Promise<void>(resolve => { signalAdmissionLocked = resolve; });
+      let releaseAdmission!: () => void;
+      const admissionMayRelease = new Promise<void>(resolve => { releaseAdmission = resolve; });
+      const admissionLocker = h.db.transaction(async tx => {
+        await tx.select({ id: issues.id }).from(issues).where(eq(issues.id, f.issueId)).for("update");
+        signalAdmissionLocked();
+        await admissionMayRelease;
+      });
+      releaseIssue();
+      await admissionLocked;
+      await waitForReal(async () => {
+        const rows = await h.db.execute<{ waiting: number }>(sql`select count(*)::int as waiting from pg_stat_activity
+          where wait_event_type = 'Lock'`);
+        if (Number(rows[0]?.waiting ?? 0) < 2) throw new Error(`only ${rows[0]?.waiting ?? 0} wake admissions wait on the row lock`);
+      }, { timeout: 10_000 });
+      releaseAdmission();
+      await admissionLocker;
+      const responses = await pending;
+      expect(responses.map(r => r.status)).toEqual([200, 200]);
+      await waitForReal(async () => {
+        const statusWakes = (await f.wakes()).filter(w => !wakesBefore.has(w.id) &&
+          (w.payload?._paperclipWakeContext as { source?: string } | undefined)?.source === "issue.status_change");
+        if (statusWakes.length < 2) throw new Error(`concurrent Unblock wakes=${statusWakes.length}`);
+      }, { timeout: 10_000 });
+      const statusWakes = (await f.wakes()).filter(w => !wakesBefore.has(w.id) &&
+        (w.payload?._paperclipWakeContext as { source?: string } | undefined)?.source === "issue.status_change");
+      const carryingWakes = statusWakes.filter(w => queuedCommentIdsFromWakePayload(w.payload).includes(peer.body.id));
+      expect(carryingWakes.length, `stale pre-lock wake ids: ${JSON.stringify(statusWakes.map(w => ({ reason: w.reason,
+        status: w.status, ids: queuedCommentIdsFromWakePayload(w.payload) })))}`).toBe(1);
+      await f.dispatchQueued();
+      await f.productSweep();
+      await f.dispatchQueued();
+      await waitForReal(async () => {
+        const runs = await f.startedRuns();
+        if (!runs.some(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id))) {
+          throw new Error(`no Unblock run carried the peer comment: ${JSON.stringify(await f.describeStarts())}`);
+        }
+      }, { timeout: 15_000 });
+      const runs = await f.startedRuns();
+      const carrying = runs.filter(run => queuedCommentIdsFromRunContext(run.contextSnapshot).includes(peer.body.id));
+      expect(carrying, `concurrent Unblock report: ${JSON.stringify(await f.describeStarts())}`).toHaveLength(1);
+      expect((await f.wakes()).find(w => w.id === skipped.id)?.payload?.carriedOnUnblock).toBe(true);
+    } finally { resetProcessRunAdmissionForTests(); }
+  }, 120_000);
 });

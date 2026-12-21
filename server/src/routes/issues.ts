@@ -549,7 +549,7 @@ import {
 } from "../services/native-runtime/native-session-executor.js";
 import { crossProcessWorkEnabled } from "../services/cross-process-work.js";
 import { undeliveredLegacyUserCommentIds } from "../services/queued-comment-delivery.js";
-import { queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
+import { CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY, carriedBlockedPeerCommentIdsFromContext, queuedCommentIdsFromRunContext } from "../lib/queued-comment-context.js";
 import {
   buildQueuedCommentQueueSnapshot,
   queuedCommentIdsFromWakePayload,
@@ -19058,8 +19058,16 @@ export function issueRoutes(
               ...queuedCommentIdsFromRunContext(incomingContext),
               ...(incomingOwnId ? [incomingOwnId] : []),
             ])];
-            if (mergedCommentIds.length > 0) {
-              wakeup.contextSnapshot = { ...incomingContext, wakeCommentIds: mergedCommentIds };
+            const mergedCarriedIds = [...new Set([
+              ...carriedBlockedPeerCommentIdsFromContext(earlier.wakeup.contextSnapshot),
+              ...carriedBlockedPeerCommentIdsFromContext(incomingContext),
+            ])];
+            if (mergedCommentIds.length > 0 || mergedCarriedIds.length > 0) {
+              wakeup.contextSnapshot = {
+                ...incomingContext,
+                ...(mergedCommentIds.length > 0 ? { wakeCommentIds: mergedCommentIds } : {}),
+                ...(mergedCarriedIds.length > 0 ? { [CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY]: mergedCarriedIds } : {}),
+              };
             }
           }
           wakeups.set(wakeKey, { agentId, wakeup });
@@ -19230,7 +19238,7 @@ export function issueRoutes(
               issueId: issue.id,
               source: "issue.status_change",
               ...(carriedBlockedCommentIds.length > 0
-                ? { wakeCommentIds: carriedBlockedCommentIds }
+                ? { wakeCommentIds: carriedBlockedCommentIds, [CARRIED_BLOCKED_PEER_COMMENT_IDS_KEY]: carriedBlockedCommentIds }
                 : {}),
               ...(resumeRequested === true
                 ? { resumeIntent: true, followUpRequested: true }
