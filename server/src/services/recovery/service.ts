@@ -5426,7 +5426,31 @@ export function recoveryService(
         or(eq(issueExecutionDecisions.stageId, state.currentStageId),
           state.lastDecisionId ? eq(issueExecutionDecisions.id, state.lastDecisionId) : undefined),
       )).orderBy(desc(issueExecutionDecisions.createdAt), desc(issueExecutionDecisions.id)).limit(1);
-    if ((decision?.id ?? null) !== state.lastDecisionId) return "unverified";
+    if ((decision?.id ?? null) !== state.lastDecisionId) {
+      // An old writer reopened this review without seeding lastDecisionId.
+      // Recover that boundary only from durable evidence that the current
+      // attempt started after the old decision. A decision made after the
+      // attempt began still vetoes recovery.
+      if (state.lastDecisionId !== null || !decision || !state.currentStageAttemptId) return "unverified";
+      const reviewerId = issue.assigneeAgentId ?? run?.agentId ?? null;
+      if (!reviewerId) return "unverified";
+      const attempt = state.currentStageAttemptId;
+      const [wake] = await reader.select({ at: agentWakeupRequests.requestedAt }).from(agentWakeupRequests).where(and(
+        eq(agentWakeupRequests.companyId, issue.companyId), eq(agentWakeupRequests.agentId, reviewerId),
+        sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`,
+        sql`coalesce(${agentWakeupRequests.payload}#>>'{executionStage,stageId}', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStage,stageId}') = ${state.currentStageId}`,
+        sql`coalesce(${agentWakeupRequests.payload}#>>'{executionStage,stageAttemptId}', ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,executionStage,stageAttemptId}', '') in ('', ${attempt})`,
+      )).orderBy(desc(agentWakeupRequests.requestedAt), desc(agentWakeupRequests.id)).limit(1);
+      const [attemptRun] = await reader.select({ at: heartbeatRuns.createdAt }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, issue.companyId), eq(heartbeatRuns.agentId, reviewerId),
+        or(eq(heartbeatRuns.issueId, issue.id), sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${issue.id}`),
+        sql`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageId}', ${heartbeatRuns.contextSnapshot}->>'currentStageId') = ${state.currentStageId}`,
+        sql`coalesce(${heartbeatRuns.contextSnapshot}#>>'{executionStage,stageAttemptId}', ${heartbeatRuns.contextSnapshot}#>>'{executionStage,currentStageAttemptId}', '') in ('', ${attempt})`,
+      )).orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1);
+      const startedAt = [wake?.at, attemptRun?.at].filter((at): at is Date => at instanceof Date)
+        .reduce<Date | null>((latest, at) => !latest || at > latest ? at : latest, null);
+      if (!startedAt || decision.at >= startedAt) return "unverified";
+    }
     if (!run || (run.reviewStageId && run.reviewStageId !== state.currentStageId)) return "missing";
     if (run.reviewAttemptId) return run.reviewAttemptId === state.currentStageAttemptId ? "started" : "missing";
     return decision && run.createdAt < decision.at ? "missing" : "started";

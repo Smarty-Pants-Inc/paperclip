@@ -564,6 +564,75 @@ describe("lost review-stage wake recovery (fork)", () => {
     expect(starts[0]!.contextSnapshot?.wakeReason).toBe(undecidedId ? "execution_review_participant_recovery" : "execution_review_requested");
   });
 
+  it.each(["undecided", "lost", "newer-decision"] as const)("recovers an already-pending reopened review written by the old build (%s)", async kind => {
+    const f = await seedReviewTask();
+    const { companyId, reviewerId, workerId, issueId, stageId } = f;
+    const path = `/api/issues/${issueId}`;
+    const board = routeApp(ctx.db, f.actor, issueRoutes);
+    await ctx.db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: reviewerId,
+      membershipRole: "member", status: "active" });
+    await ctx.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: false } } })
+      .where(inArray(agents.id, [workerId, reviewerId]));
+    const first = await request(board).patch(path).send({ status: "done" }).expect(200);
+    const original = first.body.executionState.currentStageAttemptId;
+    await vi.waitFor(async () => expect(await reviewerWakes(companyId, reviewerId)).toHaveLength(1));
+    const [prior] = await ctx.db.insert(heartbeatRuns).values({ companyId, agentId: reviewerId, issueId,
+      status: "running", startedAt: new Date(), invocationSource: "assignment", contextSnapshot: { issueId,
+        executionStage: { stageId, stageAttemptId: original }, wakeReason: "execution_review_requested" } }).returning();
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "agent", companyId, agentId: reviewerId, runId: prior!.id };
+      next();
+    });
+    app.use("/api", issueRoutes(ctx.db, {} as Parameters<typeof issueRoutes>[1]));
+    app.use(errorHandler);
+    const approved = await request(app).patch(path).send({ status: "done", comment: "Approved the first version.",
+      expectedExecutionStageId: stageId, expectedExecutionStageAttemptId: original });
+    expect(approved.status, JSON.stringify(approved.body)).toBe(200);
+    await ctx.db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, prior!.id));
+    const reopened = await request(board).patch(path).send({ status: "todo", assigneeAgentId: workerId }).expect(200);
+    expect(reopened.body.executionState).toBeNull();
+    const again = await request(board).patch(path).send({ status: "done" }).expect(200);
+    const attempt = again.body.executionState.currentStageAttemptId;
+    await vi.waitFor(async () => expect((await reviewerWakes(companyId, reviewerId)).some(w =>
+      w.status === "skipped" && (w.payload?.executionStage as { stageAttemptId?: string })?.stageAttemptId === attempt)).toBe(true));
+    // Recreate the persisted state an old writer leaves: the reopened attempt
+    // has lastDecisionId null and old wakes carry no stageAttemptId.
+    const [oldState] = await ctx.db.select().from(issues).where(eq(issues.id, issueId));
+    await ctx.db.update(issues).set({ executionState: { ...oldState!.executionState!, lastDecisionId: null, lastDecisionOutcome: null } })
+      .where(eq(issues.id, issueId));
+    await ctx.db.update(agentWakeupRequests).set({
+      payload: sql`(${agentWakeupRequests.payload} #- '{executionStage,stageAttemptId}') #- '{_paperclipWakeContext,executionStage,stageAttemptId}'`,
+    }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, reviewerId),
+      sql`${agentWakeupRequests.payload}#>>'{executionStage,stageId}' = ${stageId}`));
+    await ctx.db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true } } }).where(eq(agents.id, reviewerId));
+    const undecidedId = kind === "undecided" ? randomUUID() : null;
+    if (undecidedId) await ctx.db.insert(heartbeatRuns).values({ id: undecidedId, companyId, agentId: reviewerId, issueId,
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), invocationSource: "assignment",
+      contextSnapshot: { issueId, executionStage: { stageId }, wakeReason: "execution_review_requested" } });
+    if (kind === "newer-decision") await ctx.db.insert(issueExecutionDecisions).values({
+      companyId, issueId, stageId, stageType: "review", actorAgentId: reviewerId, outcome: "changes_requested", body: "Revise the new round.",
+    });
+    const { heartbeat, startedRunIds } = makeHeartbeatProbe();
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    await heartbeat.drainActiveRunExecutions();
+    const starts = (await reviewerRuns(companyId, reviewerId)).filter(r => r.id !== prior!.id && r.id !== undecidedId);
+    if (kind === "newer-decision") {
+      expect(starts).toEqual([]);
+      expect(startedRunIds).toEqual([]);
+      return;
+    }
+    expect(starts).toHaveLength(1);
+    expect(startedRunIds).toEqual([starts[0]!.id]);
+    expect(starts[0]!.retryOfRunId).toBe(undecidedId);
+    expect(starts[0]!.contextSnapshot?.wakeReason).toBe(undecidedId ? "execution_review_participant_recovery" : "execution_review_requested");
+    // A second sweep must not retry the same review again.
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId, issueId });
+    await heartbeat.drainActiveRunExecutions();
+    expect((await reviewerRuns(companyId, reviewerId)).filter(r => r.id !== prior!.id && r.id !== undecidedId)).toHaveLength(1);
+  });
+
   it("never wakes a reviewer that already decided for the current stage", async () => {
     const f = await seedReviewTask();
     await finishNativeDone(f);

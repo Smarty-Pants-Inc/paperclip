@@ -387,6 +387,61 @@ describe("paused review-stage reviewer wake retry (fork)", () => {
     expect(pending).toEqual([]);
   });
 
+  it("retires a paused native review of a withdrawn attempt and starts only its replacement after Resume", async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    const f = await seedReviewTask({ reviewer: "paused" });
+    const app = routeApp(ctx.db, f.actor, issueRoutes);
+    const probe = makeHeartbeatProbe();
+    await finishNativeDone(f);
+    expect(await reviewerRuns(f.companyId, f.reviewerId)).toHaveLength(0);
+    const [beforeWithdraw] = await ctx.db.select().from(issues).where(eq(issues.id, f.issueId));
+    const attemptA = beforeWithdraw!.executionState!.currentStageAttemptId!;
+    expect(attemptA).toBeTruthy();
+
+    // Withdraw to the worker, then resubmit into the same stage and reviewer.
+    const withdrawn = await request(app).patch(`/api/issues/${f.issueId}`)
+      .send({ status: "todo", assigneeAgentId: f.workerId }).expect(200);
+    expect(withdrawn.body.executionState).toBeNull();
+    const resubmitted = await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "done" }).expect(200);
+    expect(resubmitted.body.status).toBe("in_review");
+    expect(resubmitted.body.executionState).toMatchObject({
+      status: "pending", currentStageId: f.stageId, currentParticipant: { type: "agent", agentId: f.reviewerId },
+    });
+    const attemptB = resubmitted.body.executionState.currentStageAttemptId;
+    expect(attemptB).toBeTruthy();
+    expect(attemptB).not.toBe(attemptA);
+    await vi.waitFor(async () => expect((await reviewerWakes(f.companyId, f.reviewerId)).some(wake =>
+      wake.reason === "execution_review_requested" && wake.requestedByActorType === "user"
+      && wake.status === "deferred_issue_execution"
+      && (wake.payload?.executionStage as { stageAttemptId?: string })?.stageAttemptId === attemptB)).toBe(true), { timeout: 5_000 });
+
+    await ctx.db.update(agents).set({ status: "active" }).where(eq(agents.id, f.reviewerId));
+    vi.setSystemTime(start + 45_000);
+    await probe.passNative(f.companyId);
+    await probe.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await probe.heartbeat.drainActiveRunExecutions();
+    await probe.passNative(f.companyId);
+    await probe.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await probe.heartbeat.drainActiveRunExecutions();
+
+    const runs = await reviewerRuns(f.companyId, f.reviewerId);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.contextSnapshot?.executionStage).toMatchObject({ stageId: f.stageId, stageAttemptId: attemptB });
+    expect(runs.some(run => (run.contextSnapshot?.executionStage as { stageAttemptId?: string } | undefined)?.stageAttemptId === attemptA)).toBe(false);
+    const wakes = await reviewerWakes(f.companyId, f.reviewerId);
+    const oldIntent = wakes.find(wake => wake.reason === "execution_review_requested"
+      && wake.requestedByActorId === "native-status-committer");
+    expect(oldIntent).toBeTruthy();
+    expect(oldIntent!.runId).toBeNull();
+    expect(["queued", "claimed", "deferred_issue_execution"]).not.toContain(oldIntent!.status);
+    // A later pass must not start the replacement again.
+    await probe.passNative(f.companyId);
+    await probe.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await probe.heartbeat.drainActiveRunExecutions();
+    expect(await reviewerRuns(f.companyId, f.reviewerId)).toHaveLength(1);
+  });
+
   it("still gives no run to a terminated or deleted reviewer participant", async () => {
     const start = Date.now();
     vi.useFakeTimers({ toFake: ["Date"], now: start });
