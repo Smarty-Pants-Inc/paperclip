@@ -78,10 +78,11 @@ import type {
 import type { DurableRecoveryCoreCommand } from "../control-plane/prp-transport-types.js";
 import type { NativeRunIdentity, NativeTurnControlCapabilities } from "../contracts/types.js";
 import type { PrpEvent } from "../protocol/replay-contract.js";
-import { NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
+import { NATIVE_ADOPTED_RUNNER_EXITED_CODE, NativeNotificationTransportFailure, NativeSessionCloseUnrecoverableError, NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
 import type {
   HarnessSession,
   HarnessRuntimeRequestResolution,
+  PersistedHarnessProcessIdentity,
   PersistedHarnessProviderIdentity,
 } from "../contracts/harness-driver.js";
 import {
@@ -6242,6 +6243,16 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     };
   }
 
+  processEvidence(): PersistedHarnessProcessIdentity | undefined {
+    // Only this authenticated local adoption can name a child in the controller's PID space.
+    const { adoptExistingRunner, provider = "codex", runnerFilesystemRoot, prepareLaunch } = this.options;
+    const { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt } = this.#evidence;
+    if (!adoptExistingRunner || !this.#adoptedRunnerAuthenticated || runnerFilesystemRoot !== undefined || prepareLaunch
+      || (provider !== "codex" && provider !== "pi_rpc") || !runnerPid || runnerPid !== adoptExistingRunner.pid
+      || !providerPid || providerPid === runnerPid) return undefined;
+    return { runnerPid, runnerProcessGroupId, providerPid, providerProcessStartedAt };
+  }
+
   async #publishSpawnedProcess(handle: RunnerProcessHandle): Promise<void> {
     this.#evidence.runnerPid = handle.child.pid ?? null;
     this.#evidence.runnerProcessGroupId = handle.processGroupId ?? null;
@@ -10634,7 +10645,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           this.#evidence.runnerExited = true;
           this.#publish();
           this.#failTransport(
-            new Error(
+            new NativeNotificationTransportFailure(
+              NATIVE_ADOPTED_RUNNER_EXITED_CODE,
               "native_adopted_runner_exited: the verified runner exited while its durable authority was active",
             ),
           );
