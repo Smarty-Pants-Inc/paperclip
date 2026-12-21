@@ -419,6 +419,32 @@ describeAttentionEmbeddedPostgres("a blocked task's own coverage", () => {
     }
   });
 
+  it("does not cover a future review monitor when its assignee's manager is terminated", async () => {
+    const { companyId, workerId } = await seedCompany();
+    const managerId = randomUUID();
+    await h.db.insert(agents).values({
+      id: managerId, companyId, name: "Manager", role: "manager", status: "terminated",
+      adapterType: "codex_local", adapterConfig: {}, runtimeConfig: {}, permissions: {},
+    });
+    await h.db.update(agents).set({ reportsTo: managerId }).where(eq(agents.id, workerId));
+    const blockerId = await h.insertIssue({ companyId, identifier: "RM-5", title: "Monitor whose manager stopped",
+      status: "in_review", assigneeAgentId: workerId });
+    const dependents = await blockTwoDependents(companyId, blockerId, "RM-M");
+    await scheduleReviewMonitor(companyId, blockerId, new Date(Date.now() + 30 * 60_000));
+
+    for (const dependentId of dependents) {
+      expect.soft(await coverage(companyId, dependentId)).toMatchObject({
+        state: "stalled", reason: "stalled_review", blockingTreeLive: false,
+        unresolvedBlockerCount: 1, coveredBlockerCount: 0, stalledBlockerCount: 1,
+        attentionBlockerCount: 0, terminalBlockerIssueId: blockerId,
+      });
+    }
+    const blockerCards = (await cards(companyId)).filter(item => item.sourceKind === "blocker_attention");
+    expect.soft(blockerCards).toHaveLength(1);
+    expect.soft(blockerCards[0]).toMatchObject({ subject: { id: blockerId },
+      whyNow: "Blocks 2 tasks; choose the next owner or action." });
+  });
+
   it.each(["terminated", "paused"])("does not cover a future review monitor when its assignee is %s", async (status) => {
     const { companyId, workerId } = await seedCompany();
     const blockerId = await h.insertIssue({ companyId, identifier: "RM-4", title: "Monitor whose owner stopped",
