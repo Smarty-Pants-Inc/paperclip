@@ -2202,6 +2202,8 @@ export async function finalizeNativeRun(input: {
       retiredCaseHandoffSuperseded: hasRetiredCaseHandoffContinuation(result) && !ownsProviderFailureDecision,
       monitorWaitDispatched: monitorDelivery !== null,
       monitorWaitPreserved: preservedMonitorWait !== null,
+      // Fork: a verified recovered monitor may also own the block on this task.
+      monitorRestoreStatus: preservedMonitorWait?.restore?.status,
       monitorWaitSuperseded: supersededMonitorWait !== null,
       monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
@@ -2409,7 +2411,9 @@ export async function finalizeNativeRun(input: {
       monitorDelivery,
       monitorWaitAt: assessment.continuation?.kind === "monitor" ? monitorWaitAt : null,
       monitorWaitCleared: statusInput.monitorWaitCleared && proposedDecision.reasonCode === "scheduled_monitor_cleared",
-      preservedMonitorWait,
+      // Fork: keep the transient block proof out of the saved assessment.
+      preservedMonitorWait: preservedMonitorWait && { agentId: preservedMonitorWait.agentId,
+        nextCheckAt: preservedMonitorWait.nextCheckAt, resultId: preservedMonitorWait.resultId },
       supersededMonitorWait,
     });
     const arbitrating = await input.db
