@@ -2275,16 +2275,18 @@ async function warmSandboxTerminated(db: Db, entry: WarmNativeSession): Promise<
       && acquiredAt > ownerIdleSince && confirmedAt > ownerIdleSince) laterRunStop = true;
   }
   if (!laterRunStop) return false;
-  // That stop proves only that the owner's Runner stopped. Its last turn must also be saved: a backup
-  // stamp on a lease of this sandbox, completed after the owner's run started (the rule that keeps a
-  // warm sandbox from being destroyed). Without it the owner stays registered, as before.
+  // That stop proves only that the owner's Runner stopped. Its last turn must also be saved: a valid
+  // backup stamp of this owner's session on a lease of this sandbox, completed after the owner's run
+  // started (the rule that keeps a warm sandbox from being destroyed). Without it the owner stays
+  // registered, as before.
   const [owner] = await db.select({ startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
     .where(and(eq(heartbeatRuns.id, entry.runId), eq(heartbeatRuns.companyId, entry.companyId)));
   const ownerStartedAt = owner?.startedAt instanceof Date ? owner.startedAt.getTime() : Number.NaN;
   return Number.isFinite(ownerStartedAt) && leases.some(lease => {
-    const stamp = lease.metadata?.nativeHarnessBackup as { completedAt?: unknown } | undefined;
-    const completedAt = stamp && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
-    return Number.isFinite(completedAt) && completedAt >= ownerStartedAt;
+    // The stamp must be a valid one for this sandbox and this owner's own session, not only recent.
+    const stamp = readNativeHarnessBackupStamp(lease.metadata?.nativeHarnessBackup, entry.providerLeaseId!);
+    return stamp !== null && stamp.normalizedSessionId === entry.normalizedSessionId
+      && Date.parse(stamp.completedAt) >= ownerStartedAt;
   });
 }
 
