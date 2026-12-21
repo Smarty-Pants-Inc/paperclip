@@ -19,6 +19,7 @@ import { ensureFreshContinuation, nativeSessionUntouchedBySourceRun } from "../f
 import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
 import { requestTaskRetry } from "../task-retry.js";
 import { retireSandboxRunnerPortHolders } from "./sandbox-runner-port-holders.js";
+import { runRemoteProviderVerification } from "./remote-provider-pack.js";
 
 type Task = Awaited<ReturnType<ReturnType<typeof piConversationFixture>>>;
 
@@ -192,6 +193,24 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     const runs = await next(t, failed!.id, "system");
     expect(runs[3]).toMatchObject({ status: "succeeded", nativeSessionId: t.first.nativeSessionId });
     expect(await t.opens()).toEqual(["thread/start:-", t.resume]);
+  }, 60_000);
+
+  realProcessIt("an inconclusive provider check is not a before-turn receipt", async () => {
+    const t = await open("chat");
+    t.edits.beforeResume = async () => {
+      delete t.edits.beforeResume;
+      await runRemoteProviderVerification(async () => {
+        const check = spawnSync(join(t.root, "missing-verifier"), [], { encoding: "utf8" });
+        if (check.error) throw check.error;
+        return { exitCode: check.status, signal: check.signal, timedOut: false, stdout: check.stdout, stderr: check.stderr };
+      }, "provider pack");
+    };
+    const [, failed] = await t.wake();
+    const [owner] = await t.db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failed!.id));
+    expect(owner?.failureDetail?.originalFailureCode).toBe("runner_remote_provider_verification_unavailable");
+    expect(owner?.failureDetail).not.toHaveProperty("beforeFirstTurn");
+    expect(await nativeSessionUntouchedBySourceRun(t.db, { companyId: t.companyId, runId: failed!.id })).toBe(false);
+    expect(await t.opens()).toEqual(["thread/start:-"]);
   }, 60_000);
 
   realProcessIt.each(["follow-up", "task Retry"])("an authority archive failure before the turn preserves the saved conversation: %s", async start => {
