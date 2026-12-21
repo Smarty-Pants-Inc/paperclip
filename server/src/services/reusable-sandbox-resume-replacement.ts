@@ -1,8 +1,10 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { type EnvironmentRetryScope, isRetryableEnvironmentErrorCode, isRetryableEnvironmentHttpStatus, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES, readEnvironmentResumeErrorDiagnostic } from "@paperclipai/plugin-sdk";
 import type { Db } from "@paperclipai/db";
-import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { environmentLeases, executionWorkspaces, executionWorkspaceSnapshots, heartbeatRuns, issueRecoveryActions, nativeRunFinalizations } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceAuthoritySchema, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
+import { hasConfirmedSandboxStopAndRetain } from "./sandbox-stop-and-retain.js";
+import { completedWorkspaceRecoveryCondition } from "./workspace-recovery-receipt.js";
 import type { EnvironmentLease } from "@paperclipai/shared";
 import { writeEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -133,6 +135,52 @@ export async function reusableSandboxLeaseIsIdle(input: {
     if (owner && ["queued", "scheduled_retry", "running"].includes(owner.status)) return false;
   }
   return true;
+}
+
+// Fork: a saved workspace can outlive an uncommitted result. Its Runner cannot
+// be bound to the next turn. Only replace the stopped allocation, not the session.
+export async function needsReplacementAfterSavedExport(db: Db, lease: EnvironmentLease, input: {
+  companyId: string; agentId: string | null; issueId: string | null; heartbeatRunId: string | null;
+  executionWorkspaceId: string | null; adapterType?: string | null;
+}): Promise<boolean> {
+  const { companyId, agentId, issueId, heartbeatRunId, executionWorkspaceId } = input;
+  if (input.adapterType !== "paperclip_runner" || !issueId || !agentId || !heartbeatRunId || !executionWorkspaceId
+    || !lease.heartbeatRunId || lease.heartbeatRunId === heartbeatRunId || lease.executionWorkspaceId !== executionWorkspaceId
+    || lease.companyId !== companyId || lease.issueId !== issueId || !hasConfirmedSandboxStopAndRetain(lease)) return false;
+  const [prior] = await db.select({ reference: sql<unknown>`${heartbeatRuns.runnerProfileJson}->'remoteWorkspace'`,
+    authority: sql<unknown>`${executionWorkspaces.metadata}->'remoteWorkspace'`, phase: nativeRunFinalizations.phase }).from(heartbeatRuns)
+    .innerJoin(nativeRunFinalizations, and(eq(nativeRunFinalizations.companyId, companyId),
+      eq(nativeRunFinalizations.issueId, issueId), eq(nativeRunFinalizations.runId, heartbeatRuns.id)))
+    .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, companyId), eq(executionWorkspaces.id, executionWorkspaceId)))
+    .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, lease.heartbeatRunId),
+      eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.nativeIssueId, issueId), eq(heartbeatRuns.runtimeMode, "native"),
+      inArray(heartbeatRuns.status, ["failed", "succeeded"]), sql`${heartbeatRuns.finishedAt} is not null`,
+      sql`${nativeRunFinalizations.resultId} is not null and ${nativeRunFinalizations.leaseOwner} is null
+        and ${nativeRunFinalizations.recoveryState} is null`,
+      sql`((${nativeRunFinalizations.phase} = 'terminal_failure' and ${nativeRunFinalizations.failureCode} = 'native_workspace_sync_out_retry_exhausted')
+        or (${nativeRunFinalizations.phase} = 'retryable_failure' and ${nativeRunFinalizations.failureCode} = 'monitor_wait_authority_lost'))`));
+  if (!prior) return false;
+  const reference = remoteWorkspaceRunReferenceSchema.safeParse(prior.reference);
+  if (!reference.success || reference.data.state !== "saved" || !reference.data.snapshotId
+    || reference.data.workspaceId !== executionWorkspaceId || reference.data.leaseId !== lease.id
+    || reference.data.providerLeaseId !== lease.providerLeaseId || reference.data.remoteCwd !== lease.metadata?.remoteCwd) return false;
+  // Reservation has already advanced the epoch and assigned the new writer.
+  const authority = remoteWorkspaceAuthoritySchema.safeParse(prior.authority).data;
+  if (!authority || authority.dirty || authority.writerRunId !== heartbeatRunId || authority.snapshotId !== reference.data.snapshotId
+    || authority.location?.leaseId !== lease.id || authority.location.providerLeaseId !== lease.providerLeaseId
+    || authority.location.environmentId !== lease.environmentId || authority.location.remoteCwd !== reference.data.remoteCwd) return false;
+  const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, companyId), eq(executionWorkspaceSnapshots.executionWorkspaceId, executionWorkspaceId),
+    eq(executionWorkspaceSnapshots.id, authority.snapshotId), eq(executionWorkspaceSnapshots.status, "committed"),
+    sql`${executionWorkspaceSnapshots.sha256} is not null`));
+  if (!snapshot) return false;
+  const repairs = await db.select({ complete: sql<boolean>`${completedWorkspaceRecoveryCondition(lease.heartbeatRunId)}` }).from(issueRecoveryActions)
+    .where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.cause, "native_workspace_sync_out_retry_exhausted"),
+      sql`${issueRecoveryActions.evidence}->>'runId' = ${lease.heartbeatRunId}`)).limit(2);
+  // A monitor can lose authority after the ordinary final save, without a repair.
+  if (!repairs.length) return prior.phase === "retryable_failure";
+  return repairs.length === 1 && repairs[0]?.complete === true;
 }
 
 /**
