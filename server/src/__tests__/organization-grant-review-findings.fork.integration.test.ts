@@ -2116,4 +2116,72 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
       }
     });
   });
+
+  // A health check or catalog refresh reads the connection row, then reads the
+  // default organization grant on its way to the remote server. An edit that
+  // commits between the two reads must not make the check judge the row it read
+  // before the edit against the grant the edit wrote. The case parks the check
+  // between its two reads with a lock on `tool_applications`, which the check
+  // reads there, held in the test's own database; the edit's commit is that
+  // transaction's: it stores what an edit removing the second header stores
+  // (the connection's two lists and the default grant's refs), then commits and
+  // so releases the check.
+  describe("28: a check that an edit's commit overtakes between its two reads", () => {
+    async function connectionWithTwoHeaders(companyId: string, url: string, policy: "shared" | "per_user_with_fallback") {
+      const authorization = synthetic();
+      const first = await createSecretThroughRoute(db, companyId, authorization);
+      const second = await createSecretThroughRoute(db, companyId, synthetic());
+      const connection = await createConnectionThroughRoute(db, companyId, {
+        config: { url },
+        credentialPolicy: policy,
+        credentialRefs: [headerRef(first.id), headerRef(second.id, EXTRA_HEADER_PATH, "X-Extra-Key", null)],
+        credentialSecretRefs: [secretRef(first.id), secretRef(second.id, EXTRA_HEADER_PATH)],
+      });
+      return { connection, first, authorization };
+    }
+
+    // Starts `check`, waits until it waits on the held lock, stores the edit
+    // in the lock's transaction and commits it, then waits for the check.
+    async function overtakenByAnEdit<T>(connectionId: string, firstId: string, check: () => PromiseLike<T>) {
+      let checked!: Promise<T>;
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`lock table tool_applications in access exclusive mode`);
+        checked = Promise.resolve(check());
+        await untilLockWaiters(1);
+        await tx.update(toolConnections).set({
+          credentialRefs: [headerRef(firstId)], credentialSecretRefs: [secretRef(firstId)], updatedAt: new Date(),
+        }).where(eq(toolConnections.id, connectionId));
+        await tx.update(connectionGrants).set({ credentialSecretRefs: [secretRef(firstId)], updatedAt: new Date() })
+          .where(and(eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.kind, "organization"),
+            eq(connectionGrants.isDefault, true), eq(connectionGrants.status, "active")));
+      });
+      return checked;
+    }
+
+    it.each([
+      ["health check", "shared"], ["health check", "per_user_with_fallback"],
+      ["catalog refresh", "shared"], ["catalog refresh", "per_user_with_fallback"],
+    ] as const)("(%s, %s) the check judges the connection and grant as edited: it answers 200, stores no failure, and sends the key the edit left", async (check, policy) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, first, authorization } = await connectionWithTwoHeaders(company.id, remote.url, policy);
+        await expectHealthSendsWith(connection.id, remote, { authorization });
+        const before = remote.requestCount();
+        const route = check === "health check" ? "health-check" : "catalog/refresh";
+        const checked = await overtakenByAnEdit(connection.id, first.id,
+          () => request(toolAccessApp(db)).post(`/api/tool-connections/${connection.id}/${route}`).send({}));
+        const row = await connectionRow(db, connection.id);
+        const sent = remote.requestsSince(before);
+        expect({
+          check: checked.status,
+          code: checked.status === 200 ? null : (checked.body?.details?.code ?? checked.body?.code ?? null),
+          healthStatus: row.healthStatus,
+          sentTheKeyLeft: sent.length > 0 && sent.every((entry) => carries(entry, { authorization }) && entry.headers["x-extra-key"] === undefined),
+        }).toEqual({ check: 200, code: null, healthStatus: "ok", sentTheKeyLeft: true });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
 });
