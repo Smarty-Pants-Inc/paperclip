@@ -53,6 +53,7 @@ export type IssueSummaryRow = {
   assigneeAgentId: string | null;
   assigneeUserId: string | null;
   conversationAgentId?: string | null;
+  conversationUserId?: string | null;
   executionWorkspaceId?: string | null;
   statusProjection?: Pick<AttentionSubject, "displayStatus" | "unblockDescriptor">;
   createdAt: Date;
@@ -612,6 +613,7 @@ export async function issueSummaryMap(
         assigneeAgentId: issues.assigneeAgentId,
         assigneeUserId: issues.assigneeUserId,
         conversationAgentId: issues.conversationAgentId,
+        conversationUserId: issues.conversationUserId,
         executionWorkspaceId: issues.executionWorkspaceId,
         createdAt: issues.createdAt,
         updatedAt: issues.updatedAt,
@@ -637,6 +639,7 @@ export async function issueSummaryMap(
       assigneeAgentId: issues.assigneeAgentId,
       assigneeUserId: issues.assigneeUserId,
       conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId,
       executionWorkspaceId: issues.executionWorkspaceId,
       ...issueStatusProjectionFields(),
       createdAt: issues.createdAt,
@@ -666,6 +669,7 @@ export async function issueSummaryMap(
     assigneeAgentId: row.assigneeAgentId,
     assigneeUserId: row.assigneeUserId,
     conversationAgentId: row.conversationAgentId,
+    conversationUserId: row.conversationUserId,
     executionWorkspaceId: row.executionWorkspaceId,
     statusProjection: { displayStatus: row.displayStatus, unblockDescriptor: row.unblockDescriptor },
     createdAt: row.createdAt,

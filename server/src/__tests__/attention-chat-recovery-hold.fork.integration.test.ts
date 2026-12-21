@@ -1,0 +1,423 @@
+import { randomUUID } from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { beforeAll, describe, expect, it } from "vitest";
+import {
+  companies,
+  completionContracts,
+  companyMemberships,
+  createDb,
+  heartbeatRuns,
+  issueRecoveryActions,
+  issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+} from "@paperclipai/db";
+import { attentionService } from "../services/attention.js";
+import { accessService } from "../services/access.js";
+import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
+import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { resumeNativeWorkspaceAfterOwnerStop } from "../services/native-runtime/native-workspace-owner-recovery.js";
+import {
+  createAttentionServiceHarness,
+  describeAttentionEmbeddedPostgres,
+} from "./helpers/attention-service-harness.js";
+
+const CHAT_PERSON = "chat-person";
+const OPERATOR = "operator-user";
+const BYSTANDER = "bystander-user";
+
+describeAttentionEmbeddedPostgres("attention: a hold on a chat task stays board-owned and reaches the right person", () => {
+  const h = createAttentionServiceHarness();
+  let db!: ReturnType<typeof createDb>;
+  beforeAll(() => { db = h.db; });
+  const { seedCompany, insertIssue } = h;
+
+  async function seedMembership(companyId: string, userId: string, status = "active", role = "operator") {
+    const [membership] = await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: userId,
+      status,
+      membershipRole: role,
+    }).returning();
+    return membership;
+  }
+
+  async function insertChatIssue(input: {
+    companyId: string;
+    identifier: string;
+    assigneeAgentId: string;
+    conversationUserId?: string;
+    status?: string;
+  }) {
+    const id = await insertIssue({
+      companyId: input.companyId,
+      identifier: input.identifier,
+      title: `Chat with ${input.conversationUserId ?? CHAT_PERSON}`,
+      status: input.status ?? "blocked",
+      assigneeAgentId: input.assigneeAgentId,
+    });
+    await db.update(issues).set({
+      conversationAgentId: input.assigneeAgentId,
+      conversationUserId: input.conversationUserId ?? CHAT_PERSON,
+      conversationState: "active",
+    }).where(eq(issues.id, id));
+    return id;
+  }
+
+  async function insertBoardHold(input: {
+    companyId: string;
+    sourceIssueId: string;
+    cause: string;
+    evidence?: Record<string, unknown>;
+    ownerAgentId?: string | null;
+  }) {
+    return issueRecoveryActionService(db).upsertSourceScoped({
+      companyId: input.companyId,
+      sourceIssueId: input.sourceIssueId,
+      kind: "active_run_watchdog",
+      ownerType: "board",
+      ownerAgentId: null,
+      returnOwnerAgentId: input.ownerAgentId ?? null,
+      cause: input.cause,
+      fingerprint: `${input.cause}:${randomUUID()}`,
+      evidence: input.evidence ?? { runId: randomUUID() },
+      nextAction: "A person must inspect the run before work can continue.",
+      wakePolicy: null,
+      maxAttempts: 3,
+      supersedeOnIdentityChange: true,
+    });
+  }
+
+  function recoveryCards(feed: Awaited<ReturnType<ReturnType<typeof attentionService>["list"]>>): string[] {
+    return feed.items
+      .filter((item) => item.sourceKind === "recovery_action")
+      .map((item) => item.subject.id);
+  }
+
+  async function storedOwner(actionId: string) {
+    const [stored] = await db.select({
+      ownerType: issueRecoveryActions.ownerType,
+      ownerUserId: issueRecoveryActions.ownerUserId,
+    }).from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId));
+    return stored;
+  }
+
+  async function seedAbandonedChatCopyback() {
+    const { companyId, workerId } = await seedCompany("OPR");
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "OPR-1", assigneeAgentId: workerId });
+    const contractId = randomUUID();
+    const runId = randomUUID();
+    const resultId = randomUUID();
+    const executionWorkspaceId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId,
+      issueId: chatIssueId,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "chat-recovery-hold-test-v1",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { objective: "Chat task" },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: workerId,
+      status: "running",
+      runtimeMode: "native",
+      nativePhase: "workspace_finalizing",
+      nativeIssueId: chatIssueId,
+      completionContractId: contractId,
+    });
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId,
+      issueId: chatIssueId,
+      runId,
+      completionContractId: contractId,
+      serverFingerprint: `result-${resultId}`,
+      schemaStatus: "accepted",
+      resultJson: {},
+      canonicalSha256: `result-${resultId}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      companyId,
+      issueId: chatIssueId,
+      runId,
+      phase: "workspace_finalizing",
+      resultId,
+    });
+    await db.update(issues).set({ executionRunId: runId }).where(eq(issues.id, chatIssueId));
+    const owner = {
+      token: randomUUID(),
+      hostname: "replaced-controller",
+      pid: 2,
+      processStartedAt: "2026-10-10T00:02:55.560Z",
+      controllerBootId: randomUUID(),
+    };
+    await db.update(heartbeatRuns).set({
+      runnerProfileJson: { nativeWorkspaceFinalizationOwner: owner, preserved: "workspace descriptor" },
+    }).where(eq(heartbeatRuns.id, runId));
+    return { companyId, workerId, chatIssueId, runId, resultId, owner, executionWorkspaceId };
+  }
+
+  async function loadRecoveryAction(actionId: string) {
+    return db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, actionId)).then(rows => rows[0]!);
+  }
+
+  it("keeps a board hold on a chat board-owned and shows it to the chat's active person, not the company", async () => {
+    const { companyId, workerId } = await seedCompany("CHH");
+    await seedMembership(companyId, CHAT_PERSON, "active");
+    await seedMembership(companyId, BYSTANDER, "active");
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "CHH-1", assigneeAgentId: workerId });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause: "native_continuation_requires_reconciliation",
+      ownerAgentId: workerId,
+    });
+
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+
+    const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    const card = personMine.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toBeTruthy();
+    expect(card).toMatchObject({
+      audience: { kind: "user", userId: CHAT_PERSON, reason: "conversation" },
+      relatedIssue: { id: chatIssueId, identifier: "CHH-1" },
+      subject: { kind: "recovery_action", metadata: { ownerType: "board", ownerUserId: null } },
+    });
+
+    const personCompany = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "company" });
+    expect(recoveryCards(personCompany)).not.toContain(action.id);
+    const bystanderMine = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "mine" });
+    expect(recoveryCards(bystanderMine)).not.toContain(action.id);
+  });
+
+  it("keeps an operator_required workspace hold board-owned on a chat, shows it as a Company card, and queues the saved result after an operator confirms", async () => {
+    const seeded = await seedAbandonedChatCopyback();
+    const { companyId, chatIssueId, runId, resultId, owner } = seeded;
+    await seedMembership(companyId, CHAT_PERSON, "active");
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause: "native_workspace_finalization_owner_unverified",
+      ownerAgentId: seeded.workerId,
+      evidence: { runId, owner, workspaceOwnerRecovery: { state: "operator_required" } },
+    });
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(action.evidence?.workspaceOwnerRecovery).toEqual({ state: "operator_required" });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+
+    const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(personMine)).not.toContain(action.id);
+    const operatorCompany = await attentionService(db).list(companyId, { userId: OPERATOR, view: "company" });
+    const card = operatorCompany.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toMatchObject({
+      audience: { kind: "company" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+
+    const receipt = await resumeNativeWorkspaceAfterOwnerStop({
+      db,
+      companyId,
+      issueId: chatIssueId,
+      actionId: action.id,
+      runId,
+      ownerToken: owner.token,
+      controllerAndCopybackStopped: true,
+      stopEvidence: "Deployment platform confirms the exact old container and all its processes exited.",
+      actorId: OPERATOR,
+    });
+    expect(receipt).toEqual({ runId, resultId, status: "queued" });
+    const after = await loadRecoveryAction(action.id);
+    expect(after.evidence?.workspaceOwnerStop).toMatchObject({ actorId: OPERATOR, resultId });
+    expect(after.ownerType).toBe("board");
+  });
+
+  it("routes a chat board hold to the operator fallback after its person is archived, and never to the dead inbox", async () => {
+    const { companyId, workerId } = await seedCompany("ARC");
+    const chatMembership = await seedMembership(companyId, CHAT_PERSON, "active");
+    await seedMembership(companyId, OPERATOR, "active");
+    await seedMembership(companyId, BYSTANDER, "active");
+    await db.update(companies).set({ defaultDecisionOwnerUserId: OPERATOR }).where(eq(companies.id, companyId));
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "ARC-1", assigneeAgentId: workerId });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause: "native_continuation_requires_reconciliation",
+      ownerAgentId: workerId,
+    });
+
+    const before = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(before)).toContain(action.id);
+
+    const archived = await accessService(db).archiveMember(companyId, chatMembership.id);
+    expect(archived.member.status).toBe("archived");
+
+    const archivedMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(archivedMine)).not.toContain(action.id);
+    const operatorMine = await attentionService(db).list(companyId, { userId: OPERATOR, view: "mine" });
+    const routed = operatorMine.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(routed).toMatchObject({
+      audience: { kind: "user", userId: OPERATOR, reason: "escalation_owner" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+    const bystanderMine = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "mine" });
+    expect(recoveryCards(bystanderMine)).not.toContain(action.id);
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+  });
+
+  it("routes a chat board hold to the Company view when the person is archived and no escalation owner is active", async () => {
+    const { companyId, workerId } = await seedCompany("ARZ");
+    const chatMembership = await seedMembership(companyId, CHAT_PERSON, "active");
+    await seedMembership(companyId, OPERATOR, "archived");
+    await db.update(companies).set({ defaultDecisionOwnerUserId: OPERATOR }).where(eq(companies.id, companyId));
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "ARZ-1", assigneeAgentId: workerId });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause: "native_continuation_requires_reconciliation",
+      ownerAgentId: workerId,
+    });
+    await accessService(db).archiveMember(companyId, chatMembership.id);
+
+    const archivedMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(archivedMine)).not.toContain(action.id);
+    const inactiveOperatorMine = await attentionService(db).list(companyId, { userId: OPERATOR, view: "mine" });
+    expect(recoveryCards(inactiveOperatorMine)).not.toContain(action.id);
+    const company = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "company" });
+    const card = company.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toMatchObject({
+      audience: { kind: "company" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+  });
+
+  it("keeps a legacy board hold on a chat board-owned and in the Company view", async () => {
+    const { companyId, workerId } = await seedCompany("LEG");
+    const chatIssueId = await insertChatIssue({
+      companyId,
+      identifier: "LEG-1",
+      assigneeAgentId: workerId,
+      conversationUserId: "local-board",
+    });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: chatIssueId,
+      cause: "legacy_execution_requires_reconciliation",
+      ownerAgentId: workerId,
+    });
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+
+    const chatPersonMine = await attentionService(db).list(companyId, { userId: "local-board", view: "mine" });
+    expect(recoveryCards(chatPersonMine)).not.toContain(action.id);
+    const company = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "company" });
+    const card = company.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toMatchObject({
+      audience: { kind: "company" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+  });
+
+  it("keeps a board hold on an ordinary task as a Company card (control: non-chat unchanged)", async () => {
+    const { companyId, workerId } = await seedCompany("ORD");
+    await seedMembership(companyId, CHAT_PERSON, "active");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ORD-1",
+      title: "Ordinary task",
+      status: "blocked",
+      assigneeAgentId: workerId,
+    });
+
+    const action = await insertBoardHold({
+      companyId,
+      sourceIssueId: issueId,
+      cause: "native_continuation_requires_reconciliation",
+      ownerAgentId: workerId,
+    });
+
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+    const company = await attentionService(db).list(companyId, { userId: BYSTANDER, view: "company" });
+    const card = company.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id);
+    expect(card).toMatchObject({
+      audience: { kind: "company" },
+      relatedIssue: { id: issueId, identifier: "ORD-1" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+    const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(personMine)).not.toContain(action.id);
+  });
+
+  it("does not write a dead user inbox for an explicit person-owned hold on a chat whose person is already archived", async () => {
+    const { companyId, workerId } = await seedCompany("WRT");
+    await seedMembership(companyId, CHAT_PERSON, "archived");
+    await seedMembership(companyId, OPERATOR, "active");
+    await db.update(companies).set({ defaultDecisionOwnerUserId: OPERATOR }).where(eq(companies.id, companyId));
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "WRT-1", assigneeAgentId: workerId });
+
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId: chatIssueId,
+      kind: "missing_disposition",
+      ownerType: "user",
+      ownerUserId: CHAT_PERSON,
+      ownerAgentId: null,
+      returnOwnerAgentId: workerId,
+      cause: "missing_disposition",
+      fingerprint: `archived-person-refusal:${randomUUID()}`,
+      evidence: { runId: randomUUID() },
+      nextAction: "Choose what happens to this chat.",
+      wakePolicy: null,
+    });
+
+    expect(action).toMatchObject({ ownerType: "board", ownerUserId: null });
+    expect(await storedOwner(action.id)).toEqual({ ownerType: "board", ownerUserId: null });
+    const archivedMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(archivedMine)).not.toContain(action.id);
+    const operatorMine = await attentionService(db).list(companyId, { userId: OPERATOR, view: "mine" });
+    expect(operatorMine.items.find((item) => item.sourceKind === "recovery_action" && item.subject.id === action.id)).toMatchObject({
+      audience: { kind: "user", userId: OPERATOR, reason: "escalation_owner" },
+      subject: { metadata: { ownerType: "board", ownerUserId: null } },
+    });
+  });
+
+  it("keeps an explicit person-owned hold on a chat visible to that active person", async () => {
+    const { companyId, workerId } = await seedCompany("PER");
+    await seedMembership(companyId, CHAT_PERSON, "active");
+    const chatIssueId = await insertChatIssue({ companyId, identifier: "PER-1", assigneeAgentId: workerId });
+
+    const action = await issueRecoveryActionService(db).upsertSourceScoped({
+      companyId,
+      sourceIssueId: chatIssueId,
+      kind: "missing_disposition",
+      ownerType: "user",
+      ownerUserId: CHAT_PERSON,
+      ownerAgentId: null,
+      returnOwnerAgentId: workerId,
+      cause: "missing_disposition",
+      fingerprint: `person-refusal:${randomUUID()}`,
+      evidence: { runId: randomUUID() },
+      nextAction: "Choose what happens to this chat.",
+      wakePolicy: null,
+    });
+
+    expect(action).toMatchObject({ ownerType: "user", ownerUserId: CHAT_PERSON });
+    const personMine = await attentionService(db).list(companyId, { userId: CHAT_PERSON, view: "mine" });
+    expect(recoveryCards(personMine)).toContain(action.id);
+  });
+});
