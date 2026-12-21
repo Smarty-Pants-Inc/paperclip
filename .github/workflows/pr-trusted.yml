@@ -691,12 +691,26 @@ jobs:
       # The reporting-lock policy test skips a Dependabot lockfile, which the
       # policy job verifies and the lockfile refresh admits after merge.
       PAPERCLIP_CI_PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+      # packages/trace-search loads the pinned bge-small-en-v1.5 model. The
+      # master-scope warm workflow writes this key; only workspaces-a restores it.
+      PAPERCLIP_TRACE_SEARCH_MODEL_CACHE: ${{ github.workspace }}/.cache/trace-search-model
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # Trace-search runs in workspaces-a. Restore the pinned model cache read
+      # only, exact key and no restore-keys; the test runs offline in CI and
+      # fails on a miss instead of downloading from Hugging Face. The writer is
+      # the master-scope workflow_dispatch workflow's trace_search_model job.
+      - name: Restore the trace-search model cache (read only)
+        if: hashFiles('packages/trace-search/package.json') != '' && matrix.group == 'general-workspaces-a'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cache/trace-search-model
+          key: trace-search-model-v1-Xenova-bge-small-en-v1.5-ea104dacec62c0de699686887e3f920caeb4f3e3
 
       - name: Download selected test files
         if: matrix.selection
@@ -809,6 +823,10 @@ jobs:
     if: ${{ needs.gate.outputs.full_ci == 'true' && (needs.gate.outputs.plan == '' || fromJSON(needs.gate.outputs.plan).jobs.docker_context_integrity.run) }}
     runs-on: ${{ needs.gate.outputs.runner }}
     timeout-minutes: 15
+    # Reader only: docker/setup-compose-action's post step saves
+    # compose-dl-bin-5.5.1-linux-x64 unless the job's effective cache-mode says
+    # read. Only the master workflow_dispatch warm job writes that key.
+    cache-mode: read
 
     env:
       PAPERCLIP_CI_PROFILE: ${{ needs.gate.outputs.profile_ci }}
