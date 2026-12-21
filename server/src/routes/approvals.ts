@@ -30,6 +30,7 @@ import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
 import { agentPermissionGrantActor } from "../services/agent-grant-actor.js";
+// Fork: an agent granted approvals:decide by a person decides approvals as that person (agentPermissionGrantActor), never its own request.
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
   return {

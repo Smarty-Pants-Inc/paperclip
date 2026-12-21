@@ -12,6 +12,7 @@ import { INBOX_READ_PERMISSION } from "../services/inbox-read-grant-scope.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
+// Fork: an agent granted approvals:decide by a person decides approvals as that person (agentPermissionGrantActor), never its own request.
 
 export function agentPermissionGrantRoutes(db: Db) {
   const router = Router();

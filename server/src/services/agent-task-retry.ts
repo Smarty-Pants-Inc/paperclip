@@ -5,6 +5,7 @@ import { activityLog, agentWakeupRequests, heartbeatRuns } from "@paperclipai/db
 import { HttpError } from "../errors.js";
 import { agentPermissionGrantActor } from "./agent-grant-actor.js";
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
+// Fork: an agent granted approvals:decide by a person decides approvals as that person (agentPermissionGrantActor), never its own request.
 
 /** Retries one granted agent may request on one task in a rolling day. */
 export const AGENT_TASK_RETRY_DAILY_CAP = 3;
