@@ -442,6 +442,33 @@ describe("paused review-stage reviewer wake retry (fork)", () => {
     expect(await reviewerRuns(f.companyId, f.reviewerId)).toHaveLength(1);
   });
 
+  it("retires a paused native review even when the withdrawal wake run is claimed during resubmit", async () => {
+    // The withdrawal PATCH queues a wake run for the outgoing worker. If that
+    // run is still queued when the next PATCH asks to reassign the task to the
+    // reviewer, the reassignment must wait for the stop rather than fail on the
+    // worker's concurrent claim from queued to running.
+    for (const delay of [4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48]) {
+      const start = Date.now();
+      vi.useFakeTimers({ toFake: ["Date"], now: start });
+      const f = await seedReviewTask({ reviewer: "paused" });
+      const app = routeApp(ctx.db, f.actor, issueRoutes);
+      await finishNativeDone(f);
+      const withdrawn = await request(app).patch(`/api/issues/${f.issueId}`)
+        .send({ status: "todo", assigneeAgentId: f.workerId });
+      expect({ delay, status: withdrawn.status }).toMatchObject({ status: 200 });
+      await new Promise(resolve => setTimeout(resolve, delay));
+      const resubmitted = await request(app).patch(`/api/issues/${f.issueId}`).send({ status: "done" });
+      expect({
+        delay,
+        status: resubmitted.status,
+        error: resubmitted.body?.error,
+        code: resubmitted.body?.code,
+      }).toMatchObject({ status: 200 });
+      expect(resubmitted.body).toMatchObject({ status: "in_review", assigneeAgentId: f.reviewerId });
+      vi.useRealTimers();
+    }
+  });
+
   it("still gives no run to a terminated or deleted reviewer participant", async () => {
     const start = Date.now();
     vi.useFakeTimers({ toFake: ["Date"], now: start });
