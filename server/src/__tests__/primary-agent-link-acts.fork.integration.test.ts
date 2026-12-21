@@ -1292,6 +1292,80 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   }, 120_000);
 
+  it("keeps acts to their own company: a colliding act id, another company's comment and an unmapped person find nothing and write nothing", async () => {
+    await quietLink(2);
+    const counts = async () => Promise.all([a, b].map(async (s) => (await s.db.execute(sql`select
+      (select count(*)::int from primary_agent_link_acts) as receipts,
+      (select count(*)::int from primary_agent_link_audit_events where act_id is not null) as audit`) as unknown as Array<Record<string, number>>)[0]));
+    const results: Record<string, unknown> = {};
+
+    // An act settled on Bluebird's half, and a second company on B whose own half is asked about the same act id.
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const settled = await act(a, pat, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "collide-read" });
+    expect(settled.body.state).toBe("settled");
+    const bluebirdReceipt = JSON.stringify(await receiptsOf(b, settled.body.actId));
+    const peer = await madeUpPeer();
+    try {
+      const cedar = await company(b, "Cedar");
+      await member(b, cedar, w.adminB, "owner");
+      const sam = await person(b, "Sam");
+      await member(b, cedar, sam);
+      await grantConfigure(b, w.adminB, cedar, sam, "operator");
+      await agent(b, cedar, "Sam's primary agent", sam, true);
+      const remoteSam = `remote-${randomUUID()}`;
+      const cedarHalf = await makeLink(b, w.adminB, cedar, sam, { server: peer.base, companyId: peer.companyId, userId: remoteSam, companyName: "Juniper" });
+      const k1 = peer.keys()[0]!;
+      // The made-up server's statement to Cedar's half, signed with its key, in the link's statement form.
+      const toCedar = (kind: string, body: string) => {
+        const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+        const now = Math.floor(Date.now() / 1000);
+        const header = part({ alg: "ES256", typ: "paperclip-primary-agent-link+jwt", kid: k1.kid });
+        const claims = part({ iss: `${peer.base}/oidc/companies/${peer.companyId}/primary-agent-links`, sub: `primary-agent-link-user:${remoteSam}`,
+          aud: `${b.origin}${EXCHANGE}`, to_company: cedar, to_user: sam, kind, body_sha256: createHash("sha256").update(body).digest("hex"),
+          iat: now, nbf: now, exp: now + 60, jti: randomUUID() });
+        const signature = sign("sha256", Buffer.from(`${header}.${claims}`), { key: k1.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url");
+        return peer.post(`${header}.${claims}.${signature}`, body);
+      };
+      const hello = JSON.stringify({ kind: "hello", generation: 0 });
+      expect((await toCedar("hello", hello)).status).toBe(200);
+      const [half] = await b.db.select().from(primaryAgentLinks).where(eq(primaryAgentLinks.id, cedarHalf));
+      const before = await counts();
+      const status = JSON.stringify({ kind: "act", generation: 0, peerGeneration: half!.stopGeneration, actId: settled.body.actId,
+        requestSha256: requestHash("agent.model.read"), attempt: "status" });
+      const asked = await toCedar("act", status);
+      results.collidingActId = [asked.status, asked.body?.result, JSON.stringify(await counts()) === JSON.stringify(before),
+        JSON.stringify(await receiptsOf(b, settled.body.actId)) === bluebirdReceipt];
+    } finally {
+      await peer.close();
+    }
+
+    // A comment Pat wrote in another company on A (his chat in Aspen), named by a run of his chat in Acorn.
+    const aspenChat = await chatOf(a, w.oa2, w.sa2P, w.pA);
+    const aspenComment = await request(a.origin).post(`/api/issues/${aspenChat}/comments`).set(asPerson(w.pA))
+      .send({ body: "A message in Aspen.", clientRequestId: randomUUID() });
+    expect(aspenComment.status, JSON.stringify(aspenComment.body)).toBe(201);
+    const before = await counts();
+    const joined = await personMessageRun(a, w.oa, w.saP, w.pA);
+    await a.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: joined.issueId, wakeCommentIds: [joined.commentId, aspenComment.body.id] } })
+      .where(eq(heartbeatRuns.id, joined.runId));
+    results.joinedOtherCompanyComment = (await act(a, joined, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "other-company-joined" })).body.code;
+    const acornChat = await chatOf(a, w.oa, w.saP, w.pA);
+    const started = await startRun(a, { companyId: w.oa, agentId: w.saP, issueId: acornChat, responsibleUserId: w.pA, keyUserId: w.pA,
+      receiptId: await chatReceipt(a, { companyId: w.oa, agentId: w.saP, issueId: acornChat, commentId: aspenComment.body.id, byId: w.pA }) });
+    results.startedByOtherCompanyComment = (await act(a, started, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "other-company-start" })).body.code;
+    // A person with no link (Cy) names Pat's link.
+    const cy = await personMessageRun(a, w.oa, w.saCy, w.cyA);
+    results.unmapped = (await act(a, cy, w.pLinkA, { operation: "agent.model.read", idempotencyKey: "unmapped" })).body.code;
+    results.nothingWritten = JSON.stringify(await counts()) === JSON.stringify(before);
+    expect(results).toEqual({
+      collidingActId: [200, "not_found", true, true],
+      joinedOtherCompanyComment: "origin_mixed",
+      startedByOtherCompanyComment: "origin_not_person",
+      unmapped: "not_link_person",
+      nothingWritten: true,
+    });
+  }, 180_000);
+
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
     await quietLink(3);
     const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);

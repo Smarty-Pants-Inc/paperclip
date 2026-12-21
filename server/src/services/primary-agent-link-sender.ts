@@ -300,7 +300,8 @@ export async function primaryAgentLinkActOrigin(tx: Db, input: { context: RunCon
   const comments = new Map<string, Comment>();
   const readComment = async (id: string) => {
     if (!comments.has(id)) {
-      const [row] = await tx.select().from(issueComments).where(eq(issueComments.id, id));
+      // Read only in the run's own company: a comment id from another company is not found here.
+      const [row] = await tx.select().from(issueComments).where(and(eq(issueComments.companyId, run.companyId), eq(issueComments.id, id)));
       if (row) comments.set(id, row);
     }
     return comments.get(id);

@@ -328,6 +328,12 @@ function targetOf(args: Record<string, unknown>, actingAgentId: string) {
 type ActRow = typeof primaryAgentLinkActs.$inferSelect;
 type AuditRow = typeof primaryAgentLinkAuditEvents.$inferSelect;
 
+/** One receipt by its company and link half as well as its id: a read or write never reaches another company's row. */
+function receiptKey(row: Pick<ActRow, "id" | "companyId" | "linkId">) {
+  return and(eq(primaryAgentLinkActs.companyId, row.companyId), eq(primaryAgentLinkActs.linkId, row.linkId),
+    eq(primaryAgentLinkActs.id, row.id));
+}
+
 function receiptOf(row: ActRow, replayed: boolean): PrimaryAgentLinkActReceipt {
   const projection = row.projection ?? null;
   const settled = row.state === "settled";
@@ -408,7 +414,7 @@ async function settle(tx: Db, row: ActRow, outcome: Settlement) {
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,
     nextStatusAt: outcome.state === "outcome_unknown" ? statusQueryDue(row, now) : null,
-  }).where(and(eq(primaryAgentLinkActs.id, row.id), sql`${primaryAgentLinkActs.state} <> 'settled'`)).returning();
+  }).where(and(receiptKey(row), sql`${primaryAgentLinkActs.state} <> 'settled'`)).returning();
   if (!updated) return null;
   const result = outcome.state === "settled" ? (outcome.refusal ? "refused" : "settled") : outcome.state;
   await tx.update(primaryAgentLinkAuditEvents).set({
@@ -484,12 +490,12 @@ async function applyAnswer(db: Db, row: ActRow, read: Settlement | { state: "in_
     const tx = rawTx as unknown as Db;
     await tx.select({ id: primaryAgentLinks.id }).from(primaryAgentLinks)
       .where(and(eq(primaryAgentLinks.companyId, row.companyId), eq(primaryAgentLinks.id, row.linkId))).for("update");
-    const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
+    const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
     if (!current || current.state === "settled") return current ?? row;
     if (read.state === "in_progress") {
       const now = new Date();
       const [kept] = await tx.update(primaryAgentLinkActs).set({ state: "outcome_unknown", nextStatusAt: statusQueryDue(current, now), updatedAt: now })
-        .where(eq(primaryAgentLinkActs.id, current.id)).returning();
+        .where(receiptKey(current)).returning();
       return kept ?? current;
     }
     return (await settle(tx, current, read)) ?? current;
@@ -530,11 +536,11 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
   const timer = setTimeout(() => {
     timers!.delete(row.id);
     void (async () => {
-      const [current] = await db.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id));
+      const [current] = await db.select().from(primaryAgentLinkActs).where(receiptKey(row));
       if (!current || current.state !== "outcome_unknown") return;
       const started = current.lastAttemptAt ?? current.createdAt;
       if (Date.now() - started.getTime() > PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_WINDOW_MS) {
-        await db.update(primaryAgentLinkActs).set({ nextStatusAt: null, updatedAt: new Date() }).where(eq(primaryAgentLinkActs.id, current.id));
+        await db.update(primaryAgentLinkActs).set({ nextStatusAt: null, updatedAt: new Date() }).where(receiptKey(current));
         return;
       }
       const after = await queryStatus(db, current);
@@ -543,7 +549,7 @@ function scheduleStatusQueries(db: Db, row: ActRow) {
       const [waiting] = await db.update(primaryAgentLinkActs).set({
         statusQueries: after.statusQueries + 1, nextStatusAt: new Date(Date.now() + PRIMARY_AGENT_LINK_ACT_STATUS_QUERY_SCHEDULE_MS[next]!),
         updatedAt: new Date(),
-      }).where(and(eq(primaryAgentLinkActs.id, after.id), eq(primaryAgentLinkActs.state, "outcome_unknown"))).returning();
+      }).where(and(receiptKey(after), eq(primaryAgentLinkActs.state, "outcome_unknown"))).returning();
       if (waiting) scheduleStatusQueries(db, waiting);
     })().catch((error) => {
       logger.warn({ actId: row.actId, err: error instanceof Error ? error.name : "Error" }, "primary agent link act status query failed");
@@ -637,7 +643,7 @@ export async function sendPrimaryAgentLinkAct(
       const [again] = await tx.update(primaryAgentLinkActs).set({
         state: "in_progress", attempts: prior.attempts + 1, lastAttemptAt: now, localGeneration: link.stopGeneration,
         peerGeneration: link.peerGeneration, statusQueries: 0, nextStatusAt: null, updatedAt: now,
-      }).where(eq(primaryAgentLinkActs.id, prior.id)).returning();
+      }).where(receiptKey(prior)).returning();
       await tx.update(primaryAgentLinkAuditEvents).set({ result: "in_progress" }).where(and(
         eq(primaryAgentLinkAuditEvents.companyId, link.companyId), eq(primaryAgentLinkAuditEvents.linkId, link.id),
         eq(primaryAgentLinkAuditEvents.actId, actId), eq(primaryAgentLinkAuditEvents.event, "act_sent")));
@@ -779,7 +785,7 @@ export async function expireStalePrimaryAgentLinkActs(db: Db) {
   for (const row of stale) {
     await db.transaction(async (rawTx) => {
       const tx = rawTx as unknown as Db;
-      const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
+      const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
       if (current?.state === "in_progress" && isStale(current, new Date())) await settle(tx, current, unknownSettlement);
     });
   }
@@ -915,7 +921,7 @@ registerPrimaryAgentLinkExchangeKind("act", async ({ db, link: verified, envelop
   const answerBytes = Buffer.byteLength(JSON.stringify(outcome.projection ?? outcome.refusal ?? {}), "utf8");
   const settledRow = await db.transaction(async (rawTx) => {
     const tx = rawTx as unknown as Db;
-    const [current] = await tx.select().from(primaryAgentLinkActs).where(eq(primaryAgentLinkActs.id, row.id)).for("update");
+    const [current] = await tx.select().from(primaryAgentLinkActs).where(receiptKey(row)).for("update");
     if (!current) return row;
     return (await settle(tx, current, { state: "settled", ...outcome, answerBytes })) ?? current;
   });
