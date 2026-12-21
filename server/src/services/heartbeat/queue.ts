@@ -6837,6 +6837,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                     requestedAt: receiptRequest.requestedAt,
                   }
                 : undefined,
+              requestedAt: wakeRequestedAt,
               resumedReceipt: Boolean(receiptRequest && executionWaitRequestId === receiptRequest.id),
               reason,
               liveRunExecutions,
