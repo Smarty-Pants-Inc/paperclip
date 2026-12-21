@@ -20837,6 +20837,7 @@ export function remoteProviderPackSeal(target: Extract<AdapterExecutionTarget, {
  * while `/var/tmp` is writable and persists across turns on every Linux box. */
 const FIXED_PI_PROVIDER_PACK_ROOT = "/var/tmp/paperclip/pi-pack";
 const providerPackPreparationLocks = new Map<string, Promise<void>>();
+// Fork: prune staged Pi pack digests that no live lease on the box names.
 const STAGED_PI_PACK_DIGEST_NAME = /^[a-f0-9]{64}$/;
 const STAGED_PI_PACK_SCRIPT = String.raw`
 set -u
