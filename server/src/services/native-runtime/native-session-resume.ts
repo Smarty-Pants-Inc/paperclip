@@ -21,7 +21,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
-import { readKeptRestart } from "./kept-restart-source.fork.js";
+import { NATIVE_RESUME_CANDIDATE_WINDOW, readKeptRestart } from "./kept-restart-source.fork.js";
 import { hasNativeExecutionStartEvidence } from "./native-execution-start-evidence.js";
 import { runPaperclipScriptEnabled } from "./run-paperclip-script-switch.js";
 import { nativeRunNeverOpened } from "./native-never-opened-run.js";
@@ -446,7 +446,6 @@ type NativeSessionResumeSelection = {
   includeProgressBarrier?: boolean;
 };
 
-const NATIVE_RESUME_CANDIDATE_WINDOW = 32;
 const INHERITED_CHECKPOINT_SOURCE_FIELDS = ["backendKind", "driverKind", "sessionId", "providerSessionId"] as const;
 
 export async function findNativeSessionResumeRun(db: Db, input: NativeSessionResumeSelection) {
@@ -463,8 +462,11 @@ export async function findNativeSessionResumeRun(db: Db, input: NativeSessionRes
   if (barrier?.supersededByFreshContinuation && input.currentRunId && !input.includeProgressBarrier) {
     const pin = await readKeptRestart(db, input, barrier);
     if (pin && !pin.stage) return { ...barrier, [keptForSuccessor]: input.currentRunId };
-    if (pin?.stage && await nativeRunHasNoProviderWork(db, input, barrier.id, { allowDispatchHandoff: true, allowProcessStartup: true })) {
-      const writer = await selectNativeSessionResumeBarrier(db, input, [barrier.id]);
+    if (pin?.stage) {
+      for (const id of pin.uploads) {
+        if (!await nativeRunHasNoProviderWork(db, input, id, { allowDispatchHandoff: true, allowProcessStartup: true })) return barrier;
+      }
+      const writer = await selectNativeSessionResumeBarrier(db, input, pin.uploads);
       if (writer?.id === pin.writerId && !writer.supersededByFreshContinuation &&
         nativeSha256(writer.runnerProfileJson.sessionCheckpoint) === pin.writerDigest) return writer;
     }
