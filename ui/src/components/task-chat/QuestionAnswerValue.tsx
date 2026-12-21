@@ -7,6 +7,20 @@ import { MarkdownBody } from "@/components/MarkdownBody";
 import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
 import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 
+// Anything the Markdown renderer could read as syntax, a link, a mention or an
+// image keeps the rich path so its rendering stays unchanged. Plain answers are
+// rendered as their exact text without asking the Markdown parser to do work.
+// Every alternative is linear in the answer's length: any '@' (a possible email
+// or mention) and any '://' (a possible link) take the rich path, so a long
+// pasted token can't make the check rescan each suffix.
+const RICH_ANSWER_CONTENT = /[\r\n\t\\`*_~\[\]@]|<\/?[A-Za-z!]|&(?:#\d+|#x[0-9a-f]+|[a-z][a-z0-9]+);|:\/\/|\bwww\.|\b[A-Z][A-Z0-9]*-\d+\b/i;
+const RICH_ANSWER_LINE_START = /^(?: {0,3}(?:#{1,6}(?:\s|$)|>|[-+](?:\s|$)|\d+[.)](?:\s|$)|-{3,}\s*$|=+\s*$)| {4}|\t)/m;
+
+export function isPlainQuestionAnswerText(text: string): boolean {
+  if (!text) return true;
+  return !RICH_ANSWER_CONTENT.test(text) && !RICH_ANSWER_LINE_START.test(text);
+}
+
 export function QuestionAnswerValue({ choices, written, plain = false, onAccent = false }: {
   choices: string[];
   written?: string | null;
@@ -25,23 +39,41 @@ export function QuestionAnswerValue({ choices, written, plain = false, onAccent 
   return <>
     {choices.length > 0 && (
       <span className="inline-flex flex-wrap items-center gap-x-1">
-        {choices.map((choice, index) => (
-          <span key={`${index}-${choice}`} className="inline">
-            {index > 0 ? ", " : null}
-            <MarkdownBody
-              className={cn("tc-question-markdown-inline", onAccent && "paperclip-markdown-on-accent")}
-              mediaMode="render"
-              linkIssueReferences={true}
-              onImageClick={handleImageClick}
-            >
-              {choice}
-            </MarkdownBody>
-          </span>
-        ))}
+        {choices.map((choice, index) => {
+          const suffix = index < choices.length - 1 ? "," : "";
+          const markdownClassName = cn("tc-question-markdown-inline", onAccent && "paperclip-markdown-on-accent");
+          if (isPlainQuestionAnswerText(choice)) {
+            return (
+              <MarkdownBody
+                key={`${index}-${choice}`}
+                plainText
+                className={markdownClassName}
+                mediaMode="render"
+                linkIssueReferences={true}
+                onImageClick={handleImageClick}
+              >
+                {`${choice}${suffix}`}
+              </MarkdownBody>
+            );
+          }
+          return (
+            <span key={`${index}-${choice}`} className="inline">
+              <MarkdownBody
+                className={markdownClassName}
+                mediaMode="render"
+                linkIssueReferences={true}
+                onImageClick={handleImageClick}
+              >
+                {choice}
+              </MarkdownBody>
+              {suffix}
+            </span>
+          );
+        })}
       </span>
     )}
     {written && (plain ? <div className="whitespace-pre-wrap">{written}</div> :
-      <MarkdownBody className={cn("tc-question-markdown", onAccent && "paperclip-markdown-on-accent")} softBreaks mediaMode="render" linkIssueReferences={true} onImageClick={handleImageClick}>{written}</MarkdownBody>)}
+      <MarkdownBody plainText={isPlainQuestionAnswerText(written)} className={cn("tc-question-markdown", onAccent && "paperclip-markdown-on-accent")} softBreaks mediaMode="render" linkIssueReferences={true} onImageClick={handleImageClick}>{written}</MarkdownBody>)}
     {image && <ImageGalleryModal items={[image]} initialIndex={0} open returnFocusRef={trigger}
       onOpenChange={open => { if (!open) setImage(null); }} />}
   </>;
