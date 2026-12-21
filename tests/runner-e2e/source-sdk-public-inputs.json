@@ -731,7 +731,7 @@
     "packages/shared/src/types/live.ts": "b90e55e4de8600c6fc17d7fa8d89079d4ae655ec",
     "packages/shared/src/types/native-finalization.ts": "c026a73003ae232fea4f7624d561493b383df358",
     "packages/shared/src/types/plugin.ts": "86e51c6a635b04849c3d00b22f305cdb8b97074d",
-    "packages/shared/src/types/primary-agent-link-act.ts": "048c9738dbc0f5dd46da338f76b77599eae2482a",
+    "packages/shared/src/types/primary-agent-link-act.ts": "2b72e3eaf9e279beb0cedcc16faae1b91c931172",
     "packages/shared/src/types/primary-agent-link.ts": "dcfebca1cf703b15d1c25db292003dcf24829039",
     "packages/shared/src/types/project.ts": "5d90cf596d6e63fd5ae5232d7217bc2e499b0e69",
     "packages/shared/src/types/quota.ts": "a0686a9afb3111a4de093f66200dc0c9152e883e",
