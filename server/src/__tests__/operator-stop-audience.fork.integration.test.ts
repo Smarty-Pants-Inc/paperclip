@@ -48,4 +48,38 @@ describeAttentionEmbeddedPostgres("a Stop hold's card audience", () => {
     for (const item of nobodyForEscalation)
       expect(item.audience).toEqual({ kind: "user", userId: escalation, reason: "escalation_owner" });
   }, 30_000);
+
+  it("routes a later review card to its reviewer, not to the earlier person who pressed Stop", async () => {
+    const { db } = h;
+    const { companyId, workerId } = await h.seedCompany("REV");
+    const presser = randomUUID(), reviewer = randomUUID();
+    for (const id of [presser, reviewer]) {
+      await db.insert(authUsers).values({ id, name: id === presser ? "Presser" : "Reviewer", email: `${id}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
+      await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: id, status: "active", membershipRole: "owner" });
+    }
+    const issueId = await h.insertIssue({
+      companyId, identifier: "REV-1", title: "Stopped then reviewed", status: "in_review",
+      assigneeAgentId: workerId, responsibleUserId: presser,
+      executionState: {
+        status: "pending", currentStageId: null, currentStageIndex: null, currentStageType: "review",
+        currentParticipant: { type: "user", userId: reviewer, agentId: null },
+        returnAssignee: null, reviewRequest: null, completedStageIds: [],
+        lastDecisionId: null, lastDecisionOutcome: null,
+      },
+    });
+    await db.insert(issueRecoveryActions).values({
+      companyId, sourceIssueId: issueId, kind: "active_run_watchdog", status: "resolved", outcome: "blocked",
+      ownerType: "board", cause: "native_continuation_requires_reconciliation", fingerprint: `stop:${randomUUID()}`,
+      nextAction: "Review the stopped run.", resolutionNote: "stopped_on_request",
+      evidence: { runId: randomUUID(), stoppedOnRequestByUserId: presser },
+    });
+    const cards = async (viewer: string) => (await attentionService(db).list(companyId, { userId: viewer, view: "mine" })).items
+      .filter(item => item.subject.id === issueId || item.subject.kind === "issue" && item.subject.id === issueId);
+    const reviewerCards = await cards(reviewer);
+    expect(reviewerCards.map(item => ({ sourceKind: item.sourceKind, audience: item.audience }))).toContainEqual({
+      sourceKind: "review", audience: { kind: "user", userId: reviewer, reason: "reviewer" },
+    });
+    for (const item of reviewerCards) expect(item.audience).not.toMatchObject({ reason: "stopped_on_request" });
+    expect((await cards(presser)).filter(item => item.sourceKind === "review")).toEqual([]);
+  }, 30_000);
 });

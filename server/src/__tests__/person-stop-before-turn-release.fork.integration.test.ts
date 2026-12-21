@@ -1,13 +1,21 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, asc, eq, ne } from "drizzle-orm";
 import { expect, it } from "vitest";
-import { authUsers, companyMemberships, heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import {
+  agents, agentWakeupRequests, authUsers, companyMemberships, heartbeatRuns, issueComments,
+  issueRecoveryActions, issues, nativeRunFinalizations,
+} from "@paperclipai/db";
 import { createAttentionServiceHarness, describeAttentionEmbeddedPostgres } from "./helpers/attention-service-harness.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
 import { settleUnrecoverableExecutions } from "../services/execution-recovery-resolution.js";
 import { attentionService } from "../services/attention.js";
 import { requestedRunCancellation } from "../services/run-cancellation.js";
+import { createHeartbeatRunPreparation } from "../services/heartbeat/run-preparation.js";
+import { createHeartbeatRunState } from "../services/heartbeat/run-state.js";
+import { extractWakeCommentIds, heartbeatService } from "../services/heartbeat.js";
+import { recoveryService } from "../services/recovery/service.js";
+import { buildImmediateExecutionPathRecoveryNoticeSeed } from "../services/recovery/stranded-notice.js";
 
 type StopCase = {
   actor: "user" | "agent" | "system";
@@ -65,15 +73,100 @@ describeAttentionEmbeddedPostgres("a person's acknowledged run-only Stop before 
   type Fixture = Awaited<ReturnType<typeof seed>>;
 
   async function release(f: Fixture) {
+    const { db } = h;
+    const preparation = createHeartbeatRunPreparation(db);
+    const runState = createHeartbeatRunState(db);
+    const heartbeat = heartbeatService(db);
+    const recovery = recoveryService(db, { enqueueWakeup: heartbeat.wakeup });
     const releaseIssue = createReleaseIssueExecution({
-      issueLock: createPostgresWakeQueueAdapter(h.db, {
-        resolveResponsibleUserId: async () => f.presser,
-        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
-        resolveSessionBeforeForWakeup: async () => null,
+      issueLock: createPostgresWakeQueueAdapter(db, {
+        resolveResponsibleUserId: async (input) => preparation.resolveResponsibleUserIdForRunSeed({
+          companyId: input.companyId,
+          contextSnapshot: input.contextSnapshot,
+          issueContext: input.issue,
+          routineEnvContext: input.routineEnvContext as Awaited<ReturnType<typeof preparation.getRoutineEnvForExecutionIssue>>,
+          requestedByActorType: input.requestedByActorType,
+          requestedByActorId: input.requestedByActorId,
+          source: input.source as Parameters<typeof preparation.resolveResponsibleUserIdForRunSeed>[0]["source"],
+          triggerDetail: input.triggerDetail as Parameters<typeof preparation.resolveResponsibleUserIdForRunSeed>[0]["triggerDetail"],
+          existingRunResponsibleUserId: input.existingRunResponsibleUserId,
+        }),
+        getRoutineEnv: input => preparation.getRoutineEnvForExecutionIssue(input.companyId, input.issue),
+        resolveSessionBeforeForWakeup: async (input) => {
+          const agent = await db.select().from(agents)
+            .where(and(eq(agents.id, input.agentId), eq(agents.companyId, input.companyId)))
+            .then(rows => rows[0] ?? null);
+          return agent ? runState.resolveSessionBeforeForWakeup(agent, input.taskKey) : null;
+        },
       }),
-      recovery: { escalateStrandedAssignedIssue: async () => {}, escalateStrandedRecoveryIssueInPlace: async () => {} },
+      recovery: {
+        escalateStrandedAssignedIssue: async (input) => {
+          const [issueRow] = await db.select().from(issues)
+            .where(and(eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId)));
+          const [runRow] = await db.select().from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.latestRun.companyId)));
+          if (!issueRow || !runRow) return;
+          await recovery.escalateStrandedAssignedIssue({
+            issue: issueRow,
+            previousStatus: input.previousStatus,
+            latestRun: runRow,
+            notice: buildImmediateExecutionPathRecoveryNoticeSeed({
+              status: issueRow.status === "todo" ? "todo" : "in_progress",
+            }),
+          });
+        },
+        escalateStrandedRecoveryIssueInPlace: async (input) => {
+          const [issueRow] = await db.select().from(issues)
+            .where(and(eq(issues.id, input.issue.id), eq(issues.companyId, input.issue.companyId)));
+          const [runRow] = await db.select().from(heartbeatRuns)
+            .where(and(eq(heartbeatRuns.id, input.latestRun.id), eq(heartbeatRuns.companyId, input.latestRun.companyId)));
+          if (!issueRow || !runRow) return;
+          await recovery.escalateStrandedRecoveryIssueInPlace({
+            issue: issueRow,
+            previousStatus: input.previousStatus,
+            latestRun: runRow,
+          });
+        },
+      },
     });
-    await releaseIssue({ companyId: f.companyId, runId: f.runId, now: new Date(), suppressImmediateRecovery: true });
+    return releaseIssue({ companyId: f.companyId, runId: f.runId, now: new Date(), suppressImmediateRecovery: true });
+  }
+
+  async function saveMessageDuringStop(f: Fixture) {
+    const { db } = h;
+    const [comment] = await db.insert(issueComments).values({
+      companyId: f.companyId, issueId: f.issueId, authorType: "user", authorUserId: f.presser,
+      body: "One message saved during the Stop",
+    }).returning();
+    await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.workerId, source: "automation", triggerDetail: "system",
+      reason: "issue_commented", status: "deferred_issue_execution",
+      requestedByActorType: "user", requestedByActorId: f.presser,
+      payload: {
+        issueId: f.issueId, commentId: comment!.id, mutation: "comment",
+        _paperclipWakeContext: {
+          issueId: f.issueId, taskId: f.issueId, commentId: comment!.id,
+          wakeCommentId: comment!.id, source: "issue.comment", wakeReason: "issue_commented",
+          wakeCommentIds: [comment!.id],
+        },
+      },
+    });
+    return comment!;
+  }
+
+  async function deliveredMessages(f: Fixture) {
+    const { db } = h;
+    const runs = await db.select().from(heartbeatRuns).where(and(
+      eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.agentId, f.workerId),
+      ne(heartbeatRuns.id, f.runId),
+    )).orderBy(asc(heartbeatRuns.createdAt));
+    const receipts = await db.select().from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, f.companyId), eq(agentWakeupRequests.agentId, f.workerId),
+    ));
+    return {
+      runs: runs.map(run => ({ id: run.id, status: run.status, wakeCommentIds: extractWakeCommentIds(run.contextSnapshot) })),
+      receipts: receipts.map(row => ({ id: row.id, status: row.status, runId: row.runId })),
+    };
   }
 
   async function snapshot(f: Fixture) {
@@ -97,22 +190,39 @@ describeAttentionEmbeddedPostgres("a person's acknowledged run-only Stop before 
 
   async function runCase(options: StopCase) {
     const f = await seed(options);
+    const comment = options.actor === "user" && !options.dispatched && options.beforeProviderTurn && options.acknowledged !== false
+      ? await saveMessageDuringStop(f)
+      : null;
     await release(f);
     const released = await snapshot(f);
     await settleUnrecoverableExecutions(h.db, new Date());
+    await release(f);
+    await heartbeatService(h.db).resumeDeferredExecutionReceipts({ companyId: f.companyId });
     const settled = await snapshot(f);
-    return { fixture: f, released, settled };
+    return { fixture: f, comment, released, settled };
   }
 
   const unblocked = { runStatus: "cancelled", status: "in_progress", holds: [], cards: [], managerCards: [] };
 
-  it("leaves the task alone, as a dispatched Stop does, when a person's acknowledged run-only Stop dispatched nothing and ran no provider turn", async () => {
+  it("leaves the task alone, as a dispatched Stop does, when a person's acknowledged run-only Stop dispatched nothing and ran no provider turn, and delivers a message saved during the Stop once after cleanup", async () => {
     const beforeTurn = await runCase({ actor: "user", dispatched: false, beforeProviderTurn: true });
     const dispatched = await runCase({ actor: "user", dispatched: true, beforeProviderTurn: false });
     expect(dispatched.released).toEqual(unblocked);
     expect(dispatched.settled).toEqual(unblocked);
     expect(beforeTurn.released).toEqual(dispatched.released);
     expect(beforeTurn.settled).toEqual(dispatched.settled);
+    const delivered = await deliveredMessages(beforeTurn.fixture);
+    expect(beforeTurn.comment).not.toBeNull();
+    expect(delivered.runs).toHaveLength(1);
+    expect(delivered.runs[0]).toMatchObject({ status: "queued", wakeCommentIds: [beforeTurn.comment!.id] });
+    expect(delivered.receipts).toHaveLength(1);
+    expect(delivered.receipts[0]).toMatchObject({ status: "queued", runId: delivered.runs[0]!.id });
+    // A second real follow-up pass after cleanup does not deliver the saved message again.
+    await release(beforeTurn.fixture);
+    await heartbeatService(h.db).resumeDeferredExecutionReceipts({ companyId: beforeTurn.fixture.companyId });
+    const again = await deliveredMessages(beforeTurn.fixture);
+    expect(again.runs).toHaveLength(1);
+    expect(again.receipts.filter(row => row.runId === again.runs[0]!.id)).toHaveLength(1);
   }, 60_000);
 
   it("keeps the release and recovery handling of a person's unacknowledged Stop, carding the presser", async () => {

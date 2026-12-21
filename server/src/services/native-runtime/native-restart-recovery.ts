@@ -839,6 +839,23 @@ export const NATIVE_PROVIDER_PROCESS_EVENT_TYPES = [
   "provider.rpc_result",
 ] as const;
 
+/** Every durable event that can show provider work. A missing checkpoint
+ * proves nothing; this wider set keeps a recorded turn or tool start from
+ * being mistaken for an empty bootstrap. */
+const PROVIDER_WORK_EVIDENCE_EVENT_TYPES = [
+  ...NATIVE_PROVIDER_PROCESS_EVENT_TYPES,
+  "turn.accepted",
+  "turn.submitted",
+  "turn.completed",
+  "turn.failed",
+  "turn.cancelled",
+  "turn.interrupted",
+  "tool.execution.started",
+  "tool.execution.completed",
+  "item.started",
+  "item.completed",
+] as const;
+
 function parsedProcessStart(value: unknown): Date | null {
   const parsed = typeof value === "string" ? new Date(value) : null;
   return parsed && !Number.isNaN(parsed.getTime()) ? parsed : null;
@@ -956,6 +973,9 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
   hasCheckpoint: boolean;
   checkpointIdentityMatches?: boolean;
   hasProviderEvidence: boolean;
+  /** Runner-emitted or provider work evidence that a turn or tool may have
+   * run. A missing checkpoint alone does not prove no provider turn ran. */
+  hasRunnerEvidence?: boolean;
   checkpointFailed?: boolean;
   stagedAttachmentVerified?: boolean;
   providerAttempt?: number;
@@ -1038,7 +1058,7 @@ export function classifyNativeRunnerRecoveryEvidence(input: {
       reason: "dead_runner_with_exact_provider_checkpoint",
     };
   }
-  if (!input.hasCheckpoint && !input.hasProviderEvidence) {
+  if (!input.hasCheckpoint && !input.hasProviderEvidence && input.hasRunnerEvidence !== true) {
     return {
       claimKind: "bootstrap_incomplete",
       reason: "dead_runner_before_provider_identity",
@@ -1339,7 +1359,6 @@ async function retireRetryableNativeRun(
             finishedAt: run.finishedAt ?? now,
             error: null,
             errorCode: cancelledErrorCode,
-            controllerLeaseOwner: null,
             controllerLeaseExpiresAt: null,
           }
         : {}),
@@ -1430,7 +1449,7 @@ async function settleUnstartedNativeStop(tx: Db, input: {
   const [updatedRun] = await tx.update(heartbeatRuns).set({
     status: "cancelled", executionStatusDeliveryId: randomUUID(), finishedAt: run.finishedAt ?? now,
     error: null, errorCode: run.errorCode === "native_restart_recovery_blocked" ? null : run.errorCode,
-    controllerLeaseOwner: null, controllerLeaseExpiresAt: null, executionControlDeadlineAt: null,
+    controllerLeaseExpiresAt: null, executionControlDeadlineAt: null,
     resultJson, nativePhase: "terminal_failure", nativePhaseUpdatedAt: now, updatedAt: now,
   }).where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).returning();
   await notifyNativeStatusReassessment(tx, { companyId: run.companyId, issueId: coordinator.issueId });
@@ -2161,7 +2180,7 @@ export async function claimNativeRestartRecoveries(input: {
         .where(
           and(
             eq(heartbeatRunEvents.runId, row.run.id),
-            inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES]),
+            inArray(heartbeatRunEvents.eventType, [...PROVIDER_WORK_EVIDENCE_EVENT_TYPES]),
           ),
         )
         .orderBy(desc(heartbeatRunEvents.id))
@@ -2398,6 +2417,7 @@ export async function claimNativeRestartRecoveries(input: {
       const priorInterruptionStart = previousInterruptionStartedAt(row.coordinator.recoveryHistory);
       const progressInterruptionStartedAt = !interruptionProgressed && priorInterruptionStart !== null
         ? priorInterruptionStart : now.getTime();
+      const hasRunnerEvidence = await hasNativeRunnerOriginatedEvidence(tx, row.run);
       const classification = classifyNativeRunnerRecoveryEvidence({
         remoteSandbox: remoteSandbox || Boolean(pluginTask && durableAuthority) || portablePreparation,
         unclaimedBootstrap: unclaimedBootstrap || portablePreparation && row.coordinator.attempt === 0,
@@ -2424,6 +2444,7 @@ export async function claimNativeRestartRecoveries(input: {
           checkpointIdentityMatches &&
           (!remoteSandbox || remoteWorkspace !== null),
         hasProviderEvidence: hasProviderEvidence && !portablePreparation && !(unclaimedBootstrap && inheritedCheckpointOnly),
+        hasRunnerEvidence,
         checkpointFailed:
           (checkpointRecord.terminal as Record<string, unknown> | undefined)
             ?.runTerminalState === "failed" &&

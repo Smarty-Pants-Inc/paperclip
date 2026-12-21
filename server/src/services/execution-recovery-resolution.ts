@@ -1277,6 +1277,7 @@ export async function settleUnrecoverableExecutions(
         // lane, which takes over the settled hold; the held sweep follows it.
         let freshLimitReached = false;
         let stoppedOnRequestByUserId: string | null = null;
+        let stoppedOnRequestBlockerKey: string | null = null;
         if (current && !isInterruptedNativePreparationCandidate(run)) {
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
@@ -1341,6 +1342,9 @@ export async function settleUnrecoverableExecutions(
           if (task.status !== "blocked" && isInterruptedNativePreparationCandidate(run)) {
             nativeBootstrapFailureBlock = { runId: run.id, statusVersion: projected!.statusVersion, previousStatus: task.status };
           }
+          if (stoppedOnRequestByUserId && projected?.blockedTransitionAt) {
+            stoppedOnRequestBlockerKey = `blocked-owner:${task.id}:${projected.blockedTransitionAt.toISOString()}`;
+          }
         }
         // A legacy preparation that outlived its controller or lease reached
         // this refusal without cleanup proof. Hand it off, never acknowledge it.
@@ -1364,6 +1368,7 @@ export async function settleUnrecoverableExecutions(
               ...(nativeBootstrapFailureBlock ? { nativeBootstrapFailureBlock } : {}),
               ...(legacyCancellationBlock ? { legacyCancellationBlock } : {}),
               ...(stoppedOnRequestByUserId ? { stoppedOnRequestByUserId } : {}),
+              ...(stoppedOnRequestBlockerKey ? { stoppedOnRequestBlockerKey } : {}),
               ...(freshLimitReached
                 ? {
                     [FRESH_CONTINUATION_CHECK_KEY]: {

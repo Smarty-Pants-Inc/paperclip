@@ -52,7 +52,6 @@ export type IssueAudienceContext = {
   assigneeUserId: string | null;
   instigatorUserId: string | null;
   responsibleUserId?: string | null;
-  stoppedOnRequestByUserId?: string | null;
   issueStatus?: string | null;
   projectOwnerUserId?: string | null;
 };
@@ -443,8 +442,7 @@ export function resolveAttentionAudience(
   if (input.addresseeUserId) return { kind: "user", userId: input.addresseeUserId, reason: "addressee" };
   if (input.requestedByUserId) return { kind: "user", userId: input.requestedByUserId, reason: "requester" };
   if (input.ownerUserId) return { kind: "user", userId: input.ownerUserId, reason: "assignee" };
-  const stoppedBy = input.stoppedOnRequestByUserId ?? ctx?.stoppedOnRequestByUserId;
-  if (stoppedBy) return { kind: "user", userId: stoppedBy, reason: "stopped_on_request" };
+  if (input.stoppedOnRequestByUserId) return { kind: "user", userId: input.stoppedOnRequestByUserId, reason: "stopped_on_request" };
   if (ctx?.conversationUserId) return { kind: "user", userId: ctx.conversationUserId, reason: "conversation" };
   if (input.reviewParticipantUserId) return { kind: "user", userId: input.reviewParticipantUserId, reason: "reviewer" };
   if (ctx?.assigneeUserId) return { kind: "user", userId: ctx.assigneeUserId, reason: "assignee" };

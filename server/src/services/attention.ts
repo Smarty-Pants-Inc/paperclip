@@ -4,7 +4,7 @@ import { attachProviderRetryChains, groupProviderLimits, recoveredProviderRuns, 
 import { shouldInvalidateAttentionSummaryForHeartbeatRunEventInsert, shouldInvalidateAttentionSummaryForLiveEvent } from "./attention-live-invalidation.js";
 import { ATTENTION_BUDGET_WARNING_PERCENT, readRunIssueId, requiresReviewAttention, terminalBlockerRequiresAttention } from "./attention-source-eligibility.js";
 import { firstApprovalIssueId } from "./approval-visibility.js";
-import { Param, SQL, StringChunk, and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
+import { Param, SQL, StringChunk, and, asc, desc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1360,7 +1360,6 @@ export async function resolveIssueAudienceContextMap(
     conversationUserId: string | null;
     assigneeUserId: string | null;
     responsibleUserId: string | null;
-    stoppedOnRequestByUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
   }>();
@@ -1418,18 +1417,6 @@ export async function resolveIssueAudienceContextMap(
               and cm.principal_id = ${projects.decisionOwnerUserId}
               and cm.status = 'active'
           ) then ${projects.decisionOwnerUserId} else null end`,
-          stoppedOnRequestByUserId: sql<string | null>`(select ra.evidence->>'stoppedOnRequestByUserId'
-            from ${issueRecoveryActions} ra
-            where ra.company_id = ${companyId}
-              and ra.source_issue_id = ${issues.id}
-              and ra.evidence ? 'stoppedOnRequestByUserId'
-              and exists (select 1 from ${companyMemberships} cm
-                where cm.company_id = ${companyId}
-                  and cm.principal_type = 'user'
-                  and cm.principal_id = ra.evidence->>'stoppedOnRequestByUserId'
-                  and cm.status = 'active')
-            order by ra.updated_at desc, ra.id desc
-            limit 1)`,
           p1Id: parent1.id,
           p1ParentId: parent1.parentId,
           p1CreatedByUserId: parent1.createdByUserId,
@@ -1461,7 +1448,6 @@ export async function resolveIssueAudienceContextMap(
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
         responsibleUserId: row.responsibleUserId,
-        stoppedOnRequestByUserId: row.stoppedOnRequestByUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
       });
@@ -1518,12 +1504,60 @@ export async function resolveIssueAudienceContextMap(
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
       responsibleUserId: context?.responsibleUserId ?? null,
-      stoppedOnRequestByUserId: context?.stoppedOnRequestByUserId ?? null,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
   }
   return result;
+}
+
+
+/** The person whose Stop settled the hold that owns each current blocked transition.
+ * Keyed by the same `blocked-owner:<issue>:<transition>` dedup key as the blocker card,
+ * so a later blocker or review card on the same task never inherits an old presser. */
+async function stoppedOnRequestPresserByBlockedOwnerKey(
+  db: Db,
+  companyId: string,
+  blockedIssues: ReadonlyArray<Pick<BlockedAttentionIssue, "id" | "blockedTransitionAt">>,
+): Promise<Map<string, string>> {
+  const byKey = new Map<string, string>();
+  if (blockedIssues.length === 0) return byKey;
+  const issueIds = [...new Set(blockedIssues.map((issue) => issue.id))];
+  const rows = await db
+    .select({
+      sourceIssueId: issueRecoveryActions.sourceIssueId,
+      presser: sql<string>`${issueRecoveryActions.evidence}->>'stoppedOnRequestByUserId'`,
+      blockerKey: sql<string | null>`${issueRecoveryActions.evidence}->>'stoppedOnRequestBlockerKey'`,
+      resolvedAt: issueRecoveryActions.resolvedAt,
+      updatedAt: issueRecoveryActions.updatedAt,
+    })
+    .from(issueRecoveryActions)
+    .where(and(
+      eq(issueRecoveryActions.companyId, companyId),
+      inArray(issueRecoveryActions.sourceIssueId, issueIds),
+      eq(issueRecoveryActions.status, "resolved"),
+      sql`${issueRecoveryActions.evidence} ? 'stoppedOnRequestByUserId'`,
+      sql`exists (select 1 from ${companyMemberships} cm
+        where cm.company_id = ${companyId}
+          and cm.principal_type = 'user'
+          and cm.principal_id = ${issueRecoveryActions.evidence}->>'stoppedOnRequestByUserId'
+          and cm.status = 'active')`,
+    ))
+    .orderBy(desc(issueRecoveryActions.updatedAt), desc(issueRecoveryActions.id));
+  const issuesById = new Map(blockedIssues.map((issue) => [issue.id, issue]));
+  for (const row of rows) {
+    if (row.blockerKey) {
+      if (!byKey.has(row.blockerKey)) byKey.set(row.blockerKey, row.presser);
+      continue;
+    }
+    const issue = issuesById.get(row.sourceIssueId);
+    if (!issue?.blockedTransitionAt) continue;
+    const settledAt = row.resolvedAt ?? row.updatedAt;
+    if (Math.abs(settledAt.getTime() - issue.blockedTransitionAt.getTime()) > 1_000) continue;
+    const key = `blocked-owner:${issue.id}:${issue.blockedTransitionAt.toISOString()}`;
+    if (!byKey.has(key)) byKey.set(key, row.presser);
+  }
+  return byKey;
 }
 
 /** The task is locked first, as in resolution, before locking its interaction.
@@ -1932,6 +1966,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           });
         }
 
+        const stoppedPresserByBlockedOwnerKey = await stoppedOnRequestPresserByBlockedOwnerKey(readDb, companyId, blockedIssues);
         const terminalCandidates = new Map<string, {
           issue: BlockedAttentionIssue;
           issueSummary: IssueSummaryRow | IssueSubjectRow | null;
@@ -1988,6 +2023,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
               ownerUserId: descriptor.owner && typeof descriptor.owner === "object" && "userId" in descriptor.owner
                 ? descriptor.owner.userId
                 : null,
+              stoppedOnRequestByUserId: stoppedPresserByBlockedOwnerKey.get(ownerDedupKey) ?? null,
             }, {
               content: { action: descriptor.action },
               since: issue.blockedTransitionAt,

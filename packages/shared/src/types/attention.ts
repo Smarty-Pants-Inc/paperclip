@@ -273,6 +273,8 @@ export type AttentionAudienceReason =
   | "instigator"
   | "responsible"
   | "requester"
+  /** The person whose Stop left the card waiting for them. */
+  | "stopped_on_request"
   /** The company's default decision owner (task 1d-lite). */
   | "escalation_owner"
   /** The decision owner of the card's project (task 1d). */
