@@ -1,0 +1,517 @@
+// test-budget:allow-standalone-db: fork-only RED for the low-trust child stop relay across native and recovery paths; the upstream relay suites are not in this base.
+import { randomUUID } from "node:crypto";
+import express from "express";
+import request from "supertest";
+import { and, eq } from "drizzle-orm";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  activityLog,
+  agentWakeupRequests,
+  agents,
+  authUsers,
+  companies,
+  completionContracts,
+  createDb,
+  heartbeatRuns,
+  issueComments,
+  issues,
+  nativeRunFinalizations,
+  nativeRunResults,
+  workAssessments,
+} from "@paperclipai/db";
+import { errorHandler } from "../middleware/index.js";
+import { issueRoutes } from "../routes/issues.js";
+import { heartbeatService } from "../services/heartbeat.js";
+import { recoveryService } from "../services/recovery/index.js";
+import { commitNativeStatusDecision } from "../services/native-runtime/status-decision-committer.js";
+import {
+  NATIVE_STATUS_ARBITER_POLICY_VERSION,
+  type NativeStatusDecision,
+} from "../services/native-runtime/status-arbiter.js";
+import {
+  getEmbeddedPostgresTestSupport,
+  startEmbeddedPostgresTestDatabase,
+} from "./helpers/embedded-postgres.js";
+import { seedCompanyWithBoardAccess } from "./helpers/route-test-harness.js";
+
+const support = await getEmbeddedPostgresTestSupport();
+const describePostgres = support.supported ? describe : describe.skip;
+
+type RelayFixture = {
+  companyId: string;
+  boardActor: Express.Request["actor"];
+  parentAgentId: string;
+  childAgentId: string;
+  parentId: string;
+  childId: string;
+  childIdentifier: string;
+};
+
+type NativeRelayFixture = RelayFixture & {
+  runId: string;
+  assessmentId: string;
+  priorStatusVersion: number;
+  priorDecisionId: string | null;
+};
+
+function waitForCondition(assertion: () => Promise<void>, timeoutMs = 5_000) {
+  return vi.waitFor(assertion, { timeout: timeoutMs, interval: 50 });
+}
+
+describePostgres("low-trust child stop relay on every path", () => {
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let db: ReturnType<typeof createDb>;
+
+  beforeAll(async () => {
+    database = await startEmbeddedPostgresTestDatabase("paperclip-low-trust-stop-relay-");
+    db = createDb(database.connectionString, { maxConnections: 4 });
+  }, 60_000);
+
+  afterAll(async () => {
+    await db?.$client.end({ timeout: 0 });
+    await database?.cleanup();
+  });
+
+  async function seedRelayFixture(options: { nativeRun?: boolean } = {}) {
+    const { companyId, userId, actor: boardActor } = await seedCompanyWithBoardAccess(db, "Low-trust stop relay");
+    await db.insert(authUsers).values({
+      id: userId,
+      name: "Relay board",
+      email: `${userId}@example.test`,
+      emailVerified: true,
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    const prefix = `LT${companyId.replaceAll("-", "").slice(0, 6).toUpperCase()}`;
+    await db
+      .update(companies)
+      .set({ defaultResponsibleUserId: userId, issuePrefix: prefix })
+      .where(eq(companies.id, companyId));
+    const [parentAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Parent owner",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {
+          command: process.execPath,
+          args: ["-e", "process.exit(0)"],
+        },
+        status: "active",
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+        permissions: {},
+      })
+      .returning();
+    const [childAgent] = await db
+      .insert(agents)
+      .values({
+        companyId,
+        name: "Contained child",
+        role: "engineer",
+        adapterType: "process",
+        adapterConfig: {},
+        status: "active",
+        runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+        permissions: {},
+      })
+      .returning();
+    const [parent] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        title: "Parent task",
+        identifier: `${prefix}-1`,
+        issueNumber: 1,
+        status: "in_progress",
+        assigneeAgentId: parentAgent!.id,
+      })
+      .returning();
+    const [child] = await db
+      .insert(issues)
+      .values({
+        companyId,
+        parentId: parent!.id,
+        title: "Contained child task",
+        identifier: `${prefix}-2`,
+        issueNumber: 2,
+        status: "in_progress",
+        assigneeAgentId: childAgent!.id,
+      })
+      .returning();
+    await db
+      .update(agents)
+      .set({
+        permissions: {
+          trustPreset: "low_trust_review",
+          authorizationPolicy: {
+            trustBoundary: {
+              mode: "low_trust_review",
+              companyId,
+              rootIssueId: child!.id,
+            },
+          },
+        },
+      })
+      .where(eq(agents.id, childAgent!.id));
+
+    const fixture: RelayFixture = {
+      companyId,
+      boardActor: boardActor as unknown as Express.Request["actor"],
+      parentAgentId: parentAgent!.id,
+      childAgentId: childAgent!.id,
+      parentId: parent!.id,
+      childId: child!.id,
+      childIdentifier: child!.identifier ?? child!.id,
+    };
+    if (!options.nativeRun) return fixture;
+
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    const assessmentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId,
+      issueId: child!.id,
+      revision: 1,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "low-trust-stop-relay-red",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "1", objective: "Stop relay RED fixture", criteria: [] },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: childAgent!.id,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: child!.id,
+      completionContractId: contractId,
+      completionContractSha256: `contract-${contractId}`,
+      contextSnapshot: { issueId: child!.id },
+    });
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId,
+      issueId: child!.id,
+      runId,
+      completionContractId: contractId,
+      serverFingerprint: `fp-${resultId}`,
+      schemaStatus: "accepted",
+      resultJson: {},
+      canonicalSha256: `sha-${resultId}`,
+    });
+    await db.insert(workAssessments).values({
+      id: assessmentId,
+      companyId,
+      issueId: child!.id,
+      runId,
+      contractId,
+      resultId,
+      triggerKind: "native_result",
+      triggerActorCompanyId: companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: child!.statusVersion,
+      policyVersion: "low-trust-stop-relay-red",
+      assessmentJson: {},
+      inputDigest: `assessment-${assessmentId}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId,
+      companyId,
+      issueId: child!.id,
+      phase: "arbitrating",
+      resultId,
+    });
+    const nativeFixture: NativeRelayFixture = {
+      ...fixture,
+      runId,
+      assessmentId,
+      priorStatusVersion: child!.statusVersion,
+      priorDecisionId: child!.lastStatusDecisionId,
+    };
+    return nativeFixture;
+  }
+
+  async function commitNativeStatus(fixture: NativeRelayFixture, status: "blocked" | "cancelled") {
+    const decision: NativeStatusDecision = {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: status,
+      toStatus: status,
+      reasonCode: "low_trust_stop_relay_test",
+      unblockDescriptor: null,
+      effects: [],
+    };
+    return commitNativeStatusDecision({
+      db,
+      companyId: fixture.companyId,
+      issueId: fixture.childId,
+      runId: fixture.runId,
+      assessmentId: fixture.assessmentId,
+      priorStatus: "in_progress",
+      priorStatusVersion: fixture.priorStatusVersion,
+      priorDecisionId: fixture.priorDecisionId,
+      decision,
+    });
+  }
+
+  function routeApp(actor: Express.Request["actor"]) {
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = actor;
+      next();
+    });
+    app.use("/api", issueRoutes(db, {} as never));
+    app.use(errorHandler);
+    return app;
+  }
+
+  async function parentRelayState(parentId: string, parentAgentId: string, childId: string) {
+    const comments = await db
+      .select()
+      .from(issueComments)
+      .where(eq(issueComments.issueId, parentId));
+    const wakes = await db
+      .select()
+      .from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, parentAgentId));
+    const commentWakes = wakes.filter((wake) => wake.reason === "issue_commented");
+    const activities = await db
+      .select()
+      .from(activityLog)
+      .where(
+        and(
+          eq(activityLog.entityId, parentId),
+          eq(activityLog.action, "issue.comment_added"),
+        ),
+      );
+    return { comments, wakes, commentWakes, activities, childId };
+  }
+
+  async function expectOneRelay(
+    fixture: RelayFixture,
+    status: "blocked" | "cancelled",
+  ) {
+    const state = await parentRelayState(
+      fixture.parentId,
+      fixture.parentAgentId,
+      fixture.childId,
+    );
+    expect(
+      state.comments,
+      `parent comments: ${state.comments.map((comment) => `${comment.authorType}:${comment.body}`).join(" || ")}`,
+    ).toHaveLength(1);
+    const relay = state.comments[0]!;
+    expect(relay).toMatchObject({
+      authorType: "system",
+      body: expect.stringContaining(`transitioned to \`${status}\``),
+    });
+    expect(relay.body).toContain(fixture.childIdentifier);
+    expect(
+      state.commentWakes,
+      "parent issue_commented wakes",
+    ).toHaveLength(1);
+    expect(state.commentWakes[0]).toMatchObject({
+      reason: "issue_commented",
+      payload: expect.objectContaining({
+        issueId: fixture.parentId,
+        commentId: relay.id,
+      }),
+    });
+    expect(state.activities, "parent child_stop_relay activities").toHaveLength(1);
+    expect(state.activities[0]!.details).toMatchObject({
+      source: "child_stop_relay",
+      commentId: relay.id,
+      childIssueId: fixture.childId,
+      childStatus: status,
+    });
+    return state;
+  }
+
+  it("CONTROL: a board route PATCH of a low-trust child to blocked writes one relay and one wake, and a second move writes none", async () => {
+    const fixture = await seedRelayFixture();
+    const app = routeApp(fixture.boardActor);
+
+    const blockPatch = {
+      status: "blocked",
+      unblockDescriptor: { owner: "board", action: "Inspect the contained child" },
+    };
+    const first = await request(app)
+      .patch(`/api/issues/${fixture.childId}`)
+      .send(blockPatch);
+    expect(first.status, JSON.stringify(first.body)).toBe(200);
+
+    await waitForCondition(async () => {
+      const state = await parentRelayState(
+        fixture.parentId,
+        fixture.parentAgentId,
+        fixture.childId,
+      );
+      expect(
+        state.commentWakes,
+        `wakes: ${JSON.stringify(state.wakes.map((wake) => ({ reason: wake.reason, status: wake.status, error: wake.error })))}`,
+      ).toHaveLength(1);
+    });
+    await heartbeatService(db).drainActiveRunExecutions();
+    await expectOneRelay(fixture, "blocked");
+
+    const reopened = await request(app)
+      .patch(`/api/issues/${fixture.childId}`)
+      .send({ status: "in_progress" });
+    expect(reopened.status, JSON.stringify(reopened.body)).toBe(200);
+    const second = await request(app)
+      .patch(`/api/issues/${fixture.childId}`)
+      .send(blockPatch);
+    expect(second.status, JSON.stringify(second.body)).toBe(200);
+
+    await heartbeatService(db).drainActiveRunExecutions();
+    await expectOneRelay(fixture, "blocked");
+  }, 60_000);
+
+  it("RED: a low-trust child's own native status decision to blocked relays to its parent and wakes the parent's assignee", async () => {
+    const fixture = await seedRelayFixture({ nativeRun: true });
+
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
+    expect(committed.replayed).toBe(false);
+    await expectOneRelay(fixture, "blocked");
+
+    const replayed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
+    expect(replayed.replayed).toBe(true);
+    await expectOneRelay(fixture, "blocked");
+  }, 60_000);
+
+  it("RED: a low-trust child's own native status decision to cancelled relays to its parent and wakes the parent's assignee", async () => {
+    const fixture = await seedRelayFixture({ nativeRun: true });
+
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "cancelled");
+    expect(committed.replayed).toBe(false);
+    await expectOneRelay(fixture, "cancelled");
+
+    const replayed = await commitNativeStatus(fixture as NativeRelayFixture, "cancelled");
+    expect(replayed.replayed).toBe(true);
+    await expectOneRelay(fixture, "cancelled");
+  }, 60_000);
+
+  it("RED: a recovery move of a low-trust child to blocked relays to its parent and wakes the parent's assignee", async () => {
+    const fixture = await seedRelayFixture();
+    const [child] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, fixture.childId));
+    const recovery = recoveryService(db, {
+      enqueueWakeup: async () => undefined as never,
+    });
+
+    await recovery.escalateStrandedRecoveryIssueInPlace({
+      issue: child!,
+      previousStatus: "in_progress",
+      latestRun: null,
+    });
+
+    const [after] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, fixture.childId));
+    expect(after?.status).toBe("blocked");
+    await expectOneRelay(fixture, "blocked");
+  }, 60_000);
+
+  it("RED: a second native block of the same child writes no second relay (the key dedupes)", async () => {
+    const fixture = await seedRelayFixture({ nativeRun: true });
+    const committed = await commitNativeStatus(fixture as NativeRelayFixture, "blocked");
+    expect(committed.replayed).toBe(false);
+    await expectOneRelay(fixture, "blocked");
+
+    const app = routeApp(fixture.boardActor);
+    const reopened = await request(app)
+      .patch(`/api/issues/${fixture.childId}`)
+      .send({ status: "in_progress" });
+    expect(reopened.status, JSON.stringify(reopened.body)).toBe(200);
+    const [child] = await db
+      .select()
+      .from(issues)
+      .where(eq(issues.id, fixture.childId));
+    expect(child?.status).toBe("in_progress");
+
+    const contractId = randomUUID();
+    const resultId = randomUUID();
+    const assessmentId = randomUUID();
+    const runId = randomUUID();
+    await db.insert(completionContracts).values({
+      id: contractId,
+      companyId: fixture.companyId,
+      issueId: fixture.childId,
+      revision: 2,
+      schemaVersion: "paperclip.completion-contract.v1",
+      policyVersion: "low-trust-stop-relay-red",
+      risk: "standard",
+      completionAuthority: "server_arbiter",
+      incompleteCriteriaPolicy: "preserve_non_terminal",
+      contractJson: { revision: "2", objective: "Stop relay RED fixture", criteria: [] },
+      canonicalSha256: `contract-${contractId}`,
+      createdByActorType: "system",
+      createdByActorId: "test",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId: fixture.companyId,
+      agentId: fixture.childAgentId,
+      status: "running",
+      runtimeMode: "native",
+      nativeIssueId: fixture.childId,
+      completionContractId: contractId,
+      completionContractSha256: `contract-${contractId}`,
+      contextSnapshot: { issueId: fixture.childId },
+    });
+    await db.insert(nativeRunResults).values({
+      id: resultId,
+      companyId: fixture.companyId,
+      issueId: fixture.childId,
+      runId,
+      completionContractId: contractId,
+      serverFingerprint: `fp-${resultId}`,
+      schemaStatus: "accepted",
+      resultJson: {},
+      canonicalSha256: `sha-${resultId}`,
+    });
+    await db.insert(workAssessments).values({
+      id: assessmentId,
+      companyId: fixture.companyId,
+      issueId: fixture.childId,
+      runId,
+      contractId,
+      resultId,
+      triggerKind: "native_result",
+      triggerActorCompanyId: fixture.companyId,
+      priorIssueStatus: "in_progress",
+      priorStatusVersion: child!.statusVersion,
+      policyVersion: "low-trust-stop-relay-red",
+      assessmentJson: {},
+      inputDigest: `assessment-${assessmentId}`,
+    });
+    await db.insert(nativeRunFinalizations).values({
+      runId,
+      companyId: fixture.companyId,
+      issueId: fixture.childId,
+      phase: "arbitrating",
+      resultId,
+    });
+
+    const second = await commitNativeStatus({
+      ...fixture,
+      runId,
+      assessmentId,
+      priorStatusVersion: child!.statusVersion,
+      priorDecisionId: child!.lastStatusDecisionId,
+    }, "blocked");
+    expect(second.replayed).toBe(false);
+    await expectOneRelay(fixture, "blocked");
+  }, 60_000);
+});
