@@ -7063,7 +7063,16 @@ async function verifyPriorRunnerdStateForSessionScope(input: {
     const sameScope = priorExecution.binding.runId === input.identity.runId &&
       nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution);
     if (!sameScope) return "scope_mismatch";
-    const lifecycle = await runnerdAuthorityLifecycleWithVerifiedBackup(input);
+    // The suspended backup belongs to the terminal owner, whose Pi model can
+    // differ from the new turn's. Rebuild its exact provider input only; all
+    // current workspace, session, contract and directory checks still apply.
+    const changedPiModel = priorExecution.binding.runId !== input.execution.binding.runId &&
+      priorExecution.provider.kind === "pi_rpc" && input.execution.provider.kind === "pi_rpc" &&
+      priorExecution.provider.model !== input.execution.provider.model &&
+      nativeSessionProvidersMatchAcrossPiSelections(priorExecution.provider, input.execution.provider);
+    const lifecycle = await runnerdAuthorityLifecycleWithVerifiedBackup(changedPiModel
+      ? { ...input, execution: { ...input.execution, provider: priorExecution.provider } as NativeExecutionInput }
+      : input);
     if (lifecycle === "suspended") return "verified";
     const directLifecycle = runnerdAuthorityLifecycle(
       input.root,
