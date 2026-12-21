@@ -467,6 +467,14 @@ export function createPostgresWatchdogAdapter(db: Db): WatchdogRunReader & Watch
       await tx.select({ id: issues.id }).from(issues)
         .where(and(eq(issues.id, input.sourceIssue.id), eq(issues.companyId, companyId)))
         .for("update");
+      // Fork: lock the evaluation issue before any run row too. The evaluation updates
+      // below lock that issue row; locking it after heartbeat_runs would invert
+      // issues -> native_run_finalizations -> heartbeat_runs.
+      if (input.existingEvaluation && !isTerminalIssueStatus(input.existingEvaluation.status)) {
+        await tx.select({ id: issues.id }).from(issues)
+          .where(and(eq(issues.id, input.existingEvaluation.id), eq(issues.companyId, companyId)))
+          .for("update");
+      }
       let resultJson: ReturnType<typeof foldResult>;
       if (input.admission) {
         // The issue is locked above; lock the run next, then decide on the locked row by the database clock:

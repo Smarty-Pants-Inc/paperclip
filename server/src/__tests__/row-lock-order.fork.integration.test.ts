@@ -382,12 +382,67 @@ function rawSqlLocks(template: string, aliases: Map<string, LockTable>): LockTab
   return events.sort((a, b) => a.order - b.order).map((event) => event.table);
 }
 
+type LocalHelperDefinition = {
+  name: string;
+  params: string[];
+  bodyStart: number;
+  bodyEnd: number;
+};
+
+function findLocalHelperDefinitions(src: string): Map<string, LocalHelperDefinition> {
+  const defs = new Map<string, LocalHelperDefinition>();
+  const record = (name: string, paramsText: string, openBrace: number) => {
+    const closeBrace = scanBalanced(src, openBrace, "{", "}");
+    if (closeBrace < 0) return;
+    const params = [...paramsText.matchAll(/(?:^|,)\s*(?:\.\.\.)?([A-Za-z_$][\w$]*)/g)].map((m) => m[1]!);
+    defs.set(name, { name, params, bodyStart: openBrace + 1, bodyEnd: closeBrace });
+  };
+  for (const match of src.matchAll(/\b(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(([^)]*)\)(?:\s*:\s*[^{]+)?\s*\{/g)) {
+    const openBrace = (match.index ?? 0) + match[0].lastIndexOf("{");
+    record(match[1]!, match[2]!, openBrace);
+  }
+  for (const match of src.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:async\s*)?(?:<[^>]*>\s*)?\(([^)]*)\)(?:\s*:[^=]+)?\s*=>\s*\{/g)) {
+    const openBrace = (match.index ?? 0) + match[0].lastIndexOf("{");
+    record(match[1]!, match[2]!, openBrace);
+  }
+  return defs;
+}
+
+function splitTopLevelArguments(text: string): string[] {
+  const args: string[] = [];
+  let depth = 0;
+  let inStr: string | null = null;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (inStr) {
+      if (ch === "\\") i += 1;
+      else if (ch === inStr) inStr = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      inStr = ch;
+      continue;
+    }
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth -= 1;
+    else if (ch === "," && depth === 0) {
+      args.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  args.push(text.slice(start));
+  return args;
+}
+
 function locksInCallback(
   src: string,
   bodyStart: number,
   bodyEnd: number,
   txName: string,
   aliases: Map<string, LockTable>,
+  helperDefs: Map<string, LocalHelperDefinition> = new Map(),
+  helperStack: string[] = [],
 ): LockEvent[] {
   const text = src.slice(bodyStart, bodyEnd);
   const base = bodyStart;
@@ -555,6 +610,47 @@ function locksInCallback(
       opRe.lastIndex = op.index + closeParen;
     }
   }
+  if (helperDefs.size > 0) {
+    const helperNames = [...helperDefs.keys()].filter((name) => !helperStack.includes(name));
+    if (helperNames.length > 0) {
+      const escapedNames = helperNames.map((name) => name.replace(/\$/g, "\\$")).join("|");
+      const callRe = new RegExp(`(?<!function\\s)(?<![\\w$.])(${escapedNames})\\s*\\(`, "g");
+      let call: RegExpExecArray | null;
+      while ((call = callRe.exec(text))) {
+        const helperName = call[1]!;
+        const def = helperDefs.get(helperName)!;
+        const openParen = call.index + call[0].length - 1;
+        const closeParen = scanBalanced(text, openParen);
+        if (closeParen < 0) continue;
+        const args = splitTopLevelArguments(text.slice(openParen + 1, closeParen));
+        const escapedHandles = [...handles].map((handle) => handle.replace(/\$/g, "\\$")).join("|");
+        const handleArgument = new RegExp(`^(?:${escapedHandles})(?:\\s|$)`);
+        const helperHandles: string[] = [];
+        for (let index = 0; index < Math.min(def.params.length, args.length); index += 1) {
+          if (handleArgument.test(args[index]!.trim())) helperHandles.push(def.params[index]!);
+        }
+        if (helperHandles.length === 0) continue;
+        // Follow only an issue-only lock helper (for example a shared
+        // issue-first claim helper). Helpers that touch other tables are left
+        // to their own transaction callbacks so this guard keeps its existing view.
+        const helperEvents = locksInCallback(
+          src,
+          def.bodyStart,
+          def.bodyEnd,
+          helperHandles[0]!,
+          aliases,
+          new Map(),
+          [...helperStack, helperName],
+        );
+        if (helperEvents.length === 0 || helperEvents.some((event) => event.table !== "issues")) continue;
+        // The helper is called at this point in the transaction callback: its locks
+        // count at the call site, not at the helper's definition location.
+        helperEvents.forEach((event, lockIndex) => {
+          events.push({ idx: base + call!.index + lockIndex / 1000, table: event.table, method: event.method });
+        });
+      }
+    }
+  }
   events.sort((a, b) => a.idx - b.idx);
   return events;
 }
@@ -583,6 +679,7 @@ function findViolations(): Violation[] {
     const src = readFileSync(file, "utf8");
     if (!src.includes(".transaction")) continue;
     const aliases = importAliases(src);
+    const helperDefs = findLocalHelperDefinitions(src);
     const lines = src.split("\n");
     const relativeFile = path.relative(REPO_ROOT, file).split(path.sep).join("/");
     const transactionRe = /\.transaction\s*\(/g;
@@ -625,7 +722,7 @@ function findViolations(): Violation[] {
         bodyStartAbs = j + 1;
         bodyEndAbs = bodyEnd;
       }
-      const events = locksInCallback(src, bodyStartAbs, bodyEndAbs, txName, aliases);
+      const events = locksInCallback(src, bodyStartAbs, bodyEndAbs, txName, aliases, helperDefs);
       const first = new Map<LockTable, LockEvent>();
       for (const event of events) {
         if (!first.has(event.table)) first.set(event.table, event);

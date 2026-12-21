@@ -2363,11 +2363,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
       !nativeReviewContext && issueId && run.wakeupRequestId && queuedCommentIds.length > 0
         ? await db
             .transaction(async (tx) => {
-              // Global row-lock order: take the issue row before the run lock.
-              // Fork: take the issue row lock before run rows (order issues -> native_run_finalizations -> heartbeat_runs).
-              if (issueId) await tx.select({ id: issues.id }).from(issues)
-                .where(and(eq(issues.id, issueId), eq(issues.companyId, run.companyId)))
-                .for("update");
+              // Fork: lockIssueExecutionClaim locks the company-scoped issue row before any run row.
               const issueClaim = await lockIssueExecutionClaim(tx as unknown as Db);
               if (issueClaim.blocked) return { kind: "stale" as const, run: null };
               const wake = await tx
