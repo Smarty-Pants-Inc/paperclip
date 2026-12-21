@@ -7,7 +7,7 @@ import { agentWakeupRequests, completionContracts, heartbeatRuns, issues, native
 import { errorHandler } from "../../middleware/index.js";
 import { issueRoutes } from "../../routes/issues.js";
 import { heartbeatService } from "../../services/heartbeat.js";
-import { createPostgresRunDispatchAdapter } from "../../modules/run-dispatch/adapters/postgres.js";
+import { createRunDispatch } from "../../modules/run-dispatch/index.js";
 import { finalizeNativeRun } from "../../services/native-runtime/native-run-finalizer.js";
 import { PaperclipControlPlanePort } from "../../services/native-runtime/paperclip-control-plane-port.js";
 import { CONTROL_PLANE_CONFORMANCE_OPEN, CONTROL_PLANE_CONFORMANCE_RESULT, CONTROL_PLANE_CONFORMANCE_TERMINAL } from "../../vendor/paperclip-runner/testing.js";
@@ -33,7 +33,7 @@ export async function scheduleNoticeRetry(db: Db, companyId: string, issueId: st
     wakeReason: `${reason}_retry`, delayMs: 60_000, maxAttempts: 4, preserveWakeContext: directory });
   expect(retry.outcome).toBe("scheduled");
   if (retry.outcome !== "scheduled") throw new Error("Expected scheduled resource retry");
-  expect(await createPostgresRunDispatchAdapter(db).promoteOrCancelDueRetry({ companyId, runId: retry.run.id,
+  expect(await createRunDispatch(db).promoteScheduledRetry({ companyId, runId: retry.run.id,
     now: retry.run.scheduledRetryAt! })).toMatchObject({ outcome: "promoted" });
   return retry.run;
 }
