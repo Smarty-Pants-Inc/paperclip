@@ -67,7 +67,7 @@ import {
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { issueService, listIssueDependencyReadinessMap } from "../services/issues.js";
-import { recordTaskContentWithdrawn } from "../services/managed-ai-session-personal-use.js";
+import { recordTaskContentWithdrawn, replacedTitleIsWithdrawn } from "../services/managed-ai-session-personal-use.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
 import {
   buildChannelViews,
@@ -1236,7 +1236,9 @@ export function headlessChannelsSchemasRoutes(
           .returning();
 
         // A private project makes this channel-bearing task private; its former open channel path is withdrawn.
-        if (locked.channelId && locked.visibility !== "private" && saved!.visibility === "private") {
+        // Fork: so is a replaced title.
+        if ((locked.channelId && locked.visibility !== "private" && saved!.visibility === "private")
+          || replacedTitleIsWithdrawn(locked, saved!.title)) {
           await recordTaskContentWithdrawn(tx, { companyId: locked.companyId, issueIds: [saved!.id] });
         }
 
