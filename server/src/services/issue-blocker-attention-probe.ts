@@ -34,11 +34,13 @@ export function blockerHoldCondition() {
   return sql<boolean>`(${issueRecoveryActions.status} in ('active', 'escalated') or ${savingFiles()})`;
 }
 
+export type PendingFileSave = { issueId: string; expiresAtMs: number };
+
 /** Only fetch runs for file holds in this graph. Use the sweep's source and
  * start bound: a scheduled save may have no attempt and no deadline. */
-export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionIds: string[]) {
+export async function pendingFileSaves(db: Db, companyId: string, actionIds: string[]): Promise<PendingFileSave[]> {
   // The recovery services themselves import the issue reader.
-  const { savedWorkRecoveryPending } = await import("./recovery/assigned-work-invariant.js");
+  const { savedWorkRecoveryPending, savedWorkRecoveryPendingUntil } = await import("./recovery/assigned-work-invariant.js");
   const { terminalWorkspaceRunStates, workspaceRecoverySourceEligible } = await import("./workspace-recovery-source.js");
   const { evidence } = issueRecoveryActions;
   const rows = await db.select({ issueId: issueRecoveryActions.sourceIssueId, actionId: issueRecoveryActions.id,
@@ -55,8 +57,16 @@ export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionI
       savingFiles(), inArray(heartbeatRuns.status, terminalWorkspaceRunStates), workspaceRecoverySourceEligible()));
   const now = new Date();
   const epoch = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : null;
-  return rows.filter(row => savedWorkRecoveryPending({ ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) }, now))
-    .map(row => row.issueId);
+  return rows.flatMap((row) => {
+    const fact = { ...row, activeAt: epoch(row.activeAt), nextAttemptAt: epoch(row.nextAttemptAt) };
+    return savedWorkRecoveryPending(fact, now)
+      ? [{ issueId: row.issueId, expiresAtMs: savedWorkRecoveryPendingUntil(fact) }]
+      : [];
+  });
+}
+
+export async function pendingFileSaveIssueIds(db: Db, companyId: string, actionIds: string[]) {
+  return (await pendingFileSaves(db, companyId, actionIds)).map((save) => save.issueId);
 }
 
 // The summary projection and the direct probe need only existence. The graph

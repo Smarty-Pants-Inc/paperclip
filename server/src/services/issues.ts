@@ -93,7 +93,7 @@ import {
   liveBlockerWakeCondition,
   explicitBlockerCandidateCondition,
   openChildBlockerCondition,
-  pendingFileSaveIssueIds,
+  pendingFileSaves,
   probeBlockedRootsFastPath,
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
@@ -5248,8 +5248,11 @@ async function readIssueBlockerAttentionBatch(
   }
   const deferredRootIds = new Set<string>(roots.slice(BLOCKER_ATTENTION_MAX_NODES).map(root => root.id));
   let edgeCount = 0, fetchedRows = 0;
-  const result = () => ({ attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows });
-  if (roots.length === 0) return { attention: attentionMap, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows };
+  let pendingFileSaveExpiryAtMs: number | null = null;
+  const result = () => ({ attention: attentionMap, deferredRootIds, nodeCount: nodesById.size, edgeCount, fetchedRows,
+    pendingFileSaveExpiryAtMs });
+  if (roots.length === 0) return { attention: attentionMap, deferredRootIds, nodeCount: 0, edgeCount, fetchedRows,
+    pendingFileSaveExpiryAtMs: null };
 
   const nodesById = new Map<string, IssueBlockerAttentionNode>();
   const edgesByIssueId = new Map<string, IssueBlockerAttentionEdge[]>();
@@ -5983,7 +5986,12 @@ async function readIssueBlockerAttentionBatch(
     // short-circuit traversal or make an independently blocked path live.
     const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
-      for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
+      for (const save of await pendingFileSaves(dbOrTx, companyId, chunk)) {
+        savingFilesIssueIds.add(save.issueId);
+        if (pendingFileSaveExpiryAtMs === null || save.expiresAtMs < pendingFileSaveExpiryAtMs) {
+          pendingFileSaveExpiryAtMs = save.expiresAtMs;
+        }
+      }
     }
     for (const row of recoveryActionRows) {
       if (row.status === "resolved") continue;

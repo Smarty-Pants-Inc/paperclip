@@ -224,6 +224,14 @@ export function savedWorkRecoveryDueSince(recovery: SavedWorkRecoveryFact): numb
   return Math.max(recovery.sourceFinishedAt?.getTime() ?? 0, recovery.nextAttemptAt ?? 0, recovery.activeAt ?? 0);
 }
 
+/** The clock bound at which a pending saved-work recovery stops being pending.
+ * `savedWorkRecoveryPending` stays true while an attempt is observed recently,
+ * while the next attempt is scheduled, or for the start bound after the latest
+ * due/active time; the latest of those is always dueSince + start bound. */
+export function savedWorkRecoveryPendingUntil(recovery: SavedWorkRecoveryFact): number {
+  return savedWorkRecoveryDueSince(recovery) + SAVED_WORK_RECOVERY_START_BOUND_MS;
+}
+
 export type AssignedWorkVerdict =
   | { kind: "not_applicable" }
   | { kind: "ok"; clause: "live_run"; runId: string }

@@ -393,9 +393,16 @@ async function loadBlockedGraphLane(
       blockedIssues: [] as BlockedAttentionIssue[],
       countedBlockerAttention: null as Awaited<ReturnType<ReturnType<typeof issueService>["listBlockerAttention"]>> | null,
       usedFastBlockedOrder: includeAllSources,
+      pendingFileSaveExpiryAtMs: null as number | null,
     };
   }
   const issuesSvc = issueService(readDb);
+  let pendingFileSaveExpiryAtMs: number | null = null;
+  const notePendingFileSaveExpiry = (expiresAtMs: number | null) => {
+    if (expiresAtMs !== null && (pendingFileSaveExpiryAtMs === null || expiresAtMs < pendingFileSaveExpiryAtMs)) {
+      pendingFileSaveExpiryAtMs = expiresAtMs;
+    }
+  };
   // Classification is order-invariant when the graph fits within the traversal cap.
   if (fastRoots.length <= BLOCKER_ATTENTION_MAX_NODES) {
     const batch = await timing.time("lane_blocker_graph", () =>
@@ -404,17 +411,21 @@ async function loadBlockedGraphLane(
       }),
     );
     if (batch.deferredRootIds.size === 0 && batch.nodeCount < BLOCKER_ATTENTION_MAX_NODES && batch.edgeCount < BLOCKER_ATTENTION_MAX_NODES * 2) {
-      return { blockedIssues: fastRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: true };
+      return { blockedIssues: fastRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: true,
+        pendingFileSaveExpiryAtMs: batch.pendingFileSaveExpiryAtMs };
     }
+    notePendingFileSaveExpiry(batch.pendingFileSaveExpiryAtMs);
   }
   // Graph hit the cap: fall back to canonical root order and depth-by-depth BFS without repeating the capped recursive query.
   const orderedRoots = await timing.time("lane_blocked_roots", () =>
     issuesSvc.listBlockerAttentionRoots(companyId, { status: "blocked", readCondition }),
   );
-  const countedBlockerAttention = await timing.time("lane_blocker_graph", () =>
-    issuesSvc.listBlockerAttention(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
+  const batch = await timing.time("lane_blocker_graph", () =>
+    issuesSvc.listBlockerAttentionBatch(companyId, orderedRoots, readDb, { preloaded, disableRecursiveFastPath: true }),
   );
-  return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention, usedFastBlockedOrder: false };
+  notePendingFileSaveExpiry(batch.pendingFileSaveExpiryAtMs);
+  return { blockedIssues: orderedRoots as BlockedAttentionIssue[], countedBlockerAttention: batch.attention, usedFastBlockedOrder: false,
+    pendingFileSaveExpiryAtMs };
 }
 
 function loadJoinLane(options: AttentionSourceLaneOptions) {
@@ -845,7 +856,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       pendingApprovals,
       { openDecisions, bundleRows },
       pendingJoins,
-      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder },
+      { blockedIssues, countedBlockerAttention, usedFastBlockedOrder, pendingFileSaveExpiryAtMs },
       { scheduledByRun, failedRows, failedRunsWithNewerRun },
       openBudgetIncidents,
       erroredAgents,
@@ -939,6 +950,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         blockedIssues,
         blockedRowById,
         usedFastBlockedOrder,
+        pendingFileSaveExpiryAtMs,
         blockerAttentionOf,
         scheduledByRun,
         survivingFailedRows,
