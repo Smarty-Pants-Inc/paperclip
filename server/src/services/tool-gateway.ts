@@ -329,6 +329,7 @@ import {
   hashToolValue,
   readSignedToolArgumentsPayload,
   resolveToolActionSigningSecret,
+  RESULT_TEXT_NOT_KEPT,
   signToolArguments,
   maskProviderSecrets,
   providerSecretValues,
@@ -13363,10 +13364,13 @@ export function createToolGatewayService(
         actionRequest,
         invocation,
       });
-      if (unkeptResults.get(invocation.id) === undefined) return { matched: true as const, result, invocationId: invocation.id };
-      // This caller ran the approved call or waited for it. Its held result goes only where a repeated call's would.
+      // This caller ran the approved call or waited for it. A result whose text is not stored goes out by the single take
+      // (deliveredInvocationResult), whichever overlapping caller ran it: another caller may have taken it already.
       const [settledInvocation] = await db.select().from(toolInvocations).where(eq(toolInvocations.id, invocation.id)).limit(1);
-      return { matched: true as const, ...(await deliveredInvocationResult(input.session, settledInvocation ?? invocation, actionRequest.id)), invocationId: invocation.id };
+      if (!settledInvocation?.resultSummary?.redactedFields?.includes(RESULT_TEXT_NOT_KEPT)) {
+        return { matched: true as const, result, invocationId: invocation.id };
+      }
+      return { matched: true as const, ...(await deliveredInvocationResult(input.session, settledInvocation, actionRequest.id)), invocationId: invocation.id };
     }
     return null;
   }
