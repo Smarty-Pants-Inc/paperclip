@@ -4,12 +4,11 @@ import type { Db } from "@paperclipai/db";
 import { issues } from "@paperclipai/db";
 import { importRecentTasksSchema, recordRecentTaskSchema } from "@paperclipai/shared";
 import { validate } from "../middleware/validate.js";
-import { forbidden } from "../errors.js";
 import { accessService, logActivity, recentTaskService } from "../services/index.js";
 import { issuePrivacyMode, issueReadSqlCondition } from "../services/authorization.js";
 import { createRecentTasksReadTiming, type RecentTasksReadTiming } from "../services/live-runs-timing.js";
 import { dashboardConversationReadable } from "../services/responsibility-privacy.js";
-import { assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
+import { assertBoard, assertCompanyAccess, assertPersonalCompanyAccess, getActorInfo } from "./authz.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CLIENT_MUTATION_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
@@ -26,25 +25,6 @@ function requireBoardUserId(req: Request, res: Response): string | null {
     return null;
   }
   return req.actor.userId;
-}
-
-/**
- * Recents are personal navigation state, like workspace preferences: an active
- * member may change their own list without write access to company data, so
- * viewers keep Recents too.
- */
-function assertPersonalCompanyAccess(req: Request, companyId: string) {
-  // API keys keep the full company rules, including scoped-key restrictions.
-  if (req.actor.type === "board" && req.actor.source === "board_key") {
-    assertCompanyAccess(req, companyId);
-    return;
-  }
-  if (!hasCompanyAccess(req, companyId)) throw forbidden("User does not have access to this company");
-  if (req.actor.type === "board" && req.actor.source !== "local_implicit" && !req.actor.isInstanceAdmin
-    && Array.isArray(req.actor.memberships)
-    && !req.actor.memberships.some((member) => member.companyId === companyId && member.status === "active")) {
-    throw forbidden("User does not have active company access");
-  }
 }
 
 /** Personal sidebar Recents, kept on the server so every client shows the same list. */

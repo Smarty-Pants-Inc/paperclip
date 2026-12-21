@@ -29,6 +29,7 @@ import { canonicalProviderPackJson } from "./remote-provider-pack-verification.j
 import type { SettledControllerArchiveOwner } from "./native-controller-archive-source.js";
 import type { SettledNativeHarnessBackupOwner } from "./native-harness-preservation-source.js";
 import { logActivity, publishActivity, type ActivityPublication } from "../activity-log.js";
+import { measureNativeCloseWait } from "./native-close-timing.js";
 
 const SCHEMA = NATIVE_HARNESS_OBJECT_SCHEMA;
 type Binding = NativeHarnessObjectBinding;
@@ -82,21 +83,27 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
     return;
   }
   const checkpointOwner = "kind" in owner ? null : await lockNativeRunnerCheckpointOwner(tx, owner);
-  const [task] = await tx.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId }).from(issues)
-    .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))).for("share");
+  const [task] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+    lock: "issues", operation: "backup_owner_fence",
+  }, () => tx.select({ executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId }).from(issues)
+    .where(and(eq(issues.companyId, owner.companyId), eq(issues.id, owner.issueId))).for("share"));
   const authorityRunId = "kind" in owner ? owner.runId : owner.authorityRunId;
   if (!task) fail("owner_superseded");
   if ("kind" in owner) {
     if (!owner.writersStopped) fail("offline_writers_required");
     const [active] = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(offlineMigrationExecutionWhere()).limit(1);
     if (active) fail("offline_writers_required");
-    const [run] = await tx.select({ finishedAt: heartbeatRuns.finishedAt, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
+    const [run] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+      lock: "heartbeat_runs", operation: "backup_offline_run",
+    }, () => tx.select({ finishedAt: heartbeatRuns.finishedAt, startedAt: heartbeatRuns.startedAt, createdAt: heartbeatRuns.createdAt, status: heartbeatRuns.status }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.id, owner.runId), eq(heartbeatRuns.companyId, owner.companyId),
-      eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.runtimeMode, "native"))).for("share");
-    const [coordinator] = await tx.select({ leaseOwner: nativeRunFinalizations.leaseOwner,
+      eq(heartbeatRuns.nativeIssueId, owner.issueId), eq(heartbeatRuns.runtimeMode, "native"))).for("share"));
+    const [coordinator] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+      lock: "native_run_finalizations", operation: "backup_offline_coordinator",
+    }, () => tx.select({ leaseOwner: nativeRunFinalizations.leaseOwner,
       leaseExpiresAt: nativeRunFinalizations.leaseExpiresAt, phase: nativeRunFinalizations.phase,
       resultId: nativeRunFinalizations.resultId, nextAttemptAt: nativeRunFinalizations.nextAttemptAt })
-      .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.runId)).for("share");
+      .from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, owner.runId)).for("share"));
     const [clock] = await tx.execute<{ now: Date }>(sql`select clock_timestamp() as now`);
     if (!run?.finishedAt || !["succeeded", "failed", "cancelled", "interrupted", "timed_out"].includes(run.status)
       || !coordinator || coordinator.leaseOwner && (!coordinator.leaseExpiresAt || coordinator.leaseExpiresAt > new Date(clock.now))) {
@@ -110,8 +117,10 @@ async function fence(tx: Parameters<Parameters<Db["transaction"]>[0]>[0], owner:
         // exact host-owned stop receipt, recorded after execution began.
         if (coordinator.phase !== "observed" || coordinator.resultId || coordinator.nextAttemptAt
           || task.executionRunId === owner.runId) fail("offline_owner_unsettled");
-        const leases = await tx.select().from(environmentLeases).where(and(
-          eq(environmentLeases.companyId, owner.companyId), eq(environmentLeases.heartbeatRunId, owner.runId))).for("share");
+        const leases = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+          lock: "environment_leases", operation: "backup_offline_leases",
+        }, () => tx.select().from(environmentLeases).where(and(
+          eq(environmentLeases.companyId, owner.companyId), eq(environmentLeases.heartbeatRunId, owner.runId))).for("share"));
         const stopped = await Promise.all(leases.map(lease => resolveRemoteTerminationLease(tx as unknown as Db, lease)));
         if (!stopped.length || stopped.some(lease => {
           const receipt = lease.metadata?.remoteExecutionTermination as { confirmedAt?: unknown } | undefined;
@@ -230,9 +239,13 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
-      const [pending] = await tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
-        .where(eq(nativeHarnessBackups.id, ref.id)).for("update");
+      await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        lock: "native_harness_backups_advisory", operation: "backup_publication",
+      }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
+      const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
+        lock: "native_harness_backups", operation: "backup_publication",
+      }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
+        .where(eq(nativeHarnessBackups.id, ref.id)).for("update"));
       if (pending?.status !== "pending") fail("publication_retired");
       const [successor] = await tx.select({ id: nativeHarnessBackups.id }).from(nativeHarnessBackups)
         .innerJoin(heartbeatRuns, eq(heartbeatRuns.id, nativeHarnessBackups.runId)).where(and(scope(ref),

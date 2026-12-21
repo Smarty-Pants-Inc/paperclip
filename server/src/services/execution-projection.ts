@@ -23,6 +23,7 @@ import { getStartupRecoveryState, startupQueuedRunPassOutstanding } from "../sta
 import { pendingRunCleanupRunIds } from "./execution-blocker.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
 import { isAgentAwaitingSetup, lifecycleSetupFailure } from "../modules/agent-lifecycle/index.js";
+import { CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { NATIVE_RESPONSE_WAKE_WAITING_REASON } from "./native-runtime/status-arbiter.js";
 import { agentQueueLinesForRuns } from "./heartbeat/queued-run-line.js";
 import { readReservedRunIds, serverRunAtCapacity } from "./heartbeat/run-slot-admission.js";
@@ -667,11 +668,11 @@ export function projectExecution(
       return set("failed", "Execution contained");
     }
     const deliveredRunId = text(recoveryAction.evidence.continuationRunId);
-    // A person's Stop whose retained files were settled asks for no continuation (the fallback records
-    // not_requested): nothing is queued, and the person's message continues the task. Show that route. The hold
-    // records it (stopRoute): the run row this projection loads does not carry the Stop.
+    // File settlement is not a queued continuation after a person's Stop
+    // or an unreserved cap attempt. Show the route recorded on the hold.
     if (!deliveredRunId && recoveryAction.evidence.continuationDelivery === "not_requested"
-      && recoveryAction.evidence.retainedSourceFallback && recoveryAction.evidence.stopRoute === "message") {
+      && recoveryAction.evidence.retainedSourceFallback && (recoveryAction.evidence.stopRoute === "message"
+        || recoveryAction.evidence.continuationInvalidatedReason === CAP_START_REFUSED)) {
       projection.cause = null;
       projection.nextAction = recoveryAction.nextAction;
       return set("recovery_needed", "Stopped");

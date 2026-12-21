@@ -281,8 +281,10 @@ export async function maskProviderInputAfterEnvironment<Locals extends Record<st
 export const PROVIDER_INPUT_UNMASKABLE = "provider_input_unmaskable";
 /** The error a delivery records when an answer, once masked, is longer than the provider takes: it is not sent. */
 export const PROVIDER_INPUT_MASKED_TOO_LONG = "provider_input_masked_too_long";
+/** The error a delivery records when a question's combined answers exceed one runner command: nothing is sent. */
+export const PROVIDER_INPUT_ANSWER_TOO_LARGE = "provider_input_answer_too_large";
 /** The delivery errors after which the person is told, once, that the answer was not sent. */
-export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_UNMASKABLE, PROVIDER_INPUT_MASKED_TOO_LONG];
+export const PROVIDER_INPUT_NOT_SENT_CODES: readonly string[] = [PROVIDER_INPUT_UNMASKABLE, PROVIDER_INPUT_MASKED_TOO_LONG, PROVIDER_INPUT_ANSWER_TOO_LARGE];
 
 /** A log reason for a failed masking: one of this module's own codes, never an error's message text (it can quote input). */
 export function providerInputFailureCode(error: unknown) {
@@ -312,6 +314,9 @@ export async function writeUnmaskableAnswerNotice(tx: Db, input: { companyId: st
   const body = input.reason === PROVIDER_INPUT_MASKED_TOO_LONG
     ? "Your answer was not sent to the agent: it is too long for the agent to take, once this task's secret values are " +
       "hidden. It stays on its card. Send a shorter answer as a message."
+    : input.reason === PROVIDER_INPUT_ANSWER_TOO_LARGE
+    ? "Your answer was not sent to the agent: the combined answers are too long for the runner to carry in one command. " +
+      "It stays on its card. Send a shorter answer as a message."
     : input.reason === PROVIDER_INPUT_ANSWER_WITHHELD
     ? "This answer isn't passed to the agent any more: one of its question or choice ids holds one of this task's secret " +
       "values. If the agent still needs it, send it as a plain message."

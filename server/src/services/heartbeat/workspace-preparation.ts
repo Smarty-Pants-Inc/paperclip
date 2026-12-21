@@ -2165,6 +2165,9 @@ async function prepareHeartbeatWorkspaceLocked(
         effectiveExecutionWorkspaceMode,
         persistedExecutionWorkspace,
         runnerTaskProjectIds: resolvedWorkspace.runnerTaskProjectIds,
+        // A fresh Runner task still has the default legacy marker until runtime selection, after realization.
+        deferInitialSave: remoteAuthority && agent.adapterType === "paperclip_runner" && selectedEnvironment.driver === "sandbox"
+          && (!run.runtimeModeResolvedAt || run.runtimeMode === "native") && !runOptions.nativeRestartRecovery && !detachedCrossStorageReview,
         ...(input.signal ? { signal: input.signal } : {}),
         assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
         duplexObservabilityRecorder,

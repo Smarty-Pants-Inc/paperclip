@@ -1,4 +1,4 @@
-import { deferManualPauseForAcceptedResult, keepQueuedRunForCompanyPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
+import { deferManualPauseForAcceptedResult, keepQueuedRunForPause, keptPersonPauseMessageSql, notKeptByCompanyPauseSql, savePauseMessages } from "../pause-turn-before-cancel.js";
 import { keptWhilePausingSql, saveMessagesArrivedWhilePausing } from "../pausing-new-messages.js";
 import { requeueNativePreDispatchInput } from "../native-runtime/native-predispatch-input.js";
 import { nativeRunSavedSucceeded, nativeTerminalEventSucceededSql } from "../native-runtime/native-accepted-outcome.js";
@@ -34,6 +34,7 @@ import {
 import { preserveWorkspaceRestoreRecoveryMetadataSql } from "../legacy-workspace-restore-recovery.js";
 import { nativeRunHasNoWorkspaceAccess } from "../workspace-restore-recovery-state.js";
 import { preserveNativeFailedWorkspace } from "../native-runtime/native-failed-workspace-recovery.js";
+import { settleStoppedSshWorkspace } from "../native-runtime/stopped-ssh-workspace.js";
 import { NativeWorkspaceFinalizationBusyError } from "../native-runtime/native-workspace-finalization-ownership.js";
 import { readNativeWorkspaceSyncReference } from "../native-runtime/native-workspace-sync.js";
 import { isProviderAccessRecoverySuppressed } from "../ai-auth-failure.js";
@@ -831,7 +832,7 @@ const budgetStopRecordedSql = sql`nullif(${heartbeatRuns.resultJson}->'startupCa
 
 /** The same durable fence protects both individual Stop and budget fan-out.
  * It records intent only; provider termination still needs its own receipt. */
-function runCancellationFenceSql(input: {
+export function runCancellationFenceSql(input: {
   cancellation: ReturnType<typeof requestedRunCancellation>;
   errorCode: string;
   attribution?: Pick<Record<string, unknown>, "cancelledByActorType" | "cancelledByUserId">;
@@ -984,6 +985,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           await preserveNativeFailedWorkspace(db, cancelledRun, { allowPreterminal: true });
+          await settleStoppedSshWorkspace(db, cancelledRun, activeRunExecutions.has(input.runId));
           deferral = null;
           break;
         } catch (error) {
@@ -2656,7 +2658,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
             unsettled.push({ runId, agentId, reason: "turn_deferred", error: undefined });
             return null;
           }
-          if (firstPass && await keepQueuedRunForCompanyPause(db, runId, reason, stop)) return null;
+          if (firstPass && await keepQueuedRunForPause(db, runId, reason, stop)) return null;
           const [before] = firstPass ? await db.select({ runtimeMode: heartbeatRuns.runtimeMode, status: heartbeatRuns.status,
             controllerBootId: heartbeatRuns.controllerBootId }).from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)) : [];
           // A run's status alone is no proof of its Stop: only an error after

@@ -91,6 +91,7 @@ import {
   authorizationService,
   canActorReadApproval,
   issueReadSqlCondition,
+  memberIssueReadSqlCondition,
   type AuthorizationActor,
 } from "./authorization.js";
 import { cacheInvalidationBus } from "./cache-invalidation-bus.js";
@@ -1251,13 +1252,8 @@ function resolveBlockingIssue(
   return null;
 }
 
-/**
- * Raw audience inputs a single source branch already has in hand. The resolver
- * reads these plus the per-issue context; it deliberately has no field for
- * `responsibleUserId`, the routine creator, a connected account, the agent
- * owner, or a manual routine starter, so it is structurally impossible to route
- * a card by any of them (PAP-749 plan §1, Rule 2).
- */
+/** Search ancestors for the human instigator only. The responsible member
+ * must come from the starting task and be able to read the card. */
 export const MAX_INSTIGATOR_CHAIN_DEPTH = 50;
 
 export type AttentionObligationHint = { key: string; anchor: boolean };
@@ -1345,7 +1341,7 @@ function keepObligationsTogether(items: AttentionItem[]) {
 
 /**
  * Load the per-issue audience context for `startIssueIds`: the chat user and
- * human assignee of each start issue, plus the instigator found by walking the
+ * human assignee and active responsible member of each start issue, plus the instigator found by walking the
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
  * never attributes agent- or routine-created work to a person.
@@ -1363,6 +1359,7 @@ export async function resolveIssueAudienceContextMap(
   const starterContext = new Map<string, {
     conversationUserId: string | null;
     assigneeUserId: string | null;
+    responsibleUserId: string | null;
     issueStatus: string;
     projectOwnerUserId: string | null;
   }>();
@@ -1405,6 +1402,14 @@ export async function resolveIssueAudienceContextMap(
           assigneeUserId: issues.assigneeUserId,
           createdByUserId: issues.createdByUserId,
           humanCreated: human0,
+          responsibleUserId: sql<string | null>`case when ${issues.responsibleUserId} is not null and exists (
+            select 1 from ${companyMemberships} cm
+            where cm.company_id = ${companyId}
+              and cm.principal_type = 'user'
+              and cm.principal_id = ${issues.responsibleUserId}
+              and cm.status = 'active'
+          ) and ${memberIssueReadSqlCondition(sql`${issues.responsibleUserId}`)}
+            then ${issues.responsibleUserId} else null end`,
           projectOwnerUserId: sql<string | null>`case when ${projects.decisionOwnerUserId} is not null and exists (
             select 1 from ${companyMemberships} cm
             where cm.company_id = ${companyId}
@@ -1442,6 +1447,7 @@ export async function resolveIssueAudienceContextMap(
       starterContext.set(row.id, {
         conversationUserId: row.conversationUserId,
         assigneeUserId: row.assigneeUserId,
+        responsibleUserId: row.responsibleUserId,
         issueStatus: row.status,
         projectOwnerUserId: row.projectOwnerUserId,
       });
@@ -1497,6 +1503,7 @@ export async function resolveIssueAudienceContextMap(
       conversationUserId: context?.conversationUserId ?? null,
       assigneeUserId: context?.assigneeUserId ?? null,
       instigatorUserId,
+      responsibleUserId: context?.responsibleUserId ?? null,
       issueStatus: context?.issueStatus ?? null,
       projectOwnerUserId: context?.projectOwnerUserId ?? null,
     });
@@ -1703,7 +1710,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             updatedAt: toIso(approval.updatedAt),
             relatedIssue: null,
             detail: approvalDetail(approval.type, approval.payload),
-          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId }, {
+          }), { issueId: linkedIssueId, requestedByUserId: approval.requestedByUserId,
+            readableApprovalUserId: approval.readableApprovalUserId }, {
             // `updatedAt` moves only when the request (re)enters pending, e.g. a
             // resubmission with a revised proposal; comments do not touch it.
             content: approval.changeContent,
@@ -2026,8 +2034,8 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
             sourceKind: "blocker_attention",
             subject: issueSubject(prefix, candidate.terminalSummary),
             whyNow: candidate.state === "needs_attention"
-              ? "Blocks 0 tasks and needs human attention."
-              : "Blocks 0 tasks; choose the next owner or action.",
+              ? "Needs human attention."
+              : "Choose the next owner or action.",
             decisionVerbs: decisionVerbs(
               { id: "unblock", label: "Unblock", description: "Repair or replace the stalled blocker path." },
               { id: "reassign", label: "Reassign", description: "Assign the stalled blocker to a live owner." },
@@ -2615,9 +2623,11 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           if (!state || item.sourceKind !== "blocker_attention") continue;
           const blockedTaskCount = blockedWorkCounts.get(item.subject.id) ?? 0;
           const taskLabel = blockedTaskCount === 1 ? "task" : "tasks";
-          item.whyNow = state === "needs_attention"
-            ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
-            : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          if (blockedTaskCount > 0) {
+            item.whyNow = state === "needs_attention"
+              ? `Blocks ${blockedTaskCount} ${taskLabel} and needs human attention.`
+              : `Blocks ${blockedTaskCount} ${taskLabel}; choose the next owner or action.`;
+          }
           if (item.detail?.kind === "blocker") {
             item.detail = { ...item.detail, blockedTaskCount };
           }

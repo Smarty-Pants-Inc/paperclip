@@ -615,6 +615,9 @@ function projectExecutionBlocker(input: {
     runStatus: run?.status ?? null, runError: (runError && !retryOffered ? withoutRetryAdvice(runError) : runError)?.slice(0, 1024) ?? null,
     canContinue: eligibleContinuation && !chatBinding, canRetry: retryOffered,
     ...(restoreHold ? { workspaceRepairRequired, canRecordWorkspaceRepair: workspaceRepairRequired && hasRequiredWorkspaceRecovery(action.evidence) } : {}),
+    // A stopped SSH writer's unsaved files stay on its host for an operator. The task shows that repair, before and
+    // after a follow-up, and no recorded file repair settles it here.
+    ...(!restoreHold && action.evidence.sshWorkspaceRepair ? { workspaceRepairRequired: true, canRecordWorkspaceRepair: false } : {}),
     savedMessageCount,
     ...(canReconstructWorkspace ? { canReconstructWorkspace, workspaceRecoveryStatusVersion: conversation!.statusVersion } : {}),
     ...(reconstructionPending ? { workspaceReconstructionPending: true } : {}),

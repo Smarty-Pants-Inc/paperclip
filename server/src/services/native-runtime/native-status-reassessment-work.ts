@@ -1,4 +1,4 @@
-import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, ne, not, notExists, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, exists, gt, inArray, isNotNull, isNull, ne, not, notExists, or, sql } from "drizzle-orm";
 import { heartbeatRuns, issues, issueThreadInteractions, issueWorkProducts, nativeRunFinalizations,
   statusDecisionEffects, statusDecisions, workAssessments, type Db } from "@paperclipai/db";
 import type { createDeliveryWorkCoordinator } from "../delivery-work-coordinator.js";
@@ -41,10 +41,18 @@ export function nativeStatusReassessmentWork(db: Db) {
         then (${statusDecisions.decisionJson}->>'projectedStatusVersion')::numeric
       else ${statusDecisions.decisionVersion} - case when ${statusDecisions.decisionJson}->>'statusAction' = 'preserve' then 1 else 0 end
       end`;
-    const matchesDecision = sql`coalesce(${issues.lastStatusDecisionId} = ${nativeRunFinalizations.decisionId}
+    // Each is written once and read twice, so the statement stays under the client's prepared-statement length
+    // (packages/db/src/prepared-queries.ts) instead of being parsed and planned on every call.
+    // (Each is a nested SQL so that its columns keep their table names inside the subquery, which has no table of its own.)
+    const matchesDecisionCondition = sql<boolean>`coalesce(${issues.lastStatusDecisionId} = ${nativeRunFinalizations.decisionId}
       and ${statusDecisions.assessmentId} = ${workAssessments.id} and ${statusDecisions.toStatus} = ${issues.status}
       and ${projectedVersion} = ${issues.statusVersion}, false)`;
-    const answeredConversationStatus = answeredConversationStatusCondition();
+    const derived = db.select({
+      answered: sql<boolean>`${answeredConversationStatusCondition()}`.as("answered_conversation_status"),
+      matches: sql<boolean>`${matchesDecisionCondition}`.as("matches_decision"),
+    }).from(sql`(values (1)) as derived_row(one)`).as("derived");
+    const answeredConversationStatus = derived.answered;
+    const matchesDecision = derived.matches;
     // While the task is in the chat cycle a committed preserve decision is settled for status-only triggers (the evidence
     // and review arms below still select it). Once the task has left the cycle the status change is real: upstream's arm decides.
     const preserveSettled = sql`coalesce(${nativeRunFinalizations.phase} = 'committed'
@@ -69,9 +77,10 @@ export function nativeStatusReassessmentWork(db: Db) {
         )))
       : pendingEffectDecisionIds.length === 0
         ? undefined
+        // One array parameter, so every count of pending decisions reads with one statement text.
         : or(
             isNull(nativeRunFinalizations.decisionId),
-            notInArray(nativeRunFinalizations.decisionId, pendingEffectDecisionIds),
+            sql`not (${nativeRunFinalizations.decisionId} = any(${sql.param(pendingEffectDecisionIds)}::uuid[]))`,
           );
     return db.select({ answeredConversationStatus, runId: heartbeatRuns.id, companyId: heartbeatRuns.companyId, agentId: heartbeatRuns.agentId,
       issueId: issues.id, issueStatus: issues.status, issueStatusVersion: issues.statusVersion,
@@ -88,6 +97,7 @@ export function nativeStatusReassessmentWork(db: Db) {
         eq(workAssessments.runId, nativeRunFinalizations.runId)))
       .leftJoin(statusDecisions, and(eq(statusDecisions.id, nativeRunFinalizations.decisionId),
         eq(statusDecisions.companyId, nativeRunFinalizations.companyId), eq(statusDecisions.issueId, nativeRunFinalizations.issueId)))
+      .crossJoinLateral(derived)
       .where(and(eq(heartbeatRuns.runtimeMode, "native"), nativeRunnerOwnershipNotHeldCondition(),
         ne(nativeRunFinalizations.phase, "terminal_failure"), isNotNull(nativeRunFinalizations.resultId),
         nativeWorkspaceFinalizationNotDeferredCondition(),
