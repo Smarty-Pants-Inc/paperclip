@@ -87,7 +87,7 @@ const LazyPluginChatTurnEmbeds = lazy(() =>
   })),
 );
 import { ToolCallProgressProvider } from "@/components/task-chat/tool-call-progress";
-import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
+import { TaskChatAnswerFooter, TaskChatAnswerNoticeContext, ReplyModelLabel, answerEndState, answerCopyText, formatAnswerDuration } from "@/components/task-chat/TaskChatAnswerFooter";
 import { TaskChatRunnerHeader, TaskChatRunnerTurn } from "@/components/task-chat/TaskChatRunnerTurn";
 import { compactWorkLabel } from "@/components/task-chat/TaskChatRunnerTimeline";
 import { ExecutionBlockerNotice, nativeFailureNoticeRunId, isConversationRecovery, isPersonStoppedRun, isExecutionRetryRefused, executionFailureDetail, type ExecutionRefusalRemedyControls } from "./ExecutionBlockerNotice";
@@ -98,7 +98,7 @@ import {
   TaskChatTurnStatusIsland,
   taskChatTurnStatusModel,
 } from "@/components/task-chat/TaskChatTurnStatusIsland";
-import { RunModelContext, runModelFooters, withModelSwitches } from "@/components/task-chat/run-models";
+import { RunModelContext, runModelFooters, useReplyModelRuns, withModelSwitches } from "@/components/task-chat/run-models";
 import { commentsToTaskChatItems, replyCopyText } from "@/components/task-chat/task-chat-adapter";
 import {
   taskChatStatusRelevance,
@@ -4981,7 +4981,6 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       ? settlingRun!.id
       : null;
   // Suggestions retain their stock tail; direct creations live inside turns.
-  const footerModels = useMemo(() => runModelFooters(linkedRunMetaById), [linkedRunMetaById]);
   const [threadBody, tailSuggestionItems] = useMemo<[TaskChatItem[], TaskChatItem[]]>(() => {
     if (!tailRunId) return [items, []];
     const body: TaskChatItem[] = [];
@@ -4994,7 +4993,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     }
     return [body, tail];
   }, [items, coordinatorEnabled, tailRunId, runChainIdsById, liveRun, runnerSegmentsById]);
-  const threadItems = useMemo(() => withModelSwitches(threadBody, linkedRunMetaById), [threadBody, linkedRunMetaById]);
+  const modelRuns = useReplyModelRuns(props.compactHistory && !conversationMode ? issueId : null, threadBody, linkedRunMetaById);
+  const footerModels = useMemo(() => runModelFooters(modelRuns), [modelRuns]);
+  const threadItems = useMemo(() => withModelSwitches(threadBody, modelRuns), [threadBody, modelRuns]);
   const tailStreaming = Boolean(liveRun) && !stoppingReply;
   const tailRunSource = tailRunId
     ? runs.find((run) => run.id === tailRunId)
@@ -6049,7 +6050,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       if (retryControl && failureNoticeIds.get(retryControl.runId) === item.id && !retryRefusedRunIds.has(retryControl.runId))
         return <TaskRetryInlineControl control={retryControl} onPlacement={props.onRetryPlacementChange} />;
       if (item.author !== "agent" || item.optimistic || item.hasContinuation) return null;
-      return (
+      const actions = (
         <TaskChatBubbleActions
           copyText={replyCopyText(item)}
           fastResponse={item.origin === "fast_response" || Boolean(item.fastReplyText)}
@@ -6065,9 +6066,12 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           }
         />
       );
+      // Saved bubbles without a linked turn have no TaskChatAnswerFooter.
+      return item.sourceRunId && !linkedRunMetaById.has(item.sourceRunId)
+        ? <><ReplyModelLabel runId={item.sourceRunId} />{actions}</> : actions;
     },
     [
-      stopMarkerCommentIds, failureNoticeIds, retryRefusedRunIds, props.taskRetryControl, props.onRetryPlacementChange, commentsById,
+      linkedRunMetaById, stopMarkerCommentIds, failureNoticeIds, retryRefusedRunIds, props.taskRetryControl, props.onRetryPlacementChange, commentsById,
       onVote,
       feedbackVoteByTargetId,
       feedbackDataSharingPreference,

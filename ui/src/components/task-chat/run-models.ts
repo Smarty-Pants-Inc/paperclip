@@ -1,11 +1,52 @@
-import { createContext } from "react";
-import type { IssueRunModel } from "@paperclipai/shared";
+import { createContext, useMemo } from "react";
+import { skipToken, useQuery } from "@tanstack/react-query";
+import { activityApi } from "@/api/activity";
+import { collectKnownBootstrapAliases } from "@/lib/issue-alias-cache";
+import { knownRecentIssueRuns, recentIssueRunWindowQueryKey, type RecentIssueRunWindow } from "@/lib/issue-chat-history-queries";
+import { queryKeys } from "@/lib/queryKeys";
+import { isUuidLike, type IssueRunModel } from "@paperclipai/shared";
 import type { TaskChatItem } from "./task-chat-model";
 import { EFFORT_LABELS, piModelName } from "./composer-run-settings";
 
 type Runs = ReadonlyMap<string, { agentId: string; admittedModel?: IssueRunModel }>;
 
 export const RunModelContext = createContext<ReadonlyMap<string, string>>(new Map());
+
+/** A compact task hides earlier work, not its saved replies. Join only the
+ * model records for those replies; never add their work to the timeline. */
+export function useReplyModelRuns(issueId: string | null, items: TaskChatItem[], linked: Runs): Runs {
+  const ids = useMemo(() => {
+    if (!issueId || ![...linked.values()].some(run => run.admittedModel)) return [];
+    const missing = new Set<string>();
+    for (const item of items) {
+      if (item.kind === "message" && item.author === "agent" && !item.interstitial
+        && item.sourceRunId && isUuidLike(item.sourceRunId) && !linked.has(item.sourceRunId)) missing.add(item.sourceRunId);
+    }
+    return [...missing];
+  }, [issueId, items, linked]);
+  const { data } = useQuery({
+    queryKey: [...queryKeys.issues.runs(issueId ?? ""), "reply-models", ids],
+    queryFn: issueId && ids.length ? async ({ client }) => {
+      // The recent window already includes the predecessor on a cold open.
+      const pending = new Set(ids);
+      const rows = [];
+      for (const ref of collectKnownBootstrapAliases(client, issueId, [])) {
+        const window = client.getQueryData<RecentIssueRunWindow>(recentIssueRunWindowQueryKey(ref));
+        for (const run of knownRecentIssueRuns(window)) {
+          if (run.admittedModel && pending.delete(run.runId)) rows.push(run);
+        }
+      }
+      if (pending.size) rows.push(...await activityApi.runsByIdsForIssue(issueId, [...pending]));
+      return rows.map(({ runId, agentId, admittedModel }) => ({ runId, agentId, admittedModel }));
+    } : skipToken,
+  });
+  return useMemo(() => {
+    if (!data?.length) return linked;
+    const runs = new Map(linked);
+    for (const run of data) runs.set(run.runId, run);
+    return runs;
+  }, [data, linked]);
+}
 
 export function runModelFooters(runs: Runs) {
   const models = new Map<string, string>();
