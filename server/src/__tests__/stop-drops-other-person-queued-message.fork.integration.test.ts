@@ -167,6 +167,49 @@ describeAttentionEmbeddedPostgres("a person's Stop keeps another person's queued
     }
   });
 
+  it("stops an unstarted task run without a primary wake", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const [run] = await h.db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId,
+        issueId: f.issueId, invocationSource: "automation", status: "queued", contextSnapshot: { issueId: f.issueId } }).returning();
+      expect(run!.wakeupRequestId).toBeNull();
+      await f.stopRun(f.people.b, run!.id);
+      expect(await f.runs()).toMatchObject([{ status: "cancelled" }]);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
+  it("keeps the original receipt through two Stops and a drain; only a new Send takes it once", async () => {
+    const f = await fixture();
+    closeProcessRunAdmission();
+    try {
+      const a = await f.send("a", "A: check the figures.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toHaveLength(1));
+      const [turn] = await f.queuedTurns();
+      const b = await f.send("b", "B: hold this.");
+      await waitForReal(async () => expect(await f.receipt(b)).toMatchObject({ status: "coalesced" }));
+      await f.stopRun(f.people.b, turn!.id);
+      const primary = { id: turn!.wakeupRequestId, requestedByActorId: f.people.a };
+      const parked = { ...primary, status: "deferred_issue_execution", runId: null, payload: { preDispatchInputOnly: true } };
+      expect(await f.receipt(a)).toMatchObject(parked);
+      const c = await f.send("c", "C: continue.");
+      await waitForReal(async () => expect(await f.queuedTurns()).toMatchObject([{ contextSnapshot: { wakeCommentIds: [a, c] } }]));
+      const [adopter] = await f.queuedTurns();
+      expect(await f.receipt(a)).toMatchObject({ ...primary, status: "coalesced", runId: adopter!.id });
+      await f.stopRun(f.people.c, adopter!.id);
+      await f.heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, onError: e => { throw e; } });
+      expect(await f.queuedTurns()).toEqual([]);
+      expect(await f.receipt(a)).toMatchObject({ ...parked, payload: { ...parked.payload, preDispatchSourceRunId: adopter!.id } });
+      const next = await f.send("b", "B: now continue.");
+      const { openings } = await deliverNext(f, [a, next]);
+      expect(openings.some(comment => [b, c].includes(comment.id))).toBe(false);
+    } finally {
+      resetProcessRunAdmissionForTests();
+    }
+  });
+
   it("control: a system cancellation leaves the coalesced peer receipt bound to the run", async () => {
     const f = await fixture();
     closeProcessRunAdmission();
