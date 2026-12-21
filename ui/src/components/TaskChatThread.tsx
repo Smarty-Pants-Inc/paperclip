@@ -256,7 +256,7 @@ import {
 } from "@/lib/issue-artifacts";
 import { heartbeatsApi, wasRunStoppedInThisTab, type RuntimeRequestResolution } from "@/api/heartbeats";
 import { issuesApi, queuedInterruptWitness, type QueuedInterruptWitness } from "@/api/issues";
-import { activityApi } from "@/api/activity";
+import { activityApi, type RunAnswerCarrier } from "@/api/activity";
 import { ApiError } from "@/api/client";
 import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
@@ -621,6 +621,7 @@ function runSavedComments(
   comments: readonly TaskChatThreadProps["comments"][number][],
   resultJson: Record<string, unknown> | null | undefined,
   nativeReplyKeysByCommentId: ReadonlyMap<string, { itemId: string }>,
+  carriers?: readonly RunAnswerCarrier[] | null,
 ): RunSavedComment[] {
   const record = (value: unknown) => value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown> : {};
@@ -628,7 +629,7 @@ function runSavedComments(
   const receipts = record(result.continuousReplies);
   const keyPrefix = `native-final:${runId}:`;
   const progress = semanticProgressCommentIds(resultJson);
-  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[] };
+  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[]; deleted?: boolean };
   const byId = new Map<string, MutableSavedComment>();
   const order: string[] = [];
   const add = (values: string[], value: unknown) => {
@@ -645,6 +646,7 @@ function runSavedComments(
         ...(nativeReplyKeysByCommentId.has(comment.id) ? [nativeReplyKeysByCommentId.get(comment.id)!.itemId]
           : comment.clientRequestId?.startsWith(keyPrefix) ? [comment.clientRequestId.slice(keyPrefix.length)] : []),
       ],
+      ...(comment.deletedAt ? { deleted: true } : {}),
     };
     byId.set(comment.id, saved);
     order.push(comment.id);
@@ -662,6 +664,14 @@ function runSavedComments(
     }
     return saved;
   };
+  // The run read carries saved-reply ids and deletion separately from the page,
+  // so a carrier pushed out of the comment window keeps its ownership.
+  for (const carrier of carriers ?? []) {
+    const saved = ensure(carrier.commentId);
+    if (!saved) continue;
+    add(saved.itemIds, carrier.itemId);
+    if (carrier.deleted) saved.deleted = true;
+  }
   for (const key of ["presentationDecision", "presentationSource", "stoppedFinalReceipt", "boardResponseReply"]) {
     const value = record(result[key]);
     if (typeof value.commentId !== "string") continue;
@@ -1673,6 +1683,14 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     return () => props.onFailureNoticeChange?.(null);
   }, [props.onFailureNoticeChange, noticeOwnedRunId]);
 
+  const deletedAnswerCarrierIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of linkedRuns ?? []) {
+      for (const carrier of run.answerCarriers ?? []) if (carrier.deleted) ids.add(carrier.commentId);
+    }
+    for (const comment of comments) if (comment.deletedAt) ids.add(comment.id);
+    return ids;
+  }, [linkedRuns, comments]);
   const replyCommentsByRun = useMemo(() => {
     const byRun = new Map<string, typeof projectedComments>();
     for (const comment of projectedComments) {
@@ -3035,7 +3053,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
       }
     });
     const { finalsByComment } = matchRunAnswers([...finals.values()].filter(final => final.text.trim()),
-      runSavedComments(runId, answerCommentsByRun.get(runId) ?? [], linkedRunMetaById.get(runId)?.resultJson, nativeReplyKeysByCommentId),
+      runSavedComments(runId, answerCommentsByRun.get(runId) ?? [], linkedRunMetaById.get(runId)?.resultJson, nativeReplyKeysByCommentId,
+        linkedRunMetaById.get(runId)?.answerCarriers),
       companyPrefix);
     return (replyCommentsByRun.get(runId) ?? []).filter(comment => !replyPlacementByCommentId.has(comment.id) &&
       !nativeReplyKeysByCommentId.has(comment.id) && !comment.clientRequestId?.startsWith(`native-final:${runId}:`) &&
@@ -4394,7 +4413,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
         return finals;
       });
       const answerMatches = matchRunAnswers(segmentFinals.flat(),
-        runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId),
+        runSavedComments(source.id, answerCommentsByRun.get(source.id) ?? [], meta?.resultJson, nativeReplyKeysByCommentId, meta?.answerCarriers),
         companyPrefix);
       const replyByItem = new Map<string, typeof projectedComments[number]>();
       const sourceReplies = replyCommentsByRun.get(source.id) ?? [];
@@ -4489,7 +4508,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           const carrier = final ? answerMatches.commentByFinal.get(final.id) : undefined;
           // A deleted comment still owns the final it carried: never draw that prose again as the native fallback.
           // A recorded owner outside the loaded comment window still owns it too, so its prose is not redrawn.
-          if (carrier && (!commentsById.has(carrier) || commentsById.get(carrier)?.deletedAt)) return undefined;
+          if (carrier && (!commentsById.has(carrier) || deletedAnswerCarrierIds.has(carrier))) return undefined;
           // A deleted comment of unknown ownership may carry any final: draw no final as unsaved prose.
           if (final && !carrier && answerMatches.unknownCarrier) return undefined;
           const reply = sourceReplies.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
@@ -5356,7 +5375,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     if (!tailRunId || !paperclipRunnerTail) return undefined;
     const finals = runFinalOccurrences(tailItems, tailEntries);
     const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
-      linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId), companyPrefix);
+      linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId,
+      linkedRunMetaById.get(tailRunId)?.answerCarriers), companyPrefix);
     return unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]);
   }, [tailRunId, paperclipRunnerTail, tailItems, tailEntries, answerCommentsByRun, linkedRunMetaById, nativeReplyKeysByCommentId, companyPrefix]);
   // Match the runner turn's replay latch, including its yielded-wait reset.

@@ -12,11 +12,22 @@ export type RunWorkMark = { at: string } & (
   | { kind: "answer"; name: string | null; eventSeq?: number }
 );
 
+export interface RunAnswerCarrier {
+  /** The saved comment that owns one of the run's finals. */
+  commentId: string;
+  /** Native item id named by the comment's reply key, when it has one. */
+  itemId?: string | null;
+  /** True when the carrier comment was deleted; ids only, never a body. */
+  deleted: boolean;
+}
+
 export interface RunForIssue {
   runId: string;
   workPreview?: RunWorkMark[];
   /** Native runs: when each saved final answer completed (the runner's emit time), by saved reply or native item. */
   nativeAnswerCompletions?: { commentId?: string; itemId?: string; emittedAt: string }[] | null;
+  /** Saved reply carriers and their deleted flag, read independently of the comment page. */
+  answerCarriers?: RunAnswerCarrier[] | null;
   execution?: ExecutionProjection | null;
   runtimeMode?: "legacy" | "native";
   wakeupRequestId?: string | null;

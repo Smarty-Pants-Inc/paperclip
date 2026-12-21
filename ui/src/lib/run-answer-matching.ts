@@ -23,6 +23,8 @@ export interface RunSavedComment {
   sourceEventIds?: readonly string[];
   /** Native item ids the comment's reply key or receipt names. */
   itemIds?: readonly string[];
+  /** The server's separate read says this carrier was deleted. */
+  deleted?: boolean;
 }
 
 export interface RunAnswerMatches {

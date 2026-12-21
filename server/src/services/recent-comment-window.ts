@@ -17,10 +17,5 @@ export function recentReplyWindow(rows: Comment[], conversation: boolean) {
       rows[size + 1]?.origin === "fast_response") end++;
   if (rows[end]?.origin === "fast_response") end++;
   if (rows[end - 1]?.origin === "fast_response" && rows[end]?.authorUserId) end++;
-  // A deleted comment is a tombstone: keep it in the window even after later
-  // ordinary notes push it out, so its run still knows which final it owned.
-  if (rows.slice(end).some(row => row.deletedAt)) {
-    return rows.filter((row, index) => index < end || row.deletedAt);
-  }
   return rows.slice(0, end);
 }
