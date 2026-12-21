@@ -1991,6 +1991,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         recoveryHistory: nativeRunFinalizations.recoveryHistory,
       })
       .from(nativeRunFinalizations)
+      // Fork: upstream reads this row by run id only; also match the run's company.
       .where(and(eq(nativeRunFinalizations.companyId, run.companyId), eq(nativeRunFinalizations.runId, run.id)))
       .limit(1)
       .then((rows) => rows[0] ?? null)
