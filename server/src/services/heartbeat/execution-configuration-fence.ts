@@ -168,9 +168,12 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
   lockIssue: () => Promise<void> = async () => {}, options: { issueRowLock?: boolean } = {}) {
   const changed = () => { throw configurationChangedBeforeLaunch(supersessions); };
   if (snapshot.environmentId) {
-    const [row] = await tx.select(environmentInputs).from(environments)
+    // A run start pins the environment settings it read. A settings edit after
+    // that read applies to later starts without refusing this one; a deleted or
+    // inactive environment still refuses it.
+    const [row] = await tx.select({ id: environments.id, status: environments.status }).from(environments)
       .where(eq(environments.id, snapshot.environmentId)).for("share");
-    if (!row || executionEnvironmentConfigurationFingerprint(row) !== snapshot.environmentFingerprint) changed();
+    if (!row || row.status !== "active") changed();
   }
   if (snapshot.projectId) {
     const [row] = await tx.select({ env: projects.env }).from(projects)
@@ -249,7 +252,7 @@ export async function assertExecutionConfigurationCurrent(tx: Db, snapshot: Awai
       });
     } catch { return changed(); }
     const row = id ? await svc.getById(id) : null;
-    if (id !== snapshot.environmentId || !row || executionEnvironmentConfigurationFingerprint({ ...row, env: row.envVars }) !== snapshot.environmentFingerprint) changed();
+    if (id !== snapshot.environmentId || !row || row.status !== "active") changed();
   }
 }
 

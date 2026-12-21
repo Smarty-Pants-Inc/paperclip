@@ -883,6 +883,8 @@ async function prepareHeartbeatWorkspaceLocked(
   ) => ({
     companyId: agent.companyId,
     selectedEnvironmentId: selectedEnvironmentId ?? localEnvironment.id,
+    ...(selectedEnvironmentForConfig && selectedEnvironmentForConfig.id === (selectedEnvironmentId ?? localEnvironment.id)
+      ? { environmentSnapshot: selectedEnvironmentForConfig } : {}),
     localEnvironmentId: localEnvironment.id,
     adapterType: agent.adapterType,
     adapterConfig: parseObject(agent.adapterConfig),

@@ -313,8 +313,22 @@ export function environmentRunOrchestrator(
     companyId: string;
     selectedEnvironmentId: string;
     localEnvironmentId: string;
+    /** The environment snapshot the start read; a settings edit after this read must not change it. */
+    environmentSnapshot?: Environment;
   }): Promise<Environment> {
     const environmentId = input.selectedEnvironmentId || input.localEnvironmentId;
+
+    if (input.environmentSnapshot && input.environmentSnapshot.id === environmentId) {
+      const environment = input.environmentSnapshot;
+      if (environment.status !== "active") {
+        throw new EnvironmentRunError("environment_inactive", `Environment "${environment.name}" is not active (status: ${environment.status}).`, {
+          environmentId: environment.id,
+          driver: environment.driver,
+        });
+      }
+      await assertEnvironmentCompanyBinding(db, environment.id, input.companyId);
+      return environment;
+    }
 
     if (environmentId === input.localEnvironmentId) {
       const environment = await environmentsSvc.ensureLocalEnvironment(input.companyId);
@@ -470,6 +484,7 @@ export function environmentRunOrchestrator(
       companyId: input.companyId,
       selectedEnvironmentId: input.selectedEnvironmentId,
       localEnvironmentId: input.localEnvironmentId,
+      environmentSnapshot: input.environmentSnapshot,
     }));
 
     // The remote-sandbox warm default needs a provider that keeps reusable
@@ -581,6 +596,8 @@ export function environmentRunOrchestrator(
     companyId: string;
     selectedEnvironmentId: string;
     localEnvironmentId: string;
+    /** Settings snapshot selected when this start began; acquisition does not re-read the row. */
+    environmentSnapshot?: Environment;
     adapterType: string;
     adapterConfig?: Record<string, unknown>;
     admittedLifecycleMode?: "warm" | "per_turn";
