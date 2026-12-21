@@ -64,10 +64,16 @@ async function receive(storage: StorageService, ref: Reference, target?: string,
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   await receiveObject(object, ref, target, signal);
 }
-/** Confirm an upload whose every byte the store already checked: the object is there, at its full size. */
-async function confirmStoredSize(storage: StorageService, ref: Reference, signal?: AbortSignal) {
-  const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+/**
+ * Whether the store itself holds this object under the row's SHA-256. The
+ * upload's MD5 covers the scratch file as it was read for the upload; only this
+ * digest ties the stored object to what the row and a restore expect.
+ */
+async function storeHoldsDigest(storage: StorageService, ref: Reference, signal?: AbortSignal) {
+  const head = await storage.headObject(ref.companyId, ref.objectKey, { signal, checksum: true });
   if (!head.exists || head.contentLength !== ref.byteSize) fail("size_mismatch");
+  if (head.sha256 && head.sha256 !== ref.sha256) fail("hash_mismatch");
+  return head.sha256 === ref.sha256;
 }
 
 export async function nativeHarnessBackupOwner(db: Db, input: { companyId: string; issueId: string; runId: string; bootId: string }) {
@@ -184,6 +190,8 @@ type PersistNativeHarnessBackupInput = {
   scopeDigest: string; root: string; signal?: AbortSignal; maxArchiveBytes?: number;
   inactiveSource?: { normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
   providerArtifacts?: NativeProviderArtifactSource;
+  /** The local source may be removed after this save: read the stored object back in full. */
+  readBack?: true;
 };
 
 export function persistNativeHarnessBackup(input: PersistNativeHarnessBackupInput & {
@@ -245,11 +253,12 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
-      byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, signal: input.signal });
-    // The store checked every byte of this upload against an MD5 of the exact
-    // bytes sent, so only its size needs confirming. Any other store is read back.
-    if (stored.integrity === "server_verified_md5") await confirmStoredSize(input.storage, ref, input.signal);
-    else await receive(input.storage, ref, undefined, input.signal);
+      byteSize: ref.byteSize, sha256: ref.sha256, storeSha256: true, sourceFile: encrypted, signal: input.signal });
+    // Read the object back unless the store checked the upload and reports the
+    // row's own SHA-256 for it. A multipart upload has no such digest.
+    if (input.readBack || stored.integrity !== "server_verified_md5" || !await storeHoldsDigest(input.storage, ref, input.signal)) {
+      await receive(input.storage, ref, undefined, input.signal);
+    }
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {

@@ -139,7 +139,7 @@ async function migrateSource(db: Db, input: { storage: StorageService; signal: A
     return 1;
   }
   if (!await verifiedSourceLease(db, source, run, input.signal)) throw new Error("native_harness_migration_backup_unverified");
-  await persistNativeHarnessBackup({ db, storage: input.storage, root, scopeDigest, signal: input.signal,
+  await persistNativeHarnessBackup({ db, storage: input.storage, readBack: true, root, scopeDigest, signal: input.signal,
     maxArchiveBytes: source.archiveLimit,
     owner: { kind: "offline_migration", writersStopped: true, companyId: run.companyId, issueId: run.issueId, runId: source.runId } });
   return 1;
@@ -245,7 +245,7 @@ export async function prestageNativeHarnessBackups(db: Db, input: { storage: Sto
           runId: source.runId, sessionId: run.sessionId, runnerInstanceId: run.runnerId, scopeDigest: source.scopeDigest,
           root: source.root, manifestSha256: source.manifestSha256, providerLeaseId, signal });
         if (!owner) return `source_${reason}`;
-        await persistNativeHarnessBackup({ db, storage: input.storage, owner, root: source.root,
+        await persistNativeHarnessBackup({ db, storage: input.storage, readBack: true, owner, root: source.root,
           scopeDigest: source.scopeDigest, signal, maxArchiveBytes: source.archiveLimit });
         return "published";
       } catch (error) {
@@ -274,7 +274,7 @@ export async function prestageNativeHarnessBackups(db: Db, input: { storage: Sto
     try {
       const owner = await nativeHarnessBackupOwner(db, { companyId: run.companyId, issueId: run.issueId,
         runId: source.runId, bootId: coordinator.controllerBootId });
-      await persistNativeHarnessBackup({ db, storage: input.storage, root: source.root, scopeDigest: source.scopeDigest,
+      await persistNativeHarnessBackup({ db, storage: input.storage, readBack: true, root: source.root, scopeDigest: source.scopeDigest,
         owner, signal, maxArchiveBytes: source.archiveLimit,
         inactiveSource: { normalizedSessionId: run.sessionId, runnerInstanceId: run.runnerId, providerLeaseId } });
       return "published";

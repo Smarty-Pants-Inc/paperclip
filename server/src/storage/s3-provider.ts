@@ -242,6 +242,11 @@ function toDate(value: Date | undefined): Date | undefined {
   return value instanceof Date ? value : undefined;
 }
 
+/** S3 reports a base64 digest; a composite one ends in "-<parts>". */
+function wholeObjectSha256(checksum: string | undefined): string | undefined {
+  return checksum && /^[A-Za-z0-9+/]{43}=$/.test(checksum) ? Buffer.from(checksum, "base64").toString("hex") : undefined;
+}
+
 export function createS3StorageProvider(config: S3ProviderConfig): StorageProvider {
   const bucket = config.bucket.trim();
   const region = config.region.trim();
@@ -376,6 +381,8 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
             await withS3FailureDiagnostics("put_object", () => fileClient.send(new PutObjectCommand({
               Bucket: bucket, Key: key, Body: body, ContentType: input.contentType,
               ContentLength: input.contentLength, ContentMD5: contentMd5,
+              // S3 computes this digest itself, refuses other bytes and keeps it with the object.
+              ...(input.sha256 ? { ChecksumSHA256: Buffer.from(input.sha256, "hex").toString("base64") } : {}),
             }), { abortSignal: input.signal }), input.signal);
           } finally { body.destroy(); }
         }), input.signal);
@@ -462,16 +469,20 @@ export function createS3StorageProvider(config: S3ProviderConfig): StorageProvid
           new HeadObjectCommand({
             Bucket: bucket,
             Key: key,
+            ...(input.checksum ? { ChecksumMode: "ENABLED" as const } : {}),
           }),
           { abortSignal: input.signal },
         ), input.signal), input.signal);
 
+        // A multipart object's composite checksum is not the SHA-256 of its bytes.
+        const sha256 = output.ChecksumType === "COMPOSITE" ? undefined : wholeObjectSha256(output.ChecksumSHA256);
         return {
           exists: true,
           contentType: output.ContentType,
           contentLength: output.ContentLength,
           etag: output.ETag,
           lastModified: toDate(output.LastModified),
+          ...(sha256 ? { sha256 } : {}),
         };
       } catch (err) {
         const code = (err as { name?: string }).name;

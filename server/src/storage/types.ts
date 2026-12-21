@@ -15,6 +15,12 @@ export interface PutObjectInput {
    * parallel and be resent after a transient failure.
    */
   sourceFile?: string;
+  /**
+   * Hex SHA-256 the caller expects of the stored object. A provider that can
+   * has the store check the bytes against it before storing them, and keep it
+   * for `headObject` to report. Others ignore it.
+   */
+  sha256?: string;
 }
 
 /**
@@ -42,6 +48,11 @@ export interface GetObjectInput {
   versionId?: string;
 }
 
+export interface HeadObjectInput extends GetObjectInput {
+  /** Also report the SHA-256 the store holds for the object, when it has one. */
+  checksum?: boolean;
+}
+
 export interface DeleteObjectInput {
   objectKey: string;
   signal?: AbortSignal;
@@ -65,6 +76,8 @@ export interface HeadObjectResult {
   contentLength?: number;
   etag?: string;
   lastModified?: Date;
+  /** Hex SHA-256 of the whole object, checked by the store when it took the bytes. Only on request, and only when it has one. */
+  sha256?: string;
 }
 
 export interface PresignObjectInput {
@@ -86,7 +99,7 @@ export interface StorageProvider {
   readonly immutableObjectNamespace?: string;
   putObject(input: PutObjectInput): Promise<void | PutObjectReceipt>;
   getObject(input: GetObjectInput): Promise<GetObjectResult>;
-  headObject(input: GetObjectInput): Promise<HeadObjectResult>;
+  headObject(input: HeadObjectInput): Promise<HeadObjectResult>;
   deleteObject(input: DeleteObjectInput): Promise<void>;
 
   presignPutObject?(input: PresignObjectInput): Promise<PresignedUrlResult>;
@@ -113,7 +126,9 @@ export type PutFileInput = {
   namespace: string;
   originalFilename: string | null;
   contentType: string;
-} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string });
+} & ({ body: Buffer } | { body: Readable; byteSize: number; sha256: string; sourceFile?: string;
+  /** Have the store check the upload against `sha256` and keep it with the object, where the provider can. */
+  storeSha256?: boolean });
 
 export interface PutFileResult {
   provider: StorageProviderId;
@@ -131,7 +146,7 @@ export interface StorageService {
   readonly immutableObjectNamespace?: string;
   putFile(input: PutFileInput): Promise<PutFileResult>;
   getObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "range" | "signal" | "versionId">): Promise<GetObjectResult>;
-  headObject(companyId: string, objectKey: string, options?: Pick<GetObjectInput, "signal">): Promise<HeadObjectResult>;
+  headObject(companyId: string, objectKey: string, options?: Pick<HeadObjectInput, "signal" | "checksum">): Promise<HeadObjectResult>;
   deleteObject(companyId: string, objectKey: string, options?: Pick<DeleteObjectInput, "signal" | "allVersions">): Promise<void>;
   abortIncompleteUploads?(companyId: string, objectKey: string, options?: { signal?: AbortSignal }): Promise<number>;
   presignPutObject?(companyId: string, objectKey: string, options: Omit<PresignObjectInput, "objectKey">): Promise<PresignedUrlResult>;

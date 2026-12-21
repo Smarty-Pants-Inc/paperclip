@@ -14,17 +14,30 @@ import { createStorageService } from "../../storage/service.js";
 import type { StorageService } from "../../storage/types.js";
 import { nativeHarnessBackupOwner, persistNativeHarnessBackup, restoreDurableNativeHarnessBackup } from "./native-harness-backup-storage.js";
 
-/** An HTTP object store that refuses a body its Content-MD5 does not name, as S3 does. */
+const digestOf = (algorithm: string, bytes: Buffer) => createHash(algorithm).update(bytes).digest("base64");
+const flipped = (bytes: Buffer) => { const copy = Buffer.from(bytes); copy[copy.length >> 1] ^= 1; return copy; };
+
+/**
+ * An HTTP object store with S3's documented checks: it refuses a body that its
+ * Content-MD5 or x-amz-checksum-sha256 does not name, keeps the SHA-256 it
+ * checked beside the object, and reports it on a HEAD that asks for it.
+ */
 class ObjectStore {
   readonly objects = new Map<string, Buffer>();
   readonly requests: string[] = [];
   bytesOut = 0;
   /** What the network does to an upload before the store checks it. */
   damage: ((body: Buffer) => Buffer) | null = null;
+  /** What a faulty store does to the bytes after it checked them. */
+  damageStored: ((body: Buffer) => Buffer) | null = null;
+  /** False for a store that takes the SHA-256 header but neither checks nor keeps it. */
+  keepsSha256 = true;
   reportedSize: ((size: number) => number) | null = null;
   silentHead = false;
+  private readonly sha256 = new Map<string, string>();
+  private readonly parts: Buffer[] = [];
   private readonly server: Server = createServer((request, response) => {
-    const key = decodeURIComponent(new URL(request.url!, "http://store").pathname);
+    const url = new URL(request.url!, "http://store"), key = decodeURIComponent(url.pathname);
     const chunks: Buffer[] = [];
     request.on("data", chunk => chunks.push(chunk));
     request.on("end", () => {
@@ -32,20 +45,31 @@ class ObjectStore {
       const object = this.objects.get(key);
       if (request.method === "PUT") {
         const sent = Buffer.concat(chunks), body = this.damage ? this.damage(sent) : sent;
-        if (createHash("md5").update(body).digest("base64") !== request.headers["content-md5"]) {
+        const sha256 = request.headers["x-amz-checksum-sha256"] as string | undefined;
+        if (digestOf("md5", body) !== request.headers["content-md5"] || this.keepsSha256 && sha256 && digestOf("sha256", body) !== sha256) {
           response.writeHead(400, { "Content-Type": "application/xml" })
-            .end("<Error><Code>BadDigest</Code><Message>The Content-MD5 you specified did not match what we received.</Message></Error>");
+            .end("<Error><Code>BadDigest</Code><Message>The digest you specified did not match what we received.</Message></Error>");
           return;
         }
-        this.objects.set(key, body);
+        if (url.searchParams.has("partNumber")) this.parts[Number(url.searchParams.get("partNumber")) - 1] = body;
+        else {
+          this.objects.set(key, this.damageStored ? this.damageStored(body) : body);
+          if (this.keepsSha256 && sha256) this.sha256.set(key, sha256);
+        }
         response.writeHead(200, { ETag: '"stored"' }).end();
+      } else if (request.method === "POST") {
+        const starting = url.searchParams.has("uploads"), result = starting ? "InitiateMultipartUploadResult" : "CompleteMultipartUploadResult";
+        if (!starting) this.objects.set(key, Buffer.concat(this.parts.splice(0)));
+        response.writeHead(200, { "Content-Type": "application/xml" }).end(`<${result}><UploadId>upload</UploadId><ETag>stored</ETag></${result}>`);
       } else if (request.method === "DELETE") {
         this.objects.delete(key);
         response.writeHead(204).end();
       } else if (request.method === "HEAD") {
         if (this.silentHead) return;
         if (!object) { response.writeHead(404).end(); return; }
-        response.writeHead(200, { ETag: '"stored"', "Content-Length": this.reportedSize?.(object.length) ?? object.length }).end();
+        const sha256 = request.headers["x-amz-checksum-mode"] === "ENABLED" ? this.sha256.get(key) : undefined;
+        response.writeHead(200, { ETag: '"stored"', "Content-Length": this.reportedSize?.(object.length) ?? object.length,
+          ...(sha256 ? { "x-amz-checksum-sha256": sha256, "x-amz-checksum-type": "FULL_OBJECT" } : {}) }).end();
       } else {
         if (!object) { response.writeHead(404, { "Content-Type": "application/xml" }).end("<Error><Code>NoSuchKey</Code></Error>"); return; }
         this.bytesOut += object.length;
@@ -83,7 +107,7 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     const root = join(runtimeRoot, randomUUID()), session = join("runner", "pi-sessions", "session.jsonl");
     await mkdir(join(root, "runner", "pi-sessions"), { recursive: true });
     const scopeDigest = createHash("sha256").update(randomUUID()).digest("hex");
-    const save = async (storage: StorageService, bytes: Buffer, options: { transferIdleTimeoutMs?: number } = {}) => {
+    const save = async (storage: StorageService, bytes: Buffer, options: { transferIdleTimeoutMs?: number; readBack?: true } = {}) => {
       await writeFile(join(root, session), bytes);
       await writeFile(join(root, "manifest.json"), JSON.stringify({ revision: randomUUID() }));
       await persistNativeHarnessBackup({ db, owner, storage, root, scopeDigest, ...options });
@@ -103,7 +127,7 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     return { store, storage: await store.start() };
   }
 
-  it("downloads nothing when the store checked the upload, and the backup restores byte for byte", async () => {
+  it("downloads nothing when the store holds the backup's own SHA-256, and the backup restores byte for byte", async () => {
     const f = await fixture(), { store, storage } = await objectStore();
     const first = randomBytes(300_000), second = Buffer.concat([first, randomBytes(100_000)]);
     await f.save(storage, first);
@@ -118,7 +142,7 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     const f = await fixture(), { store, storage } = await objectStore();
     const kept = randomBytes(200_000);
     await f.save(storage, kept);
-    store.damage = body => { const copy = Buffer.from(body); copy[copy.length >> 1] ^= 1; return copy; };
+    store.damage = flipped;
     await expect(f.save(storage, randomBytes(200_000))).rejects.toMatchObject({ name: "BadDigest" });
     expect(store.objects.size).toBe(1);
     store.damage = null;
@@ -127,6 +151,47 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
     store.reportedSize = null;
     expect(await f.statuses()).toEqual(["current", "pending", "pending"]);
     expect((await f.restored(storage)).equals(kept)).toBe(true);
+  });
+
+  it("refuses an upload whose sealed file changed after it was sealed", async () => {
+    const f = await fixture(), { store, storage } = await objectStore(), kept = randomBytes(200_000);
+    await f.save(storage, kept);
+    const changing: StorageService = { ...storage, async putFile(input) {
+      const file = (input as { sourceFile: string }).sourceFile;
+      await writeFile(file, flipped(await readFile(file)));
+      return storage.putFile(input);
+    } };
+    await expect(f.save(changing, randomBytes(200_000))).rejects.toMatchObject({ name: "BadDigest" });
+    // A store that keeps no SHA-256 takes the changed file: its MD5 matches. The read-back refuses it.
+    store.keepsSha256 = false;
+    await expect(f.save(changing, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(await f.statuses()).toEqual(["current", "pending", "pending"]);
+    expect((await f.restored(storage)).equals(kept)).toBe(true);
+  });
+
+  it("reads the object back when the store reports no SHA-256, and refuses what it changed after its check", async () => {
+    const f = await fixture(), { store, storage } = await objectStore(), kept = randomBytes(200_000);
+    store.keepsSha256 = false;
+    await f.save(storage, kept);
+    expect(store.requests).toEqual(["PUT", "HEAD", "GET"]);
+    store.damageStored = flipped;
+    await expect(f.save(storage, randomBytes(200_000))).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(await f.statuses()).toEqual(["current", "pending"]);
+    expect((await f.restored(storage)).equals(kept)).toBe(true);
+  });
+
+  it("reads a multipart backup back, and any backup whose source may be removed", async () => {
+    const f = await fixture(), { store, storage } = await objectStore();
+    const large = randomBytes(17 * 1024 * 1024);
+    await f.save(storage, large);
+    expect(store.requests.slice(-3)).toEqual(["POST", "HEAD", "GET"]);
+    expect((await f.restored(storage)).equals(large)).toBe(true);
+    store.requests.length = 0;
+    await f.save(storage, randomBytes(1000), { readBack: true });
+    expect(store.requests).toEqual(["PUT", "GET"]);
+    store.damageStored = flipped;
+    await expect(f.save(storage, randomBytes(1000), { readBack: true })).rejects.toThrow("native_harness_storage_hash_mismatch");
+    expect(await f.statuses()).toEqual(["current", "pending", "superseded"]);
   });
 
   it("names a store that never answers the size check", async () => {
@@ -147,8 +212,7 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
         .rejects.toThrow(reason);
       await expect(stat(join(backupRoot, "current"))).rejects.toMatchObject({ code: "ENOENT" });
     };
-    const flipped = Buffer.from(whole); flipped[flipped.length >> 1] ^= 1;
-    await refused(flipped, "native_harness_storage_hash_mismatch");
+    await refused(flipped(whole), "native_harness_storage_hash_mismatch");
     await refused(whole.subarray(0, whole.length - 1), "native_harness_storage_hash_mismatch");
   });
 
@@ -159,9 +223,8 @@ describeEmbeddedPostgres("the check of an uploaded native harness backup", () =>
       async putObject(input) {
         await disk.putObject(input);
         if (!damage) return;
-        const file = join(f.runtimeRoot, "objects", input.objectKey), bytes = await readFile(file);
-        bytes[bytes.length >> 1] ^= 1;
-        await writeFile(file, bytes);
+        const file = join(f.runtimeRoot, "objects", input.objectKey);
+        await writeFile(file, flipped(await readFile(file)));
       },
       async getObject(input) {
         const object = await disk.getObject(input);
