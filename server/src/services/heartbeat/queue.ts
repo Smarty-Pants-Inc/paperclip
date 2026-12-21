@@ -4286,7 +4286,8 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
   }
 
   async function enqueueWakeup(agentId: string, opts: WakeupOptions = {}, executionWaitRequestId?: string, savedInteractionOrigin?: unknown,
-    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect }) {
+    admission?: { saved?(): void; onCompanyPaused?(): void; onAgentPaused?(): void; removal?: typeof agentWakeupRequests.$inferSelect;
+      newerOwnerCommentId?: string }) {
     const wakeRequestedAt = new Date();
     const source = opts.source ?? "on_demand";
     const triggerDetail = opts.triggerDetail ?? null;
@@ -5269,14 +5270,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               const ids = await undeliveredLegacyUserCommentIds(tx as unknown as Db,
                 agent.companyId, issueId, agentId, queuedCommentIdsFromWakePayload(pending.payload));
               if (!wakeCommentId || !ids.includes(wakeCommentId)) return { kind: "deferred" as const };
-              if (lockedIssue && pending.requestedByActorType === "user" &&
-                  await savedInputKeepRefused(tx as unknown as Db, lockedIssue, agentId, pending.payload, "resolved_wait"))
-                return { kind: "deferred" as const };
               pending.payload = withQueuedCommentIdsInWakePayload(parseObject(pending.payload), ids);
               await tx.update(agentWakeupRequests).set({ payload: pending.payload }).where(and(
                 eq(agentWakeupRequests.id, pending.id), eq(agentWakeupRequests.companyId, agent.companyId),
               ));
             }
+            // The oldest-first chat callback can deliver the same receipt as
+            // the resolved-hold sweep, without a queuedCommentRequestId.
+            if (lockedIssue && pending.requestedByActorType === "user" && wakeCommentId &&
+                await savedInputKeepRefused(tx as unknown as Db, lockedIssue, agentId, pending.payload, "admission",
+                  pending.requestedByActorId === lockedIssue.conversationUserId ? admission?.newerOwnerCommentId : undefined))
+              return { kind: "deferred" as const };
             if (savedPerson) {
               payload = { ...pending.payload };
               delete payload.executionWait;
@@ -7369,7 +7373,9 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
                   reason: wake.reason ?? undefined, payload: wake.payload ?? undefined, contextSnapshot: context,
                   requestedByActorType: "user", requestedByActorId: wake.requestedByActorId ?? undefined,
                   allowRunCoalescing: false, idempotencyKey: wake.idempotencyKey ?? undefined,
-                }, wake.id, wake.payload?.interactionOrigin);
+                }, wake.id, wake.payload?.interactionOrigin, {
+                  newerOwnerCommentId: opts.requestedByActorId === wake.requestedByActorId ? wakeCommentId ?? undefined : undefined,
+                });
               }
             } catch (err) {
               logger.warn({ err, requestId: wake.id, issueId }, "oldest saved person message could not resume");

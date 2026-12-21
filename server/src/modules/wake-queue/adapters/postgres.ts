@@ -608,7 +608,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async handedBackInputRefusal({ companyId, issueId, agentId, wakeId, payload, activePauseHold }) {
-      if (task && !activePauseHold && await savedInputKeepRefused(tx, task, agentId, payload, "release")) return "not_current";
+      if (task && !activePauseHold && await savedInputKeepRefused(tx, task, agentId, payload, "release")) return "saved_session_unverified";
       const decision = handedBackDecision(wakeId, payload);
       if (!decision) return null;
       // A pause hold keeps handed-back input saved: it is not a verified interaction, and the pause must not cancel it.

@@ -229,20 +229,31 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
 /** A pre-upgrade keep may belong to a saved message, not the delivery worker.
  * Under the task lock, pin its original writer or keep the message waiting and
  * tell the person why. Never manufacture a receiver-only pin. */
-export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId">,
-  agentId: string, payload: Record<string, unknown> | null, path: "release" | "resolved_wait") {
+export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$inferSelect,
+  "id" | "companyId" | "status" | "assigneeAgentId" | "conversationUserId" | "executionRunId" | "checkoutRunId">,
+  agentId: string, payload: Record<string, unknown> | null, path: "release" | "admission", newerOwnerCommentId?: string) {
   const context = object(payload?.[DEFERRED_WAKE_CONTEXT_KEY]);
   if (context.forceFreshSession === true || !context[SAVED_INPUT_CONTINUATION_KEY]) return false;
   const { companyId, id: issueId } = task;
   const decision = await savedInputContinuationDecision(tx, { companyId, issueId, context });
   if (!decision || !freshContinuationKeepsSession(decision.evidence)) return false;
+  if (task.assigneeAgentId !== agentId || decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return true;
+  if (decision.evidence.continuationDelivery !== "not_requested") {
+    // Only a new message from the same chat owner after the hand-back
+    // can continue the waiting messages. A sweep or a race cannot.
+    if (decision.evidence.continuationDelivery !== "exhausted" || decision.evidence.continuationInvalidatedReason !== "saved_session_unverified"
+        || !task.conversationUserId || !newerOwnerCommentId || !isUuidLike(newerOwnerCommentId)) return true;
+    const [sent] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+      eq(issueComments.id, newerOwnerCommentId), eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
+      eq(issueComments.authorType, "user"), eq(issueComments.authorUserId, task.conversationUserId), isNull(issueComments.deletedAt),
+      gt(issueComments.createdAt, decision.updatedAt)));
+    return !sent;
+  }
   const fresh = object(decision.evidence.freshContinuation);
   const pinned = Object.hasOwn(fresh, "preTurnWriter");
   // Release copies the recorded restriction directly onto its receiver. A
   // resolved wait instead goes through wakeup(), which reads the writer anew.
   if (pinned && path === "release") return false;
-  if (decision.evidence.continuationDelivery !== "not_requested" || task.assigneeAgentId !== agentId ||
-      decision.returnOwnerAgentId !== agentId || !isUuidLike(decision.sourceRunId)) return true;
   const source = { companyId, agentId, issueId, runId: decision.sourceRunId };
   if (pinned && samePreTurnWriter(fresh.preTurnWriter, await preTurnRetrySession(tx, source, true))) return false;
   const writer = pinned ? null : await legacyPreTurnWriter(tx, source);
@@ -256,7 +267,9 @@ export async function savedInputKeepRefused(tx: Db, task: Pick<typeof issues.$in
     }).where(current).returning({ id: issueRecoveryActions.id });
     return !bound;
   }
-  if (!["todo", "in_progress", "blocked"].includes(task.status)) return true;
+  if (!["todo", "in_progress", "blocked"].includes(task.status) ||
+      (task.executionRunId && task.executionRunId !== decision.sourceRunId) ||
+      (task.checkoutRunId && task.checkoutRunId !== decision.sourceRunId)) return true;
   const note = "Your message is saved, but the conversation could not be verified after the update. Send a new message to continue.";
   const [stopped] = await tx.update(issueRecoveryActions).set({ updatedAt: new Date(), outcome: "blocked", nextAction: note,
     resolutionNote: note, evidence: sql`${issueRecoveryActions.evidence} || '{"continuationDelivery":"exhausted","continuationInvalidatedReason":"saved_session_unverified"}'::jsonb`,
@@ -311,7 +324,7 @@ async function savedInputContinuationDecision(db: Db, input: { companyId: string
   const sourceRunId = object(input.context[SAVED_INPUT_CONTINUATION_KEY]).sourceRunId;
   if (typeof sourceRunId !== "string" || input.context.previousRunId !== sourceRunId) return null;
   const [record] = await db.select({ id: issueRecoveryActions.id, returnOwnerAgentId: issueRecoveryActions.returnOwnerAgentId,
-    evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
+    updatedAt: issueRecoveryActions.updatedAt, evidence: issueRecoveryActions.evidence }).from(issueRecoveryActions).where(and(
     eq(issueRecoveryActions.companyId, input.companyId), eq(issueRecoveryActions.sourceIssueId, input.issueId),
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
     sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${sourceRunId}`,
