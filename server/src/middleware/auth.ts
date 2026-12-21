@@ -470,6 +470,7 @@ export function actorMiddleware(db: Db, opts: ActorMiddlewareOptions): RequestHa
         isInstanceAdmin: hasKeyRestriction ? false : access.isInstanceAdmin,
         ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
         keyId: boardKey.id,
+        keyName: boardKey.name ?? null,
         keyCompanyId: boardKey.companyId ?? null,
         keyLockedProfile: boardKey.lockedProfile ?? null,
         keyScopes: boardKey.scopes ?? null,

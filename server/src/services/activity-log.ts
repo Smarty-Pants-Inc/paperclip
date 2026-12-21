@@ -1,4 +1,5 @@
 import { isDashboardActivity } from "./responsibility-privacy.js";
+import { ACTED_VIA_FIELD, activityOriginFor, withoutActedVia } from "./activity-origin.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -194,13 +195,17 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
-  return input.authorization
+  const details = input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
+  // How the change reached the server (a person's key or assistant) comes only from the verified request, never
+  // from the details a caller supplied.
+  const actedVia = activityOriginFor(input);
+  return actedVia ? { ...details, [ACTED_VIA_FIELD]: actedVia } : withoutActedVia(details);
 }
 
 async function prepareActivityRows(

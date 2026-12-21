@@ -51,6 +51,10 @@ Each entry includes:
 | `details` | Specifics of the change |
 | `createdAt` | When the action occurred |
 
+### How a person's change arrived
+
+When a person acts through one of their API keys or through an assistant they connected (the `/mcp/paperclip` connection), each row written as that person carries `details.actedVia`: `{ "kind": "user_key", "keyId", "keyName" }` for a key, or `{ "kind": "assistant_grant", "grantId", "clientId", "clientName" }` for an assistant. The activity page shows it beside the person, for example "Ada Example via key “Build bot”". These names are labels, never authority: a key's name is what its owner typed, and an assistant's name is the name the assistant registered for itself. Rows written in the same request by an agent, a run or the system do not carry the field, and a change made in a signed-in browser session has none.
+
 ## What Gets Logged
 
 All mutations are recorded:

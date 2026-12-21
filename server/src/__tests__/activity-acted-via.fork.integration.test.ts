@@ -1,0 +1,320 @@
+// test-budget:allow-standalone-db: one server with its own embedded database and a 127.0.0.1 listener, talking real HTTP
+//
+// A person's change that reaches the server through one of their API keys, or through an assistant they connected
+// (the public MCP connection), names the key or the assistant on each activity row written as that person. A change
+// in a signed-in session names nothing, and a row another actor writes during the same request is left as it is.
+// Everything is driven through the server's own routes: a made-up person signs in, makes a key, connects an
+// assistant through the OAuth flow, and writes with each; the rows are read back from the activity routes.
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { eq } from "drizzle-orm";
+import request from "supertest";
+import { WebSocket } from "ws";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, type Db } from "@paperclipai/db";
+import { createApp } from "../app.js";
+import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
+
+const SESSION_HEADER = "x-test-session-user";
+const KEY_NAME = "Example Helper on Test";
+const CLIENT_NAME = "Example Client";
+const REDIRECT_URI = "https://client.example.test/callback";
+
+type ActivityRow = { id: string; actorType: string; actorId: string; action: string; entityId: string; details: Record<string, unknown> | null };
+
+const support = await getEmbeddedPostgresTestSupport();
+(support.supported ? describe : describe.skip)("each activity row names the key or the assistant a person acted through", () => {
+  const previousEnv: Record<string, string | undefined> = {};
+  let db: Db;
+  let database: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>>;
+  let directory: string;
+  let http: Server;
+  let sockets: ReturnType<typeof setupLiveEventsWebSocketServer>;
+  let app: Awaited<ReturnType<typeof createApp>>;
+  let origin: string;
+  const names = new Map<string, string>();
+  let counter = 0;
+
+  beforeAll(async () => {
+    for (const [name, value] of Object.entries({ PAPERCLIP_SECRETS_MASTER_KEY: randomBytes(32).toString("hex") })) {
+      previousEnv[name] = process.env[name];
+      process.env[name] = value;
+    }
+    database = await startEmbeddedPostgresTestDatabase("activity-acted-via-", { localOnly: true });
+    db = createDb(database.connectionString);
+    directory = await mkdtemp(join(tmpdir(), "activity-acted-via-"));
+    http = createServer();
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    const port = (http.address() as AddressInfo).port;
+    origin = `http://127.0.0.1:${port}`;
+    app = await createApp(db, {
+      uiMode: "none", serverPort: port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
+      deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
+      authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
+      storageService: createStorageService(createLocalDiskStorageProvider(directory)),
+      decisionServiceOptions: { wakeOriginAgent: async () => null },
+      resolveSession: async (req) => {
+        const userId = req.header(SESSION_HEADER);
+        return userId ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: names.get(userId) ?? "Made-up person", email: `${userId}@example.test` } } as never : null;
+      },
+    } as Parameters<typeof createApp>[1]);
+    await app.locals.bundledPluginsStartup;
+    http.on("request", app);
+    // The company's live events, on the same listener, as the server serves them to a signed-in browser.
+    sockets = setupLiveEventsWebSocketServer(http, db, {
+      deploymentMode: "authenticated", allowedHostnames: ["127.0.0.1"],
+      resolveSessionFromHeaders: async (headers) => {
+        const userId = headers.get(SESSION_HEADER);
+        return userId ? { session: { id: `session-${userId}`, userId }, user: { id: userId, name: names.get(userId) ?? "Made-up person", email: `${userId}@example.test` } } as never : null;
+      },
+    });
+  }, 240_000);
+
+  afterAll(async () => {
+    for (const client of sockets?.clients ?? []) client.terminate();
+    if (http) {
+      http.closeAllConnections();
+      await new Promise<void>((resolve) => http.close(() => resolve()));
+    }
+    await app?.locals.paperclipShutdown?.();
+    await db?.$client.end({ timeout: 5 });
+    await database?.cleanup();
+    if (directory) await rm(directory, { recursive: true, force: true });
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }, 120_000);
+
+  // ---- A made-up person in a made-up company ----
+
+  async function setup() {
+    const userId = `ada-${randomUUID().slice(0, 8)}`;
+    names.set(userId, "Ada Example");
+    await db.insert(authUsers).values({ id: userId, name: "Ada Example", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    const companyId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "Acorn Example", issuePrefix: `A${companyId.replaceAll("-", "").slice(0, 7).toUpperCase()}` });
+    await db.insert(companyMemberships).values({ companyId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+    return { userId, companyId };
+  }
+
+  /** An agent whose one run slot an earlier run holds, so a wake queues its run and no adapter starts. */
+  async function busyAgent(companyId: string) {
+    const id = randomUUID();
+    await db.insert(agents).values({ id, companyId, name: "Example Worker", role: "engineer", status: "idle", adapterType: "process", adapterConfig: {},
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 } } });
+    await db.insert(companyMemberships).values({ companyId, principalType: "agent", principalId: id, membershipRole: "member", status: "active" })
+      .onConflictDoNothing();
+    const slotTask = randomUUID();
+    counter += 1;
+    await db.insert(issues).values({ id: slotTask, companyId, issueNumber: 9000 + counter, identifier: `SLOT-${counter}`, title: "Earlier work",
+      status: "in_progress", workMode: "standard", assigneeAgentId: id });
+    const slotRun = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: slotRun, companyId, agentId: id, status: "running", invocationSource: "assignment",
+      issueId: slotTask, startedAt: new Date(), contextSnapshot: { issueId: slotTask } });
+    await db.update(issues).set({ executionRunId: slotRun, checkoutRunId: slotRun }).where(eq(issues.id, slotTask));
+    return id;
+  }
+
+  const asPerson = (userId: string) => ({ [SESSION_HEADER]: userId, origin });
+  const withKey = (token: string) => ({ authorization: `Bearer ${token}` });
+
+  /** The person makes a named API key in a signed-in session, through the key route. */
+  async function makeKey(userId: string, companyId: string) {
+    const res = await request(origin).post("/api/board-api-keys").set(asPerson(userId)).send({ name: KEY_NAME, companyId });
+    expect(res.status, JSON.stringify(res.body)).toBe(201);
+    expect(typeof res.body.token).toBe("string");
+    return { keyId: res.body.id as string, token: res.body.token as string };
+  }
+
+  /** The person connects an assistant through the OAuth flow: registration, authorization, consent and token exchange. */
+  async function connectAssistant(userId: string, companyId: string) {
+    const registered = await request(origin).post("/mcp/oauth/register").send({ client_name: CLIENT_NAME, redirect_uris: [REDIRECT_URI] });
+    expect(registered.status, JSON.stringify(registered.body)).toBe(201);
+    const clientId = registered.body.client_id as string;
+    const verifier = randomBytes(32).toString("base64url");
+    const challenge = createHash("sha256").update(verifier).digest("base64url");
+    const resource = `${origin}/mcp/paperclip`;
+    const authorize = await request(origin).get("/mcp/oauth/authorize").query({
+      client_id: clientId, redirect_uri: REDIRECT_URI, resource, scope: "paperclip:read paperclip:write", state: "example-state",
+      response_type: "code", code_challenge: challenge, code_challenge_method: "S256",
+    });
+    expect(authorize.status, authorize.text).toBe(303);
+    const requestId = String(authorize.headers.location).split("/").at(-1)!;
+    const consent = await request(origin).post(`/api/mcp/requests/${requestId}/consent`).set(asPerson(userId))
+      .send({ decision: "approve", companyId, allowWrites: true });
+    expect(consent.status, JSON.stringify(consent.body)).toBe(200);
+    const code = new URL(consent.body.redirectUrl).searchParams.get("code")!;
+    const tokens = await request(origin).post("/mcp/oauth/token").type("form").send({
+      grant_type: "authorization_code", client_id: clientId, redirect_uri: REDIRECT_URI, resource, code, code_verifier: verifier,
+    });
+    expect(tokens.status, JSON.stringify(tokens.body)).toBe(200);
+    const connections = await request(origin).get("/api/mcp/connections").set(asPerson(userId));
+    expect(connections.status, JSON.stringify(connections.body)).toBe(200);
+    const list = (Array.isArray(connections.body) ? connections.body : connections.body.connections) as Array<{ id: string; clientId?: string }>;
+    expect(list).toHaveLength(1);
+    return { clientId, grantId: list[0]!.id, accessToken: tokens.body.access_token as string };
+  }
+
+  /** One tool call over the assistant connection's MCP endpoint. */
+  async function callTool(accessToken: string, name: string, args: Record<string, unknown>) {
+    const res = await request(origin).post("/mcp/paperclip")
+      .set({ authorization: `Bearer ${accessToken}`, "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": name })
+      .send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args,
+        _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", "io.modelcontextprotocol/clientCapabilities": {} } } });
+    expect(res.status, res.text).toBe(200);
+    expect(res.body.result?.isError, res.text).toBe(false);
+    return res.body.result.structuredContent as Record<string, unknown>;
+  }
+
+  async function companyActivity(userId: string, companyId: string): Promise<ActivityRow[]> {
+    const res = await request(origin).get(`/api/companies/${companyId}/activity`).query({ limit: 200 }).set(asPerson(userId));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body as ActivityRow[];
+  }
+
+  async function taskActivity(userId: string, issueId: string): Promise<ActivityRow[]> {
+    const res = await request(origin).get(`/api/issues/${issueId}/activity`).set(asPerson(userId));
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    return res.body as ActivityRow[];
+  }
+
+  const actedVia = (row: ActivityRow | undefined) => row?.details?.actedVia ?? null;
+
+  it("names the key on each row its person writes with it: a task, a comment and an attachment", async () => {
+    const { userId, companyId } = await setup();
+    const { keyId, token } = await makeKey(userId, companyId);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(withKey(token))
+      .send({ title: "Write the example report", status: "todo" });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const issueId = created.body.id as string;
+    const commented = await request(origin).post(`/api/issues/${issueId}/comments`).set(withKey(token)).send({ body: "First draft is ready." });
+    expect(commented.status, JSON.stringify(commented.body)).toBe(201);
+    const uploaded = await request(origin).post(`/api/companies/${companyId}/issues/${issueId}/attachments`).set(withKey(token))
+      .attach("file", Buffer.from("example notes\n"), { filename: "notes.txt", contentType: "text/plain" });
+    expect(uploaded.status, JSON.stringify(uploaded.body)).toBe(201);
+
+    const expected = { kind: "user_key", keyId, keyName: KEY_NAME };
+    const fromCompany = await companyActivity(userId, companyId);
+    const fromTask = await taskActivity(userId, issueId);
+    for (const action of ["issue.created", "issue.comment_added", "issue.attachment_added"]) {
+      const companyRow = fromCompany.find((row) => row.action === action && row.actorId === userId);
+      const taskRow = fromTask.find((row) => row.action === action && row.actorId === userId);
+      expect(companyRow, action).toBeTruthy();
+      expect(taskRow, action).toBeTruthy();
+      expect({ action, actedVia: actedVia(companyRow) }).toEqual({ action, actedVia: expected });
+      expect({ action, actedVia: actedVia(taskRow) }).toEqual({ action, actedVia: expected });
+    }
+  });
+
+  it("names nothing on a row the same person writes in a signed-in session", async () => {
+    const { userId, companyId } = await setup();
+    await makeKey(userId, companyId);
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Plan the example week", status: "todo" });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const issueId = created.body.id as string;
+    const commented = await request(origin).post(`/api/issues/${issueId}/comments`).set(asPerson(userId)).send({ body: "Noted." });
+    expect(commented.status, JSON.stringify(commented.body)).toBe(201);
+    const rows = (await taskActivity(userId, issueId)).filter((row) => row.actorId === userId);
+    expect(rows.map((row) => row.action)).toEqual(expect.arrayContaining(["issue.created", "issue.comment_added"]));
+    expect(rows.map((row) => [row.action, actedVia(row)])).toEqual(rows.map((row) => [row.action, null]));
+  });
+
+  it("does not let a caller supply the field in a signed-in session", async () => {
+    const { userId, companyId } = await setup();
+    const posted = await request(origin).post(`/api/companies/${companyId}/activity`).set(asPerson(userId)).send({
+      actorType: "user", actorId: userId, action: "example.noted", entityType: "company", entityId: companyId,
+      details: { note: "kept", actedVia: { kind: "user_key", keyId: randomUUID(), keyName: "Not a real key" } },
+    });
+    expect(posted.status, JSON.stringify(posted.body)).toBe(201);
+    const row = (await companyActivity(userId, companyId)).find((entry) => entry.action === "example.noted");
+    expect(row?.details).toEqual({ note: "kept" });
+  });
+
+  it("names the assistant, its grant and its registered name on a row its person writes through it", async () => {
+    const { userId, companyId } = await setup();
+    const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Review the example plan", status: "todo" });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    const issueId = created.body.id as string;
+    const { clientId, grantId, accessToken } = await connectAssistant(userId, companyId);
+    const result = await callTool(accessToken, "paperclip_add_comment", { companyId, taskId: issueId, requestId: randomUUID(), body: "Looks good from here." });
+    const commentId = (result.comment as { id: string }).id;
+
+    const expected = { kind: "assistant_grant", grantId, clientId, clientName: CLIENT_NAME };
+    const fromTask = (await taskActivity(userId, issueId)).find((row) => row.action === "issue.comment_added" && row.details?.commentId === commentId);
+    const fromCompany = (await companyActivity(userId, companyId)).find((row) => row.action === "issue.comment_added" && row.details?.commentId === commentId);
+    expect(fromTask?.actorId).toBe(userId);
+    expect(actedVia(fromTask)).toEqual(expected);
+    expect(actedVia(fromCompany)).toEqual(expected);
+    // The task's creation in the person's own session names nothing.
+    const createdRow = (await taskActivity(userId, issueId)).find((row) => row.action === "issue.created");
+    expect(actedVia(createdRow)).toBeNull();
+  });
+
+  /** The person's signed-in browser, listening to the company's live events. */
+  async function liveEvents(userId: string, companyId: string) {
+    const socket = new WebSocket(`ws://127.0.0.1:${(http.address() as AddressInfo).port}/api/companies/${companyId}/events/ws`,
+      { headers: { [SESSION_HEADER]: userId, origin } });
+    const received: Array<{ type: string; payload: Record<string, unknown> }> = [];
+    const waiters: Array<() => void> = [];
+    socket.on("message", (bytes) => {
+      received.push(JSON.parse(bytes.toString()));
+      for (const wake of waiters.splice(0)) wake();
+    });
+    await once(socket, "open");
+    /** The first activity event with this action; waits for it when it has not arrived yet. */
+    async function activity(action: string) {
+      for (;;) {
+        const event = received.find((entry) => entry.type === "activity.logged" && entry.payload.action === action);
+        if (event) return event.payload as { actorType: string; actorId: string; action: string };
+        await new Promise<void>((resolve) => waiters.push(resolve));
+      }
+    }
+    return { activity, close: () => socket.terminate() };
+  }
+
+  it("leaves a row another actor writes in work the key's request starts as it is", async () => {
+    const { userId, companyId } = await setup();
+    const agentId = await busyAgent(companyId);
+    const blocker = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Gather the example inputs", status: "todo" });
+    expect(blocker.status, JSON.stringify(blocker.body)).toBe(201);
+    const dependent = await request(origin).post(`/api/companies/${companyId}/issues`).set(asPerson(userId))
+      .send({ title: "Use the example inputs", status: "todo", assigneeAgentId: agentId, blockedByIssueIds: [blocker.body.id] });
+    expect(dependent.status, JSON.stringify(dependent.body)).toBe(201);
+    const { keyId, token } = await makeKey(userId, companyId);
+    const live = await liveEvents(userId, companyId);
+    try {
+      // With the key, the person finishes the blocker; the server then wakes the dependent task's agent and records
+      // that wake as itself, in work this request started.
+      const done = await request(origin).patch(`/api/issues/${blocker.body.id}`).set(withKey(token)).send({ status: "done" });
+      expect(done.status, JSON.stringify(done.body)).toBe(200);
+      const expected = { kind: "user_key", keyId, keyName: KEY_NAME };
+      // The browser's live event says the system wrote that row; the row itself is read back from the activity route.
+      const wakeLive = await live.activity("issue.blockers_resolved_wake_emitted");
+      expect(wakeLive.actorType).toBe("system");
+
+      const rows = await companyActivity(userId, companyId);
+      const updated = rows.find((row) => row.action === "issue.updated" && row.entityId === blocker.body.id);
+      const wake = rows.find((row) => row.action === "issue.blockers_resolved_wake_emitted");
+      expect([updated?.actorType, actedVia(updated)]).toEqual(["user", expected]);
+      expect([wake?.actorType, actedVia(wake)]).toEqual(["system", null]);
+      // Every row that names the key is the person's own.
+      const stamped = rows.filter((row) => actedVia(row) !== null);
+      expect(stamped.map((row) => [row.actorType, row.actorId])).toEqual(stamped.map(() => ["user", userId]));
+    } finally {
+      live.close();
+    }
+  });
+});

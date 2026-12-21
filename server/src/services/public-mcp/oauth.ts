@@ -159,9 +159,13 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
+    // The client's own registered name, for the activity log only. A failed read leaves it unknown, never the call.
+    const clientName = await queryDb.select({ name: mcpOauthClients.name }).from(mcpOauthClients)
+      .where(eq(mcpOauthClients.id, grant.clientId)).then(([client]) => client?.name ?? null, () => null);
     return {
       type: "board", source: "mcp_oauth", userId: grant.userId,
       userName: access.user.name, userEmail: access.user.email,
+      grantId: grant.id, clientId: grant.clientId, clientName,
       // Even instance administrators get only the explicitly consented company.
       companyIds: [grant.companyId], memberships: [membership], isInstanceAdmin: false,
     };

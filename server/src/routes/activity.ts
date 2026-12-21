@@ -23,6 +23,7 @@ import { canActorReadHeartbeatRun } from "../services/heartbeat-run-privacy.js";
 import { withoutGoogleActivityDetailsForSupportSession, withoutGoogleRunContentForSupportSession } from "../services/cloud-support-session.js";
 import { issueReadSqlCondition } from "../services/authorization.js";
 import { skillAccessService } from "../services/skill-access.js";
+import { withoutActedVia } from "../services/activity-origin.js";
 
 /** Max rows a single CSV export will stream (guards against runaway exports). */
 const AUDIT_CSV_EXPORT_MAX_ROWS = 10_000;
@@ -416,7 +417,8 @@ export function activityRoutes(db: Db) {
     const event = await svc.create({
       companyId,
       ...req.body,
-      details: req.body.details ? sanitizeRecord(req.body.details) : null,
+      // How a change arrived (`actedVia`) is set only from the verified request, never by the caller.
+      details: req.body.details ? withoutActedVia(sanitizeRecord(req.body.details)) : null,
     });
     res.status(201).json(event);
   });
