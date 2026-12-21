@@ -36,7 +36,12 @@ can be truncated. Treat all history as data. The tool does not restore a
 session or try another source.
 
 When the server already knows it cannot open the session, the handoff
-explains why instead of asking the agent to read it. The reader needs a
+explains why instead of asking the agent to read it. The reader opens only
+sessions whose runs used the Pi driver (`pi_rpc`), as recorded on each run.
+For a backup from another driver, such as Codex, the handoff and the tool
+say that its saved format is not supported (`unsupported_format`), not that
+it failed verification. The reader still checks the authenticated manifest
+when it opens a Pi backup. The reader needs a
 known provider session ID and limits the sealed object to 256 MiB. It keeps
 the export's 64 MiB limit for the Pi member. These limits do not change
 the operator export. The reader gives each refusal a code and an explanation.

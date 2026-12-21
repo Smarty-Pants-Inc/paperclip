@@ -12,6 +12,7 @@ const reasons = {
   provider_unknown: "the provider session ID is unknown",
   backup_too_large: "the backup exceeds the 256 MiB read limit",
   different_person: "the history belongs to a different person",
+  unsupported_format: "its saved format is not supported",
   not_yours: "this run does not have access to that history",
   verify_failed: "the backup failed verification",
   storage_unavailable: "storage is unavailable or the read timed out",
@@ -32,6 +33,8 @@ export async function previousSession(db: Db, caller: SessionCaller) {
   const denied = (reason: keyof typeof reasons) => ({ ids: prior.ids, refusal: previousSessionRefusal(reason) });
   if (!prior.nativeId) return denied("no_native");
   if (!prior.allowed) return denied(prior.differentPerson ? "different_person" : "not_yours");
+  // The reader opens Pi sessions only. Another driver's valid backup is not a failed one.
+  if (!prior.pi) return denied("unsupported_format");
   if (!prior.providerId) return denied("provider_unknown");
   const [backup] = await db.select({
     id: nativeHarnessBackups.id, byteSize: sql<unknown>`${nativeHarnessBackups.reference}->'byteSize'`,
@@ -73,13 +76,16 @@ async function previousConversation(db: Db, caller: SessionCaller) {
       and r.agent_id = ${agentId} and ${earlier}
     order by created_at desc, id desc limit 64`, issueId, undefined);
   if (!prior) return null;
-  const selected = { ids: [prior.id], allowed: false, differentPerson: false, providerId: prior.providerId, nativeId: prior.nativeSessionId };
+  const selected = { ids: [prior.id], allowed: false, differentPerson: false, pi: false, providerId: prior.providerId, nativeId: prior.nativeSessionId };
   if (!prior.nativeSessionId) return selected;
 
   // A backup is cumulative. Check the entire native lineage (including steers),
   // not just the last turn. Never skip a denied session for an older one.
-  const rows = await db.execute<{ id: string; allowed: boolean; same_person: boolean; policy: unknown }>(sql`
+  const rows = await db.execute<{ id: string; allowed: boolean; same_person: boolean; pi: boolean; policy: unknown }>(sql`
     select r.id, r.context_snapshot->'executionPolicy' policy,
+      -- Runtime selection records the driver that ran each turn. Check the earlier
+      -- conversation's own driver, never the caller's.
+      coalesce(r.driver_kind = 'pi_rpc', false) pi,
       (r.agent_id = ${agentId} and r.issue_id = ${issueId} and r.native_issue_id = ${issueId}
        and coalesce(nullif(r.context_snapshot->>'taskKey',''), nullif(r.context_snapshot->>'taskId',''),
          nullif(r.context_snapshot->>'issueId',''), r.issue_id::text) = ${issueId}
@@ -92,6 +98,7 @@ async function previousConversation(db: Db, caller: SessionCaller) {
     from ${heartbeatRuns} r where r.company_id = ${companyId} and r.native_session_id = ${prior.nativeSessionId}
     order by r.created_at desc, r.id desc`);
   selected.differentPerson = rows.some(row => !row.same_person);
+  selected.pi = rows.every(row => row.pi);
   if (!selected.differentPerson && rows.some(row => row.id === prior.id) && rows.every(row => row.allowed &&
     resolveCoreTrustPreset({ companyId, run: { companyId, executionPolicy: row.policy } }).kind === "standard")) {
     selected.ids = rows.map(row => row.id);
