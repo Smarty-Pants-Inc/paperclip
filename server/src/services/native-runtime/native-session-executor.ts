@@ -1,6 +1,6 @@
 import { recordedRunnerTurnItemIds, runnerApplicationFrontier } from "./runner-turn-frontier.js";
 import { sandboxRestartKey } from "../sandbox-snapshot-restore.js";
-import { submitsNoTaskOpening } from "../execution-continuation.js";
+import { submitsNoTaskOpeningFields } from "../execution-continuation.js";
 import { currentControllerBootId, currentControllerProcess } from "../controller-process-identity.js";
 import { assertHostProcessAllowed, hostProcessesRestricted } from "@paperclipai/adapter-utils/host-process-policy";
 import { isConfirmedStoppedUnavailablePluginCheckpoint } from "../environment-task-runtime.js";
@@ -12934,8 +12934,7 @@ export async function nativeProviderRecoveryEvidence(input: {
   const run = await input.db
     .select({ runnerProfileJson: heartbeatRuns.runnerProfileJson, companyId: heartbeatRuns.companyId,
       nativeIssueId: heartbeatRuns.nativeIssueId, nativeSessionId: heartbeatRuns.nativeSessionId,
-      runnerInstanceId: heartbeatRuns.runnerInstanceId, id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt,
-      contextSnapshot: heartbeatRuns.contextSnapshot })
+      runnerInstanceId: heartbeatRuns.runnerInstanceId, id: heartbeatRuns.id, createdAt: heartbeatRuns.createdAt })
     .from(heartbeatRuns)
     .where(eq(heartbeatRuns.id, input.runId))
     .limit(1)
@@ -13047,7 +13046,21 @@ export async function nativeProviderRecoveryEvidence(input: {
   // control run (Compact now, goal control) and a per_turn run stay board-owned.
   const admittedWarm = record(record(record(record(run?.runnerProfileJson).nativeExecutionInput).session)
     .lifecyclePolicy).mode === "warm";
-  const opensTaskWork = input.opensTaskWork ?? !submitsNoTaskOpening(run?.contextSnapshot);
+  let opensTaskWork = input.opensTaskWork;
+  if (opensTaskWork === undefined) {
+    // Only the three maintenance fields, never the whole context snapshot
+    // (which can hold provider-masked messages and human responses).
+    const [maintenance] = await input.db
+      .select({
+        contextCompactionRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'contextCompactionRequestId'`,
+        goalControlRequestId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'goalControlRequestId'`,
+        resumeSessionGoalHeartbeat: sql<boolean>`coalesce((${heartbeatRuns.contextSnapshot} ->> 'resumeSessionGoalHeartbeat') = 'true', false)`,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, input.runId))
+      .limit(1);
+    opensTaskWork = !submitsNoTaskOpeningFields(maintenance ?? {});
+  }
   const inheritedCheckpointOnly = carriedCheckpointShape
     && input.sourceFailureCode === "runner_ingress_startup_failed"
     && admittedWarm && opensTaskWork

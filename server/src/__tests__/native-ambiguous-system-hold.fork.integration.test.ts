@@ -16,7 +16,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { buildNativeCompletionContract } from "../services/native-runtime/completion-contracts.js";
 import { claimNativeSessionResumptions } from "../services/native-runtime/native-finalization-reconciler.js";
-import { executePaperclipNativeSession } from "../services/native-runtime/native-session-executor.js";
+import { executePaperclipNativeSession, nativeProviderRecoveryEvidence } from "../services/native-runtime/native-session-executor.js";
 import { NATIVE_TERMINAL_HOLD_HANDOFF_MS } from "../services/native-runtime/native-terminal-hold.js";
 import { prepareNativeHeartbeatRun } from "../services/native-runtime/prepare-native-run.js";
 import { inspectOnlineLegacyWorkspaceRecoveryHold } from "../services/online-legacy-workspace-recovery.js";
@@ -119,11 +119,12 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     lifecycle?: "warm" | "per_turn";
     leasePolicy?: "reuse_by_environment" | "ephemeral";
     maintenance?: "compaction" | "goal_control" | null;
+    chat?: boolean;
   };
 
   async function warmIngress(options: WarmIngressOptions = {}) {
     const { providerWork = false, lifecycle = "per_turn",
-      leasePolicy = lifecycle === "warm" ? "reuse_by_environment" : "ephemeral", maintenance = null } = options;
+      leasePolicy = lifecycle === "warm" ? "reuse_by_environment" : "ephemeral", maintenance = null, chat = false } = options;
     const db = h.db;
     const companyId = randomUUID(), agentId = randomUUID(), userId = randomUUID(), runId = randomUUID();
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.invalid`, createdAt: new Date(), updatedAt: new Date() });
@@ -132,7 +133,8 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     await db.insert(agents).values({ id: agentId, companyId, name: "Worker", status: "active", adapterType: "paperclip_runner",
       adapterConfig: { provider: "opencode", model: "test-model" } });
     const [issue] = await db.insert(issues).values({ companyId, title: "Prepare the notes", status: "in_progress", workMode: "standard",
-      assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId }).returning();
+      assigneeAgentId: agentId, createdByUserId: userId, responsibleUserId: userId,
+      ...(chat ? { conversationAgentId: agentId, conversationUserId: userId, conversationState: "active" } : {}) }).returning();
     const issueId = issue!.id;
     const compactionRequestId = randomUUID(), goalControlRequestId = randomUUID();
     const maintenanceContext = maintenance === "compaction"
@@ -142,7 +144,8 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
         : {};
     const [run] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, nativeIssueId: issueId,
       status: "running", runtimeMode: "native", startedAt: new Date(), responsibleUserId: userId,
-      contextSnapshot: { issueId, ...maintenanceContext } }).returning();
+      contextSnapshot: { issueId, ...maintenanceContext,
+        ...(chat ? { conversationSessionGeneration: issue!.conversationSessionGeneration } : {}) } }).returning();
     await db.update(issues).set({ executionRunId: runId, checkoutRunId: runId }).where(eq(issues.id, issueId));
     const leaseId = randomUUID();
     const native = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: leaseId });
@@ -202,7 +205,7 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
     const coordinator = () => db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
     const cards = async () => (await attentionService(db).list(companyId, { userId, view: "company" })).items
       .filter(item => item.sourceKind === "recovery_action" && item.relatedIssue?.id === issueId);
-    return { companyId, issueId, runId, agentId, userId, holds, hold, coordinator, cards };
+    return { companyId, issueId, runId, agentId, userId, holds, hold, coordinator, cards, normalizedSessionId: native.normalizedSessionId };
   }
 
   it("keeps a genuinely warm run's ingress startup failure with an inherited checkpoint with the system and delivers the saved continuation once", async () => {
@@ -234,6 +237,95 @@ describeAttentionEmbeddedPostgres("interrupted native sessions with ambiguous st
       stdoutExcerpt: expect.stringContaining("continued notes") }]);
     expect(await f.cards()).toHaveLength(0);
   }, 60_000);
+
+  it("continues a chat task's warm ingress startup failure in the same conversation", async () => {
+    const db = h.db;
+    const f = await warmIngress({ providerWork: false, lifecycle: "warm", leasePolicy: "reuse_by_environment", chat: true });
+    const [final] = await f.coordinator();
+    expect(final).toMatchObject({ phase: "terminal_failure", failureCode: "runner_ingress_startup_failed",
+      failureDetail: { recoveryMode: "ambiguous_state", recoveryOwner: { kind: "system" }, inheritedCheckpointOnly: true } });
+    await settleUnrecoverableExecutions(db);
+    expect(await f.cards()).toHaveLength(0);
+    expect(await f.hold()).toMatchObject({ status: "resolved", ownerType: "system",
+      evidence: { freshContinuation: { sourceRunId: f.runId, session: "kept" } } });
+    await db.update(agents).set({ adapterType: "process", adapterConfig: { command: process.execPath,
+      args: ["-e", "console.log('continued chat')"], cwd: process.cwd() } }).where(eq(agents.id, f.agentId));
+    const heartbeat = heartbeatService(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId));
+    expect(runs).toHaveLength(1);
+    expect(runs).toMatchObject([{ status: "succeeded", contextSnapshot: { issueId: f.issueId,
+      wakeReason: "issue_recovery_action_restored", previousRunId: f.runId, retryOfRunId: f.runId },
+      stdoutExcerpt: expect.stringContaining("continued chat") }]);
+    expect(runs[0]!.contextSnapshot).not.toHaveProperty("forceFreshSession");
+    expect(await f.cards()).toHaveLength(0);
+  }, 60_000);
+
+  it("shows a chat that waits for its person with a named reason instead of a silent system hold", async () => {
+    const db = h.db;
+    const f = await warmIngress({ providerWork: false, lifecycle: "warm", leasePolicy: "reuse_by_environment", chat: true });
+    await db.update(issues).set({ status: "in_review", conversationState: "waiting" }).where(eq(issues.id, f.issueId));
+    await settleUnrecoverableExecutions(db);
+    const held = await f.hold();
+    expect(held).toMatchObject({ status: "active", ownerType: "board",
+      evidence: { freshContinuationCheck: { kind: "person_owned", reason: "in_review" } } });
+    expect(held.nextAction).toBe("This chat is waiting for its person's review or next message.");
+    expect(held.resolutionNote).toBe("in_review");
+    const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+    expect(task).toMatchObject({ status: "in_review", conversationState: "waiting" });
+    // No fresh session was started while the chat waits for its person.
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, f.runId))).toEqual([]);
+  }, 60_000);
+
+  it("records warm ingress recovery evidence without reading the whole context snapshot twice", async () => {
+    const f = await warmIngress({ providerWork: false, lifecycle: "warm", leasePolicy: "reuse_by_environment" });
+    const masked = { body: "masked message body", secret: "SECRET-MASKED" };
+    const humanResponses = [{ id: "answer", answer: "SECRET-ANSWER" }];
+    await h.db.update(heartbeatRuns).set({ contextSnapshot: { issueId: f.issueId,
+      wakeComment: masked, executionContinuation: { humanResponses } } }).where(eq(heartbeatRuns.id, f.runId));
+    const statements: string[] = [];
+    const wrapBuilder = (builder: object): object => new Proxy(builder, {
+      get(b, key) {
+        if (key === "then") return (onFulfilled?: unknown, onRejected?: unknown) => {
+          try { statements.push((b as { toSQL(): { sql: string } }).toSQL().sql); } catch { /* non-builder */ }
+          return (b as PromiseLike<unknown>).then(onFulfilled as never, onRejected as never);
+        };
+        const value = Reflect.get(b, key, b);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          const result = Reflect.apply(value, b, args);
+          return result && typeof result === "object" ? wrapBuilder(result as object) : result;
+        };
+      },
+    });
+    const capturing = new Proxy(h.db, {
+      get(target, prop, receiver) {
+        if (prop !== "select") return Reflect.get(target, prop, receiver);
+        return (fields?: Record<string, unknown>) =>
+          wrapBuilder((target.select as (fields?: Record<string, unknown>) => object)(fields));
+      },
+    }) as typeof h.db;
+    const evidence = await nativeProviderRecoveryEvidence({ db: capturing, runId: f.runId,
+      sourceFailureCode: "runner_ingress_startup_failed", opensTaskWork: true, executionTargetKind: "remote" });
+    expect(evidence).toMatchObject({ recoveryMode: "ambiguous_state", inheritedCheckpointOnly: true });
+    expect(statements.length).toBeGreaterThan(0);
+    expect(statements.filter(sql => sql.includes("context_snapshot"))).toEqual([]);
+    expect(statements.filter(sql => /SECRET-MASKED|SECRET-ANSWER|masked message/.test(sql))).toEqual([]);
+    const fallbackStart = statements.length;
+    const fallback = await nativeProviderRecoveryEvidence({ db: capturing, runId: f.runId,
+      sourceFailureCode: "runner_ingress_startup_failed", executionTargetKind: "remote" });
+    expect(fallback).toMatchObject({ recoveryMode: "ambiguous_state", inheritedCheckpointOnly: true });
+    const fallbackStatements = statements.slice(fallbackStart);
+    expect(fallbackStatements.filter(sql => /SECRET-MASKED|SECRET-ANSWER|masked message/.test(sql))).toEqual([]);
+    const contextStatements = fallbackStatements.filter(sql => sql.includes("context_snapshot"));
+    expect(contextStatements).toHaveLength(1);
+    const contextSql = contextStatements[0]!;
+    const maintenanceRefs = [...contextSql.matchAll(/context_snapshot"?\s*->>\s*'([^']+)'/g)].map(match => match[1]);
+    expect(new Set(maintenanceRefs)).toEqual(new Set(["contextCompactionRequestId", "goalControlRequestId", "resumeSessionGoalHeartbeat"]));
+    expect(contextSql.match(/context_snapshot/g)!.length).toBe(maintenanceRefs.length);
+  });
 
   it("keeps a warm ingress startup failure with recorded provider work with the board", async () => {
     const f = await warmIngress({ providerWork: true, lifecycle: "warm", leasePolicy: "reuse_by_environment" });

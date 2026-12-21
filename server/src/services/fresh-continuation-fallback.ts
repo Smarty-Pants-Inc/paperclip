@@ -13,6 +13,7 @@ import { taskHistoryReadsForRun, undeliveredLegacyUserCommentIds } from "./queue
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { withQueuedCommentIdsInWakePayload } from "./issue-queued-comment-queue.js";
 import { DEFERRED_WAKE_CONTEXT_KEY, queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext } from "../lib/queued-comment-context.js";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { FRESH_CONTINUATION_SUPERSEDED_KEY } from "../agent-run-cancellation.js";
 import { hasRecordedUserStopRequest, isAcknowledgedNativeReassignmentStop, isAcknowledgedNativeStop } from "./acknowledged-native-stop.js";
 import { personStopOutcome } from "./person-stop-result.js";
@@ -912,7 +913,12 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // ran nothing in the task's session: there is no interrupted turn to replay, so the continuation resumes that
   // same session instead of starting a fresh one.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
+  // A chat's warm ingress startup failure left its inherited conversation session
+  // untouched before any provider work: continue that same conversation, never a
+  // fresh session inside it.
+  const chatInheritedIngress = isConversation(issue)
+    && holds.some(hold => isSystemHeldInheritedIngress(hold) && hold.evidence.runId === run.id);
+  const sessionKept = providerCrash || chatInheritedIngress || await nativeSessionUntouchedByRun(tx, run);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
     workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });

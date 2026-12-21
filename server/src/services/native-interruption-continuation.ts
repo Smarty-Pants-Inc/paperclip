@@ -7,6 +7,7 @@ import { continueFreshInTransaction, PROVIDER_CRASH_BOARD_REASONS, recordFreshCo
 import { logActivityAfterCommit } from "./activity-log.js";
 import { logRecoveryAssignment } from "./issue-recovery-actions.js";
 import { issueService } from "./issues.js";
+import { isConversation } from "../lib/conversation-wake-policy.js";
 import { hasNewerIssueRun } from "./native-runtime/native-run-ownership.js";
 import { notifyIssueGraphRecovery } from "./issue-recovery-notifications.js";
 import { nativeReplacementPending } from "./native-runtime/native-safe-replacement.js";
@@ -118,10 +119,25 @@ export async function continueNativeInterruption(tx: Db, input: {
   await recordFreshContinuationCheck(tx, { companyId: action.companyId, actionId: action.id }, fresh, now);
   // A changed task can itself cause a refusal. Only hand off a hold the
   // stopped run still owns, under the disposition pass's task and run locks.
-  if (input.current && action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode,
+  if (action.ownerType === "system" && isAmbiguousNativeInterruption(action.cause, action.evidence.recoveryMode,
     action.evidence.inheritedCheckpointOnly) &&
       (fresh.kind === "person_owned" || fresh.kind === "dependency_wait" || fresh.kind === "not_applicable")) {
-    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now })
+    // A chat that is waiting for its person shows that wait, with its named
+    // reason, instead of disappearing under a silent system hold. The waiting
+    // chat's stopped run is already superseded, but its wait still belongs on
+    // the task, not hidden in a system-owned hold.
+    const [task] = await tx.select({ conversationAgentId: issues.conversationAgentId,
+      conversationUserId: issues.conversationUserId }).from(issues).where(and(eq(issues.companyId, action.companyId),
+      eq(issues.id, action.sourceIssueId))).limit(1);
+    const chatWaitReason = fresh.kind === "person_owned" ? fresh.reason : undefined;
+    const chatWait = isConversation(task) && chatWaitReason !== undefined
+      ? { "in_review": "This chat is waiting for its person's review or next message.",
+          "approval_pending": "This chat is waiting for its person's approval.",
+          "question_pending": "This chat is waiting for its person's answer." }[chatWaitReason]
+      : undefined;
+    if (!input.current && !chatWait) return true;
+    const [assigned] = await tx.update(issueRecoveryActions).set({ ownerType: "board", updatedAt: now,
+      ...(chatWait ? { nextAction: chatWait, resolutionNote: chatWaitReason } : {}) })
       .where(and(eq(issueRecoveryActions.id, action.id), systemHeldNativeTerminalHoldCondition())).returning();
     if (assigned) {
       await notifyIssueGraphRecovery(tx, { companyId: action.companyId, issueId: action.sourceIssueId });
