@@ -35,7 +35,7 @@ import { readRemoteWorkspaceWriterHold, releaseSupersededRemoteWorkspaceWriter, 
 import { persistActivity } from "./activity-log.js";
 import { hasRecoveredCleanupStopReceipt, hasRemoteTerminationReceipt } from "./remote-execution-termination.js";
 import {
-  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, remoteWorkspaceRepositoryPath,
+  captureRemoteWorkspaceArchive, cleanupRemoteWorkspaceArchive, prepareRemoteWorkspaceDirectory, prepareRemoteRepository, prepareRemoteWorkspaceWorktree, remoteWorkspaceRepositoryPath,
   RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, remoteWorkspaceFailureCause, pendingRepositoryCause, hasRemoteRecoveryAttachment,
   requireRemoteWorkspaceTarget, restoreRemoteWorkspaceDirectory, RemoteWorkspaceRestoreError, isRemoteWorkspaceRestoreDiskFull, type RemoteWorkspaceRestoreStep,
   type RemoteWorkspaceSavePhaseTiming, syncRemoteWorkspaceRecoveryDirectory,
@@ -578,6 +578,45 @@ function isLocalDiskFullError(error: unknown): boolean {
   return false;
 }
 
+
+/** The prior task's checkout root inside an idle box this task reused across
+ * isolated workspaces, proven only by the atomic lease handoff receipt. */
+async function reusablePredecessorWorkspaceRoot(input: {
+  db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
+  lease: EnvironmentLease; target: RemoteWorkspaceTarget;
+}): Promise<string | null> {
+  const raw = input.lease.metadata?.reusableLeasePredecessor;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const receipt = raw as Record<string, unknown>;
+  if (receipt.schema !== "paperclip.reusable-lease-handoff.v1"
+    || receipt.reuseTarget !== "new_isolated_workspace"
+    || typeof receipt.previousLeaseId !== "string") return null;
+  const [previousLease] = await input.db.select({
+    executionWorkspaceId: environmentLeases.executionWorkspaceId,
+    providerLeaseId: environmentLeases.providerLeaseId,
+    environmentId: environmentLeases.environmentId,
+  }).from(environmentLeases).where(and(
+    eq(environmentLeases.companyId, input.workspace.companyId),
+    eq(environmentLeases.id, receipt.previousLeaseId),
+  ));
+  if (!previousLease?.executionWorkspaceId
+    || previousLease.providerLeaseId !== input.lease.providerLeaseId
+    || previousLease.environmentId !== input.lease.environmentId
+    || previousLease.executionWorkspaceId === input.workspace.id) return null;
+  const [previousWorkspace] = await input.db.select({ metadata: executionWorkspaces.metadata })
+    .from(executionWorkspaces).where(and(
+      eq(executionWorkspaces.companyId, input.workspace.companyId),
+      eq(executionWorkspaces.id, previousLease.executionWorkspaceId),
+    ));
+  const previousAuthority = readRemoteWorkspaceAuthority(previousWorkspace?.metadata);
+  const previousRoot = previousAuthority?.location?.remoteCwd;
+  if (!previousRoot
+    || previousAuthority?.location?.providerLeaseId !== input.lease.providerLeaseId
+    || previousAuthority?.location?.environmentId !== input.lease.environmentId
+    || !previousRoot.startsWith(`${input.target.remoteCwd}/`)) return null;
+  return previousRoot;
+}
+
 export async function prepareRemoteWorkspace(input: {
   db: Db; workspace: Workspace & Pick<typeof executionWorkspaces.$inferSelect, "providerRef">;
   runId: string; issueId?: string | null; lease: EnvironmentLease; target: AdapterExecutionTarget | null;
@@ -617,6 +656,10 @@ export async function prepareRemoteWorkspace(input: {
   if (migration && migration.remoteCwd !== target.remoteCwd) throw new Error("native_workspace_migration_target_changed");
   const remoteRoot = sameAllocation ? initial.location!.remoteCwd : migration?.remoteCwd ?? path.posix.join(target.remoteCwd, ".paperclip-workspaces",
     publishedWorkspaceDirectory(input.workspace, initial) ?? `${input.workspace.id}-${initial.epoch}-${input.lease.id}`);
+  const predecessorWorkspaceRoot = !sameAllocation && !initial.snapshotId && !migration && !recovering
+    ? await reusablePredecessorWorkspaceRoot({ db: input.db, workspace: input.workspace, lease: input.lease, target })
+    : null;
+  const worktreeReuse = predecessorWorkspaceRoot && predecessorWorkspaceRoot !== remoteRoot ? predecessorWorkspaceRoot : null;
   const preparationIdentity = createHash("sha256").update(JSON.stringify([input.workspace.companyId, input.workspace.id,
     input.runId, initial.epoch, input.lease.id, input.lease.providerLeaseId, remoteRoot, initial.source])).digest("hex");
   let restoredExport: Awaited<ReturnType<typeof restoreRemoteWorkspaceDirectory>> | null = null;
@@ -710,7 +753,15 @@ export async function prepareRemoteWorkspace(input: {
       }
     } else {
       try {
-        createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: recovering ? checkout : initial.source,
+        if (worktreeReuse && initial.source.kind === "git") {
+          await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceWorktree({
+            target, operation: "prepare", sourceCwd: worktreeReuse, remoteCwd: remoteRoot,
+            repoUrl: initial.source.repoUrl, ref: initial.source.ref ?? null,
+            branchName: initial.source.branchName ?? input.workspace.branchName ?? null,
+            branchMode: initial.source.branchMode ?? (input.workspace.branchName ? "create" : null),
+            preparationIdentity, resolveGitAuth: await createRemoteWorkspaceGitAuth(input.db, input.workspace.companyId, input.runId),
+          }));
+        } else createdStandardFolder = await measureRunPhase("workspace.remote.directory_prepare", async () => prepareRemoteWorkspaceDirectory({ target, remoteCwd: remoteRoot, source: recovering ? checkout : initial.source,
           preparationIdentity,
           reportCreated: initialWorkspaceSeedEnabled() && target.transport === "sandbox" && migration === null
             && initial.source.kind === "empty" && !initial.source.repositories?.length,
@@ -748,14 +799,24 @@ export async function prepareRemoteWorkspace(input: {
           additions.push(repository);
           continue;
         }
-        await prepareRemoteRepository({ target, remoteCwd: remoteWorkspaceRepositoryPath(remoteRoot, repository),
-          repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
-          restoreBranch: pin?.branch,
-          savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
-          resolveGitAuth }).catch(error => {
-            if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
-            throw error;
-          });
+        const repositoryRemoteCwd = remoteWorkspaceRepositoryPath(remoteRoot, repository);
+        const repositoryWorktreeReuse = worktreeReuse && !pin
+          ? path.posix.join(worktreeReuse, repository.relativePath) : null;
+        const prepareRepository = repositoryWorktreeReuse
+          ? prepareRemoteWorkspaceWorktree({
+              target, operation: "repository", sourceCwd: repositoryWorktreeReuse, remoteCwd: repositoryRemoteCwd,
+              repoUrl: repository.repoUrl, ref: repository.ref, branchName: null, branchMode: null,
+              preparationIdentity, resolveGitAuth,
+            })
+          : prepareRemoteRepository({ target, remoteCwd: repositoryRemoteCwd,
+              repoUrl: repository.repoUrl, ref: repository.ref, pinnedCommit: repository.pinnedCommit,
+              restoreBranch: pin?.branch,
+              savedArchive: isSavedWorkspaceRepository(input.workspace, initial, repository),
+              resolveGitAuth });
+        await prepareRepository.catch(error => {
+          if (recovering && pin) return refuseInitialRecovery(input, recovering, initial.epoch, { path: repository.relativePath }, error);
+          throw error;
+        });
       }
     });
   }

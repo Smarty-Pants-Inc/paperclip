@@ -13,7 +13,7 @@ import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { randomUUID } from "node:crypto";
 
 import { SANDBOX_PLATFORM_PROBE_METADATA_KEY } from "./environment-custom-image-runtime.js";
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, ne, or, sql, type SQL } from "drizzle-orm";
 import { reusableSandboxNotKeptAfterReplacementSql } from "./reusable-sandbox-kept-marker.js";
 import type { Db } from "@paperclipai/db";
 import {
@@ -1524,6 +1524,7 @@ export function environmentService(db: Db) {
         leasePolicy?: string;
         reusableForRunId?: string;
         executionWorkspaceId?: string | null;
+        includeRetainedAcrossWorkspaces?: boolean;
         issueId?: string | null;
         agentId?: string;
         excludeKeptAfterReplacement?: boolean;
@@ -1549,7 +1550,12 @@ export function environmentService(db: Db) {
       }
       if (filters.executionWorkspaceId !== undefined) {
         if (filters.executionWorkspaceId !== null) {
-          conditions.push(eq(environmentLeases.executionWorkspaceId, filters.executionWorkspaceId));
+          conditions.push(filters.includeRetainedAcrossWorkspaces
+            ? or(
+                eq(environmentLeases.executionWorkspaceId, filters.executionWorkspaceId),
+                and(eq(environmentLeases.status, "retained"), isNotNull(environmentLeases.executionWorkspaceId)),
+              )!
+            : eq(environmentLeases.executionWorkspaceId, filters.executionWorkspaceId));
         } else {
           conditions.push(isNull(environmentLeases.executionWorkspaceId));
           if (filters.issueId) {
@@ -1588,6 +1594,13 @@ export function environmentService(db: Db) {
        * reusable owners for one sandbox.
        */
       replacesReusableLeaseId?: string | null;
+      /**
+       * A fresh task's isolated workspace may claim an idle retained box from
+       * the same agent/environment/project. This changes the atomic ownership
+       * predicate to require that the target is a different isolated
+       * workspace in the same project with no active run of its own.
+       */
+      replacesReusableLeaseAcrossWorkspaces?: boolean;
       /**
        * Reactivate the exact lease row already owned by this heartbeat run.
        * Native same-run recovery re-enters environment startup after the
@@ -1654,6 +1667,11 @@ export function environmentService(db: Db) {
           "A reusable lease cannot be replaced and reacquired in the same operation.",
         );
       }
+      if (input.replacesReusableLeaseAcrossWorkspaces && !input.executionWorkspaceId) {
+        throw new Error(
+          "A cross-workspace reusable lease replacement requires an execution workspace.",
+        );
+      }
       const prepareLeaseWrite = async (tx: DbTransaction, lockAllocation: (tx: DbTransaction) => Promise<void>) => {
         await Promise.all([
           input.heartbeatRunId
@@ -1692,22 +1710,50 @@ export function environmentService(db: Db) {
                       eq(environmentLeases.companyId, input.companyId),
                       eq(environmentLeases.environmentId, input.environmentId),
                       sql`${environmentLeases.provider} is not distinct from ${input.provider ?? null}`,
-                      input.executionWorkspaceId
-                        ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
-                        : and(
-                            isNull(environmentLeases.executionWorkspaceId),
-                            eq(environmentLeases.issueId, input.issueId!),
-                            sql`${environmentLeases.metadata}->>'agentId' = ${input.metadata!.agentId}`,
-                          ),
+                      input.replacesReusableLeaseAcrossWorkspaces
+                        ? and(
+                            isNotNull(environmentLeases.executionWorkspaceId),
+                            sql`${environmentLeases.executionWorkspaceId} <> ${input.executionWorkspaceId!}::uuid`,
+                            sql`exists (
+                              select 1
+                              from execution_workspaces old_ws
+                              join execution_workspaces new_ws
+                                on new_ws.id = ${input.executionWorkspaceId!}::uuid
+                               and new_ws.company_id = old_ws.company_id
+                               and new_ws.mode = 'isolated_workspace'
+                               and new_ws.status = 'active'
+                               and new_ws.project_id is not null
+                               and old_ws.project_id = new_ws.project_id
+                              where old_ws.id = ${environmentLeases.executionWorkspaceId}
+                                and old_ws.company_id = ${environmentLeases.companyId}
+                                and old_ws.mode = 'isolated_workspace'
+                            )`,
+                            sql`not exists (
+                              select 1 from heartbeat_runs active_run
+                              where active_run.id = ${environmentLeases.heartbeatRunId}
+                                and active_run.company_id = ${environmentLeases.companyId}
+                                and active_run.status in ('queued', 'scheduled_retry', 'running')
+                            )`,
+                            eq(environmentLeases.status, "retained"),
+                          )
+                        : input.executionWorkspaceId
+                          ? eq(environmentLeases.executionWorkspaceId, input.executionWorkspaceId)
+                          : and(
+                              isNull(environmentLeases.executionWorkspaceId),
+                              eq(environmentLeases.issueId, input.issueId!),
+                              sql`${environmentLeases.metadata}->>'agentId' = ${input.metadata!.agentId}`,
+                            ),
                       eq(environmentLeases.leasePolicy, "reuse_by_environment"),
                       eq(
                         environmentLeases.providerLeaseId,
                         input.providerLeaseId!,
                       ),
-                      inArray(environmentLeases.status, [
-                        "released",
-                        "retained",
-                      ]),
+                      input.replacesReusableLeaseAcrossWorkspaces
+                        ? undefined
+                        : inArray(environmentLeases.status, [
+                            "released",
+                            "retained",
+                          ]),
                       // A source whose harness backup was restored into another
                       // lease holds older session state. That claim and this
                       // handoff compete on this row, so only one of them wins.
@@ -1721,7 +1767,8 @@ export function environmentService(db: Db) {
                     "Reusable sandbox lease ownership changed during acquisition.",
                   );
                 }
-                const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! });
+                const handoff = createReusableLeaseHandoff(retired[0]!, { ...values, id: replacementLeaseId! },
+                  { acrossWorkspaces: input.replacesReusableLeaseAcrossWorkspaces === true });
                 values.metadata = { ...values.metadata, reusableLeasePredecessor: handoff };
                 const [, insertedRows] = await Promise.all([
                   tx.update(environmentLeases).set({ metadata: {

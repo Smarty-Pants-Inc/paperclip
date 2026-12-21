@@ -74,6 +74,7 @@ import {
   environmentCustomImageTemplates,
   environmentLeases,
   environments,
+  executionWorkspaceSnapshots,
   executionWorkspaces,
   heartbeatRuns,
   issues,
@@ -1139,7 +1140,7 @@ function buildReusableSandboxLeaseScope(input: {
 }
 
 function reusableSandboxLeaseScopeMatches(input: {
-  lease: Pick<EnvironmentLease, "metadata">;
+  lease: Pick<EnvironmentLease, "id" | "metadata">;
   companyId: string;
   environmentId: string;
   executionWorkspaceId: string | null;
@@ -1150,27 +1151,35 @@ function reusableSandboxLeaseScopeMatches(input: {
   config: Record<string, unknown>;
   leaseFingerprint?: ReusableSandboxLeaseFingerprint | null;
   allowLegacyRuntimeFingerprint?: boolean;
+  /** Candidates already proven by listReusableSandboxLeaseCandidates to be retained boxes from another task/project workspace. */
+  crossWorkspaceLeaseIds?: ReadonlySet<string>;
+  crossWorkspaceLeaseFingerprints?: ReadonlyMap<string, ReusableSandboxLeaseFingerprint>;
 }): boolean {
   if ((!input.executionWorkspaceId && !input.issueId) || !input.agentId) return false;
   const scope = input.lease.metadata?.reusableSandboxLease;
   if (!isRecord(scope)) return false;
   const adapterType = input.adapterType ?? null;
+  const acrossWorkspaces = input.crossWorkspaceLeaseIds?.has(input.lease.id) === true;
   const baseScopeMatches =
     scope.companyId === input.companyId &&
     scope.environmentId === input.environmentId &&
-    scope.executionWorkspaceId === input.executionWorkspaceId &&
+    (scope.executionWorkspaceId === input.executionWorkspaceId ||
+      (acrossWorkspaces && input.executionWorkspaceId !== null)) &&
     (input.executionWorkspaceId !== null || scope.projectlessIssueId === input.issueId) &&
     scope.agentId === input.agentId &&
     scope.adapterType === adapterType &&
     scope.provider === input.provider;
   if (!baseScopeMatches) return false;
 
-  const expectedLeaseFingerprint = input.leaseFingerprint?.fingerprint ?? null;
+  const expectedFingerprintSource = acrossWorkspaces
+    ? input.crossWorkspaceLeaseFingerprints?.get(input.lease.id) ?? null
+    : input.leaseFingerprint;
+  const expectedLeaseFingerprint = expectedFingerprintSource?.fingerprint ?? null;
   if (expectedLeaseFingerprint) {
     const storedLeaseFingerprint = readLeaseFingerprint(scope.leaseFingerprint);
     if (storedLeaseFingerprint) {
       return storedLeaseFingerprint === expectedLeaseFingerprint
-        || storedLeaseFingerprint === input.leaseFingerprint?.legacyFingerprint;
+        || storedLeaseFingerprint === expectedFingerprintSource?.legacyFingerprint;
     }
     if (!input.allowLegacyRuntimeFingerprint) return false;
   }
@@ -1274,6 +1283,64 @@ async function resumeLeaseLastRun(db: Db, lease: Pick<EnvironmentLease, "company
   return run ? { id: run.id, status: run.status, finishedAt: run.finishedAt?.toISOString() ?? null } : null;
 }
 
+const ACTIVE_HEARTBEAT_RUN_STATUSES = ["queued", "scheduled_retry", "running"] as const;
+
+async function newIsolatedWorkspaceCrossTaskProject(db: Db, input: {
+  companyId: string;
+  executionWorkspaceId: string | null;
+  issueId: string | null;
+  heartbeatRunId: string;
+  runnerTaskResumeSessionId?: string | null;
+}): Promise<string | null> {
+  if (!input.executionWorkspaceId) return null;
+  // A resumed logical session or a kept conversation stays on today's rule.
+  if (input.runnerTaskResumeSessionId !== undefined && input.runnerTaskResumeSessionId !== null) return null;
+  const [workspace] = await db.select({
+    id: executionWorkspaces.id, companyId: executionWorkspaces.companyId, projectId: executionWorkspaces.projectId,
+    mode: executionWorkspaces.mode, status: executionWorkspaces.status, metadata: executionWorkspaces.metadata,
+    sourceIssueId: executionWorkspaces.sourceIssueId,
+  }).from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.id, input.executionWorkspaceId),
+    eq(executionWorkspaces.companyId, input.companyId),
+  )).limit(1);
+  if (!workspace || workspace.mode !== "isolated_workspace" || workspace.status !== "active" || !workspace.projectId) return null;
+  const metadata = isRecord(workspace.metadata) ? workspace.metadata : {};
+  // A fresh remote workspace reservation has no saved archive yet. Any saved
+  // version, restored location, kept file copy, or task-retry source keeps
+  // today's same-workspace-only rule.
+  const remoteWorkspace = isRecord(metadata.remoteWorkspace) ? metadata.remoteWorkspace : null;
+  if (metadata.remoteWorkspace !== undefined && (
+    !remoteWorkspace
+    || remoteWorkspace.snapshotId !== null
+    || remoteWorkspace.location !== null && remoteWorkspace.location !== undefined
+    || remoteWorkspace.dirty === true
+  )) return null;
+  if (metadata.gitCacheRestoration !== undefined
+    || metadata.workspaceRestoreRecovery !== undefined || metadata.remoteWorkspaceRecoveredFiles !== undefined
+    || metadata.remoteWorkspaceRecoverySourceRunIds !== undefined
+    || metadata.workspaceRestoreRecoverySettled !== undefined || metadata.remoteWorkspaceInitialRecipe !== undefined) return null;
+  const [snapshot] = await db.select({ id: executionWorkspaceSnapshots.id }).from(executionWorkspaceSnapshots).where(and(
+    eq(executionWorkspaceSnapshots.companyId, input.companyId),
+    eq(executionWorkspaceSnapshots.executionWorkspaceId, workspace.id),
+  )).limit(1);
+  if (snapshot) return null;
+  const [run] = await db.select({
+    id: heartbeatRuns.id, nativeSessionId: heartbeatRuns.nativeSessionId,
+    sessionIdBefore: heartbeatRuns.sessionIdBefore, sessionIdAfter: heartbeatRuns.sessionIdAfter,
+    contextSnapshot: heartbeatRuns.contextSnapshot, runnerProfileJson: heartbeatRuns.runnerProfileJson,
+  }).from(heartbeatRuns).where(and(
+    eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, input.heartbeatRunId),
+  )).limit(1);
+  if (run) {
+    if (run.nativeSessionId || run.sessionIdBefore || run.sessionIdAfter) return null;
+    const context = isRecord(run.contextSnapshot) ? run.contextSnapshot : {};
+    if (context.taskRetryRequestId || context.retryIntentId || context.explicitUserContinuation || context.resumeSessionId) return null;
+    const profile = isRecord(run.runnerProfileJson) ? run.runnerProfileJson : {};
+    if (profile.nativeExecutionInput || profile.nativeWorkspaceSync || profile.sessionCheckpoint) return null;
+  }
+  return workspace.projectId;
+}
+
 export async function listReusableSandboxLeaseCandidates(db: Db, input: {
   companyId: string;
   environmentId: string;
@@ -1281,19 +1348,22 @@ export async function listReusableSandboxLeaseCandidates(db: Db, input: {
   issueId: string | null;
   agentId: string;
   heartbeatRunId: string;
+  runnerTaskResumeSessionId?: string | null;
   environmentsSvc?: ReturnType<typeof environmentService>;
 }): Promise<EnvironmentLease[]> {
   const svc = input.environmentsSvc ?? environmentService(db);
+  const crossTaskProjectId = await newIsolatedWorkspaceCrossTaskProject(db, input);
   const leases = await svc.listLeases(input.environmentId, {
     companyId: input.companyId,
     leasePolicy: "reuse_by_environment",
     reusableForRunId: input.heartbeatRunId,
     executionWorkspaceId: input.executionWorkspaceId,
+    ...(crossTaskProjectId ? { includeRetainedAcrossWorkspaces: true } : {}),
     issueId: input.issueId,
     agentId: input.agentId,
     excludeKeptAfterReplacement: true,
   });
-  return leases.filter(
+  const sameWorkspace = new Set(leases.filter(
     (lease) =>
       lease.leasePolicy === "reuse_by_environment" &&
       !reusableSandboxKeptAfterReplacement(lease) &&
@@ -1301,7 +1371,48 @@ export async function listReusableSandboxLeaseCandidates(db: Db, input: {
       lease.executionWorkspaceId === input.executionWorkspaceId &&
       (input.executionWorkspaceId !== null || lease.issueId === input.issueId) &&
       lease.metadata?.agentId === input.agentId,
-  );
+  ).map(lease => lease.id));
+  const crossTaskCandidates = crossTaskProjectId && input.executionWorkspaceId
+    ? leases.filter((lease) =>
+        !sameWorkspace.has(lease.id) &&
+        lease.leasePolicy === "reuse_by_environment" &&
+        lease.status === "retained" &&
+        lease.executionWorkspaceId !== null &&
+        lease.executionWorkspaceId !== input.executionWorkspaceId &&
+        lease.providerLeaseId !== null &&
+        lease.heartbeatRunId !== input.heartbeatRunId &&
+        !reusableSandboxKeptAfterReplacement(lease) &&
+        !abandonedWorkspaceFilesParked(lease) &&
+        lease.heartbeatRunId !== null &&
+        lease.metadata?.agentId === input.agentId)
+    : [];
+  const crossTaskIds = new Set<string>();
+  if (crossTaskCandidates.length > 0) {
+    const workspaceIds = [...new Set(crossTaskCandidates.map(lease => lease.executionWorkspaceId!))];
+    const runIds = [...new Set(crossTaskCandidates.map(lease => lease.heartbeatRunId!))];
+    const [workspaces, activeRuns] = await Promise.all([
+      db.select({ id: executionWorkspaces.id, companyId: executionWorkspaces.companyId,
+        projectId: executionWorkspaces.projectId, mode: executionWorkspaces.mode })
+        .from(executionWorkspaces).where(inArray(executionWorkspaces.id, workspaceIds)),
+      db.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, input.companyId),
+        inArray(heartbeatRuns.id, runIds),
+        inArray(heartbeatRuns.status, [...ACTIVE_HEARTBEAT_RUN_STATUSES]),
+      )),
+    ]);
+    const activeRunIds = new Set(activeRuns.map(run => run.id));
+    const matchingWorkspaceIds = new Set(workspaces.filter(workspace =>
+      workspace.companyId === input.companyId &&
+      workspace.projectId === crossTaskProjectId &&
+      workspace.mode === "isolated_workspace").map(workspace => workspace.id));
+    for (const lease of crossTaskCandidates) {
+      if (matchingWorkspaceIds.has(lease.executionWorkspaceId!)
+        && lease.heartbeatRunId && !activeRunIds.has(lease.heartbeatRunId)) {
+        crossTaskIds.add(lease.id);
+      }
+    }
+  }
+  return leases.filter(lease => sameWorkspace.has(lease.id) || crossTaskIds.has(lease.id));
 }
 
 function reusableLeaseCanBeResumed(input: {
@@ -2118,6 +2229,7 @@ function createSandboxEnvironmentDriver(
                 issueId: input.issueId,
                 agentId: input.agentId!,
                 heartbeatRunId: input.heartbeatRunId!,
+                runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
                 environmentsSvc,
               }))
             : Promise.resolve(null),
@@ -2156,6 +2268,7 @@ function createSandboxEnvironmentDriver(
       }): Promise<{
         leaseFingerprint: ReusableSandboxLeaseFingerprint;
         reusableCandidateLeases: EnvironmentLease[];
+        crossWorkspaceLeaseFingerprints: Map<string, ReusableSandboxLeaseFingerprint>;
       }> => {
         const reusableScope = {
           companyId: input.companyId,
@@ -2164,6 +2277,7 @@ function createSandboxEnvironmentDriver(
           issueId: input.issueId,
           agentId: input.agentId!,
           heartbeatRunId: input.heartbeatRunId!,
+          runnerTaskResumeSessionId: input.runnerTaskResumeSessionId,
         };
         if (prefetchReusableLeaseInputs) {
           if (preResolvedSecretMetadataResult.status === "rejected") throw preResolvedSecretMetadataResult.reason;
@@ -2225,9 +2339,39 @@ function createSandboxEnvironmentDriver(
         ]);
         if (fingerprintResult.status === "rejected") throw fingerprintResult.reason;
         if (candidatesResult.status === "rejected") throw candidatesResult.reason;
+        const crossWorkspaceLeaseFingerprints = new Map<string, ReusableSandboxLeaseFingerprint>();
+        const secretMetadata = preResolvedSecretMetadata !== undefined
+          ? preResolvedSecretMetadata
+          : await buildEnvironmentSecretMetadataForLeaseFingerprint({
+              db, companyId: input.companyId, environment: input.environment,
+            });
+        for (const lease of candidatesResult.value) {
+          if (lease.executionWorkspaceId === input.executionWorkspaceId || !lease.executionWorkspaceId) continue;
+          try {
+            crossWorkspaceLeaseFingerprints.set(lease.id, await buildReusableSandboxLeaseFingerprint({
+              db,
+              companyId: input.companyId,
+              environment: input.environment,
+              executionWorkspaceId: lease.executionWorkspaceId,
+              issueId: input.issueId,
+              agentId: input.agentId,
+              adapterType: input.adapterType,
+              provider: params.provider,
+              providerConfig: params.providerConfig,
+              providerPlugin: params.providerPlugin,
+              preResolvedSecretMetadata: secretMetadata,
+              preResolvedWorkspaceMigration: await readNativeWorkspaceMigration(db, {
+                companyId: input.companyId, id: lease.executionWorkspaceId,
+              }),
+            }));
+          } catch {
+            // An unverifiable cross-workspace candidate stays unmatched.
+          }
+        }
         return {
           leaseFingerprint: fingerprintResult.value,
           reusableCandidateLeases: candidatesResult.value,
+          crossWorkspaceLeaseFingerprints,
         };
       };
       let pinnedSnapshotId = null as string | null; // assigned inside the step below
@@ -2328,7 +2472,7 @@ function createSandboxEnvironmentDriver(
         // We also filter out leases whose policy is not reuse_by_environment
         // and whose status is not reusable so non-reusable, cleanup-pending,
         // or terminal rows cannot be matched.
-        const { leaseFingerprint, reusableCandidateLeases } = canReuseSandboxLease
+        const { leaseFingerprint, reusableCandidateLeases, crossWorkspaceLeaseFingerprints } = canReuseSandboxLease
           ? await measureRunPhase("environment.acquire.config", () =>
               resolveReusableCandidatesAndFingerprint({
                 provider: parsed.config.provider,
@@ -2341,7 +2485,11 @@ function createSandboxEnvironmentDriver(
                 },
               }),
             )
-          : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
+          : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[],
+              crossWorkspaceLeaseFingerprints: new Map<string, ReusableSandboxLeaseFingerprint>() };
+        const crossWorkspaceLeaseIds = new Set(
+          reusableCandidateLeases.filter(lease => lease.executionWorkspaceId !== input.executionWorkspaceId).map(lease => lease.id),
+        );
         const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
           reusableSandboxLeaseScopeMatches({
             lease,
@@ -2354,6 +2502,8 @@ function createSandboxEnvironmentDriver(
             provider: parsed.config.provider,
             config: providerConfigForLease,
             leaseFingerprint,
+            crossWorkspaceLeaseIds,
+            crossWorkspaceLeaseFingerprints,
             allowLegacyRuntimeFingerprint:
               lease.status === "active" &&
               input.heartbeatRunId !== null &&
@@ -2378,9 +2528,12 @@ function createSandboxEnvironmentDriver(
         const reusableLease = reusableProviderLeaseId
           ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
           : null;
+        const reusableLeaseAcrossWorkspaces =
+          reusableLease !== null && reusableLease.executionWorkspaceId !== input.executionWorkspaceId;
 
         let providerLease: PluginEnvironmentLease | null = null;
         let replacingUnretiredOwner = false;
+        let crossWorkspaceResumeFallback = false;
         let replacementPlan: ReusableSandboxReplacementPlan | null = null;
         let replacementReason:
           | "not_found"
@@ -2513,6 +2666,13 @@ function createSandboxEnvironmentDriver(
             // The provider starts no sandbox before a named time: a new one
             // would be refused too. Keep the lease untouched for the wait.
             if (error instanceof EnvironmentProviderUnavailableError) throw error;
+            // A cross-task candidate belongs to another task's workspace: a
+            // refusal (another new task may have claimed it first) never
+            // authorizes destroying it. Leave it intact and start a fresh box.
+            if (reusableLeaseAcrossWorkspaces) {
+              crossWorkspaceResumeFallback = true;
+              providerLease = null;
+            } else {
             // A refusal is not proof the sandbox is lost. Replace it only when
             // nothing lives solely on it; otherwise preserve it for the retry.
             replacementPlan = await reusableSandboxReplacementPlan({
@@ -2528,8 +2688,9 @@ function createSandboxEnvironmentDriver(
               });
             }
             replacementReason = "resume_failed";
+            }
           }
-          if (!providerLease && replacementReason !== "resume_failed") {
+          if (!providerLease && replacementReason !== "resume_failed" && !crossWorkspaceResumeFallback) {
             if (
               input.adapterType === "paperclip_runner" &&
               !await verifyRecoverableNativeHarnessBackup({ db, companyId: reusableLease.companyId,
@@ -2655,7 +2816,7 @@ function createSandboxEnvironmentDriver(
             ? { handledProcessRestartKey: reusableLease.metadata.handledProcessRestartKey } : {}),
           sandboxLeaseAcquisition: providerLease
             ? { outcome: "resumed", ...sandboxRestartMetadata(providerLease) }
-            : reusableLease?.providerLeaseId
+            : reusableLease?.providerLeaseId && !crossWorkspaceResumeFallback
               ? {
                   outcome: "replacement",
                   reason: replacementReason ?? "resume_failed",
@@ -2664,7 +2825,7 @@ function createSandboxEnvironmentDriver(
               : {
                   outcome: "created",
                 },
-          ...(reusableLease?.metadata?.nativeHarnessBackup
+          ...(reusableLease?.metadata?.nativeHarnessBackup && !crossWorkspaceResumeFallback
             ? { nativeHarnessBackup: reusableLease.metadata.nativeHarnessBackup }
             : {}),
           ...(providerLease && reusableLease?.metadata?.nativeWorkspaceSync
@@ -2702,6 +2863,8 @@ function createSandboxEnvironmentDriver(
             reusableLease?.heartbeatRunId !== input.heartbeatRunId
               ? reusableLease?.id
               : null,
+          replacesReusableLeaseAcrossWorkspaces:
+            Boolean(providerLease && reusableLease && reusableLeaseAcrossWorkspaces),
         }));
         // The successor took the sandbox under a new lease id and the old row was
         // expired with no release RPC, so nothing else drops the old entry.
@@ -2711,7 +2874,7 @@ function createSandboxEnvironmentDriver(
         // Retire the unresumable sandbox only once its replacement, which
         // carries the harness backup, is recorded. A failed creation or a
         // restart before this point leaves it eligible for the next attempt.
-        if (replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId) {
+        if (replacementReason === "resume_failed" && reusableLease && input.heartbeatRunId && !crossWorkspaceResumeFallback) {
           if (replacementPlan === "keep") {
             await keepReplacedReusableSandboxLease({
               db, lease: reusableLease, companyId: input.companyId, heartbeatRunId: input.heartbeatRunId,
@@ -2745,14 +2908,18 @@ function createSandboxEnvironmentDriver(
         input.heartbeatRunId !== null &&
         (input.executionWorkspaceId !== null || input.issueId !== null) &&
         input.agentId !== null;
-      const { leaseFingerprint, reusableCandidateLeases } = canReuseBuiltinSandboxLease
+      const { leaseFingerprint, reusableCandidateLeases, crossWorkspaceLeaseFingerprints } = canReuseBuiltinSandboxLease
         ? await measureRunPhase("environment.acquire.config", () =>
             resolveReusableCandidatesAndFingerprint({
               provider: parsed.config.provider,
               providerConfig: providerConfigForLease,
             }),
           )
-        : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[] };
+        : { leaseFingerprint: null, reusableCandidateLeases: [] as EnvironmentLease[],
+            crossWorkspaceLeaseFingerprints: new Map<string, ReusableSandboxLeaseFingerprint>() };
+      const crossWorkspaceLeaseIds = new Set(
+        reusableCandidateLeases.filter(lease => lease.executionWorkspaceId !== input.executionWorkspaceId).map(lease => lease.id),
+      );
       const reusableExistingLeases = reusableCandidateLeases.filter((lease) =>
         reusableSandboxLeaseScopeMatches({
           lease,
@@ -2765,6 +2932,8 @@ function createSandboxEnvironmentDriver(
           provider: parsed.config.provider,
           config: providerConfigForLease,
           leaseFingerprint,
+          crossWorkspaceLeaseIds,
+          crossWorkspaceLeaseFingerprints,
           allowLegacyRuntimeFingerprint:
             lease.status === "active" &&
             input.heartbeatRunId !== null &&
@@ -2789,10 +2958,12 @@ function createSandboxEnvironmentDriver(
       const reusableLease = reusableProviderLeaseId
         ? reusableExistingLeases.find((lease) => lease.providerLeaseId === reusableProviderLeaseId)
         : null;
+      const reusableLeaseAcrossWorkspaces =
+        reusableLease !== null && reusableLease.executionWorkspaceId !== input.executionWorkspaceId;
 
       let providerLease;
-      try {
-        providerLease = await createOwnedSandbox(db, {
+      const acquireBuiltinProviderLease = (candidateReusableProviderLeaseId: string | null) =>
+        createOwnedSandbox(db, {
           companyId: input.companyId, environmentId: input.environment.id, heartbeatRunId: input.heartbeatRunId,
           issueId: input.issueId, executionWorkspaceId: input.executionWorkspaceId, provider: parsed.config.provider,
           driverKey: parsed.config.provider, config: sandboxConfigForLeaseMetadata(parsed.config),
@@ -2805,22 +2976,33 @@ function createSandboxEnvironmentDriver(
           issueId: input.issueId,
           agentId: input.agentId,
           executionWorkspaceId: input.executionWorkspaceId,
-          reusableProviderLeaseId,
+          reusableProviderLeaseId: candidateReusableProviderLeaseId,
           // Forward a caller deadline so the provider configures a provider-side
           // expiry at or before it and returns the real provider expiry.
           requestedExpiresAt: requestedExpiresAtParam(input.requestedExpiresAt),
         }));
+      try {
+        providerLease = await acquireBuiltinProviderLease(reusableProviderLeaseId);
       } catch (error) {
-        if (reusableLease) {
+        if (reusableLeaseAcrossWorkspaces) {
+          // Never destroy another task's workspace candidate on a refused
+          // resume (for example a concurrent claim); start a fresh box.
+          providerLease = await acquireBuiltinProviderLease(null);
+        } else if (reusableLease) {
           throw new ReusableSandboxResumeError({
             provider: parsed.config.provider,
             providerLeaseId: reusableLease.providerLeaseId!,
             cause: error,
           });
+        } else {
+          throw error;
         }
-        throw error;
       }
-      if (reusableLease && providerLease.providerLeaseId !== reusableLease.providerLeaseId) {
+      if (
+        reusableLease &&
+        providerLease.providerLeaseId !== reusableLease.providerLeaseId &&
+        !reusableLeaseAcrossWorkspaces
+      ) {
         await destroyReusableSandboxLease({
           environment: input.environment,
           lease: reusableLease,
@@ -2858,7 +3040,7 @@ function createSandboxEnvironmentDriver(
             ? {
                 outcome: "resumed",
               }
-            : reusableLease?.providerLeaseId
+            : reusableLease?.providerLeaseId && !reusableLeaseAcrossWorkspaces
               ? {
                   outcome: "replacement",
                   reason: "resume_failed",
@@ -2866,7 +3048,8 @@ function createSandboxEnvironmentDriver(
               : {
                   outcome: "created",
                 },
-        ...(reusableLease?.metadata?.nativeHarnessBackup
+        ...(reusableLease?.metadata?.nativeHarnessBackup &&
+        (providerLease.providerLeaseId === reusableLease.providerLeaseId || !reusableLeaseAcrossWorkspaces)
           ? { nativeHarnessBackup: reusableLease.metadata.nativeHarnessBackup }
           : {}),
         ...(reusableLease &&
@@ -2909,6 +3092,9 @@ function createSandboxEnvironmentDriver(
           reusableLease.heartbeatRunId !== input.heartbeatRunId
             ? reusableLease.id
             : null,
+        replacesReusableLeaseAcrossWorkspaces:
+          Boolean(reusableLease && providerLease.providerLeaseId === reusableLease.providerLeaseId
+            && reusableLeaseAcrossWorkspaces),
       });
     },
 

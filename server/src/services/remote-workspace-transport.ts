@@ -655,6 +655,63 @@ export async function prepareRemoteWorkspaceDirectory(input: {
   return input.reportCreated && input.source.kind === "empty" && result.created === true ? true : undefined;
 }
 
+
+/** Create a task workspace as a Git worktree of an idle reused box's existing
+ * checkout, after fetching the configured base ref with the same auth args a
+ * fresh clone uses. The source checkout and every file in it are untouched. */
+export async function prepareRemoteWorkspaceWorktree(input: {
+  target: RemoteWorkspaceTarget; operation: "prepare" | "repository";
+  sourceCwd: string; remoteCwd: string; repoUrl: string; ref: string | null;
+  branchName?: string | null; branchMode?: "create" | "existing" | null;
+  preparationIdentity: string; resolveGitAuth: GitRemoteAuthProvider;
+}) {
+  const auth = await input.resolveGitAuth(input.repoUrl);
+  const script = String.raw`const fs=require('node:fs/promises'),path=require('node:path'),cp=require('node:child_process');const {promisify}=require('node:util');const exec=promisify(cp.execFile);
+  ${DISK_FULL_CHECK}${CAPTURE_FAILURE_CHECK}${SETUP_FAILURE_CHECK}let stage='validate';
+  (async()=>{const [sourceRoot,root,raw]=process.argv.slice(1),input=JSON.parse(raw);
+   const prefix=${JSON.stringify(input.operation === "prepare" ? "remote_workspace_prepare_failed" : "remote_workspace_repository_failed")};
+   const noConfig={GIT_TERMINAL_PROMPT:'0',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null',GIT_CONFIG_COUNT:'0',GIT_CONFIG_PARAMETERS:'',GIT_TEMPLATE_DIR:'',GIT_ASKPASS:'',SSH_ASKPASS:''};
+   const env={...process.env,...noConfig};for(const key of Object.keys(env))if(/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(key))delete env[key];
+   const cloneEnv={...env};for(const key of input.authEnvKeys)if(/^GIT_CONFIG_(COUNT|(KEY|VALUE)_\d+)$/.test(key)&&process.env[key]!==undefined)cloneEnv[key]=process.env[key];
+   const localEnv={...env};for(const key of input.authEnvKeys)delete localEnv[key];Object.assign(localEnv,noConfig);
+   if(!path.isAbsolute(sourceRoot)||!path.isAbsolute(root)||!/^[a-f0-9]{64}$/.test(input.preparationIdentity))throw Error('invalid_root');
+   if(await fs.realpath(sourceRoot)!==sourceRoot)throw Error('unsafe_source');
+   const run=async(cwd,args,options={})=>exec('git',['-c','core.hooksPath=/dev/null','-c','init.templateDir=',...input.authArgs,'-C',cwd,...args],{env:options.network?cloneEnv:localEnv,...options});
+   const git=async(cwd,args,options)=> (await run(cwd,args,options)).stdout.trim();
+   const origin=await git(sourceRoot,['remote','get-url','origin'],{}).catch(()=>null);
+   if(origin!==input.repoUrl)throw Error('repository_origin_changed');
+   let base=null;
+   if(input.ref){const remoteRef=String(input.ref).replace(/^refs\/heads\//,'');
+    stage='fetch';await git(sourceRoot,['fetch','--no-tags','origin',remoteRef],{network:true});
+    base=await git(sourceRoot,['rev-parse','--verify','FETCH_HEAD^{commit}'],{});}
+   else base=await git(sourceRoot,['rev-parse','--verify','HEAD^{commit}'],{});
+   stage='create_parent';let parent='/';for(const part of path.dirname(root).split('/').filter(Boolean)){parent=path.join(parent,part);
+    await fs.mkdir(parent,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});const entry=await fs.lstat(parent);
+    if(!entry.isDirectory()||entry.isSymbolicLink()||await fs.realpath(parent)!==parent)throw Error('unsafe_repository_parent');}
+   const existing=await fs.lstat(root).catch(e=>{if(e.code==='ENOENT')return null;throw e});if(existing)throw Error('workspace_root_exists');
+   stage='worktree';const args=['worktree','add'];
+   if(input.branchName){const branch=String(input.branchName);await git(sourceRoot,['check-ref-format','--branch',branch],{});
+    if(input.branchMode==='existing'){const remoteBranch='refs/remotes/origin/'+branch;
+     const hasRemote=await git(sourceRoot,['rev-parse','--verify','--quiet',remoteBranch+'^{commit}'],{}).then(()=>true,()=>false);
+     if(hasRemote){await git(sourceRoot,['fetch','--no-tags','origin',branch],{network:true});
+      await git(sourceRoot,[...args,'-B',branch,root,'FETCH_HEAD'],{});}
+     else await git(sourceRoot,[...args,'-B',branch,root,base],{});}
+    else await git(sourceRoot,[...args,'-b',branch,root,base],{});}
+   else await git(sourceRoot,[...args,'--detach',root,base],{});
+   stage='configure';const runtime=path.join(root,'.paperclip-runtime');await fs.mkdir(runtime,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e});
+   const runtimeStat=await fs.lstat(runtime);if(!runtimeStat.isDirectory()||runtimeStat.isSymbolicLink())throw Error('unsafe_receipt');
+   await fs.writeFile(path.join(runtime,'workspace-ready.json'),JSON.stringify({preparationIdentity:input.preparationIdentity}),{flag:'wx',mode:0o600});
+   process.stdout.write(JSON.stringify({cwd:root,branchName:input.branchName||null}));
+  })().catch(error=>{process.stderr.write(setupFailure(prefix,stage,error));process.exitCode=1});`;
+  const output = await command(input.target, input.operation, ["-e", script, input.sourceCwd, input.remoteCwd,
+    JSON.stringify({ repoUrl: input.repoUrl, ref: input.ref, branchName: input.branchName ?? null,
+      branchMode: input.branchMode ?? null, preparationIdentity: input.preparationIdentity,
+      authArgs: auth?.configArgs ?? [], authEnvKeys: Object.keys(auth?.env ?? {}) })], auth?.env);
+  const value = JSON.parse(output) as { cwd?: unknown; branchName?: unknown };
+  if (value.cwd !== input.remoteCwd) throw new Error("remote_workspace_root_changed");
+  return { cwd: input.remoteCwd, branchName: typeof value.branchName === "string" ? value.branchName : null };
+}
+
 export const INITIAL_WORKSPACE_SAVE_SETTING = "PAPERCLIP_EXPERIMENTAL_INITIAL_WORKSPACE_SAVE";
 const INITIAL_SEED_SCHEMA = "paperclip.initial-workspace-seed.v1";
 const INITIAL_SEED_MAX_BYTES = 1024;

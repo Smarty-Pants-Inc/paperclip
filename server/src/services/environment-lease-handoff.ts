@@ -61,18 +61,21 @@ export function preserveReusableLeaseHandoff(previous: Record<string, unknown> |
   return Object.keys(proof).length ? { ...result, ...proof } : result;
 }
 
-function handoffBinding(previous: Binding, current: Binding) {
+function handoffBinding(previous: Binding, current: Binding, acrossWorkspaces: boolean) {
   return { schema: "paperclip.reusable-lease-handoff.v1",
     previousLeaseId: previous.id, successorLeaseId: current.id,
     previousRunId: previous.heartbeatRunId, successorRunId: current.heartbeatRunId,
     companyId: current.companyId, environmentId: current.environmentId,
     workspaceId: current.executionWorkspaceId, issueId: current.issueId,
     agentId: current.metadata?.agentId ?? null, provider: current.provider,
-    providerLeaseId: current.providerLeaseId, recordedAt: current.acquiredAt.toISOString() };
+    providerLeaseId: current.providerLeaseId, recordedAt: current.acquiredAt.toISOString(),
+    ...(acrossWorkspaces ? { reuseTarget: "new_isolated_workspace" as const } : {}) };
 }
 
-export function createReusableLeaseHandoff(previous: Binding, current: Binding) {
-  return { ...handoffBinding(previous, current), handoffId: randomUUID() };
+export function createReusableLeaseHandoff(previous: Binding, current: Binding,
+  options?: { acrossWorkspaces?: boolean }) {
+  const acrossWorkspaces = options?.acrossWorkspaces === true && previous.executionWorkspaceId !== current.executionWorkspaceId;
+  return { ...handoffBinding(previous, current, acrossWorkspaces), handoffId: randomUUID() };
 }
 
 export function retiredReusableLeasePredecessors(current: Lease, history: Lease[]): Lease[] | null {
@@ -90,7 +93,8 @@ export function retiredReusableLeasePredecessors(current: Lease, history: Lease[
         previous.leasePolicy !== "reuse_by_environment" || !previous.heartbeatRunId ||
         !successor.heartbeatRunId || previous.heartbeatRunId === successor.heartbeatRunId ||
         typeof receipt.handoffId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(receipt.handoffId)) return null;
-    const expected = { ...handoffBinding(previous, successor), handoffId: receipt.handoffId };
+    const acrossWorkspaces = receipt.reuseTarget === "new_isolated_workspace";
+    const expected = { ...handoffBinding(previous, successor, acrossWorkspaces), handoffId: receipt.handoffId };
     const outgoing = previous.metadata?.[outgoingKey];
     if (!outgoing || typeof outgoing !== "object" || Array.isArray(outgoing) ||
         Object.keys(receipt).length !== Object.keys(expected).length ||
@@ -99,7 +103,10 @@ export function retiredReusableLeasePredecessors(current: Lease, history: Lease[
           (outgoing as Record<string, unknown>)[key] !== value) ||
         !previous.environmentId || !previous.issueId || typeof previous.metadata?.agentId !== "string" ||
         previous.companyId !== current.companyId || previous.environmentId !== current.environmentId ||
-        previous.executionWorkspaceId !== current.executionWorkspaceId ||
+        (acrossWorkspaces
+          ? !previous.executionWorkspaceId || !current.executionWorkspaceId
+            || previous.executionWorkspaceId === current.executionWorkspaceId
+          : previous.executionWorkspaceId !== current.executionWorkspaceId) ||
         (current.executionWorkspaceId === null && previous.issueId !== current.issueId) ||
         previous.metadata.agentId !== current.metadata?.agentId ||
         previous.provider !== current.provider || previous.providerLeaseId !== current.providerLeaseId ||
