@@ -3202,6 +3202,12 @@ export function heartbeatService(
         if (taskProjectId) context.projectId = taskProjectId;
         else delete context.projectId;
       }
+      // Fork: the saved text can change after admission. The locked identity
+      // check decides whether this run can use the restart-only session keep.
+      if (identityContext.cause !== "restart_recovery" && (context.requireRestartIdentity === true ||
+          parseObject(context.savedInputFreshContinuation).requireRestartIdentity === true)) {
+        context.forceFreshSession = true;
+      }
       let responsibleUserId: string | null = identityContext.responsibleUserId;
       const freshRetryFallback = freshWorkspace?.mode === "fresh_isolated_workspace" ? freshWorkspace : undefined;
       let retryWorkspaceCandidate: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }> | undefined;

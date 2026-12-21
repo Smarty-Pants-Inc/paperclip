@@ -40,14 +40,15 @@ export async function companyResponsibleUser(db: Pick<Db, "select">, companyId: 
 
 /** Fork: pin the ordered, authored revisions, not merely a mutable wake ID.
  * Keep only a digest on the decision, never another copy of a person's text. */
-export async function savedInputRevision(db: Pick<Db, "select">, companyId: string, issueId: string, ids: string[]) {
+export async function savedInputRevision(db: Pick<Db, "select">, companyId: string, issueId: string, ids: string[], expectedAuthor?: string) {
   if (!ids.length || !ids.every(isUuidLike)) return null;
   const comments = await db.select({ id: issueComments.id, author: issueComments.authorUserId,
     revision: sql<string>`extract(epoch from ${issueComments.updatedAt})::text`, body: issueComments.body })
     .from(issueComments).where(and(eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId),
       inArray(issueComments.id, ids), eq(issueComments.authorType, "user"), isNull(issueComments.createdByRunId),
       isNull(issueComments.authorAgentId), isNull(issueComments.deletedAt)));
-  if (comments.length !== ids.length || comments.some(comment => !comment.author)) return null;
+  const author = expectedAuthor ?? comments[0]?.author;
+  if (!author || comments.length !== ids.length || comments.some(comment => comment.author !== author)) return null;
   const byId = new Map(comments.map(comment => [comment.id, comment]));
   return createHash("sha256").update(JSON.stringify(ids.map(id => byId.get(id)))).digest("hex");
 }
@@ -59,6 +60,10 @@ export async function restartContinuationOwner(db: Pick<Db, "select">, companyId
   if (typeof source !== "string" || !isUuidLike(source)) return null;
   const saved = context.savedInputFreshContinuation as { wakeId?: unknown; sourceRunId?: unknown } | undefined;
   const recorded = context.source === "execution.reconciled" && context.retryOfRunId === source;
+  // Recorded recovery has no authority over a message. Isolation can turn a
+  // parked request into a recorded retry, or admission can add input later.
+  const ids = queuedCommentIdsFromRunContext(context);
+  if (recorded && (ids.length || context.wakeCommentId || context.commentId)) return null;
   const receiptId = recorded ? context.recoveryActionId : saved?.sourceRunId === source ? saved.wakeId : null;
   if (typeof receiptId !== "string" || !isUuidLike(receiptId)) return null;
   const [decision] = await db.select({ code: heartbeatRuns.errorCode,
@@ -73,7 +78,8 @@ export async function restartContinuationOwner(db: Pick<Db, "select">, companyId
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,schema}' = ${FRESH_CONTINUATION_SCHEMA}`,
       sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${source}`,
       run && eq(heartbeatRuns.agentId, run.agentId),
-      recorded ? eq(issueRecoveryActions.id, receiptId)
+      recorded ? and(eq(issueRecoveryActions.id, receiptId),
+        sql`${issueRecoveryActions.evidence}#>'{freshContinuation,restartWithoutSavedInput}' = 'true'::jsonb`)
         : sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,savedWakeId}' = ${receiptId}`,
       run && sql`exists (select 1 from ${agentWakeupRequests} w where w.company_id = ${companyId} and w.agent_id = ${run.agentId}
         and w.run_id = ${run.id} and w.payload->>'issueId' = ${issueId} and ${recorded
@@ -82,7 +88,6 @@ export async function restartContinuationOwner(db: Pick<Db, "select">, companyId
           : sql`w.id = ${receiptId} and w.requested_by_actor_type = 'user'`})`)).limit(1);
   if (!decision || !RESTART_CLASS_FAILURE_CODES.some(code => code === decision.code)) return null;
   // Edits are new instructions. Unversioned receipts also keep ordinary author attribution.
-  if (!recorded && (!decision.revision || decision.revision !== await savedInputRevision(db, companyId, issueId,
-    queuedCommentIdsFromRunContext(context)))) return null;
+  if (!recorded && (!decision.revision || decision.revision !== await savedInputRevision(db, companyId, issueId, ids))) return null;
   return resolveTaskOwnerUserId(db, companyId, issueId);
 }

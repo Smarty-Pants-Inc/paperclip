@@ -785,7 +785,7 @@ export async function deliverReconciledExecutions(
         const slot = await reserveAutomaticRunCreation(db, action.companyId, { issueId: task.id, sourceRunId: decision.runId });
         if (slot.heldUntil) { releasePace?.(); await deferRefusedContinuation(action); continue; }
         // Fork: use the decision recorded under the task lock, including why a checkpoint was refused.
-        const keepRefusal = parseObject(action.evidence.freshContinuation).sessionKeepRefusal;
+        const { sessionKeepRefusal: keepRefusal, requireRestartIdentity } = parseObject(action.evidence.freshContinuation);
         const run = await wake(action.returnOwnerAgentId, {
           source: "automation",
           triggerDetail: "system",
@@ -802,6 +802,7 @@ export async function deliverReconciledExecutions(
             retryOfRunId: decision.runId,
             ...(freshContinuationKeepsSession(action.evidence) ? {} : { forceFreshSession: true }),
             ...(keepRefusal ? { sessionKeepRefusal: keepRefusal } : {}),
+            ...(requireRestartIdentity === true ? { requireRestartIdentity: true } : {}),
             wakeReason: "issue_recovery_action_restored",
             source: "execution.reconciled",
             ...((action.evidence.freshContinuation as { isolation?: unknown } | undefined)?.isolation === "fresh_isolated_workspace"

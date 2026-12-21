@@ -217,7 +217,7 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
 }
 
 // Fork: repairing a workspace after a restart need not discard the task's saved native session.
-type NativeSessionKeepDecision = { kept: boolean; refusal?: { code: string } };
+type NativeSessionKeepDecision = { kept: boolean; restartOnly?: boolean; refusal?: { code: string } };
 
 const RETAINED_BINDING_MISSING = "native_controller_recovery_missing_evidence:retained_sandbox_binding";
 const nonEmptyString = (value: unknown): string | null =>
@@ -234,9 +234,9 @@ const nonEmptyString = (value: unknown): string | null =>
  * starting fresh.
  */
 async function nativeSessionKeepDecision(tx: Pick<Db, "select">,
-  run: typeof heartbeatRuns.$inferSelect): Promise<NativeSessionKeepDecision> {
+  run: typeof heartbeatRuns.$inferSelect, allowRestartKeep = true): Promise<NativeSessionKeepDecision> {
   if (await nativeSessionUntouchedByRun(tx, run)) return { kept: true };
-  if (run.runtimeMode !== "native" || !UNFINISHED_STATUSES.includes(run.status)) return { kept: false };
+  if (!allowRestartKeep || run.runtimeMode !== "native" || !UNFINISHED_STATUSES.includes(run.status)) return { kept: false };
   const context = object(run.contextSnapshot);
   const issueId = nonEmptyString(run.nativeIssueId) ?? nonEmptyString(run.issueId) ?? nonEmptyString(context.issueId);
   if (!issueId || !RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode)) return { kept: false };
@@ -269,7 +269,7 @@ async function nativeSessionKeepDecision(tx: Pick<Db, "select">,
     return { kept: false, refusal: { code: "native_session_exact_resume_refused" } };
   if (currentRunFailureText(run)?.trim() === RETAINED_BINDING_MISSING)
     return { kept: false, refusal: { code: "native_session_binding_missing" } };
-  return { kept: true };
+  return { kept: true, restartOnly: true };
 }
 
 /** `nativeSessionKeepDecision` for a run named by id. */
@@ -279,11 +279,10 @@ export async function nativeSessionKeepForSourceRun(db: Pick<Db, "select">, inpu
   return run ? nativeSessionKeepDecision(db, run) : { kept: false };
 }
 
-async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean; restart: boolean }) {
+async function savedInputOpening(tx: Db, input: { companyId: string; issueId: string; agentId: string; restart: boolean }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
-  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
+  const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload, actor: agentWakeupRequests.requestedByActorId })
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
@@ -294,16 +293,10 @@ async function markSavedInputContinuation(tx: Db, input: { companyId: string; is
     saved.flatMap(wake => queuedCommentIdsFromWakePayload(wake.payload))));
   const head = saved.find(wake => queuedCommentIdsFromWakePayload(wake.payload).some(id => undelivered.has(id)));
   if (!head) return;
-  const payload = object(head.payload);
-  const revision = input.restart ? await savedInputRevision(tx, input.companyId, input.issueId, queuedCommentIdsFromWakePayload(payload)) : null;
-  const ownerUserId = revision ? await resolveTaskOwnerUserId(tx, input.companyId, input.issueId) : null;
-  const context = { ...object(payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(input.sessionKept ? {} : { forceFreshSession: true }),
-    previousRunId: input.sourceRunId,
-    ...(ownerUserId ? { responsibleUserId: ownerUserId } : {}),
-    [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: input.sourceRunId, wakeId: head.id } };
-  await tx.update(agentWakeupRequests).set({ payload: { ...payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
-    .where(and(eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.id, head.id)));
-  return { savedWakeId: head.id, savedInputRevision: revision };
+  const ids = queuedCommentIdsFromWakePayload(head.payload);
+  const revision = input.restart && head.actor && ids.every(id => undelivered.has(id))
+    ? await savedInputRevision(tx, input.companyId, input.issueId, ids, head.actor) : null;
+  return { id: head.id, payload: object(head.payload), revision };
 }
 
 export async function bindSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; wakeId: string;
@@ -1014,7 +1007,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // same session instead of starting a fresh one. A kept native conversation whose run failed after a turn ran
   // resumes its saved checkpoint; fresh workspace isolation never implies a fresh session.
   // A crash proven above keeps its session too: freshContinuation.session 'kept' for every carrier.
-  const keepDecision = providerCrash ? { kept: true } : await nativeSessionKeepDecision(tx, run);
+  // Fork: isolation may require a recorded retry instead of the parked
+  // person's wake. That retry keeps the original actor and session rules.
+  const restart = run.runtimeMode === "native" && RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode);
+  const opening = delivery === "saved_input" ? await savedInputOpening(tx, {
+    companyId, issueId: issue.id, agentId: run.agentId, restart: restart && savedWakes.length === 1,
+  }) : null;
+  const restartWithoutSavedInput = restart && savedWakes.length === 0;
+  const keepDecision: NativeSessionKeepDecision = providerCrash ? { kept: true }
+    : await nativeSessionKeepDecision(tx, run, restartWithoutSavedInput || Boolean(opening?.revision));
   const sessionKept = keepDecision.kept;
   const sessionKeepRefusal = keepDecision.refusal;
   const created = await createdObjects(tx, run);
@@ -1034,13 +1035,19 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
           ? `The previous workspace of run ${run.id} could not be reused (${workspaceProviderFailure.reason}), so the continuation starts in a new isolated workspace.`
           : `The previous writer of run ${run.id} is not proven stopped, so the continuation starts in a new isolated workspace; no unverified files are applied.`
         : `The continuation of run ${run.id} starts from the task's last saved workspace; no unverified files are applied.` };
-  // Fork: bind the recovery identity to this exact receipt, not later comments on the task.
-  const restart = run.runtimeMode === "native" && RESTART_CLASS_FAILURE_CODES.some(code => code === run.errorCode);
-  const savedBinding = delivery === "saved_input" ? await markSavedInputContinuation(tx, {
-    companyId, issueId: issue.id, agentId: run.agentId, sourceRunId: run.id, sessionKept, restart,
-  }) : null;
+  if (opening) {
+    const owner = opening.revision ? await resolveTaskOwnerUserId(tx, companyId, issue.id) : null;
+    const context = { ...object(opening.payload[DEFERRED_WAKE_CONTEXT_KEY]), ...(sessionKept ? {} : { forceFreshSession: true }),
+      previousRunId: run.id, ...(owner ? { responsibleUserId: owner } : {}),
+      [SAVED_INPUT_CONTINUATION_KEY]: { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id,
+        ...(opening.revision ? { wakeId: opening.id } : {}), ...(keepDecision.restartOnly ? { requireRestartIdentity: true } : {}) } };
+    await tx.update(agentWakeupRequests).set({ payload: { ...opening.payload, [DEFERRED_WAKE_CONTEXT_KEY]: context } })
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, opening.id)));
+  }
   const freshContinuation = { schema: FRESH_CONTINUATION_SCHEMA, sourceRunId: run.id, trigger: input.trigger,
-    ...(restart && savedBinding?.savedInputRevision ? savedBinding : {}),
+    ...(opening?.revision ? { savedWakeId: opening.id, savedInputRevision: opening.revision } : {}),
+    ...(restartWithoutSavedInput && delivery === "recorded" ? { restartWithoutSavedInput: true,
+      ...(keepDecision.restartOnly ? { requireRestartIdentity: true } : {}) } : {}),
     failureCode: run.errorCode ?? null, delivery, ...(delivery === "saved_input" && personInput ? { personInput: true } : {}),
     ...(sessionKept ? { session: FRESH_CONTINUATION_SESSION_KEPT } : {}),
     ...(sessionKeepRefusal ? { sessionKeepRefusal } : {}),
