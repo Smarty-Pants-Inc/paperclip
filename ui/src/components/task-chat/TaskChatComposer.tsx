@@ -198,6 +198,8 @@ interface TaskChatComposerProps {
   /** Preferred upload path: attaches the file to the task (mirrors legacy). */
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
   onImageUpload?: (file: File) => Promise<string>;
+  /** Delete an unbound upload this composer made when its draft item is removed. */
+  onDiscardAttachment?: (attachmentId: string) => void | Promise<void>;
   /** Mentionable entities for the editor's @-autocomplete. */
   mentions?: MentionOption[];
   enableReassign?: boolean;
@@ -410,6 +412,7 @@ export function TaskChatComposer({
   placeholder,
   onAttachImage,
   onImageUpload,
+  onDiscardAttachment,
   mentions,
   enableReassign = false,
   conversationMode = false,
@@ -489,6 +492,9 @@ export function TaskChatComposer({
         : [],
   );
   const attachmentsRef = useRef(attachments);
+  // Upload receipts this mounted composer made; restored draft receipts are not
+  // here, so removing one never deletes a file this composer did not upload.
+  const sessionUploadAttachmentIds = useRef(new Set<string>());
   // Keep upload receipts durable while the optimistic message owns the preview.
   // A rejected or uncertain send returns these same attachments to the draft.
   const [sendingAttachmentIds, setSendingAttachmentIds] = useState<ReadonlySet<string> | null>(null);
@@ -894,6 +900,31 @@ export function TaskChatComposer({
     sentModeChoice.current = null;
   }
 
+  /**
+   * The composer uploads as soon as a file is chosen. Removing the draft item
+   * must delete that unbound row, but never a sent-comment attachment or a
+   * receipt restored from a draft.
+   */
+  function discardUploadedAttachment(attachmentId: string | undefined) {
+    if (!attachmentId) return;
+    if (!sessionUploadAttachmentIds.current.delete(attachmentId)) return;
+    if (!onDiscardAttachment) return;
+    try {
+      const pending = onDiscardAttachment(attachmentId);
+      if (pending && typeof (pending as PromiseLike<unknown>).then === "function") {
+        void Promise.resolve(pending).catch(() => undefined);
+      }
+    } catch {
+      // The item still leaves the draft; a failed delete leaves the row on the task.
+    }
+  }
+
+  function removeComposerAttachment(id: string) {
+    const item = attachmentsRef.current.find((candidate) => candidate.id === id);
+    setAttachments((prev) => prev.filter((candidate) => candidate.id !== id));
+    if (item?.attachmentId) discardUploadedAttachment(item.attachmentId);
+  }
+
   async function uploadImage(file: File): Promise<string> {
     const id = createUuid();
     setAttachments((prev) => [
@@ -909,12 +940,15 @@ export function TaskChatComposer({
     ]);
     try {
       const attachment = onAttachImage ? await onAttachImage(file) : undefined;
+      if (attachment?.id) sessionUploadAttachmentIds.current.add(attachment.id);
       const url = onAttachImage
         ? attachment?.contentPath
         : await onImageUpload?.(file);
-      if (!url) throw new Error("Upload did not return a file URL");
-      if (!attachmentsRef.current.some((item) => item.id === id))
+      if (!attachmentsRef.current.some((item) => item.id === id)) {
+        discardUploadedAttachment(attachment?.id);
         throw new Error("Attachment was removed");
+      }
+      if (!url) throw new Error("Upload did not return a file URL");
       setAttachments((prev) =>
         prev.map((item) =>
           item.id === id
@@ -968,8 +1002,13 @@ export function TaskChatComposer({
         return;
       }
       const attachment = await onAttachImage(file);
+      if (attachment?.id) sessionUploadAttachmentIds.current.add(attachment.id);
       if (!attachment?.contentPath)
         throw new Error("Upload did not return a file URL");
+      if (!attachmentsRef.current.some((item) => item.id === id)) {
+        discardUploadedAttachment(attachment?.id);
+        return;
+      }
       const name = attachment?.originalFilename ?? file.name;
       setAttachments((prev) =>
         prev.map((item) =>
@@ -1469,6 +1508,9 @@ export function TaskChatComposer({
       if (mountedTaskKey.current !== draftKey) return;
       if (savedComment?.chatInterrupt?.status === "not_applied" && isCurrentAccount()) setInterruptNoticeDraftKey(draftKey);
       settleSentMode(attemptId);
+      for (const item of submittedAttachments) {
+        if (item.attachmentId) sessionUploadAttachmentIds.current.delete(item.attachmentId);
+      }
       const submittedIds = new Set(submittedAttachments.map((item) => item.id));
       setAttachments((current) =>
         current.filter((item) => !submittedIds.has(item.id)),
@@ -1567,6 +1609,9 @@ export function TaskChatComposer({
     bodyRef.current = nextDraft;
     setBody(nextDraft);
     const submittedIds = submission.submittedAttachmentIds;
+    if (submittedIds) {
+      for (const attachmentId of submittedIds) sessionUploadAttachmentIds.current.delete(attachmentId);
+    }
     setAttachments(current => submittedIds
       ? current.filter(item => !item.attachmentId || !submittedIds.includes(item.attachmentId))
       : []);
@@ -1966,7 +2011,7 @@ export function TaskChatComposer({
             disabled={disabled || !!uncertainSubmission || submitting || creation?.readOnly}
             onRemove={(id) => {
               if (creation) creation.onRemoveImage?.(id);
-              else setAttachments(current => current.filter(item => item.id !== id));
+              else removeComposerAttachment(id);
             }}
             onRetry={creation ? undefined : (id) => {
               const image = attachments.find(item => item.id === id);
@@ -2071,11 +2116,7 @@ export function TaskChatComposer({
                         aria-label={`Remove ${attachment.name}`}
                         aria-describedby={errorId}
                         disabled={!!uncertainSubmission}
-                        onClick={() =>
-                          setAttachments((prev) =>
-                            prev.filter((item) => item.id !== attachment.id),
-                          )
-                        }
+                        onClick={() => removeComposerAttachment(attachment.id)}
                       >
                         <X aria-hidden />
                       </AttachmentAction>

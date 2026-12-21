@@ -1567,6 +1567,7 @@ type IssueDetailChatTabProps = {
   onPlainAdd: TaskChatThreadProps["onAdd"];
   onImageUpload: (file: File) => Promise<string>;
   onAttachImage: (file: File) => Promise<IssueAttachment | void>;
+  onDiscardAttachment?: (attachmentId: string) => void | Promise<void>;
   onInterruptQueued: (runId: string | null, expected?: QueuedInterruptWitness) => Promise<IssueQueuedCommentQueue | void>;
   onRemoveCommentFromCache: (commentId: string) => Promise<void>;
   onDeleteComment?: (commentId: string) => Promise<void> | void;
@@ -1728,6 +1729,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   onPlainAdd,
   onImageUpload,
   onAttachImage,
+  onDiscardAttachment,
   onInterruptQueued,
   onRemoveCommentFromCache,
   onDeleteComment,
@@ -3436,6 +3438,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onAdd={classicTaskInterfaceEnabled ? onAdd : onPlainAdd}
             imageUploadHandler={onImageUpload}
             onAttachImage={onAttachImage}
+            onDiscardAttachment={onDiscardAttachment}
             onInterruptQueued={interruptQueuedComments}
             queuedCommentQueue={visibleQueuedCommentQueue}
             chatSteeringDisposition={authoritativeQueuedCommentQueue?.steeringDisposition}
@@ -7250,9 +7253,11 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
     },
     onSuccess: (result) => {
       setAttachmentError(null);
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.attachments(issueId ?? result.issueId),
-      });
+      const refs = new Set(issueCacheRefs);
+      if (result.issueId) refs.add(result.issueId);
+      for (const ref of refs) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
+      }
       invalidateIssueDetail();
       if (!issueId) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(result.issueId) });
     },
@@ -7297,9 +7302,9 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       issuesApi.deleteAttachment(attachmentId),
     onSuccess: () => {
       setAttachmentError(null);
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.issues.attachments(issueId!),
-      });
+      for (const ref of issueCacheRefs) {
+        queryClient.invalidateQueries({ queryKey: queryKeys.issues.attachments(ref) });
+      }
       invalidateIssueDetail();
     },
     onError: (err) => {
@@ -8448,6 +8453,12 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       return uploadAttachment.mutateAsync({ file });
     },
     [uploadAttachment],
+  );
+  const handleCommentDiscardAttachment = useCallback(
+    (attachmentId: string) => {
+      deleteAttachment.mutate(attachmentId);
+    },
+    [deleteAttachment],
   );
   const handleInterruptQueuedRun = useCallback(
     async (runId: string | null, expected?: QueuedInterruptWitness) => {
@@ -10511,6 +10522,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
                   onPlainAdd={handlePlainChatAdd}
                   onImageUpload={handleCommentImageUpload}
                   onAttachImage={handleCommentAttachImage}
+                  onDiscardAttachment={handleCommentDiscardAttachment}
                   onInterruptQueued={handleInterruptQueuedRun}
                   onRemoveCommentFromCache={removeCommentFromCache}
                   onDeleteComment={(commentId) =>

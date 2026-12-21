@@ -676,6 +676,7 @@ interface IssueChatThreadProps {
   runFinalizationActions?: readonly IssueChatRunFinalizationAction[];
   imageUploadHandler?: (file: File) => Promise<string>;
   onAttachImage?: (file: File) => Promise<IssueAttachment | void>;
+  onDiscardAttachment?: (attachmentId: string) => void | Promise<void>;
   draftKey?: string;
   enableReassign?: boolean;
   reassignOptions?: InlineEntityOption[];

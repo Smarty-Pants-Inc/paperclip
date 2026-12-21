@@ -1026,6 +1026,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
     liveRuns,
     activeRun,
     onAttachImage,
+    onDiscardAttachment,
     imageUploadHandler,
     mentions,
     enableReassign,
@@ -7108,6 +7109,7 @@ export function TaskChatThread(props: TaskChatThreadProps) {
                           resendHeld={props.composerInactive}
                           onAttachImage={onAttachImage}
                           onImageUpload={imageUploadHandler}
+                          onDiscardAttachment={onDiscardAttachment}
                           mentions={mentions}
                           enableReassign={enableReassign}
                           conversationMode={conversationMode}
