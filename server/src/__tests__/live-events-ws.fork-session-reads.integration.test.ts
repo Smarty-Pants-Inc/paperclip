@@ -1,7 +1,7 @@
 // Fork: measure what signed-in board pages receive and what each delivery costs.
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { eq, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, expect, it, onTestFinished } from "vitest";
 import { agents, authUsers, companies, companyMemberships, databaseStatementCount,
@@ -157,12 +157,16 @@ it("sees revocation before a queued set opens, even for events already waiting",
     await expect.poll(async () => (await tx.execute(sql`select 1 from pg_locks
       where relation = 'heartbeat_runs'::regclass and not granted`)).length).toBeGreaterThan(0);
     for (let i = 0; i < 5; i++) progress();
-    await tx.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.principalId, member));
+    await tx.update(companyMemberships).set({ status: "suspended" })
+      .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+        eq(companyMemberships.principalId, member)));
     return current;
   });
   await drain(p);
   expect(p.events.splice(0).filter(e => e.id !== inFlight.id)).toEqual([]);
-  await db.update(companyMemberships).set({ status: "active" }).where(eq(companyMemberships.principalId, member));
+  await db.update(companyMemberships).set({ status: "active" })
+    .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, member)));
   const restored = progress();
   await drain(p);
   expect(p.events.map(e => e.id)).toEqual([restored.id]);
@@ -209,9 +213,13 @@ it("checks both tasks, company scope, personal visibility and revocation on exis
   await check(privateRun, task, true, false);
   await check(privateRun, undefined, true, false);
   await check(run, task, true, true);
-  await db.update(companyMemberships).set({ status: "suspended" }).where(eq(companyMemberships.principalId, member));
+  await db.update(companyMemberships).set({ status: "suspended" })
+    .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, member)));
   await check(run, task, true, false);
-  await db.update(companyMemberships).set({ status: "active" }).where(eq(companyMemberships.principalId, member));
+  await db.update(companyMemberships).set({ status: "active" })
+    .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalType, "user"),
+      eq(companyMemberships.principalId, member)));
   await check(run, task, true, true);
   await db.delete(instanceUserRoles).where(eq(instanceUserRoles.userId, admin));
   await check(run, task, false, true);
