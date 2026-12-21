@@ -371,9 +371,6 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
-      // Fork: the selected GitHub request must pass inbound authorization.
-      // Do not let ordinary release promote a split board receipt ahead of it.
-      if (run.errorCode === "github_review_superseded" && await pendingHeldReview(tx, companyId, issueId, run.agentId)) return null;
       while (true) {
         const row = await tx
           .select()
@@ -397,6 +394,9 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
           .limit(1)
           .then((rows) => rows[0] ?? null);
         if (!row) return null;
+        // Fork: a refused assignment can be newer than the stopped review.
+        // The reservation belongs to the task, not the run releasing its queue.
+        if (await pendingHeldReview(tx, companyId, issueId, task?.assigneeAgentId ?? row.agentId)) return null;
         const candidate = toDeferredWakeCandidate(row);
         // A refused run can reach the ordinary release drain again. Do not
         // promote its original request here without the same task authority.
