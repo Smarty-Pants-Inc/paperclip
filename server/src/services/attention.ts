@@ -1403,9 +1403,10 @@ function keepObligationsTogether(items: AttentionItem[]) {
  * parent chain to the nearest human-created ancestor. The human-created test is
  * the shared {@link humanCreatedIssueCondition} predicate (no copy), so this
  * never attributes agent- or routine-created work to a person. The company's
- * service accounts are not people. An agent's ask skips them, so the context
- * also carries the instigator found past their tasks and whether the
- * responsible member and the project decision owner are service accounts.
+ * service accounts are not people. Decision, interaction and approval cards skip
+ * them, so the context also carries the instigator found past their tasks and
+ * whether the responsible member and the project decision owner are service
+ * accounts.
  */
 export async function resolveIssueAudienceContextMap(
   db: Db,

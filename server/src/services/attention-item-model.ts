@@ -44,9 +44,10 @@ export type AttentionAudienceInput = {
   companyScoped?: boolean;
   escalatesToBudgetOwner?: boolean;
   /**
-   * Set only on an agent's ask (a decision, an interaction or an approval). Such
-   * a card goes past the company's service accounts to a person; every other
-   * card keeps the reader it has when no account is named.
+   * Set on decision, interaction and approval cards, whether an agent or a
+   * person raised them. Such a card goes past the company's service accounts to
+   * a person. A card of another kind treats a service account like any member,
+   * unless it is grouped under one of these and takes that card's reader.
    */
   skipsServiceAccounts?: boolean;
   /**

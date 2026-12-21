@@ -55,10 +55,11 @@ confirmation, whether an agent or a person created it) and approval cards. For
 those, routing never treats a service account as a task's creator, its
 responsible user or a decision owner, so the card goes on to the next step.
 Every other card (blocker, failed run, recovery, review, budget alert, agent
-error alert, join request) treats a service account like any member. One case
-differs, because one obligation has one placement: a card that is evidence for a
-pending approval, such as the review card of the task that waits on it, follows
-the approval's reader. A card addressed to a service account still goes to it.
+error alert, join request) treats a service account like any member. Cards that
+form one obligation have one reader, that of the lead card. So a card grouped
+under another goes where that one goes: a review returned as evidence for a
+pending approval follows the approval's reader. A card addressed to a service
+account still goes to it.
 For approvals, the responsible user must be able to read
 every linked task and task referenced in the payload.
 This affects placement, not permission to act.

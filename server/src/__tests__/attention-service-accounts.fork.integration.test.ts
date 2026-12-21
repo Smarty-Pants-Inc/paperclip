@@ -106,7 +106,7 @@ describe("cards and the company's service accounts", () => {
     expect(await f.audience(f.member, mine)).toMatchObject({ userId: f.member, reason: "instigator" });
   });
 
-  it("moves only an agent's ask past the service account; every other card keeps its reader", async () => {
+  it("moves decision and approval cards past the service account; a blocker and a failed run keep their reader", async () => {
     const f = await fixture();
     const [project] = await pg.db.insert(projects).values({ companyId: f.companyId, name: "Review", decisionOwnerUserId: f.setup }).returning();
     const filed = await f.task({
