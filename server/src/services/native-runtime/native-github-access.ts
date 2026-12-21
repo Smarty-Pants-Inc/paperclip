@@ -148,15 +148,19 @@ export async function createNativeGitHubAccess(input: {
     server.closeAllConnections();
     // A deferred check may still own the bridge; let it settle before cleanup.
     await verification?.catch(() => undefined);
-    const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
-    if (removeLaunchers) launcherOwners.delete(launcherDirectory);
-    const results = await Promise.allSettled([
+    // The file worker can still be writing its last marker under the launcher
+    // root. Drain it before cleanup, then check if a successor owns the path.
+    const transport = await Promise.allSettled([
       stopBridge(),
       new Promise<void>(resolve => server.close(() => resolve())),
+    ]);
+    const removeLaunchers = !options.preserveLaunchers && launcherOwners.get(launcherDirectory) === launcherOwner;
+    if (removeLaunchers) launcherOwners.delete(launcherDirectory);
+    const launchers = await Promise.allSettled([
       ...(launcherLocation !== location ? [cleanupGitHubOperationLaunchers(location)] : []),
       ...(removeLaunchers ? [cleanupGitHubOperationLaunchers(launcherLocation)] : []),
     ]);
-    if (results.some(result => result.status === "rejected")) {
+    if ([...transport, ...launchers].some(result => result.status === "rejected")) {
       await input.onLog?.("stderr", "[paperclip] GitHub session cleanup incomplete.\n").catch(() => undefined);
     }
   })();
