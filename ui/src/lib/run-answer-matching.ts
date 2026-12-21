@@ -31,6 +31,8 @@ export interface RunSavedComment {
   deleted?: boolean;
   /** The server's separate read says this carrier row was masked or quarantined. */
   masked?: boolean;
+  /** The server recorded a reuse decision assigning an existing comment to its final. */
+  reused?: boolean;
 }
 
 export interface RunAnswerMatches {
@@ -41,11 +43,17 @@ export interface RunAnswerMatches {
   /** Comment id → the final occurrence key it carries. */
   finalsByComment: Map<string, string[]>;
   /**
-   * A comment has no recorded identity and no text to compare (a deleted
-   * comment's body is blank). It may carry any final of the run, so no final
-   * can be shown to be unsaved.
+   * A comment has no recorded identity, no text to compare and no known
+   * steering slot (a deleted comment's body is blank). It may carry any final
+   * of the run, so no final can be shown to be unsaved.
    */
   unknownCarrier: boolean;
+  /**
+   * A deleted, masked or blank comment with no recorded identity may carry any
+   * final only in its own heard steering slot. Finals in other slots are
+   * independent and stay visible.
+   */
+  unknownCarrierSlots: ReadonlySet<number>;
 }
 
 /**
@@ -182,6 +190,16 @@ function allocateWholeLineSpans(
  * whitespace-insensitive ones, in order. Pass finals in transcript order and
  * comments in the order they were saved.
  */
+/** Whether an unpaired final in this steering slot may be carried by an unknown withdrawn comment. */
+export function unknownCarrierCoversSlot(
+  matches: Pick<RunAnswerMatches, "unknownCarrier" | "unknownCarrierSlots">,
+  steeringSlot?: number,
+): boolean {
+  if (matches.unknownCarrier) return true;
+  if (matches.unknownCarrierSlots.size === 0) return false;
+  return steeringSlot === undefined || matches.unknownCarrierSlots.has(steeringSlot);
+}
+
 export function matchRunAnswers(
   finals: readonly RunFinalOccurrence[],
   comments: readonly RunSavedComment[],
@@ -203,9 +221,15 @@ export function matchRunAnswers(
   for (const comment of comments) {
     const events = new Set(comment.sourceEventIds ?? []);
     const items = new Set(comment.itemIds ?? []);
-    const byEvent = finals.filter(candidate => open(candidate) && Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!));
+    // A recorded source pairs a comment with its final only inside the same heard steering slot
+    // when the decision reused an existing comment; an older cross-slot reuse decision must not
+    // steal a final from another answer. A created comment's exact receipt stays authoritative.
+    const recordedSlotMatches = (candidate: RunFinalOccurrence) => comment.reused !== true || sameSteeringSlot(comment, candidate);
+    const byEvent = finals.filter(candidate => open(candidate) && recordedSlotMatches(candidate) &&
+      Boolean(candidate.sourceEventId) && events.has(candidate.sourceEventId!));
     const recorded = byEvent.length > 0 ? byEvent
-      : finals.filter(candidate => open(candidate) && Boolean(candidate.itemId) && items.has(candidate.itemId!));
+      : finals.filter(candidate => open(candidate) && recordedSlotMatches(candidate) &&
+        Boolean(candidate.itemId) && items.has(candidate.itemId!));
     for (const final of recorded) {
       pair(final.key, comment.id);
       recordedCommentByFinal.set(final.key, comment.id);
@@ -275,8 +299,14 @@ export function matchRunAnswers(
     if (!owned?.length) continue;
     finalsByComment.set(comment.id, [...owned].sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0)));
   }
-  const unknownCarrier = comments.some(comment => !finalsByComment.has(comment.id) &&
-    (comment.deleted || comment.masked || (!exactText(comment.body) &&
-      !(comment.sourceEventIds?.length || comment.itemIds?.length))));
-  return { commentByFinal, recordedCommentByFinal, finalsByComment, unknownCarrier };
+  const unknownCarrierSlots = new Set<number>();
+  let unknownCarrier = false;
+  for (const comment of comments) {
+    if (finalsByComment.has(comment.id)) continue;
+    if (!(comment.deleted || comment.masked || (!exactText(comment.body) &&
+      !(comment.sourceEventIds?.length || comment.itemIds?.length)))) continue;
+    if (comment.steeringSlot === undefined) unknownCarrier = true;
+    else unknownCarrierSlots.add(comment.steeringSlot);
+  }
+  return { commentByFinal, recordedCommentByFinal, finalsByComment, unknownCarrier, unknownCarrierSlots };
 }

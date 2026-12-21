@@ -710,6 +710,15 @@ function chooseHeartbeatRunResponse(input: {
   const explicitProviderFinal = input.finalAgentMessage?.channel === "final";
   const compatibleTerminalAssistant =
     input.finalAgentMessage?.channel === "unknown";
+  // Fork: a reused reply stands for the chosen final only in its own heard steering slot (split reply).
+  const chosenFinalSlot = input.finalAgentMessage && input.steeringSlots?.length
+    ? steeringSlotForRunEvent(input.finalAgentMessage, input.steeringSlots)
+    : undefined;
+  // Fork: check the chosen final's slot before assigning it to an existing comment (split reply).
+  const commentCanHoldChosenFinal = (createdAt?: string | Date | null) =>
+    !input.steeringSlots?.length ||
+    (input.finalAgentMessage !== undefined &&
+      steeringSlotForCommentTime(createdAt, input.steeringSlots) === chosenFinalSlot);
   const resolveCompletedUpstreamResponse = (
     allowCompatibility = true,
     allowYieldedSemanticSummary = false,
@@ -877,7 +886,8 @@ function chooseHeartbeatRunResponse(input: {
             commentAction: "create", reasonCodes: ["server_finished_conversation_terminal_message"] }),
         } : null);
     if (final) {
-      const reuse = !!input.existingComment && (final.text === existingText ||
+      // Fork: reuse an existing comment only when it shares the chosen final's slot (split reply).
+      const reuse = !!input.existingComment && commentCanHoldChosenFinal(input.existingComment.createdAt) && (final.text === existingText ||
         savedCommentText(final.text ?? "", input) === savedCommentText(existingText ?? "", input));
       return { ...final, decision: { ...final.decision,
         commentAction: reuse ? "reuse" : "create",
@@ -899,12 +909,16 @@ function chooseHeartbeatRunResponse(input: {
   // Only this resolver proves that a saved comment holds the final. Keep the exact event
   // on reuse so a later input handback need not repeat that comparison on stored text.
   // The comparison uses the saved form of the final (links rewritten as storage rewrites them).
-  const existingHoldsFinal = comparableFinal && holdsWholeLines(existingText, savedFinalText!);
+  // Fork: an existing comment holds the final only when it shares the chosen final's slot (split reply).
+  const existingHoldsFinal = comparableFinal && commentCanHoldChosenFinal(input.existingComment?.createdAt) &&
+    holdsWholeLines(existingText, savedFinalText!);
   const finalOutsideExisting = comparableFinal && !existingHoldsFinal &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
+  // Fork: a comment in another heard steering slot cannot hold this chosen final (split reply).
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
-    .filter(comment => holdsWholeLines(readCommentText(comment.body) ?? "", savedFinalText!)), input.resultJson) : null;
+    .filter(comment => commentCanHoldChosenFinal(comment.createdAt) &&
+      holdsWholeLines(readCommentText(comment.body) ?? "", savedFinalText!)), input.resultJson) : null;
   const answerText = readCommentText(answerComment?.body);
   // Every final this reused comment holds, as whole lines (the rule above): readers pair the comment
   // to each of them by these source events, not by text (which deletion removes).
@@ -914,6 +928,8 @@ function chooseHeartbeatRunResponse(input: {
     if (!explicitProviderFinal || !finalAgentText || !finalSourceEventId || !savedFinalText ||
       !holdsWholeLines(text, savedFinalText)) return {};
     const commentSlot = steeringSlotForCommentTime(createdAt, input.steeringSlots);
+    // Fork: never record the chosen final on a comment in another heard steering slot (split reply).
+    if (input.steeringSlots?.length && (commentSlot === undefined || commentSlot !== chosenFinalSlot)) return {};
     const chosenSpans = wholeLineSpans(text, savedFinalText);
     if (chosenSpans.length === 0) return {};
     type HeldCandidate = { key: string; required: boolean; spans: readonly WholeLineSpan[] };

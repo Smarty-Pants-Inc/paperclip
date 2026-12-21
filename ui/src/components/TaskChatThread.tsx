@@ -7,7 +7,8 @@ import {
   semanticProgressCommentIds,
 } from "@/lib/run-answer-visibility";
 import { pendingRunWaitLabel, runWaitLabel } from "@/lib/run-wait-label";
-import { matchRunAnswers, type RunFinalOccurrence, type RunSavedComment } from "@/lib/run-answer-matching";
+// Fork: scope unknown withdrawn carriers to their known steering slot (split reply).
+import { matchRunAnswers, unknownCarrierCoversSlot, type RunFinalOccurrence, type RunSavedComment } from "@/lib/run-answer-matching";
 import { TaskChatAnswerPlacementProvider, taskChatAuthoredAt, type SavedAnswerPlacement } from "./task-chat/TaskChatAnswerPlacement";
 import { TaskChatAgentIdentity, TaskChatQueuedLabel } from "./task-chat/TaskChatBubble";
 import { preparationReceiptIds, runFileCardAttachments } from "./task-chat/image-resources";
@@ -715,7 +716,8 @@ function runSavedComments(
   const receipts = record(result.continuousReplies);
   const keyPrefix = `native-final:${runId}:`;
   const progress = semanticProgressCommentIds(resultJson);
-  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[]; steeringSlot?: number; deleted?: boolean; masked?: boolean };
+  // Fork: track whether a saved comment reused an existing comment (split reply).
+  type MutableSavedComment = { id: string; body: string; sourceEventIds: string[]; itemIds: string[]; steeringSlot?: number; deleted?: boolean; masked?: boolean; reused?: boolean };
   const byId = new Map<string, MutableSavedComment>();
   const order: string[] = [];
   const add = (values: string[], value: unknown) => {
@@ -780,6 +782,24 @@ function runSavedComments(
     // An older steered receipt keyed its item under the full native-final key.
     add(saved.itemIds, itemId.startsWith(keyPrefix) ? itemId.slice(keyPrefix.length) : itemId);
     addSourceEvents(saved, receipt);
+  }
+  // Fork: mark a comment whose presentation decision reused it, so the matcher checks its slot (split reply).
+  const presentationDecision = record(result.presentationDecision);
+  // Fork: read the projected presentation source's reuse flag (split reply).
+  const presentationSource = record(result.presentationSource);
+  // Fork: read the stored held final that also names a reused comment (split reply).
+  const presentationHeldFinal = record(result.presentationHeldFinal);
+  // Fork: inspect each saved comment's reuse evidence (split reply).
+  for (const saved of byId.values()) {
+    // Fork: a reuse decision or held final names the comment it reused (split reply).
+    const decisionReused = presentationDecision.commentId === saved.id &&
+      (presentationDecision.commentAction === "reuse" || presentationDecision.chosenSource === "existing_issue_comment");
+    // Fork: a projected source flagged reused names the reused comment (split reply).
+    const sourceReused = presentationSource.commentId === saved.id && presentationSource.reused === true;
+    // Fork: a held final names the reused comment (split reply).
+    const heldReused = presentationHeldFinal.commentId === saved.id;
+    // Fork: carry the reuse flag to the answer matcher (split reply).
+    if (decisionReused || sourceReused || heldReused) saved.reused = true;
   }
   return order.map((id) => byId.get(id)!).filter(Boolean);
 }
@@ -4657,7 +4677,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           // A recorded owner outside the loaded comment window still owns it too, so its prose is not redrawn.
           if (carrier && (!commentsById.has(carrier) || deletedAnswerCarrierIds.has(carrier))) return undefined;
           // A deleted comment of unknown ownership may carry any final: draw no final as unsaved prose.
-          if (final && !carrier && answerMatches.unknownCarrier) return undefined;
+          // Fork: an unknown withdrawn carrier only closes finals in its known steering slot (split reply).
+          if (final && !carrier && unknownCarrierCoversSlot(answerMatches, slotOf[segmentIndex])) return undefined;
           const reply = sourceReplies.filter(comment => !comment.deletedAt && comment.authorType === "agent" &&
             comment.presentation?.kind !== "system_notice" && replyRunId(comment) === source.id &&
             !progressCommentIds.has(comment.id) &&
@@ -4687,7 +4708,8 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           ? { ...sourcePresentationItem, ...savedAnswerEnd(sourceIsPaperclipRunner, sourcePresentationItem.id) } : undefined;
         // A deleted comment of unknown ownership may carry any final: never
         // redraw a whole-run final as unsaved prose either.
-        if (answerMatches.unknownCarrier) return undefined;
+        // Fork: scope the unknown-carrier closure to the segment's steering slot (split reply).
+        if (unknownCarrierCoversSlot(answerMatches, slotOf[segmentIndex])) return undefined;
         // A steering anchor may split acceptance from its terminal. Keep the
         // whole-run proof and render its answer exactly once.
         if (sourceAcceptedResponseWake) {
@@ -4836,7 +4858,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
           nativeStopMarkerId,
           savedStopMarkerId: slotReplies(segmentIndex)?.find(id => stopMarkerCommentIds.has(id)),
           // A comment of unknown ownership (deleted, with no recorded source) may carry any final: keep them all hidden.
-          unsavedNativeFinalIds: failClosedAllAnswers || answerMatches.unknownCarrier ||
+          // Fork: an unknown withdrawn carrier closes only its own steering slot, not the whole run (split reply).
+          unsavedNativeFinalIds: failClosedAllAnswers ||
+            unknownCarrierCoversSlot(answerMatches, slotOf[segmentIndex]) ||
             closedAnswerSlots.has(slotOf[segmentIndex]!) ? [] :
             segmentFinals[segmentIndex]!.flatMap(final => answerMatches.commentByFinal.has(final.key) ? [] : [final.key]),
           // A saved reply drawn here leaves the standalone thread (responseIds
@@ -5553,13 +5577,20 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   // carries stays as prose once the run ends.
   const tailAnswerClosure = useMemo(() => {
     if (!tailRunId || !paperclipRunnerTail) return { unsaved: undefined, hidden: undefined };
-    const finals = runFinalOccurrences(tailItems, tailEntries);
-    const { commentByFinal, unknownCarrier } = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
+    // Fork: the tail finals belong to the tail segment's steering slot (split reply).
+    const finals = runFinalOccurrences(tailItems, tailEntries, tailSlotOf[tailSegmentIndex]);
+    // Fork: read the tail's answer matches with the same slot-scoped carrier closure (split reply).
+    const matches = matchRunAnswers(finals, runSavedComments(tailRunId, answerCommentsByRun.get(tailRunId) ?? [],
       linkedRunMetaById.get(tailRunId)?.resultJson, nativeReplyKeysByCommentId,
       linkedRunMetaById.get(tailRunId)?.answerCarriers, steeringSlotsByRun.get(tailRunId)), companyPrefix);
+    // Fork: keep the tail's matched finals only, now scoped by slot (split reply).
+    const { commentByFinal } = matches;
     const closesAll = tailFailClosedAllFinal || tailClosedAnswerSlot;
+    // Fork: close only unknowns in their known slot in the tail too (split reply).
     return {
-      unsaved: closesAll || unknownCarrier ? [] : finals.flatMap(final => commentByFinal.has(final.key) ? [] : [final.key]),
+      // Fork: only a final in a known unknown-carrier slot is closed, never the whole run (split reply).
+      unsaved: closesAll ? [] : finals.flatMap(final =>
+        commentByFinal.has(final.key) || unknownCarrierCoversSlot(matches, final.steeringSlot) ? [] : [final.key]),
       hidden: finals.flatMap(final => {
         const carrier = commentByFinal.get(final.key);
         if (carrier && deletedAnswerCarrierIds.has(carrier)) return [final.key];

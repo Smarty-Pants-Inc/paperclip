@@ -30,6 +30,35 @@ function database() {
   return postgres(config.database.connectionString, { max: 1 });
 }
 
+// Added fork cases use their own prefix base so the 30 existing "Agent Chat"
+// prefixes stay within the 32-character chat-bootstrap prefix limit.
+async function setupDistinct(request: Parameters<typeof setup>[0]) {
+  const company = await json(await request.post("/api/companies", {
+    data: { name: `Split Reply ${Date.now()} ${randomUUID()}` },
+  }));
+  const agent = await json(await request.post(`/api/companies/${company.id}/agents`, {
+    data: {
+      name: "Split Alpha",
+      adapterType: "process",
+      adapterConfig: {
+        command: process.execPath,
+        args: [path.resolve("tests/e2e/fixtures/agent-chat.mjs")],
+        graceSec: 1,
+      },
+      runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
+    },
+  }));
+  const chatPath = `/api/companies/${company.id}/chats/${agent.id}`;
+  return {
+    company, agent, chatPath,
+    route: `/${company.issuePrefix}/chats/${agent.id}`,
+    restore: async () => {
+      const runs = await json(await request.get(`/api/companies/${company.id}/live-runs`));
+      for (const run of runs) await json(await request.post(`/api/heartbeat-runs/${run.id}/cancel`));
+    },
+  };
+}
+
 async function settleSeededRun(runId: string | undefined) {
   if (!runId) return;
   const sql = database();
@@ -102,6 +131,7 @@ async function seedSplitTurn(
     deletedLegacySteered?: boolean;
     savedReceipt?: boolean;
     savedClientRequestId?: boolean;
+    savedBeforeSteer?: boolean;
     note?: string;
     notes?: readonly string[];
     ordinaryTask?: boolean;
@@ -140,9 +170,11 @@ async function seedSplitTurn(
     const finishedAt = new Date(now - 10_000);
     const savedAt = input.separateUnkeyedPair
       ? new Date(now - 25_000)
-      : input.secondBeforeSteerRead
-        ? new Date(now - 35_000)
-        : new Date(now - 12_000);
+      : input.savedBeforeSteer
+        ? new Date(now - 37_500)
+        : input.secondBeforeSteerRead
+          ? new Date(now - 35_000)
+          : new Date(now - 12_000);
     const generation = chat.conversationSessionGeneration ?? 1;
 
     await sql`update agents set adapter_type = 'paperclip_runner' where id = ${f.agent.id}`;
@@ -368,6 +400,7 @@ async function finishRealReusedOrdinarySplitTurn(
     second: string;
     savedBody: string;
     steer: string;
+    savedBeforeSteer?: boolean;
   },
 ) {
   const chat = await json(await request.post(`/api/companies/${f.company.id}/issues`, { data: {
@@ -451,7 +484,7 @@ async function finishRealReusedOrdinarySplitTurn(
         values (${f.company.id}, ${runId}, ${f.agent.id}, ${event.seq}, ${event.type}, 'system', 'info',
           ${`${runId}:${event.seq}`}, 1, ${sql.json({ prpEvent })}, ${new Date(base + event.seq * 1000)})`;
     }
-    const savedAt = new Date(now - 34_500);
+    const savedAt = new Date(now - (input.savedBeforeSteer ? 37_500 : 34_500));
     await sql`insert into issue_comments
       (id, company_id, issue_id, author_agent_id, author_type, created_by_run_id, body,
        conversation_session_generation, created_at, updated_at)
@@ -1320,6 +1353,124 @@ test("a real reused steered reply records only a distinct line in its own slot, 
       "the earlier answer still shows after the later answer is deleted").toHaveCount(1, { timeout: 10_000 });
     await expect(scroller.getByText(second, { exact: false }),
       "the deleted later answer stays hidden").toHaveCount(0, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("after a heard steer, a later answer is saved as its own reply and the earlier answer shows once", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "Build\nPassed";
+  const second = "Passed";
+  const steer = "What is the status?";
+  try {
+    const seeded = await finishRealReusedOrdinarySplitTurn(request, f, {
+      first, second, savedBody: first, steer, savedBeforeSteer: true,
+    });
+    let laterCommentId = "";
+    const sql = database();
+    try {
+      const [row] = await sql`select result_json from heartbeat_runs where id = ${seeded.runId}`;
+      const decision = (row?.result_json as { presentationDecision?: { commentId?: string; commentAction?: string } } | undefined)
+        ?.presentationDecision;
+      expect.soft(decision?.commentId, "the writer does not attach the later answer to the earlier slot's comment")
+        .not.toBe(seeded.savedCommentId);
+      expect.soft(decision?.commentAction, "the later answer is saved as its own reply").toBe("create");
+      laterCommentId = decision?.commentId ?? "";
+      const saved = await sql`select id, body from issue_comments
+        where created_by_run_id = ${seeded.runId} and deleted_at is null order by created_at`;
+      expect.soft(saved.some((comment: { id: string; body: string }) =>
+        comment.id === seeded.savedCommentId && comment.body === first),
+        "the earlier unkeyed answer keeps its comment").toBe(true);
+      expect.soft(saved.some((comment: { id: string; body: string }) =>
+        comment.id === laterCommentId && comment.body === second),
+        "the later answer has its own comment in its own slot").toBe(true);
+    } finally {
+      await sql.end();
+    }
+    await page.goto(seeded.route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the build result.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the build result.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "later-answer-after-heard-steer");
+    const bubbles = scroller.getByTestId("task-chat-agent-bubble");
+    await expect(bubbles.filter({ hasText: first }),
+      "the earlier answer shows once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: true }),
+      "the earlier answer is not drawn twice").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: true }),
+      "the later answer shows once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.locator(`[id="comment-${seeded.savedCommentId}"]`),
+      "the earlier answer keeps one permalink").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.locator(`[id="comment-${laterCommentId}"]`),
+      "the later answer has one permalink").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("an existing cross-slot reused decision shows the earlier answer once and the later answer once", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "Build\nPassed";
+  const second = "Passed";
+  const steer = "What is the status?";
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: first, savedBeforeSteer: true,
+      heldReuse: true, reuseDecisionSource: true, steer: { body: steer },
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "existing-cross-slot-reused-decision");
+    const bubbles = scroller.getByTestId("task-chat-agent-bubble");
+    await expect(bubbles.filter({ hasText: first }),
+      "the earlier answer shows once").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(first, { exact: true }),
+      "the earlier answer is not drawn twice from the saved comment").toHaveCount(1, { timeout: 10_000 });
+    await expect(scroller.getByText(second, { exact: true }),
+      "the later final is drawn once in its own slot").toHaveCount(1, { timeout: 10_000 });
+  } finally {
+    await f.restore();
+  }
+});
+
+test("deleting a legacy unkeyed reused answer after a heard steer keeps the independent earlier answer", async ({ page, request }) => {
+  const f = await setupDistinct(request);
+  const first = "The garden beds need full sun in the morning.";
+  const second = "The seeds arrive on Monday morning.";
+  const steer = "Please answer the seed part too.";
+  try {
+    const route = await seedSplitTurn(request, f, {
+      first, second, savedBody: second, deletedUnkeyedReuse: true,
+      steer: { body: steer }, ordinaryTask: true,
+    });
+    await page.goto(route);
+    const scroller = page.locator(SCROLLER);
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated").toBeVisible({ timeout: 30_000 });
+    await page.reload();
+    await expect(scroller).toBeVisible({ timeout: 45_000 });
+    await expect(scroller.getByText("Checking the two parts of the reply.", { exact: false }),
+      "the run's transcript has hydrated after reload").toBeVisible({ timeout: 30_000 });
+    await screenshot(page, "deleted-legacy-reused-after-heard-steer");
+    const firstPart = scroller.getByText(first, { exact: false });
+    await expect(firstPart, "the independent earlier answer stays visible").toBeVisible({ timeout: 10_000 });
+    await expect(firstPart.locator('xpath=ancestor::*[@data-work-disclosure]')).toHaveCount(0);
+    await expect(scroller.getByText(second, { exact: false }),
+      "the deleted legacy reused answer stays hidden").toHaveCount(0, { timeout: 10_000 });
   } finally {
     await f.restore();
   }
