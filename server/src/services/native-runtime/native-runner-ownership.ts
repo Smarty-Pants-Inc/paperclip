@@ -135,16 +135,36 @@ export function isNativeRunnerOwnershipHeld(run: {
   status?: string | null;
   errorCode?: string | null;
   nativePhase?: string | null;
-}): boolean {
+}, options?: { custodyCovered?: boolean }): boolean {
   return (
     run.runtimeMode === "native" &&
     run.status === "running" &&
     ((run.errorCode === NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE &&
       run.nativePhase === "terminal_failure") ||
       (run.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE &&
-        run.nativePhase === "quarantined") ||
+        run.nativePhase === "quarantined" && !options?.custodyCovered) ||
       run.errorCode === NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT)
   );
+}
+
+/** A quarantined monitor-loss run is held only while a Pi custody debt for its box
+ * remains open or pinned. Once History covers that debt, the run may settle. */
+export function nativeRunnerExitCoveredByCustodySql() {
+  return sql<boolean>`exists (select 1 from pi_custody_debts custody
+    where custody.company_id = ${heartbeatRuns.companyId}
+      and custody.status = 'covered'
+      and custody.evidence->'runIds' @> jsonb_build_array(${heartbeatRuns.id}::text)
+      and not exists (select 1 from pi_custody_debts pending
+        where pending.company_id = custody.company_id
+          and pending.provider = custody.provider
+          and pending.provider_lease_id = custody.provider_lease_id
+          and (pending.status = 'open' or pending.evidence ? 'reservation')))`;
+}
+
+export async function nativeRunnerExitCoveredByCustody(db: Db, run: { id: string; companyId: string }): Promise<boolean> {
+  const [row] = await db.select({ covered: nativeRunnerExitCoveredByCustodySql() }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, run.id), eq(heartbeatRuns.companyId, run.companyId))).limit(1);
+  return row?.covered === true;
 }
 
 /** Null-safe database counterpart, evaluated atomically by claims and writes. */
@@ -156,7 +176,8 @@ export function nativeRunnerOwnershipNotHeldCondition() {
       (${heartbeatRuns.errorCode} = ${NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE}
         and ${heartbeatRuns.nativePhase} = 'terminal_failure')
       or (${heartbeatRuns.errorCode} = ${NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE}
-        and ${heartbeatRuns.nativePhase} = 'quarantined')
+        and ${heartbeatRuns.nativePhase} = 'quarantined'
+        and not ${nativeRunnerExitCoveredByCustodySql()})
       or ${heartbeatRuns.errorCode} = ${NATIVE_ADOPTED_RUNNER_AUTHENTICATION_TIMEOUT}
     ), false
   )`;

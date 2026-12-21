@@ -1,12 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, lte, sql } from "drizzle-orm";
-import { environmentLeases, heartbeatRuns, piCustodyDebts, type Db } from "@paperclipai/db";
+import { and, asc, eq, lte, or, sql } from "drizzle-orm";
+import { environmentLeases, heartbeatRuns, issues, nativeRunFinalizations, piCustodyDebts, type Db } from "@paperclipai/db";
 import { logger } from "../middleware/logger.js";
 import { notifyEnvironmentCleanup } from "./environment-cleanup-notifications.js";
 import { appendHeartbeatRunEvent } from "./heartbeat-run-events.js";
 import { notifyQueuedRunDispatch } from "./run-dispatch-notifications.js";
 import { isBoatBox, lockPiBox, piBoxFacts, settlePiResumeFailure, type CustodyDebt } from "./pi-custody-debts.js";
+import { NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE } from "./native-runtime/native-runner-ownership.js";
 import { prepareHistoricalSandboxStopVerification, prepareUnconfirmedSourceSandboxStop } from "./sandbox-stop-and-retain.js";
 
 type Fields = Record<string, unknown>;
@@ -152,6 +153,7 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
     refused.patch.conflict = { sessionId: error.sessionId, offset: error.offset, hashes: error.hashes };
     return refused;
   });
+  let settledCovered: CustodyDebt | null = null;
   await db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const [lease] = await tx.select().from(environmentLeases).where(and(eq(environmentLeases.id, claimed.leaseId),
@@ -217,6 +219,7 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
       dueAt: next.covered ? null : new Date(now.getTime() + wait),
       evidence: { ...evidence, ...next.patch, failures, needsPerson, ...(needsPerson ? { paged: true, escalated } : {}) } })
       .where(eq(piCustodyDebts.epoch, claimed.epoch));
+    if (next.covered) settledCovered = current;
     if (next.covered && lease) {
       const unreferenced = ((next.patch.sessions ?? []) as Fields[]).filter(s => s.unreferenced).length;
       if (lease.heartbeatRunId && (evidence.unquiesced_at_stop || unreferenced || evidence.stopFailure)) {
@@ -235,6 +238,73 @@ async function processDebt(db: Db, row: CustodyDebt, inspect?: Inspect) {
       for (const wake of queued) await notifyQueuedRunDispatch(tx, { companyId: lease.companyId, runId: wake.runId });
     }
   });
+  if (settledCovered) await settleCoveredQuarantinedRuns(db, settledCovered);
+}
+
+async function settleCoveredQuarantinedRuns(db: Db, debt: CustodyDebt) {
+  const runIds = Array.isArray(debt.evidence.runIds) ? debt.evidence.runIds.filter(uuid) : [];
+  for (const runId of runIds) {
+    await db.transaction(async transaction => {
+      const tx = transaction as unknown as Db;
+      const [candidate] = await tx.select({ nativeIssueId: heartbeatRuns.nativeIssueId }).from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, debt.companyId))).limit(1);
+      if (!candidate) return;
+      const [coordinator] = await tx.select().from(nativeRunFinalizations)
+        .where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, debt.companyId)))
+        .for("update").limit(1);
+      const issueId = coordinator?.issueId ?? candidate.nativeIssueId;
+      const [issue] = issueId ? await tx.select({ id: issues.id, status: issues.status }).from(issues)
+        .where(and(eq(issues.id, issueId), eq(issues.companyId, debt.companyId))).for("update").limit(1) : [];
+      const [run] = await tx.select().from(heartbeatRuns)
+        .where(and(eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, debt.companyId))).for("update").limit(1);
+      if (!run || run.runtimeMode !== "native" || run.status !== "running"
+        || run.errorCode !== NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE || run.nativePhase !== "quarantined") return;
+      const [open] = await tx.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts).where(and(
+        eq(piCustodyDebts.companyId, debt.companyId), eq(piCustodyDebts.provider, debt.provider),
+        eq(piCustodyDebts.providerLeaseId, debt.providerLeaseId),
+        sql`(${piCustodyDebts.status} = 'open' or ${piCustodyDebts.evidence} ? 'reservation')`)).limit(1);
+      if (open) return;
+      const [covered] = await tx.select({ epoch: piCustodyDebts.epoch }).from(piCustodyDebts).where(and(
+        eq(piCustodyDebts.epoch, debt.epoch), eq(piCustodyDebts.status, "covered"))).limit(1);
+      if (!covered) return;
+      const now = new Date();
+      const [updatedRun] = await tx.update(heartbeatRuns).set({
+        status: "failed",
+        finishedAt: now,
+        executionStatusDeliveryId: randomUUID(),
+        nativePhase: "terminal_failure",
+        nativePhaseUpdatedAt: now,
+        updatedAt: now,
+      }).where(and(
+        eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, debt.companyId),
+        eq(heartbeatRuns.status, "running"), eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.errorCode, NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE),
+        eq(heartbeatRuns.nativePhase, "quarantined"))).returning();
+      if (!updatedRun) return;
+      if (coordinator) {
+        await tx.update(nativeRunFinalizations).set({
+          phase: "terminal_failure",
+          recoveryState: "blocked",
+          nextAttemptAt: null,
+          failureDetail: sql`coalesce(${nativeRunFinalizations.failureDetail}, '{}'::jsonb) || ${JSON.stringify({
+            custodyCovered: true, custodyDebtEpoch: debt.epoch })}::jsonb`,
+          updatedAt: now,
+        }).where(and(eq(nativeRunFinalizations.runId, runId), eq(nativeRunFinalizations.companyId, debt.companyId)));
+      }
+      if (issue) {
+        await tx.update(issues).set({
+          ...(["in_progress", "in_review"].includes(issue.status) ? { status: "blocked" } : {}),
+          executionRunId: sql`case when ${issues.executionRunId} = ${runId} then null else ${issues.executionRunId} end`,
+          checkoutRunId: sql`case when ${issues.checkoutRunId} = ${runId} then null else ${issues.checkoutRunId} end`,
+          updatedAt: now,
+        }).where(and(eq(issues.id, issue.id), eq(issues.companyId, debt.companyId),
+          or(eq(issues.executionRunId, runId), eq(issues.checkoutRunId, runId))));
+      }
+      await appendHeartbeatRunEvent(tx, { companyId: debt.companyId, agentId: run.agentId, runId,
+        eventType: "lifecycle", stream: "system", level: "info",
+        message: "Pi custody history coverage is complete. The quarantined run is settled and its task is unlocked." });
+    });
+  }
 }
 
 export async function sweepPiCustody(db: Db, inspect?: Inspect) {

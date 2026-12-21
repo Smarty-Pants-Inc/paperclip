@@ -71,6 +71,7 @@ import { applyConnectorSkills, resolveConnectorAssignments, annotateConnectorSki
 import { getExecutionBlocker } from "../services/execution-blocker.js";
 import { canRetryStoppedRun } from "../services/cancelled-native-startup.js";
 import { rejectedModelRetryRefusal } from "../services/native-runtime/model-rejected-retry.js";
+import { NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE, nativeRunnerExitCoveredByCustody } from "../services/native-runtime/native-runner-ownership.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext, type NativeReviewAssignmentContext } from "../services/native-runtime/native-review-participant.js";
 import { paperclipRunnerTransitionConfig, normalizeLegacyRunnerProvider, isPaperclipRunnerProvider, PAPERCLIP_RUNNER_ACPX_PROFILES, PAPERCLIP_RUNNER_DEFAULT_ACPX_GROK_MODEL } from "@paperclipai/adapter-utils";
 import { applyMcpReasoningEffort } from "../services/public-mcp/agent-config.js";
@@ -8260,7 +8261,11 @@ function inlineAgentFileMimeType(filename: string): string | null {
         res.json(await runRedactions.redactForRun(settled.companyId, runId, withoutRunLogBookkeeping(settled), getActorInfo(req).actorId)); return;
       }
     }
-    if ((existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc") || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc")) {
+    const quarantineMonitorLoss = existing.status === "running" && existing.runtimeMode === "native"
+      && existing.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE && existing.nativePhase === "quarantined";
+    const piTurnStop = (existing.status === "running" && existing.runtimeMode === "native" && provider?.kind === "pi_rpc")
+      || (preparing && agent?.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc");
+    if (piTurnStop && !(quarantineMonitorLoss && await nativeRunnerExitCoveredByCustody(db, existing))) {
       // Record before interrupt/dispatch can race Stop: only on a live run, this press adds its own named claim to the
       // mark (one guarded write). While any
       // claim is pending, recovery defers (seam 0260).

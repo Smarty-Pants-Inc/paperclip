@@ -481,6 +481,7 @@ import {
 import {
   NativeRunnerOwnershipUnverifiedError,
   isNativeRunnerOwnershipHeld,
+  nativeRunnerExitCoveredByCustody,
   nativeManualAdmissionHoldMatches,
   nativeManualAdmissionOwnerColumns,
   NATIVE_OWNERSHIP_UNVERIFIED_ERROR_CODE,
@@ -12785,7 +12786,10 @@ async function performNativeCancellation(
       .limit(1)
       .then((rows) => rows[0] ?? null);
     if (run?.runtimeMode === "native") {
-      if (isNativeRunnerOwnershipHeld(run))
+      const custodyCovered = run.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE
+        && run.nativePhase === "quarantined"
+        && await nativeRunnerExitCoveredByCustody(options.db, { id: runId, companyId: run.companyId });
+      if (isNativeRunnerOwnershipHeld(run, { custodyCovered }))
         throw new NativeRunnerOwnershipUnverifiedError();
       const issueId = run.nativeIssueId;
       if (!issueId) throw new Error("native_cancellation_binding_missing");
@@ -12872,7 +12876,10 @@ async function performNativeCancellation(
       ) {
         throw new Error("native_cancellation_binding_changed");
       }
-      if (isNativeRunnerOwnershipHeld(lockedRun))
+      const lockedCustodyCovered = lockedRun.errorCode === NATIVE_RUNNER_EXIT_UNVERIFIED_ERROR_CODE
+        && lockedRun.nativePhase === "quarantined"
+        && await nativeRunnerExitCoveredByCustody(tx as unknown as Db, { id: runId, companyId: lockedRun.companyId });
+      if (isNativeRunnerOwnershipHeld(lockedRun, { custodyCovered: lockedCustodyCovered }))
         throw new NativeRunnerOwnershipUnverifiedError();
       const retryCancellation = lockedRun.status === "failed"
         || record(record(lockedRun.resultJson).startupCancellation).retryCancellation === true;
