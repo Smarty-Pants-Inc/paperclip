@@ -1451,6 +1451,11 @@ describe("what is kept while connection content deletion is off, and its limit, 
         backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
       });
       const archive = gunzipSync(await readFile(backupFile));
+      // The archive says it is UTF-8 before any of its data, so a restore whose connection asks for another client
+      // encoding still reads it as UTF-8.
+      const encoding = archive.indexOf(Buffer.from("SET client_encoding = 'UTF8';\n"));
+      expect(encoding, "the archive's client encoding statement").toBeGreaterThanOrEqual(0);
+      expect(encoding, "set before the first COPY section").toBeLessThan(archive.indexOf(Buffer.from("\nCOPY ")));
       const header = Buffer.from('COPY "public"."kept_storage_copy_text" ("id", "label", "payload", "numbers", "document", "at", "ratio", "amount") FROM stdin;\n');
       const start = archive.indexOf(header);
       expect(start, "the fixture table's COPY section").toBeGreaterThanOrEqual(0);
@@ -1545,6 +1550,93 @@ describe("what is kept while connection content deletion is off, and its limit, 
       for (const socket of sockets) socket.destroy();
       await new Promise<void>((resolve) => relay.close(() => resolve()));
       await db.execute(sql`delete from verification where identifier = 'kept-storage-cursor-drop'`);
+      await rm(backupDir, { recursive: true, force: true });
+    }
+  }, 180_000);
+
+  it("reports the database's own error when a table's cursor fails on a live session", async () => {
+    // verification holds 301 rows of 200 KiB, three cursor batches and one row. The backup reaches the database through
+    // a relay. Once the first batch has passed, the relay stops reading the database's next batch, so the backend waits
+    // to send it; the test then cancels that backend's statement (pg_cancel_backend) and lets the relay read on. The
+    // backend acts on the cancel at its next row: the session stays open and the cursor fails with the cancellation. The backup must fail with that error, not one raised while closing the
+    // cursor, leave no file and call no check before pruning.
+    const backupDir = await mkdtemp(join(tmpdir(), "kept-storage-cursor-cancel-"));
+    const value = "v".repeat(200 * 1024);
+    for (let i = 0; i < 301; i++) {
+      await db.execute(sql`insert into verification (id, identifier, value, expires_at, created_at, updated_at)
+        values (${randomUUID()}, 'kept-storage-cursor-cancel', ${value}, now() + interval '1 hour', now(), now())`);
+    }
+    const target = new URL(database.connectionString);
+    const cursorQuery = /SELECT "[^\0]*FROM (ONLY )?"public"\."verification"/;
+    const portalSuspended = Buffer.from([0x73, 0, 0, 0, 4]);
+    const sockets = new Set<Socket>();
+    let stalled: (() => void) | null = null;
+    const relay = createNetServer((client) => {
+      sockets.add(client);
+      const upstream = createConnection({ host: target.hostname, port: Number(target.port) });
+      sockets.add(upstream);
+      let sent = Buffer.alloc(0);
+      let watching = false;
+      let firstBatchPassed = false;
+      client.on("data", (chunk: Buffer) => {
+        if (!watching) {
+          sent = Buffer.concat([sent, chunk]).subarray(-4096);
+          if (cursorQuery.test(sent.toString("latin1"))) watching = true;
+        }
+        upstream.write(chunk);
+      });
+      let received = Buffer.alloc(0);
+      upstream.on("data", (chunk: Buffer) => {
+        if (watching && !firstBatchPassed) {
+          received = Buffer.concat([received, chunk]).subarray(-16);
+          if (received.includes(portalSuspended)) firstBatchPassed = true;
+        } else if (watching && firstBatchPassed && !stalled) {
+          // The next batch: hold it and stop reading until the test has cancelled the statement.
+          upstream.pause();
+          stalled = () => { client.write(chunk); upstream.resume(); };
+          return;
+        }
+        client.write(chunk);
+      });
+      const close = () => { client.destroy(); upstream.destroy(); };
+      client.on("error", close).on("close", close);
+      upstream.on("error", close).on("close", close);
+    });
+    await new Promise<void>((resolve) => relay.listen(0, "127.0.0.1", resolve));
+    const relayed = new URL(database.connectionString);
+    relayed.hostname = "127.0.0.1";
+    relayed.port = String((relay.address() as AddressInfo).port);
+    let verified = 0;
+    try {
+      let settled = false;
+      let failure: unknown = null;
+      const backup = runDatabaseBackup({
+        connectionString: relayed.toString(), backupDir, retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto", excludeTables: ["mcp_oauth_client_changes"],
+        verifyBeforePrune: async () => { verified += 1; },
+      }).then(() => { settled = true; }, (error: unknown) => { settled = true; failure = error; });
+      const deadline = Date.now() + DEADLINE_MS;
+      while (!stalled) {
+        if (settled) throw new Error(`The backup settled before its cursor's second batch: ${String(failure)}`);
+        if (Date.now() > deadline) throw new Error("The relay did not hold the cursor's second batch by the deadline");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      const [cancelled] = await db.execute(sql`select pg_cancel_backend(pid) as cancelled from pg_stat_activity
+        where state = 'active' and query ~ ${'^SELECT ".*FROM (ONLY )?"public"\\."verification"'}`) as unknown as Array<{ cancelled: unknown }>;
+      expect(cancelled?.cancelled, "the backup's cursor statement was cancelled").toBe(true);
+      (stalled as () => void)();
+      while (!settled) {
+        if (Date.now() > deadline) throw new Error("The backup did not settle after its cursor was cancelled");
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      await backup;
+      expect(String(failure), "the backup reports the cancellation").toMatch(/canceling statement due to user request/);
+      expect(verified, "no archive reached the check before pruning").toBe(0);
+      expect(await readdir(backupDir), "no archive or partial file is left").toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => relay.close(() => resolve()));
+      await db.execute(sql`delete from verification where identifier = 'kept-storage-cursor-cancel'`);
       await rm(backupDir, { recursive: true, force: true });
     }
   }, 180_000);

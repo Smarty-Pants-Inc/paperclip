@@ -73,6 +73,7 @@ type ExtensionDefinition = {
 
 const DEFAULT_BACKUP_WRITE_BUFFER_BYTES = 1024 * 1024;
 const BACKUP_DATA_CURSOR_ROWS = 100;
+const COPY_WRITE_PIECE_BYTES = 1024 * 1024;
 
 const COPY_TEXT_ESCAPES = new Map<number, string>([
   [0x08, "\\b"], [0x09, "\\t"], [0x0a, "\\n"], [0x0b, "\\v"], [0x0c, "\\f"], [0x0d, "\\r"], [0x5c, "\\\\"],
@@ -660,6 +661,9 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
       emit("-- Paperclip database backup");
       emit(`-- Created: ${new Date().toISOString()}`);
       emit("");
+      // The archive is UTF-8 (see the session's client encoding above), so a restore reads it as UTF-8 whatever
+      // client encoding its own connection asks for, as pg_dump's archives say for theirs.
+      emitStatement("SET client_encoding = 'UTF8';");
       emitStatement("BEGIN;");
       emitStatement("SET LOCAL session_replication_role = replica;");
       emitStatement("SET LOCAL client_min_messages = warning;");
@@ -1052,10 +1056,31 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
               const next = await copyRows.next();
               if (next.done) break;
               copyRowsRead += next.value.length;
-              await writer.writeRaw(Buffer.concat(next.value.map(copyTextRow)));
+              // Written in pieces of about 1 MiB, or one row at a time when a row is larger: a single write is limited.
+              let piece: Buffer[] = [];
+              let pieceBytes = 0;
+              for (const row of next.value) {
+                const line = copyTextRow(row);
+                if (pieceBytes > 0 && pieceBytes + line.length > COPY_WRITE_PIECE_BYTES) {
+                  await writer.writeRaw(Buffer.concat(piece));
+                  piece = [];
+                  pieceBytes = 0;
+                }
+                piece.push(line);
+                pieceBytes += line.length;
+              }
+              if (pieceBytes > 0) await writer.writeRaw(Buffer.concat(piece));
             }
           } catch (error) {
-            if (!backupSessionLost) await copyRows.return?.().catch(() => undefined);
+            // The driver's return() may answer at once rather than with a promise, and may throw; the first error is
+            // the one the backup reports.
+            if (!backupSessionLost) {
+              try {
+                await copyRows.return?.();
+              } catch {
+                // Keep the original error.
+              }
+            }
             throw error;
           }
           if (backupSessionLost || copyRowsRead !== copyRowCount) {
