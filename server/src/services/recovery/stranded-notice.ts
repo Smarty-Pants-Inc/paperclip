@@ -670,7 +670,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     presentation: systemNoticePresentation({ tone: seed?.tone ?? "danger", title }),
     metadata: {
       version: 1,
-      recoveryResponsibility: refusedField || (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
+      recoveryResponsibility: refusedField?.startsWith("paperclipWake.comments[") || (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
         input.recoveryCause === "configuration_incomplete" ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",

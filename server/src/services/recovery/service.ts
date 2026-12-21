@@ -174,7 +174,7 @@ import { issueRunColumns, originalWorkspaceWaiter, readWorkspaceWait, staleWorks
   verifiedLegacyWorkspaceWait, verifiedNativeReviewWait } from "./workspace-wait.js";
 import { hasPendingLinkedApproval } from "../issue-approvals.js";
 import { pendingParkedInputCondition } from "../native-runtime/native-predispatch-input.js";
-import { refusedCommentKey, refusedWakeCommentId } from "../provider-input-redaction.js";
+import { refusedWakeReceiptKey } from "../provider-input-redaction.js";
 import { isBoardOwnedBudgetBlock } from "../budget-block-ownership.js";
 import { unadmittedChatWakeupCondition } from "../durable-chat-wakeup.js";
 import { issueRecoveryActionService, SOURCE_TERMINAL_RESOLUTION } from "../issue-recovery-actions.js";
@@ -5037,10 +5037,10 @@ export function recoveryService(
     if (shouldPostEscalationComment) {
       const escalationCommentMarker = `Recovery action: \`${recoveryAction.id}\``;
 
-      // Run completion may have already told the author. Use that receipt, not the
-      // action id (a rebuilt action gets a new id), under the same task lock.
-      const commentId = refusedWakeCommentId(input.latestRun);
-      const receiptKey = commentId ? refusedCommentKey(commentId) : null;
+      // Run completion or an earlier action may already have posted the notice. Use
+      // that receipt, not the action id (a rebuilt action gets a new id), under the
+      // same task lock. A task-field refusal has no comment, so its failed run ids it.
+      const receiptKey = refusedWakeReceiptKey(input.latestRun);
       const hasEscalationComment = receiptKey ? (await tx.select({ id: issueComments.id }).from(issueComments).where(and(
         eq(issueComments.companyId, input.issue.companyId), eq(issueComments.issueId, input.issue.id),
         eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, receiptKey),

@@ -214,7 +214,17 @@ export function refusedWakeCommentId(run: Parameters<typeof refusedWakeField>[0]
 }
 
 export const refusedCommentKey = (commentId: string) => `unmaskable-comment:${commentId}`;
+export const refusedTaskFieldKey = (runId: string) => `unmaskable-task-field:${runId}`;
 export const REFUSED_COMMENT_ACTION = "If the message is queued, discard it first. Change the reference before sending a replacement.";
+
+/** The stable receipt for one failed run's refusal: its comment when the refused field is a message, else its run id. */
+export function refusedWakeReceiptKey(
+  run: (Parameters<typeof refusedWakeField>[0] & { id?: string | null }) | null | undefined,
+): string | null {
+  const commentId = refusedWakeCommentId(run);
+  if (commentId) return refusedCommentKey(commentId);
+  return refusedWakeField(run) && typeof run?.id === "string" && MINTED_ID.test(run.id) ? refusedTaskFieldKey(run.id) : null;
+}
 
 function refusedField(values: string[], path: string | null, commentId?: string) {
   if (path && TASK_FIELD.test(path) && !dataHoldsRegisteredValue(path, values)) return new RefusedWakeInput(null, path);
