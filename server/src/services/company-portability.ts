@@ -4472,7 +4472,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           const [comments, relationSummaries, issueDocumentRows, workProductRows, attachmentRows] = await Promise.all([
             issuesSvc.listComments(issue.id, { order: "asc" }, trustReader),
             issuesSvc.getRelationSummaries(issue.id),
-            documentsSvc.listIssueDocuments(issue.id, { includeSystem: true }),
+            documentsSvc.listIssueDocuments(issue.id, trustReader, { includeSystem: true }),
             workProductsSvc.listForIssue(issue.id, undefined, trustReader),
             issuesSvc.listAttachments(issue.id),
           ]);

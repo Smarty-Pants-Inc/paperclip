@@ -1356,9 +1356,11 @@ export class PaperclipRunnerToolAuthority {
           nextCursor: hasMore ? page[page.length - 1]!.id : null,
         };
       }
-      case "list_documents":
+      case "list_documents": {
+        const reader = await this.#sourceTrustReader(context.issue);
         return boundedDocumentRead(call.tool, { documents: await this.#visibleMuseDocuments(context.issue,
-          await documentService(this.db).listIssueDocuments(this.binding.issueId)) });
+          await documentService(this.db).listIssueDocuments(this.binding.issueId, reader)) });
+      }
       case "read_document": {
         const reader = await this.#sourceTrustReader(context.issue);
         const document = await documentService(this.db).getIssueDocumentByKey(this.binding.issueId, requiredString(input.key), reader);

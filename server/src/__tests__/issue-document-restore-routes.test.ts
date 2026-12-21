@@ -227,7 +227,11 @@ describe("issue document revision routes", () => {
       status: "in_progress",
     });
     mockDocumentsService.listIssueDocuments.mockImplementation(
-      async (_issueId, options: { includeSystem?: boolean } | undefined) =>
+      async (
+        _issueId: string,
+        _reader: unknown,
+        options: { includeSystem?: boolean } | undefined,
+      ) =>
         options?.includeSystem ? [planDocument, systemDocument] : [planDocument],
     );
     mockDocumentsService.listIssueDocumentRevisions.mockResolvedValue([

@@ -283,7 +283,7 @@ describe("durable same-task case handoffs", () => {
     const [task] = await db.insert(issues).values({ companyId: f.companyId, title: "Existing task", status: "todo", assigneeAgentId: f.triage }).returning();
     const bound = await f.service.handoff(f.companyId, board, { ...input, bindIssueId: task!.id, expectedIssueStatusVersion: task!.statusVersion });
     expect(bound.taskId).toBe(task!.id);
-    expect(await documentService(db).listIssueDocuments(task!.id)).toEqual([]);
+    expect(await documentService(db).listIssueDocuments(task!.id, SYSTEM_READER)).toEqual([]);
   });
 
   it("seeds the workflow on a newly created case's bound task and replays exactly one revision", async () => {

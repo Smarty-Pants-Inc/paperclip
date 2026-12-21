@@ -1743,7 +1743,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     await f.service.reconcile(1000);
     const repeated = await docs.getIssueDocumentByKey(f.call.intakeIssueId!, key, SYSTEM_READER);
     expect(repeated?.latestRevisionId).toBe(first?.latestRevisionId);
-    expect(await docs.listIssueDocuments(f.call.intakeIssueId!)).toHaveLength(1);
+    expect(await docs.listIssueDocuments(f.call.intakeIssueId!, SYSTEM_READER)).toHaveLength(1);
   });
   it.each([false, true])("hands inbound cleanup ownership to the authorized session atomically (guest=%s)", async guest => {
     const f = await inboundFixture(guest);

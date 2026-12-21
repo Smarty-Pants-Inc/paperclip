@@ -37,6 +37,7 @@ import { companyRoutes } from "../routes/companies.js";
 import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { buildHostServices } from "../services/plugin-host-services.js";
+import { documentService } from "../services/documents.js";
 import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
@@ -59,6 +60,10 @@ if (!externalTestDatabaseUrl && !embeddedPostgresSupport.supported) {
 
 const QUARANTINE_PROBE = "QUARANTINE-PROBE-EXPORT-PLUGIN-9";
 const PLAIN_PROBE = "PLAIN-CONTROL-COMMENT-9";
+const QUARANTINE_DOC_TITLE = "QUARANTINE-PROBE-DOC-TITLE-9";
+const QUARANTINE_DOC_BODY = "QUARANTINE-PROBE-DOC-BODY-9";
+const TRUSTED_DOC_TITLE = "PLAIN-CONTROL-DOC-TITLE-9";
+const TRUSTED_DOC_BODY = "PLAIN-CONTROL-DOC-BODY-9";
 
 type Db = ReturnType<typeof createDb>;
 type Fixture = Awaited<ReturnType<typeof seedFixture>>;
@@ -326,6 +331,35 @@ async function seedComments(db: Db) {
   };
 }
 
+async function seedDocuments(db: Db, fixture: Fixture) {
+  const lowTrustApp = createApp(
+    db,
+    agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+  );
+  const written = await request(lowTrustApp)
+    .put(`/api/issues/${fixture.issue.id}/documents/notes`)
+    .send({
+      title: QUARANTINE_DOC_TITLE,
+      format: "markdown",
+      body: QUARANTINE_DOC_BODY,
+    });
+  expect(written.status, JSON.stringify(written.body)).toBe(201);
+  expect(written.body.sourceTrust).toMatchObject({
+    preset: LOW_TRUST_REVIEW_PRESET,
+    disposition: "quarantined",
+  });
+  const trusted = await documentService(db).upsertIssueDocument({
+    issueId: fixture.issue.id,
+    key: "trusted-notes",
+    title: TRUSTED_DOC_TITLE,
+    format: "markdown",
+    body: TRUSTED_DOC_BODY,
+    createdByUserId: "board-user",
+  });
+  expect(trusted.document.sourceTrust).toBeNull();
+  return { ...fixture, quarantinedDocument: written.body };
+}
+
 const EXPORT_BODY = {
   include: {
     company: true,
@@ -507,6 +541,86 @@ describeEmbeddedPostgres(
         companyId: fixture.company.id,
       });
       expect(JSON.stringify(comments)).toContain(PLAIN_PROBE);
+    });
+
+    it("RED: redacts a quarantined document from an agent-requested export while board and trusted documents stay raw", async () => {
+      const fixture = await seedDocuments(db, await seedComments(db));
+      const ceoApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.ceo.id, fixture.runs.ceo.id),
+      );
+
+      const agentExport = await request(ceoApp)
+        .post(`/api/companies/${fixture.company.id}/export`)
+        .send(EXPORT_BODY);
+      expect(agentExport.status, JSON.stringify(agentExport.body)).toBe(200);
+      const agentExported = JSON.stringify(agentExport.body);
+      expect(agentExported).not.toContain(QUARANTINE_DOC_BODY);
+      expect(agentExported).not.toContain(QUARANTINE_DOC_TITLE);
+      expect(agentExported).toContain(LOW_TRUST_QUARANTINED_BODY);
+      expect(agentExported).toContain(TRUSTED_DOC_BODY);
+      expect(agentExported).toContain(TRUSTED_DOC_TITLE);
+
+      const boardExport = await request(createApp(db, boardActor(fixture)))
+        .post(`/api/companies/${fixture.company.id}/export`)
+        .send(EXPORT_BODY);
+      expect(boardExport.status, JSON.stringify(boardExport.body)).toBe(200);
+      const boardExported = JSON.stringify(boardExport.body);
+      expect(boardExported).toContain(QUARANTINE_DOC_BODY);
+      expect(boardExported).toContain(QUARANTINE_DOC_TITLE);
+      expect(boardExported).toContain(TRUSTED_DOC_BODY);
+    });
+
+    it("RED: redacts a quarantined document from a plugin host issueDocuments.list read", async () => {
+      const fixture = await seedDocuments(db, await seedComments(db));
+      const services = buildHostServices(
+        db,
+        "plugin-record-id",
+        "export-plugin-quarantine-test",
+        createEventBusStub(),
+      );
+
+      const docs = await services.issueDocuments.list({
+        issueId: fixture.issue.id,
+        companyId: fixture.company.id,
+      });
+      const serialized = JSON.stringify(docs);
+      expect(serialized).not.toContain(QUARANTINE_DOC_BODY);
+      expect(serialized).not.toContain(QUARANTINE_DOC_TITLE);
+      expect(serialized).toContain(LOW_TRUST_QUARANTINED_BODY);
+      expect(serialized).toContain(TRUSTED_DOC_BODY);
+      expect(serialized).toContain(TRUSTED_DOC_TITLE);
+    });
+
+    it("RED: redacts a quarantined document summary from a plugin host issues.getSubtree includeDocuments read", async () => {
+      const fixture = await seedDocuments(db, await seedComments(db));
+      const services = buildHostServices(
+        db,
+        "plugin-record-id",
+        "export-plugin-quarantine-test",
+        createEventBusStub(),
+      );
+
+      const subtree = await services.issues.getSubtree({
+        issueId: fixture.issue.id,
+        companyId: fixture.company.id,
+        includeDocuments: true,
+      });
+      const serialized = JSON.stringify(subtree);
+      expect(serialized).not.toContain(QUARANTINE_DOC_BODY);
+      expect(serialized).not.toContain(QUARANTINE_DOC_TITLE);
+      expect(serialized).toContain(TRUSTED_DOC_TITLE);
+      const summaries = subtree.documents?.[fixture.issue.id] ?? [];
+      expect(
+        summaries.find((summary) => summary.key === "notes"),
+      ).toMatchObject({
+        key: "notes",
+        title: null,
+        sourceTrust: expect.objectContaining({
+          preset: LOW_TRUST_REVIEW_PRESET,
+          disposition: "quarantined",
+        }),
+      });
     });
   },
 );

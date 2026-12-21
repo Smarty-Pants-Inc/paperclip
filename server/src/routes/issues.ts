@@ -9003,7 +9003,7 @@ export function issueRoutes(
   ) {
     const workProductReader = await sourceTrustReaderForRequest(req, issue);
     const [documentPayload, workProducts, channelPath] = await Promise.all([
-      time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
+      time("documents", () => documentsSvc.getIssueDocumentPayload(issue, workProductReader)),
       time("work_products", () => workProductsSvc.listForIssue(issue.id, undefined, workProductReader)),
       resolveVisibleChannelPathForIssue(req, issue),
     ]);
@@ -10659,7 +10659,7 @@ export function issueRoutes(
       timing.time("project_goal", () => resolveIssueProjectAndGoal(issue, { workspaceProvider: false })),
       timing.time("ancestors", () => svc.getAncestors(issue.id, { parentId: issue.parentId })),
       timing.time("mentions", () => svc.findMentionedProjectIds(issue.id, { includeCommentBodies: false, issue })),
-      timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue)),
+      timing.time("documents", () => documentsSvc.getIssueDocumentPayload(issue, workProductReader)),
       timing.time("relations", () => svc.getRelationSummaries(issue.id, { companyId: issue.companyId })),
       timing.time("blockers", () => svc
         .listBlockerAttention(issue.companyId, [issue])
@@ -12122,9 +12122,11 @@ export function issueRoutes(
     );
     if (!issue) return;
     if (!(await assertIssueReadAllowed(req, res, issue))) return;
-    const docs = await documentsSvc.listIssueDocuments(issue.id, {
-      includeSystem: req.query.includeSystem === "true",
-    });
+    const docs = await documentsSvc.listIssueDocuments(
+      issue.id,
+      await sourceTrustReaderForRequest(req, issue),
+      { includeSystem: req.query.includeSystem === "true" },
+    );
     await recordAgentChildTaskRead(db, req, issue);
     res.json(docs);
   });

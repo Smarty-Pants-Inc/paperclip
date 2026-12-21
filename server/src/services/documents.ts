@@ -51,7 +51,13 @@ function projectDocumentForReader<T extends SourceTrustDocumentShape>(
     },
   });
   const result = { ...redacted } as Record<string, unknown>;
-  if (decision.withheldBody !== null) result.body = decision.withheldBody;
+  if ("body" in row) {
+    if (decision.withheldBody !== null) result.body = decision.withheldBody;
+  } else {
+    delete result.body;
+  }
+  if (!("title" in row)) delete result.title;
+  if (!("changeSummary" in row)) delete result.changeSummary;
   if ("sourceTrust" in row) result.sourceTrust = row.sourceTrust;
   else delete result.sourceTrust;
   return result as T;
@@ -152,9 +158,39 @@ export function documentService(db: Db) {
   const filterSystemDocuments = <T extends { key: string }>(rows: T[], includeSystem: boolean) =>
     includeSystem ? rows : rows.filter((row) => !isSystemIssueDocumentKey(row.key));
 
+  const resolveLatestDocumentForReader = async <T extends SourceTrustDocumentShape>(
+    row: {
+      id: string;
+      companyId: string;
+      issueId: string;
+      latestRevisionId: string | null;
+      sourceTrust: typeof documents.$inferSelect.sourceTrust;
+    },
+    sourceIssueId: string,
+    document: T,
+    reader: SourceTrustReader,
+  ): Promise<T> => {
+    if (reader.allowsRaw) return document;
+    const [decision] = await resolveDocumentRevisionTrust({
+      db,
+      companyId: row.companyId,
+      sourceIssueId,
+      document: {
+        id: row.id,
+        companyId: row.companyId,
+        issueId: row.issueId,
+        latestRevisionId: row.latestRevisionId,
+        sourceTrust: row.sourceTrust,
+      },
+      revisions: [{ id: row.latestRevisionId, documentId: row.id }],
+    });
+    return projectDocumentForReader(document, decision, reader);
+  };
+
   return {
     getIssueDocumentPayload: async (
       issue: { id: string; description: string | null },
+      reader: SourceTrustReader,
       options: { includeSystem?: boolean } = {},
     ) => {
       const rows = await db
@@ -166,14 +202,25 @@ export function documentService(db: Db) {
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .where(eq(issueDocuments.issueId, issue.id))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
-      const planDocument = rows.find((row) => row.key === "plan") ?? null;
+      const planRow = rows.find((row) => row.key === "plan") ?? null;
+      const planDocument = planRow ? mapIssueDocumentRow(planRow, true) : null;
+      const summaryRows = filterSystemDocuments(rows, options.includeSystem ?? false);
+      const documentSummaries = summaryRows.map((row) => mapIssueDocumentRow(row, false));
+      const legacyPlanBody = planRow ? null : extractLegacyPlanBody(issue.description);
 
-      const legacyPlanBody = planDocument ? null : extractLegacyPlanBody(issue.description);
+      const [visiblePlanDocument, visibleDocumentSummaries] = reader.allowsRaw
+        ? [planDocument, documentSummaries]
+        : await Promise.all([
+            planRow && planDocument
+              ? resolveLatestDocumentForReader(planRow, issue.id, planDocument, reader)
+              : Promise.resolve(null),
+            Promise.all(summaryRows.map((row, index) =>
+              resolveLatestDocumentForReader(row, issue.id, documentSummaries[index]!, reader))),
+          ]);
 
       return {
-        planDocument: planDocument ? mapIssueDocumentRow(planDocument, true) : null,
-        documentSummaries: filterSystemDocuments(rows, options.includeSystem ?? false)
-          .map((row) => mapIssueDocumentRow(row, false)),
+        planDocument: visiblePlanDocument,
+        documentSummaries: visibleDocumentSummaries,
         legacyPlanDocument: legacyPlanBody
           ? {
               key: "plan" as const,
@@ -184,14 +231,22 @@ export function documentService(db: Db) {
       };
     },
 
-    listIssueDocuments: async (issueId: string, options: { includeSystem?: boolean } = {}) => {
+    listIssueDocuments: async (
+      issueId: string,
+      reader: SourceTrustReader,
+      options: { includeSystem?: boolean } = {},
+    ) => {
       const rows = await db
         .select(issueDocumentSelect)
         .from(issueDocuments)
         .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
         .where(eq(issueDocuments.issueId, issueId))
         .orderBy(asc(issueDocuments.key), desc(documents.updatedAt));
-      return filterSystemDocuments(rows, options.includeSystem ?? false).map((row) => mapIssueDocumentRow(row, true));
+      const visibleRows = filterSystemDocuments(rows, options.includeSystem ?? false);
+      const visibleDocuments = visibleRows.map((row) => mapIssueDocumentRow(row, true));
+      if (reader.allowsRaw) return visibleDocuments;
+      return Promise.all(visibleRows.map((row, index) =>
+        resolveLatestDocumentForReader(row, issueId, visibleDocuments[index]!, reader)));
     },
 
     getIssueDocumentByKey: async (issueId: string, rawKey: string, reader: SourceTrustReader) => {

@@ -95,10 +95,10 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
   it("filters continuation summaries from default document lists and issue payload summaries", async () => {
     const { issueId } = await createIssueWithDocuments();
 
-    const defaultDocuments = await svc.listIssueDocuments(issueId);
+    const defaultDocuments = await svc.listIssueDocuments(issueId, SYSTEM_READER);
     expect(defaultDocuments.map((doc) => doc.key)).toEqual(["plan"]);
 
-    const payload = await svc.getIssueDocumentPayload({ id: issueId, description: null });
+    const payload = await svc.getIssueDocumentPayload({ id: issueId, description: null }, SYSTEM_READER);
     expect(payload.planDocument?.key).toBe("plan");
     expect(payload.documentSummaries.map((doc) => doc.key)).toEqual(["plan"]);
   });
@@ -121,7 +121,7 @@ describeEmbeddedPostgres("documentService system issue documents", () => {
   it("keeps system documents available for includeSystem and direct fetch callers", async () => {
     const { issueId } = await createIssueWithDocuments();
 
-    const debugDocuments = await svc.listIssueDocuments(issueId, { includeSystem: true });
+    const debugDocuments = await svc.listIssueDocuments(issueId, SYSTEM_READER, { includeSystem: true });
     expect(debugDocuments.map((doc) => doc.key)).toEqual([
       ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY,
       "plan",

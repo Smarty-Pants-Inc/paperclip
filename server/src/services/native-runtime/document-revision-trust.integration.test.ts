@@ -204,6 +204,23 @@ describeEmbeddedPostgres("document revision source trust", () => {
       return result.revisions;
     }
 
+    async function readDocuments() {
+      const result = (await authority.execute({
+        tool: "list_documents",
+        callId: randomUUID(),
+        arguments: {},
+      })) as {
+        documents: Array<{
+          key: string;
+          id: string;
+          title: string | null;
+          body: string;
+          sourceTrust: unknown;
+        }>;
+      };
+      return result.documents;
+    }
+
     return {
       companyId,
       issue: issue!,
@@ -217,6 +234,7 @@ describeEmbeddedPostgres("document revision source trust", () => {
       authority,
       insertDocument,
       readRevisions,
+      readDocuments,
     };
   }
 
@@ -380,5 +398,65 @@ describeEmbeddedPostgres("document revision source trust", () => {
       title: "Revision 2",
       changeSummary: "Summary 2",
     });
+  });
+
+  it("RED: list_documents redacts a latest low-trust revision when the document has no source trust, and keeps low-trust and trusted readers raw", async () => {
+    const fixture = await createScenario();
+    await fixture.insertDocument({
+      key: "low-trust-list-document",
+      sourceTrust: null,
+      revisions: [{
+        body: "LOW_TRUST_LIST_DOCUMENT_BODY",
+        createdByAgentId: fixture.lowTrustWriter.id,
+        createdByRunId: fixture.lowTrustRun.id,
+      }],
+    });
+    await fixture.insertDocument({
+      key: "trusted-list-document",
+      sourceTrust: null,
+      revisions: [{
+        body: "TRUSTED_LIST_DOCUMENT_BODY",
+        createdByAgentId: fixture.trustedWriter.id,
+        createdByRunId: fixture.trustedRun.id,
+      }],
+    });
+
+    const documents = await fixture.readDocuments();
+    const quarantined = documents.find(document => document.key === "low-trust-list-document");
+    const trusted = documents.find(document => document.key === "trusted-list-document");
+    expect(quarantined).toMatchObject({
+      key: "low-trust-list-document",
+      title: null,
+      body: LOW_TRUST_QUARANTINED_BODY,
+    });
+    expect(JSON.stringify(quarantined)).not.toContain("LOW_TRUST_LIST_DOCUMENT_BODY");
+    expect(trusted).toMatchObject({
+      key: "trusted-list-document",
+      title: "Synthetic document",
+      body: "TRUSTED_LIST_DOCUMENT_BODY",
+    });
+
+    await db
+      .update(issues)
+      .set({
+        assigneeAgentId: fixture.lowTrustWriter.id,
+        executionRunId: fixture.lowTrustRun.id,
+        checkoutRunId: fixture.lowTrustRun.id,
+      })
+      .where(eq(issues.id, fixture.issue.id));
+    const lowTrustAuthority = new PaperclipRunnerToolAuthority(db, {
+      companyId: fixture.companyId,
+      agentId: fixture.lowTrustWriter.id,
+      issueId: fixture.issue.id,
+      runId: fixture.lowTrustRun.id,
+    });
+    const lowTrustResult = (await lowTrustAuthority.execute({
+      tool: "list_documents",
+      callId: randomUUID(),
+      arguments: {},
+    })) as { documents: Array<{ key: string; body: string }> };
+    expect(
+      lowTrustResult.documents.find(document => document.key === "low-trust-list-document")?.body,
+    ).toBe("LOW_TRUST_LIST_DOCUMENT_BODY");
   });
 });

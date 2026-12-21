@@ -2498,7 +2498,7 @@ export function buildHostServices(
           params.includeDocuments
             ? Promise.all(
               issueIds.map(async (issueId) => {
-                const docs = await documents.listIssueDocuments(issueId);
+                const docs = await documents.listIssueDocuments(issueId, REDACT_READER);
                 const summaries: IssueDocumentSummary[] = docs.map((document) => {
                   const { body: _body, ...summary } = document as typeof document & { body?: string };
                   return { ...summary, format: "markdown" as const };
@@ -3159,7 +3159,7 @@ export function buildHostServices(
         await ensurePluginAvailableForCompany(companyId);
         // Document bodies follow the issue ACL; a private issue is not-found.
         await requirePluginReadableIssue(params.issueId, companyId);
-        const rows = await documents.listIssueDocuments(params.issueId);
+        const rows = await documents.listIssueDocuments(params.issueId, REDACT_READER);
         return rows as any;
       },
       async get(params) {

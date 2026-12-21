@@ -38,6 +38,7 @@ import { issueRoutes } from "../routes/issues.js";
 import { heartbeatService } from "../services/heartbeat.js";
 import { activityService } from "../services/activity.js";
 import { companySearchService } from "../services/company-search.js";
+import { documentService } from "../services/documents.js";
 import {
   buildLowTrustSourceTrust,
   buildSourceTrustReader,
@@ -66,6 +67,8 @@ type Db = ReturnType<typeof createDb>;
 type Fixture = Awaited<ReturnType<typeof seedFixture>>;
 
 const DOCUMENT_TEXT = "QPROBE-DOC-41";
+const PLAN_TEXT = "QPROBE-PLAN-41";
+const TRUSTED_DOCUMENT_TEXT = "QPROBE-TRUSTED-41";
 const COMMENT_TEXT = "QPROBE-CMT-41";
 const SEARCH_TERM = "QPROBE";
 
@@ -341,6 +344,54 @@ async function seedFixture(db: Db): Promise<{
     issues: { root: root!, target: target! },
     runs: { lowTrust: lowTrustRun!, standard: standardRun! },
   };
+}
+
+async function writeLowTrustDocument(
+  db: Db,
+  fixture: Fixture,
+  key: string,
+  title: string,
+  body: string,
+) {
+  const lowTrustApp = createApp(
+    db,
+    agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+  );
+  const response = await request(lowTrustApp)
+    .put(`/api/issues/${fixture.issues.target.id}/documents/${key}`)
+    .send({ title, format: "markdown", body });
+  expect(
+    response.status,
+    `low-trust document write failed: ${JSON.stringify(response.body)}`,
+  ).toBe(201);
+  expect(response.body.sourceTrust).toMatchObject({
+    preset: LOW_TRUST_REVIEW_PRESET,
+    disposition: "quarantined",
+  });
+  return response.body as {
+    id: string;
+    key: string;
+    sourceTrust?: Record<string, unknown>;
+  };
+}
+
+async function writeTrustedDocument(
+  db: Db,
+  fixture: Fixture,
+  key: string,
+  title: string,
+  body: string,
+) {
+  const saved = await documentService(db).upsertIssueDocument({
+    issueId: fixture.issues.target.id,
+    key,
+    title,
+    format: "markdown",
+    body,
+    createdByUserId: "board-user",
+  });
+  expect(saved.document.sourceTrust).toBeNull();
+  return saved.document;
 }
 
 async function writeLowTrustOutputs(db: Db, fixture: Fixture) {
@@ -844,6 +895,161 @@ describeEmbeddedPostgres(
       const details = commentRow!.details as Record<string, unknown>;
       expect(details.bodySnippet).toBeUndefined();
       expect(JSON.stringify(details)).not.toContain(COMMENT_TEXT);
+    });
+
+    it("RED: standard agent document list omits quarantined low-trust document bodies while controls stay raw", async () => {
+      const fixture = await seedFixture(db);
+      const { lowTrustApp } = await writeLowTrustOutputs(db, fixture);
+      await writeTrustedDocument(
+        db,
+        fixture,
+        "trusted-notes",
+        "Trusted control document",
+        TRUSTED_DOCUMENT_TEXT,
+      );
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+      const targetId = fixture.issues.target.id;
+
+      const listRead = await request(standardApp).get(
+        `/api/issues/${targetId}/documents`,
+      );
+      expect(
+        listRead.status,
+        `standard agent document list failed: ${JSON.stringify(listRead.body)}`,
+      ).toBe(200);
+      expect(
+        JSON.stringify(listRead.body),
+        "standard agent document list leaked quarantined low-trust document text",
+      ).not.toContain(DOCUMENT_TEXT);
+      expect(JSON.stringify(listRead.body)).toContain(
+        LOW_TRUST_QUARANTINED_BODY,
+      );
+      expect(listRead.body.map((doc: { key: string }) => doc.key)).toEqual([
+        "notes",
+        "trusted-notes",
+      ]);
+      expect(
+        listRead.body.find((doc: { key: string }) => doc.key === "notes"),
+      ).toMatchObject({
+        key: "notes",
+        format: "markdown",
+        title: null,
+        body: LOW_TRUST_QUARANTINED_BODY,
+      });
+      expect(
+        listRead.body.find((doc: { key: string }) => doc.key === "trusted-notes"),
+      ).toMatchObject({
+        key: "trusted-notes",
+        title: "Trusted control document",
+        body: TRUSTED_DOCUMENT_TEXT,
+      });
+
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardList = await request(boardApp).get(
+        `/api/issues/${targetId}/documents`,
+      );
+      expect(boardList.status, JSON.stringify(boardList.body)).toBe(200);
+      expect(JSON.stringify(boardList.body)).toContain(DOCUMENT_TEXT);
+      expect(boardList.body.map((doc: { key: string }) => doc.key)).toEqual([
+        "notes",
+        "trusted-notes",
+      ]);
+
+      const lowTrustList = await request(lowTrustApp).get(
+        `/api/issues/${targetId}/documents`,
+      );
+      expect(
+        lowTrustList.status,
+        `low-trust document list failed: ${JSON.stringify(lowTrustList.body)}`,
+      ).toBe(200);
+      expect(JSON.stringify(lowTrustList.body)).toContain(DOCUMENT_TEXT);
+    });
+
+    it("RED: standard agent issue payload planDocument omits a quarantined low-trust plan body while controls stay raw", async () => {
+      const fixture = await seedFixture(db);
+      await writeLowTrustDocument(db, fixture, "plan", "Low-trust plan", PLAN_TEXT);
+      const standardApp = await expectStandardMayReadTarget(db, fixture);
+      const targetId = fixture.issues.target.id;
+
+      const fullRead = await request(standardApp).get(`/api/issues/${targetId}`);
+      expect(
+        fullRead.status,
+        `standard agent issue read failed: ${JSON.stringify(fullRead.body)}`,
+      ).toBe(200);
+      expect(fullRead.body.planDocument).toMatchObject({
+        key: "plan",
+        title: null,
+        body: LOW_TRUST_QUARANTINED_BODY,
+      });
+      expect(
+        JSON.stringify(fullRead.body.planDocument),
+        "standard agent issue payload planDocument leaked quarantined low-trust plan text",
+      ).not.toContain(PLAN_TEXT);
+
+      const coreRead = await request(standardApp)
+        .get(`/api/issues/${targetId}`)
+        .query({ view: "core" });
+      expect(
+        coreRead.status,
+        `standard agent issue core read failed: ${JSON.stringify(coreRead.body)}`,
+      ).toBe(200);
+      expect(coreRead.body.planDocument).toMatchObject({
+        key: "plan",
+        title: null,
+        body: LOW_TRUST_QUARANTINED_BODY,
+      });
+      expect(JSON.stringify(coreRead.body.planDocument)).not.toContain(PLAN_TEXT);
+
+      const boardApp = createApp(db, boardActor(fixture));
+      const boardRead = await request(boardApp).get(`/api/issues/${targetId}`);
+      expect(boardRead.status, JSON.stringify(boardRead.body)).toBe(200);
+      expect(boardRead.body.planDocument).toMatchObject({
+        key: "plan",
+        body: PLAN_TEXT,
+      });
+
+      const lowTrustApp = createApp(
+        db,
+        agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+      );
+      const lowTrustRead = await request(lowTrustApp).get(
+        `/api/issues/${targetId}`,
+      );
+      expect(
+        lowTrustRead.status,
+        `low-trust issue read failed: ${JSON.stringify(lowTrustRead.body)}`,
+      ).toBe(200);
+      expect(lowTrustRead.body.planDocument).toMatchObject({
+        key: "plan",
+        body: PLAN_TEXT,
+      });
+    });
+
+    it("control: a trusted plan document is unchanged for standard, board and low-trust readers", async () => {
+      const fixture = await seedFixture(db);
+      await writeTrustedDocument(
+        db,
+        fixture,
+        "plan",
+        "Trusted plan",
+        TRUSTED_DOCUMENT_TEXT,
+      );
+      const targetId = fixture.issues.target.id;
+      for (const actor of [
+        agentActor(fixture, fixture.agents.standard.id, fixture.runs.standard.id),
+        boardActor(fixture),
+        agentActor(fixture, fixture.agents.lowTrust.id, fixture.runs.lowTrust.id),
+      ]) {
+        const read = await request(createApp(db, actor)).get(
+          `/api/issues/${targetId}`,
+        );
+        expect(read.status, JSON.stringify(read.body)).toBe(200);
+        expect(read.body.planDocument).toMatchObject({
+          key: "plan",
+          title: "Trusted plan",
+          body: TRUSTED_DOCUMENT_TEXT,
+        });
+      }
     });
 
     it("standard agent chat bootstrap omits quarantined low-trust comment text", async () => {
