@@ -31,7 +31,8 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { issueService } from "../services/issues.js";
 import { approvalReadSqlCondition, canActorReadApproval } from "../services/authorization.js";
 import { REVIEW_PATH_RECOVERY_INSTRUCTION } from "../services/recovery/review-path-recovery.js";
-import { agentPermissionGrantActor } from "../services/agent-grant-actor.js";
+import { isUuidLike } from "@paperclipai/shared";
+import { agentPermissionGrantActor, isLiveAgentRunForPerson } from "../services/agent-grant-actor.js";
 // Fork: an agent granted approvals:decide by a person decides approvals as that person (agentPermissionGrantActor), never its own request.
 
 function redactApprovalPayload<T extends { payload: Record<string, unknown> }>(approval: T): T {
@@ -333,6 +334,7 @@ export function approvalRoutes(
     if (!grantor) return null;
     if (req.actor.keyScope && req.actor.keyScope.kind !== "standard")
       throw forbidden("Scoped credentials cannot use the approvals:decide grant");
+    if (agent.runId && !isUuidLike(agent.runId)) throw forbidden("The run id is not valid");
     return { agent, grantor };
   }
 
@@ -380,6 +382,9 @@ export function approvalRoutes(
     const grantor = await agentPermissionGrantActor(database, decider, "approvals:decide", options);
     if (!grantor || grantor.userId !== req.actor.userId)
       throw forbidden("The approvals:decide grant is no longer valid");
+    // Fork: the authority is the agent's own live run, under way for the granting person; its key alone never decides.
+    if (originalActor.onBehalfOfUserId !== grantor.userId || !(await isLiveAgentRunForPerson(database, decider, grantor.userId)))
+      throw forbidden("Only a live run of this agent, started for the granting person, can use the approvals:decide grant");
     if (!(await canActorReadApproval(database, originalActor, approval.id)) ||
         !(await canActorReadApproval(database, req.actor, approval.id)))
       throw notFound("Approval not found");
