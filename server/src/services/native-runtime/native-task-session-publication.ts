@@ -5,6 +5,7 @@ import { hasRetiredCaseHandoffContinuation } from "./native-session-resume.js";
 import { nativeSha256 } from "./canonical.js";
 import type { PaperclipControlPlaneBinding } from "./paperclip-control-plane-port.js";
 import { readRunCancellation } from "../run-cancellation.js";
+import { nativeCheckpointRunFailed } from "./native-accepted-outcome.js";
 import { sharedAudienceSessionParams, type SharedAudienceCarry } from "../managed-ai-session-personal-use.js";
 
 /** Prepared once by heartbeat; never copied into recovery metadata or receipts. */
@@ -67,9 +68,9 @@ export function nativeTaskSessionPublicationHandled(profile: unknown, binding: {
  * the pointer here, before any retry can select a session.
  */
 export function eligibleNativeTaskSessionPublication(snapshot: PersistedNativeSession): boolean {
-  return snapshot.goal == null && snapshot.semanticResult != null
-    && (snapshot.terminal?.runTerminalState === "succeeded" || snapshot.terminal?.runTerminalState === "failed")
-    && snapshot.activeTurnId == null && !(snapshot.pendingRuntimeRequests?.length);
+  if (snapshot.activeTurnId != null || snapshot.pendingRuntimeRequests?.length) return false;
+  return snapshot.goal == null && snapshot.semanticResult != null && snapshot.terminal?.runTerminalState === "succeeded"
+    || snapshot.goal == null && snapshot.semanticResult != null && nativeCheckpointRunFailed(snapshot.terminal);
 }
 
 export type NativeTaskSessionPublicationRun = Pick<typeof heartbeatRuns.$inferSelect,
