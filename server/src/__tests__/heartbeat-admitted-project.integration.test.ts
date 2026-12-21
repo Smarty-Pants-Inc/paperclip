@@ -135,7 +135,7 @@ describePostgres("a run keeps its admitted project through heartbeat preparation
     expect(seen.get(run!.id)?.config).toMatchObject({ env: { ADMITTED_ONLY: "admitted", SHARED_VALUE: "admitted" } });
   });
 
-  it("admits a run whose task moved before it started under the moved-to project: checkout, environment, snapshot and tool decisions", async () => {
+  it("admits a run whose task moved before it started under the moved-to project: environment, snapshot and tool decisions", async () => {
     const f = await seed();
     await grantLegacyPluginTools(db, f.companyId, "fixture");
     await db.insert(toolPolicies).values([

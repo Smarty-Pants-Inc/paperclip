@@ -2978,10 +2978,12 @@ export function heartbeatService(
         : false;
       const savedRouterInput = parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput);
       const routerHasPersistedInput = Object.keys(savedRouterInput).length > 0;
-      // A run that starts fresh is admitted under its task's project as this preparation reads it, so its checkout,
-      // environment, connection guidance and tool decisions all come from one project. A task moved while the run was
-      // queued is a move before admission and applies in full. A run resuming its saved input, or in restart recovery,
-      // keeps the project it was admitted under. Saved before setup: the tool gateway reads the stored context.
+      // A run that starts fresh is admitted under its task's project as this preparation reads it: its environment,
+      // connection guidance and tool decisions come from that project. A task moved while the run was queued is a move
+      // before admission. Its checkout follows the move only when the task has no workspace yet; a task that already
+      // has one keeps it across a move (project-move-workspace-reconciliation.ts), as every run after an idle move does.
+      // A run resuming its saved input, or in restart recovery, keeps the project it was admitted under. Saved before
+      // setup: the tool gateway reads the stored context.
       if (issueContext && !routerHasPersistedInput && !runOptions.nativeRestartRecovery
         && admittedProjectOf(context) !== (taskProjectId ?? null)) {
         const admitted = taskProjectId ?? null;
@@ -3135,9 +3137,10 @@ export function heartbeatService(
               ? taskProjectContext
               : await loadProjectContext(executionProjectId);
           // Project environment, secrets and gateways follow the project the run was ADMITTED under (admitted-project.ts).
-          // A fresh start was just admitted under the task's project, so they match the workspace; only a resumed run can
-          // differ. A run admitted under NO project (an explicit null key) has no project environment, whatever project
-          // the task has now; only a run that predates the key falls back to the project its task has.
+          // A fresh start was just admitted under the task's project. They can still differ from the workspace's project
+          // when the task already had a workspace before a move (it keeps it), and for a resumed run. A run admitted
+          // under NO project (an explicit null key) has no project environment, whatever project the task has now; only
+          // a run that predates the key falls back to the project its task has.
           const admittedProject = admittedProjectOf(context);
           const admittedProjectContext = admittedProject === undefined ? taskProjectContext
             : admittedProject === null ? null
