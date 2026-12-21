@@ -239,9 +239,11 @@ export function approvalService(db: Db) {
 
   /**
    * A person's own primary agent decides for them: only `request_board_approval` (not a record review) and
-   * `approve_ceo_strategy`. `beforeDecision` runs the whole check again under the approval's row lock.
+   * `approve_ceo_strategy`. `beforeDecision` runs the whole check again under the approval's row lock. It writes no
+   * decider-behaviour row (as `decide` does for a person): that row would say the person clicked.
    */
   async function decideForPerson(
+    companyId: string,
     id: string,
     status: "approved" | "rejected",
     decider: Exclude<ApprovalDecider, string>,

@@ -588,6 +588,9 @@ export function approvalRoutes(
       let primaryReviewPathWakeCovered = false;
       if (approval.requestedByAgentId) {
         try {
+          // Named for the deciding agent when a person's own primary agent decided: like any agent's wake, it is
+          // admitted by the agent-interaction delivery rules when its run is claimed, and a refusal there stays the
+          // agent's (agent-interaction-delivery.ts); it is never sent again as a person's wake.
           const wakeRun = await heartbeat.wakeup(approval.requestedByAgentId, {
             source: "automation",
             triggerDetail: "system",
@@ -647,6 +650,7 @@ export function approvalRoutes(
             details: {
               requesterAgentId: approval.requestedByAgentId,
               linkedIssueIds,
+              ...decisionForDetails(decider),
               error: err instanceof Error ? err.message : String(err),
             },
           });

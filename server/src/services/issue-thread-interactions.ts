@@ -1180,7 +1180,8 @@ function shouldReturnAcceptedConfirmationToCreatorAgent(args: {
 }) {
   if (!isRequestConfirmationLikeKind(args.current.kind)) return false;
   if (!args.current.createdByAgentId) return false;
-  if (!args.actor.userId) return false;
+  // A person's acceptance returns the task to the agent that asked; so does their own primary agent's, for them.
+  if (!args.actor.userId && !args.actor.ownerPrimaryAgentForUserId) return false;
   if (isTerminalIssueStatus(args.issue.status)) return false;
   if (args.issue.assigneeAgentId) {
     return (
@@ -3311,7 +3312,10 @@ export function issueThreadInteractionService(
       if (restoreProjectPreparation) {
         const readiness = await issueService(tx as unknown as Db).listDependencyReadiness(args.issue.companyId, [args.issue.id]);
         if (readiness.get(args.issue.id)?.isDependencyReady === true) {
-          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress", actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
+          // Each of the four task updates of an accept (resume, complete, return, start) names who answered: a person,
+          // or an agent (a person's own primary agent, for that person: the route's task record says for whom).
+          const resumed = await issueService(db).update(args.issue.id, { status: "in_progress",
+            actorAgentId: args.actor.agentId ?? null, actorUserId: args.actor.userId ?? null }, tx, postCommitActivityPublications);
           if (resumed) continuationIssue = { id: resumed.id, status: resumed.status,
             assigneeAgentId: resumed.assigneeAgentId, assigneeUserId: resumed.assigneeUserId };
         }
@@ -6653,9 +6657,11 @@ export function issueThreadInteractionService(
           .set({
             status: complete ? "answered" : "pending",
             result,
+            // The card's own fields name whoever completed it; each item keeps its own author in the result.
             resolvedByAgentId: complete ? (actor.agentId ?? null) : null,
             resolvedByRunId: complete ? (actor.runId ?? null) : null,
             resolvedByUserId: complete ? (actor.userId ?? null) : null,
+            resolvedForUserId: complete ? (actor.ownerPrimaryAgentForUserId ?? null) : null,
             resolvedAt: complete ? now : null,
             updatedAt: now,
           })

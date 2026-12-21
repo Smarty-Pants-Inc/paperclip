@@ -81,9 +81,11 @@ export const OWNER_PRIMARY_AGENT_APPROVAL_TYPES = ["request_board_approval", "ap
 
 /**
  * Approvals are sorted by the site that inserted them. Four statements insert an approval:
- * - the approvals service's `create` (services/approvals.ts): for these two types only the approvals route
- *   (POST /companies/{companyId}/approvals) calls it, and its whole effect is the approval row, its task links and the
- *   requester's wake: plain;
+ * - the approvals service's `create` (services/approvals.ts), which has seven callers: the approvals route
+ *   (POST /companies/{companyId}/approvals, routes/approvals.ts), the only one for these two types, whose whole effect
+ *   is the approval row, its task links and the requester's wake: plain; and six that make a `hire_agent` (the hire
+ *   routes in routes/agents.ts, twice; services/muse-invitations.ts; services/dot-invitations.ts;
+ *   services/plugin-managed-agents.ts; services/built-in-agents.ts): not on the list;
  * - the tool gateway's formal approval of a high-risk tool call (services/tool-gateway.ts), marked
  *   `payload.source: "tool_gateway"`: not plain (its tool action is decided with it);
  * - a record review (services/coordination/reviews.ts), marked `payload.kind: "record_requirement_review"`: not plain;

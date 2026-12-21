@@ -2798,6 +2798,8 @@ async function queueResolvedInteractionContinuationWakeup(input: {
   workspaceRefreshReason?: string | null;
   newlyResolvedItemIds?: string[];
   idempotencyKey?: string | null;
+  /** The person a person's own primary agent answered for: the wake names the agent, for that person. */
+  answeredForUserId?: string | null;
 }) {
   if (!input.issue.assigneeAgentId || isClosedIssueStatus(input.issue.status))
     return;
@@ -2970,6 +2972,7 @@ async function queueResolvedInteractionContinuationWakeup(input: {
           ? { paperclipAgentMessage: rejectionAgentMessage }
           : {}),
         ...(reviewPathContext ?? {}),
+        ...(input.answeredForUserId ? { answeredForUserId: input.answeredForUserId } : {}),
         mutation: "interaction",
       },
       idempotencyKey:
@@ -21361,6 +21364,8 @@ export function issueRoutes(
             assigneeUserId: continuationIssue.assigneeUserId ?? null,
             source: "request_confirmation_accept",
             interactionId: interaction.id,
+            // The task update of an answer by a person's own primary agent names the agent (the actor), for the person.
+            ...(ownerResolution?.activityDetails ?? {}),
             _previous: {
               status: issue.status,
               workMode: issue.workMode,
@@ -21414,6 +21419,7 @@ export function issueRoutes(
         interaction: continuationInteraction,
         actor,
         source: "issue.interaction.accept",
+        answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
         forceFreshSession: acceptedPlanConfirmation,
         workspaceRefreshReason: acceptedPlanConfirmation
           ? "accepted_plan_confirmation"
@@ -21547,6 +21553,7 @@ export function issueRoutes(
         interaction,
         actor,
         source: "issue.interaction.reject",
+        answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
       });
 
       res.json(await agentVisibleCard(req, interaction));
@@ -21749,6 +21756,7 @@ export function issueRoutes(
           interaction,
           actor,
           source: "issue.interaction.verdicts",
+          answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
           newlyResolvedItemIds,
           idempotencyKey: buildRequestItemVerdictsWakeIdempotencyKey({
             issueId: issue.id,
@@ -21849,6 +21857,7 @@ export function issueRoutes(
           interaction,
           actor,
           source: "issue.interaction.decision",
+          answeredForUserId: ownerResolution?.activityDetails.answeredForUserId ?? null,
           idempotencyKey: `interaction:${interaction.id}:${interaction.status}`,
         });
       }
