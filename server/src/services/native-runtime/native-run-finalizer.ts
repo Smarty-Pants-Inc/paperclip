@@ -32,7 +32,7 @@ import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.j
 import { hasRetiredCaseHandoffContinuation, RETIRED_CASE_HANDOFF_CONTINUATION_CODE } from "./native-session-resume.js";
 import { scheduledIssueMonitorWait } from "../issue-monitors.js";
 import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat-channels/github/review-wait.js";
-import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, workerEnteredMonitorReview } from "./native-monitor-delivery.js";
 import { isNativePlanWaitResult, readNativePlanWait } from "./native-plan-wait.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { settleExternalConversation } from "../slack-conversation-lifecycle.js";
@@ -2205,6 +2205,8 @@ export async function finalizeNativeRun(input: {
       monitorWaitSuperseded: supersededMonitorWait !== null,
       monitorWaitCleared: clearedMonitorWaitCandidate && pauseHold === null,
       monitorWaitAuthorized: authoritativeIssue.workMode === "standard" && authoritativeIssue.executionRunId === run.id && monitorWaitAt !== null,
+      workerEnteredMonitorReview: assessment.continuation?.kind === "monitor" && monitorWaitAt !== null &&
+        !governanceGate && !publishedExternalReview && await workerEnteredMonitorReview(input.db, authoritativeIssue, run.agentId),
       planWaitAuthorized: planWait !== null,
       planNotProduced: planReview?.kind === "no_plan" || planReview?.kind === "reviewed",
       hasPendingChildCompletion,

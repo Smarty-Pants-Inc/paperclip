@@ -39,7 +39,7 @@ import { hasPublishedGitHubReview, readInheritedGitHubReviewWait } from "../chat
 import { lockNativeGovernanceSources, pendingNativeGovernance } from "./native-governance.js";
 import { findSupersededExternalReviewRequests, supersedeExternalReviewRequestsInTransaction } from "./superseded-external-review-requests.js";
 import { normalizePrpResultSignals, type PrpStructuredRunResult } from "../../vendor/paperclip-runner/index.js";
-import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
+import { hasClearedNativeMonitorWait, readNativeMonitorDelivery, readNativePreservedMonitorWait, readNativeSupersededMonitorWait, workerEnteredMonitorReview, type NativeSupersededMonitorWait, type NativeMonitorDelivery, type NativePreservedMonitorWait } from "./native-monitor-delivery.js";
 import { readNativePlanWait, type NativePlanWaitSource } from "./native-plan-wait.js";
 import { activeIssueInteractionCondition } from "../issue-question-context.js";
 import { questionsAwaitedByAgentBlock } from "../blocked-question-answer.js";
@@ -2198,8 +2198,11 @@ export async function commitNativeStatusDecision(input: {
     if (reasonCode === "scheduled_monitor_waiting") {
       const expected = input.requireMonitorWait;
       const inReview = input.decision.statusAction === "in_review" && input.decision.toStatus === "in_review";
-      let publishedReviewWait = inReview && await hasPublishedGitHubReview(tx as unknown as Db, input);
-      if (expected && inReview && !publishedReviewWait) {
+      const inProgressFromReview = input.priorStatus === "in_review" &&
+        input.decision.statusAction === "in_progress" && input.decision.toStatus === "in_progress";
+      const checkPublication = inReview || inProgressFromReview;
+      let publishedReviewWait = checkPublication && await hasPublishedGitHubReview(tx as unknown as Db, input);
+      if (expected && checkPublication && !publishedReviewWait) {
         // Arbitration may reuse a previous publication. Prove that same source
         // here, while retaining the independently saved monitor and its owner.
         const [run] = await tx.select({
@@ -2214,8 +2217,21 @@ export async function commitNativeStatusDecision(input: {
         publishedReviewWait = !!run && (await readInheritedGitHubReviewWait(tx as unknown as Db,
           { ...run, contextSnapshot: null }))?.kind === "published";
       }
-      const inProgressFromReview = input.priorStatus === "in_review" &&
-        input.decision.statusAction === "in_progress" && input.decision.toStatus === "in_progress";
+      if (inProgressFromReview) {
+        const db = tx as unknown as Db;
+        if (!expected || originRun?.agentId !== expected.agentId || publishedReviewWait ||
+            !await workerEnteredMonitorReview(db, issue, expected.agentId)) throw new NativeStatusRaceError();
+        // A new gate may have arrived since the finalizer read the task.
+        try {
+          await lockNativeGovernanceSources({ db, companyId: issue.companyId, issueId: issue.id });
+          if (await pendingNativeGovernance({ db, companyId: issue.companyId, issueId: issue.id, runId: input.runId,
+            executionState: record(issue.executionState), ignoredInteractionIds: input.supersededExternalReviewRequests?.interactionIds,
+          })) throw new NativeStatusRaceError();
+        } catch (error) {
+          if (record(error).code === "55P03" || record(record(error).cause).code === "55P03") throw new NativeStatusRaceError();
+          throw error;
+        }
+      }
       if (!expected || issue.workMode !== "standard" || issue.executionRunId !== input.runId ||
           (input.decision.statusAction !== "preserve" && !publishedReviewWait && !inProgressFromReview) || input.decision.effects.length !== 1 ||
           input.decision.effects[0]?.kind !== "release_checkout" ||

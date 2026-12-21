@@ -269,6 +269,7 @@ export function arbitrateNativeStatus(input: {
   /** A Plan-mode run settled with no unanswered plan revision to review. */
   planNotProduced?: boolean;
   monitorWaitAuthorized?: boolean;
+  workerEnteredMonitorReview?: boolean;
   monitorWaitCleared?: boolean;
   /** An accepted result saved by the previous release carried `continuation.kind === "case_handoff"`. */
   retiredCaseHandoffContinuation?: boolean;
@@ -906,7 +907,7 @@ export function arbitrateNativeStatus(input: {
       };
     }
     if (input.monitorWaitAuthorized) {
-      const returnToProgress = !input.publishedExternalReview && input.priorIssueStatus === "in_review";
+      const returnToProgress = input.workerEnteredMonitorReview && !input.publishedExternalReview && input.priorIssueStatus === "in_review";
       return {
         policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
         statusAction: input.publishedExternalReview ? "in_review" : returnToProgress ? "in_progress" : "preserve",

@@ -1,4 +1,4 @@
-import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, type Db, type issues } from "@paperclipai/db";
+import { agentWakeupRequests, heartbeatRuns, issueComments, nativeRunFinalizations, nativeRunResults, statusDecisions, type Db, type issues } from "@paperclipai/db";
 import { PROVIDER_QUOTA_MONITOR_SERVICE_NAME } from "@paperclipai/shared";
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, notInArray, or, sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -15,6 +15,23 @@ function record(value: unknown): Record<string, unknown> {
 
 export type NativeMonitorDelivery = { wakeId: string; successorRunId: string };
 export type NativePreservedMonitorWait = { agentId: string; nextCheckAt: string; resultId: string };
+
+/** A timer can replace the worker's own review wait, not a person's choice.
+ * A later status change can leave the old decision ID on the issue. Match
+ * the version it projected, not the sequence number of the decision. */
+export async function workerEnteredMonitorReview(db: Db, issue: typeof issues.$inferSelect, agentId: string) {
+  if (issue.status !== "in_review" || !issue.lastStatusDecisionId || issue.assigneeAgentId !== agentId ||
+      issue.assigneeUserId || issue.conversationAgentId || issue.originKind === "chat_channel") return false;
+  const [source] = await db.select({ decision: statusDecisions.decisionJson }).from(statusDecisions)
+    .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, statusDecisions.runId), eq(heartbeatRuns.companyId, issue.companyId),
+      eq(heartbeatRuns.nativeIssueId, issue.id), eq(heartbeatRuns.agentId, agentId)))
+    .where(and(eq(statusDecisions.companyId, issue.companyId), eq(statusDecisions.issueId, issue.id),
+      eq(statusDecisions.id, issue.lastStatusDecisionId), eq(statusDecisions.applicationState, "applied"),
+      ne(statusDecisions.fromStatus, "in_review"), eq(statusDecisions.toStatus, "in_review"),
+      inArray(statusDecisions.reasonCode, ["actionable_attention_pending", "attention_requires_human_authority",
+        "governed_gate_pending", "governed_response_waiting"])));
+  return source?.decision.statusAction === "in_review" && source.decision.projectedStatusVersion === issue.statusVersion;
+}
 
 export function hasClearedNativeMonitorWait(
   issue: typeof issues.$inferSelect,
