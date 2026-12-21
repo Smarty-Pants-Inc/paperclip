@@ -1,3 +1,5 @@
+// Fork: a warm thread/resume may answer after more than 30 s, so it has its own
+// 90 s answer deadline while thread/start and turn/start keep their 30 s deadline.
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -134,11 +136,12 @@ fn restart_relaunches_a_provider_whose_runner_died_before_admitting_it() {
     fs::remove_dir_all(directory).unwrap();
 }
 
-/// A provider relaunch whose reply never came within the runner's 30 s request
-/// deadline (a stalled or frozen host: restart-chaos TM2 freezes the runner
-/// and the provider while the monotonic clock keeps running). The runner
-/// retires that provider and records the failed startup. A later runner must
-/// relaunch it instead of refusing every restore until the user clicks Retry.
+/// A provider relaunch whose reply never came within thread/resume's 90 s
+/// answer deadline (a stalled or frozen host: restart-chaos TM2 freezes the
+/// runner and the provider while the monotonic clock keeps running). The
+/// runner retires that provider and records the failed startup. A later runner
+/// must relaunch it instead of refusing every restore until the user clicks
+/// Retry.
 #[cfg(unix)]
 #[test]
 fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
@@ -152,7 +155,7 @@ fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
             "run.prepare",
             json!({"provider": provider_config(
                 &directory,
-                &["--hold-turn", "--stall-first-thread-resume-ms", "33000"],
+                &["--hold-turn", "--stall-first-thread-resume-ms", "95000"],
             )}),
         ))
         .unwrap();
@@ -170,8 +173,10 @@ fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
     first.shutdown().unwrap();
     drop(first);
 
-    // The next runner relaunches the provider; thread/resume gets no reply.
+    // The next runner relaunches the provider; thread/resume gets no reply
+    // and must fail only after its 90 s answer deadline, not the old 30 s one.
     let mut stalled = CodexCommandExecutor::with_runner_config(&directory, &runner_config);
+    let stalled_at = std::time::Instant::now();
     let error = stalled
         .execute(&command(
             "command_resume_probe_1",
@@ -180,7 +185,16 @@ fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
             json!({}),
         ))
         .unwrap_err();
+    let stalled_for = stalled_at.elapsed();
     assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        stalled_for >= std::time::Duration::from_secs(88),
+        "thread/resume failed after only {stalled_for:?}"
+    );
+    assert!(
+        stalled_for < std::time::Duration::from_secs(120),
+        "thread/resume waited {stalled_for:?} beyond its 90 s deadline"
+    );
     drop(stalled);
     let state_path = directory.join("codex-provider-state.json");
     let saved: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
@@ -211,6 +225,79 @@ fn restart_relaunches_a_provider_whose_relaunch_timed_out_without_a_reply() {
     assert!(saved["startupAttempt"].is_null());
     recovered.shutdown().unwrap();
     fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn thread_resume_answers_after_35_seconds_within_its_own_deadline() {
+    let directory = temporary_directory("slow-thread-resume");
+    let config = provider_config(&directory, &["--thread-resume-delay-ms", "35000"]);
+    let started = std::time::Instant::now();
+    let mut provider = CodexProvider::start(&config, Some("codex-thread-1"))
+        .expect("a slow warm thread/resume must not fail as a provider crash");
+    let elapsed = started.elapsed();
+    assert_eq!(provider.thread_id(), "codex-thread-1");
+    assert!(
+        elapsed >= std::time::Duration::from_secs(35),
+        "the fake provider did not delay thread/resume for 35 s: {elapsed:?}"
+    );
+    provider.shutdown().expect("stop slow-resume provider");
+    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn thread_start_keeps_the_default_request_deadline() {
+    let directory = temporary_directory("thread-start-deadline");
+    let config = provider_config(&directory, &["--thread-start-delay-ms", "35000"]);
+    let started = std::time::Instant::now();
+    let error = CodexProvider::start(&config, None)
+        .err()
+        .expect("thread/start must keep its 30 s deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        error
+            .to_string()
+            .contains("Codex thread/start response timed out"),
+        "{error}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(29)
+            && elapsed < std::time::Duration::from_secs(35),
+        "thread/start failed at {elapsed:?}, not its 30 s deadline"
+    );
+    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_start_keeps_the_default_request_deadline() {
+    let directory = temporary_directory("turn-start-deadline");
+    let hang = directory.join("hang-turn-start");
+    fs::write(&hang, b"before").expect("write turn/start hang switch");
+    let config = provider_config(
+        &directory,
+        &["--hang-turn-start", hang.to_str().expect("hang path")],
+    );
+    let mut provider = CodexProvider::start(&config, None).expect("start fake Codex provider");
+    let started = std::time::Instant::now();
+    let error = provider
+        .start_turn("Wait past the turn/start deadline.", &config.cwd)
+        .expect_err("turn/start must keep its 30 s deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        error
+            .to_string()
+            .contains("Codex turn/start response timed out"),
+        "{error}"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_secs(29)
+            && elapsed < std::time::Duration::from_secs(35),
+        "turn/start failed at {elapsed:?}, not its 30 s deadline"
+    );
+    let _ = provider.shutdown();
+    fs::remove_dir_all(directory).expect("remove Codex integration-test directory");
 }
 
 /// A provider that closed its stdout without replying failed; it was not a

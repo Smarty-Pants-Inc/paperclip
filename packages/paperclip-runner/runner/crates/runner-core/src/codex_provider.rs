@@ -5427,6 +5427,91 @@ fn newest_turn_page_proves_no_new_turn(
 #[cfg(test)]
 mod tests {
 
+    #[cfg(unix)]
+    fn fake_codex_app_server_binary() -> PathBuf {
+        let test_executable = std::env::current_exe().expect("test executable");
+        let mut directory = test_executable.parent().expect("test executable parent");
+        if directory.file_name().and_then(|name| name.to_str()) == Some("deps") {
+            directory = directory.parent().expect("target directory");
+        }
+        for candidate in [
+            directory.join("fake-codex-app-server"),
+            directory.join("debug").join("fake-codex-app-server"),
+            directory.join("release").join("fake-codex-app-server"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        panic!(
+            "fake-codex-app-server binary is not built beside the test executable in {}",
+            directory.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn thread_resume_respects_an_earlier_outer_startup_deadline() {
+        let directory = std::env::temp_dir().join(format!(
+            "paperclip-codex-resume-outer-deadline-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&directory).expect("create outer-deadline test directory");
+        let config = CodexProviderConfig {
+            provider: "codex".to_owned(),
+            driver: "codex_app_server".to_owned(),
+            provider_version: "fake-1".to_owned(),
+            command: fake_codex_app_server_binary(),
+            args: vec![
+                "--state-file".to_owned(),
+                directory
+                    .join("fake-state.json")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--call-log".to_owned(),
+                directory
+                    .join("calls.log")
+                    .to_string_lossy()
+                    .into_owned(),
+                "--thread-resume-delay-ms".to_owned(),
+                "50000".to_owned(),
+            ],
+            cwd: directory.to_string_lossy().into_owned(),
+            model: Some("test-model".to_owned()),
+            provider_session_id: None,
+            instructions: "Stay inside the test workspace.".to_owned(),
+            approval_policy: "never".to_owned(),
+            externally_sandboxed: false,
+            read_only: false,
+            include_skill_instructions: None,
+            conversation_mode: None,
+        };
+        let mut provider =
+            super::CodexProvider::start(&config, None).expect("start fake Codex provider");
+        let started = std::time::Instant::now();
+        let error = provider
+            .request_classified_until(
+                "thread/resume",
+                json!({"threadId": "codex-thread-1"}),
+                Some(started + Duration::from_secs(40)),
+            )
+            .err()
+            .expect("a 50 s resume is bounded by the caller's 40 s deadline");
+        let elapsed = started.elapsed();
+        let message = error.into_inner().to_string();
+        assert!(
+            message.contains("Codex thread/resume response timed out"),
+            "{message}"
+        );
+        assert!(
+            elapsed >= Duration::from_secs(39) && elapsed < Duration::from_secs(48),
+            "resume failed at {elapsed:?}, not the caller's 40 s deadline"
+        );
+        let _ = provider.shutdown();
+        let _ = fs::remove_dir_all(directory);
+    }
+
+
     #[test]
     fn stopped_tool_reply_preserves_content_and_tags_only_opencode() {
         let expected = json!({
