@@ -2,7 +2,7 @@
 // is the external boundary. This is a session-selection proof, not a Boat restore rig.
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { selectPiRestore } from "./pi-selected-restore.fork.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
 import { join } from "node:path";
@@ -33,7 +33,9 @@ const execute: CommandManagedRuntimeRunner["execute"] = request => new Promise((
 describeEmbeddedPostgres("a selected Pi chat on a replacement Runner", () => {
   const fixture = nativeRestartFixture();
   realProcessIt.each(["settled", "live", "retirement unproven"])("a replacement after a failed close: %s", async scenario => {
-    const { temporary, runtimeRoot: root } = fixture.current;
+    const { temporary, runtimeRoot } = fixture.current;
+    const root = join(runtimeRoot, randomUUID());
+    await mkdir(root);
     const db = createDb(temporary.connectionString);
     const { companyId, userId, actor } = await seedCompanyWithBoardAccess(db, "Owner's chat");
     await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`,
