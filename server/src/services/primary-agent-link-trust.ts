@@ -369,8 +369,12 @@ export async function verifyPrimaryAgentLinkAssertion(
  */
 async function acceptStatementOnce(db: Db, link: PrimaryAgentLinkRow, claims: PrimaryAgentLinkAssertionClaims) {
   const now = new Date();
+  // Every insert first drops this half's expired statement ids, scoped by its company: a half holds only the ids
+  // of the last few minutes.
   await db.delete(primaryAgentLinkSeenStatements).where(and(
-    eq(primaryAgentLinkSeenStatements.linkId, link.id), lt(primaryAgentLinkSeenStatements.expiresAt, now),
+    eq(primaryAgentLinkSeenStatements.companyId, link.companyId),
+    eq(primaryAgentLinkSeenStatements.linkId, link.id),
+    lt(primaryAgentLinkSeenStatements.expiresAt, now),
   ));
   const expiresAt = new Date((claims.exp + PRIMARY_AGENT_LINK_CLOCK_SKEW_SECONDS + 1) * 1000);
   const inserted = await db.insert(primaryAgentLinkSeenStatements)
