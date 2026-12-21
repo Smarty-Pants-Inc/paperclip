@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { expect } from "vitest";
-import { agents, agentTaskSessions, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues,
+import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issues,
   nativeRunFinalizations } from "@paperclipai/db";
 import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
 import { advanceStoredTime } from "../../__tests__/helpers/advance-stored-time.js";
@@ -265,6 +265,37 @@ child.on('exit', code => process.exit(code ?? 0));
     await exhaustResumes(t, first!.id);
     expect(await t.pointer()).toMatchObject({ lastRunId: first!.id, sessionParamsJson: expect.objectContaining({
       sessionId: first!.nativeSessionId, __paperclipConfigFingerprint: expect.any(String) }) });
+  }, 120_000);
+
+  realProcessIt("a person's Retry keeps the first Pi thread when the interrupted turn exhausts its resumes and gets a fresh workspace", async () => {
+    const t = await firstRun("crash", "exit");
+    const [first] = await t.drain();
+    expect(first).toMatchObject({ status: "failed", driverKind: "pi_rpc" });
+    const [started] = await t.db.select({ id: heartbeatRunEvents.id }).from(heartbeatRunEvents)
+      .where(and(eq(heartbeatRunEvents.runId, first!.id), eq(heartbeatRunEvents.eventType, "turn.started")));
+    expect(started).toBeDefined();
+    await exhaustResumes(t, first!.id);
+    expect(await t.coordinator(first!.id)).toMatchObject({ attempt: 3 });
+    expect(await t.pointer()).toMatchObject({ lastRunId: first!.id, sessionParamsJson: { sessionId: first!.nativeSessionId } });
+    const checkpoint = first!.runnerProfileJson!.sessionCheckpoint as { sessionId: string };
+    expect(checkpoint.sessionId).toBeTruthy();
+    const beforeRetry = await t.opens();
+    expect(beforeRetry.slice(0, 2)).toEqual(["thread/start:-", "crash"]);
+    await t.faults("ok", "ok");
+    const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.owner,
+      actorSource: "local_implicit", observedRunId: first!.id, idempotencyKey: randomUUID() });
+    expect(receipt.accepted).toBe(true);
+    await t.heartbeat.resumeTaskRetry(t.companyId, receipt.requestId!);
+    const runs = await t.drain();
+    expect(runs).toHaveLength(2);
+    const retried = runs[1]!;
+    const [wake] = await t.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, receipt.requestId!));
+    expect(wake).toMatchObject({ runId: retried.id, payload: { taskRetry: { strategy: "fresh_isolated_workspace" } } });
+    expect(retried.contextSnapshot?.wakeReason).toBe("task_retry");
+    expect(retried.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect.soft(retried.status).toBe("succeeded");
+    expect.soft(retried.nativeSessionId).toBe(first!.nativeSessionId);
+    expect((await t.opens()).slice(beforeRetry.length)).toEqual([`thread/resume:${checkpoint.sessionId}`]);
   }, 120_000);
 
   realProcessIt("failure completion does not recreate a task session reset after the executor released the task", async () => {
