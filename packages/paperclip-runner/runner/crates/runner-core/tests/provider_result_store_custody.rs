@@ -6,9 +6,9 @@ use paperclip_runner_core::codex_provider::CodexProviderConfig;
 use paperclip_runner_core::durable::{Command, CommandExecutor, DurableRunnerConfig, PolledEvent};
 use paperclip_runner_core::provider_backend::CodexCommandExecutor;
 use paperclip_runner_core::provider_bridge::{
-    authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet,
-    RESULT_STORE_DIRECTORY, RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES,
-    RESULT_STORE_UNACKNOWLEDGED_WARNING_CODE, TOOL_SET_SCHEMA,
+    authorized_tool_catalog_digest, AuthorizedTool, AuthorizedToolSet, RESULT_STORE_DIRECTORY,
+    RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES, RESULT_STORE_UNACKNOWLEDGED_WARNING_CODE,
+    TOOL_SET_SCHEMA,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -26,10 +26,17 @@ fn temporary_root(label: &str) -> PathBuf {
     root
 }
 
-fn provider_config(directory: &Path, state_directory: &Path, switches: &[&str]) -> CodexProviderConfig {
+fn provider_config(
+    directory: &Path,
+    state_directory: &Path,
+    switches: &[&str],
+) -> CodexProviderConfig {
     let mut args = vec![
         "--state-file".to_owned(),
-        directory.join("fake-state.json").to_string_lossy().into_owned(),
+        directory
+            .join("fake-state.json")
+            .to_string_lossy()
+            .into_owned(),
         "--call-log".to_owned(),
         directory.join("calls.log").to_string_lossy().into_owned(),
     ];
@@ -110,7 +117,9 @@ fn command(id: &str, sequence: u64, command_type: &str, payload: Value) -> Comma
     }
 }
 
-fn poll_and_ack(executor: &mut impl CommandExecutor) -> Result<Vec<PolledEvent>, paperclip_runner_core::durable::DurableRunnerError> {
+fn poll_and_ack(
+    executor: &mut impl CommandExecutor,
+) -> Result<Vec<PolledEvent>, paperclip_runner_core::durable::DurableRunnerError> {
     let events = executor.poll_events()?;
     executor.acknowledge_events(events.len())?;
     Ok(events)
@@ -120,7 +129,10 @@ fn wait_for_event(executor: &mut impl CommandExecutor, expected: &str) -> Polled
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         let events = poll_and_ack(executor).expect("poll executor events");
-        if let Some(event) = events.into_iter().find(|event| event.event_type == expected) {
+        if let Some(event) = events
+            .into_iter()
+            .find(|event| event.event_type == expected)
+        {
             return event;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -132,7 +144,10 @@ fn wait_for_turn_completed(executor: &mut impl CommandExecutor) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         let events = poll_and_ack(executor).expect("poll turn completion");
-        if events.iter().any(|event| event.event_type == "turn.completed") {
+        if events
+            .iter()
+            .any(|event| event.event_type == "turn.completed")
+        {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
@@ -148,19 +163,41 @@ fn start_first_turn(state_dir: &Path) -> (CodexCommandExecutor, PathBuf) {
         "companyId": "company-1",
         "actorId": "actor-1",
         "taskId": "task-1",
-    }).to_string();
+    })
+    .to_string();
     let provider = provider_config(
         &provider_dir,
         state_dir,
-        &["--require-dynamic-tool", "--emit-tool-call", "--expected-canonical-task-context", &canonical_context],
+        &[
+            "--require-dynamic-tool",
+            "--emit-tool-call",
+            "--expected-canonical-task-context",
+            &canonical_context,
+        ],
     );
     let mut executor = CodexCommandExecutor::with_runner_config(state_dir, &runner_config);
-    executor.execute(&command("prepare", 1, "run.prepare", json!({
-        "provider": provider,
-        "authorizedTools": task_context_tool_set(),
-    }))).expect("prepare authorized tool catalog");
-    executor.execute(&command("open", 2, "session.open", json!({}))).expect("open session");
-    executor.execute(&command("turn-1", 3, "turn.start", json!({"text": "Inspect the task."}))).expect("start first turn");
+    executor
+        .execute(&command(
+            "prepare",
+            1,
+            "run.prepare",
+            json!({
+                "provider": provider,
+                "authorizedTools": task_context_tool_set(),
+            }),
+        ))
+        .expect("prepare authorized tool catalog");
+    executor
+        .execute(&command("open", 2, "session.open", json!({})))
+        .expect("open session");
+    executor
+        .execute(&command(
+            "turn-1",
+            3,
+            "turn.start",
+            json!({"text": "Inspect the task."}),
+        ))
+        .expect("start first turn");
     let input = wait_for_event(&mut executor, "semantic_tool.input");
     assert_eq!(input.payload["semantic_tool"]["callId"], "semantic-call-1");
     (executor, state_dir.join(RESULT_STORE_DIRECTORY))
@@ -181,7 +218,13 @@ fn large_result(marker: &str) -> Value {
     })
 }
 
-fn deliver_result(executor: &mut CodexCommandExecutor, id: &str, sequence: u64, result: Value, ack: Option<Value>) -> Value {
+fn deliver_result(
+    executor: &mut CodexCommandExecutor,
+    id: &str,
+    sequence: u64,
+    result: Value,
+    ack: Option<Value>,
+) -> Value {
     let mut payload = json!({
         "callId": "semantic-call-1",
         "operationId": "get_task_context",
@@ -191,7 +234,10 @@ fn deliver_result(executor: &mut CodexCommandExecutor, id: &str, sequence: u64, 
     if let Some(ack) = ack {
         payload["resultStoreAcknowledgement"] = ack;
     }
-    executor.execute(&command(id, sequence, "semantic_tool.result", payload)).expect("deliver result").result
+    executor
+        .execute(&command(id, sequence, "semantic_tool.result", payload))
+        .expect("deliver result")
+        .result
 }
 
 fn saved_state(state_dir: &Path) -> Value {
@@ -199,7 +245,10 @@ fn saved_state(state_dir: &Path) -> Value {
 }
 
 fn single_stored_file(store: &Path) -> PathBuf {
-    let names = fs::read_dir(store).expect("store directory").map(|entry| entry.unwrap().file_name()).collect::<Vec<_>>();
+    let names = fs::read_dir(store)
+        .expect("store directory")
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
     assert_eq!(names.len(), 1, "expected exactly one stored result file");
     store.join(&names[0])
 }
@@ -223,16 +272,34 @@ fn next_turn_keeps_the_same_stored_digest_without_an_acknowledgement() {
     assert_eq!(fs::read(&stored).unwrap(), expected_bytes);
     let expected_digest = format!("sha256:{}", sha256_hex(&expected_bytes));
     let first_saved = saved_state(&state_dir);
-    assert_eq!(first_saved["toolBridge"]["completed"]["semantic-call-1"]["storedResult"]["sha256"], json!(expected_digest));
+    assert_eq!(
+        first_saved["toolBridge"]["completed"]["semantic-call-1"]["storedResult"]["sha256"],
+        json!(expected_digest)
+    );
 
     wait_for_turn_completed(&mut executor);
-    executor.execute(&command("turn-2", 5, "turn.start", json!({"text": "Next turn reads the retained body."}))).expect("start next turn");
-    assert!(stored.exists(), "the unacknowledged result body must survive the next turn's save");
+    executor
+        .execute(&command(
+            "turn-2",
+            5,
+            "turn.start",
+            json!({"text": "Next turn reads the retained body."}),
+        ))
+        .expect("start next turn");
+    assert!(
+        stored.exists(),
+        "the unacknowledged result body must survive the next turn's save"
+    );
     let next_bytes = fs::read(&stored).unwrap();
-    assert_eq!(next_bytes, expected_bytes, "the next turn reads the exact same stored bytes");
+    assert_eq!(
+        next_bytes, expected_bytes,
+        "the next turn reads the exact same stored bytes"
+    );
     let next_saved = saved_state(&state_dir);
     assert!(
-        next_saved["toolBridge"].get("resultStoreAcknowledgements").is_none(),
+        next_saved["toolBridge"]
+            .get("resultStoreAcknowledgements")
+            .is_none(),
         "an unacknowledged body has no acknowledgement to retire"
     );
 
@@ -249,19 +316,38 @@ fn acknowledged_matching_body_is_pruned_and_ack_is_retired_after_next_save() {
     let (mut executor, store) = start_first_turn(&state_dir);
     let result = large_result("ACK-RETIRE-BODY-4a19");
     let expected_bytes = serde_json::to_vec(&result).unwrap();
-    assert_eq!(deliver_result(&mut executor, "tool-result", 4, result.clone(), None)["status"], "delivered");
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result", 4, result.clone(), None)["status"],
+        "delivered"
+    );
     let stored = single_stored_file(&store);
     let ack = json!({
         "sha256": format!("sha256:{}", sha256_hex(&expected_bytes)),
         "bytes": expected_bytes.len(),
     });
-    assert_eq!(deliver_result(&mut executor, "tool-result-ack", 5, result, Some(ack))["status"], "duplicate");
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result-ack", 5, result, Some(ack))["status"],
+        "duplicate"
+    );
     let saved_with_ack = saved_state(&state_dir);
-    assert_eq!(saved_with_ack["toolBridge"]["resultStoreAcknowledgements"]["semantic-call-1"]["bytes"], json!(expected_bytes.len()));
+    assert_eq!(
+        saved_with_ack["toolBridge"]["resultStoreAcknowledgements"]["semantic-call-1"]["bytes"],
+        json!(expected_bytes.len())
+    );
 
     wait_for_turn_completed(&mut executor);
-    executor.execute(&command("turn-2", 6, "turn.start", json!({"text": "Save the next state."}))).expect("start next turn");
-    assert!(!stored.exists(), "an acknowledged matching body is pruned after the next save");
+    executor
+        .execute(&command(
+            "turn-2",
+            6,
+            "turn.start",
+            json!({"text": "Save the next state."}),
+        ))
+        .expect("start next turn");
+    assert!(
+        !stored.exists(),
+        "an acknowledged matching body is pruned after the next save"
+    );
     let saved_after = saved_state(&state_dir);
     assert!(saved_after["toolBridge"].get("resultStoreAcknowledgements").is_none(),
         "acknowledged entries must be retired from the saved state rather than growing to the state ceiling: {saved_after}");
@@ -279,14 +365,27 @@ fn changed_body_survives_pruning_after_mismatch() {
     let (mut executor, store) = start_first_turn(&state_dir);
     let result = large_result("CHANGED-BODY-6c33");
     let expected_bytes = serde_json::to_vec(&result).unwrap();
-    assert_eq!(deliver_result(&mut executor, "tool-result", 4, result.clone(), None)["status"], "delivered");
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result", 4, result.clone(), None)["status"],
+        "delivered"
+    );
     let stored = single_stored_file(&store);
     let ack = json!({"sha256": format!("sha256:{}", sha256_hex(&expected_bytes))});
-    assert_eq!(deliver_result(&mut executor, "tool-result-ack", 5, result, Some(ack))["status"], "duplicate");
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result-ack", 5, result, Some(ack))["status"],
+        "duplicate"
+    );
     let changed = b"changed after acknowledgement".to_vec();
     fs::write(&stored, &changed).unwrap();
     wait_for_turn_completed(&mut executor);
-    executor.execute(&command("turn-2", 6, "turn.start", json!({"text": "Save the next state."}))).expect("start next turn");
+    executor
+        .execute(&command(
+            "turn-2",
+            6,
+            "turn.start",
+            json!({"text": "Save the next state."}),
+        ))
+        .expect("start next turn");
     assert!(stored.exists(), "a changed body must survive pruning");
     assert_eq!(fs::read(&stored).unwrap(), changed);
 
@@ -313,14 +412,34 @@ fn small_inline_result_never_creates_a_body_file() {
         },
         "body": "tiny",
     });
-    assert_eq!(deliver_result(&mut executor, "tool-result", 4, result, None)["status"], "delivered");
-    assert_eq!(fs::read_dir(&store).map(|entries| entries.count()).unwrap_or(0), 0);
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result", 4, result, None)["status"],
+        "delivered"
+    );
+    assert_eq!(
+        fs::read_dir(&store)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
     let saved = saved_state(&state_dir);
     assert!(saved["toolBridge"]["completed"]["semantic-call-1"]["storedResult"].is_null());
 
     wait_for_turn_completed(&mut executor);
-    executor.execute(&command("turn-2", 5, "turn.start", json!({"text": "Save the next state."}))).expect("start next turn");
-    assert_eq!(fs::read_dir(&store).map(|entries| entries.count()).unwrap_or(0), 0);
+    executor
+        .execute(&command(
+            "turn-2",
+            5,
+            "turn.start",
+            json!({"text": "Save the next state."}),
+        ))
+        .expect("start next turn");
+    assert_eq!(
+        fs::read_dir(&store)
+            .map(|entries| entries.count())
+            .unwrap_or(0),
+        0
+    );
 
     let _ = executor.execute(&command("close", 6, "session.close", json!({})));
     let _ = executor.shutdown();
@@ -335,7 +454,10 @@ fn unacknowledged_store_over_bound_warns_and_keeps_every_body() {
     let (mut executor, store) = start_first_turn(&state_dir);
     fs::create_dir_all(&store).unwrap();
     let large_file = store.join("large.bin");
-    fs::File::create(&large_file).unwrap().set_len((RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES + 1) as u64).unwrap();
+    fs::File::create(&large_file)
+        .unwrap()
+        .set_len((RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES + 1) as u64)
+        .unwrap();
     let small_file = store.join("small.bin");
     fs::write(&small_file, b"12345").unwrap();
     let result = json!({
@@ -350,7 +472,10 @@ fn unacknowledged_store_over_bound_warns_and_keeps_every_body() {
         },
         "body": "tiny",
     });
-    assert_eq!(deliver_result(&mut executor, "tool-result", 4, result, None)["status"], "delivered");
+    assert_eq!(
+        deliver_result(&mut executor, "tool-result", 4, result, None)["status"],
+        "delivered"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut warning = None;
     while std::time::Instant::now() < deadline && warning.is_none() {
@@ -364,7 +489,10 @@ fn unacknowledged_store_over_bound_warns_and_keeps_every_body() {
     }
     let warning = warning.expect("unacknowledged store warning event");
     assert_eq!(warning.payload["count"], json!(2));
-    assert_eq!(warning.payload["bytes"], json!(RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES + 6));
+    assert_eq!(
+        warning.payload["bytes"],
+        json!(RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES + 6)
+    );
     assert!(large_file.exists());
     assert!(small_file.exists());
 
