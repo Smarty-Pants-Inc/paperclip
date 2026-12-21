@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { companySecrets, connectionGrants, toolConnections } from "@paperclipai/db";
 import { connectionCredentialConfigPath, type McpConnectionCredentialRef, type ToolCredentialSecretRef } from "@paperclipai/shared";
 import { unprocessable } from "../../../errors.js";
-import { isConnectionOAuthTokenPath } from "../../connection-credentials.js";
+import { findMarkedSignInTokens, isConnectionOAuthTokenPath } from "../../connection-credentials.js";
 import { RAILWAY_SSH_SECRET_PATH } from "../../railway-ssh.js";
 import { isRailwayConnection } from "../../railway.js";
 
@@ -225,6 +225,60 @@ export function assertSignInTokenRefsKept(current: ToolCredentialSecretRef[], ne
         code: "sign_in_token_replaced",
       });
     }
+  }
+}
+
+/**
+ * A connection's own sign-in token is named only at its own token path, by
+ * that connection: the access token at `oauth.access_token` (its secret ref
+ * and the header there), the refresh token at `oauth.refresh_token`. A token
+ * is such when a connection or a grant names it at a token path with the
+ * `madeByConnection` mark. Named anywhere else, a reconnect would find it held
+ * there, write a new token beside it, and leave the old one where Remove no
+ * longer finds it as the connection's own.
+ *
+ * Refuses, before anything is written, a write whose lists name such a token
+ * at any other path, on this connection or any other, and an edit that names
+ * another secret at a path where this connection holds its own marked token.
+ * It reads the lists the write sends, whatever the stored result would be. A
+ * naming the row already holds in the same list, at the same path, is not
+ * refused, so a row written before this rule can be sent back as it is.
+ * `connection` is the row as read under the edit's lock, or null for a new
+ * connection or grant.
+ */
+export async function assertSignInTokensOnlyAtTheirPaths(
+  dbClient: Pick<Db, "select">,
+  companyId: string,
+  connection: Pick<typeof toolConnections.$inferSelect, "id" | "credentialRefs" | "credentialSecretRefs"> | null,
+  sent: {
+    credentialRefs?: Array<{ name: string; secretId: string }>;
+    credentialSecretRefs?: Array<{ configPath: string; secretId: string }>;
+  },
+) {
+  const naming = (list: string, path: string, secretId: string) => JSON.stringify([list, path, secretId]);
+  const namings = [
+    ...(sent.credentialRefs ?? []).map((ref) => ({ list: "credentialRefs", path: connectionCredentialConfigPath(ref), secretId: ref.secretId })),
+    ...(sent.credentialSecretRefs ?? []).map((ref) => ({ list: "credentialSecretRefs", path: samePath(ref.configPath), secretId: ref.secretId })),
+  ];
+  const held = new Set(connection ? [
+    ...connection.credentialRefs.map((ref) => naming("credentialRefs", connectionCredentialConfigPath(ref), ref.secretId)),
+    ...connection.credentialSecretRefs.map((ref) => naming("credentialSecretRefs", samePath(ref.configPath), ref.secretId)),
+  ] : []);
+  const added = namings.filter((entry) => !held.has(naming(entry.list, entry.path, entry.secretId)));
+  if (added.length === 0) return;
+  const own = (connection?.credentialSecretRefs ?? [])
+    .filter((ref) => ref.madeByConnection === true && isConnectionOAuthTokenPath(ref.configPath));
+  if (added.some((entry) => own.some((ref) => samePath(ref.configPath) === entry.path && ref.secretId !== entry.secretId))) {
+    throw unprocessable("This connection's sign-in made this credential. Reconnect the app to change it.", {
+      code: "sign_in_token_replaced",
+    });
+  }
+  const tokens = await findMarkedSignInTokens(dbClient, companyId, added.map((entry) => entry.secretId));
+  if (added.some((entry) => (tokens.get(entry.secretId) ?? []).some((holder) =>
+    holder.connectionId !== connection?.id || samePath(holder.configPath) !== entry.path))) {
+    throw unprocessable("A connection's sign-in made this credential. It can be named only at its own token path on that connection.", {
+      code: "sign_in_token_named_elsewhere",
+    });
   }
 }
 

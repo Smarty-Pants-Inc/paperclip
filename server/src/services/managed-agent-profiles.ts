@@ -3,6 +3,7 @@ import type { Db } from "@paperclipai/db";
 import { companySecrets, managedAgentProfiles } from "@paperclipai/db";
 
 import { conflict, notFound, unprocessable } from "../errors.js";
+import { isNoMarkedSignInToken } from "./connection-credentials.js";
 import {
   assertClaudeManagedQualification,
   assertProfileMetadataContainsNoSecrets,
@@ -213,6 +214,11 @@ export function managedAgentProfileService(db: Db) {
         eq(companySecrets.id, apiKeySecretId),
         eq(companySecrets.scope, "company"),
         eq(companySecrets.status, "active"),
+        // A connection's sign-in token is named only by that connection, at
+        // its own token path: a profile that held it would keep a reconnect
+        // from rotating it in place, and the token it replaced would outlive
+        // the connection once the profile moved to another key.
+        isNoMarkedSignInToken(companySecrets.id, companyId),
       ))
       .limit(1);
     if (!secret[0]) throw unprocessable("Managed Agent API-key secret reference is invalid");

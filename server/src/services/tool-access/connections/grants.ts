@@ -4,6 +4,7 @@ import type { secretService } from "../../secrets.js";
 import type { ConnectionManagementContext } from "../../connection-management.js";
 import { connectionActorUserId } from "../actor.js";
 import { toConnectionGrant } from "./projection.js";
+import { assertSignInTokensOnlyAtTheirPaths } from "./organization-grant.js";
 import { actorBinding } from "../actor.js";
 import { vercelConnectResourcesFor } from "../vercel-credentials.js";
 import type { ActorInfo } from "../types.js";
@@ -456,6 +457,9 @@ replaceConnectionGrantMembers: async (
         connection.companyId,
         credentialSecretRefs,
       );
+      // A connection's sign-in token is named only by that connection, at its
+      // own token path: an installation grant names none.
+      await assertSignInTokensOnlyAtTheirPaths(db, connection.companyId, null, { credentialSecretRefs });
       if (input.isDefault) {
         await db
           .update(connectionGrants)

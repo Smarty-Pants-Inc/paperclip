@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, assertSignInTokensOnlyAtTheirPaths, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -5068,6 +5068,8 @@ export function toolAccessService(
         ...(input.credentialRefs ?? []),
         ...(input.credentialSecretRefs ?? []),
       ]);
+      // Another connection's sign-in token is named only at its own path, by it.
+      await assertSignInTokensOnlyAtTheirPaths(db, companyId, null, input);
       if (transport === "mcp_remote")
         await assertRemoteConnectionEndpointsAllowed(config);
       if (transport === "local_stdio") await stdioTemplateId(companyId, config);
@@ -5253,6 +5255,9 @@ export function toolAccessService(
           ...current.credentialSecretRefs.filter((ref) => isConnectionOAuthTokenPath(ref.configPath)),
           ...current.credentialRefs.filter((ref) => isConnectionOAuthTokenPath(credentialRefConfigPath(ref))),
         ].map((ref) => ref.secretId);
+        // A sign-in token is named only at its own path: read from the lists
+        // this edit sends, before either is applied.
+        await assertSignInTokensOnlyAtTheirPaths(database, existing.companyId, current, input);
         const requestedCredentials = {
           credentialRefs: input.credentialRefs ?? current.credentialRefs,
           // A sign-in token's marked ref the edit leaves out stays.

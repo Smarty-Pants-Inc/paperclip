@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, ne, or } from "drizzle-orm";
-import { companySecrets, companySecretVersions, companySecretProposals, managedAgentProfiles, routineTriggers, userSecretDefinitions, type Db, type connectionGrants, type toolConnections } from "@paperclipai/db";
+import { and, eq, inArray, isNull, ne, or, sql, type AnyColumn } from "drizzle-orm";
+import { companySecrets, companySecretVersions, companySecretProposals, connectionGrants, managedAgentProfiles, routineTriggers, toolConnections, userSecretDefinitions, type Db } from "@paperclipai/db";
 import type { ToolCredentialSecretRef } from "@paperclipai/shared";
 import { connectionCredentialConfigPath } from "@paperclipai/shared";
 import { unprocessable } from "../errors.js";
@@ -11,6 +11,57 @@ export { connectionCredentialConfigPath } from "@paperclipai/shared";
 /** The config paths at which a connection keeps its sign-in tokens. */
 export function isConnectionOAuthTokenPath(configPath: string) {
   return (CONNECTION_OAUTH_TOKEN_CONFIG_PATHS as readonly string[]).includes(configPath);
+}
+
+/**
+ * The sign-in tokens among `secretIds`: each a secret that a connection of the
+ * company, or a grant of one, names at a sign-in token path with the
+ * `madeByConnection` mark, which only that connection's own sign-in, setup or
+ * reconnect writes when it makes the secret. Each is mapped to the
+ * connections that hold it so and the path each names it at. It goes by the
+ * mark alone, never by a key or a name.
+ */
+export async function findMarkedSignInTokens(
+  db: Pick<Db, "select">,
+  companyId: string,
+  secretIds: string[],
+): Promise<Map<string, Array<{ connectionId: string; configPath: string }>>> {
+  const ids = [...new Set(secretIds)];
+  const found = new Map<string, Array<{ connectionId: string; configPath: string }>>();
+  if (ids.length === 0) return found;
+  const marked = (refs: AnyColumn) => sql`exists (select 1 from jsonb_array_elements(${refs}) as ref
+    where ref->>'secretId' in (${sql.join(ids.map((id) => sql`${id}`), sql`, `)})
+    and ref->>'madeByConnection' = 'true'
+    and ref->>'configPath' in (${sql.join(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS.map((path) => sql`${path}`), sql`, `)}))`;
+  const rows = [
+    ...await db.select({ connectionId: toolConnections.id, refs: toolConnections.credentialSecretRefs }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), marked(toolConnections.credentialSecretRefs))),
+    ...await db.select({ connectionId: connectionGrants.connectionId, refs: connectionGrants.credentialSecretRefs }).from(connectionGrants)
+      .where(and(eq(connectionGrants.companyId, companyId), marked(connectionGrants.credentialSecretRefs))),
+  ];
+  for (const row of rows) {
+    for (const ref of row.refs ?? []) {
+      if (ref.madeByConnection !== true || !isConnectionOAuthTokenPath(ref.configPath) || !ids.includes(ref.secretId)) continue;
+      found.set(ref.secretId, [...(found.get(ref.secretId) ?? []), { connectionId: row.connectionId, configPath: ref.configPath }]);
+    }
+  }
+  return found;
+}
+
+/**
+ * A condition, for a query over company secrets, that the secret in
+ * `secretId` is no sign-in token of a connection of `companyId`: that no
+ * connection or grant of the company names it at a sign-in token path with
+ * the `madeByConnection` mark (as `findMarkedSignInTokens` reads it).
+ */
+export function isNoMarkedSignInToken(secretId: AnyColumn, companyId: string) {
+  const tokenPaths = sql.join(CONNECTION_OAUTH_TOKEN_CONFIG_PATHS.map((path) => sql`${path}`), sql`, `);
+  const markedIn = (refs: AnyColumn) => sql`ref->>'secretId' = ${secretId}::text
+    and ref->>'madeByConnection' = 'true' and ref->>'configPath' in (${tokenPaths})`;
+  return sql`not exists (select 1 from ${toolConnections}, jsonb_array_elements(${toolConnections.credentialSecretRefs}) as ref
+      where ${toolConnections.companyId} = ${companyId} and ${markedIn(toolConnections.credentialSecretRefs)})
+    and not exists (select 1 from ${connectionGrants}, jsonb_array_elements(${connectionGrants.credentialSecretRefs}) as ref
+      where ${connectionGrants.companyId} = ${companyId} and ${markedIn(connectionGrants.credentialSecretRefs)})`;
 }
 
 type CredentialDb = Parameters<typeof secretService>[0];
