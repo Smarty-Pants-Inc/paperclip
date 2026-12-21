@@ -1516,7 +1516,12 @@ function inlineAgentFileMimeType(filename: string): string | null {
       buildAgentAccessState(agent),
       // The rename check's own answer, for a caller who may read the agent's configuration (every company member):
       // the UI cannot learn it from the SMARTIES list, which leaves out a person who took their primary agent off it.
-      options?.restricted ? undefined : agentNameFixed(db, agent),
+      // It only tells the page whether to offer a rename (the rename itself is checked again), so a failed read leaves
+      // the field out and the page uses the list instead; it never fails the agent read.
+      options?.restricted ? undefined : agentNameFixed(db, agent).catch((error: unknown) => {
+        logger.warn({ err: error, agentId: agent.id }, "agent detail served without nameFixed: its read failed");
+        return undefined;
+      }),
     ]);
 
     const baseAgent = redactAgentRowForResponse(
