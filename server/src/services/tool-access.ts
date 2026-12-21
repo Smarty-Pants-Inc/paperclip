@@ -35,7 +35,7 @@ import { actorBinding } from "./tool-access/actor.js";
 import { toApplication } from "./tool-access/applications/projection.js";
 import { groupedActions } from "./tool-access/catalog/action-summary.js";
 import { createConnectionSetupPolicy, assertSupportedConnection } from "./tool-access/connections/setup-policy.js";
-import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
+import { alignSharedCredentialRefs, assertCompanyScopedSecretRefs, assertDefaultOrganizationGrantKeeps, assertSignInTokenRefsKept, changedCredentialPaths, createOrganizationGrantStore, dropRemovedCredentialSecretRefs, keepConnectionMadeMarks, keepOmittedSignInTokenRefs, reconcileDefaultOrganizationGrant } from "./tool-access/connections/organization-grant.js";
 import { createAgentGrantStore, reauthorizeAgentGrant } from "./tool-access/connections/agent-grant.js";
 import { createPersonalConnectionIdentity } from "./tool-access/connections/personal-identity.js";
 import { createOAuthStateStore } from "./tool-access/oauth/state.js";
@@ -5265,10 +5265,13 @@ export function toolAccessService(
               : current.credentialSecretRefs,
         };
         // The list this edit names decides which secret is current at a path.
-        return alignsCredentials
-          ? alignSharedCredentialRefs(database, existing.companyId, requestedCredentials,
+        const credentials = alignsCredentials
+          ? await alignSharedCredentialRefs(database, existing.companyId, requestedCredentials,
             input.credentialSecretRefs !== undefined ? "credentialSecretRefs" : "credentialRefs", current.credentialSecretRefs)
           : requestedCredentials;
+        // Another secret at a path where the connection's own sign-in token is named is refused.
+        assertSignInTokenRefsKept(current.credentialSecretRefs, credentials.credentialSecretRefs);
+        return credentials;
       };
       const write = async (database: Db) => {
         const credentials = await credentialsUnderLock(database);

@@ -207,6 +207,28 @@ export function keepOmittedSignInTokenRefs(
 }
 
 /**
+ * Refuses an edit that would name another secret at a sign-in token path where
+ * the connection holds a ref marked as naming a token its own sign-in made.
+ * Its refs are the only way Remove finds such a token, and the edit would take
+ * them away while the token stays. `next` is the connection's secret refs as
+ * the edit would write them, after either credential list was applied. A
+ * reconnect or a new sign-in changes such a token in place. An older
+ * sign-in's unmarked token can still be replaced; it is then restricted
+ * (`restrictConnectionTokensLeftWithoutRef`).
+ */
+export function assertSignInTokenRefsKept(current: ToolCredentialSecretRef[], next: ToolCredentialSecretRef[]) {
+  for (const ref of current) {
+    if (ref.madeByConnection !== true || !isConnectionOAuthTokenPath(ref.configPath)) continue;
+    const replacement = next.find((candidate) => samePath(candidate.configPath) === samePath(ref.configPath));
+    if (replacement && replacement.secretId !== ref.secretId) {
+      throw unprocessable("This connection's sign-in made this credential. Reconnect the app to change it.", {
+        code: "sign_in_token_replaced",
+      });
+    }
+  }
+}
+
+/**
  * A shared connection's header or URL credential has a secret ref at its config
  * path naming the same secret. When an edit of `credentialRefs` removes that
  * credential or moves it to another path, the ref at the old path goes with
