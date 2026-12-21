@@ -281,14 +281,19 @@ export class PaperclipControlPlanePort implements ControlPlanePort {
       onOwnerLost?: () => void;
       /** How long a text delta that is not the first after another event may wait for its batch. */
       streamingBatchMs?: number;
+      // Fork: resumed-run flag for secret-tail matching.
+      /** True when this run continues an earlier execution whose stream may hold part of a bound secret. */
+      resumedRun?: boolean;
     } = {},
   ) {
     this.#streamingBatchMs = options.streamingBatchMs ?? STREAMING_EVENT_BATCH_MS;
     this.#db = db;
     this.#assertControllerActive = options.assertControllerActive;
     this.#assertRunAdmissionActive = options.assertRunAdmissionActive ?? options.assertControllerActive;
+    // Fork: resumed-suffix masking only for resumed runs.
+    // A fresh run's first stream cannot be the tail of a secret; keep every protection when the run resumes.
     this.#identityRedactor = attachRunOutputRedactor(binding.runId,
-      createAgentIdentityRedactor(options.privateKeyPem, options.secrets, { maskResumedSuffixes: true }));
+      createAgentIdentityRedactor(options.privateKeyPem, options.secrets, { maskResumedSuffixes: options.resumedRun !== false }));
     this.#binding = structuredClone(binding);
     this.#onCommittedEvent = options.onCommittedEvent;
     this.#onEventPersistence = options.onEventPersistence;
