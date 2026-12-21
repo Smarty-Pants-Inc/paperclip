@@ -1,6 +1,6 @@
 import { and, asc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions, type Db } from "@paperclipai/db";
-import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { readRemoteWorkspaceAuthority, remoteWorkspaceRunReferenceSchema } from "@paperclipai/shared";
 import { logger } from "../../middleware/logger.js";
 import { persistActivity, publishActivity } from "../activity-log.js";
 import { issueService } from "../issues.js";
@@ -123,7 +123,30 @@ async function continueOne(tx: Db, input: { actionId: string; companyId: string;
     .where(and(eq(executionWorkspaces.companyId, input.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId))).for("update");
   let authority = workspace ? readRemoteWorkspaceAuthority(workspace.metadata) : null;
   if (workspace && authority?.dirty && authority.writerRunId) {
-    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority });
+    // A follow-up that reuses this task's own workspace may be the ended
+    // writer's retry child. Only fence that writer when the task, the
+    // workspace and the retry link all prove it is this follow-up's own
+    // predecessor; any other task's workspace or unrelated writer still holds.
+    let ownFollowUpSuccessorIds: string[] | undefined;
+    const writerRunId = authority.writerRunId;
+    if (workspace.sourceIssueId === issue.id && run.retryOfRunId === writerRunId) {
+      const [writer] = await tx.select({ id: heartbeatRuns.id, issueId: heartbeatRuns.issueId,
+        nativeIssueId: heartbeatRuns.nativeIssueId,
+        contextIssueId: sql<string | null>`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId')`,
+      }).from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, input.companyId), eq(heartbeatRuns.id, writerRunId)));
+      const writerIssueId = writer?.nativeIssueId ?? writer?.issueId ?? writer?.contextIssueId;
+      const followUpProfile = run.runnerProfileJson?.remoteWorkspace;
+      const parsedFollowUp = followUpProfile === undefined || followUpProfile === null
+        ? null : remoteWorkspaceRunReferenceSchema.safeParse(followUpProfile);
+      const followUpFitsWorkspace = followUpProfile === undefined || followUpProfile === null
+        || (parsedFollowUp?.success === true && parsedFollowUp.data.workspaceId === workspace.id
+          && parsedFollowUp.data.epoch === authority.epoch);
+      if (writer && writerIssueId === issue.id && followUpFitsWorkspace) {
+        ownFollowUpSuccessorIds = [run.id];
+      }
+    }
+    const released = await releaseSupersededRemoteWorkspaceWriter(tx, { workspace, authority,
+      successorRunIds: ownFollowUpSuccessorIds });
     if (released) authority = released.authority;
   }
   if (!authority || (await readRemoteWorkspaceWriterHold(tx, { companyId: input.companyId, authority })).kind !== "free") return null;

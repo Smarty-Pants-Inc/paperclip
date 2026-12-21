@@ -1,13 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { eq, sql } from "drizzle-orm";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { and, eq, ne, sql } from "drizzle-orm";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
-  agents, companies, createDb, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions,
+  agents, authUsers, companies, companyMemberships, createDb, executionWorkspaces, heartbeatRuns, issueRecoveryActions, issues, statusDecisions,
 } from "@paperclipai/db";
+import { readRemoteWorkspaceAuthority } from "@paperclipai/shared";
+import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
+import { createStorageService } from "../storage/service.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
 import { deliverReconciledExecutions } from "../services/execution-recovery-resolution.js";
+import { reserveRemoteWorkspace } from "../services/remote-workspaces.js";
 import { REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE } from "../services/remote-workspace-writer-hold.js";
 import { strandedHoldContinuesAutomatically } from "../services/recovery/stranded-hold-continuation.js";
+import { RELEASED_WORKSPACE_WRITER_OUTCOME } from "../services/recovery/released-writer-escalation.js";
 import { recoveryPostgresSupport, startRecoveryPostgres } from "./helpers/recovery-postgres.js";
 
 const describePostgres = recoveryPostgresSupport.supported ? describe : describe.skip;
@@ -30,24 +39,40 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
     db = createDb(temporary.connectionString);
   }, 240_000);
 
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
   afterAll(async () => {
     await db?.$client.end({ timeout: 0 });
     await temporary?.cleanup();
   });
 
-  async function seedCompany() {
-    const companyId = randomUUID(), agentId = randomUUID();
-    await db.insert(companies).values({ id: companyId, name: "Stranded follow-up", issuePrefix: `F${companyId.slice(0, 7)}` });
-    await db.insert(agents).values({ id: agentId, companyId, name: "Builder", adapterType: "codex_local", status: "idle",
-      adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
-    return { companyId, agentId };
+  async function eventually(description: string, condition: () => boolean | Promise<boolean>, timeoutMs = 15_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (await condition()) return;
+      await new Promise<void>(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(`Timed out waiting for ${description}`);
   }
 
-  async function seedIssue(companyId: string, agentId: string) {
+  async function seedCompany() {
+    const companyId = randomUUID(), agentId = randomUUID(), userId = `owner-${companyId}`;
+    await db.insert(authUsers).values({ id: userId, name: "Owner", email: `${userId}@example.test`, createdAt: new Date(), updatedAt: new Date() });
+    await db.insert(companies).values({ id: companyId, name: "Stranded follow-up", defaultResponsibleUserId: userId,
+      issuePrefix: `F${companyId.slice(0, 7)}` });
+    await db.insert(companyMemberships).values({ companyId, principalId: userId, principalType: "user", status: "active", membershipRole: "owner" });
+    await db.insert(agents).values({ id: agentId, companyId, name: "Builder", adapterType: "codex_local", status: "idle",
+      adapterConfig: {}, runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } } });
+    return { companyId, agentId, userId };
+  }
+
+  async function seedIssue(companyId: string, agentId: string, responsibleUserId?: string) {
     const issueId = randomUUID();
     await db.insert(issues).values({ id: issueId, companyId, title: "Continue the task", status: "in_progress",
-      assigneeAgentId: agentId, executionWorkspacePreference: "reuse_existing", issueNumber: 1,
-      identifier: `F${companyId.slice(0, 7)}-1` });
+      assigneeAgentId: agentId, responsibleUserId, executionWorkspacePreference: "reuse_existing",
+      issueNumber: parseInt(issueId.slice(0, 6), 16), identifier: `F${companyId.slice(0, 7)}-${issueId.slice(0, 8)}` });
     return issueId;
   }
 
@@ -94,7 +119,7 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
 
   it("continues the automatically continuable stranded hold once when the failed follow-up reuses the succeeded run's remote workspace", async () => {
     const f = await seedCompany();
-    const issueId = await seedIssue(f.companyId, f.agentId);
+    const issueId = await seedIssue(f.companyId, f.agentId, f.userId);
     const now = Date.now();
     const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "lease-1", remoteCwd: "/workspaces/task" };
     const snapshotId = randomUUID();
@@ -107,7 +132,7 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
     const succeededId = await succeededRun(f, issueId, { finishedAt: new Date(now - 120 * 60_000),
       workspaceId: workspace.id, location, snapshotId });
     await db.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: {
-      ...object(workspace.metadata).remoteWorkspace, writerRunId: succeededId } } })
+      ...object(object(workspace.metadata).remoteWorkspace), writerRunId: succeededId } } })
       .where(eq(executionWorkspaces.id, workspace.id));
     await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
     await nativeFollowUpDecision(f, issueId, succeededId, new Date(now - 120 * 60_000));
@@ -126,52 +151,176 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
         epoch: 2, state: "prepared", snapshotId } },
       resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
 
-    const sweepWakes: unknown[] = [];
-    const enqueueWakeup = vi.fn(async (agentId: string, options: unknown) => {
-      sweepWakes.push({ agentId, options });
-      return { id: randomUUID() } as never;
+    const home = await mkdtemp(path.join(tmpdir(), "paperclip-stranded-followup-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    vi.stubEnv("DATABASE_URL", temporary.connectionString);
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(home, f.companyId))), provider: "s3" as const };
+    const reservationAttempts: Array<{ runId: string; succeeded: boolean; error?: string; holdStatus: string | null;
+      authorityAtStart: ReturnType<typeof readRemoteWorkspaceAuthority> }> = [];
+    let holdId: string | null = null;
+    let gateEntered: string | null = null;
+    const gate: { release: (() => void) | null } = { release: null };
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async (runId) => {
+        const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+        const runIssueId = run?.issueId ?? run?.nativeIssueId ?? object(run?.contextSnapshot).issueId;
+        if (!run || runIssueId !== issueId || runId === succeededId || runId === followUpId) return;
+        const [hold] = holdId ? await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, holdId)) : [];
+        const [wsAtStart] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+        const authorityAtStart = readRemoteWorkspaceAuthority(wsAtStart!.metadata);
+        try {
+          const reserved = await reserveRemoteWorkspace({ db, storage, companyId: f.companyId, issueId, runId,
+            agentId: f.agentId, environmentId: location.environmentId, projectId: null, projectWorkspaceId: null,
+            existingWorkspaceId: workspace.id, source: { kind: "empty" } });
+          expect(reserved.id).toBe(workspace.id);
+          reservationAttempts.push({ runId, succeeded: true, holdStatus: hold?.status ?? null, authorityAtStart });
+        } catch (error) {
+          reservationAttempts.push({ runId, succeeded: false, error: error instanceof Error ? error.message : String(error),
+            holdStatus: hold?.status ?? null, authorityAtStart });
+          throw error;
+        }
+        gateEntered = runId;
+        await new Promise<void>(resolve => { gate.release = resolve; });
+        throw new Error("test_stop_after_reservation");
+      },
     });
-    // Production wiring: the bounded retry scheduler declines; the sweep owns continuation.
-    const recovery = recoveryService(db, { enqueueWakeup, scheduleRecoveryRetry: async () => null } as never);
+    try {
+      // Stranded-work recovery raises the board-owned hold after the failed setup run.
+      const stranded = await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
+      expect(stranded.escalated).toBe(1);
+      const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
+      expect(hold).toMatchObject({ kind: "stranded_assigned_issue", status: "active", ownerType: "board" });
+      holdId = hold!.id;
+      const [followUp] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, followUpId));
+      expect(strandedHoldContinuesAutomatically(hold!, {
+        agentId: followUp!.agentId, status: followUp!.status, errorCode: followUp!.errorCode, error: followUp!.error,
+        finishedAt: followUp!.finishedAt, executionRecovery: object(object(followUp!.resultJson).executionRecovery) as never,
+        retryOfRunId: followUp!.retryOfRunId, scheduledRetryReason: followUp!.scheduledRetryReason,
+        contextSnapshot: followUp!.contextSnapshot, runnerProfileJson: followUp!.runnerProfileJson,
+      }, f.agentId, new Date()), "the hold reads as automatically continuable").toBe(true);
 
-    // Stranded-work recovery raises the board-owned hold after the failed setup run.
-    const stranded = await recovery.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
-    expect(stranded.escalated).toBe(1);
+      const firstCheck = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      await eventually("the started run to reach the workspace reservation", () => reservationAttempts.length > 0);
+      if (reservationAttempts[0]!.succeeded) {
+        await eventually("the reserving start to park", () => gateEntered !== null);
+      }
+
+      // A second sweep pass must not launch another durable start.
+      const secondCheck = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
+      await deliverReconciledExecutions(db, heartbeat.wakeup);
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const [afterHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
+      const [afterWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      const newStarts = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.issueId, issueId),
+        ne(heartbeatRuns.id, succeededId), ne(heartbeatRuns.id, followUpId)));
+      const attempt = reservationAttempts[0];
+
+      expect.soft(firstCheck?.outcome, "the sweep must continue the automatically continuable hold").toBe("repaired");
+      expect.soft(secondCheck?.outcome, "the second pass sees the durable start").not.toBe("repaired");
+      expect.soft(newStarts, "the task has exactly one durable start after the second pass").toHaveLength(1);
+      expect.soft(attempt?.succeeded, "the durable start's workspace reservation succeeds").toBe(true);
+      expect.soft(attempt?.error).toBeUndefined();
+      expect.soft(attempt?.holdStatus, "the hold is resolved when the start runs").toBe("resolved");
+      expect.soft(attempt?.authorityAtStart, "the predecessor writer is fenced and released before the hold resolves")
+        .toMatchObject({ epoch: 3, writerRunId: null, dirty: false, location: null });
+      expect.soft(afterHold, "the hold resolves through the locked released-writer path")
+        .toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: RELEASED_WORKSPACE_WRITER_OUTCOME });
+      expect.soft(afterHold?.evidence).toMatchObject({ releasedWorkspaceWriter: {
+        schema: "paperclip.released-workspace-writer.v1", runId: followUpId, workspaceEpoch: 3, wake: "delivered" } });
+      expect.soft(afterIssue?.status, "the task leaves the block for its continuation").not.toBe("blocked");
+      expect.soft(readRemoteWorkspaceAuthority(afterWorkspace!.metadata), "the new start owns the workspace after release")
+        .toMatchObject({ epoch: 4, writerRunId: newStarts[0]?.id, dirty: false, location: null });
+      expect.soft(afterWorkspace!.metadata?.remoteWorkspaceAbandonedEpochs).toEqual([expect.objectContaining({
+        epoch: 2, runId: succeededId, snapshotId })] );
+    } finally {
+      const release = gate.release;
+      if (release) release();
+      await heartbeat.drainActiveRunExecutions();
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it.each([
+    ["another task's workspace", "foreign-workspace"],
+    ["a writer that belongs to another task", "foreign-writer"],
+    ["a writer that is not the follow-up's predecessor", "missing-retry-link"],
+  ] as const)("still refuses %s", async (_label, variant) => {
+    const f = await seedCompany();
+    const issueId = await seedIssue(f.companyId, f.agentId, f.userId);
+    const otherIssueId = await seedIssue(f.companyId, f.agentId, f.userId);
+    const now = Date.now();
+    const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "lease-1", remoteCwd: "/workspaces/task" };
+    const snapshotId = randomUUID();
+    const [workspace] = await db.insert(executionWorkspaces).values({ companyId: f.companyId,
+      sourceIssueId: variant === "foreign-workspace" ? otherIssueId : issueId,
+      name: "Task workspace", mode: "isolated_workspace", strategyType: "project_primary", status: "active",
+      providerType: "cloud_sandbox", metadata: { remoteWorkspace: {
+        schema: "paperclip.remote-workspace.v1", epoch: 2, snapshotId, source: { kind: "empty" },
+        location, writerRunId: "", dirty: true } } }).returning();
+    const writerIssueId = variant === "foreign-writer" ? otherIssueId : issueId;
+    const succeededId = await succeededRun(f, writerIssueId, { finishedAt: new Date(now - 120 * 60_000),
+      workspaceId: workspace.id, location, snapshotId });
+    await db.update(executionWorkspaces).set({ metadata: { ...workspace.metadata, remoteWorkspace: {
+      ...object(object(workspace.metadata).remoteWorkspace), writerRunId: succeededId } } })
+      .where(eq(executionWorkspaces.id, workspace.id));
+    await db.update(issues).set({ executionWorkspaceId: workspace.id }).where(eq(issues.id, issueId));
+    const notPredecessorId = variant === "missing-retry-link"
+      ? await succeededRun(f, issueId, { finishedAt: new Date(now - 150 * 60_000) }) : null;
+    const followUpId = randomUUID();
+    await db.insert(heartbeatRuns).values({ id: followUpId, companyId: f.companyId, agentId: f.agentId, issueId,
+      nativeIssueId: issueId, runtimeMode: "native", status: "failed", errorCode: "setup_failed",
+      error: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
+      retryOfRunId: notPredecessorId ?? succeededId,
+      createdAt: new Date(now - 5 * 60_000), startedAt: new Date(now - 5 * 60_000 + 500),
+      finishedAt: new Date(now - 4 * 60_000),
+      contextSnapshot: { issueId, taskId: issueId, wakeReason: "issue_continuation_needed" },
+      runnerProfileJson: { remoteWorkspace: { schema: "paperclip.remote-workspace-run.v1", workspaceId: workspace.id,
+        leaseId: location.leaseId, providerLeaseId: location.providerLeaseId, remoteCwd: location.remoteCwd,
+        epoch: 2, state: "prepared", snapshotId } },
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } } });
+
+    const heartbeat = heartbeatService(db);
+    await heartbeat.reconcileStrandedAssignedIssues({ companyId: f.companyId, issueId, skipRelatedRecovery: true });
     const [hold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId));
     expect(hold).toMatchObject({ kind: "stranded_assigned_issue", status: "active", ownerType: "board" });
-    const [followUp] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, followUpId));
-    expect(strandedHoldContinuesAutomatically(hold!, {
-      agentId: followUp!.agentId, status: followUp!.status, errorCode: followUp!.errorCode, error: followUp!.error,
-      finishedAt: followUp!.finishedAt, executionRecovery: object(object(followUp!.resultJson).executionRecovery) as never,
-      retryOfRunId: followUp!.retryOfRunId, scheduledRetryReason: followUp!.scheduledRetryReason,
-      contextSnapshot: followUp!.contextSnapshot, runnerProfileJson: followUp!.runnerProfileJson,
-    }, f.agentId, new Date()), "the hold reads as automatically continuable").toBe(true);
 
-    const { listed, check } = await runAssignedWorkSweep(recovery, f, issueId);
-    const delivered: unknown[] = [];
-    await deliverReconciledExecutions(db, (async (agentId: string, options: unknown) => {
-      const opts = options as Record<string, unknown>;
-      const [run] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId, issueId,
-        nativeIssueId: issueId, runtimeMode: "native", status: "queued",
-        contextSnapshot: (opts.contextSnapshot as Record<string, unknown> | undefined) ?? { issueId }, createdAt: new Date() }).returning();
-      delivered.push(run.id);
-      return run;
-    }) as never);
-    const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const check = await heartbeat.checkAssignedWorkInvariant({ companyId: f.companyId, issueId });
     const [afterHold] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold!.id));
-    const continuations = sweepWakes.length + delivered.length;
+    const [afterWorkspace] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+    const starts = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.issueId, issueId)))
+      .filter(run => run.id !== succeededId && run.id !== followUpId && run.id !== notPredecessorId);
+    expect(check?.outcome).toBe("left_to_hold_owner");
+    expect(afterHold).toMatchObject({ status: "active", ownerType: "board" });
+    expect(readRemoteWorkspaceAuthority(afterWorkspace!.metadata)).toMatchObject({
+      epoch: 2, writerRunId: succeededId, dirty: true, location });
+    expect(starts).toEqual([]);
 
-    expect.soft(listed, "the assigned-work sweep sees the blocked task as a suspect").toBe(true);
-    expect.soft(check?.outcome, "the sweep must continue the automatically continuable hold").toBe("repaired");
-    expect.soft(afterHold, "the stranded hold must be resolved as continued once")
-      .toMatchObject({ status: "resolved", outcome: "restored", resolutionNote: "stranded_transient_continued" });
-    expect.soft(afterIssue?.status, "the task must leave the block for its continuation").not.toBe("blocked");
-    expect.soft(continuations, "the task must be continued exactly once").toBe(1);
+    // Even a direct reservation of the task's workspace still refuses.
+    const [probe] = await db.insert(heartbeatRuns).values({ companyId: f.companyId, agentId: f.agentId, issueId,
+      nativeIssueId: issueId, runtimeMode: "legacy", status: "running",
+      contextSnapshot: { issueId, taskId: issueId } }).returning();
+    const home = await mkdtemp(path.join(tmpdir(), "paperclip-stranded-refuse-"));
+    vi.stubEnv("PAPERCLIP_SECRETS_MASTER_KEY", "62".repeat(32));
+    try {
+      const storage = { ...createStorageService(createLocalDiskStorageProvider(path.join(home, f.companyId))), provider: "s3" as const };
+      await expect(reserveRemoteWorkspace({ db, storage, companyId: f.companyId, issueId, runId: probe!.id,
+        agentId: f.agentId, environmentId: location.environmentId, projectId: null, projectWorkspaceId: null,
+        existingWorkspaceId: workspace.id, source: { kind: "empty" } })).rejects.toThrow();
+      const [stillHeld] = await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspace.id));
+      expect(readRemoteWorkspaceAuthority(stillHeld!.metadata)).toMatchObject({
+        epoch: 2, writerRunId: succeededId, dirty: true, location });
+    } finally {
+      vi.unstubAllEnvs();
+      await rm(home, { recursive: true, force: true });
+    }
   }, 60_000);
 
   it("control: a follow-up with a new workspace is continued once", async () => {
     const f = await seedCompany();
-    const issueId = await seedIssue(f.companyId, f.agentId);
+    const issueId = await seedIssue(f.companyId, f.agentId, f.userId);
     const now = Date.now();
     const succeededId = await succeededRun(f, issueId, { finishedAt: new Date(now - 120 * 60_000) });
     await nativeFollowUpDecision(f, issueId, succeededId, new Date(now - 120 * 60_000));
@@ -206,7 +355,7 @@ describePostgres("stranded hold continuation of a follow-up that reuses a remote
 
   it("control: a first run with a reused workspace is continued once", async () => {
     const f = await seedCompany();
-    const issueId = await seedIssue(f.companyId, f.agentId);
+    const issueId = await seedIssue(f.companyId, f.agentId, f.userId);
     const now = Date.now();
     const location = { environmentId: randomUUID(), leaseId: randomUUID(), providerLeaseId: "lease-1", remoteCwd: "/workspaces/task" };
     const snapshotId = randomUUID();

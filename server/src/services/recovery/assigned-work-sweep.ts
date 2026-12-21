@@ -51,6 +51,7 @@ import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
 import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
+import { continueTasksAfterWorkspaceWriterReleased } from "./released-writer-escalation.js";
 import { personStopOutcome } from "../person-stop-result.js";
 import { runStopPresentationJson } from "../run-cancellation.js";
 import { originalWorkspaceWaiter, readWorkspaceWait, staleWorkspaceHolderId } from "./workspace-wait.js";
@@ -129,7 +130,6 @@ function chatRefusedAtDispatch(latest: RunRow | null, issue: Pick<IssueRow, "ass
 type RunRow = Pick<typeof heartbeatRuns.$inferSelect, "id" | "status" | "agentId" | "runtimeMode" | "errorCode" | "error" | "finishedAt"
   | "scheduledRetryAt" | "controllerBootId" | "controllerLeaseExpiresAt" | "controllerProcess" | "resultJson"> & {
   issueId: string;
-  retryOfRunId?: string | null;
   workspaceHolderId?: string | null;
   workspaceWaiterId?: string | null;
   startedAt?: Date | null;
@@ -364,7 +364,7 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         from unnest(${idParam}) as requested(id)
         cross join lateral (
           select r.id, r.status, r.agent_id as "agentId", r.runtime_mode as "runtimeMode", r.error_code as "errorCode",
-            r.error, r.retry_of_run_id as "retryOfRunId", r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
+            r.error, r.started_at as "startedAt", r.finished_at as "finishedAt", r.scheduled_retry_at as "scheduledRetryAt",
             r.controller_boot_id as "controllerBootId", r.controller_lease_expires_at as "controllerLeaseExpiresAt",
             r.controller_process as "controllerProcess",
             case when r.status = 'cancelled' and r.runtime_mode = 'legacy' and r.error_code = 'issue_waiting_for_response'
@@ -514,33 +514,21 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       .map(({ id, ...run }) => [id, run]));
     const writerPending = (run: { errorCode: string | null; error: string | null } | null | undefined) =>
       run?.errorCode === "setup_failed" && run.error === REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE;
-    const writerPendingRunByIssue = new Map<string, { retryOfRunId?: string | null }>();
-    for (const [issueId, action] of actionMap) {
-      const run = strandedRuns.get(String(action.evidence?.latestRunId ?? ""));
-      if (writerPending(run)) writerPendingRunByIssue.set(issueId, run!);
-    }
-    for (const run of rowsOf<RunRow>(latestRuns)) {
-      if (writerPending(run)) writerPendingRunByIssue.set(run.issueId, run);
-    }
-    const writerHeldIssueIds = [...writerPendingRunByIssue.keys()];
+    const writerHeldIssueIds = [...new Set([
+      ...[...actionMap.entries()].filter(([, action]) => writerPending(strandedRuns.get(String(action.evidence?.latestRunId ?? ""))))
+        .map(([issueId]) => issueId),
+      ...rowsOf<RunRow>(latestRuns).filter(run => writerPending(run)).map(run => run.issueId),
+    ])];
     const writerRefusedIssueIds = new Set<string>();
     if (writerHeldIssueIds.length) {
-      const bound = await database.select({ issueId: issues.id, metadata: executionWorkspaces.metadata,
-        workspaceSourceIssueId: executionWorkspaces.sourceIssueId }).from(issues)
+      const bound = await database.select({ issueId: issues.id, metadata: executionWorkspaces.metadata }).from(issues)
         .innerJoin(executionWorkspaces, and(eq(executionWorkspaces.companyId, issues.companyId),
           eq(executionWorkspaces.id, issues.executionWorkspaceId)))
         .where(and(eq(issues.companyId, companyId), inArray(issues.id, writerHeldIssueIds)));
       for (const row of bound) {
         const authority = readRemoteWorkspaceAuthority(row.metadata);
-        if (!authority) continue;
-        const hold = await readRemoteWorkspaceWriterHold(database, { companyId, authority });
-        // A follow-up reusing the task's own workspace continues like a first
-        // run once its predecessor writer has ended. Another task's workspace,
-        // or a writer that is not the follow-up's predecessor, still refuses.
-        const ownFollowUpReuse = hold.kind === "held" && hold.writer.ended === true
-          && hold.writer.issueId === row.issueId && row.workspaceSourceIssueId === row.issueId
-          && writerPendingRunByIssue.get(row.issueId)?.retryOfRunId === authority.writerRunId;
-        if (remoteWorkspaceHoldRefusesStart(hold, at.getTime()) && !ownFollowUpReuse) writerRefusedIssueIds.add(row.issueId);
+        if (authority && remoteWorkspaceHoldRefusesStart(
+          await readRemoteWorkspaceWriterHold(database, { companyId, authority }), at.getTime())) writerRefusedIssueIds.add(row.issueId);
       }
     }
     const agentsById = new Map<string, SweepAgentRow & { invokable: boolean; invokableUnpaused?: boolean }>();
@@ -958,6 +946,18 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
     // hold's owner (the fresh-continuation fallback, same per-task cap). The
     // sweep reports it and repairs only blocks that have no hold at all, so
     if (issue.status === "blocked" && facts.activeRecoveryAction && !facts.activeRecoveryAction.continuedBySweep) {
+      // A writer hold that refuses a start is released only by the locked
+      // released-writer path: it fences the ended writer, resolves the hold
+      // and delivers one wake after commit. Never resolve the hold here while
+      // the writer still owns the workspace epoch.
+      if (facts.workspaceWriterRefused) {
+        const released = await continueTasksAfterWorkspaceWriterReleased(
+          db,
+          deps.enqueueWakeup as unknown as Parameters<typeof continueTasksAfterWorkspaceWriterReleased>[1],
+          { companyId: issue.companyId, issueId: issue.id },
+        );
+        if (released.continued.includes(issue.id)) return { verdict, outcome: "repaired", retryAt: null };
+      }
       const behindRefusedRun = facts.latestRun?.status === "cancelled" && facts.latestRun.errorCode === "execution_reconciliation_required";
       const pace = behindRefusedRun && !await personInputWaits(issue) ? pacing.reserve(at) : null;
       if (pace?.heldUntil) return { verdict, outcome: "deferred_rate_limit", retryAt: pace.heldUntil };
