@@ -5,7 +5,7 @@ import { and, asc, eq } from "drizzle-orm";
 import { expect } from "vitest";
 import { agents, agentTaskSessions, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, executionWorkspaces, projects,
   heartbeatRuns, issueComments, issues, issueRecoveryActions } from "@paperclipai/db";
-import { fakeCodexAppServer, nativeRestartFixture, waitForCondition } from "./native-restart.js";
+import { fakeCodexAppServer, nativeRestartFixture, processAlive, waitForCondition } from "./native-restart.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
@@ -112,6 +112,7 @@ child.on('exit', code => process.exit(code ?? 0));
     }
     let earlyPass: Promise<{ pointer: string | null; owner: string }> | undefined;
     const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    const runnersByStateRoot = new Map<string, { runId: string; bundle: ReturnType<typeof createRunnerdCodexTransport> }>();
     async function driver(execution: NativeExecutionInput) {
       const { runId } = execution.binding;
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -124,16 +125,29 @@ child.on('exit', code => process.exit(code ?? 0));
           criteria: contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
         evidence: [], verification: [], artifacts: [], attentionRequests: review
           ? [{ kind: "review", ownerClass: "human", summary: "Owner: approve the March report for publication." }] : [] }));
+      const stateDirectory = join(root, execution.session.normalizedSessionId!);
       return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+        // A restarted controller for the same run adopts the live Runner its
+        // detached predecessor left on the shared state root. Launching a
+        // second runnerd over the same runner-state.json races its journal.
+        const prior = runnersByStateRoot.get(stateDirectory);
+        const priorPid = prior?.runId === runId ? prior.bundle.evidence().runnerPid : null;
+        const priorInfo = prior?.runId === runId ? prior.bundle.transport.processInfo?.() : undefined;
+        const adoptExistingRunner = priorPid != null && priorInfo && !priorInfo.exited && processAlive(priorPid)
+          ? { pid: priorPid, processGroupId: priorInfo.processGroupId,
+              startedAt: priorInfo.startedAt, isAlive: () => processAlive(priorPid) }
+          : undefined;
         const bundle = createRunnerdCodexTransport({ provider: "pi_rpc", piProxyPath: proxy, piRpcModel: model,
-          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory: join(root, execution.session.normalizedSessionId!),
+          runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: fakeCodexAppServer, codexArgs: [], stateDirectory,
           lifecyclePolicy: execution.session.lifecyclePolicy, resumeProviderSession: recovery?.persistedSession,
           providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+          ...(adoptExistingRunner ? { adoptExistingRunner } : {}),
           prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId, runId,
             normalizedSessionId: execution.session.normalizedSessionId!, turnId: `turn-${runId}`, itemId: `item-${runId}` },
           controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }),
         });
         transports.push(bundle);
+        runnersByStateRoot.set(stateDirectory, { runId, bundle });
         return bundle.transport;
       } });
     }
