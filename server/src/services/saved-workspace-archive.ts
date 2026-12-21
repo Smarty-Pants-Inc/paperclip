@@ -1,9 +1,9 @@
-import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import { and, eq } from "drizzle-orm";
 import { executionWorkspaceSnapshots, type Db } from "@paperclipai/db";
 import type { StorageService } from "../storage/types.js";
 import { getStorageService } from "../storage/index.js";
+import { remoteWorkspaceManifestDigest } from "./remote-workspace-snapshot-archive.js";
 import { getWorkspaceSnapshot, openWorkspaceSnapshotRanges } from "./remote-workspace-snapshot-storage.js";
 
 const ARCHIVE_MAGIC = Buffer.from("PCWS1\n");
@@ -167,7 +167,7 @@ export function createSavedWorkspaceArchiveOpener(db: Db, storage: StorageServic
           const manifestSize = prefix.readUInt32BE(ARCHIVE_MAGIC.length);
           if (manifestSize > MAX_MANIFEST_BYTES || prefixLength + manifestSize > ranges.plaintextBytes) invalid("manifest_too_large");
           const manifest = await readAll(await ranges.read(prefixLength, manifestSize, input.signal), manifestSize);
-          if (manifest.length !== manifestSize || createHash("sha256").update(manifest).digest("hex") !== saved.manifestDigest) {
+          if (manifest.length !== manifestSize || remoteWorkspaceManifestDigest(manifest) !== saved.manifestDigest) {
             invalid("manifest_mismatch");
           }
           return buildIndex(manifest, ranges.plaintextBytes, maxEntries);

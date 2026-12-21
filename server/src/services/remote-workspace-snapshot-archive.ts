@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Worker } from "node:worker_threads";
 
 /**
@@ -695,7 +696,10 @@ export async function workspaceArchive(input: {
       await Promise.all(pending);
     }
   };
-  const manifestHash = (manifest: { schema: string; entries: Entry[] }) => crypto.createHash("sha256").update(JSON.stringify(manifest)).digest("hex");
+  const manifestHash = (manifest: { schema: string; entries: Entry[]; excludedEntries?: unknown }) => {
+    const { excludedEntries: _excludedEntries, ...digestManifest } = manifest;
+    return crypto.createHash("sha256").update(JSON.stringify(digestManifest)).digest("hex");
+  };
   if (input.kind === "check") {
     // Capture's walk (names, entry types, Git links and roots), then each
     // repository's settings, unfinished Git operation and object store, in
@@ -1147,6 +1151,18 @@ export function captureRemoteWorkspaceDirectory(input: { cwd: string; archivePat
   return runArchiveWorker({ ...input, kind: "capture" });
 }
 
+/** The digest of an archive manifest, excluding informational exclusion sizes. */
+export function remoteWorkspaceManifestDigest(manifestBytes: Uint8Array | string): string | null {
+  try {
+    const parsed = JSON.parse(typeof manifestBytes === "string" ? manifestBytes : Buffer.from(manifestBytes).toString("utf8")) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const { excludedEntries: _excludedEntries, ...digestManifest } = parsed as Record<string, unknown>;
+    return createHash("sha256").update(JSON.stringify(digestManifest)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
 export async function readRemoteWorkspaceArchiveDirectories(archivePath: string, expectedManifestDigest: string) {
   const fs = await import("node:fs/promises");
   const crypto = await import("node:crypto");
@@ -1160,7 +1176,7 @@ export async function readRemoteWorkspaceArchiveDirectories(archivePath: string,
     if (size > 64 * 1024 * 1024) throw new Error("remote_workspace_archive_manifest_too_large");
     const bytes = Buffer.alloc(size);
     if ((await archive.read(bytes, 0, size, 10)).bytesRead !== size) throw new Error("remote_workspace_archive_truncated");
-    if (crypto.createHash("sha256").update(bytes).digest("hex") !== expectedManifestDigest) {
+    if (remoteWorkspaceManifestDigest(bytes) !== expectedManifestDigest) {
       throw new Error("remote_workspace_archive_manifest_mismatch");
     }
     const manifest = JSON.parse(bytes.toString()) as { schema: string; entries: Array<{ type: string; path: string }> };
