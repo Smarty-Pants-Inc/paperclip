@@ -1974,9 +1974,20 @@ function handOverIdleWarmNativeSessions(scope: object, owners: readonly { compan
   let handedOver = 0;
   for (const [sessionId, entry] of warmNativeSessions) {
     if (!entry.sandboxLeaseDb || databaseWorkScopeKey(entry.sandboxLeaseDb) !== scope
-      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy || entry.idleTimer === null) continue;
+      || !targets.has(`${entry.companyId}:${entry.runId}`) || entry.busy) continue;
+    // Fork: a close that gave up must not swallow a later hand-over request; re-arm a close that runs.
+    const gaveUp = entry.lastIdleCloseRejection !== undefined
+      && (entry.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES;
+    if (entry.idleTimer === null && !gaveUp) continue;
+    if (gaveUp) {
+      if (entry.idleTimer !== null) clearTimeout(entry.idleTimer);
+      armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
+      entry.handoverTimer = entry.idleTimer ?? undefined;
+      handedOver++;
+      continue;
+    }
     if (entry.idleTimer !== entry.handoverTimer) {
-      clearTimeout(entry.idleTimer);
+      clearTimeout(entry.idleTimer!);
       armWarmNativeSessionIdleTimer(sessionId, entry, WARM_HANDOFF_CLOSE_DELAY_MS, "handover");
       entry.handoverTimer = entry.idleTimer ?? undefined;
     }
@@ -4378,6 +4389,40 @@ function runnerdAuthorityLifecycle(
   }
 }
 
+// Fork: a verified backup whose suspended Runner state names a terminal predecessor of the
+// same session scope is the authority a re-prepared run's new epoch starts from. Only the
+// predecessor's run, lease, turn and item identity differ; session and Runner identity, the
+// backup manifest and the terminal run row in this scope all still have to match.
+async function verifiedBackupNamesSuspendedPriorRun(input: {
+  db: Db;
+  backupRoot: string;
+  identity: RunnerdDurableIdentity;
+  execution: NativeExecutionInput;
+}): Promise<boolean> {
+  try {
+    const state = record(JSON.parse(readBoundedNativeFile(resolve(input.backupRoot, "runner", "runner-state.json"),
+      NATIVE_RUNNER_STATE_MAX_BYTES, "runner_state_too_large").toString("utf8")));
+    if (state.schema !== RUNNERD_STATE_SCHEMA || state.lifecycle !== "suspended"
+      || state.normalizedSessionId !== input.identity.normalizedSessionId
+      || state.runnerInstanceId !== input.identity.runnerInstanceId
+      || typeof state.runId !== "string" || !state.runId || state.runId === input.identity.runId) return false;
+    const [prior] = await input.db.select({ status: heartbeatRuns.status, runnerProfileJson: heartbeatRuns.runnerProfileJson })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, state.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+        eq(heartbeatRuns.agentId, input.execution.binding.agentId),
+        eq(heartbeatRuns.nativeSessionId, nativeSessionKey(input.execution)),
+        eq(heartbeatRuns.runnerInstanceId, input.identity.runnerInstanceId))).limit(1);
+    if (!prior || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.status)) return false;
+    const persisted = record(prior.runnerProfileJson).nativeExecutionInput;
+    if (persisted === undefined) return false;
+    const priorExecution = parseNativeExecutionInput(persisted);
+    return priorExecution.binding.runId === state.runId
+      && nativeSessionKey(priorExecution) === state.normalizedSessionId
+      && nativeSessionScopeKey(priorExecution) === nativeSessionScopeKey(input.execution);
+  } catch { return false; }
+}
+
 async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
   db: Db;
   root: string;
@@ -4399,6 +4444,9 @@ async function runnerdAuthorityLifecycleWithVerifiedBackup(input: {
     backup.root,
     input.identity,
   );
+  // Fork: accept the intact predecessor save as suspended authority for this new authority epoch.
+  if (backupLifecycle === "indeterminate"
+    && await verifiedBackupNamesSuspendedPriorRun({ db: input.db, backupRoot: backup.root, identity: input.identity, execution: input.execution })) return "suspended";
   return backupLifecycle === "absent" ? "indeterminate" : backupLifecycle;
 }
 
@@ -12101,7 +12149,11 @@ function armWarmNativeSessionIdleTimer(
         const rejection = error instanceof AggregateError ? error.errors[0] : error;
         const repeated = current.lastIdleCloseRejection !== undefined && current.lastIdleCloseRejection === rejection;
         current.lastIdleCloseRejection = rejection;
-        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop).then(gone => {
+        // Fork: a peer asked for this session and only the process-verification probe stayed unavailable;
+        // past the bounded retries the holder lets the waiting peer take it over instead of holding silently.
+        const probeUnavailable = readRemoteRunnerRecoveryError(error)?.stage === "process_verification";
+        const handoverRequested = armOrigin === "handover" || current.handoverTimer !== undefined;
+        return warmCloseFailureProvesOwnerGone(current, error, undefined, !current.forbidUnsettledStop).then(async gone => {
           if (gone) {
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
               providerLeaseId: current.providerLeaseId ?? null },
@@ -12110,6 +12162,14 @@ function armWarmNativeSessionIdleTimer(
             return;
           }
           if (repeated && (current.idleCloseRetries ?? 0) >= WARM_IDLE_CLOSE_MAX_RETRIES) {
+            if (probeUnavailable && handoverRequested) {
+              logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
+                providerLeaseId: current.providerLeaseId ?? null, closeAttempt: (current.idleCloseRetries ?? 0) + 1 },
+              "warm native session process probe stayed unavailable; released its owner to the waiting peer");
+              forgetWarmNativeSession(sessionId, current);
+              await recordProvenWarmOwnerClose(current);
+              return;
+            }
             // The close cannot be attempted again, so the backoff could do nothing more. Base's bounded retries (and the
             // check above, which can still prove the owner gone) are spent: keep the owner, as base does.
             logger.warn({ runId: current.runId, issueId: current.issueId, environmentId: current.environmentId,
@@ -12141,6 +12201,8 @@ function armWarmNativeSessionIdleTimer(
     closingWarmNativeSessions.set(sessionId, closing);
   }, idleTimeoutMs);
   entry.idleTimer.unref();
+  // Fork: remember that a peer asked for this session across the retry timers that replace idleTimer.
+  if (armOrigin === "handover") entry.handoverTimer = entry.idleTimer;
   logger.info({ companyId: entry.companyId, runId: entry.runId, normalizedSessionId: entry.normalizedSessionId,
     sessionScopeDigest: createHash("sha256").update(sessionId).digest("hex"), idleTimeoutMs, armOrigin,
     preparingRunId: entry.preparingRunId, scopeExecuting: executingRunnerdSessionScopes.has(sessionId) },
