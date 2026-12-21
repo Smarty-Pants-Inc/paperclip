@@ -11,10 +11,11 @@ import { queryKeys } from "@/lib/queryKeys";
 export const OWNER_AGENT_ANSWERS_LABEL = "My main agent may answer my cards and approvals for me";
 
 /**
- * The person's own switch, on their own main agent's identity page: when on, that agent may read the person's Inbox
- * at any time (the read right has no origin test), and may answer the cards and approvals that are theirs, in a
- * conversation they started with it. Off by default. Only the viewer's own main agent
- * shows it, and only the person, signed in, can change it (the server refuses everyone else).
+ * The person's own switch, on their own main agent's identity page: when on, in a turn that the person's own message in
+ * its chat started, that agent may read the person's Inbox and answer the cards and approvals that are theirs (never
+ * from a routine, a monitor or another agent's request). Rights given another way are separate from it. Off by
+ * default. Only the viewer's own main agent shows it, and only the person, signed in, can change it (the server
+ * refuses everyone else).
  */
 export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | "companyId"> }) {
   const labelId = useId();
@@ -34,12 +35,15 @@ export function OwnerAgentAnswersControl({ agent }: { agent: Pick<Agent, "id" | 
     <div className="flex items-center justify-between gap-4 text-sm">
       <div className="space-y-0.5">
         <div id={labelId} className="font-semibold text-foreground">{OWNER_AGENT_ANSWERS_LABEL}</div>
-        <p id={descriptionId} className="text-xs text-muted-foreground">
-          When on, it may read your Inbox at any time, not only while you are writing to it. It may answer a card or
-          approval that is yours only when you write to it in its chat, and each answer reads &quot;Answered by&quot; it,
-          for you. It leaves a card for you when it needs your word, and never answers a card marked for your own click
-          or a question that a connected app asks. Only you can change this.
-        </p>
+        <div id={descriptionId} className="space-y-1 text-xs text-muted-foreground">
+          <p>
+            When you write to your main agent in its chat, in that turn it may read your Inbox and answer the cards and
+            approvals that are yours. It does not do this from a routine, a monitor or another agent&apos;s request.
+            Cards that need your own click, governed decisions, a connected app&apos;s questions and other people&apos;s
+            decisions stay with you. Turn this off to stop it at once.
+          </p>
+          <p>Rights given another way, such as an admin&apos;s grant or the org&apos;s Inbox policy, are separate from this switch.</p>
+        </div>
       </div>
       <ToggleSwitch
         aria-labelledby={labelId}
