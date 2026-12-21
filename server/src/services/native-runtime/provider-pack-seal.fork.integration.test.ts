@@ -181,14 +181,14 @@ describe("provider pack seal", () => {
       const seal = { targetKey: "sandbox:env-symlink:lease-symlink" };
       const provider = { kind: "opencode" as const };
 
-      // First start fully verifies the pack (including the directory behind the dist symlink) and seals it.
+      // Full verification accepts the pack, but dist resolves outside its root.
       await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: image, manifest, provider, seal })).resolves.toEqual(manifest);
       expect(calls).toEqual(["full", "version"]);
 
-      // Control: the unchanged staged link reuses the seal with the single metadata command.
+      // No seal: even the unchanged staged link requires full verification.
       calls.length = 0;
       await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: staged, manifest, provider, seal })).resolves.toEqual(manifest);
-      expect(calls).toEqual(["identity"]);
+      expect(calls).toEqual(["full", "version"]);
 
       // Change one file's bytes behind the same staged real root: same size, inode and exact mtime via touch -r.
       const sidecar = join(outsideDist, "cli/acpx-runtime-sidecar.cjs");
@@ -205,11 +205,11 @@ describe("provider pack seal", () => {
       expect(after.ctimeNs).not.toBe(before.ctimeNs);
       expect(await readFile(join(staged, "dist/cli/acpx-runtime-sidecar.cjs"), "utf8")).toBe("sidecaX\n");
 
-      // The next verification must not reuse the seal for changed bytes: full verification must run and refuse them.
+      // The next full verification must refuse the changed bytes.
       calls.length = 0;
       await expect(verifyRemoteProviderPack({ runner, cwd: workspace, packRoot: staged, manifest, provider, seal }))
         .rejects.toMatchObject({ failureCheck: "artifact_digest:acpxSidecar" });
-      expect(calls).toEqual(["identity", "full"]);
+      expect(calls).toEqual(["full"]);
     } finally {
       await rm(sandbox, { recursive: true, force: true });
     }

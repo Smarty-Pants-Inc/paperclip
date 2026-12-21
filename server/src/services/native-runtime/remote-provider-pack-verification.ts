@@ -24,8 +24,9 @@ async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () =>
  * A Node expression defining `packIdentity(root)`: a digest of the kernel
  * identity of every entry under the pack's real root (path, mode, device,
  * inode, size, mtime, ctime, link count, owner; a symlink's text and its
- * target's identity), bound to the machine's boot. A symlink to a directory
- * is also descended into, with a visited set of real paths so cycles end.
+ * target's identity), bound to the machine's boot. Follow directory links
+ * inside the pack once per real path. An external directory makes the pack
+ * ineligible for sealing, so every start runs the full verification.
  * Content cannot change without moving a ctime, and no unprivileged process
  * can set a ctime back, so an unchanged identity proves bytes unchanged since
  * they were hashed.
@@ -33,7 +34,9 @@ async function withProviderPackCheck<T>(step: "pack" | "opencode", verify: () =>
 export const PROVIDER_PACK_IDENTITY_FUNCTION = [
   "const packIdentity=(root)=>{const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');const h=crypto.createHash('sha256');let boot='none';try{boot=fs.readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim()}catch{}",
   "const real=fs.realpathSync(root);h.update('boot\\0'+boot+'\\nroot\\0'+real+'\\n');const id=(s)=>[s.mode,s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs,s.nlink,s.uid].join('\\0');h.update('.\\0'+id(fs.lstatSync(real,{bigint:true}))+'\\n');",
-  "const seen=new Set();const visit=(d,prefix)=>{let key;try{key=fs.realpathSync(d)}catch{key=d}if(seen.has(key))return;seen.add(key);for(const name of fs.readdirSync(d).sort()){const a=path.join(d,name),r=prefix?prefix+'/'+name:name,s=fs.lstatSync(a,{bigint:true});h.update(r+'\\0'+id(s)+'\\n');if(s.isSymbolicLink()){let t='missing',target=null;try{target=fs.statSync(a,{bigint:true});t=id(target)}catch{}h.update('link\\0'+fs.readlinkSync(a)+'\\0'+t+'\\n');if(target&&target.isDirectory())visit(a,r)}else if(s.isDirectory())visit(a,r)}};visit(real,'');return h.digest('hex')}",
+  "const seen=new Set();const visit=(d,prefix)=>{const key=fs.realpathSync(d),rel=path.relative(real,key);",
+  "if(rel==='..'||rel.startsWith('..'+path.sep)||path.isAbsolute(rel))throw new Error('directory outside provider pack');",
+  "if(seen.has(key))return;seen.add(key);for(const name of fs.readdirSync(key).sort()){const a=path.join(key,name),r=prefix?prefix+'/'+name:name,s=fs.lstatSync(a,{bigint:true});h.update(r+'\\0'+id(s)+'\\n');if(s.isSymbolicLink()){let t='missing',target=null;try{target=fs.statSync(a,{bigint:true});t=id(target)}catch{}h.update('link\\0'+fs.readlinkSync(a)+'\\0'+t+'\\n');if(target&&target.isDirectory())visit(a,r)}else if(s.isDirectory())visit(a,r)}};visit(real,'');return h.digest('hex')}",
   ";const packRealRoot=(root)=>{try{return require('node:fs').realpathSync(root)}catch{return ''}}",
 ].join("");
 

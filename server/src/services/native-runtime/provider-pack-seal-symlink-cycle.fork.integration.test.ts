@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
@@ -87,7 +87,38 @@ function sandboxRunner(home: string) {
   return { runner: { execute }, calls };
 }
 
-describe("provider pack seal with symlinked directory cycles", () => {
+describe("provider pack seal with directory links", () => {
+  it("fully verifies every start when a linked provider directory is outside the pack", async () => {
+    clearSealedProviderPacksForTest();
+    const sandbox = await mkdtemp(join(tmpdir(), "provider-pack-external-"));
+    try {
+      const image = join(sandbox, "provider-pack");
+      const { manifest } = await writePack(image);
+      const providerDir = join(image, "node_modules/opencode-ai");
+      // A sibling sharing the pack's name prefix is not a descendant.
+      const outside = join(sandbox, "provider-pack-deps");
+      await rename(providerDir, outside);
+      await symlink(outside, providerDir);
+      const { runner, calls } = sandboxRunner(sandbox);
+      const verify = () => verifyRemoteProviderPack({
+        runner, cwd: sandbox, packRoot: image, manifest,
+        provider: { kind: "opencode" }, seal: { targetKey: "sandbox:env-external:lease-external" },
+      });
+      await expect(verify()).resolves.toEqual(manifest);
+      expect(calls).toEqual(["full", "version"]);
+      calls.length = 0;
+      await expect(verify()).resolves.toEqual(manifest);
+      expect(calls).toEqual(["full", "version"]);
+
+      await writeFile(join(outside, "bin/opencode.exe"), "opencodX");
+      calls.length = 0;
+      await expect(verify()).rejects.toMatchObject({ failureCheck: "artifact_digest:opencodeExecutable" });
+      expect(calls).toEqual(["full"]);
+    } finally {
+      await rm(sandbox, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it("walks a symlink loop to the end and keeps the seal correct", async () => {
     clearSealedProviderPacksForTest();
     const sandbox = await mkdtemp(join(tmpdir(), "provider-pack-seal-cycle-"));
@@ -96,13 +127,13 @@ describe("provider pack seal with symlinked directory cycles", () => {
       await mkdir(workspace, { recursive: true });
       const image = join(home, ".local/share/paperclip-runner/provider-pack");
       const { manifest } = await writePack(image);
-      const external = join(sandbox, "external-cycle");
-      await mkdir(external, { recursive: true });
-      await writeFile(join(external, "note.txt"), "one\n");
-      // A symlink to a directory outside the pack that links back to the pack root,
-      // plus a self-loop and a loop inside the pack: every walk must end.
-      await symlink(external, join(image, "linked"));
-      await symlink(image, join(external, "back"));
+      const store = join(image, "store");
+      await mkdir(store);
+      await writeFile(join(store, "note.txt"), "one\n");
+      // The link sorts before its in-pack target, which links back to the root.
+      // The identity walk must terminate and keep this pack eligible for reuse.
+      await symlink(store, join(image, "linked"));
+      await symlink(image, join(store, "back"));
       await symlink(".", join(image, "self"));
       await mkdir(join(image, "loopdir"));
       await symlink("..", join(image, "loopdir/up"));
@@ -124,7 +155,7 @@ describe("provider pack seal with symlinked directory cycles", () => {
 
       // A same-size change behind the symlinked directory crosses the cycle:
       // the identity changes, full verification runs again, and the pack re-seals.
-      const note = join(external, "note.txt");
+      const note = join(store, "note.txt");
       const before = await stat(note, { bigint: true });
       const mtimeRef = join(sandbox, "mtime-ref");
       await exec("touch", ["-r", note, mtimeRef]);
