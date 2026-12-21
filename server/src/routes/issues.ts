@@ -10357,6 +10357,7 @@ export function issueRoutes(
         : continuationSummary;
     const planReviewContext = await buildPlanReviewContext({
       db,
+      sourceTrustReader: commentReader,
       companyId: issue.companyId,
       issueId: issue.id,
       issueWorkMode: issue.workMode,
@@ -10364,6 +10365,7 @@ export function issueRoutes(
     });
     const documentReviewContext = await buildDocumentReviewContext({
       db,
+      sourceTrustReader: commentReader,
       companyId: issue.companyId,
       issueId: issue.id,
       includeForIssueComment: wakeCommentId !== null,

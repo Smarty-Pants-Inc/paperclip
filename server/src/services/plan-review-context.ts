@@ -17,6 +17,11 @@ import type {
   PlanReviewInteractionTargetContext,
 } from "@paperclipai/shared";
 import { parseObject } from "../adapters/utils.js";
+import {
+  isLowTrustQuarantined,
+  LOW_TRUST_QUARANTINED_BODY,
+  type SourceTrustReader,
+} from "./source-trust.js";
 
 export const PLAN_REVIEW_CONTEXT_LIMITS = {
   maxThreads: 20,
@@ -28,6 +33,7 @@ export const PLAN_REVIEW_CONTEXT_LIMITS = {
 
 type BuildPlanReviewContextInput = {
   db: Db;
+  sourceTrustReader: SourceTrustReader;
   companyId: string;
   issueId: string;
   issueWorkMode?: string | null;
@@ -158,6 +164,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
       documentId: documents.id,
       latestRevisionId: documents.latestRevisionId,
       latestRevisionNumber: documents.latestRevisionNumber,
+      sourceTrust: documents.sourceTrust,
     })
     .from(issueDocuments)
     .innerJoin(documents, eq(issueDocuments.documentId, documents.id))
@@ -221,6 +228,7 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         authorType: documentAnnotationComments.authorType,
         authorAgentId: documentAnnotationComments.authorAgentId,
         authorUserId: documentAnnotationComments.authorUserId,
+        sourceTrust: documentAnnotationComments.sourceTrust,
         createdAt: documentAnnotationComments.createdAt,
         updatedAt: documentAnnotationComments.updatedAt,
       })
@@ -259,10 +267,20 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
   let remainingBodyChars = PLAN_REVIEW_CONTEXT_LIMITS.maxTotalBodyChars;
   let includedCommentCount = 0;
   let truncated = openThreadCount > threadRows.length;
+  const redactAnchor = !input.sourceTrustReader.allowsRaw && isLowTrustQuarantined(planDocument.sourceTrust);
   const threads = threadRows.map((thread) => {
-    const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-    const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+    const selectedText = truncateText(
+      redactAnchor ? LOW_TRUST_QUARANTINED_BODY : thread.selectedText,
+      PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+    );
+    const prefixText = truncateText(
+      redactAnchor ? "" : thread.prefixText,
+      PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+    );
+    const suffixText = truncateText(
+      redactAnchor ? "" : thread.suffixText,
+      PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+    );
     if (selectedText.truncated || prefixText.truncated || suffixText.truncated) truncated = true;
 
     const threadComments = commentsByThread.get(thread.id) ?? [];
@@ -273,7 +291,11 @@ export async function buildPlanReviewContext(input: BuildPlanReviewContextInput)
         break;
       }
       const allowedChars = Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars);
-      const body = truncateText(comment.body, allowedChars);
+      const commentBody =
+        !input.sourceTrustReader.allowsRaw && isLowTrustQuarantined(comment.sourceTrust)
+          ? LOW_TRUST_QUARANTINED_BODY
+          : comment.body;
+      const body = truncateText(commentBody, allowedChars);
       if (body.truncated) truncated = true;
       remainingBodyChars -= body.text.length;
       includedCommentCount += 1;
@@ -356,6 +378,7 @@ export async function buildDocumentReviewContext(
       title: documents.title,
       latestRevisionId: documents.latestRevisionId,
       latestRevisionNumber: documents.latestRevisionNumber,
+      sourceTrust: documents.sourceTrust,
       updatedAt: issueDocuments.updatedAt,
     })
     .from(issueDocuments)
@@ -432,6 +455,7 @@ export async function buildDocumentReviewContext(
         authorType: documentAnnotationComments.authorType,
         authorAgentId: documentAnnotationComments.authorAgentId,
         authorUserId: documentAnnotationComments.authorUserId,
+        sourceTrust: documentAnnotationComments.sourceTrust,
         createdAt: documentAnnotationComments.createdAt,
         updatedAt: documentAnnotationComments.updatedAt,
       })
@@ -469,10 +493,20 @@ export async function buildDocumentReviewContext(
 
     let documentIncludedComments = 0;
     let documentTruncated = openThreadCount > threadRows.length;
+    const redactAnchor = !input.sourceTrustReader.allowsRaw && isLowTrustQuarantined(document.sourceTrust);
     const threads = threadRows.map((thread) => {
-      const selectedText = truncateText(thread.selectedText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const prefixText = truncateText(thread.prefixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
-      const suffixText = truncateText(thread.suffixText, PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars);
+      const selectedText = truncateText(
+        redactAnchor ? LOW_TRUST_QUARANTINED_BODY : thread.selectedText,
+        PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+      );
+      const prefixText = truncateText(
+        redactAnchor ? "" : thread.prefixText,
+        PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+      );
+      const suffixText = truncateText(
+        redactAnchor ? "" : thread.suffixText,
+        PLAN_REVIEW_CONTEXT_LIMITS.maxAnchorTextChars,
+      );
       if (selectedText.truncated || prefixText.truncated || suffixText.truncated) documentTruncated = true;
       const sourceComments = commentsByThread.get(thread.id) ?? [];
       const comments = [];
@@ -481,8 +515,12 @@ export async function buildDocumentReviewContext(
           documentTruncated = true;
           break;
         }
+        const commentBody =
+          !input.sourceTrustReader.allowsRaw && isLowTrustQuarantined(comment.sourceTrust)
+            ? LOW_TRUST_QUARANTINED_BODY
+            : comment.body;
         const body = truncateText(
-          comment.body,
+          commentBody,
           Math.min(PLAN_REVIEW_CONTEXT_LIMITS.maxBodyChars, remainingBodyChars),
         );
         if (body.truncated) documentTruncated = true;
@@ -535,7 +573,7 @@ export async function buildDocumentReviewContext(
     groupedDocuments.push({
       documentKey: document.documentKey,
       documentId: document.documentId,
-      title: document.title,
+      title: redactAnchor ? null : document.title,
       latestRevisionId: document.latestRevisionId,
       latestRevisionNumber: document.latestRevisionNumber,
       threads,

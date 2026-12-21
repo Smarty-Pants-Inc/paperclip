@@ -825,27 +825,32 @@ export async function selectHeartbeatRuntime(db: Db, input: HeartbeatRuntimeSele
         issueRef.workMode === "planning" && !isConversation(issueContext) && !acceptedPlanContinuationWake
           ? ("plan" as const)
           : ("default" as const);
+      const planSourceTrustReader =
+        executionMode === "plan"
+          ? await buildSourceTrustReader({
+              db,
+              issue: {
+                id: issueRef.id,
+                companyId: agent.companyId,
+                projectId: (issueRef as { projectId?: string | null }).projectId ?? null,
+                executionPolicy: (issueRef as { executionPolicy?: unknown }).executionPolicy ?? null,
+              },
+              actor: { actorType: "agent", actorId: agent.id, agentId: agent.id, runId: run.id },
+            })
+          : null;
       const pinnedPlan =
         executionMode === "plan"
           ? await documentService(db).getIssueDocumentByKey(
               issueRef.id,
               "plan",
-              await buildSourceTrustReader({
-                db,
-                issue: {
-                  id: issueRef.id,
-                  companyId: agent.companyId,
-                  projectId: (issueRef as { projectId?: string | null }).projectId ?? null,
-                  executionPolicy: (issueRef as { executionPolicy?: unknown }).executionPolicy ?? null,
-                },
-                actor: { actorType: "agent", actorId: agent.id, agentId: agent.id, runId: run.id },
-              }),
+              planSourceTrustReader!,
             )
           : null;
       const pinnedReviewContext =
         executionMode === "plan"
           ? await buildPlanReviewContext({
               db,
+              sourceTrustReader: planSourceTrustReader!,
               companyId: agent.companyId,
               issueId: issueRef.id,
               issueWorkMode: issueRef.workMode,

@@ -54,6 +54,7 @@ import {
   companies,
   documentAnnotationComments,
   documentAnnotationThreads,
+  documents,
   heartbeatRuns,
   issueAttachments,
   issueComments,
@@ -109,8 +110,12 @@ import {
 } from "../agent-invokability.js";
 import {
   isLowTrustQuarantined,
+  LOW_TRUST_QUARANTINED_BODY,
+  RAW_READER,
+  REDACT_READER,
   redactQuarantinedBodyForHigherTrust,
   sanitizeQuarantinedCommentForHigherTrust,
+  type SourceTrustReader,
 } from "../source-trust.js";
 import { redactSensitiveText } from "../../redaction.js";
 import { providerInputRedactor } from "../provider-input-redaction.js";
@@ -2426,10 +2431,15 @@ export async function buildPaperclipWakePayload(input: {
     executionPolicy?: unknown;
   } | null;
   exposeLowTrustRaw?: boolean;
+  /** Request/run-scoped reader for quarantined low-trust text in this wake context. */
+  sourceTrustReader?: SourceTrustReader;
   // Experimental: agents write user-interaction content in ASD-STE100
   // Simplified Technical English (rendered as a prompt directive downstream).
   simplifiedEnglishInteractions?: boolean;
 }) {
+  const sourceTrustReader =
+    input.sourceTrustReader ?? (input.exposeLowTrustRaw ? RAW_READER : REDACT_READER);
+  const exposeLowTrustRaw = sourceTrustReader.allowsRaw;
   const maxComments = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_COMMENTS", 8);
   const maxAttachments = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_ATTACHMENTS", 20);
   const maxCommentChars = readLimitFromEnv("PAPERCLIP_WAKE_INPUT_MAX_COMMENT_CHARS", 4_000);
@@ -2516,7 +2526,7 @@ export async function buildPaperclipWakePayload(input: {
   let missingCommentCount = 0;
   const cutExistingIds: string[] = [];
   const safeContinuationSummary =
-    continuationSummary && !input.exposeLowTrustRaw
+    continuationSummary && !exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
       : continuationSummary;
   const carriedFirst = new Set(extractWakeCommentIds({ [WAKE_COMMENT_IDS_KEY]: input.contextSnapshot.carriedQuestionCommentIds }));
@@ -2525,7 +2535,7 @@ export async function buildPaperclipWakePayload(input: {
   if (carriedFirst.size) commentIds.sort((a, b) => budgetRank(a) - budgetRank(b));
   const inlineBody = (row: (typeof commentRows)[number]) => {
     if (row.deletedAt) return "";
-    const safeBody = input.exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
+    const safeBody = exposeLowTrustRaw ? row.body : sanitizeQuarantinedCommentForHigherTrust(row).body;
     // Masked before it is clipped (maskForProvider above).
     return maskForProvider(row.origin === "fast_response" ? `[Paperclip acknowledgement; not agent work] ${safeBody}` : safeBody);
   };
@@ -2560,7 +2570,7 @@ export async function buildPaperclipWakePayload(input: {
 
     const deletedAt = row.deletedAt ?? null;
     const safeRow =
-      deletedAt || input.exposeLowTrustRaw
+      deletedAt || exposeLowTrustRaw
         ? row
         : sanitizeQuarantinedCommentForHigherTrust(row);
     const fullBody = inlineBody(row);
@@ -2613,7 +2623,7 @@ export async function buildPaperclipWakePayload(input: {
   const attachmentCommentIds = comments.flatMap((comment) =>
     typeof comment.id === "string" &&
     comment.deletedAt === null &&
-    (input.exposeLowTrustRaw ||
+    (exposeLowTrustRaw ||
       !isLowTrustQuarantined(comment.sourceTrust as SourceTrustMetadata | null))
       ? [comment.id]
       : [],
@@ -2715,7 +2725,7 @@ export async function buildPaperclipWakePayload(input: {
   for (const comment of comments) {
     const row = parkedHeld.includes(String(comment.id)) && !parkedWithheld.includes(String(comment.id)) ? commentsById.get(String(comment.id)) : undefined;
     if (!row) continue;
-    const full = maskForProvider((input.exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
+    const full = maskForProvider((exposeLowTrustRaw ? row : sanitizeQuarantinedCommentForHigherTrust(row)).body);
     const limit = Math.min(16_000, parkedRoom);
     if (full.length > limit && limit < 16_000) {
       parkedWithheld.push(row.id);
@@ -2748,6 +2758,8 @@ export async function buildPaperclipWakePayload(input: {
             authorType: documentAnnotationComments.authorType,
             authorAgentId: documentAnnotationComments.authorAgentId,
             authorUserId: documentAnnotationComments.authorUserId,
+            sourceTrust: documentAnnotationComments.sourceTrust,
+            documentSourceTrust: documents.sourceTrust,
             createdAt: documentAnnotationComments.createdAt,
             documentKey: documentAnnotationThreads.documentKey,
             status: documentAnnotationThreads.status,
@@ -2767,6 +2779,13 @@ export async function buildPaperclipWakePayload(input: {
               documentAnnotationThreads.id,
             ),
           )
+          .innerJoin(
+            documents,
+            and(
+              eq(documents.id, documentAnnotationComments.documentId),
+              eq(documents.companyId, input.companyId),
+            ),
+          )
           .where(
             and(
               eq(documentAnnotationComments.companyId, input.companyId),
@@ -2777,34 +2796,39 @@ export async function buildPaperclipWakePayload(input: {
             ),
           )
           .then((rows) =>
-            rows.map((row) => ({
-              id: row.id,
-              issueId: row.issueId,
-              threadId: row.threadId,
-              documentKey: row.documentKey,
-              revisionNumber: row.currentRevisionNumber,
-              quote: row.selectedText,
-              prefix: row.prefixText,
-              suffix: row.suffixText,
-              threadStatus: row.status,
-              anchorState: row.anchorState,
-              anchorConfidence: row.anchorConfidence,
-              body:
-                row.body.length > maxCommentChars
-                  ? row.body.slice(0, maxCommentChars)
-                  : row.body,
-              bodyTruncated:
-                row.body.length > maxCommentChars,
-              createdAt: row.createdAt.toISOString(),
-              author: row.authorAgentId
-                ? { type: "agent", id: row.authorAgentId }
-                : row.authorUserId
-                  ? { type: "user", id: row.authorUserId }
-                  : { type: row.authorType, id: null },
-              reaction: annotationReaction
-                ? { name: annotationReaction, author: annotationReactionAuthor }
-                : null,
-            })),
+            rows.map((row) => {
+              const redactBody = !exposeLowTrustRaw && isLowTrustQuarantined(row.sourceTrust);
+              const redactAnchor = !exposeLowTrustRaw && isLowTrustQuarantined(row.documentSourceTrust);
+              const safeBody = redactBody ? LOW_TRUST_QUARANTINED_BODY : row.body;
+              const body =
+                safeBody.length > maxCommentChars
+                  ? safeBody.slice(0, maxCommentChars)
+                  : safeBody;
+              return {
+                id: row.id,
+                issueId: row.issueId,
+                threadId: row.threadId,
+                documentKey: row.documentKey,
+                revisionNumber: row.currentRevisionNumber,
+                quote: redactAnchor ? LOW_TRUST_QUARANTINED_BODY : row.selectedText,
+                prefix: redactAnchor ? "" : row.prefixText,
+                suffix: redactAnchor ? "" : row.suffixText,
+                threadStatus: row.status,
+                anchorState: row.anchorState,
+                anchorConfidence: row.anchorConfidence,
+                body,
+                bodyTruncated: body.length < row.body.length && !redactBody,
+                createdAt: row.createdAt.toISOString(),
+                author: row.authorAgentId
+                  ? { type: "agent", id: row.authorAgentId }
+                  : row.authorUserId
+                    ? { type: "user", id: row.authorUserId }
+                    : { type: row.authorType, id: null },
+                reaction: annotationReaction
+                  ? { name: annotationReaction, author: annotationReactionAuthor }
+                  : null,
+              };
+            }),
           )
       : [];
   const interactionId = readNonEmptyString(input.contextSnapshot.interactionId);
@@ -2831,6 +2855,7 @@ export async function buildPaperclipWakePayload(input: {
   const planReviewContext = issueId && (!conversationMode || resolvedPlanInteraction)
     ? await buildPlanReviewContext({
         db: input.db,
+        sourceTrustReader,
         companyId: input.companyId,
         issueId,
         issueWorkMode: conversationMode ? null : issueSummary?.workMode ?? null,
@@ -2842,6 +2867,7 @@ export async function buildPaperclipWakePayload(input: {
   const documentReviewContext = issueId && !conversationMode
     ? await buildDocumentReviewContext({
         db: input.db,
+        sourceTrustReader,
         companyId: input.companyId,
         issueId,
         includeForIssueComment: commentIds.length > 0,

@@ -28,6 +28,7 @@ import { createHeartbeatQueueTestDependencies } from "./helpers/heartbeat-queue.
 import { documentAnnotationService } from "../services/document-annotations.js";
 import { documentService } from "../services/documents.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat.js";
+import { RAW_READER } from "../services/source-trust.js";
 import { createHeartbeatQueue } from "../services/heartbeat/queue.js";
 import { buildDocumentReviewContext, buildPlanReviewContext, PLAN_REVIEW_CONTEXT_LIMITS } from "../services/plan-review-context.js";
 
@@ -379,6 +380,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     const context = await buildPlanReviewContext({
       db,
+      sourceTrustReader: RAW_READER,
       companyId,
       issueId,
       issueWorkMode: "planning",
@@ -460,6 +462,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     const context = await buildPlanReviewContext({
       db,
+      sourceTrustReader: RAW_READER,
       companyId,
       issueId,
       issueWorkMode: "standard",
@@ -487,6 +490,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     await expect(buildPlanReviewContext({
       db,
+      sourceTrustReader: RAW_READER,
       companyId,
       issueId: otherIssueId,
       issueWorkMode: "standard",
@@ -1393,6 +1397,7 @@ describeEmbeddedPostgres("documentAnnotationService", () => {
 
     const context = await buildDocumentReviewContext({
       db,
+      sourceTrustReader: RAW_READER,
       companyId,
       issueId,
       includeForIssueComment: true,

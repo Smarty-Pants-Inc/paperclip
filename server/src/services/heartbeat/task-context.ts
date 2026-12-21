@@ -13,7 +13,14 @@ import { buildExecutionContinuation } from "../execution-continuation.js";
 import { getIssueContinuationSummaryDocument } from "../issue-continuation-summary.js";
 import type { issueService } from "../issues.js";
 import { maskProviderContext } from "../provider-input-redaction.js";
-import { isLowTrustQuarantined, redactQuarantinedBodyForHigherTrust, sanitizeQuarantinedCommentForHigherTrust } from "../source-trust.js";
+import {
+  buildSourceTrustReader,
+  isLowTrustQuarantined,
+  RAW_READER,
+  REDACT_READER,
+  redactQuarantinedBodyForHigherTrust,
+  sanitizeQuarantinedCommentForHigherTrust,
+} from "../source-trust.js";
 import { getTaskPlanContext } from "../task-plan-context.js";
 import { loadResponsibilityBarGuidance } from "../responsibility-bar-guidance.js";
 import { loadAutomationConversationGuidance } from "../automation-conversation-guidance.js";
@@ -125,7 +132,26 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const continuationSummary = summary.value;
   const issueAncestors = ancestors.value;
   const pinnedSkillTestContext = pinnedSkillTestRead.value;
-  const exposeLowTrustRaw = trustPreset.kind === "low_trust_review";
+  const sourceTrustReader = issueRef
+    ? await buildSourceTrustReader({
+        db,
+        issue: {
+          id: issueRef.id,
+          companyId: agent.companyId,
+          projectId: issueRef.projectId ?? null,
+          executionPolicy: issueContext?.executionPolicy ?? null,
+        },
+        actor: {
+          actorType: "agent",
+          actorId: agent.id,
+          agentId: agent.id,
+          runId: run.id,
+        },
+      })
+    : trustPreset.kind === "low_trust_review"
+      ? RAW_READER
+      : REDACT_READER;
+  const exposeLowTrustRaw = sourceTrustReader.allowsRaw;
   const safeContinuationSummary =
     continuationSummary && !exposeLowTrustRaw
       ? redactQuarantinedBodyForHigherTrust(continuationSummary)
@@ -206,6 +232,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
         }
       : null,
     exposeLowTrustRaw,
+    sourceTrustReader,
     simplifiedEnglishInteractions:
       experimentalInstanceSettings.enableSimplifiedEnglishInteractions ===
       true,
