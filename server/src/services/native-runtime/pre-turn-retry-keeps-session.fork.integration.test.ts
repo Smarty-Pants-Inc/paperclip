@@ -301,8 +301,9 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     ["resume", "release"], ["reset", "release"], ["replaced", "release"],
     ["resume", "resolved wait"], ["reset", "resolved wait"], ["replaced", "resolved wait"],
     ["resume", "pinned wait"], ["reset", "pinned wait"], ["replaced", "pinned wait"],
+    ["resume", "newer send"], ["reset", "newer send"], ["replaced", "newer send"],
   ] as const)("upgrade with a saved comment from the previous writer: %s via %s", async (mode, carrier) => {
-    const resolvedWait = carrier !== "release";
+    const resolvedWait = carrier.endsWith("wait");
     const t = await open("chat");
     const { db, issueId, companyId, agentId, heartbeat } = t;
     t.edits.beforeResume = async execution => {
@@ -329,9 +330,15 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
     // A resolved wait can be returned once when admission itself reopens the task.
     // The next sweep must see the original writer, not a newly created pointer.
     if (resolvedWait) await t.drain();
-    const runs = await t.drain();
+    const runs = carrier === "newer send" ? await next(t, failed!.id, "comment") : await t.drain();
     const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, waiting!.id));
     if (mode === "resume") {
+      if (carrier === "newer send") {
+        expect(runs[2]).toMatchObject({ status: "succeeded", contextSnapshot: { preTurnRetrySession: { id: pointer!.id, receivingRunId: runs[2]!.id } } });
+        expect(runs[2]!.id).toBe(wake?.runId);
+        expect(await t.opens()).toEqual(["thread/start:-", t.resume, t.resume]);
+        return;
+      }
       const resumed = runs.at(-1)!;
       expect(wake).toMatchObject({ reason: resolvedWait ? "issue_commented" : "issue_execution_promoted", runId: resumed.id });
       expect(resumed).toMatchObject({ status: "succeeded", contextSnapshot: { preTurnRetrySession: { id: pointer!.id, receivingRunId: resumed.id } } });
@@ -350,6 +357,17 @@ describeEmbeddedPostgres("a failed start never spent a turn of the saved convers
       const notices = await db.select().from(issueComments).where(and(eq(issueComments.issueId, issueId),
         eq(issueComments.authorType, "system"), eq(issueComments.body, action!.nextAction)));
       expect(notices).toHaveLength(1);
+      if (mode === "reset") {
+        // Only a new user request may start a conversation after Reset.
+        const after = await next(t, failed!.id, "comment");
+        expect(after.at(-1)?.status).toBe("succeeded");
+        expect(after[2]!.contextSnapshot?.wakeCommentIds).toEqual([waiting.payload?.commentId]);
+        expect(after[3]!.contextSnapshot?.wakeCommentId).not.toBe(waiting.payload?.commentId);
+        expect(after[3]!.nativeSessionId).toBe(after[2]!.nativeSessionId);
+        expect(after[2]!.nativeSessionId).not.toBe(t.first.nativeSessionId);
+        expect(await t.opens()).toEqual(["thread/start:-", "thread/start:-", t.resume]);
+        expect(await readFile(t.turns, "utf8")).toBe("turn\nturn\nturn\n");
+      }
     }
   }, 60_000);
 
