@@ -82,6 +82,36 @@ describe("stalled native run Stop retries", () => {
     } finally { await coordinator.stop(); }
   }
 
+  // One fresh run takes the message the stopped run never read, once.
+  async function expectOneSuccessor(final: typeof heartbeatRuns.$inferSelect,
+    { companyId, runId, commentId, wakeId }: { companyId: string; runId: string; commentId: string; wakeId: string }) {
+    // Leave the agent's only slot busy so we can inspect the fresh run's input before execution.
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: final.agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId: final.agentId, status: "running", contextSnapshot: { issueId: other!.id } });
+    const heartbeat = heartbeatService(db);
+    await settleUnrecoverableExecutions(db);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wakeId });
+    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
+    const successors = runs.filter(row => row.id !== runId && row.contextSnapshot?.issueId === final.nativeIssueId);
+    expect(successors).toMatchObject([{ status: "queued", wakeupRequestId: wakeId,
+      contextSnapshot: { previousRunId: runId, forceFreshSession: true, wakeCommentIds: [commentId] } }]);
+    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
+    expect(wakes).toMatchObject([{ id: wakeId, status: "queued", runId: successors[0]!.id }]);
+  }
+
+  // Returns the first decision's stoppedAt, which no committed change may move.
+  async function expectDecisionKept(runId: string) {
+    const changes = await db.execute<{ at: string; retained: boolean }>(sql`select decision->>'stoppedAt' as at,
+      decision @> lag(decision) over (order by seq) as retained from stop_changes where run_id = ${runId} order by seq`);
+    const firstAt = changes[0]!.at;
+    expect(firstAt).toEqual(expect.any(String));
+    expect(changes.map(row => row.at)).toEqual(changes.map(() => firstAt));
+    // Every new version contains the entire preceding decision, including its attempt history.
+    for (const change of changes.slice(1)) expect(change.retained).toBe(true);
+    return firstAt;
+  }
+
   it.each(["handback", "stop"] as const)("keeps the first decision and delivers once after a failed %s", async failure => {
     const { companyId, runId, commentId, wakeId, progress, addCoordinator } = await stalledTurn();
     const run = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)).then(rows => rows[0]!);
@@ -110,27 +140,8 @@ describe("stalled native run Stop retries", () => {
     await scan();
     const final = await run();
     expect(final).toMatchObject({ status: "cancelled", errorCode: "run_stalled" });
-    // Leave the agent's only slot busy so we can inspect the fresh run's input before execution.
-    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: final.agentId }).returning();
-    await db.insert(heartbeatRuns).values({ companyId, agentId: final.agentId, status: "running", contextSnapshot: { issueId: other!.id } });
-    const heartbeat = heartbeatService(db);
-    await settleUnrecoverableExecutions(db);
-    await deliverReconciledExecutions(db, heartbeat.wakeup);
-    await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: wakeId });
-    const runs = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId, companyId));
-    const successors = runs.filter(row => row.id !== runId && row.contextSnapshot?.issueId === final.nativeIssueId);
-    expect(successors).toMatchObject([{ status: "queued", wakeupRequestId: wakeId,
-      contextSnapshot: { previousRunId: runId, forceFreshSession: true, wakeCommentIds: [commentId] } }]);
-    const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, companyId));
-    expect(wakes).toMatchObject([{ id: wakeId, status: "queued", runId: successors[0]!.id }]);
-
-    const changes = await db.execute<{ at: string; retained: boolean }>(sql`select decision->>'stoppedAt' as at,
-      decision @> lag(decision) over (order by seq) as retained from stop_changes where run_id = ${runId} order by seq`);
-    const firstAt = changes[0]!.at;
-    expect(firstAt).toEqual(expect.any(String));
-    expect(changes.map(row => row.at)).toEqual(changes.map(() => firstAt));
-    // Every new version contains the entire preceding decision, including its attempt history.
-    for (const change of changes.slice(1)) expect(change.retained).toBe(true);
+    await expectOneSuccessor(final, { companyId, runId, commentId, wakeId });
+    const firstAt = await expectDecisionKept(runId);
     const evidence = { lastProgressAt: progress.toISOString(), stopThresholdMs: 30 * 60_000 };
     const decision = { ...evidence, stoppedAt: firstAt, quietMs: Date.parse(firstAt) - progress.getTime() };
     const failed = { ...decision, outcome: `${failure}_failed` };
@@ -143,5 +154,29 @@ describe("stalled native run Stop retries", () => {
       expect(final.resultJson?.startupCancellation).toEqual(first.resultJson?.startupCancellation);
       expect(final.resultJson?.steeredWakeReleases).toEqual(first.resultJson?.steeredWakeReleases);
     }
+  }, 60_000);
+
+  it("records that the stop's attempt stopped the run when its separate outcome write fails", async () => {
+    const { companyId, runId, commentId, wakeId, progress, addCoordinator } = await stalledTurn();
+    await addCoordinator();
+    // Refuse only the write that marks the latest attempt `stopped`; every other write stays allowed.
+    await db.execute(sql`alter table heartbeat_runs add constraint refuse_stopped_outcome
+      check (coalesce(result_json #>> '{stalledRunStop,attempts,-1,outcome}', '') <> 'stopped') not valid`);
+    try { await scan(); }
+    finally { await db.execute(sql`alter table heartbeat_runs drop constraint refuse_stopped_outcome`); }
+
+    const [final] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+    expect(final).toMatchObject({ status: "cancelled", errorCode: "run_stalled" });
+    expect(final!.resultJson?.steeredWakeReleases).toMatchObject({ [commentId]: { wakeId } });
+    await expectOneSuccessor(final!, { companyId, runId, commentId, wakeId });
+    const firstAt = await expectDecisionKept(runId);
+    const decision = { lastProgressAt: progress.toISOString(), stopThresholdMs: 30 * 60_000, stoppedAt: firstAt,
+      quietMs: Date.parse(firstAt) - progress.getTime() };
+    const stop = final!.resultJson?.stalledRunStop as { attempts: Record<string, unknown>[] };
+    expect(stop).toMatchObject({ ...decision, attempts: [decision] });
+    // The refused write left the attempt itself without an outcome...
+    expect(stop.attempts.at(-1)).not.toHaveProperty("outcome");
+    // ...and the Stop's own write still says that this attempt stopped the run.
+    expect(final!.resultJson?.stalledRunStopCompleted).toEqual({ attemptStoppedAt: stop.attempts.at(-1)!.stoppedAt, outcome: "stopped" });
   }, 60_000);
 });

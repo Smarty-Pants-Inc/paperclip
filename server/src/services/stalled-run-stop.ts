@@ -38,6 +38,7 @@ function boundedErrorFields(error: unknown) {
  *    `deferred_issue_execution` once, behind the run, where the run's end promotes it to a fresh run.
  * 3. End the run through the product's own system Stop, as a superseded GitHub review is ended (app.ts): the native session
  *    is cancelled, and the ordinary run end releases the task, promotes its waiting wakes and lets recovery continue it.
+ *    Stop's terminal write also records which attempt stopped the run (`stalledRunStopCompleted`).
  */
 export function createStalledRunStop(db: Db, cancelRun: (runId: string, reason: string, options: CancelRunOptions) =>
   Promise<{ status: string } | null | undefined>): StopStalledRun {
@@ -94,6 +95,10 @@ export function createStalledRunStop(db: Db, cancelRun: (runId: string, reason: 
       expectedStatus: "running",
       // Keep any previously committed Stop fence. Never pass a replacement for stalledRunStop.
       finishRecordedStop: true,
+      // Committed in the same write that sets `cancelled`, so the stop's record cannot miss its outcome. A run is
+      // cancelled once, so nothing replaces it. Read it with stalledRunStop: the attempt whose `stoppedAt` equals
+      // `attemptStoppedAt` stopped the run, whether or not that attempt's own `outcome` below was written.
+      resultJson: { stalledRunStopCompleted: { attemptStoppedAt: evidence.stoppedAt, outcome: "stopped" } },
       onSettlementError: error => logger.warn({ runId: run.id, ...boundedErrorFields(error) }, "Stalled run stopped but cleanup failed"),
       eventMessage: message,
       eventPayload: { reason: RUN_STALLED_CODE, ...evidence, releasedSteeredCommentIds: released },
@@ -106,6 +111,7 @@ export function createStalledRunStop(db: Db, cancelRun: (runId: string, reason: 
       await recordOutcome("stop_failed");
       return false;
     }
+    // Best effort, so a normal stop's attempts still end in `stopped`; stalledRunStopCompleted is the record that cannot be missing.
     await recordOutcome("stopped");
     await logActivity(db, {
       companyId: run.companyId,
