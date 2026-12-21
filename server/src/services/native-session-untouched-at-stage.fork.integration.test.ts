@@ -54,6 +54,11 @@ describe("a native run lost at the Runner stage upload, before any provider turn
     expect(await nativeSessionUntouchedByRun(db, run)).toBe(true);
   });
 
+  it("keeps it for the add-on's later wordings of a refused or timed-out stage upload", async () => {
+    for (const error of ["Boat signed upload failed: the transfer was refused", "Boat signed upload failed: deadline reached"])
+      expect(await nativeSessionUntouchedByRun(db, await failedRun({ errorCode: "native_session_interrupted", error })), error).toBe(true);
+  });
+
   it("does not keep it once a provider turn was accepted in the run", async () => {
     const run = await failedRun({ errorCode: "native_session_interrupted", error: "Boat signed upload failed", events: turn(randomUUID()) });
     expect(await nativeSessionUntouchedByRun(db, run)).toBe(false);
@@ -63,6 +68,8 @@ describe("a native run lost at the Runner stage upload, before any provider turn
     for (const shape of [
       { errorCode: "native_session_interrupted", error: "native_session_interrupted: Runner exited" },
       { errorCode: "native_session_interrupted", error: "Boat signed upload failed; then the Runner exited" },
+      { errorCode: "native_session_interrupted", error: "Boat signed download failed" },
+      { errorCode: "native_session_interrupted", error: "Boat signed upload failed: something else" },
       { errorCode: "adapter_failed", error: "Boat signed upload failed" },
       { errorCode: "native_checkpoint_resume_refused", error: "Boat signed upload failed" },
     ]) expect(await nativeSessionUntouchedByRun(db, await failedRun(shape)), JSON.stringify(shape)).toBe(false);
