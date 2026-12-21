@@ -2970,15 +2970,17 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
           ? authoritativeQueuedCommentQueue.entries
           : effectiveQueuedCommentQueue.entries;
         let nextPosition = 0;
-        const fullOrder = serverEntries.map(entry =>
+        const fullOrder = serverEntries.filter(entry => !entry.heldForLaterWake).map(entry =>
           hidden(entry.comment.id) ? entry.comment.id : orderedCommentIds[nextPosition++]!);
-        storeQueuedCommentQueue(
-          await issuesApi.reorderQueuedComments(issueId, {
-            orderedCommentIds: fullOrder,
-            queueId,
-            revision,
-          }),
-        );
+        const updated = await issuesApi.reorderQueuedComments(issueId, {
+          orderedCommentIds: fullOrder, queueId, revision,
+        });
+        // The mutation returns only its own wake. Retain the visible tail until the board read refreshes it.
+        if (fullOrder.length !== serverEntries.length) {
+          await queryClient.invalidateQueries({ queryKey: queryKeys.issues.queuedComments(issueId) });
+        } else {
+          storeQueuedCommentQueue(updated);
+        }
       } catch (error) {
         await refreshQueueAfterConflict(error);
       }
@@ -2988,6 +2990,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       effectiveQueuedCommentQueue,
       startingCommentIds,
       issueId,
+      queryClient,
       refreshQueueAfterConflict,
       storeQueuedCommentQueue,
     ],

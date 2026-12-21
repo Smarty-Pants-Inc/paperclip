@@ -1240,7 +1240,7 @@ export interface IssueQueuedCommentEntry {
   position: number;
   canEdit: boolean;
   canDiscard: boolean;
-  /** Visible while the agent is paused, but outside this wake's queue id and revision. */
+  /** Shown while held for another wake or by the outbox, outside this queue's revision and order. */
   heldForLaterWake?: true;
   /** An explicit Steer was recorded for this revision and is waiting for a safe send. */
   steeringPending?: true;
