@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, type ReactNode } from "react";
+import { useMutationState } from "@tanstack/react-query";
 import type { ReasoningDisplay, WorkspacePreference } from "@paperclipai/shared";
 import { findUIAdapter } from "@/adapters/registry";
 import { workspacePreferencesApi } from "@/api/workspacePreferences";
@@ -19,6 +20,7 @@ export const FinishedReasoningDefault = createContext<ReasoningDisplay | null>(n
 export const ReasoningDisplayAgentContext = createContext<string | null>(null);
 const mutationKey = ["reasoning-display"];
 const imported = new Set<string>(); // Each browser key is offered to the server once per page load.
+type SaveRequest = { companyId: string; id: string; display: ReasoningDisplay; owner: string; onlyIfUnset?: true };
 
 function useReasoningChoice(adapterType?: string, agentId?: string | null) {
   const { client, userId, preference } = useWorkspacePreferenceQuery();
@@ -27,39 +29,31 @@ function useReasoningChoice(adapterType?: string, agentId?: string | null) {
   const agent = agentId ?? threadAgentId;
   const saved = userId && preference.data?.userId === userId ? preference.data : undefined;
   const choice = agent ? saved?.reasoningDisplay?.[agent] ?? null : null;
+  // A save still on its way shows at once; the cache holds only what the server confirmed, so a failed save shows that again.
+  const pending = useMutationState({
+    filters: { mutationKey, status: "pending" },
+    select: mutation => (mutation.state.variables as { input?: SaveRequest } | undefined)?.input,
+  }, client).filter(request => request?.owner === userId && request.id === agent).at(-1)?.display;
+  const shown = pending ?? choice;
   const supported = Boolean(adapterType && findUIAdapter(adapterType)?.transcriptPresentation?.liveReasoningView === "inline");
-  return { client, userId, agent, saved, choice, supported, display: supported ? choice ?? "inline" : "folded", finished: supported ? choice ?? finishedDefault : null };
+  return { client, userId, agent, saved, choice, supported, display: supported ? shown ?? "inline" : "folded", finished: supported ? shown ?? finishedDefault : null };
 }
 
 /** Presentation only: one person's choice for one agent, kept on the server, never changes agent config. */
 export function useReasoningDisplay(adapterType?: string, agentId?: string | null, companyId?: string | null) {
   const { client, userId, agent, saved, choice, ...shown } = useReasoningChoice(adapterType, agentId);
-  const setEntry = (owner: string, id: string, display?: ReasoningDisplay) =>
-    client.setQueryData<WorkspacePreference>(queryKeys.workspacePreferences.mine(owner), current => {
-      if (!current) return current;
-      const { [id]: _replaced, ...others } = current.reasoningDisplay ?? {};
-      return { ...current, reasoningDisplay: display ? { ...others, [id]: display } : others };
-    });
   const mutation = useAccountBoundMutation({
     mutationKey,
     scope: { id: "reasoning-display" },
-    mutationFn: async ({ companyId, id, display, owner, onlyIfUnset }: { companyId: string; id: string; display: ReasoningDisplay; owner: string; onlyIfUnset?: true }) => {
+    mutationFn: async ({ companyId, id, display, owner, onlyIfUnset }: SaveRequest) => {
       const result = await workspacePreferencesApi.update(companyId, { reasoningDisplay: { agentId: id, display, onlyIfUnset } });
       if (result.userId !== owner) throw new Error("Your account changed. Reload and try again.");
       try { localStorage.removeItem(legacyReasoningKeyPrefix(owner) + id); } catch { /* The server holds it now. */ }
       return result;
     },
-    onMutate: async ({ id, display, owner }) => {
-      await client.cancelQueries({ queryKey: queryKeys.workspacePreferences.mine(owner) });
-      const before = client.getQueryData<WorkspacePreference>(queryKeys.workspacePreferences.mine(owner))?.reasoningDisplay?.[id];
-      setEntry(owner, id, display);
-      return { before };
-    },
-    // A failed save must not look saved.
-    onError: (_error, { id, owner }, context) => setEntry(owner, id, context?.before),
-    onSuccess: result => {
-      if (client.isMutating({ mutationKey }) === 1) client.setQueryData(queryKeys.workspacePreferences.mine(result.userId), result);
-    },
+    // Saves run one at a time, so each answer is the newest the server holds.
+    onSuccess: result => client.setQueryData<WorkspacePreference>(queryKeys.workspacePreferences.mine(result.userId),
+      current => current ? { ...current, reasoningDisplay: result.reasoningDisplay } : result),
   }, client);
   const save = (display: ReasoningDisplay, onlyIfUnset?: true) => {
     if (companyId && userId && agent) mutation.mutate({ companyId, id: agent, display, owner: userId, onlyIfUnset });
@@ -67,15 +61,25 @@ export function useReasoningDisplay(adapterType?: string, agentId?: string | nul
   // Once: the choice an earlier build kept only in this browser.
   const legacyKey = userId && agent ? legacyReasoningKeyPrefix(userId) + agent : null;
   useEffect(() => {
-    if (!companyId || !legacyKey || !saved || choice || imported.has(legacyKey)) return;
+    if (!legacyKey || !saved || imported.has(legacyKey)) return;
     let value: string | null = null;
     try { value = localStorage.getItem(legacyKey); } catch { /* Storage can be denied. */ }
-    if (value !== "inline" && value !== "folded") return;
+    if (value === null) return;
+    if (choice || (value !== "inline" && value !== "folded")) {
+      // The server's choice wins over the earlier build's, so the key goes without a request.
+      imported.add(legacyKey);
+      try { localStorage.removeItem(legacyKey); } catch { /* Storage can be denied. */ }
+      return;
+    }
+    if (!companyId) return;
     imported.add(legacyKey);
     // This page's copy of the preference can be older than the server's: a choice saved since then wins.
+    // A failed import keeps the key, so the next page load offers it again.
     save(value, true);
   });
-  return { ...shown, canSave: Boolean(companyId && userId && agent), error: mutation.variables?.owner === userId ? mutation.error : null, setDisplay: (display: ReasoningDisplay) => save(display) };
+  const request = mutation.variables;
+  const error = request?.owner === userId && !request?.onlyIfUnset ? mutation.error : null;
+  return { ...shown, canSave: Boolean(companyId && userId && agent), error, setDisplay: (display: ReasoningDisplay) => save(display) };
 }
 
 export function RunnerReasoningDisplay({ children }: { children: ReactNode }) {

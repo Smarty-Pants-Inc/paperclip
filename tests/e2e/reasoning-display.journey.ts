@@ -145,7 +145,13 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
     adapterConfig: { provider: "codex", model: "gpt-5.1-codex-mini" },
     runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true } },
   });
-  const [first, second, earlier, newer] = [await agent("First"), await agent("Second"), await agent("Earlier"), await agent("Newer")];
+  const [first, second, earlier, newer, failing, racing] = [
+    await agent("First"), await agent("Second"), await agent("Earlier"), await agent("Newer"), await agent("Failing"), await agent("Racing"),
+  ];
+  const savedChoice = async (agentId: string) => (await api<{ reasoningDisplay?: Record<string, string> }>(page, "/api/workspace-preferences/me")).reasoningDisplay?.[agentId];
+  const earlierKey = (agentId: string) => `paperclip.reasoning-display.${userId}.${agentId}`;
+  const isSave = (request: { url(): string; method(): string }) => request.url().endsWith("/workspace-preferences/me") && request.method() === "PUT";
+  const saveError = page.getByRole("alert").filter({ hasText: "Couldn’t save Show reasoning" });
   const userId = (await api<{ user: { id: string } }>(page, "/api/auth/get-session")).user.id;
 
   try {
@@ -226,6 +232,75 @@ test("a person's Show reasoning choice holds per agent across reloads, restarts,
       await soft.poll(() => tab.evaluate(choice => localStorage.getItem(choice), key), "the other browser's earlier key").toBeNull();
       await page.reload();
       await soft(await showReasoning(page), "the browser that chose, after the other one opened the chat").toHaveValue("folded");
+    });
+
+    await test.step("a browser that already read the saved choice drops an earlier build's key", async () => {
+      const tab = secondTab!;
+      await tab.evaluate(key => localStorage.setItem(key, "inline"), earlierKey(first.id));
+      await tab.keyboard.press("Escape");
+      await tab.evaluate(path => { history.pushState({}, "", path); dispatchEvent(new PopStateEvent("popstate")); }, chat(first.id));
+      await soft(await showReasoning(tab), "the second browser with an earlier key for a saved choice").toHaveValue("folded");
+      await soft.poll(() => tab.evaluate(key => localStorage.getItem(key), earlierKey(first.id)), "the earlier key next to a saved choice").toBeNull();
+      soft(await savedChoice(first.id), "the saved choice next to an earlier key").toBe("folded");
+    });
+
+    await test.step("two saves that fail leave the saved choice showing", async () => {
+      const select = await openChat(page, first.id);
+      await soft(select, "the row before two failed saves").toHaveValue("folded");
+      let failed = 0;
+      const countFailure = (request: { url(): string; method(): string }) => { if (isSave(request)) failed += 1; };
+      page.on("requestfailed", countFailure);
+      await page.route("**/workspace-preferences/me", async route => {
+        if (route.request().method() !== "PUT") return route.fallback();
+        await new Promise(resolve => setTimeout(resolve, 1_000));
+        await route.abort();
+      });
+      await select.selectOption("inline");
+      await select.selectOption("folded");
+      await soft.poll(() => failed, { message: "the failed saves", timeout: 15_000 }).toBe(2);
+      await page.unroute("**/workspace-preferences/me");
+      page.off("requestfailed", countFailure);
+      await soft(saveError, "the error after two failed saves").toBeVisible();
+      await soft(select, "the row after two failed saves").toHaveValue("folded");
+      await select.selectOption("inline");
+      await soft.poll(() => savedChoice(first.id), "a save after the failures").toBe("inline");
+      await select.selectOption("folded");
+      await soft.poll(() => savedChoice(first.id), "the next save").toBe("folded");
+    });
+
+    await test.step("an import that fails keeps the earlier key and shows no error, and the next load imports it", async () => {
+      await page.evaluate(key => localStorage.setItem(key, "folded"), earlierKey(failing.id));
+      await page.route("**/workspace-preferences/me", route => route.request().method() === "PUT" ? route.abort() : route.fallback());
+      const failedImport = page.waitForEvent("requestfailed", { predicate: isSave, timeout: 15_000 }).catch(() => null);
+      const select = await openChat(page, failing.id);
+      await failedImport;
+      await page.unroute("**/workspace-preferences/me");
+      await soft(select, "the row after a failed import").toHaveValue("inline");
+      await soft(saveError, "the error after a failed import").toBeHidden();
+      soft(await page.evaluate(key => localStorage.getItem(key), earlierKey(failing.id)), "the earlier key after a failed import").toBe("folded");
+      await page.reload();
+      await soft(await showReasoning(page), "the row after the next load's import").toHaveValue("folded");
+      await soft.poll(() => savedChoice(failing.id), "the saved choice after the next load's import").toBe("folded");
+      await soft.poll(() => page.evaluate(key => localStorage.getItem(key), earlierKey(failing.id)), "the earlier key after the next load's import").toBeNull();
+    });
+
+    await test.step("a choice made while an import is on its way wins", async () => {
+      await page.evaluate(key => localStorage.setItem(key, "folded"), earlierKey(racing.id));
+      let held = false;
+      await page.route("**/workspace-preferences/me", async route => {
+        if (route.request().method() !== "PUT" || held) return route.fallback();
+        held = true;
+        await new Promise(resolve => setTimeout(resolve, 1_500));
+        await route.fallback();
+      });
+      const select = await openChat(page, racing.id);
+      await soft.poll(() => held, "the import on its way").toBe(true);
+      await select.selectOption("inline");
+      await soft.poll(() => savedChoice(racing.id), "the saved choice after an edit during the import").toBe("inline");
+      await soft(select, "the row after an edit during the import").toHaveValue("inline");
+      await page.unroute("**/workspace-preferences/me");
+      await page.reload();
+      await soft(await showReasoning(page), "the row after a reload, after an edit during the import").toHaveValue("inline");
     });
 
     await test.step("(f) a sign-out and sign-in", async () => {
