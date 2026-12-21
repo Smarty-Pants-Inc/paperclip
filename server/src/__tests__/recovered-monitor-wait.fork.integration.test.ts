@@ -13,6 +13,7 @@ import { heartbeatService } from "../services/heartbeat.js";
 import { issueService } from "../services/issues.js";
 import { prepareIssueMonitorUpdate, setTaskMonitorSchema } from "../services/issue-monitors.js";
 import { nativeSha256 } from "../services/native-runtime/canonical.js";
+import { withNativeWorkspaceFinalizationOwnership } from "../services/native-runtime/native-workspace-finalization-ownership.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { resumePreservedResultFinalization } from "../services/preserved-result-finalization.js";
 import { finalizeNativeRun, recordNativeFinalizationFailure } from "../services/native-runtime/native-run-finalizer.js";
@@ -101,10 +102,12 @@ describeEmbeddedPostgres("a monitor saved before the run's workspace export fail
     const offline = prepared.remoteRoot + ".offline";
     await rename(prepared.remoteRoot, offline);
     for (let pass = 0; pass < 3; pass++) {
-      const error = await saveRemoteWorkspace({ db, workspace: prepared.workspace, lease: prepared.lease, target,
-        runId, assertOwned: async () => {} }).catch(reason => reason);
-      expect(error).toBeInstanceOf(Error);
-      await recordNativeFinalizationFailure({ db, runId, error, failureScope: "workspace", projectRunStatus: true });
+      const attempt = await withNativeWorkspaceFinalizationOwnership({ db, companyId, runId, liveHeartbeat: true },
+        ownership => saveRemoteWorkspace({ db, workspace: prepared.workspace, lease: prepared.lease, target,
+          runId, assertOwned: ownership.assertHeld }).catch((error: unknown) => error));
+      if (!attempt.acquired) throw new Error(attempt.reason);
+      expect(attempt.value).toBeInstanceOf(Error);
+      await recordNativeFinalizationFailure({ db, runId, error: attempt.value, failureScope: "workspace", projectRunStatus: true });
     }
     await rename(offline, prepared.remoteRoot);
     const [action] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
