@@ -10,6 +10,8 @@ import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary,
   type NativeExecutionInput } from "../../vendor/paperclip-runner/index.js";
 import { heartbeatService } from "../heartbeat.js";
+import { issueService } from "../issues.js";
+import { assignedWorkSweep } from "../recovery/assigned-work-sweep.js";
 import { deliverReconciledExecutions, settleUnrecoverableExecutions } from "../execution-recovery-resolution.js";
 import { readProviderAttemptOutcome } from "./provider-attempt-outcome.js";
 import { applyProviderCrashHistory } from "./native-session-executor.js";
@@ -19,7 +21,8 @@ import { findNativeSessionResumeRun, rebindNativeSessionCheckpoint } from "./nat
 // Only the app-server process is a fixture. Record the requests even if no reply arrives.
 describeEmbeddedPostgres("Codex conversation recovery", () => {
   const fixture = nativeRestartFixture();
-  realProcessIt.each(["answered", "state unavailable", "no answer", "repeat"] as const)("thread/resume: %s", async fault => {
+  realProcessIt.each(["answered", "state unavailable", "no answer", "repeat", "backlog", "blocked", "reset", "provider",
+    "direct adapter", "reset during setup", "blocked after resume", "blocked before checkout"] as const)("thread/resume: %s", async fault => {
     const { companyId, runtimeRoot, temporary } = fixture.current;
     const db = createDb(temporary.connectionString);
     const agentId = randomUUID(), issueId = randomUUID(), owner = randomUUID();
@@ -35,7 +38,7 @@ const child = spawn(${JSON.stringify(fakeCodexAppServer)}, ['--state-file', ${JS
 createInterface({input:process.stdin}).on('line', line => {
   const {method, params} = JSON.parse(line);
   if (['thread/start','thread/resume','turn/start'].includes(method)) appendFileSync(${JSON.stringify(calls)}, method + ':' + (params.threadId ?? '-') + '\\n');
-  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault === "no answer"} && !existsSync(withheld)))) {
+  if (method === 'thread/resume' && (${fault === "repeat"} || (${fault !== "answered" && fault !== "state unavailable"} && !existsSync(withheld)))) {
     writeFileSync(withheld, 'first');
     return;
   }
@@ -79,13 +82,24 @@ child.on('exit', code => process.exit(code ?? 0));
         return bundle.transport;
       } });
     }
-    const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+    let beforeCheckout: (() => Promise<void>) | undefined, duringSetup: (() => Promise<void>) | undefined,
+      afterResume: (() => Promise<void>) | undefined;
+    const backends: string[] = [];
+    const heartbeat = heartbeatService(db, {
+      beforeRunAttempt: async () => beforeCheckout?.(),
+      nativeSessionBackendFactory: execution => {
+      backends.push(execution.provider.kind);
       const backend = driver(execution);
       return {
-        descriptor: async () => (await backend).descriptor(),
+        descriptor: async () => {
+          const descriptor = await (await backend).descriptor();
+          await duringSetup?.();
+          return descriptor;
+        },
         openSession: async input => (await backend).openSession(input),
         recoverSession: async (snapshot, options) => {
           const result = await (await backend).recoverSession!(snapshot, options);
+          if (result.recovered) await afterResume?.();
           if (fault === "state unavailable") expect(result.failureClass).toBe("provider_state_incompatible");
           if ((fault === "no answer" || fault === "repeat") && !result.recovered) {
             expect.soft(result.reason).toContain("thread/resume response timed out");
@@ -165,10 +179,55 @@ child.on('exit', code => process.exit(code ?? 0));
       expect(failed.resultJson?.freshContinuationSupersededAt).toBeTruthy();
       expect(rebindNativeSessionCheckpoint({ previousRun: { ...failed, supersededByFreshContinuation: true },
         currentExecution: next.runnerProfileJson!.nativeExecutionInput as NativeExecutionInput })).toBeNull();
+      const successorsOfTimeout = () => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+        eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.retryOfRunId, next.id)));
+      if (fault !== "no answer" && fault !== "repeat") {
+        let edited = false;
+        const change = async () => {
+          if (edited) return;
+          edited = true;
+          if (fault.startsWith("reset")) {
+            const reset = await heartbeat.resetRuntimeSession(agentId, { taskKey: issueId });
+            expect(reset?.clearedTaskSessions).toBe(1);
+          } else if (fault === "provider" || fault === "direct adapter") {
+            await db.update(agents).set(fault === "provider"
+              ? { adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn" } }
+              : { adapterType: "process", adapterConfig: { command: process.execPath, cwd: root,
+                  args: ["-e", `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'direct\\n')`] } })
+              .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+          } else {
+            await issueService(db).update(issueId, { actorUserId: owner, status: fault === "backlog" ? "backlog" : "blocked",
+              ...(fault === "backlog" ? {} : { unblockDescriptor: { owner: { userId: owner }, action: "Wait for a decision." } }) });
+          }
+        };
+        if (fault === "blocked before checkout") beforeCheckout = change;
+        else if (fault === "reset during setup") duringSetup = change;
+        else if (fault === "blocked after resume") afterResume = change;
+        else await change();
+        const deliver = async () => { await deliverReconciledExecutions(db, heartbeat.wakeup); await drain(); };
+        await deliver();
+        expect(edited).toBe(true);
+        const beforeSweep = await successorsOfTimeout();
+        const log = async () => (await readFile(calls, "utf8")).trim().split("\n");
+        const expected = fault === "blocked after resume" ? [...methods, resume] : methods;
+        expect.soft(await log()).toEqual(expected);
+        expect.soft(beforeSweep.some(r => r.resultJson?.firstTurnDispatchCommitted || r.status === "succeeded")).toBe(false);
+        if (fault === "provider" || fault === "direct adapter") expect.soft(backends).toEqual(["codex", "codex"]);
+        if (fault === "backlog" || fault.startsWith("blocked")) {
+          const [task] = await db.select().from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
+          expect.soft(task).toMatchObject(fault === "backlog" ? { status: "backlog" } : {
+            status: "blocked", unblockDescriptor: { action: "Wait for a decision." } });
+        }
+        await assignedWorkSweep(db, { enqueueWakeup: heartbeat.wakeup, now: () => new Date() }).checkIssue({ companyId, issueId });
+        await deliver();
+        expect(await log()).toEqual(expected);
+        expect(await successorsOfTimeout()).toHaveLength(beforeSweep.length);
+        if (fault.startsWith("reset")) expect(await heartbeat.listTaskSessions(agentId)).toHaveLength(0);
+        return;
+      }
       await deliverReconciledExecutions(db, heartbeat.wakeup);
       await drain();
-      const successors = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
-        eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.retryOfRunId, next.id)));
+      const successors = await successorsOfTimeout();
       expect(successors).toMatchObject([{ status: "succeeded", nativeSessionId: first.nativeSessionId }]);
       expect(successors[0]!.contextSnapshot?.forceFreshSession).not.toBe(true);
       const retried = successors[0]!;
