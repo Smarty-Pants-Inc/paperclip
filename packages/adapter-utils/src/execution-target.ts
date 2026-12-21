@@ -5504,6 +5504,7 @@ export async function startAdapterExecutionTargetPaperclipBridge(input: {
       }),
     });
     server = await startSandboxCallbackBridgeServer({
+      idleGitHubDenial: input.adapterKey === "native-github",
       runner,
       remoteCwd: target.remoteCwd,
       assetRemoteDir,
