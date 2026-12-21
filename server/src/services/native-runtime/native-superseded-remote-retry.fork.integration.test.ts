@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
@@ -28,7 +29,7 @@ import { PROCESS_START_REQUESTED } from "../native-process-start-events.js";
 import { UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-baseline.js";
 import { initTelemetry, isPostHogDirectTelemetryActive, resetTelemetryForTests } from "../../telemetry.js";
 import type { PersistedNativeSession } from "../../vendor/paperclip-runner/index.js";
-import { claimNativeRestartRecoveries } from "./native-restart-recovery.js";
+import { claimNativeRestartRecoveries, currentNativeControllerIdentity } from "./native-restart-recovery.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 
@@ -310,6 +311,94 @@ const support = await getEmbeddedPostgresTestSupport();
         await new Promise<void>((resolve) => collector.close(() => resolve()));
         await rm(home, { recursive: true, force: true });
       }
+    });
+
+    it("leaves a superseded retry with its controller while that controller is still alive", async () => {
+      const f = await seedSupersededFailedRemoteRun();
+      // Another server boot in this process space claimed the retry. Its lease
+      // lapsed, but its process still runs, so no takeover is proven.
+      const live = await currentNativeControllerIdentity();
+      expect(live.hostHash).not.toBe("unknown");
+      const leaseOwner = `${randomUUID()}:1:${randomUUID()}`;
+      await db.update(nativeRunFinalizations).set({
+        leaseOwner,
+        leaseExpiresAt: new Date(Date.now() - 1_000),
+        controllerBootId: randomUUID(),
+        controllerHostHash: live.hostHash,
+        controllerPid: live.pid,
+        controllerProcessStartedAt: live.processStartedAt,
+        controllerGeneration: 1,
+      }).where(eq(nativeRunFinalizations.runId, f.runId));
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db,
+        restartKind: "hard",
+        runIds: [f.runId],
+      });
+
+      expect(dispositions).toEqual([
+        { kind: "awaiting_evidence", runId: f.runId, reason: "controller_still_alive", retryAt: expect.any(Date) },
+      ]);
+      const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(run).toMatchObject({
+        status: "failed",
+        nativePhase: "retryable_failure",
+        errorCode: f.errorCode,
+        error: f.error,
+      });
+      const [coordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(coordinator).toMatchObject({ phase: "retryable_failure", failureCode: f.errorCode, leaseOwner });
+      expect(coordinator.failureDetail).not.toHaveProperty("successorRunId");
+      const [issue] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(issue).toMatchObject({ executionRunId: f.runId, checkoutRunId: f.runId });
+
+      // Once that controller's process has exited, the retry is retired and keeps its first error.
+      const exited = spawnSync(process.execPath, ["-e", ""]);
+      expect(exited.status).toBe(0);
+      await db.update(nativeRunFinalizations).set({ controllerPid: exited.pid, controllerProcessStartedAt: null })
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(await claimNativeRestartRecoveries({ db, restartKind: "hard", runIds: [f.runId] })).toEqual([
+        { kind: "blocked", runId: f.runId, reason: "native_retry_source_superseded" },
+      ]);
+      const [retired] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId));
+      expect(retired).toMatchObject({ nativePhase: "terminal_failure", errorCode: f.errorCode, error: f.error });
+      const [retiredCoordinator] = await db
+        .select()
+        .from(nativeRunFinalizations)
+        .where(eq(nativeRunFinalizations.runId, f.runId));
+      expect(retiredCoordinator).toMatchObject({
+        phase: "terminal_failure",
+        failureCode: "native_retry_superseded",
+        failureDetail: { originalFailureCode: f.errorCode, successorRunId: f.newerRunId },
+      });
+    });
+
+    it("does not write a superseded retry whose run has already ended", async () => {
+      const f = await seedSupersededFailedRemoteRun();
+      // The run already shows a terminal failure; only its coordinator still holds the retry.
+      await db.update(heartbeatRuns).set({ nativePhase: "terminal_failure" }).where(eq(heartbeatRuns.id, f.runId));
+      const read = async () => ({
+        run: (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, f.runId)))[0],
+        coordinator: (await db
+          .select()
+          .from(nativeRunFinalizations)
+          .where(eq(nativeRunFinalizations.runId, f.runId)))[0],
+        issue: (await db.select().from(issues).where(eq(issues.id, f.issueId)))[0],
+      });
+      const before = await read();
+      expect(before.issue).toMatchObject({ executionRunId: f.runId, checkoutRunId: f.runId });
+
+      const dispositions = await claimNativeRestartRecoveries({
+        db,
+        restartKind: "hard",
+        runIds: [f.runId],
+      });
+
+      expect(dispositions).toEqual([]);
+      expect(await read()).toEqual(before);
     });
   },
 );
