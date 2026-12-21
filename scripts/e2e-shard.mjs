@@ -39,6 +39,7 @@ export const SERIAL_SPECS = [
   "for-you-blocked-zero-count.spec.ts",
   "onboarding-resume.spec.ts",
   "onboarding.spec.ts",
+  "seen-card.fork.spec.ts",
 ];
 
 export const DEFAULT_PARALLEL_WORKERS = 2;
