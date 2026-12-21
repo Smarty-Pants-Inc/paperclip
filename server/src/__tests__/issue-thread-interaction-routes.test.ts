@@ -726,7 +726,9 @@ describe("issue thread interaction routes", () => {
         expect(mockAccessDecide).toHaveBeenCalledWith(expect.objectContaining({
           actor, action: "issue:read", resource: expect.objectContaining({ issueId: ISSUE_ID }),
         }));
-        expect(mockDocumentService.getIssueDocumentRevision).toHaveBeenCalledWith(ISSUE_ID, "launch-post", RUN_1);
+        // The board reads raw; an agent gets the request's fail-closed reader (phase 1c).
+        expect(mockDocumentService.getIssueDocumentRevision).toHaveBeenCalledWith(ISSUE_ID, "launch-post", RUN_1,
+          expect.objectContaining({ allowsRaw: actor.type === "board" }));
         expect(mockLogActivity).not.toHaveBeenCalled();
         expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
       },
@@ -759,7 +761,8 @@ describe("issue thread interaction routes", () => {
       const response = await request(await createApp(board)).get(path());
       expect(response.status).toBe(404);
       expect(response.body).toEqual({ error: "Document revision not found" });
-      expect(mockDocumentService.getIssueDocumentRevision).toHaveBeenCalledWith(ISSUE_ID, "launch-post", RUN_1);
+      expect(mockDocumentService.getIssueDocumentRevision).toHaveBeenCalledWith(ISSUE_ID, "launch-post", RUN_1,
+        expect.objectContaining({ allowsRaw: true }));
       expect(mockLogActivity).not.toHaveBeenCalled();
     });
 

@@ -158,6 +158,13 @@ function registerModuleMocks() {
   }));
 }
 
+// This route test stubs the database. The agent reader lookup is covered by the low-trust
+// integration tests (low-trust-document-reader-trust, low-trust-quarantine-more-paths).
+vi.mock("../services/source-trust.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../services/source-trust.js")>();
+  return { ...actual, buildSourceTrustReader: vi.fn(async () => actual.REDACT_READER) };
+});
+
 async function createApp(actor: "board" | "agent" = "board", actorCompanyId = companyId) {
   const [{ issueRoutes }, { errorHandler }] = await Promise.all([
     vi.importActual<typeof import("../routes/issues.js")>("../routes/issues.js"),
