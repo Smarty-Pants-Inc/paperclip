@@ -1,8 +1,8 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
 import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
-import { createReadStream, createWriteStream } from "node:fs";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { mkdir, mkdtemp, readFile, rename, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
 import os from "node:os";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
@@ -41,6 +41,12 @@ type InactiveSource = { root: string; manifestSha256: string; scopeDigest: strin
   normalizedSessionId: string; runnerInstanceId: string; providerLeaseId: string };
 const scope = (binding: Pick<Binding, "companyId" | "scopeDigest">) => and(
   eq(nativeHarnessBackups.companyId, binding.companyId), eq(nativeHarnessBackups.scopeDigest, binding.scopeDigest));
+
+// Retry checks the same scope under this lock before it installs a cache miss.
+// Both ends of an upload must participate, including the first pending row.
+export function lockNativeHarnessPublication(tx: Pick<Db, "execute">, ref: { companyId: string; scopeDigest: string }) {
+  return tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`);
+}
 
 export function durableNativeHarnessStorage(): StorageService | null {
   if (loadConfig().storageProvider === "s3") return getStorageService();
@@ -226,6 +232,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
     if (ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES) fail("size_limit_exceeded");
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
+      await lockNativeHarnessPublication(tx, binding);
       await tx.insert(nativeHarnessBackups).values({ ...binding, issueId: input.owner.issueId, runId: input.owner.runId,
         manifestSha256, reference: ref });
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
@@ -241,7 +248,7 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups_advisory", operation: "backup_publication",
-      }, () => tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`${ref.companyId}:${ref.scopeDigest}`}, 0))`));
+      }, () => lockNativeHarnessPublication(tx, ref));
       const [pending] = await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
         lock: "native_harness_backups", operation: "backup_publication",
       }, () => tx.select({ status: nativeHarnessBackups.status }).from(nativeHarnessBackups)
@@ -429,6 +436,7 @@ async function restoreCurrentNativeHarnessBackup(input: {
     lapStartedAt = now;
     return elapsed;
   };
+  let pending: string | undefined;
   try {
     if (key.length !== 32) fail("key_invalid");
     const encrypted = join(scratch, "encrypted"), archive = join(scratch, "archive");
@@ -439,28 +447,36 @@ async function restoreCurrentNativeHarnessBackup(input: {
     const actual = await digest(archive, input.signal);
     assertNativeHarnessPlaintext(actual, wrapped);
     const checkMs = lap();
-    const restored = join(scratch, "restored");
-    await restoreNativeHarnessArchive(archive, restored, input.signal);
-    const manifest = await readFile(join(restored, "manifest.json"));
+    // Unpack once into the private directory that will be renamed into place.
+    await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
+    pending = join(input.backupRoot, `.durable-${randomUUID()}`);
+    await restoreNativeHarnessArchive(archive, pending, input.signal);
+    const manifest = await readFile(join(pending, "manifest.json"));
     if (`sha256:${createHash("sha256").update(manifest).digest("hex")}` !== ref.manifestSha256) fail("manifest_mismatch");
     const restoredManifest = JSON.parse(manifest.toString("utf8"));
     if (canonicalProviderPackJson(restoredManifest.providerArtifacts) !== canonicalProviderPackJson(ref.providerArtifacts)) fail("provider_artifacts_mismatch");
     const unpackMs = lap();
     if (ref.providerArtifacts) await restoreNativeProviderArtifacts({ ...input, receipt: ref.providerArtifacts,
-      targetRoot: join(restored, "provider-artifacts") });
+      targetRoot: join(pending, "provider-artifacts") });
     const providerArtifactsMs = lap();
-    const { mkdir, cp } = await import("node:fs/promises");
-    await mkdir(input.backupRoot, { recursive: true, mode: 0o700 });
-    const pending = join(input.backupRoot, `.durable-${randomUUID()}`);
-    try {
-      await cp(restored, pending, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true, errorOnExist: true, force: false });
-      // A deadline or Stop that fired during the local copy must not publish.
-      input.signal?.throwIfAborted();
-      await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
-        backupRoot: input.backupRoot, pendingRoot: pending });
-    } finally { await removeNativeHarnessBackup(pending); }
+    // A deadline or Stop that fired during the local unpack must not publish.
+    input.signal?.throwIfAborted();
+    await publishNativeHarnessBackup({ db: input.db, companyId: input.companyId, scopeDigest: input.scopeDigest,
+      backupRoot: input.backupRoot, pendingRoot: pending, verifiedManifestSha256: ref.manifestSha256 });
+    pending = undefined;
     input.onRestored?.({ byteSize: actual.byteSize, downloadMs, checkMs, unpackMs, providerArtifactsMs, publishMs: lap() });
     return true;
+  } catch (error) {
+    if (pending && existsSync(pending)) {
+      if (existsSync(join(pending, "manifest.json"))) {
+        const quarantine = join(input.backupRoot, "quarantine");
+        await mkdir(quarantine, { recursive: true, mode: 0o700 });
+        await rename(pending, join(quarantine, `${basename(pending)}-${Date.now()}`));
+      } else {
+        await removeNativeHarnessBackup(pending);
+      }
+    }
+    throw error;
   } finally { key.fill(0); await removeNativeHarnessBackup(scratch); }
 }
 
