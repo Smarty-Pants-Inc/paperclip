@@ -1676,6 +1676,7 @@ export type ToolAccessReasonCode =
   | "requires_review_changed_tool"
   | "requires_approval_policy"
   | "deny_default"
+  | "low_trust_default_deny"
   | "deny_company_boundary"
   | "deny_disabled_connection"
   | "deny_connection_not_installed"

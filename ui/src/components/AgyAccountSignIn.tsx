@@ -99,13 +99,14 @@ function AddAccount({ companyId, seat }: { companyId: string; seat: Available })
 function Account({ companyId, userId, seat }: { companyId: string; userId: string; seat: Connected }) {
   const client = useQueryClient();
   const clipboard = useCopyAction();
-  const command = seat.terminalCommand;
   const path = `${accountsPath(companyId)}/${seat.connectionId}/agy`;
   const queryKey = ["agy-status", companyId, userId, seat.connectionId];
   const status = useQuery({
     queryKey, refetchOnWindowFocus: false,
     queryFn: ({ signal }) => api.get<AccountStatus>(`${path}/status`, { signal, fresh: true, cache: "no-store", timeoutMs: 50_000 }),
   });
+  const denied = status.error instanceof ApiError && status.error.status === 403;
+  const command = denied ? null : seat.terminalCommand;
   const credits = useMutation({
     mutationFn: () => api.post<AccountStatus>(`${path}/credits-off`, {}),
     onSuccess: data => { client.setQueryData(queryKey, data); },

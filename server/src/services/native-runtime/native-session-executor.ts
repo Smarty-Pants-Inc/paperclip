@@ -75,6 +75,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
+import { readColdPiLaunch } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -21497,6 +21498,19 @@ const REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES = 16 * 1024 * 1024;
 const REMOTE_RUNNER_PROVIDER_STATE_SYNC_MINIMUM_TIMEOUT_MS = 300_000;
 const REMOTE_RUNNER_PROVIDER_STATE_READ_TIMEOUT_MS = 60_000;
 
+/** Parses the text of a provider-state file read out of a runner, by either read. */
+function parseRemoteRunnerProviderState(text: string): Record<string, unknown> {
+  let state: unknown;
+  try {
+    state = JSON.parse(text);
+  } catch {
+    // V8's parse error quotes a fragment of the bytes, and this file can hold a provider's
+    // credentials. Refuse with one fixed reason, as the same class, and keep no cause.
+    throw new SyntaxError("runner_remote_provider_state_unavailable: invalid_json");
+  }
+  return record(state);
+}
+
 export async function readRemoteRunnerProviderState(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
@@ -21542,7 +21556,7 @@ export async function readRemoteRunnerProviderState(input: {
         ? error.message : "bounded_read_failed";
       throw new Error(`runner_remote_provider_state_unavailable: ${reason}`, { cause: error });
     }
-    return record(JSON.parse(bytes.toString("utf8")));
+    return parseRemoteRunnerProviderState(bytes.toString("utf8"));
   } finally {
     clearTimeout(readTimeout);
     if (timedOut && syncOut) {
@@ -24472,6 +24486,12 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
     remoteCwd: remoteTarget!.remoteCwd, providerDigest: nativeSha256(input.execution.provider),
   });
+  const coldPi = remoteTarget && piPackPredecessor && !reattachProviderPack && !input.retainedWarmAttachment &&
+    !input.providerPackAdmissionSource?.receipt && input.recoveryPurpose !== "stop_cleanup"
+    ? await readColdPiLaunch({ db: input.db, binding: providerPackAuthorityBinding(), runId: input.execution.binding.runId,
+        sourceRunId: piPackPredecessor.runId, issueId: input.execution.binding.issueId, environmentId: remoteTarget.environmentId,
+        configuredRoot: input.runnerRemoteProviderPackPath?.trim(), current: resolveCurrentProviderPackManifest,
+        verify: verifyRemoteProviderPackManifest }) : undefined;
   const selectProviderPackAuthority = (reattach: boolean) => {
     providerPackAuthorityFromFallback = false;
     return requiresRemoteProviderPack ? resolveRemoteProviderPackAuthority({
@@ -24483,6 +24503,7 @@ async function createRunnerdBackendWithinSessionClaim(
         matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
+      coldPi,
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
       current: () => {
         if (providerArtifacts?.manifest) return providerArtifacts.manifest as RemoteProviderPackManifest;
@@ -25046,7 +25067,7 @@ async function createRunnerdBackendWithinSessionClaim(
     let providerState: Record<string, unknown>;
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
-    const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
+    const readProviderState = async () => providerBytes !== undefined ? parseRemoteRunnerProviderState(providerBytes) : readRemoteRunnerProviderState({
       // SSH sync supports files only. Keep it off the runner used for directory staging and backups.
       runner: remoteTarget?.transport === "ssh"
         ? createSshCommandManagedRuntimeRunner({ spec: remoteTarget.spec, fileSync: true })
@@ -27324,7 +27345,8 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     } else if (providerPackVerified && providerPackAuthority && expectedProviderPackManifest) {
       rememberAdmittedNativeProviderPack(session, { identity, manifest: expectedProviderPackManifest,
-        runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId });
+        runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
+        predecessor: providerPackAuthority.predecessor });
     }
     if (providerPackVerified && providerPackAuthority) {
       await recordAdmittedRemoteProviderPack(providerPackAuthority, message => input.onLog?.("stderr", message));

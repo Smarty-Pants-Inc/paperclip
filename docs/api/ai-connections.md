@@ -21,7 +21,8 @@ for the required operator assignment and verified SSH provider pack.
   Repeating that POST as the owner returns the same `connectionId` and `grantId`
   without changing the account label or creating another grant.
   An existing account includes `account` (the label, not a verified Google identity)
-  and is available only to its creator while installed on its assigned agent.
+  and is available only to its creator, when the grant audience is empty or
+  includes that creator, while installed on its assigned agent.
   `terminalCommand` is the optional single-line `signInCommand` from the operator
   assignment, or a direct SSH command for the assigned user when
   `needsDirectAccess` is true. A malformed fallback address gives `null`.
