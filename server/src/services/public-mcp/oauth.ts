@@ -68,6 +68,8 @@ export type McpPrincipal = {
   grant: typeof mcpOauthGrants.$inferSelect;
   actor: Request["actor"];
   company: { id: string; name: string; issuePrefix: string; status: string };
+  /** The OAuth client's registered name, when the client is stored locally. */
+  clientName?: string | null;
 };
 
 export const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
@@ -420,13 +422,14 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
 
   async function authenticateToken(token: string, museStopControl = false): Promise<McpPrincipal & { accessTokenId: string }> {
       if(!museAgentConnection||!museStopControl)await assertEnabled();
-      const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
+      const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status }, clientName: mcpOauthClients.name })
         .from(mcpOauthTokens).innerJoin(mcpOauthGrants, eq(mcpOauthTokens.grantId, mcpOauthGrants.id))
         .innerJoin(companies, eq(companies.id, mcpOauthGrants.companyId))
+        .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthGrants.clientId))
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
-      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
+      try { return { grant: row.grant, company: row.company, clientName: row.clientName ?? null, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
       catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
   }
 
@@ -738,11 +741,12 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     },
     async authorizeGrant(grantId: string, queryDb: Db = db): Promise<McpPrincipal> {
       await assertEnabled(queryDb);
-      const [row] = await queryDb.select({ grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
+      const [row] = await queryDb.select({ grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status }, clientName: mcpOauthClients.name })
         .from(mcpOauthGrants).innerJoin(companies, eq(mcpOauthGrants.companyId, companies.id))
+        .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthGrants.clientId))
         .where(eq(mcpOauthGrants.id, grantId));
       if (!row || !row.grant.scopes.includes(requiredScope)) throw invalidGrant();
-      return { ...row, actor: await actorForGrant(row.grant, queryDb) };
+      return { ...row, clientName: row.clientName ?? null, actor: await actorForGrant(row.grant, queryDb) };
     },
     authenticateAccess,
     /** This authenticates only a Muse token; the Muse boundary must independently
@@ -753,7 +757,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     },
     async authenticate(token: string): Promise<McpPrincipal> {
       const principal = await authenticateAccess(token);
-      return { grant: principal.grant, company: principal.company, actor: principal.actor };
+      return { grant: principal.grant, company: principal.company, clientName: principal.clientName ?? null, actor: principal.actor };
     },
     async revokeToken(token: string, clientId: string) {
       const [candidate]=await db.select({grant:mcpOauthGrants}).from(mcpOauthTokens).innerJoin(mcpOauthGrants,eq(mcpOauthGrants.id,mcpOauthTokens.grantId))

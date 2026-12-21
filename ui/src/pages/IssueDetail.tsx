@@ -400,6 +400,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { formatIssueActivityAction } from "@/lib/activity-format";
+import { activityClientName } from "@/lib/activity-client-name";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { buildIssuePropertiesPanelKey } from "../lib/issue-properties-panel-key";
 import { openSkillPanelState, shouldSuppressTaskPanelUntilPlan } from "../lib/task-side-panel-state";
@@ -3683,6 +3684,11 @@ function IssueDetailActivityTab({
                       currentUserId,
                     })}
                   </span>
+                  {activityClientName(evt.details) ? (
+                    <span className="text-muted-foreground">
+                      via {activityClientName(evt.details)}
+                    </span>
+                  ) : null}
                   <span className="ml-auto shrink-0">
                     {relativeTime(evt.createdAt)}
                   </span>

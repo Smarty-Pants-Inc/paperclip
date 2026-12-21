@@ -22,6 +22,7 @@ import { sanitizeRecord } from "../redaction.js";
 import { logger } from "../middleware/logger.js";
 import type { PluginEventBus } from "./plugin-event-bus.js";
 import { instanceSettingsService } from "./instance-settings.js";
+import { currentMcpClientName } from "../lib/request-mcp-client.js";
 
 const PLUGIN_EVENT_SET: ReadonlySet<string> = new Set(PLUGIN_EVENT_TYPES);
 const ACTIVITY_ACTION_TO_PLUGIN_EVENT: Readonly<Record<string, PluginEventType>> = {
@@ -191,18 +192,27 @@ export function publishActivity(publication: ActivityPublication) {
   } finally { finish(); }
 }
 
+function withRequestMcpClient(details: Record<string, unknown> | null | undefined) {
+  const clientName = currentMcpClientName();
+  if (!clientName || (details && Object.prototype.hasOwnProperty.call(details, "clientName"))) {
+    return details ?? null;
+  }
+  return { ...(details ?? {}), clientName };
+}
+
 async function prepareActivityRow(
   db: ActivityDb,
   input: LogActivityInput,
   redactor?: ActivityDetailsRedactor,
 ) {
+  const details = withRequestMcpClient(input.details);
   const rawDetails = input.authorization
     ? {
-        ...input.details,
+        ...details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
-    : (input.details ?? null);
+    : details;
   const redactedDetails = redactor
     ? redactor(rawDetails)
     : await redactActivityDetails(db, rawDetails);

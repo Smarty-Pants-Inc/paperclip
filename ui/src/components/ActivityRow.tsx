@@ -7,6 +7,7 @@ import { IssueReferenceActivitySummary } from "./IssueReferenceActivitySummary";
 import { timeAgo } from "../lib/timeAgo";
 import { cn } from "../lib/utils";
 import { formatActivityVerb } from "../lib/activity-format";
+import { activityClientName } from "../lib/activity-client-name";
 import { deriveProjectUrlKey, type ActivityEvent, type Agent } from "@paperclipai/shared";
 import type { CompanyUserProfile } from "../lib/company-members";
 import { useState, type ReactNode } from "react";
@@ -36,6 +37,8 @@ export interface ActivityRowProps {
 
 export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, entityTitleMap, className, appearance = "default", density = "comfortable" }: ActivityRowProps) {
   const verb = formatActivityVerb(event.action, event.details, { agentMap, userProfileMap });
+  const clientName = activityClientName(event.details);
+  const clientBeforeVerb = event.action === "mcp.tool_called";
 
   const isHeartbeatEvent = event.entityType === "heartbeat_run";
   const heartbeatAgentId = isHeartbeatEvent
@@ -56,6 +59,13 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   const actor = event.actorType === "agent" ? agentMap.get(event.actorId) : null;
   const userProfile = event.actorType === "user" ? userProfileMap?.get(event.actorId) : null;
   const actorName = actor?.name ?? (event.actorType === "system" ? "System" : userProfile?.label ?? (event.actorType === "user" ? "User" : event.actorId || "Unknown"));
+  const orderedActivityText = (subject?: string) => [
+    actorName,
+    clientBeforeVerb && clientName ? `via ${clientName}` : null,
+    verb,
+    !clientBeforeVerb && clientName ? `via ${clientName}` : null,
+    subject || null,
+  ].filter(Boolean).join(" ");
   const actorAvatarUrl = userProfile?.image ?? null;
   const avatar = event.actorType === "agent" ? (
     <AgentAvatar agent={actor} name={actorName} size={24} className="@xl:self-center" />
@@ -78,14 +88,17 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
         timestamp={event.createdAt}
         metadata={<IssueReferenceActivitySummary event={event} compact />}
       >
-        {actorName} <span className="text-muted-foreground">{verb}</span>{subject && ` ${subject}`}
+        {actorName}
+        {clientBeforeVerb && clientName ? ` via ${clientName}` : null}{" "}
+        <span className="text-muted-foreground">{verb}</span>
+        {!clientBeforeVerb && clientName ? ` via ${clientName}` : null}{subject && ` ${subject}`}
       </DashboardListRow>
     );
   }
 
   if (appearance === "refreshed") {
     const subject = event.entityType === "issue" ? entityTitle || name || "Task" : [name, entityTitle].filter(Boolean).join(" — ");
-    return <RefreshedActivityRow event={event} avatar={avatar} actorName={actorName} verb={verb} subject={subject} identifier={event.entityType === "issue" ? name ?? undefined : undefined} link={link} density={density} className={className} />;
+    return <RefreshedActivityRow event={event} avatar={avatar} text={orderedActivityText(subject)} identifier={event.entityType === "issue" ? name ?? undefined : undefined} link={link} density={density} className={className} />;
   }
 
   const inner = (
@@ -95,9 +108,11 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
         <div className="flex min-w-0 flex-1 flex-col gap-1 @xl:contents">
           <div className="flex min-w-0 items-baseline gap-2 @xl:contents">
             <p className="flex h-6 min-w-0 flex-1 items-center gap-1.5">
-              <span className="max-w-1/2 shrink-0 truncate" title={`${actorName} ${verb}`}>
+              <span className="max-w-1/2 shrink-0 truncate" title={orderedActivityText()}>
                 <span>{actorName}</span>{" "}
+                {clientBeforeVerb && clientName ? (<><span className="text-muted-foreground">via {clientName}</span>{" "}</>) : null}
                 <span className="text-muted-foreground">{verb}</span>
+                {!clientBeforeVerb && clientName ? (<>{" "}<span className="text-muted-foreground">via {clientName}</span></>) : null}
               </span>
               {event.entityType === "issue" ? (
                 <span className="min-w-0 flex-1 truncate" title={entityTitle}>{entityTitle}</span>
@@ -144,8 +159,8 @@ export function ActivityRow({ event, agentMap, userProfileMap, entityNameMap, en
   );
 }
 
-function RefreshedActivityRow({ event, avatar, actorName, verb, subject, identifier, link, density, className }: {
-  event: ActivityEvent; avatar: ReactNode; actorName: string; verb: string; subject: string;
+function RefreshedActivityRow({ event, avatar, text, identifier, link, density, className }: {
+  event: ActivityEvent; avatar: ReactNode; text: string;
   identifier?: string; link: string | null; density: "comfortable" | "compact"; className?: string;
 }) {
   const { hoveredCell, onMouseMove, clearHoveredCell } = useCellMarqueeHover();
@@ -163,7 +178,7 @@ function RefreshedActivityRow({ event, avatar, actorName, verb, subject, identif
     {avatar}
     <span data-marquee-cell="activity" className="min-w-0 flex-1">
       <CellMarquee cell="activity" active={focused} slot="task-row-title" tabbable={!link}>
-        {actorName} {verb}{subject ? ` ${subject}` : ""}
+        {text}
       </CellMarquee>
     </span>
     <span data-slot="task-row-trailing" className="ml-auto flex shrink-0 items-center">

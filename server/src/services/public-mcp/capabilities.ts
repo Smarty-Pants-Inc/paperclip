@@ -12,6 +12,7 @@ import {
 import { errorHandler } from "../../middleware/error-handler.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../../http/body-limits.js";
 import { logActivity } from "../activity-log.js";
+import { normalizeMcpClientName, runWithMcpClientName } from "../../lib/request-mcp-client.js";
 import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 
 export { McpApiError, McpCapabilityError } from "./contracts.js";
@@ -44,10 +45,10 @@ export function createMcpApiDispatch(api: Router, parentLocals?: Record<string, 
     app.use((req, _res, next) => { req.actor = principal.actor; next(); });
     app.use("/api", api);
     app.use(errorHandler);
-    const response = await inject(app, {
+    const response = await runWithMcpClientName(principal.clientName, () => inject(app, {
       method, url: "/api" + path, Request: IncomingMessage,
       ...(body === undefined ? {} : { payload: JSON.stringify(body), headers: { "content-type": "application/json" } }),
-    });
+    }));
     if (response.statusCode >= 400) {
       // Keep upstream error details out of the public tool boundary.
       let payload: Record<string, unknown> = {};
@@ -230,20 +231,24 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
       if (existing.status === "completed" && existing.result) return existing.result;
       return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
     }
-    try {
-      await logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
-        action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId } });
-      const result = await capability.run(principal, args, api, oauth.config.origin, transfers);
-      await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
-      return result;
-    } catch (error) {
-      if (error instanceof McpApiError && error.status < 500) {
-        const result = { outcome: "rejected", requestId: key.requestId, status: error.status, message: error.message, ...error.details };
+    const clientName = normalizeMcpClientName(principal.clientName);
+    return runWithMcpClientName(clientName, async () => {
+      try {
+        await logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
+          action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id,
+          details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId, ...(clientName ? { clientName } : {}) } });
+        const result = await capability.run(principal, args, api, oauth.config.origin, transfers);
         await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
         return result;
+      } catch (error) {
+        if (error instanceof McpApiError && error.status < 500) {
+          const result = { outcome: "rejected", requestId: key.requestId, status: error.status, message: error.message, ...error.details };
+          await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
+          return result;
+        }
+        await db.update(mcpMutationReceipts).set({ status: "unknown" }).where(eq(mcpMutationReceipts.id, receipt.id));
+        return { outcome: "unknown", requestId: key.requestId, message: "Paperclip did not confirm this action. Inspect the task and comments before another action; do not retry with a new requestId." };
       }
-      await db.update(mcpMutationReceipts).set({ status: "unknown" }).where(eq(mcpMutationReceipts.id, receipt.id));
-      return { outcome: "unknown", requestId: key.requestId, message: "Paperclip did not confirm this action. Inspect the task and comments before another action; do not retry with a new requestId." };
-    }
+    });
   };
 }
