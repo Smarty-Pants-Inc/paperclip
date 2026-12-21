@@ -60,7 +60,8 @@ export async function readStallWaiter(tx: Db, task: Task, run: Run, owner: typeo
   const [wake] = await tx.select().from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.id, run.wakeupRequestId), eq(agentWakeupRequests.runId, run.id),
     eq(agentWakeupRequests.companyId, run.companyId), eq(agentWakeupRequests.agentId, run.agentId),
-    eq(agentWakeupRequests.reason, ISSUE_BLOCKER_STALLED_WAKE_REASON), eq(agentWakeupRequests.status, "claimed"),
+    inArray(agentWakeupRequests.reason, [ISSUE_BLOCKER_STALLED_WAKE_REASON, "issue_execution_promoted"]),
+    eq(agentWakeupRequests.status, "claimed"),
     eq(agentWakeupRequests.source, "automation"), eq(agentWakeupRequests.requestedByActorType, "system"),
     eq(agentWakeupRequests.requestedByActorId, "issue-blocker-stall"), eq(agentWakeupRequests.coalescedCount, 0),
     eq(agentWakeupRequests.idempotencyKey, issueBlockerStalledWakeKey({ waiterIssueId: task.id, stalledIssueId, recoveryActionId })),

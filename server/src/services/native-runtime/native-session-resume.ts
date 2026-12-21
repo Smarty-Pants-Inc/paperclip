@@ -1470,8 +1470,11 @@ export function rebindNativeSessionCheckpoint(input: {
       ? ("allow_replacement_after_governed_wait" as const)
       : ("allow_replacement_after_resume_failure" as const);
 
+  // A different run inherits the conversation, never the prior provider's process.
+  const checkpoint = structuredClone(rawCheckpoint);
+  if (input.previousRun.id !== current.binding.runId) delete checkpoint.process;
   return {
-    ...(structuredClone(rawCheckpoint) as unknown as PersistedNativeSession),
+    ...(checkpoint as unknown as PersistedNativeSession),
     identity: {
       runId: current.binding.runId,
       sessionId: normalizedSessionId,
