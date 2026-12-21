@@ -236,6 +236,29 @@ describe.skipIf(!support.supported)("controller start ramp", () => {
     }
   }, 60_000);
 
+  it("never starts past the owned cap while the ramp is active, counting runs this controller already owns", async () => {
+    const f = await seedCompany({ ordinaryAgents: 2 });
+    const [busyAgent, waitingAgent] = [f.ordinaryAgents[0]!, f.ordinaryAgents[1]!];
+    const tasks = await Promise.all(Array.from({ length: 2 }, () => f.task(waitingAgent.id)));
+    const cap = 4, owned = 3;
+    const running = await controller({ PAPERCLIP_SERVER_MAX_OWNED_RUNNING_RUNS: String(cap),
+      PAPERCLIP_SERVER_START_RAMP: RAMP }, { holdExecutions: true });
+    // Live runs a restarted controller took over: it owns them, and it did not start them in this boot.
+    await db.insert(heartbeatRuns).values(Array.from({ length: owned }, () => ({ companyId: f.companyId, agentId: busyAgent.id,
+      status: "running", runtimeMode: "legacy" as const, invocationSource: "automation", startedAt: new Date(running.epoch - 60_000),
+      controllerBootId: running.bootId })));
+    await Promise.all(tasks.map(task => running.wake(waitingAgent.id, task.id)));
+    const waiting = async () => (await runs(f.companyId)).filter(row => row.agentId === waitingAgent.id);
+    await expect.poll(async () => (await waiting()).filter(row => row.startedAt !== null).length, { timeout: 5_000, interval: 50 }).toBe(1);
+    // Through every ramp step and past its end, the last free slot stays the only one used.
+    const rampEndsAt = running.epoch + ((cap - RAMP_START) / RAMP_STEP + 1) * STEP_MS;
+    await expect.poll(async () => {
+      expect((await waiting()).filter(row => row.startedAt !== null)).toHaveLength(1);
+      return Date.now() > rampEndsAt;
+    }, { timeout: 15_000, interval: 100 }).toBe(true);
+    expect((await waiting()).map(row => row.status).sort()).toEqual(["queued", "running"]);
+  }, 60_000);
+
   it("leaves the owned cap as the only limit when the ramp setting is unset", async () => {
     const f = await seedCompany({ ordinaryAgents: 1 });
     const tasks = await Promise.all(Array.from({ length: 4 }, () => f.task(f.ordinaryAgents[0]!.id)));
