@@ -33,7 +33,7 @@ export function steeredReplyCoversSql(input: { companyId: SQL; issueId: SQL; run
     and coalesce(rr.context_snapshot->'wakeCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
     and coalesce(rr.context_snapshot->'carriedQuestionCommentIds', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
     and coalesce(rr.context_snapshot#>'{firstTurnQueuedInput,commentIds}', '[]'::jsonb) <@ jsonb_build_array(${input.answerId})
-    and fe.payload#>'{prpEvent,payload,answers}' = jsonb_build_array(${commentId})
+    and fe.payload->'prpEvent'->'payload'->'answers' ? ${commentId}
     and en.payload#>>'{prpEvent,turnId}' = rr.result_json->'queuedSteeringAcknowledgements'->(${commentId})->>'turnId'
     and en.payload#>>'{prpEvent,itemId}' = (en.payload#>>'{prpEvent,turnId}') || ':input:' || ${commentId}
     and exists (select 1 from heartbeat_run_events opening
