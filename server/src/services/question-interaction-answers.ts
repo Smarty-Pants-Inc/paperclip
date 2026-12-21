@@ -52,9 +52,8 @@ function parserQuestionSets(questionSet: PaperclipQuestionSetPayload, storageQue
     ...questionSet,
     questions: questionSet.questions.map((question) => {
       const storage = storageQuestions.find((entry) => entry.id === question.id);
-      // Fork: a legacy question with no allowOther key stays open; only allowOther: false closes it.
-      if (question.answerMode !== "text" && !question.customAnswer && storage !== undefined
-        && (storage.allowOther !== false || storage.options.some((option) => option.freeText))) {
+      if (question.answerMode !== "text" && !question.customAnswer
+        && (storage?.allowOther === true || storage?.options.some((option) => option.freeText))) {
         return { ...question, customAnswer: { enabled: true as const } };
       }
       return question;
