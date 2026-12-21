@@ -11,6 +11,9 @@ import { issueReadSqlCondition } from "../services/authorization.js";
 import { canAccessChannel, type HeadlessActorContext } from "../services/headless-common.js";
 import { ensureChannel } from "../services/headless-channel-write-helpers.js";
 import { issueService } from "../services/issues.js";
+import { projectService } from "../services/projects.js";
+import { claimTask, releaseTaskClaim } from "../services/headless-task-queue.js";
+import { handoffTask } from "../services/headless-task-workflows.js";
 import { aiConnectionService } from "../services/ai-connections.js";
 import { prepareManagedAiRuntime } from "../services/ai-connection-runtime.js";
 import { attachPaperclipSessionMetadataToSessionParams } from "../services/heartbeat/workspaces.js";
@@ -235,7 +238,8 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
         .toEqual({ marked: !open, resumes: open });
     }, 60_000);
 
-  it.each(["unchanged", "board", "another channel", "still attached"])("the first member's channel path after a move: %s", async destination => {
+  it.each(["unchanged", "board", "another channel", "still attached", "queue release", "handoff", "private parent", "private project"])(
+    "the first member's channel path after a move or visibility change: %s", async destination => {
     fixture = await companyFixture("move");
     const { companyId, agentId, issueId, alice, bob } = fixture;
     const actor: HeadlessActorContext = { companyId, companyName: "Shared", companyPrefix: "SW", agentIdentityPolicy: "strict_agent_keys",
@@ -245,7 +249,10 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
       ensureChannel(tx, companyId, actor, { path, visibility }, { allowUpdateExisting: true }));
     const original = await channel("former-room", "open");
     const svc = issueService(db);
-    await svc.update(issueId, { channelId: original.id, scope: "channel", actorUserId: alice, companyGuard: companyId });
+    const parent = destination === "private parent" ? (await db.insert(issues).values({ companyId, title: "Parent", responsibleUserId: alice }).returning())[0] : null;
+    const project = destination === "private project" ? (await db.insert(projects).values({ companyId, name: "Project" }).returning())[0] : null;
+    await svc.update(issueId, { channelId: original.id, scope: "channel", actorUserId: alice, companyGuard: companyId,
+      ...(parent && { parentId: parent.id }), ...(project && { projectId: project.id }) });
     const binding = await shared();
     const a = await prepareRuntime(fixture, alice, binding);
     runtimes.push(a);
@@ -255,8 +262,18 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     expect(first.result).toMatchObject({ activeTask: { channelId: original.id, channelPath: "former-room" } });
     expect(first.record.personScopedReads).toBe(false);
     await db.update(issues).set({ executionRunId: null }).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)));
-    if (destination !== "unchanged") {
-      if (destination !== "still attached") {
+    if (parent) await svc.update(parent.id, { visibility: "private", actorUserId: alice, companyGuard: companyId });
+    else if (project) await projectService(db).update(project.id, { visibility: "private" });
+    else if (destination !== "unchanged") {
+      if (destination === "handoff") {
+        await handoffTask(db, issueId, actor, { channel: "current-room" });
+      } else if (destination === "queue release") {
+        await svc.update(issueId, { status: "todo", actorUserId: alice, companyGuard: companyId });
+        const worker = { ...actor, principalType: "agent" as const, userId: null, agentId };
+        const claim = await claimTask(db, companyId, worker, { issueId });
+        expect(claim).not.toBeNull();
+        await releaseTaskClaim(db, issueId, worker, { claimToken: claim!.claimToken, channel: "current-room" });
+      } else if (destination !== "still attached") {
         const next = destination === "board" ? null : await channel("current-room", "open");
         await svc.update(issueId, { channelId: next?.id ?? null, scope: next ? "channel" : "board", actorUserId: alice, companyGuard: companyId });
       }
@@ -266,7 +283,7 @@ describe("a second person's on-demand wake on a managed AI grant", () => {
     }
     const visible = await db.select({ id: issues.id }).from(issues).where(and(eq(issues.companyId, companyId), eq(issues.id, issueId),
       await issueReadSqlCondition(db, { type: "board", userId: bob })));
-    expect(visible).toHaveLength(destination === "still attached" ? 0 : 1);
+    expect(visible).toHaveLength(parent || project || destination === "still attached" ? 0 : 1);
     const second = await prepareSecondOnDemandRun(fixture, { responsibleUserId: bob, runtime: b, binding,
       taskSession: first.saved, runState: runState() });
     expect(second.taskResumeSessionId).toBe(destination === "unchanged" ? first.sessionId : null);
