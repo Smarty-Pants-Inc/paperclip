@@ -279,7 +279,7 @@ import type { StorageService } from "../storage/types.js";
 import { validate, validateIssueMutationBody } from "../middleware/validate.js";
 import * as serviceIndex from "../services/index.js";
 import { conversationDecisionReceiptsService } from "../services/conversation-decision-receipts.js";
-import { attentionHandledDetails, attentionHandledFor, type AttentionHandledFor } from "../services/attention-receipts.js";
+import { attentionHandledDetails, attentionHandledFor, resolveAttentionCardAudience, type AttentionHandledFor } from "../services/attention-receipts.js";
 import {
   accessService,
   agentService,
@@ -20892,7 +20892,23 @@ export function issueRoutes(
           );
       }
 
-      res.status(201).json(interaction);
+      const audience = await resolveAttentionCardAudience(db, issue.companyId, {
+        sourceKind: "issue_thread_interaction",
+        sourceId: interaction.id,
+      })
+        .then((resolved) => resolved?.audience ?? null)
+        .catch((err) => {
+          logger.warn(
+            { err, companyId: issue.companyId, interactionId: interaction.id },
+            "could not resolve interaction audience for create response",
+          );
+          return null;
+        });
+
+      res.status(201).json({
+        ...interaction,
+        audience,
+      });
     },
   );
 
