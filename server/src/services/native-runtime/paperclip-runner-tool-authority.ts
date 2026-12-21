@@ -5051,6 +5051,7 @@ export class PaperclipRunnerToolAuthority {
               ? { sourceCommentId: await nativeQuestionSourceCommentId(tx, { ...this.binding, joinedReportOnly: true }) } : {}),
           title: requiredString(input.title),
           summary: prompt,
+          ...(input.addresseeUserId === undefined ? {} : { addresseeUserId: requiredString(input.addresseeUserId) }), // Fork: let the service enforce membership and chat ownership.
           ...(input.resolverPolicy === undefined ? {} : { resolverPolicy: input.resolverPolicy }),
           continuationPolicy: requiredString(input.continuationPolicy),
           payload: {
