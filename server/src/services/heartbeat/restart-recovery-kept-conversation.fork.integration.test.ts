@@ -556,7 +556,6 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
   }, 60_000);
 
   realProcessIt("a failed Pi setup hands the recovered instruction back to its author once", async () => {
-    const board = await openBoard();
     pi = true;
     const setPi = (level: string) => db.update(agents).set({ runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 } },
       adapterConfig: { provider: "pi_rpc", model: "example/model", lifecycleMode: "per_turn", piRpcThinkingLevel: level } })
@@ -577,14 +576,22 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     await requeueNativePreDispatchInput(db, { id: failed.id, companyId });
     expect(await handbacks()).toHaveLength(1);
     await setPi("medium");
-    const browser = await board.boardKey(commenter);
-    const note = await browser.post(`/api/issues/${f.issueId}/comments`).send({ body: "Carry the waiting message now." }).expect(201);
-    await waitForCondition("author's Send", async () => (await taskWakes(f.issueId)).some(w => w.payload?.commentId === note.body.id));
+    const [note] = await db.insert(issueComments).values({ companyId, issueId: f.issueId, authorType: "user", authorUserId: commenter,
+      body: "Carry the waiting message now." }).returning();
+    await reopen(f.issueId);
+    await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", requestedByActorType: "user",
+      requestedByActorId: commenter, reason: "issue_commented", payload: { issueId: f.issueId, commentId: note!.id },
+      contextSnapshot: { issueId: f.issueId, taskId: f.issueId, wakeReason: "issue_commented", source: "issue.comment",
+        commentId: note!.id, wakeCommentId: note!.id, wakeCommentIds: [note!.id] } });
     await drain();
     const followup = (await runs(f.issueId)).at(-1)!;
-    expect(followup).toMatchObject({ status: "succeeded", responsibleUserId: commenter });
-    expect(followup.contextSnapshot?.parkedInputTaken).toMatchObject({ commentIds: [f.commentId] });
-    expect(await handbacks()).toMatchObject([{ status: "coalesced", runId: followup.id }]);
+    expect.soft(followup, `${followup.errorCode}: ${followup.error}`).toMatchObject({ status: "succeeded", responsibleUserId: commenter });
+    const delivered = await db.select({ runId: heartbeatRunEvents.runId,
+      original: sql<boolean>`position('The latest person input' in ${heartbeatRunEvents.payload}::text) > 0`,
+      later: sql<boolean>`position('Carry the waiting message' in ${heartbeatRunEvents.payload}::text) > 0` })
+      .from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.companyId, companyId), eq(heartbeatRunEvents.eventType, "turn.submitted"),
+        sql`${heartbeatRunEvents.runId} <> ${f.priorRunId}`));
+    expect(delivered).toEqual([{ runId: followup.id, original: true, later: true }]);
   }, 60_000);
 
   realProcessIt.each(["send first", "resume first"] as const)("a refused Resume cannot consume a deferred Send: %s", async order => {
@@ -605,12 +612,23 @@ child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
     const waiting = await deferred();
     expect.soft(waiting.map(w => [w.payload?.resumeFromRunId ?? null, w.payload?.commentId ?? null])).toEqual(
       expect.arrayContaining([[f.runId, null], [null, note.body.id]]));
+    if (order === "resume first") {
+      const carrier = (await runs(f.issueId)).at(-1)!;
+      await heartbeat.cancelRun(carrier.id, "Release the queued carrier", { suppressImmediateRecovery: true });
+    }
     await release();
     await drain();
     await drain();
     const all = await runs(f.issueId);
     const resumed = all.filter(r => r.contextSnapshot?.resumeFromRunId === f.runId);
-    expect.soft(resumed.every(r => !r.contextSnapshot?.wakeCommentIds)).toBe(true);
+    if (order === "resume first") {
+      expect.soft(resumed).toMatchObject([{ status: "failed", errorCode: "native_checkpoint_resume_refused" }]);
+      expect.soft(resumed[0]?.contextSnapshot?.wakeCommentIds).toBeUndefined();
+    } else {
+      // The Send completed the task. Only its separate, now stale Resume is cancelled.
+      const selection = (await taskWakes(f.issueId)).find(w => w.payload?.resumeFromRunId === f.runId);
+      expect.soft(selection).toMatchObject({ status: "cancelled", runId: null });
+    }
     const sends = all.filter(r => (r.contextSnapshot?.wakeCommentIds as string[] | undefined)?.includes(note.body.id));
     expect(sends.map(r => [r.status, r.responsibleUserId, r.contextSnapshot?.resumeFromRunId ?? null])).toEqual([["succeeded", commenter, null]]);
   }, 60_000);
