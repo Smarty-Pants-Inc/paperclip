@@ -202,7 +202,12 @@ describePostgres("an agent model change or a connection model-list edit keeps a 
     const saved = await prepareSession(f, issueId, { taskSession, sessionId: priorSession.sessionId, save: true,
       runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: routing } });
     expect(saved.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
-    const later = await prepareSession(f, issueId, { taskSession: await readTaskSession(f, issueId),
+    const published = await readTaskSession(f, issueId);
+    // The earlier reader knows only the full-list form. A catalog-compatible
+    // follow-up must not change that primary fingerprint on an unchanged save.
+    expect.soft(published?.sessionParamsJson?.__paperclipConfigFingerprint).toBe(priorSession.__paperclipConfigFingerprint);
+    expect.soft(published?.sessionParamsJson?.__paperclipConfigCategoryFingerprints).toEqual(priorSession.__paperclipConfigCategoryFingerprints);
+    const later = await prepareSession(f, issueId, { taskSession: published,
       runtimeConfig: { provider: "pi_rpc", model, managedAiRouting: expanded } });
     expect(later.prepared.taskResumeSessionId).toBe(priorSession.sessionId);
   });
