@@ -152,10 +152,11 @@ function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Recor
   return result;
 }
 
-function sessionStableManagedAiRouting(config: Record<string, unknown>): Record<string, unknown> {
+// The gateway may offer a task model outside its saved hints. List membership
+// is a property of the agent's selection, never of that turn's override.
+export function sessionStableManagedAiRouting(config: Record<string, unknown>, selectedModel: unknown) {
   const routing = config.managedAiRouting;
-  const selectedModel = typeof config.model === "string" && config.model.length > 0 ? config.model : null;
-  if (!isRecord(routing) || !Array.isArray(routing.models) || selectedModel === null) return config;
+  if (!isRecord(routing) || !Array.isArray(routing.models) || typeof selectedModel !== "string" || !selectedModel) return config;
   if (routing.models.length > 0) {
     const harness = aiRoutingHarness("paperclip_runner", config.provider, config.acpxAgent);
     const listed = routing.models.some((entry) =>
@@ -171,7 +172,7 @@ function sessionStableManagedAiRouting(config: Record<string, unknown>): Record<
 }
 
 export function paperclipRunnerSessionAdapterConfig(config: Record<string, unknown>): Record<string, unknown> {
-  const result = sessionStableManagedAiRouting(omitKeys(config, RUNNER_EXCLUDED_KEYS));
+  const result = omitKeys(config, RUNNER_EXCLUDED_KEYS);
   const provider = config.provider ?? "codex";
   if (!isPaperclipRunnerProvider(provider)) return result;
   const active = PAPERCLIP_RUNNER_PERMISSION_CAPABILITIES[provider];
