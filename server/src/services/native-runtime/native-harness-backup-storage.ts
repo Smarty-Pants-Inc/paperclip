@@ -1,5 +1,5 @@
 import { publishNativeHarnessBackup } from "./native-harness-backup-publication.js";
-import { createCipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createReadStream, createWriteStream } from "node:fs";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import { loadConfig } from "../../config.js";
 import { getStorageService } from "../../storage/index.js";
 import { storageOutageWaitFor, waitOutStorageOutages } from "../../storage/storage-unavailable.js";
 import { observeStorageProgress } from "../../storage/request-stats.js";
+import { encryptFileOffThread } from "../../storage/file-crypto-pool.js";
 import { readNativeHarnessBackupStamp, verifyNativeHarnessBackupStamp } from "./native-harness-backup-stamp.js";
 import { captureNativeHarnessArchive, restoreNativeHarnessArchive, MAX_NATIVE_HARNESS_OBJECT_BYTES } from "./native-harness-backup-archive.js";
 import { removeNativeHarnessBackup } from "./native-harness-backup-cleanup.js";
@@ -62,6 +63,11 @@ export async function verifyRecoverableNativeHarnessBackup(input: {
 async function receive(storage: StorageService, ref: Reference, target?: string, signal?: AbortSignal) {
   const object = await storage.getObject(ref.companyId, ref.objectKey, { signal });
   await receiveObject(object, ref, target, signal);
+}
+/** Confirm an upload whose every byte the store already checked: the object is there, at its full size. */
+async function confirmStoredSize(storage: StorageService, ref: Reference, signal?: AbortSignal) {
+  const head = await storage.headObject(ref.companyId, ref.objectKey, { signal });
+  if (!head.exists || head.contentLength !== ref.byteSize) fail("size_mismatch");
 }
 
 export async function nativeHarnessBackupOwner(db: Db, input: { companyId: string; issueId: string; runId: string; bootId: string }) {
@@ -215,14 +221,18 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
   try {
     const archive = join(scratch, "archive"), encrypted = join(scratch, "encrypted");
     await captureNativeHarnessArchive(input.root, archive, input.signal, input.maxArchiveBytes, providerArtifacts ? ["provider-artifacts"] : []);
-    const plaintext = await digest(archive, input.signal), iv = randomBytes(12);
-    const cipher = createCipheriv("aes-256-gcm", key, iv); cipher.setAAD(aad(binding));
-    await pipeline(createReadStream(archive), cipher, createWriteStream(encrypted, { flags: "wx", mode: 0o600 }), { signal: input.signal });
+    // One read of the private archive digests it, encrypts it and digests the
+    // stored bytes, on a worker thread. The tag stays in the wrapped key record.
+    const iv = randomBytes(12);
+    const sealed = await encryptFileOffThread({ source: archive, target: encrypted, detachTag: true, prefix: new Uint8Array(),
+      key, iv, aad: aad(binding) }, input.signal);
+    if (sealed.authTag?.length !== 16) fail("seal_invalid");
+    const plaintext = { sha256: sealed.plaintextSha256, byteSize: sealed.plaintextBytes };
     const ref: Reference = { schema: SCHEMA, ...binding, manifestSha256, ...(providerArtifacts ? { providerArtifacts } : {}),
       objectKey: `${binding.companyId}/native-harness-backups/${binding.scopeDigest}/${binding.id}.pchn`,
-      ...await digest(encrypted, input.signal),
+      sha256: sealed.sha256, byteSize: sealed.byteSize,
       material: createLocalEncryptedCipher("write").encrypt(JSON.stringify({ schema: SCHEMA, ...binding,
-        key: key.toString("base64"), iv: iv.toString("base64"), tag: cipher.getAuthTag().toString("base64"), plaintext })) };
+        key: key.toString("base64"), iv: iv.toString("base64"), tag: Buffer.from(sealed.authTag!).toString("base64"), plaintext })) };
     if (ref.byteSize > MAX_NATIVE_HARNESS_OBJECT_BYTES) fail("size_limit_exceeded");
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
@@ -231,12 +241,15 @@ async function persistNativeHarnessBackupOnce(input: PersistNativeHarnessBackupI
       if (providerArtifacts) await pinNativeProviderArtifactsForBackup(tx, { companyId: input.owner.companyId,
         runId: input.owner.runId, backupId: binding.id, receipt: providerArtifacts });
     });
-    await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
+    const stored = await input.storage.putFile({ companyId: ref.companyId, namespace: "native-harness-backups", objectKey: ref.objectKey,
       originalFilename: null, contentType: "application/octet-stream", body: createReadStream(encrypted),
       // The file source lets a request-rate limit (503 SlowDown) or a dropped
       // connection resend the upload; a stream body can be sent only once.
       byteSize: ref.byteSize, sha256: ref.sha256, sourceFile: encrypted, signal: input.signal });
-    await receive(input.storage, ref, undefined, input.signal);
+    // The store checked every byte of this upload against an MD5 of the exact
+    // bytes sent, so only its size needs confirming. Any other store is read back.
+    if (stored.integrity === "server_verified_md5") await confirmStoredSize(input.storage, ref, input.signal);
+    else await receive(input.storage, ref, undefined, input.signal);
     await input.db.transaction(async tx => {
       await fence(tx, input.owner, inactiveSource, input.signal);
       await measureNativeCloseWait("warm_close.checkpoint.row_lock", {
@@ -290,7 +303,7 @@ export const NATIVE_HARNESS_DOWNLOAD_IDLE_TIMEOUT_MS = 300_000;
 export const NATIVE_HARNESS_UPLOAD_IDLE_TIMEOUT_MS = 300_000;
 /** Outer bound for one whole restore or verification, including local steps. */
 export const NATIVE_HARNESS_RESTORE_MAX_MS = 30 * 60_000;
-/** Outer bound for one whole backup, including capture, encryption and read-back. */
+/** Outer bound for one whole backup, including capture, encryption and its check in the store. */
 export const NATIVE_HARNESS_PERSIST_MAX_MS = 30 * 60_000;
 export const NATIVE_HARNESS_DOWNLOAD_STALLED = "native_harness_storage_download_stalled";
 export const NATIVE_HARNESS_UPLOAD_STALLED = "native_harness_storage_upload_stalled";
@@ -354,6 +367,14 @@ async function withTransferProgressDeadline<T>(
     pipeline(object.stream, observed, { signal }).catch(() => disarm());
     return { ...object, stream: observed };
   };
+  const headObject: StorageService["headObject"] = async (companyId, objectKey, options) => {
+    const { arm, disarm } = idleTimer(NATIVE_HARNESS_DOWNLOAD_STALLED);
+    arm();
+    try {
+      return await base.headObject(companyId, objectKey, {
+        ...options, signal: options?.signal ? AbortSignal.any([options.signal, signal]) : signal });
+    } finally { disarm(); }
+  };
   const putFile: StorageService["putFile"] = async request => {
     const { arm, disarm } = idleTimer(NATIVE_HARNESS_UPLOAD_STALLED);
     const withSignal = { signal: request.signal ? AbortSignal.any([request.signal, signal]) : signal };
@@ -377,6 +398,7 @@ async function withTransferProgressDeadline<T>(
   const storage = new Proxy(base, {
     get(target, property) {
       if (property === "getObject") return getObject;
+      if (property === "headObject") return headObject;
       if (property === "putFile") return putFile;
       const value = Reflect.get(target, property, target) as unknown;
       return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
