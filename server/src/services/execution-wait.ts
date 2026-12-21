@@ -19,7 +19,7 @@ export async function recordExecutionWait(
     condition: Record<string, unknown>;
     coalesce: boolean;
   },
-): Promise<{ created: boolean }> {
+): Promise<{ created: boolean; requestId: string }> {
   const { request, issueId, condition } = input;
   const digest = createHash("sha256")
     .update(JSON.stringify([request.companyId, request.agentId, issueId, request.reason, condition]))
@@ -43,10 +43,10 @@ export async function recordExecutionWait(
         eq(agentWakeupRequests.companyId, request.companyId),
         eq(agentWakeupRequests.id, existing.id),
       ));
-      return { created: false };
+      return { created: false, requestId: existing.id };
     }
   }
-  await tx.insert(agentWakeupRequests).values({
+  const [inserted] = await tx.insert(agentWakeupRequests).values({
     ...request,
     status: "skipped",
     runId: null,
@@ -57,6 +57,6 @@ export async function recordExecutionWait(
       issueId,
       executionWait: { ...condition, requestedIdempotencyKey: request.idempotencyKey ?? null },
     },
-  });
-  return { created: true };
+  }).returning({ id: agentWakeupRequests.id });
+  return { created: true, requestId: inserted!.id };
 }

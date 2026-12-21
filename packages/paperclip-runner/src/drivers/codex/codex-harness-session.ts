@@ -193,6 +193,7 @@ export class CodexHarnessSession
       this.protocolFailed = false;
       this.protocolFailureCode = null;
       this.protocolFailureMessage = null;
+      this.protocolFailureTransportCode = null;
       if (this.#deferredNotificationPump) {
         this.eventQueue.reopen();
         this.#deferredNotificationPump = false;
@@ -241,7 +242,8 @@ export class CodexHarnessSession
       throw new Error("Per-turn reasoning is not supported by this provider");
     }
     if (this.protocolFailed && this.protocolFailureCode) {
-      throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined);
+      throw new NativeProviderTerminalFailure(this.protocolFailureCode, false, this.protocolFailureMessage ?? undefined,
+        null, this.protocolFailureTransportCode);
     }
     if (
       this.terminal ||
@@ -984,6 +986,7 @@ export class CodexHarnessSession
   }
 
   protected persistedSnapshot(): PersistedHarnessSession {
+    const process = this.transport.processEvidence?.();
     return {
       driverKind: this.driverKind,
       workingDirectory: this.opened.context.workingDirectory,
@@ -1022,6 +1025,7 @@ export class CodexHarnessSession
         ? { descendantOwnerTurns: Object.fromEntries(this.descendantOwnerTurnByThread) }
         : {}),
       lastSourceSequence: this.sourceSequence,
+      ...(process && { process }),
       ...(this.awaitingProviderTurn ? { awaitingProviderTurn: true } : {}),
     };
   }

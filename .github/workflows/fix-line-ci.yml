@@ -362,11 +362,8 @@ jobs:
           node "$CI_NODE_TEST" "${tests[@]}"
 
       - name: Test e2e shard partition
-        # The fork runs 5 hosted e2e shards, not upstream's 16 AWS shards: the fork-only check replaces upstream's
-        # 16-shard test and counts only upstream's specs against its 85 s ceiling (#2207).
-        run: |
-          node "$CI_NODE_TEST" --test-skip-pattern="^16-shard AWS partitioning stays complete, segregated, and balanced under 85s" ./scripts/__tests__/e2e-shard.test.mjs
-          node ./scripts/ci/e2e-aws-ceiling-check.mjs
+        # Upstream's test, unedited: the fork's own browser specs are *.fork.journey.ts, outside its *.spec.ts partition.
+        run: node "$CI_NODE_TEST" ./scripts/__tests__/e2e-shard.test.mjs
 
       - name: Check CI test budget policy
         run: |
@@ -2126,7 +2123,16 @@ jobs:
           echo "shard ${{ matrix.shard_label }} specs: $specs"
           # specs is an intentional argument list.
           # shellcheck disable=SC2086
-          pnpm run test:e2e $specs
+          rc=0; pnpm run test:e2e $specs || rc=$?
+          # The fork's own browser specs (*.fork.journey.ts) sit outside upstream's partition; each shard runs its share,
+          # and the last shard also runs the serial ones on one worker.
+          # Each run writes its own report and results folders (FORK_JOURNEYS_RUN).
+          journeys="node scripts/ci-profile/run.mjs playwright npx playwright test --config tests/e2e/fork-journeys.playwright.config.ts"
+          FORK_JOURNEYS_RUN=parallel $journeys --project fork-parallel --shard=$(( ${{ matrix.shard_index }} + 1 ))/${{ matrix.shard_count }} --pass-with-no-tests || rc=$?
+          if [[ "${{ matrix.shard_index }}" == "$(( ${{ matrix.shard_count }} - 1 ))" ]]; then
+            FORK_JOURNEYS_RUN=serial $journeys --project fork-serial --workers=1 || rc=$?
+          fi
+          exit $rc
 
       - name: Upload Playwright report
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -2136,6 +2142,8 @@ jobs:
           path: |
             tests/e2e/playwright-report/
             tests/e2e/test-results/
+            tests/e2e/playwright-report-fork-*/
+            tests/e2e/test-results-fork-*/
           retention-days: 14
 
       - name: Upload CI profile timings

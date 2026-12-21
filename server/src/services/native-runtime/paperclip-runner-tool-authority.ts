@@ -66,6 +66,7 @@ import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMoni
 import { readTaskQuestionContext } from "../issue-question-context.js";
 import { maskedProjection } from "../withheld-answers.js";
 import { isConversation } from "../agent-conversations.js";
+import { isPersonalDashboardConversation } from "../responsibility-privacy.js";
 import { setIssueTitle } from "../issue-title.js";
 import { externalObjectService } from "../external-objects.js";
 import { instanceSettingsService } from "../instance-settings.js";
@@ -707,7 +708,8 @@ export class PaperclipRunnerToolAuthority {
 
   async recover(call: Parameters<PaperclipRunnerToolAuthority["execute"]>[0]): Promise<{ result: unknown; isError?: boolean } | null> {
     await this.#assertToolScope(call.tool);
-    await this.#recordPersonScopedRead(call.tool);
+    // Recoverable reads go through execute() and the same context check before delivery.
+    if (call.tool !== "get_task_context") await this.#recordPersonScopedRead(call.tool);
     if (!this.binding.museRuntime) await this.binding.assertBridgeAuthority?.();
     const context = await this.#boundContext({ tool: call.tool, includeResultJson: true });
     const { run } = context;
@@ -931,8 +933,8 @@ export class PaperclipRunnerToolAuthority {
   #personScopedReadRecorded = false;
   /**
    * Ours. Every tool call is answered as the run's responsible person; unless the tool is person-agnostic, its result may
-   * hold what only that person may see. The run is marked durably once, before the tool runs, so the conversation never
-   * continues for another person (managed-ai-session-personal-use.ts).
+   * hold what only that person may see. Mark before the tool runs, except for the built-in task overview:
+   * its handler checks the actual scope before it returns any content.
    */
   async #recordPersonScopedRead(tool: string): Promise<void> {
     if (this.#personScopedReadRecorded || PERSON_AGNOSTIC_TOOLS.has(tool)) return;
@@ -981,7 +983,9 @@ export class PaperclipRunnerToolAuthority {
       if (variantError) throw unprocessable(variantError);
     }
     await this.#assertToolScope(call.tool);
-    await this.#recordPersonScopedRead(call.tool);
+    if (call.tool !== "get_task_context" || this.binding.assignedMcpTools?.has(call.tool)) {
+      await this.#recordPersonScopedRead(call.tool);
+    }
     if (this.binding.nativeReview && call.tool === "resolve_review") return this.#resolveReview(call.arguments);
     if (call.tool === RUN_PAPERCLIP_SCRIPT) {
       return this.#runPaperclipScript(call, { forceReadOnly: options?.forceScriptReadOnly });
@@ -1358,6 +1362,16 @@ export class PaperclipRunnerToolAuthority {
         return apiToolResult(await this.#withWorkspacePageHref(await this.#callApi(call.callId, call.arguments, context), context.companyPrefix));
       }
       case "get_task_context": {
+        // Label values and structured output shown here can later be removed by a same-channel handoff
+        // or a board PATCH, which do not record a task-content withdrawal. Keep such an overview out of
+        // every shared conversation so the next member is never nominated onto removed content.
+        if (input.view === "full" || !context.publicTask || context.issue.privacyRootIssueId
+          || this.binding.nativeReview || this.binding.museRuntime || this.#apiScope(context).kind === "skill_test"
+          || isConversation(context.issue) || isPersonalDashboardConversation(context.issue.originKind)
+          || Object.keys(context.issue.kvLabels ?? {}).length > 0 || context.issue.resultSchemaRef != null
+          || context.issue.schemaBlocks.length > 0) {
+          await this.#recordPersonScopedRead(call.tool);
+        }
         const projection = await maskedProjection(this.db, this.binding);
         const cached = this.#fullContextSnapshot;
         if (cached && input.view === "full" && Number(input.offset) > 0 && input.contextDigest === cached.snapshot.contextDigest) {
@@ -1406,7 +1420,7 @@ export class PaperclipRunnerToolAuthority {
           return { childTasks, visibleChildTasks, ...channels };
         })();
         const [
-          { childTasks, visibleChildTasks, accessiblePaths, inaccessibleIds },
+          { childTasks, visibleChildTasks, accessiblePaths, inaccessibleIds, hasRestrictedChannel },
           taskQuestionContext, completionContinuation, acceptedPlan, sourcePlanApproval, childReviewOutcomesForContext,
           assignedReview, fullContinuation,
         ] = await Promise.all([
@@ -1437,6 +1451,13 @@ export class PaperclipRunnerToolAuthority {
           (task) => !task.channelId || !inaccessibleIds.has(task.channelId),
         );
         const shownChildren = channelVisibleChildren.slice(0, 100);
+        // Only the task's own public overview can travel to another member. A path may
+        // be private even when this reader can see it. Use the same rows as the result.
+        if (hasRestrictedChannel || inaccessibleIds.size || childTasks.length || childReviewOutcomesForContext.length
+          || taskQuestionContext.questions.length || taskQuestionContext.truncated
+          || completionContinuation || acceptedPlan || sourcePlanApproval || assignedReview) {
+          await this.#recordPersonScopedRead(call.tool);
+        }
         const activeTask = redactedTask(context.issue, accessiblePaths, inaccessibleIds, contextBlocksBudget);
         const redactedChildren = shownChildren.map((child) => redactedTask(child, accessiblePaths, inaccessibleIds, contextBlocksBudget));
         // Mask before excerpting child descriptions or cutting the serialized context into pages.
@@ -3108,6 +3129,9 @@ export class PaperclipRunnerToolAuthority {
       membershipRole: companyMemberships.membershipRole,
       status: companyMemberships.status,
     },
+    // The same task snapshot, but without anyone's implicit access or grants. No
+    // privacy proof (including privacy mode off) means the result stays scoped.
+    ...(options.tool === "get_task_context" ? { publicTask: issueReadPrivacySelection({ type: "none" })?.column ?? sql<boolean>`false` } : {}),
     issueReadable: privacySelection?.column ?? sql<boolean | null>`null` })
       .from(heartbeatRuns)
       .innerJoin(issues, eq(issues.id, this.binding.issueId))
