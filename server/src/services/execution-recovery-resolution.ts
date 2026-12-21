@@ -1280,7 +1280,7 @@ export async function settleUnrecoverableExecutions(
           const fresh = await continueFreshInTransaction(tx as unknown as Db, { companyId: task.companyId, runId: run.id,
             trigger: "recovery_refused", now });
           if (["continued", "already_continued", "successor_exists"].includes(fresh.kind)) return;
-          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" ||
+          if (fresh.kind === "backoff" || fresh.kind === "exact_recovery_pending" || fresh.kind === "dependency_wait" ||
               (fresh.kind === "person_owned" && fresh.reason === CAP_START_REFUSED)) {
             await recordFreshContinuationCheck(tx as unknown as Db, { companyId: task.companyId, actionId: action.id }, fresh, now);
             return;
