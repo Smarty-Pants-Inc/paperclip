@@ -30,6 +30,81 @@ function record(value: unknown): Record<string, unknown> {
     : {};
 }
 
+/**
+ * Deterministic Antigravity account refusals, keyed only by their closed error
+ * code. No provider text selects them. Each needs the person to repair the
+ * account, so a same-run retry would repeat the same refusal.
+ */
+const ANTIGRAVITY_ACCOUNT_REFUSALS = new Map<string, {
+  category: "authentication" | "permission";
+  message: string;
+}>([
+  ["AGY_CREDITS_NOT_OFF", {
+    category: "permission",
+    message: "Google Antigravity requires credits to be turned off in the signed-in account's settings (useG1Credits and userSettings.useAiCredits). Turn them off, then Retry.",
+  }],
+  ["AGY_SIGN_IN_REQUIRED", {
+    category: "authentication",
+    message: "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.",
+  }],
+]);
+
+/**
+ * Codes an older Runner also gave without a definite answer: it named every failed sign-in check, a timeout too,
+ * AGY_SIGN_IN_REQUIRED and typed none of them. Such a code is conclusive only when the Runner typed it itself, which a
+ * Runner with the definite rule (`agy login --status` exited 1) does; otherwise the launch retries as before.
+ */
+const RUNNER_TYPED_EVIDENCE_REQUIRED = new Set(["AGY_SIGN_IN_REQUIRED"]);
+
+/** The account refusal the Runner typed itself (`requires_action` with the closed code), if any. */
+function runnerTypedAccountRefusal(value: Record<string, unknown>): string | null {
+  for (const candidate of [record(record(value.runnerCommandResult).result).providerFailure, value.providerFailure]) {
+    const failure = readProviderFailure(candidate);
+    if (failure?.provider === "antigravity" && failure.retryability === "requires_action" && failure.providerCode
+      && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode)) return failure.providerCode;
+  }
+  return null;
+}
+
+export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  const typed = runnerTypedAccountRefusal(value);
+  if (typed) return typed;
+  const result = record(record(value.runnerCommandResult).result);
+  const providerCode = record(result.providerFailure).providerCode ?? record(value.providerFailure).providerCode;
+  for (const code of [value.code, record(result.sidecarRejection).code, providerCode]) {
+    if (typeof code === "string" && ANTIGRAVITY_ACCOUNT_REFUSALS.has(code) && !RUNNER_TYPED_EVIDENCE_REQUIRED.has(code)) return code;
+  }
+  const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
+  if (causeCode) return causeCode;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const code = antigravityAccountRefusalCode(item, depth + 1);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+/** Whether a recorded failure is the typed form of a deterministic Antigravity account refusal. */
+export function isAntigravityAccountRefusalFailure(failure: ProviderFailure | null | undefined): boolean {
+  return failure?.provider === "antigravity" && failure.phase === "startup"
+    && failure.retryability === "requires_action" && failure.providerCode !== undefined
+    && ANTIGRAVITY_ACCOUNT_REFUSALS.has(failure.providerCode);
+}
+
+/** The typed refusal for a deterministic Antigravity account refusal, by error code. */
+export function withAntigravityAccountRefusal(error: unknown, failure: ProviderFailure | null): ProviderFailure | null {
+  const code = antigravityAccountRefusalCode(error);
+  const refusal = code ? ANTIGRAVITY_ACCOUNT_REFUSALS.get(code) : undefined;
+  if (!code || !refusal) return failure;
+  return readProviderFailure({
+    schema: "paperclip.provider-failure.v1", provider: "antigravity", phase: "startup",
+    category: refusal.category, message: refusal.message, providerCode: code, retryability: "requires_action",
+  }) ?? failure;
+}
+
 /** Classify only a committed provider terminal, never model prose or tool output. */
 export function nativeProviderUsageLimitFromEvent(
   event: Pick<PrpEvent, "sourceKind" | "eventType" | "payload">,

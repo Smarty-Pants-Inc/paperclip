@@ -78,10 +78,12 @@ import {
   CHARACTER_STATES,
   agentAppearanceSchema,
   setAgentAvatarSchema,
+  updatePrimaryAgentListingSchema,
   createAgentSchema,
   createAgentHireSchema,
   updateAgentSchema,
   updatePrimaryAgentSchema,
+  primaryAgentMessageSchema,
   updateAgentPermissionsSchema,
   updateAgentPermissionGrantSchema,
   updateAgentInteractionPermissionsSchema,
@@ -1514,7 +1516,8 @@ const mcpSkillsBoardOperations = [
 ] as const;
 
 // These operations require a board connection manager, not delegated agent access.
-const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean() }).strict();
+const agyAccountStatus = z.object({ signedIn: z.boolean().nullable(), creditsOff: z.boolean(),
+  reason: z.enum(["session_bus", "status_unanswered", "credits_on", "credits_unconfirmed"]).optional() }).strict();
 const agyBoardOperations = [
   ["get", "/api/companies/{companyId}/ai-connections/agy", "List available Gemini assignments and accounts you manage",
     z.array(z.object({
@@ -1632,7 +1635,6 @@ const BOARD_ONLY_OPERATIONS = new Set([
   "GET /api/workspace-preferences/me",
   "PUT /api/companies/{companyId}/workspace-preferences/me",
   "GET /api/companies/{companyId}/primary-agent/me",
-  "GET /api/companies/{companyId}/primary-agents",
   "PUT /api/companies/{companyId}/primary-agent/me",
   "PUT /api/companies/{companyId}/resource-memberships/me/agents/{agentId}",
   "PUT /api/companies/{companyId}/resource-memberships/me/documents/{documentId}",
@@ -1734,6 +1736,7 @@ const INSTANCE_ADMIN_OPERATIONS = new Set([
   "POST /api/admin/users/{userId}/demote-instance-admin",
   "PUT /api/admin/users/{userId}/company-access",
   "PUT /api/companies/{companyId}/primary-agents/{userId}",
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
 ]);
 
 const CREATED_OPERATIONS = new Set([
@@ -1813,6 +1816,16 @@ function operationKey(method: string, path: string) {
 
 function isVoiceSessionOperation(path: string) { return /^\/api\/companies\/\{companyId\}\/voice-(sessions|callbacks|phone|history)(?:\/|$)/.test(path); }
 
+/** Board operations that only a person signed in through the browser may call: a board key is refused too. */
+const SESSION_BOUND_OPERATIONS = new Set([
+  "PUT /api/companies/{companyId}/primary-agent/me/listing",
+]);
+
+/** A sentence added to an operation's registered description, kept apart so a change to that registration merges cleanly. */
+const OPERATION_DESCRIPTION_NOTES: Record<string, string> = {
+  "GET /api/companies/{companyId}/primary-agents": " A person who took their primary agent off this list (PUT /api/companies/{companyId}/primary-agent/me/listing) is left out of it for everyone else.",
+};
+
 function isBoardOnlyOperation(method: string, path: string) {
   if (isVoiceSessionOperation(path)) return true;
   const key = operationKey(method, path);
@@ -1842,6 +1855,7 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
+  if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
   // Agents may read their own commentary, or all of it with commentary:view; the routes enforce that.
@@ -1952,10 +1966,12 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path)) {
+      if (isVoiceSessionOperation(path) || SESSION_BOUND_OPERATIONS.has(operationKey(method, path))) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
+      const descriptionNote = OPERATION_DESCRIPTION_NOTES[operationKey(method, path)];
+      if (descriptionNote) operation.description = `${operation.description ?? ""}${descriptionNote}`;
 
       const key = operationKey(method, path);
       // The setup token is only ever valid or not (401); it has no permissions to be refused.
@@ -4137,6 +4153,7 @@ registry.registerPath({
   path: "/api/agents/{id}",
   tags: ["agents"],
   summary: "Get an agent",
+  description: "The agent's detail. For a caller who may read its configuration, nameFixed is true when the agent is live and an active member of the company holds it as their primary agent, listed in GET /api/companies/{companyId}/primary-agents or not: PATCH refuses to rename it for anyone but an instance admin.",
   request: { params: z.object({ id: z.string() }) },
   responses: { 200: r.ok(), 401: r.unauthorized, 404: r.notFound },
 });
@@ -7861,6 +7878,7 @@ const primaryAgentPreferenceResponse = z.object({
   userId: z.string(),
   primaryAgentId: z.string().uuid().nullable(),
   initialized: z.boolean(),
+  listed: z.boolean(),
 });
 
 for (const method of ["get", "put"] as const) {
@@ -7890,7 +7908,7 @@ registry.registerPath({
   path: "/api/companies/{companyId}/primary-agents",
   tags: ["agents"],
   summary: "List other people's primary agents",
-  description: "For the sidebar's read-only list. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key and agent credentials are refused.",
+  description: "For the sidebar's read-only list, and for a primary agent that addresses another person's primary agent. Lists the primary agent of each other ACTIVE member of the company who has a user record, except the caller's own agent, terminated agents and agents the caller cannot read. The name is the owner's display name, or null when the stored name is empty, an email address or address-like. conversationIssueId is the owner's one conversation with that agent when the caller may read it (read only for anyone but its owner), else null. Same audience as the company user directory: a signed-in company member; a scoped or restricted key is refused. An agent may read it only when it is the current primary agent of an active member of the company, with a standard credential; every other agent is refused with 403, whoever it acts for. An agent is never given conversationIssueId (always null): it addresses a person's primary agent by the person, with POST /api/companies/{companyId}/primary-agents/{userId}/messages.",
   request: { params: z.object({ companyId: z.string().uuid() }) },
   responses: {
     200: r.ok(z.array(z.object({
@@ -7901,6 +7919,29 @@ registry.registerPath({
     }))),
     401: r.unauthorized,
     403: r.forbidden,
+  },
+});
+
+registry.registerPath({
+  method: "post",
+  path: "/api/companies/{companyId}/primary-agents/{userId}/messages",
+  tags: ["agents"],
+  summary: "Message another person's primary agent",
+  description: "For a primary agent only: the current primary agent of an active member of the company, in its own running task run, with a standard credential. Every other agent and every person is refused with 403. The server finds the named person's current primary agent and that person's chat with it (it opens the chat when there is none), posts the text there as the sending agent's message, and wakes the receiving agent as for a comment. The person is found whether or not their primary agent is listed by GET /api/companies/{companyId}/primary-agents. The answer names neither the receiving agent nor the chat. The checks of a message in another agent's chat apply: the run's own task must not be private, the receiving agent's interaction settings, the comment permission and the shared cross-issue run cap. A retry with the same idempotencyKey and text returns the first receipt with 200 and no second message or wake; the same key with other text is refused with 409. 404 means the person has no primary agent in this company.",
+  request: {
+    params: z.object({ companyId: z.string().uuid(), userId: z.string() }),
+    body: jsonBody(primaryAgentMessageSchema),
+  },
+  responses: {
+    200: r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(true) })),
+    201: { ...r.ok(z.object({ userId: z.string(), commentId: z.string().uuid(), replayed: z.literal(false) })), description: "Message saved" },
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
+    409: r.conflict,
+    422: r.unprocessable,
+    429: r.tooManyRequests,
   },
 });
 
@@ -7922,6 +7963,25 @@ registry.registerPath({
     404: r.notFound,
     409: r.conflict,
     422: r.unprocessable,
+  },
+});
+
+registry.registerPath({
+  method: "put",
+  path: "/api/companies/{companyId}/primary-agent/me/listing",
+  tags: ["agents"],
+  summary: "Show or hide my primary agent in other people's SMARTIES list",
+  description: "The person's own switch, for their own row in this company: listed false keeps their primary agent off the list that GET /api/companies/{companyId}/primary-agents gives everyone else. The default is listed. Only the person, signed in (a browser session, or a Cloud workspace session that is not a support login) and an active member of the company, may set it, and only for themself: agents, board keys, assistant connections and the implicit local board are refused with 403, and no route sets it for another person, an instance admin included. Hidden changes nothing else: the agent keeps its owner, its conversation and its messages, and the person still sees it as their own. The choice stays with the person when their primary agent changes. A change is recorded as activity primary_agent.listing_updated, naming the person and the new choice, not the agent.",
+  request: {
+    params: z.object({ companyId: z.string().uuid() }),
+    body: jsonBody(updatePrimaryAgentListingSchema),
+  },
+  responses: {
+    200: r.ok(primaryAgentPreferenceResponse),
+    400: r.badRequest,
+    401: r.unauthorized,
+    403: r.forbidden,
+    404: r.notFound,
   },
 });
 

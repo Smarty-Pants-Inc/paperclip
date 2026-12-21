@@ -149,7 +149,7 @@ export function preloadIssueDetail(): Plugin {
                     )
                       .then(response => response.ok
                         ? response.json()
-                        : (response.status === 401 || response.status === 403 ? { __earlyBootstrapHttpStatus: response.status } : null))
+                        : (response.status === 401 || response.status === 403 || response.status === 404 ? { __earlyBootstrapHttpStatus: response.status } : null))
                       .catch(() => null),
                   };
                 }

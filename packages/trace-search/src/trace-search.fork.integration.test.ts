@@ -304,7 +304,7 @@ describe("search tool", () => {
     expect(changed.filter(text => !productWouldRedact(text))).toEqual([]);
     expect(literals.filter(text => productWouldRedact(text) !== (real(text) !== text))).toEqual([]);
     const tool = readFileSync(new URL("../../../server/src/services/native-runtime/trace-search-tool.ts", import.meta.url), "utf8");
-    expect(tool).toContain("if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }");
+    expect(tool).toContain("if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }");
     // At least one case per mirrored rule, each changed by the real function and named by the mirror.
     const alnum = (n: number) => "Ab1".repeat(Math.ceil(n / 3)).slice(0, n);
     const perRule: Array<[string, string]> = [

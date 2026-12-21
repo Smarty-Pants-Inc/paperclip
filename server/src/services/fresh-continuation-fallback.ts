@@ -29,6 +29,7 @@ import { proveRunProcessGone } from "./run-process-owner.js";
 import { hasPendingRunCleanup } from "./execution-blocker.js";
 import { hasHumanGateEvidence } from "./recovery/human-gate-evidence.js";
 import { abandonUnverifiedRemoteWorkspaceEpoch } from "./remote-workspace-epoch-abandonment.js";
+import { INITIAL_RECIPE, initialRecipe } from "./remote-workspace-initial-recipe.js";
 import { isAbandonedPreparedRemoteWorkspace } from "./remote-workspace-abandoned-preparation.js";
 import { notifyRoutineExecutionStatus } from "./routine-execution-status-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -39,6 +40,8 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
@@ -348,12 +351,14 @@ async function createdObjects(tx: Db, run: typeof heartbeatRuns.$inferSelect): P
 }
 
 /** The opening context of the continuation. It names no person who must act. */
-export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept";
+export function freshContinuationNote(input: { runId: string; unverified: string[]; workspace: "restored_last_save" | "kept" | "initial_recipe";
   created?: FreshContinuationCreatedObjects }) {
   const actions = input.unverified.length
     ? `These actions of that run have unverified outcomes: ${input.unverified.join(", ")}. For each one, first check whether it took effect.`
     : "No action of that run is recorded with an unknown outcome; check the task's recent history before repeating any side effect.";
-  const files = input.workspace === "restored_last_save"
+  const files = input.workspace === "initial_recipe"
+    ? "The first workspace save was not verified. The workspace is reconstructed at the original repository commits, without any unsaved edits."
+    : input.workspace === "restored_last_save"
     ? "Its unsaved file changes could not be verified, so this run starts from the last saved version of the workspace; those changes were not applied."
     : "This run starts from the task's saved workspace.";
   // How to proceed. Nobody has to restore the previous attempt: the agent
@@ -382,6 +387,27 @@ export function freshContinuationNote(input: { runId: string; unverified: string
 const USER_TEXT = "The previous run was cut off. Paperclip continues the task in a fresh run from its last saved work.";
 
 
+// The replacement can lose contact during checkout, before it publishes a location
+// or run reference. Fence just that empty reservation under the task and run locks.
+// The original receipt (and any retained disk) stays attached to the task.
+async function fenceUnpublishedReplacement(tx: Db, run: typeof heartbeatRuns.$inferSelect,
+  issue: Pick<typeof issues.$inferSelect, "id" | "executionWorkspaceId">) {
+  if (!issue.executionWorkspaceId || run.runnerProfileJson?.remoteWorkspace != null) return null;
+  const [workspace] = await tx.select().from(executionWorkspaces).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, issue.executionWorkspaceId),
+    eq(executionWorkspaces.sourceIssueId, issue.id), sql`${executionWorkspaces.metadata} ? ${INITIAL_RECIPE}`)).for("update");
+  if (!workspace) return null;
+  const authority = readRemoteWorkspaceAuthority(workspace.metadata);
+  if (!authority || authority.writerRunId !== run.id || authority.snapshotId || authority.location || authority.dirty) return null;
+  const recipe = initialRecipe(workspace);
+  if (!recipe?.sealedAt || recipe.publication || recipe.issueId !== issue.id || recipe.epoch >= authority.epoch) return null;
+  const epoch = authority.epoch + 1;
+  await tx.update(executionWorkspaces).set({ metadata: { ...workspace.metadata,
+    remoteWorkspace: { ...authority, epoch, writerRunId: null } }, updatedAt: new Date() }).where(and(
+    eq(executionWorkspaces.companyId, run.companyId), eq(executionWorkspaces.id, workspace.id)));
+  return { workspaceId: workspace.id, abandonedEpoch: authority.epoch, epoch, snapshotId: null, fromRecipe: true };
+}
+
 /** Abandons the source run's remote workspace epoch when it still owns it. */
 async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSelect) {
   const parsed = remoteWorkspaceRunReferenceSchema.safeParse(object(run.runnerProfileJson).remoteWorkspace);
@@ -397,6 +423,7 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
       companyId: run.companyId, workspaceId: reference.workspaceId, runId: run.id, epoch: authority.epoch,
       snapshotId: authority.snapshotId, location: authority.location! }));
     return { workspaceId: reference.workspaceId, abandonedEpoch: authority.epoch, epoch: abandoned.authority.epoch,
+      ...(abandoned.fromRecipe ? { fromRecipe: true } : {}),
       snapshotId: authority.snapshotId,
       quarantine: { state: "retained_unapplied" as const, remoteCwd: authority.location.remoteCwd,
         providerLeaseId: authority.location.providerLeaseId } };
@@ -404,6 +431,34 @@ async function fenceSourceWorkspace(tx: Db, run: typeof heartbeatRuns.$inferSele
     if (error instanceof Error && error.message === "remote_workspace_authority_changed") return null;
     throw error;
   }
+}
+
+/** Why a continuation waits for a failed native writer's files (`failedWriterFilesWait`). */
+export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
+
+/**
+ * Ours (fork). A failed native writer that still holds its task's dirty epoch has files on that workspace only.
+ * Abandoning the epoch would hand the workspace on at its last save without them, so the continuation never does
+ * that before their save. It writes nothing itself: with no save recorded it tells the durable preservation work
+ * and waits, and past this fallback's bound a save still not recorded goes to a person, with the files held. A
+ * recorded save is waited for until its capture settles (complete, or exhausted by its own window), whatever this
+ * fallback's bound. `null`: nothing of the run's files is pending here, or they are another owner's.
+ */
+async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.$inferSelect; now: Date; recheck: Date; step: number; waitBounded: boolean;
+  progressAt: number; savedWorkSignature: string }): Promise<FreshContinuationResult | null> {
+  const { run, now, recheck, progressAt, savedWorkSignature } = input;
+  const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
+    progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
+  const save = await failedWriterWorkspaceSave(tx, run);
+  if (save === "none") return null;
+  if (save === "owed") {
+    // A result's files stay with their finalizer, and a run that may have done provider work with its own recovery.
+    if (!await failedWriterSaveIsSystems(tx, run)) return null;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    return input.waitBounded ? { kind: "person_owned", reason: FAILED_WRITER_SAVE_PENDING } : waiting(FAILED_WRITER_SAVE_PENDING, recheck);
+  }
+  const capture = await pendingFailedWriterCapture(tx, run);
+  return capture ? waiting("saved_work_recovery_running", new Date(Math.max(recheck.getTime(), capture.nextAttemptAt ?? 0))) : null;
 }
 
 /**
@@ -711,6 +766,8 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Exact recovery that is still under way keeps its chance, for a bounded
   // number of checks; each owner below also bounds itself.
   const recheck = new Date(now.getTime() + EXACT_RECOVERY_RECHECK_MS);
+  const filesWait = await failedWriterFilesWait(tx, { run, now, recheck, step, waitBounded, progressAt, savedWorkSignature });
+  if (filesWait) return filesWait;
   const waits: Array<FreshContinuationResult | null> = [];
   if (adapterExecutionControls.has(run.id)) waits.push(pending("execution_settling", recheck));
   if (coordinator?.leaseOwner || (coordinator?.resultId && coordinator.phase !== "committed")
@@ -868,15 +925,15 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     || (!remoteSource && !(writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated)))) {
     return { kind: "not_applicable", reason: "controller_continues" };
   }
-  const fenced = await fenceSourceWorkspace(tx, run);
+  const canKeepWriter = writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated;
+  const fenced = remoteSource ? await fenceSourceWorkspace(tx, run)
+    : canKeepWriter ? null : await fenceUnpublishedReplacement(tx, run, issue);
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
   // unsupported_operation) preserve the usable task workspace.
   const isolation: FreshContinuationIsolation = fenced || remoteSource ? "remote_epoch"
-    : writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated
-      ? "writer_ended"
-      : "fresh_isolated_workspace";
+    : canKeepWriter ? "writer_ended" : "fresh_isolated_workspace";
   if (isolation === "fresh_isolated_workspace") {
     // Even a commentless Retry can pick up another person's message while
     // pending or queued. The isolated run inherits the previous run's identity.
@@ -890,7 +947,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const sessionKept = providerCrash || await nativeSessionUntouchedByRun(tx, run);
   const created = await createdObjects(tx, run);
   const note = freshContinuationNote({ runId: run.id, unverified, created,
-    workspace: isolation === "writer_ended" ? "kept" : "restored_last_save" });
+    workspace: fenced?.fromRecipe ? "initial_recipe" : isolation === "writer_ended" ? "kept" : "restored_last_save" });
   const decision: ExecutionReconciliation & { providerStopProof: "writer_ended" | "isolated" } = { runId: run.id, providerStopped: true,
     // Only a proven end is a stop. `isolated` means exactly: the old run's agent
     // token is refused for writes, and the continuation runs in a new workspace
@@ -899,7 +956,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
     actionOutcome: "mixed", outcomeEvidence: note,
     workspaceRepairEvidence: fenced
       ? `Paperclip abandoned unverified workspace epoch ${fenced.abandonedEpoch} of run ${run.id}; the continuation restores `
-        + `${fenced.snapshotId ? `committed snapshot ${fenced.snapshotId}` : "the workspace source"} into a new root.`
+        + `${fenced.snapshotId ? `committed snapshot ${fenced.snapshotId}` : fenced.fromRecipe ? "the pinned initial commits" : "the workspace source"} into a new root.`
       : isolation === "fresh_isolated_workspace"
         ? workspaceBindingInvalidated
           ? `The previous workspace of run ${run.id} could not be reused (${workspaceProviderFailure.reason}), so the continuation starts in a new isolated workspace.`

@@ -1,13 +1,16 @@
 import { Router } from "express";
-import { agents, authUsers, companies, companyMemberships, issues, userCompanyPreferences, type Db } from "@paperclipai/db";
-import { and, eq, isNotNull, ne } from "drizzle-orm";
-import { updatePrimaryAgentSchema } from "@paperclipai/shared";
+import { agents, companies, issues, type Db } from "@paperclipai/db";
+import { and, eq } from "drizzle-orm";
+import { primaryAgentMessageSchema, updatePrimaryAgentSchema } from "@paperclipai/shared";
 import { forbidden, notFound } from "../errors.js";
+import { logger } from "../middleware/logger.js";
 import { validate } from "../middleware/validate.js";
 import { accessService } from "../services/access.js";
-import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { agentPeerAccess, authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
+import { heartbeatService } from "../services/heartbeat.js";
 import type { PrimaryAgentPolicy } from "./primary-agent-gates.js";
-import { primaryAgentService } from "../services/primary-agent.js";
+import { sendPrimaryAgentMessage } from "../services/primary-agent-messages.js";
+import { LOCAL_BOARD_USER_ID, listPrimaryAgents, primaryAgentService } from "../services/primary-agent.js";
 import { assertBoard, assertCompanyAccess, hasCompanyAccess } from "./authz.js";
 
 /** Sign-up saves the email as the display name when none is given: never show that, or an address-like name. */
@@ -18,13 +21,24 @@ function displayNameOrNull(name: string | null, email: string | null): string | 
   return trimmed;
 }
 
-/** The implicit account of a local-trusted deployment (server/src/index.ts, board-claim.ts): never a person. */
-const LOCAL_BOARD_USER_ID = "local-board";
+const PRIMARY_AGENTS_ONLY = "Only a person's primary agent can do this. Other agents cannot, whoever they act for.";
 
 export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
   const router = Router();
   const svc = primaryAgentService(db);
   const access = accessService(db);
+  /**
+   * An agent passes only as the current primary agent of an active member of this company, on a standard
+   * credential (authorization.ts, agentPeerAccess "contact"). Any other agent is refused, whoever it acts for.
+   */
+  async function assertPrimaryAgentCaller(req: Express.Request, companyId: string) {
+    const actor = req.actor;
+    if (actor.type !== "agent" || !actor.agentId || (actor.keyScope && actor.keyScope.kind !== "standard")
+      || !await agentPeerAccess(db, actor, companyId, "contact")) {
+      throw forbidden(PRIMARY_AGENTS_ONLY);
+    }
+    return actor.agentId;
+  }
   /** The owner's one conversation with their primary agent, when the caller may read it (a private one stays hidden). */
   async function readableConversationId(req: Express.Request, companyId: string, agentId: string, ownerId: string) {
     const [conversation] = await db.select({
@@ -66,38 +80,67 @@ export function primaryAgentRoutes(db: Db, primaryPolicy?: PrimaryAgentPolicy) {
     res.json(preference);
   });
   // Other people's main agents, for the sidebar's read-only list: the agent and its owner's display name only.
-  // People only: the owner must be an ACTIVE 'user' member of this company with a user record (a former member's
-  // preference outlives their membership), and not the implicit local board account (the product marks no other
-  // setup or service account). An email is never returned as a name, and an agent the actor may not read is left out.
-  // Same audience as the company user directory: assertCompanyAccess also refuses a restricted integration key.
+  // People only (listPrimaryAgents): active members with a user record, never the implicit local board account (the
+  // product marks no other setup or service account). An email is never returned as a name, and an agent the actor
+  // may not read is left out. Same audience as the company user directory: assertCompanyAccess also refuses a
+  // restricted integration key. A primary agent reads the same list, to address another person's primary agent;
+  // every other agent is refused.
   router.get("/companies/:companyId/primary-agents", async (req, res) => {
-    assertBoard(req);
     const companyId = req.params.companyId as string;
+    if (req.actor.type !== "agent") assertBoard(req);
     assertCompanyAccess(req, companyId);
+    const callerAgentId = req.actor.type === "agent" ? await assertPrimaryAgentCaller(req, companyId) : null;
     // Two people can pick the same agent: leave out the caller's own agent, not only the caller's own row.
-    const mine = req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
-    const rows = await db.select({
-      userId: userCompanyPreferences.userId, userName: authUsers.name, userEmail: authUsers.email, agentId: agents.id,
-    }).from(userCompanyPreferences)
-      .innerJoin(agents, and(eq(agents.id, userCompanyPreferences.primaryAgentId), eq(agents.companyId, userCompanyPreferences.companyId)))
-      .innerJoin(companyMemberships, and(eq(companyMemberships.companyId, userCompanyPreferences.companyId),
-        eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, userCompanyPreferences.userId),
-        eq(companyMemberships.status, "active")))
-      .innerJoin(authUsers, eq(authUsers.id, userCompanyPreferences.userId))
-      .where(and(eq(userCompanyPreferences.companyId, companyId), isNotNull(userCompanyPreferences.primaryAgentId),
-        ne(agents.status, "terminated"), ne(userCompanyPreferences.userId, req.actor.userId ?? ""),
-        ne(userCompanyPreferences.userId, LOCAL_BOARD_USER_ID),
-        mine?.primaryAgentId ? ne(agents.id, mine.primaryAgentId) : undefined))
-      .orderBy(agents.name, userCompanyPreferences.userId);
+    const mine = req.actor.type === "board" && req.actor.userId ? await svc.get(companyId, req.actor.userId) : null;
+    const rows = await listPrimaryAgents(db, companyId, {
+      userId: req.actor.type === "board" ? req.actor.userId : null, agentId: callerAgentId ?? mine?.primaryAgentId,
+    });
     const visible: Array<{ userId: string; userName: string | null; agentId: string; conversationIssueId: string | null }> = [];
     for (const row of rows) {
+      // The person's own choice (PUT .../primary-agent/me/listing): a primary agent they took off the list is shown to
+      // nobody else. Read per person, like the read check below; it changes no ownership, conversation or message.
+      if (!(await svc.get(companyId, row.userId)).listed) continue;
       const decision = await access.decide({ actor: req.actor, action: "agent:read",
         resource: { type: "agent", companyId, agentId: row.agentId } });
       if (!decision.allowed) continue;
       visible.push({ userId: row.userId, userName: displayNameOrNull(row.userName, row.userEmail), agentId: row.agentId,
-        conversationIssueId: await readableConversationId(req, companyId, row.agentId, row.userId) });
+        // An agent addresses a person's primary agent by the person (POST .../messages): it is never given a chat's id.
+        conversationIssueId: callerAgentId ? null : await readableConversationId(req, companyId, row.agentId, row.userId) });
     }
     res.json(visible);
+  });
+  // A primary agent writes to another person's primary agent, named by the person (POST .../primary-agents/:userId/messages).
+  // The server finds that agent and its chat with its person; the answer names neither, so a person's choice to leave
+  // their primary agent off the list still hides who it is. The receiving agent is woken as for a comment.
+  const heartbeat = heartbeatService(db);
+  router.post("/companies/:companyId/primary-agents/:userId/messages", validate(primaryAgentMessageSchema), async (req, res) => {
+    const companyId = req.params.companyId as string;
+    const userId = req.params.userId as string;
+    assertCompanyAccess(req, companyId);
+    const senderId = await assertPrimaryAgentCaller(req, companyId);
+    const receipt = await sendPrimaryAgentMessage(db, req.actor, {
+      companyId, userId, body: req.body.body as string, idempotencyKey: req.body.idempotencyKey as string,
+    });
+    if (receipt.delivery) {
+      const { agentId, conversationId, projectId } = receipt.delivery;
+      // A refused wake (a paused agent, say) is logged, never the sender's error: the message is saved either way.
+      await heartbeat.wakeup(agentId, {
+        source: "automation", triggerDetail: "system", reason: "issue_commented",
+        payload: { issueId: conversationId, commentId: receipt.commentId, mutation: "comment" },
+        requestedByActorType: "agent", requestedByActorId: senderId,
+        contextSnapshot: { issueId: conversationId, ...(projectId ? { projectId } : {}), taskId: conversationId,
+          commentId: receipt.commentId, wakeCommentId: receipt.commentId, source: "issue.comment", wakeReason: "issue_commented" },
+      }).catch((err: unknown) => {
+        // Only the error's kind: a failed query's text can carry its parameters.
+        const failure = err as { name?: unknown; status?: unknown; code?: unknown } | null;
+        logger.warn({ companyId, commentId: receipt.commentId, error: {
+          name: typeof failure?.name === "string" ? failure.name.slice(0, 80) : null,
+          status: typeof failure?.status === "number" ? failure.status : null,
+          code: typeof failure?.code === "string" ? failure.code.slice(0, 80) : null,
+        } }, "primary agent message wake failed");
+      });
+    }
+    res.status(receipt.replayed ? 200 : 201).json({ userId, commentId: receipt.commentId, replayed: receipt.replayed });
   });
   router.put("/companies/:companyId/primary-agent/me", validate(updatePrimaryAgentSchema), async (req, res) => {
     const companyId = req.params.companyId as string;

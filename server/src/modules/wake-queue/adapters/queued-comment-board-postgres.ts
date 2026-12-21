@@ -583,6 +583,7 @@ export async function findAutomaticSteeringHead(
  * delivery applies (conversationDeliveryBlock: a paused agent, a broken reporting chain, a reached daily limit), a paused
  * chat, and, from the queue's selection (findAutomaticSteeringHead), the carried several-message opening
  * (waitsForCarriedOpening), the first reply the run owes (chatSteeringBoundary), a queued /new and a pending Interrupt;
+ * An earlier steer still unanswered (holdsUnansweredSteer) also holds the next Send for its own turn;
  * then the live session's steering capability, as the queue read probes it. A Send with files is never steered
  * (steering carries text only), and a transient refusal at the send (no active turn yet, a registry read) leaves the
  * message queued: neither is part of this answer.
@@ -602,6 +603,7 @@ export async function sendWouldSteer(executor: IssueQueueDb, issue: Pick<IssueRo
   if (await conversationDeliveryBlock(executor as Db, current)) return false;
   // The new message's own wake would be an ordinary comment wake.
   if (waitsForCarriedOpening(run, { payload: {} })) return false;
+  if (holdsUnansweredSteer(run, "")) return false;
   if (await chatSteeringBoundary(executor, current, run) > Date.now()) return false;
   const wakes = await executor.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, current.companyId), eq(agentWakeupRequests.agentId, current.assigneeAgentId),

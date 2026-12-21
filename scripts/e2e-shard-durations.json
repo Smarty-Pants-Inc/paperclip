@@ -61,7 +61,6 @@
     "tests/e2e/disconnect-resilience.spec.ts": 112800,
     "tests/e2e/disconnect-write-recovery.spec.ts": 65350,
     "tests/e2e/document-image-gallery.spec.ts": 44050,
-    "tests/e2e/inbox-count-slot.fork.spec.ts": 5400,
     "tests/e2e/mcp-user-stories.spec.ts": 33500,
     "tests/e2e/new-task-picker-touch.spec.ts": 25400,
     "tests/e2e/onboarding-resume.spec.ts": 35200,
@@ -78,8 +77,6 @@
     "tests/e2e/task-loading-frame.spec.ts": 50100,
     "tests/e2e/task-reload.spec.ts": 40550,
     "tests/e2e/text-attachment-tabs.spec.ts": 26950,
-    "tests/e2e/unikraft-connector.spec.ts": 6750,
-    "tests/e2e/docked-card-replacement.fork.spec.ts": 34400,
-    "tests/e2e/plan-reader.fork.spec.ts": 2600
+    "tests/e2e/unikraft-connector.spec.ts": 6750
   }
 }

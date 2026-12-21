@@ -2,6 +2,7 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import { controllerInstances, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db";
 import { currentControllerBootId, currentProcessSpaceHash, sameProcessSpace } from "../controller-process-identity.js";
 import { LEGACY_LIVE_OWNER_SETTLE_GRACE_MS } from "../legacy-controller-lease.js";
+import { RUN_ACTIVITY_TOUCH_INTERVAL_MS } from "../run-activity-clock.js";
 
 function activeRunOwner() {
   return sql`case when ${heartbeatRuns.runtimeMode} = 'native' then coalesce(
@@ -67,7 +68,10 @@ export function nativeRunHeldByLivePeerUntil() {
  */
 export function activeRunHeldByLivePeerUntil() {
   const preparingOwner = sql`${heartbeatRuns.controllerProcess}->>'bootId'`;
-  const claimBy = sql`coalesce(${heartbeatRuns.nativePhaseUpdatedAt}, ${heartbeatRuns.updatedAt}) + (${LEGACY_LIVE_OWNER_SETTLE_GRACE_MS} * interval '1 millisecond')`;
+  // updated_at trails the run's output by up to RUN_ACTIVITY_TOUCH_INTERVAL_MS (run-activity-clock.ts).
+  const claimBy = sql`coalesce(${heartbeatRuns.nativePhaseUpdatedAt},
+    ${heartbeatRuns.updatedAt} + (${RUN_ACTIVITY_TOUCH_INTERVAL_MS} * interval '1 millisecond'))
+    + (${LEGACY_LIVE_OWNER_SETTLE_GRACE_MS} * interval '1 millisecond')`;
   // The run's native finalization row is read here, correlated to the run: the active lane selects heartbeat_runs only.
   return sql`case when ${heartbeatRuns.runtimeMode} = 'native' then (
       select coalesce(${nativeRunHeldByLivePeerUntil()}, (

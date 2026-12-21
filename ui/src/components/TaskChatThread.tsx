@@ -32,6 +32,8 @@ import { workspaceRestoreMarkerDetail } from "@/lib/workspace-restore-marker";
 import { credentialAccessNotice } from "@/lib/credential-access-notice";
 import type { ActivityEvent, Issue, IssueQueuedCommentQueue, TaskBrowser } from "@paperclipai/shared";
 import { useSettledLegacyRunTranscriptCache } from "@/lib/issueDetailCache";
+import { bindAccount } from "@/lib/account-scope";
+import { hasUnverifiedSession } from "@/lib/cached-session";
 import { useProjectCreatedItems } from "@/hooks/useProjectCreatedItems";
 import { useRecordActivityItems } from "@/hooks/useRecordActivityItems";
 import { skillCreatedItems } from "@/components/task-chat/skill-created-items";
@@ -261,7 +263,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { rereadRunHistory } from "@/lib/issue-chat-history-queries";
 import { hasStoppedCommentDraft } from "@/lib/composer-draft";
 import { retryTransientOnly } from "@/lib/query-client";
-import { skipToken, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useQueries, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useResolvedViewerId } from "@/hooks/useResolvedViewerId";
 import { useLocalCommentSendIds } from "@/hooks/useLocalCommentSendIds";
 import { localAutoSteerChoices } from "@/lib/local-comment-send";
@@ -639,6 +641,29 @@ function isRunnerResponseComment(params: {
 // well within this as soon as the settled turn/comment lands.
 const SETTLING_TAIL_MAX_MS = 15_000;
 const INITIAL_HISTORY_REVEAL_TIMEOUT_MS = 15_000;
+
+// A timeout can release a stalled history read, but it cannot confirm the
+// identity restored from disk. Keep the original deadline if verification is late.
+function scheduleHistoryDeadline(client: QueryClient, expire: () => void) {
+  const owner = hasUnverifiedSession(client) ? bindAccount(client) : null;
+  let unsubscribe: (() => void) | undefined;
+  const timer = window.setTimeout(() => {
+    if (!owner || owner.isCurrentAccount()) return expire();
+    if (!owner.isCurrentScope()) return;
+    unsubscribe = client.getQueryCache().subscribe(event => {
+      if (!owner.isCurrentScope()) return unsubscribe?.();
+      if (event.type !== "updated" || event.action.type !== "success" || event.action.manual) return;
+      if (!owner.isCurrentAccount()) return;
+      unsubscribe?.();
+      expire();
+    });
+  }, INITIAL_HISTORY_REVEAL_TIMEOUT_MS);
+  return () => {
+    window.clearTimeout(timer);
+    unsubscribe?.();
+  };
+}
+
 // Once saved history is ready, a run transcript may hold the first reveal only
 // this long. A slow run-log read must not hide saved messages and the composer.
 // Live runs then stream into the tail; settled compact runs keep a fixed
@@ -6456,7 +6481,9 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const [revealedHistoryKey, setRevealedHistoryKey] = useState<string | null | undefined>(() =>
     readyForImmediateReveal ? historyKey : undefined,
   );
-  const revealCachedHeader = connectionStatus !== "online" && Boolean(threadHeader || pinnedThreadHeader);
+  // Revealing the cached header also exposes the thread and stays latched
+  // after reconnect. A failed health probe cannot verify the saved viewer.
+  const revealCachedHeader = connectionStatus !== "online" && !hasUnverifiedSession(queryClient) && Boolean(threadHeader || pinnedThreadHeader);
   const threadHeaderRest = <>{threadHeaderWithBlockers}{!issueBrief ? historyControl : null}<CoordinatorChatQuestionStatus query={pendingQuestions} /><CoordinatorChatReceiptStatus query={decisionReceipts} scroll={!!scrollingHistory} /><CoordinatorChatHandoffStatus query={taskHandoffs} scroll={!!scrollingHistory} /></>;
   const historyRevealed = revealedHistoryKey === historyKey || revealCachedHeader || readyForImmediateReveal;
   // The still-loading notice reports a first load that outlived its reveal
@@ -6512,21 +6539,19 @@ export function TaskChatThread(props: TaskChatThreadProps) {
   const initialOverflowRef = useRef<{ key: typeof historyKey; overflow: boolean } | null>(null);
   useEffect(() => {
     if (!scrollTargetPending) return;
-    const timer = window.setTimeout(() => setExpiredScrollWaitKey(scrollWaitKey), INITIAL_HISTORY_REVEAL_TIMEOUT_MS);
-    return () => window.clearTimeout(timer);
-  }, [scrollTargetPending, scrollWaitKey]);
+    return scheduleHistoryDeadline(queryClient, () => setExpiredScrollWaitKey(scrollWaitKey));
+  }, [queryClient, scrollTargetPending, scrollWaitKey]);
   const prepareInitialContent = Boolean(scrollNavigation.hash) || !historyPending || historyRevealed || historyWaitExpired;
   // Supporting requests can stall without rejecting. Bound the first reveal
   // independently of their pending states so saved conversation and the
   // composer stay accessible, with an explicit incomplete-history notice.
   useEffect(() => {
     if (historyRevealed) return;
-    const timer = window.setTimeout(() => {
+    return scheduleHistoryDeadline(queryClient, () => {
       setExpiredHistoryWait({ historyKey });
       setRevealedHistoryKey(historyKey);
-    }, INITIAL_HISTORY_REVEAL_TIMEOUT_MS);
-    return () => window.clearTimeout(timer);
-  }, [historyRevealed, historyKey]);
+    });
+  }, [queryClient, historyRevealed, historyKey]);
   // Mount and measure the real thread while concealed. The properties pane
   // can still be opening when data becomes ready; revealing during its width
   // transition rewraps cards and races initial anchor/focus scrolling.

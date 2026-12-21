@@ -63,7 +63,9 @@ if (!support.supported) console.warn(`Primary agent list tests unavailable: ${su
     expect(reverse.body.map((entry: { agentId: string }) => entry.agentId)).toEqual([a.id]);
     await list(c, { ...actor(c), memberships: [], companyIds: [] }).expect(403);
     await request(app(actor(c))).get(`/api/companies/${other}/primary-agents`).expect(403);
-    await list(c, { type: "agent", source: "agent_key", agentId: a.id, companyId: c }).expect(403);
+    // An agent that is nobody's primary agent is refused (a primary agent may read it: primary-agent-peer-directory).
+    const worker = await create(c, "A-worker", "user-a");
+    await list(c, { type: "agent", source: "agent_key", agentId: worker.id, companyId: c }).expect(403);
   });
 
   it("omits a person who is no longer an active member, even though their preference and agent remain", async () => {

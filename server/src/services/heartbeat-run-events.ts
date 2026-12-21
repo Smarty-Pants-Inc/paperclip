@@ -16,6 +16,7 @@ import { isUniqueViolation } from "../db-errors.js";
 import { trackRunIntake } from "./run-intake-stall-watch.js";
 import { retryTransientLockContention } from "./transient-lock-contention.js";
 import { ownerBootHeldSql, runAttemptOwner } from "./run-attempt-owner.js";
+import { runActivityTouch, runActivityTouchSql } from "./run-activity-clock.js";
 
 export const RETRY_EXHAUSTION_MESSAGE_PREFIX = "Bounded retry exhausted";
 
@@ -207,7 +208,7 @@ async function appendRunEvent(
       with allocated_run_event as (
         update heartbeat_runs
         set next_event_seq = next_event_seq + 1,
-            updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
+            updated_at = ${runActivityTouch(new Date())}
         where id = ${input.runId} and company_id = ${input.companyId} and agent_id = ${input.agentId}${ownerHeldSql(input)}
         returning company_id, id as run_id, agent_id, next_event_seq - 1 as seq
       )
@@ -287,7 +288,7 @@ async function appendRunEventBatch(
       with allocated_run_events as (
         update heartbeat_runs
         set next_event_seq = next_event_seq + ${inputs.length}::integer,
-            updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)}
+            updated_at = ${runActivityTouch(new Date())}
         where id = ${first.runId} and company_id = ${first.companyId} and agent_id = ${first.agentId}${ownerHeldSql(first)}
         returning company_id, id as run_id, agent_id, next_event_seq - ${inputs.length}::integer as first_seq
       )
@@ -359,7 +360,7 @@ async function appendRunEventBatch(
       with allocated as (
         update heartbeat_runs
         set next_event_seq = next_event_seq + ${inputs.length}::integer,
-            updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)},
+            updated_at = ${runActivityTouch(new Date())},
             native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
               array[${source.sourceInstanceId}::text], to_jsonb(${lastSeq}::bigint))
         where id = ${first.runId}
@@ -398,7 +399,7 @@ const APPEND_NEW_NATIVE_SOURCE_EVENTS_SQL = `
   ), allocated as (
     update heartbeat_runs
     set next_event_seq = next_event_seq + $6::integer,
-        updated_at = $7::timestamptz,
+        updated_at = ${runActivityTouchSql("$7::timestamptz")},
         native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
           array[$4::text], to_jsonb($5::bigint + $6::integer - 1))
     where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
@@ -433,7 +434,7 @@ const APPEND_NEW_NATIVE_SOURCE_EVENTS_WITH_PROGRESS_SQL = `
   ), allocated as (
     update heartbeat_runs
     set next_event_seq = next_event_seq + $6::integer,
-        updated_at = $7::timestamptz,
+        updated_at = ${runActivityTouchSql("$7::timestamptz")},
         native_source_cursors = jsonb_set(coalesce(native_source_cursors, '{}'::jsonb),
           array[$4::text], to_jsonb($5::bigint + $6::integer - 1))
     where id = $1::uuid and company_id = $2::uuid and agent_id = $3::uuid
@@ -637,7 +638,8 @@ async function appendNativeSourceEvent(
     ), allocated as (
       update heartbeat_runs
       set next_event_seq = next_event_seq + 1,
-          updated_at = ${sql.param(new Date(), heartbeatRuns.updatedAt)},
+          updated_at = ${wakes.recovery || wakes.reassessment || wakes.response || wakes.retention
+            ? sql`${sql.param(new Date(), heartbeatRuns.updatedAt)}::timestamptz` : runActivityTouch(new Date())},
           native_source_cursors = case when contiguous.contiguous_end >= 1
             then jsonb_set(coalesce(native_source_cursors, '{}'::jsonb), ${cursorKey}, to_jsonb(contiguous.contiguous_end))
             else native_source_cursors end

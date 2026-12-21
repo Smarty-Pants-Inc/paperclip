@@ -718,6 +718,8 @@ export interface EnvironmentDriverRunnerIngressInput
   extends EnvironmentDriverLeaseInput {
   port: number;
   path: string;
+  /** The run whose ingress credential the provider must mint. Falls back to the lease's run and connect path. */
+  runId?: string | null;
 }
 
 export interface EnvironmentRuntimeDriver {
@@ -953,42 +955,65 @@ async function buildEnvironmentSecretMetadataForLeaseFingerprint(input: {
   if (refs.length === 0) return [];
 
   const secretIds = [...new Set(refs.map((ref) => ref.secretId))];
-  const secretRows = await input.db
-    .select()
+  const joinedRows = await input.db
+    .select({
+      secret: companySecrets,
+      latestVersionRow: companySecretVersions,
+    })
     .from(companySecrets)
-    .where(inArray(companySecrets.id, secretIds));
-  const secretsById = new Map(
-    secretRows
-      .filter((secret) => secret.companyId === input.companyId)
-      .map((secret) => [secret.id, secret]),
-  );
+    .leftJoin(
+      companySecretVersions,
+      and(
+        eq(companySecretVersions.secretId, companySecrets.id),
+        eq(companySecretVersions.version, companySecrets.latestVersion),
+      ),
+    )
+    .where(
+      and(
+        eq(companySecrets.companyId, input.companyId),
+        inArray(companySecrets.id, secretIds),
+      ),
+    );
+  const secretsById = new Map<string, typeof companySecrets.$inferSelect>();
+  const versionsBySecretAndNumber = new Map<string, typeof companySecretVersions.$inferSelect>();
+  for (const row of joinedRows) {
+    secretsById.set(row.secret.id, row.secret);
+    if (row.latestVersionRow) {
+      versionsBySecretAndNumber.set(
+        `${row.latestVersionRow.secretId}:${row.latestVersionRow.version}`,
+        row.latestVersionRow,
+      );
+    }
+  }
 
-  const versionRequests = refs.flatMap((ref) => {
+  const pinnedVersionRequests = refs.flatMap((ref) => {
     const secret = secretsById.get(ref.secretId);
     if (!secret) return [];
     const resolvedVersion = ref.versionSelector === "latest" || ref.versionSelector === undefined
       ? secret.latestVersion
       : ref.versionSelector;
     return typeof resolvedVersion === "number"
+      && !versionsBySecretAndNumber.has(`${secret.id}:${resolvedVersion}`)
+      && resolvedVersion !== secret.latestVersion
       ? [{ secretId: secret.id, version: resolvedVersion }]
       : [];
   });
-  const versionSecretIds = [...new Set(versionRequests.map((request) => request.secretId))];
-  const versions = [...new Set(versionRequests.map((request) => request.version))];
-  const versionRows = versionSecretIds.length > 0 && versions.length > 0
-    ? await input.db
-        .select()
-        .from(companySecretVersions)
-        .where(
-          and(
-            inArray(companySecretVersions.secretId, versionSecretIds),
-            inArray(companySecretVersions.version, versions),
-          ),
-        )
-    : [];
-  const versionsBySecretAndNumber = new Map(
-    versionRows.map((row) => [`${row.secretId}:${row.version}`, row]),
-  );
+  if (pinnedVersionRequests.length > 0) {
+    const versionSecretIds = [...new Set(pinnedVersionRequests.map((request) => request.secretId))];
+    const versions = [...new Set(pinnedVersionRequests.map((request) => request.version))];
+    const pinnedRows = await input.db
+      .select()
+      .from(companySecretVersions)
+      .where(
+        and(
+          inArray(companySecretVersions.secretId, versionSecretIds),
+          inArray(companySecretVersions.version, versions),
+        ),
+      );
+    for (const row of pinnedRows) {
+      versionsBySecretAndNumber.set(`${row.secretId}:${row.version}`, row);
+    }
+  }
 
   const metadata: EffectiveRunConfigSecretVersionMetadata[] = [];
   for (const ref of refs) {
@@ -3535,6 +3560,11 @@ function createSandboxEnvironmentDriver(
       const sanitizedConfig = stripSandboxProviderEnvelope(
         config as SandboxEnvironmentConfig,
       );
+      const currentRunId =
+        readString(input.runId) ??
+        readString(input.lease.heartbeatRunId) ??
+        runnerIngressRunIdFromPath(input.path);
+      const leaseMetadata = runnerIngressLeaseMetadata(input.lease.metadata, currentRunId);
       const acquire = async (): Promise<RunnerIngressEndpoint> => {
         const result = await pluginWorkerManager.call(
           pluginId,
@@ -3547,11 +3577,12 @@ function createSandboxEnvironmentDriver(
             config: sanitizedConfig,
             lease: {
               providerLeaseId: input.lease.providerLeaseId,
-              metadata: input.lease.metadata ?? undefined,
+              metadata: leaseMetadata,
               expiresAt: input.lease.expiresAt?.toISOString() ?? null,
             },
             port: input.port,
             path: input.path,
+            ...(currentRunId ? { runId: currentRunId } : {}),
           },
           resolvePluginSandboxRpcTimeoutMs(sanitizedConfig),
         );
@@ -3948,6 +3979,34 @@ function selectedLeaseStateSql(state: ReturnType<typeof selectedLeaseState>) {
 
 function readString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function runnerIngressRunIdFromPath(path: string): string | null {
+  const match = /^\/api\/runner\/v1\/connect\/([^/?#]+)$/.exec(path);
+  if (!match?.[1]) return null;
+  try {
+    const decoded = decodeURIComponent(match[1]);
+    return decoded.length > 0 ? decoded : null;
+  } catch {
+    return null;
+  }
+}
+
+function runnerIngressLeaseMetadata(
+  metadata: Record<string, unknown> | null | undefined,
+  runId: string | null,
+): Record<string, unknown> | undefined {
+  if (!metadata) return undefined;
+  if (!Object.hasOwn(metadata, "runLeaseRenewal")) return metadata;
+  const renewal = metadata.runLeaseRenewal;
+  const renewalRunId = renewal && typeof renewal === "object" && !Array.isArray(renewal)
+    ? readString((renewal as { runId?: unknown }).runId)
+    : null;
+  // A provider minting an ingress credential must never key it on a predecessor
+  // run's renewal record. Keep a renewal that names this run; drop a stale one.
+  if (runId !== null && renewalRunId === runId) return metadata;
+  const { runLeaseRenewal: _staleRenewal, ...rest } = metadata;
+  return rest;
 }
 
 /**

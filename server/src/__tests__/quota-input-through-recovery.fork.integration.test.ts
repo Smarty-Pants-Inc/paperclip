@@ -485,6 +485,47 @@ describe.skipIf(!support.supported)("a person's input through recovery and Retry
       expect(carrying.map(run => run.id)).toEqual([own!.id]);
     });
 
+    it("keeps the Retry person's follow-up out of another person's saved wake while the Retry runs", async () => {
+      const f = await seed();
+      const s = await quotaStoppedWithSavedComment(f, f.userB);
+      const res = await retry(f, f.userA, s.first.id);
+      expect(res.status, JSON.stringify(res.body)).toBe(202);
+      const [next, ...rest] = await live(f);
+      expect(rest).toEqual([]);
+      expect(inputOf(next!)).toEqual([s.asked]);
+      // The Retry run has started and sealed its first turn; A sends a follow-up.
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, next!.id));
+      const followUp = await comment(f, f.userA, "A follows up");
+      await expectOnePersonPerEnvelope(f);
+      // Each saved comment then gets exactly one turn, each turn one person's.
+      let current = (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next!.id)))[0]!;
+      for (let turn = 0; turn < 4; turn++) {
+        await finishAndRelease(f, current);
+        await expectOnePersonPerEnvelope(f);
+        const [queued, ...others] = await live(f);
+        expect(others).toEqual([]);
+        if (!queued) break;
+        current = queued;
+      }
+      // Each comment is in exactly one run that finished (the quota-stopped run delivered nothing).
+      const finished = (await runs(f)).filter(run => run.status === "succeeded");
+      for (const [name, id] of [["A", s.asked], ["B", s.later], ["A2", followUp]] as const) {
+        expect(finished.filter(run => inputOf(run).includes(id)).length, `${name}: ${JSON.stringify((await runs(f)).map(run => [run.status, inputOf(run)]))}`).toBe(1);
+      }
+    });
+
+    it("control: an agent without the setting still joins a follow-up into the saved wake, as before", async () => {
+      const f = await seed(false);
+      await comment(f, f.userA, "A asks");
+      const [first] = await live(f);
+      await db.update(heartbeatRuns).set({ status: "running", startedAt: new Date() }).where(eq(heartbeatRuns.id, first!.id));
+      const fromB = await comment(f, f.userB, "B asks");
+      const followUp = await comment(f, f.userA, "A follows up");
+      const saved = (await db.select().from(agentWakeupRequests).where(and(eq(agentWakeupRequests.companyId, f.companyId),
+        eq(agentWakeupRequests.status, "deferred_issue_execution")))).map(wakeInput);
+      expect(saved).toEqual([[fromB, followUp]]);
+    });
+
     it("still joins the same person's saved comment into their Retry", async () => {
       const f = await seed();
       const s = await quotaStoppedWithSavedComment(f, f.userA);

@@ -1475,6 +1475,7 @@ fn response_error_classification(error: &ResponseError) -> &'static str {
         "AGY_VERSION_UNAVAILABLE" => return "agy_version_unavailable",
         "AGY_VERSION_UNSUPPORTED" => return "agy_version_unsupported",
         "AGY_SIGN_IN_REQUIRED" => return "agy_sign_in_required",
+        "AGY_SIGN_IN_STATUS_UNKNOWN" => return "agy_sign_in_status_unknown",
         "AGY_CREDITS_NOT_OFF" => return "agy_credits_not_off",
         // A typed /swarm refusal: the request cannot run as sent, so it waits for the user.
         "ANTIGRAVITY_SWARM_UNAVAILABLE" => return "antigravity_swarm_unavailable",

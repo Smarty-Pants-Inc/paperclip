@@ -1,5 +1,5 @@
 import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
-import { PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
+import { PROVIDER_INPUT_ANSWER_TOO_LARGE, PROVIDER_INPUT_NOT_SENT_CODES, writeUnmaskableAnswerNotice } from "./provider-input-redaction.js";
 import { and, asc, desc, eq, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
@@ -611,6 +611,8 @@ export function questionResponseDeliveryService(
     adapter: string;
     errorCode?: string | null;
     ordinaryFallback?: boolean;
+    /** A deterministic failure still counts as this claim's one failed attempt. */
+    countError?: boolean;
   }): Promise<QuestionResponseDeliveryOutcome> {
     const at = now();
     const noticePublications: ActivityPublication[] = [];
@@ -630,6 +632,7 @@ export function questionResponseDeliveryService(
           targetTurnId: input.targetTurnId ?? null,
           acknowledgedAt: input.status === "failed" ? null : at,
           lastErrorCode: input.errorCode ?? null,
+          ...(input.countError ? { errorCount: sql`${issueQuestionResponseDeliveries.errorCount} + 1` } : {}),
           updatedAt: at,
         })
         .where(
@@ -1271,6 +1274,23 @@ export function questionResponseDeliveryService(
           error instanceof Error && compactLine(error.message)
             ? compactLine(error.message)!.slice(0, 160)
             : "native_question_delivery_failed";
+        if (errorCode === PROVIDER_INPUT_ANSWER_TOO_LARGE) {
+          // These answers will never fit one runner command: settle the delivery once instead of retrying it.
+          logger.warn(
+            { deliveryId: claimed.id, interactionId, reason: errorCode },
+            "native question response not sent: the combined answers exceed one runner command",
+          );
+          return recordTerminal({
+            delivery: claimed,
+            interaction,
+            status: "failed",
+            mode: null,
+            targetRunId: interaction.sourceRunId,
+            adapter,
+            errorCode,
+            countError: true,
+          });
+        }
         const exhausted = await releaseForRetry(claimed, errorCode);
         logger.warn(
           {

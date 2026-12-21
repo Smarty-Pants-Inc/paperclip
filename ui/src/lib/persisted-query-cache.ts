@@ -1,4 +1,6 @@
 import { dehydrate, hashKey, hydrate, type DehydratedState, type Query, type QueryClient } from "@tanstack/react-query";
+import type { Issue } from "@paperclipai/shared";
+import { ApiError } from "@/api/api-error";
 import { classifyError, isTransientError } from "@/api/errors";
 import { detachInflightGets } from "@/api/client";
 import { markCachedSession, verifyCachedSession, hasUnverifiedSession } from "./cached-session";
@@ -16,7 +18,12 @@ const MAX_RECORD_BYTES = 2 * 1024 * 1024;
 export const QUERY_CACHE_WRITE_BYTES_PER_SECOND = 100_000;
 const UNCHANGED_RECORD_REFRESH = 60 * 60 * 1000;
 export const REVISION_PREFIX = "paperclip:query-cache-revision:";
-const controllers = new WeakMap<QueryClient, { clear: () => void; failClosed: () => void; open?: (issueId: string) => void }>();
+const controllers = new WeakMap<QueryClient, {
+  clear: () => void;
+  failClosed: () => void;
+  open?: (issueId: string) => void;
+  forgetChat?: (chat: Issue) => void;
+}>();
 /** Per client: each restored query's hash and the read time it was restored with. */
 const restoredReads = new WeakMap<QueryClient, Map<string, number>>();
 type CacheStorage = Pick<Storage, "getItem" | "setItem" | "removeItem" | "key" | "length">;
@@ -218,6 +225,10 @@ export function revokeSavedReads(
   } catch {
     // Storage can be unavailable (private windows). Nothing was saved then.
   }
+}
+
+export function forgetSavedAgentChat(client: QueryClient, chat: Issue) {
+  controllers.get(client)?.forgetChat?.(chat);
 }
 
 export function clearPersistedQueryCache(client: QueryClient) {
@@ -683,6 +694,36 @@ export function startPersistedQueryCache(client: QueryClient, options: {
       return storageKeys(storage).some(key => key.startsWith(prefix) && key !== recordKey(owner!, null) && !kept.has(key));
     } catch { return true; }
   };
+  // A refused task read, including the inline chat bootstrap outside React
+  // Query, revokes the task and its saved chat by both ID and identifier.
+  const revokeTask = (ids: Set<string>, saved: Envelope[], error: Error, refusedChat?: Query) => {
+    for (const query of [...client.getQueryCache().getAll(), ...saved.flatMap(entry => entry.state.queries)]) {
+      if (!Array.isArray(query?.queryKey) || query.queryKey[0] !== "issues" || query.queryKey[1] !== "detail") continue;
+      const refs = issueRefs(query);
+      if (refs.some(id => ids.has(id))) for (const id of refs) ids.add(id);
+    }
+    for (const id of ids) { deniedIssues.add(id); visits.delete(id); }
+    const matches = (query: Query) => {
+      if (query === refusedChat) return true;
+      const ref = taskChatFirstFrameRef(query.queryKey);
+      if (ref !== null) return ids.has(ref.toLowerCase());
+      if (query.queryKey[0] === "agent-chat") return agentChatIssueRefs(query).some(id => ids.has(id));
+      return query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => ids.has(id));
+    };
+    void client.cancelQueries({ predicate: matches }, { revert: false, silent: true });
+    for (const query of client.getQueryCache().getAll().filter(matches)) query.setState({ data: undefined, dataUpdatedAt: 0,
+      error, status: "error", fetchStatus: "idle" });
+  };
+  const forgetChat = (chat: Issue) => {
+    if (!owner || chat.conversationUserId !== owner || !chat.conversationAgentId) return;
+    const saved = readSaved(owner);
+    const ids = new Set([chat.id.toLowerCase()]);
+    if (chat.identifier) ids.add(chat.identifier.toLowerCase());
+    revokeTask(ids, saved, new ApiError("Chat not found", 404, null));
+    client.setQueryData<Issue[]>(queryKeys.agentChats.list(chat.companyId, owner), rows =>
+      rows?.some(row => row.id === chat.id) ? rows.filter(row => row.id !== chat.id) : undefined);
+    scrubSaved(owner, saved);
+  };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (disposed) return;
     // Any answer or local write replaces what was restored.
@@ -749,34 +790,8 @@ export function startPersistedQueryCache(client: QueryClient, options: {
           ? ["auth", "forbidden", "not_found"].includes(refusal)
           : chatRef !== null && (["auth", "forbidden"].includes(refusal) || (refusal === "not_found" && event.query.queryKey[1] === "comments"));
       if (revokesTask) {
-        // A refused task read, or a refused read of its saved chat, removes the
-        // task and its saved chat at once, from memory and from storage.
-        const ids = new Set(
-          issueDetail
-            ? issueRefs(event.query)
-            : agentChatDetail
-              ? agentChatIssueRefs(event.query)
-              : [chatRef!.toLowerCase()],
-        );
-        const matches = (query: Query) => {
-          if (agentChatDetail && query === event.query) return true;
-          const ref = taskChatFirstFrameRef(query.queryKey);
-          if (ref !== null) return ids.has(ref.toLowerCase());
-          if (query.queryKey[0] === "agent-chat") return agentChatIssueRefs(query).some(id => ids.has(id));
-          return query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => ids.has(id));
-        };
-        for (const query of [...client.getQueryCache().getAll(), ...saved.flatMap(entry => entry.state.queries)].filter(query => Array.isArray(query?.queryKey) && query.queryKey[0] === "issues" && query.queryKey[1] === "detail" && issueRefs(query).some(id => ids.has(id)))) {
-          for (const id of issueRefs(query)) ids.add(id);
-        }
-        for (const id of ids) { deniedIssues.add(id); visits.delete(id); }
-        // Chat keys of the task's other refs (an id when it was read by identifier).
-        for (const query of client.getQueryCache().getAll()) {
-          const ref = taskChatFirstFrameRef(query.queryKey);
-          if (ref !== null && ids.has(ref.toLowerCase())) deniedIssues.add(ref.toLowerCase());
-        }
-        void client.cancelQueries({ predicate: matches }, { revert: false, silent: true });
-        for (const query of client.getQueryCache().getAll().filter(matches)) query.setState({ data: undefined, dataUpdatedAt: 0,
-          error: event.action.error, status: "error", fetchStatus: "idle" });
+        const refs = issueDetail ? issueRefs(event.query) : agentChatDetail ? agentChatIssueRefs(event.query) : [chatRef!.toLowerCase()];
+        revokeTask(new Set(refs), saved, event.action.error, agentChatDetail ? event.query : undefined);
       }
       if (userId) scrubSaved(userId, saved);
       flush(); return;
@@ -815,6 +830,6 @@ export function startPersistedQueryCache(client: QueryClient, options: {
     const at = now();
     visits.set(issueId.toLowerCase(), at);
   };
-  controllers.set(client, { clear, failClosed, open });
+  controllers.set(client, { clear, failClosed, open, forgetChat });
   return { flush, clear, dispose };
 }
