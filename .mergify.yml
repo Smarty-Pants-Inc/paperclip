@@ -58,6 +58,9 @@ queue_rules:
       - label = switchover-fix
       - label = solo
       - check-success = @github-actions/image-build
+      # The fork's browser journeys (tests/e2e/*.fork.journey.ts) run in their own workflow; its result job must pass.
+      # A run skipped after an unrelated label reads 'skipped', so the PR waits for a due run: this fails closed.
+      - check-success = fork journeys
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
@@ -103,6 +106,9 @@ queue_rules:
           - label = full-check
           - files ~= ^server/src/(modules/(wake-queue|run-dispatch)/|services/chat-channels/|secrets/|routes/(secrets|chat-channels)\.ts$|services/heartbeat/(queue|run-log|run-log-authority)\.ts$|services/(agent-conversations|question-response-delivery|agent-runner-selection)\.ts$|services/native-runtime/native-execution-input\.ts$|services/(native-runtime/|connectors/|heartbeat/)?[^/]*(delivery|retry|credential|secret|hire|hiring|run-log|trace)[^/]*\.ts$)|^packages/paperclip-runner/src/([^/]*(delivery|credential|secret|trace)[^/]*\.ts$|drivers/[^/]+/[^/]*(delivery|credential)[^/]*\.ts$|protocol-actions/(hire-agent|read-secret-value)\.ts$)|^packages/db/src/schema/[^/]*(secret|trace)[^/]*\.ts$|^ui/src/(components/(TaskChat[^/]*|IssueChat[^/]*|IssueThreadInteractionCard|ResumeReviewAction|ExecutionBlockerNotice|chat/[^/]*)|pages/IssueDetail[^/]*|lib/(wait-for-stopped-runs|issue-chat-history[^/]*|task-status-presentation|answer-clock)|context/LiveUpdatesProvider)\.tsx?$|^server/src/(services/(heartbeat(\.ts|/)|native-runtime/|environment-(runtime|run-orchestrator|task-runtime)\.ts|environments\.ts|remote-workspace[^/]*|case-handoffs\.ts|person-stop[^/]*|tool-access/|recovery/|budget-enforcement[^/]*|run-cost-accounting\.ts|issue-review-attention\.ts|hiring-manager\.ts)|routes/(agents|issues|activity)\.ts$|realtime/)|^packages/(paperclip-runner|adapter-utils|adapters)/|^packages/db/src/migrations/|^ui/src/components/(new-agent|transcript|task-chat)/|^server/src/services/(ai-auth-failure|connection-intents|task-interruption[^/]*|cross-process-work|fresh-workspace-continuation|activity)\.ts$|^server/src/routes/connection-intents\.ts$|^packages/db/src/work-signals\.ts$
       - check-success = @github-actions/image-build
+      # The fork's browser journeys (tests/e2e/*.fork.journey.ts) run in their own workflow; its result job must pass.
+      # A run skipped after an unrelated label reads 'skipped', so the PR waits for a due run: this fails closed.
+      - check-success = fork journeys
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
@@ -147,6 +153,9 @@ queue_rules:
       - label = switchover-fix
       - not: *review_first
       - check-success = @github-actions/image-build
+      # The fork's browser journeys (tests/e2e/*.fork.journey.ts) run in their own workflow; its result job must pass.
+      # A run skipped after an unrelated label reads 'skipped', so the PR waits for a due run: this fails closed.
+      - check-success = fork journeys
       - or:
           - check-success = Migration snapshots kept
           - -files ~= ^packages/db/src/migrations/
