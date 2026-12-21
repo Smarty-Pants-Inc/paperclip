@@ -104,9 +104,10 @@ export function waitForNativeCancellation(db: Db, input: { companyId: string; ru
         throw new Error("native_cancellation_run_settled");
       throw new Error("native_cancellation_intent_conflict");
     }
-    if (isAcceptedNativeStopAcknowledgement(run?.result)) {
+    const auditId = intent.acknowledgementAuditId;
+    if (isAcceptedNativeStopAcknowledgement(run?.result) && typeof auditId === "string") {
       return { dispatched: intent.dispatched === true, decisionId: typeof intent.decisionId === "string" ? intent.decisionId : null,
-        auditId: intent.acknowledgementAuditId };
+        auditId };
     }
   };
   if (timeoutMs <= 0) return read().then(result => { if (!result) throw pending(); return result; });
