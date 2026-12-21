@@ -99,7 +99,8 @@ import {
 } from "./issue-blocker-attention-probe.js";
 import { invalidateDependencyBlock, releaseAfterLastBlockerRemoval, removalStillCurrent } from "./last-blocker-removal.fork.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
-import { resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
+import { providerInputRedactor } from "./provider-input-redaction.js";
+import { isLowTrustQuarantined, LOW_TRUST_QUARANTINED_BODY, resolveActorSourceTrustForIssue, sanitizeQuarantinedCommentForHigherTrust } from "./source-trust.js";
 import {
   assertValidCreatedFromIssueId,
   createdFromIssueCondition,
@@ -11406,6 +11407,7 @@ export function issueService(db: Db) {
           assigneeAgentId: issues.assigneeAgentId,
           assigneeUserId: issues.assigneeUserId,
           updatedAt: issues.updatedAt,
+          sourceTrust: issues.sourceTrust,
         })
         .from(issues)
         .where(
@@ -11433,6 +11435,7 @@ export function issueService(db: Db) {
                 issueId: issueComments.issueId,
                 body: issueComments.body,
                 sourceTrust: issueComments.sourceTrust,
+                createdByRunId: issueComments.createdByRunId,
                 createdAt: issueComments.createdAt,
               })
               .from(issueComments)
@@ -11445,21 +11448,35 @@ export function issueService(db: Db) {
               )
               .orderBy(desc(issueComments.createdAt), desc(issueComments.id))
           : [];
-      const latestCommentByIssueId = new Map<string, string>();
+      const latestCommentByIssueId = new Map<string, { body: string; createdByRunId: string | null }>();
       for (const comment of commentRows) {
         if (!latestCommentByIssueId.has(comment.issueId)) {
           // The saved wake can reach a different reader. Redact before clipping or merging.
-          latestCommentByIssueId.set(comment.issueId, sanitizeQuarantinedCommentForHigherTrust(comment).body);
+          latestCommentByIssueId.set(comment.issueId, {
+            body: sanitizeQuarantinedCommentForHigherTrust(comment).body,
+            createdByRunId: comment.createdByRunId ?? null,
+          });
         }
       }
+      // Mask the full reports with the parent's and child runs' registries before
+      // clipping. A malformed registry throws, so no unmasked text enters the wake.
+      const relatedRunIds = [...new Set([...latestCommentByIssueId.values()]
+        .map(comment => comment.createdByRunId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0))];
+      const maskForProvider = reportedChildren.length > 0
+        ? await providerInputRedactor(db, { companyId: parent.companyId, issueId: parent.id, relatedRunIds })
+        : <T>(value: T): T => value;
       const childIssueSummaries: ChildIssueCompletionSummary[] = reportedChildren
-        .map((child) => ({
+        .map(({ sourceTrust, ...child }) => ({
           ...child,
+          title: isLowTrustQuarantined(sourceTrust) ? LOW_TRUST_QUARANTINED_BODY : maskForProvider(child.title),
           summary: truncateInlineSummary(
-            child.id === completedChildResult?.issueId
-              ? (completedChildResult.summary ??
-                  latestCommentByIssueId.get(child.id))
-              : latestCommentByIssueId.get(child.id),
+            maskForProvider(
+              child.id === completedChildResult?.issueId
+                ? (completedChildResult.summary ??
+                    latestCommentByIssueId.get(child.id)?.body)
+                : latestCommentByIssueId.get(child.id)?.body,
+            ),
           ),
         }));
 

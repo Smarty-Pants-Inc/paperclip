@@ -2557,7 +2557,8 @@ async function visibleChildCompletions(input: {
 }, issueId: string | null, workMode?: string) {
   const { db, companyId, agentId, runId, contextSnapshot } = input;
   const reports = Array.isArray(contextSnapshot.childIssueSummaries) ? contextSnapshot.childIssueSummaries : [];
-  if (contextSnapshot.childIssueSummaryTruncated !== true) return { childIssueSummaries: reports };
+  // Check the current reader whenever any saved report exists, not only after a cap overflow.
+  if (reports.length === 0 && contextSnapshot.childIssueSummaryTruncated !== true) return { childIssueSummaries: reports };
   const none = { childIssueSummaries: [] };
   if (!issueId || !agentId || !runId || nativeRunKeyScope({ issueId, workMode, contextSnapshot }).kind !== "standard") return none;
   const ids = [...new Set<string>([

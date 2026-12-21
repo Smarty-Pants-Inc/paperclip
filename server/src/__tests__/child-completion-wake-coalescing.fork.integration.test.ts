@@ -15,8 +15,11 @@ import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
 import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
 import { issueRoutes } from "../routes/issues.js";
 import { buildPaperclipWakePayload } from "../services/heartbeat/run-preparation.js";
+import { issueService } from "../services/issues.js";
 import { buildNativeContinuationPrompt } from "../services/native-runtime/native-continuation.js";
-import { LOW_TRUST_QUARANTINED_BODY } from "../services/source-trust.js";
+import { providerInputRedactor } from "../services/provider-input-redaction.js";
+import { createRunOutputSecretStore, createRunSecretRedactionRegistry } from "../services/run-secret-redaction.js";
+import { LOW_TRUST_QUARANTINED_BODY, buildLowTrustSourceTrust } from "../services/source-trust.js";
 import {
   describeEmbeddedPostgres,
   routeApp,
@@ -465,6 +468,126 @@ describeEmbeddedPostgres("coalesced child-completion wakes keep every child's re
       expect(prompt).toContain("TAG-22");
     }
     expect.soft(childSnapshot(run).summaries.filter(row => row.summary === LOW_TRUST_QUARANTINED_BODY)).toHaveLength(2);
+  }, 60_000);
+
+  it.each(["run", "agent"])("applies the reader's read decision to both reports before truncation (%s trust boundary)", async source => {
+    const f = await seedCompany("Restricted small batch");
+    const prefix = source === "run" ? "B1R" : "B1A";
+    const parent = await addParentWithQueuedRecovery(f, { identifier: `${prefix}-1`, issueNumber: 1, title: "Parent" });
+    const first = await createChild(f, parent.parentId, {
+      identifier: `${prefix}-2`, issueNumber: 2, title: "Detached child", report: "Detached child report.",
+    });
+    await patchIssue(f, first, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, first);
+    await patchIssue(f, first, { parentId: null });
+    const second = await createChild(f, parent.parentId, {
+      identifier: `${prefix}-3`, issueNumber: 3, title: "Visible child", report: "Visible child report.",
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    await patchIssue(f, second, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, second);
+    const run = await readRun(parent.runId);
+    expect((run.contextSnapshot as Record<string, unknown>).childIssueSummaryTruncated).toBe(false);
+    expect(childSnapshot(run).summaryIds).toEqual([first, second]);
+    const policy = { trustPreset: LOW_TRUST_REVIEW_PRESET, authorizationPolicy: {
+      trustBoundary: { mode: LOW_TRUST_REVIEW_PRESET, companyId: f.companyId, rootIssueId: parent.parentId },
+    } };
+    if (source === "agent") await ctx.db.update(agents).set({ permissions: policy })
+      .where(and(eq(agents.companyId, f.companyId), eq(agents.id, f.agentId)));
+    else await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...(await readRun(parent.runId)).contextSnapshot, executionPolicy: policy,
+    } }).where(and(eq(heartbeatRuns.companyId, f.companyId), eq(heartbeatRuns.id, parent.runId)));
+    const restricted = await readRun(parent.runId);
+    for (const prompt of await prompts(f, restricted)) {
+      expect.soft(prompt).not.toContain("Detached child report.");
+      expect.soft(prompt).not.toContain(first);
+      expect.soft(prompt).not.toContain(`${prefix}-2`);
+      expect(prompt).toContain("Visible child report.");
+      expect(prompt).toContain(`${prefix}-3`);
+    }
+  }, 60_000);
+
+  it("never shows a quarantined child issue's free-form title in either prompt", async () => {
+    const f = await seedCompany("Quarantined child title");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "QT-1", issueNumber: 1, title: "Parent" });
+    const titleCanary = `QUARANTINED-TITLE-${randomUUID()}`;
+    const child = await createChild(f, parent.parentId, {
+      identifier: "QT-2", issueNumber: 2, title: titleCanary, report: "Safe child report.",
+    });
+    await ctx.db.update(issues).set({ sourceTrust: buildLowTrustSourceTrust({ issueId: child, agentId: f.agentId }) })
+      .where(and(eq(issues.companyId, f.companyId), eq(issues.id, child)));
+    await patchIssue(f, child, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, child);
+    const run = await readRun(parent.runId);
+    for (const prompt of await prompts(f, run)) {
+      expect.soft(prompt).not.toContain(titleCanary);
+      expect(prompt).toContain("QT-2");
+      expect(prompt).toContain("Safe child report.");
+    }
+  }, 60_000);
+
+  it("masks a child run's registered values, whole and cut, before clipping and at dispatch, and fails closed on an unreadable registry", async () => {
+    const f = await seedCompany("Child run redaction");
+    const parent = await addParentWithQueuedRecovery(f, { identifier: "CR-1", issueNumber: 1, title: "Parent" });
+    const wholeValue = `CHILDWHOLE${randomUUID().replaceAll("-", "")}`;
+    const cutValue = `CHILDCUT${randomUUID().replaceAll("-", "")}`;
+    const first = await createChild(f, parent.parentId, {
+      identifier: "CR-2", issueNumber: 2, title: "Whole child", report: `Whole report quotes ${wholeValue} here.`,
+    });
+    const firstRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: firstRun, companyId: f.companyId, agentId: f.agentId, scopeKind: "issue", issueId: first,
+      nativeIssueId: first, responsibleUserId: f.userId, invocationSource: "assignment", triggerDetail: "system",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: first, taskId: first },
+    });
+    await createRunSecretRedactionRegistry(ctx.db).register(f.companyId, firstRun, wholeValue);
+    await ctx.db.update(issueComments).set({ createdByRunId: firstRun })
+      .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, first)));
+    await patchIssue(f, first, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, first);
+    const second = await createChild(f, parent.parentId, {
+      identifier: "CR-3", issueNumber: 3, title: "Cut child",
+      report: `${"x".repeat(469)}${cutValue} trailing words`,
+      reportCreatedAt: new Date(Date.now() + 1_000),
+    });
+    const secondRun = randomUUID();
+    await ctx.db.insert(heartbeatRuns).values({
+      id: secondRun, companyId: f.companyId, agentId: f.agentId, scopeKind: "issue", issueId: second,
+      nativeIssueId: second, responsibleUserId: f.userId, invocationSource: "assignment", triggerDetail: "system",
+      status: "succeeded", startedAt: new Date(), finishedAt: new Date(), contextSnapshot: { issueId: second, taskId: second },
+    });
+    await createRunOutputSecretStore(ctx.db).registerAll(f.companyId, secondRun, [cutValue]);
+    await ctx.db.update(issueComments).set({ createdByRunId: secondRun })
+      .where(and(eq(issueComments.companyId, f.companyId), eq(issueComments.issueId, second)));
+    await patchIssue(f, second, { status: "done" });
+    await waitForChildCompletionToCoalesce(f, parent.runId, second);
+    const run = await readRun(parent.runId);
+    const cutPrefix = cutValue.slice(0, 16);
+    const stored = JSON.stringify(run.contextSnapshot);
+    expect({ storedWhole: stored.includes(wholeValue), storedCut: stored.includes(cutPrefix) })
+      .toEqual({ storedWhole: false, storedCut: false });
+    for (const prompt of await prompts(f, run)) {
+      expect.soft(prompt).not.toContain(wholeValue);
+      expect.soft(prompt).not.toContain(cutValue);
+      expect.soft(prompt).not.toContain(cutPrefix);
+      expect(prompt).toContain("CR-3");
+    }
+    const dispatchMask = await providerInputRedactor(ctx.db, {
+      companyId: f.companyId, issueId: parent.parentId, runId: parent.runId,
+    });
+    const atDispatch = dispatchMask(`dispatch ${wholeValue} and ${cutValue}`);
+    expect({ whole: atDispatch.includes(wholeValue), cut: atDispatch.includes(cutValue) })
+      .toEqual({ whole: false, cut: false });
+    await ctx.db.update(heartbeatRuns).set({ contextSnapshot: {
+      ...(await ctx.db.select({ context: heartbeatRuns.contextSnapshot }).from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, secondRun)).then(rows => rows[0]!.context) as Record<string, unknown>),
+      paperclipOutputSecretRedactions: [{ fingerprintSha256: "0".repeat(64) }],
+    } }).where(eq(heartbeatRuns.id, secondRun));
+    await expect(providerInputRedactor(ctx.db, {
+      companyId: f.companyId, issueId: parent.parentId, runId: parent.runId,
+    })).rejects.toThrow("run_secret_registry_unreadable");
+    await expect(issueService(ctx.db).getWakeableParentAfterChildCompletion(parent.parentId))
+      .rejects.toThrow("run_secret_registry_unreadable");
   }, 60_000);
 
   it("control: one child completing alone keeps its single id and summary", async () => {

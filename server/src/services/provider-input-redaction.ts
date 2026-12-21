@@ -1,5 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
@@ -19,6 +19,8 @@ export async function providerInputRedactor(db: Db, input: {
   runId?: string | null;
   /** The run's issue, when known; otherwise read from the run. */
   issueId?: string | null;
+  /** Additional runs whose both registries this input may quote, such as the child runs behind a completion report. */
+  relatedRunIds?: readonly string[];
   /** Values a caller already read for the same scope (the task context's issue prefetch): masked in the same one pass. */
   extraValues?: readonly string[];
   providerExcerpts?: ProviderExcerpts;
@@ -40,15 +42,26 @@ export async function providerInputRedactor(db: Db, input: {
   }
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
-  // issue only as their native issue or task), and the live run.
+  // issue only as their native issue or task), direct child-issue runs (whose reports the parent may quote), the live
+  // run, and any related runs supplied by the caller.
+  const childIssueIds = issueId
+    ? sql`select ${issues.id}::text from ${issues} where ${issues.companyId} = ${input.companyId} and ${issues.parentId} = ${issueId}`
+    : null;
   const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
-      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`),
+      sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' = ${issueId}`,
+      ...(childIssueIds ? [
+        sql`${heartbeatRuns.issueId}::text in (${childIssueIds})`,
+        sql`${heartbeatRuns.nativeIssueId}::text in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' in (${childIssueIds})`,
+        sql`${heartbeatRuns.contextSnapshot} -> 'paperclipIssue' ->> 'id' in (${childIssueIds})`,
+      ] : [])),
   )) : [];
   const byRun = await registeredSecretValuesForRuns(db, input.companyId,
-    [...(input.runId ? [input.runId] : []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
+    [...(input.runId ? [input.runId] : []), ...(input.relatedRunIds ?? []), ...issueRuns.map(row => row.id)]).catch((error: unknown) => {
       // Setup records the thrown message and stack. Never carry the local key diagnostic or its cause there.
       if (isSecretProviderClientError(error)) throw new Error(PROVIDER_INPUT_UNMASKABLE);
       throw error;
