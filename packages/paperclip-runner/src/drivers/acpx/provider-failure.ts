@@ -196,6 +196,46 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
 }
 
 /**
+ * Deterministic account refusals from Antigravity's own launch checks. Their
+ * error code, never their text, says the same run can never succeed until the
+ * person fixes the account (sign-in or billing mode), so a same-run retry would
+ * only repeat the refusal.
+ */
+const ACCOUNT_REFUSAL_DETAILS = new Map<string, { category: ProviderFailure["category"]; message: string }>([
+  ["AGY_CREDITS_NOT_OFF", {
+    category: "permission",
+    message: "Google Antigravity requires credits to be turned off in the signed-in account's settings (useG1Credits and userSettings.useAiCredits). Turn them off, then Retry.",
+  }],
+  ["AGY_SIGN_IN_REQUIRED", {
+    category: "authentication",
+    message: "Google Antigravity sign-in is required on this host. Sign in to the signed-in Google account again, then Retry.",
+  }],
+]);
+
+/** Reads a closed Antigravity account-refusal code from the error or its causes. */
+export function antigravityAccountRefusalCode(error: unknown, depth = 0): string | null {
+  if (!error || typeof error !== "object" || depth > 5) return null;
+  const value = error as Record<string, unknown>;
+  if (typeof value.code === "string" && ACCOUNT_REFUSAL_DETAILS.has(value.code)) return value.code;
+  const rejection = record(record(value.runnerCommandResult).result);
+  const rejectionCode = record(rejection.sidecarRejection).code;
+  if (typeof rejectionCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(rejectionCode)) return rejectionCode;
+  const providerCode = record(rejection.providerFailure).providerCode;
+  if (typeof providerCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(providerCode)) return providerCode;
+  const providerFailureCode = record(value.providerFailure).providerCode;
+  if (typeof providerFailureCode === "string" && ACCOUNT_REFUSAL_DETAILS.has(providerFailureCode)) return providerFailureCode;
+  const causeCode = antigravityAccountRefusalCode(value.cause, depth + 1);
+  if (causeCode) return causeCode;
+  if (Array.isArray(value.errors)) {
+    for (const item of value.errors.slice(0, 3)) {
+      const code = antigravityAccountRefusalCode(item, depth + 1);
+      if (code) return code;
+    }
+  }
+  return null;
+}
+
+/**
  * `ownMessage` keeps an error's own message when it carries no ACP error. Use
  * it only where every rejection belongs to the provider: a failed terminal
  * result or a provider session ensure. `sessionFailure` adds the provider's
@@ -203,6 +243,16 @@ function sessionModelCategory(agent: string, failure: AcpxTerminalSessionFailure
  */
 export function acpxProviderFailure(error: unknown, agent: string, phase: ProviderFailure["phase"],
   environment: NodeJS.ProcessEnv = {}, ownMessage = false, sessionFailure?: AcpxTerminalSessionFailure): ProviderFailure | null {
+  // A deterministic Antigravity account refusal is typed by its closed code alone, before any message is read: the
+  // sidecar's session.open answer passes the bare refusal, which has no ACP error and no own message here.
+  if (agent === "antigravity") {
+    const refusalCode = antigravityAccountRefusalCode(error);
+    const refusal = refusalCode ? ACCOUNT_REFUSAL_DETAILS.get(refusalCode) : undefined;
+    if (refusal && refusalCode) {
+      return createProviderFailure({ provider: "antigravity", phase, message: refusal.message,
+        providerCode: refusalCode, category: refusal.category, environment });
+    }
+  }
   const acp = acpError(error);
   const data = record(acp?.data);
   const detail = record(data.error);
