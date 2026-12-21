@@ -9,6 +9,7 @@ import { logActivity, publishActivity, type ActivityPublication } from "../servi
 import { invalidatePermissionGrantReadCache } from "../services/membership-read-cache.js";
 import { isHiringManagerOf } from "../services/hiring-manager.js";
 import { INBOX_READ_PERMISSION } from "../services/inbox-read-grant-scope.js";
+import { ENVIRONMENT_LEASES_READ_PERMISSION } from "../services/environment-leases-grant-scope.js";
 import { assertAgentInteraction } from "../services/agent-interaction-policy.js";
 import { assertAuthenticated, assertBoard, assertCompanyAccess, getActorInfo, hasCompanyAccess } from "./authz.js";
 import { assertMayControlPrimaryAgent } from "./primary-agent-gates.js";
@@ -43,6 +44,7 @@ export function agentPermissionGrantRoutes(db: Db) {
         if (enabled && permissionKey === "tasks:retry") throw forbidden("Board access required: only a board user can grant tasks:retry");
         // Reading other people's inboxes is a person's decision: a manager never passes it on.
         if (enabled && permissionKey === INBOX_READ_PERMISSION) throw forbidden("Board access required: only a board user can grant inbox:read");
+        if (enabled && permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION) throw forbidden("Board access required: only a board user can grant environment_leases:read");
         if (enabled && !await access.hasPermission(agent.companyId, "agent", manager.actorId, permissionKey)) {
           throw forbidden(`A manager can grant only a permission it holds itself with no narrower scope: ${permissionKey}`);
         }
@@ -73,6 +75,18 @@ export function agentPermissionGrantRoutes(db: Db) {
           )).for("update").then((rows) => rows[0] ?? null);
           if (existing && existing.scope !== null) {
             throw conflict("inbox:read is already granted with a narrower scope; revoke it first to grant it to every member");
+          }
+        }
+        if (permissionKey === ENVIRONMENT_LEASES_READ_PERMISSION) {
+          // Unscoped only: never replace a scoped (or unreadable) grant with an unscoped one.
+          const existing = await tx.select({ scope: principalPermissionGrants.scope }).from(principalPermissionGrants).where(and(
+            eq(principalPermissionGrants.companyId, agent.companyId),
+            eq(principalPermissionGrants.principalType, "agent"),
+            eq(principalPermissionGrants.principalId, agent.id),
+            eq(principalPermissionGrants.permissionKey, permissionKey),
+          )).for("update").then((rows) => rows[0] ?? null);
+          if (existing && existing.scope !== null) {
+            throw conflict("environment_leases:read is unscoped; revoke the scoped grant first");
           }
         }
         await tx.insert(principalPermissionGrants).values({

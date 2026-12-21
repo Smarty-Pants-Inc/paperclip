@@ -1,7 +1,9 @@
 import { withoutLeaseErrorForSupportSession } from "../services/cloud-support-session.js";
 import { Router, type Request } from "express";
 import { assertEnvironmentVariablesNotProtected } from "../services/protected-environment-keys.js";
-import type { Db } from "@paperclipai/db";
+import { and, eq, isNull } from "drizzle-orm";
+import { principalPermissionGrants, type Db } from "@paperclipai/db";
+import { ENVIRONMENT_LEASES_READ_PERMISSION } from "../services/environment-leases-grant-scope.js";
 import {
   AGENT_ADAPTER_TYPES,
   cancelEnvironmentCustomImageSetupSessionSchema,
@@ -474,6 +476,49 @@ export function environmentRoutes(
     assertBoardOrgAccess(req);
   }
 
+  // Fork: only the lease read routes accept an agent holding the unscoped
+  // environment_leases:read grant. Standard agent keys only: task-bridge and skill-test keys keep the
+  // base board-only answer, and every other environment route stays board-only.
+  function agentUsesStandardKey(req: Request): boolean {
+    return req.actor.type === "agent" && (!req.actor.keyScope || req.actor.keyScope.kind === "standard");
+  }
+
+  async function agentHasEnvironmentLeasesReadGrant(req: Request): Promise<boolean> {
+    if (!agentUsesStandardKey(req) || !req.actor.agentId || !req.actor.companyId) return false;
+    // Some route tests hand the router a bare transaction stand-in; without a query builder nothing is granted.
+    if (typeof (db as { select?: unknown }).select !== "function") return false;
+    const grant = await db.select({ id: principalPermissionGrants.id }).from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, req.actor.companyId),
+      eq(principalPermissionGrants.principalType, "agent"),
+      eq(principalPermissionGrants.principalId, req.actor.agentId),
+      eq(principalPermissionGrants.permissionKey, ENVIRONMENT_LEASES_READ_PERMISSION),
+      isNull(principalPermissionGrants.scope),
+    )).limit(1).then((rows) => rows[0] ?? null);
+    return Boolean(grant);
+  }
+
+  async function assertCanReadLeases(req: Request): Promise<void> {
+    if (req.actor.type === "agent" && agentUsesStandardKey(req) && await agentHasEnvironmentLeasesReadGrant(req)) return;
+    assertBoardOrgAccess(req);
+  }
+
+  async function recordAgentLeaseRead(req: Request, input: { environmentId?: string | null; leaseId?: string | null; leaseCount: number }) {
+    if (req.actor.type !== "agent" || !req.actor.companyId) return;
+    const actor = getActorInfo(req);
+    await logActivity(db, {
+      companyId: req.actor.companyId,
+      actorType: "agent",
+      actorId: actor.actorId,
+      agentId: actor.agentId,
+      runId: actor.runId,
+      agentApiKeyId: actor.agentApiKeyId,
+      action: "environment_leases.read_by_agent",
+      entityType: input.leaseId ? "environment_lease" : "environment",
+      entityId: input.leaseId ?? input.environmentId ?? "unknown",
+      details: { leaseCount: input.leaseCount },
+    });
+  }
+
   function assertEnvironmentCompanyAccess(req: Request, companyId: string) {
     assertBoard(req);
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return;
@@ -488,6 +533,14 @@ export function environmentRoutes(
     if (req.actor.type !== "board") return false;
     if (req.actor.source === "local_implicit" || req.actor.isInstanceAdmin) return true;
     return (req.actor.companyIds ?? []).includes(companyId);
+  }
+
+  /** Lease row filter: board readers keep their company rule; a granted agent sees only its own company. */
+  function actorCanReadLeaseCompany(req: Request, companyId: string): boolean {
+    if (req.actor.type === "agent") {
+      return agentUsesStandardKey(req) && req.actor.companyId === companyId;
+    }
+    return actorCanAccessCompany(req, companyId);
   }
 
   function canReadFullInstanceEnvironment(req: Request) {
@@ -1259,27 +1312,45 @@ export function environmentRoutes(
   });
 
   router.get("/environments/:id/leases", async (req, res) => {
-    assertCanReadInstanceEnvironments(req);
+    await assertCanReadLeases(req);
     const environment = await svc.getById(req.params.id as string);
     if (!environment) {
       res.status(404).json({ error: "Environment not found" });
       return;
     }
+    const agentReader = req.actor.type === "agent";
+    if (agentReader) {
+      // A bound environment outside the agent's company answers like a missing one.
+      const boundCompanyIds = typeof svc.listBoundCompanyIds === "function"
+        ? await svc.listBoundCompanyIds(environment.id)
+        : [];
+      if (boundCompanyIds.length > 0 && !boundCompanyIds.includes(req.actor.companyId ?? "")) {
+        res.status(404).json({ error: "Environment not found" });
+        return;
+      }
+    }
     const leases = await svc.listLeases(environment.id, {
       status: req.query.status as string | undefined,
     });
     // Environments are instance-scoped, leases are company-scoped: a member sees only the leases of their own companies, and never a credential.
-    res.json(leases.filter((lease) => actorCanAccessCompany(req, lease.companyId))
-      .map((lease) => withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease))));
+    const visible = leases.filter((lease) => actorCanReadLeaseCompany(req, lease.companyId))
+      .map((lease) => withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease)));
+    if (agentReader) {
+      await recordAgentLeaseRead(req, { environmentId: environment.id, leaseCount: visible.length });
+    }
+    res.json(visible);
   });
 
   router.get("/environment-leases/:leaseId", async (req, res) => {
-    assertCanReadInstanceEnvironments(req);
+    await assertCanReadLeases(req);
     const lease = await svc.getLeaseById(req.params.leaseId as string);
     // Another company's lease answers like a missing one (no existence oracle).
-    if (!lease || !actorCanAccessCompany(req, lease.companyId)) {
+    if (!lease || !actorCanReadLeaseCompany(req, lease.companyId)) {
       res.status(404).json({ error: "Environment lease not found" });
       return;
+    }
+    if (req.actor.type === "agent") {
+      await recordAgentLeaseRead(req, { leaseId: lease.id, environmentId: lease.environmentId ?? null, leaseCount: 1 });
     }
     res.json(withoutLeaseErrorForSupportSession(req.actor, presentLeaseForRead(req, lease)));
   });

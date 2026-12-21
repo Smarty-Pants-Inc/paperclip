@@ -23,8 +23,11 @@ import {
   principalPermissionGrants,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/error-handler.js";
+import { accessRoutes } from "../routes/access.js";
 import { agentPermissionGrantRoutes } from "../routes/agent-permission-grants.js";
 import { environmentRoutes } from "../routes/environments.js";
+import { accessService } from "../services/access.js";
+import { companyPortabilityService } from "../services/company-portability.js";
 import { ensureHumanRoleDefaultGrants } from "../services/principal-access-compatibility.js";
 import {
   describeEmbeddedPostgres,
@@ -321,6 +324,82 @@ describeEmbeddedPostgres("environment_leases:read agent grant (fork)", () => {
     expect([403, 404]).toContain(foreignEnvironment.status);
     expect(JSON.stringify(foreignEnvironment.body)).not.toContain("bound-foreign-provider-lease");
     expect(boundForeignLeaseId).toBeTruthy();
+  });
+
+  it("refuses scoped or user grants and drops the key from invitation defaults and package imports", async () => {
+    const access = accessService(ctx.db);
+    await expect(access.setPrincipalPermission(
+      f.companyId, "agent", agentBId, "environment_leases:read", true, f.userId, { companyId: f2.companyId },
+    )).rejects.toMatchObject({ status: 422 });
+    await expect(access.setPrincipalPermission(
+      f.companyId, "user", viewerUserId, "environment_leases:read", true, f.userId, null,
+    )).rejects.toMatchObject({ status: 422 });
+    const bGrants = await ctx.db.select().from(principalPermissionGrants).where(and(
+      eq(principalPermissionGrants.companyId, f.companyId),
+      eq(principalPermissionGrants.principalId, agentBId),
+      eq(principalPermissionGrants.permissionKey, "environment_leases:read"),
+    ));
+    expect(bGrants).toHaveLength(0);
+
+    // Invitation defaults through the real board route drop the key, warn, and log the drop.
+    const inviteApp = express();
+    inviteApp.use(express.json({ limit: "5mb" }));
+    inviteApp.use((req, _res, next) => { (req as unknown as { actor: TestActor }).actor = f.actor as TestActor; next(); });
+    inviteApp.use("/api", accessRoutes(ctx.db, {
+      deploymentMode: "authenticated",
+      deploymentExposure: "private",
+      bindHost: "127.0.0.1",
+      allowedHostnames: [],
+    }));
+    inviteApp.use(errorHandler);
+    const inviteRes = await request(inviteApp).post(`/api/companies/${f.companyId}/invites`).send({
+      allowedJoinTypes: "agent",
+      defaultsPayload: {
+        agent: { grants: [
+          { permissionKey: "environment_leases:read", scope: null },
+          { permissionKey: "tasks:assign", scope: null },
+        ] },
+      },
+    });
+    expect(inviteRes.status, inviteRes.text).toBe(201);
+    expect(JSON.stringify(inviteRes.body.warnings)).toContain("environment_leases:read");
+    expect(JSON.stringify(inviteRes.body.defaultsPayload)).not.toContain("environment_leases:read");
+    expect(JSON.stringify(inviteRes.body.defaultsPayload)).toContain("tasks:assign");
+    const inviteDropLogs = await ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "invite.environment_leases_read_grant_dropped"),
+    ));
+    expect(inviteDropLogs.length).toBeGreaterThanOrEqual(1);
+    expect(inviteDropLogs.at(-1)!.details).toMatchObject({
+      reason: "invitation_defaults_never_carry_environment_leases_read",
+      stage: "create",
+    });
+
+    // A package never carries it: dropped, warned and logged, while the rest still imports.
+    const files = {
+      "COMPANY.md": '---\nschema: "agentcompanies/v1"\nname: "Imported Leases"\n---\n',
+      "agents/reader/AGENTS.md": '---\nname: "Imported Lease Reader"\nslug: reader\nkind: agent\nrole: engineer\n---\nInstructions.\n',
+      ".paperclip.yaml": "schema: paperclip/v1\nagents:\n  reader:\n    adapter:\n      type: claude_local\n      config: {}\n    permissionGrants:\n      - permissionKey: environment_leases:read\n        scope: null\n      - permissionKey: tasks:assign\n        scope: null\n",
+    };
+    const imported = await companyPortabilityService(ctx.db).importBundle({
+      source: { type: "inline" as const, files },
+      include: { company: false, agents: true, projects: false, issues: false },
+      target: { mode: "existing_company" as const, companyId: f.companyId },
+      collisionStrategy: "rename" as const,
+    }, f.userId);
+    expect(imported.warnings.join("\n")).toContain("environment_leases:read");
+    const readGrantRows = await ctx.db.select().from(principalPermissionGrants).where(eq(
+      principalPermissionGrants.permissionKey, "environment_leases:read",
+    ));
+    expect(readGrantRows.every((row) => row.principalId === agentAId)).toBe(true);
+    const importDropLogs = await ctx.db.select().from(activityLog).where(and(
+      eq(activityLog.companyId, f.companyId),
+      eq(activityLog.action, "company.import_environment_leases_read_grant_dropped"),
+    ));
+    expect(importDropLogs.length).toBeGreaterThanOrEqual(1);
+    expect(importDropLogs.at(-1)!.details).toMatchObject({
+      reason: "packages_never_carry_environment_leases_read",
+    });
   });
 
   it("refuses an agent without the grant, task-bridge and skill-test keys, and leaves other environment routes board-only", async () => {
