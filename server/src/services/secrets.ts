@@ -2646,8 +2646,11 @@ function createSecretService(db: Db | DbTransaction) {
       if (binding.type === "user_secret_ref") {
         throw unprocessable(`${key} must be a string, plain binding, or company secret reference`);
       }
-      if (binding.type === "plain" && binding.value.trim() === REDACTED_SENTINEL) {
-        throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+      if (binding.type === "plain") {
+        if (binding.value.trim() === REDACTED_SENTINEL) {
+          throw unprocessable(`Refusing to persist redacted placeholder for key: ${key}`);
+        }
+        assertNotOnePasswordOutputMask(binding.value.trim());
       }
     }
   }
