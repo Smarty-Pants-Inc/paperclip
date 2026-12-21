@@ -1154,12 +1154,13 @@ describe("agent issue mutation checkout ownership", () => {
       }),
     ]);
     expect(mockAccessService.decide).toHaveBeenCalledWith(expect.objectContaining({ action: "issue:read" }));
+    // Phase 1a: the request's reader is passed too; a mentioned peer agent gets the fail-closed reader.
     expect(mockIssueService.listComments).toHaveBeenCalledWith(issueId, {
       companyId,
       afterCommentId: null,
       order: "desc",
       limit: null,
-    });
+    }, expect.objectContaining({ allowsRaw: false }));
   });
 
   it("rejects peer agents from reading a specific comment when issue read is outside their boundary", async () => {

@@ -495,9 +495,11 @@ describe("issue goal context routes", () => {
     );
 
     expect(res.status).toBe(200);
+    // Phase 1c: the request's reader is passed too; this app's actor is the board, which reads raw.
     expect(mockDocumentsService.getIssueDocumentByKey).toHaveBeenCalledWith(
       "11111111-1111-4111-8111-111111111111",
       "continuation-summary",
+      expect.objectContaining({ allowsRaw: true }),
     );
     expect(res.body.continuationSummary).toEqual(expect.objectContaining({
       key: "continuation-summary",
