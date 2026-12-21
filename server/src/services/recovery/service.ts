@@ -225,7 +225,7 @@ import {
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
-  refusedCommentNextAction,
+  refusedWakeNextAction,
   withoutRetryInstruction,
   buildNoRunningExecutionNoticeSeed,
   RETRY_FROM_SAVED_WORK_NEXT_ACTION,
@@ -3196,7 +3196,7 @@ export function recoveryService(
       issue: input.issue,
       latestRun: input.latestRun,
     });
-    const changeInput = refusedCommentNextAction(input.latestRun);
+    const changeInput = refusedWakeNextAction(input.latestRun);
     const refusal = isAssignmentRefusal(recoveryCause) && input.latestRun?.agentId === input.issue.assigneeAgentId
       ? await refusedAssignmentRoute(database as Db, input.issue) : null;
     // The persisted failure is historical. A repaired assignment needs no corrective instruction.

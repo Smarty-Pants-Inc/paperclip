@@ -192,33 +192,39 @@ const MINTED_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 // use arbitrary data (including a registered value) as a key at any depth.
 const COMMENT_FIELD = /^paperclipWake\.comments\[\d{1,5}\](?:\.(?:id|issueId|author\.id|authorType|metadata(?:\.sections\[\d{1,3}\]\.rows\[\d{1,3}\]\.(?:type|agentId|runId|issueId|identifier))?))?$/;
 
-export class RefusedWakeComment extends Error {
-  constructor(readonly commentId: string, readonly fieldPath: string) {
+const TASK_FIELD = /^paperclipWake\.(?:executionContinuation\.(?:issueId|companyId)|issue\.(?:id|identifier))$/;
+
+export class RefusedWakeInput extends Error {
+  constructor(readonly commentId: string | null, readonly fieldPath: string) {
     super(PROVIDER_INPUT_ID_HOLDS_VALUE);
   }
 }
 
-export function refusedCommentField(run: { errorCode?: string | null; resultJson?: unknown } | null | undefined): string | null {
+export function refusedWakeField(run: { errorCode?: string | null; resultJson?: unknown } | null | undefined): string | null {
   if (run?.errorCode !== "setup_failed") return null;
   const refusal = (run.resultJson as { providerInputRefusal?: { code?: unknown; fieldPath?: unknown } } | null)?.providerInputRefusal;
-  return refusal?.code === PROVIDER_INPUT_ID_HOLDS_VALUE && typeof refusal.fieldPath === "string" && COMMENT_FIELD.test(refusal.fieldPath)
-    ? refusal.fieldPath : null;
+  if (refusal?.code !== PROVIDER_INPUT_ID_HOLDS_VALUE || typeof refusal.fieldPath !== "string") return null;
+  return COMMENT_FIELD.test(refusal.fieldPath) || TASK_FIELD.test(refusal.fieldPath) ? refusal.fieldPath : null;
 }
 
 function refusedField(values: string[], path: string | null, commentId?: string) {
+  if (path && TASK_FIELD.test(path) && !dataHoldsRegisteredValue(path, values)) return new RefusedWakeInput(null, path);
   if (path && commentId && MINTED_ID.test(commentId) && !holdsRegisteredValue(commentId, values)) {
     const field = COMMENT_FIELD.test(path) ? path : path.match(/^paperclipWake\.comments\[\d{1,5}\](?:\.metadata\b)?/)?.[0];
-    if (field && !dataHoldsRegisteredValue(field, values)) return new RefusedWakeComment(commentId, field);
+    if (field && !dataHoldsRegisteredValue(field, values)) return new RefusedWakeInput(commentId, field);
   }
   return new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
 }
 
-// Track only the wake's comment array. Never construct a path from a data key.
+// Track only fixed task fields and the wake's comments. Never construct a path from a data key.
 const COMMENT_KEYS = new Set(["id", "issueId", "author", "authorType", "metadata", "sections", "rows", "type", "agentId", "runId", "identifier"]);
-function commentPath(path: string | null, key: string): string | null {
+function wakeFieldPath(path: string | null, key: string): string | null {
   if (path === null) return null;
   if (path === "") return key === "paperclipWake" ? key : null;
-  if (path === "paperclipWake") return key === "comments" ? "paperclipWake.comments" : null;
+  if (path === "paperclipWake") return ["comments", "issue", "executionContinuation"].includes(key) ? `${path}.${key}` : null;
+  if (path === "paperclipWake.issue" || path === "paperclipWake.executionContinuation") {
+    return TASK_FIELD.test(`${path}.${key}`) ? `${path}.${key}` : null;
+  }
   return `${path}.${COMMENT_KEYS.has(key) ? key : "?"}`;
 }
 
@@ -275,7 +281,7 @@ function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcer
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
     return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata", commentPath(path, entryKey), commentId)];
+      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata", wakeFieldPath(path, entryKey), commentId)];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
@@ -343,15 +349,17 @@ export function providerInputFailureCode(error: unknown) {
 /** The reason of a notice about an answer a later run leaves out (withheld-answers.ts): it may have been sent before. */
 export const PROVIDER_INPUT_ANSWER_WITHHELD = "provider_input_answer_withheld";
 
-export async function writeRefusedCommentNotice(db: Db, companyId: string, issueId: string, refusal: RefusedWakeComment) {
+export async function writeRefusedCommentNotice(db: Db, companyId: string, issueId: string, refusal: RefusedWakeInput) {
+  const { commentId, fieldPath } = refusal;
+  if (!commentId) return; // A task field has no offending author. Its hold explains the action.
   const publications: ActivityPublication[] = [];
   await db.transaction(async tx => {
     const [comment] = await tx.select({ userId: issueComments.authorUserId }).from(issueComments).where(and(
-      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, refusal.commentId),
+      eq(issueComments.companyId, companyId), eq(issueComments.issueId, issueId), eq(issueComments.id, commentId),
       eq(issueComments.authorType, "user"), sql`${issueComments.deletedAt} is null`,
     ));
     if (comment?.userId) await writeUnmaskableNotice(tx as unknown as Db, {
-      companyId, issueId, commentId: refusal.commentId, fieldPath: refusal.fieldPath, reason: PROVIDER_INPUT_ID_HOLDS_VALUE,
+      companyId, issueId, commentId, fieldPath, reason: PROVIDER_INPUT_ID_HOLDS_VALUE,
     }, publications);
   });
   publications.forEach(publishActivity);

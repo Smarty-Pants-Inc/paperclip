@@ -1,6 +1,6 @@
 import { NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND, nativePromptRefusalCause, nativePromptRefusalDetail, nativePromptRefusalTitle, type NativePromptRefusalCause } from "../native-runtime/native-turn-budget.js";
 import { isAssignmentRefusal } from "../project-access-denial.js";
-import { refusedCommentField } from "../provider-input-redaction.js";
+import { refusedWakeField } from "../provider-input-redaction.js";
 import { ENV_VAR_NAME_RE, type IssueCommentMetadata, type IssueCommentPresentation, type TaskInterruptionPresentation } from "@paperclipai/shared";
 import type { PluginWorkspaceOperationFailureReason } from "@paperclipai/plugin-sdk";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE } from "../environment-provider-unavailable-error.js";
@@ -38,9 +38,12 @@ export type StrandedRecoveryNoticeSeed = {
   nextAction?: string;
 };
 
-export function refusedCommentNextAction(run: Parameters<typeof refusedCommentField>[0]) {
-  const field = refusedCommentField(run);
-  return field ? `Paperclip could not send the message because ${field} contains a secret value. Change the reference and send the message again.` : null;
+export function refusedWakeNextAction(run: Parameters<typeof refusedWakeField>[0]) {
+  const field = refusedWakeField(run);
+  if (!field) return null;
+  return field.startsWith("paperclipWake.comments[")
+    ? `Paperclip could not send the message because ${field} contains a secret value. Change the reference and send the message again.`
+    : `The task field ${field} matches a registered secret. Change the source of the conflicting value. Editing the message alone will not help.`;
 }
 
 export const SAVED_WORK_HELD_SENTENCE = "Paperclip is holding this task until its saved work is settled.";
@@ -88,7 +91,7 @@ export function classifiedRunFailure(run: {
   resultJson?: Record<string, unknown> | null;
 }): NonNullable<TaskInterruptionPresentation["failure"]> & { cause?: NativePromptRefusalCause } {
   let code = run.errorCode ?? "run_failed";
-  const change = refusedCommentNextAction(run);
+  const change = refusedWakeNextAction(run);
   if (change) return { code, title: "Message not sent", detail: change };
   if (code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND) {
     const cause = nativePromptRefusalCause(run.resultJson?.nativeTurnPromptRefusalCause);
@@ -609,8 +612,8 @@ export function buildStrandedRecoveryEscalationNotice(input: {
   const failure = input.sourceRun ? classifiedRunFailure(input.sourceRun) : null;
   const connectionFailure = failure && ["agent_machine_unreachable", "agent_machine_unavailable", "previous_session_unconfirmed"].includes(failure.code)
     ? { title: failure.title, body: failure.detail, nextAction: "Press Retry to start it again.", tone: "danger" as const } : null;
-  const refusedComment = refusedCommentField(input.sourceRun);
-  const inputFailure = failure && (refusedComment || failure.code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND)
+  const refusedField = refusedWakeField(input.sourceRun);
+  const inputFailure = failure && (refusedField || failure.code === NATIVE_TURN_PROMPT_EXCEEDS_COMMAND_BOUND)
     ? { title: failure.title, body: failure.detail, nextAction: failure.detail, tone: "danger" as const } : null;
   const seed = inputFailure ?? connectionFailure ?? (workspaceScan ? {
     ...workspaceScan,
@@ -667,7 +670,7 @@ export function buildStrandedRecoveryEscalationNotice(input: {
     presentation: systemNoticePresentation({ tone: seed?.tone ?? "danger", title }),
     metadata: {
       version: 1,
-      recoveryResponsibility: refusedComment || (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
+      recoveryResponsibility: refusedField || (isAssignmentRefusal(input.recoveryCause) && !input.recoveryOwner) ||
         input.recoveryCause === "configuration_incomplete" ||
         ["provider_quota", "claude_auth_required", "acpx_auth_required", "binding_not_allowed"].includes(input.sourceRun?.errorCode ?? "")
         ? "user" : "system",

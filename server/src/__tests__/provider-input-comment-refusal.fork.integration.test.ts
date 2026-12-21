@@ -250,7 +250,10 @@ describeEmbeddedPostgres("a comment wake with a secret value in a never-rewritte
     const page = await request(f.app).get(`/api/issues/${f.issueId}`).expect(200);
     expect.soft(page.body.interruption).toMatchObject({ canRetry: false, failure: { detail: expect.stringContaining(fieldPath) } });
     const notices = await ctx.db.select().from(issueComments).where(and(eq(issueComments.issueId, f.issueId), eq(issueComments.authorType, "system")));
-    expect.soft(notices.some(row => row.body.includes(fieldPath))).toBe(true);
+    const explanation = notices.find(row => row.body.includes(fieldPath));
+    expect(explanation?.body).toMatch(/change the source/i);
+    expect(explanation?.body).not.toMatch(/your message|send the message again|\bretry\b/i);
+    expect(notices.some(row => row.clientRequestId?.startsWith("unmaskable-comment:"))).toBe(false);
     for (const row of notices) expect(row.body.includes(f.issueId)).toBe(false);
   }, 60_000);
 
