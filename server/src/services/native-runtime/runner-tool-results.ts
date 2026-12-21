@@ -1,9 +1,16 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import { SemanticToolOutcomeUnknownError } from "../../vendor/paperclip-runner/index.js";
 import type { RunnerApiIo } from "./runner-api-client.js";
 import { RUNNER_API_RESPONSE_MAX_BYTES } from "./runner-api-response-limits.js";
+import { runnerApiSensitiveResponse } from "./runner-api-sensitive-response.js";
 
 export const READ_TOOL_RESULT = "read_tool_result";
+// The runner keeps a tool result body out of line at this many serialized
+// bytes (runner-core provider_bridge MIN_STORED_RESULT_BYTES). Every such
+// body must also be saved by the server before its acknowledgement allows
+// the runner to prune its own copy.
+export const RUNNER_STORED_RESULT_MIN_BYTES = 1024;
 // PRP permits ~510 KiB per command after encryption framing. Measure encoded
 // result bytes and leave the remaining ~22 KiB for the command and tool identity.
 export const RUNNER_TOOL_RESULT_MAX_BYTES = 500_000;
@@ -73,6 +80,87 @@ export async function captureRunnerToolResult(
     // become an ordinary tool error that invites the model to repeat a write.
     await settle?.(undefined, true).catch(() => undefined);
     throw new SemanticToolOutcomeUnknownError("The completed app-tool result could not be saved.", { cause: error });
+  }
+}
+
+export interface RunnerStoredResultAcknowledgement {
+  sha256: string;
+  bytes: number;
+  artifactId?: string;
+}
+
+/** Match runner-core's serde_json::Map (BTreeMap) key order: UTF-8 bytes. */
+function canonicalStoredResultJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalStoredResultJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const object = value as Record<string, unknown>;
+    const keys = Object.keys(object).sort((left, right) =>
+      Buffer.compare(Buffer.from(left, "utf8"), Buffer.from(right, "utf8")));
+    return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalStoredResultJson(object[key])}`).join(",")}}`;
+  }
+  return JSON.stringify(value) ?? "null";
+}
+
+/** The exact bytes runner-core writes for `serde_json::to_vec(&result)`. */
+export function runnerStoredResultBodyBytes(result: unknown): Buffer | undefined {
+  const wire = JSON.stringify(result);
+  if (wire === undefined) return undefined;
+  return Buffer.from(canonicalStoredResultJson(JSON.parse(wire)), "utf8");
+}
+
+function runnerResultOperationIsSensitive(operationId: string): boolean {
+  const match = /^([A-Z]+)\s+(\/\S*)$/.exec(operationId.trim());
+  return Boolean(match && runnerApiSensitiveResponse(match[1]!, match[2]!));
+}
+
+/** Sensitive API results stay in their protected custody (encrypted receipt
+ * or the runner's private result store); an ordinary retained asset would
+ * bypass the sensitive-response storage distinction. Scan nested result
+ * envelopes too, because the transport wraps call_api outcomes as
+ * `{ok, operationId: "call_api", result: <api result>}`. */
+function runnerResultBodyIsSensitive(result: unknown, depth = 0): boolean {
+  if (!result || typeof result !== "object" || depth > 8) return false;
+  if (Array.isArray(result)) return result.some(item => runnerResultBodyIsSensitive(item, depth + 1));
+  for (const [key, value] of Object.entries(result as Record<string, unknown>)) {
+    if ((key === "apiOperationId" || key === "operationId")
+      && typeof value === "string" && runnerResultOperationIsSensitive(value)) return true;
+    if (value && typeof value === "object" && runnerResultBodyIsSensitive(value, depth + 1)) return true;
+  }
+  return false;
+}
+
+/**
+ * Save every body the runner keeps out of line through the same governed
+ * response-capture path, regardless of the old presentation thresholds.
+ * Returns the acknowledgement carried on semantic_tool.result, or undefined
+ * when the body stays inline, is sensitive and must keep protected custody,
+ * or storage fails (the runner then keeps its copy).
+ */
+export async function persistRunnerResultBody(
+  result: unknown,
+  io: Pick<RunnerApiIo, "reserveResponseCapture"> & {
+    saveResponse(bytes: Buffer, contentType: string, options?: { retain?: boolean }): ReturnType<RunnerApiIo["saveResponse"]>;
+  },
+): Promise<RunnerStoredResultAcknowledgement | undefined> {
+  const bytes = runnerStoredResultBodyBytes(result);
+  if (!bytes || bytes.length < RUNNER_STORED_RESULT_MIN_BYTES) return undefined;
+  if (runnerResultBodyIsSensitive(result)) return undefined;
+  let settle: Awaited<ReturnType<NonNullable<RunnerApiIo["reserveResponseCapture"]>>> | undefined;
+  try {
+    settle = await io.reserveResponseCapture?.();
+    const saved = await io.saveResponse(bytes, "application/json", { retain: true });
+    await settle?.(bytes.length, true);
+    const artifactId = typeof saved.artifactId === "string" ? saved.artifactId : undefined;
+    return {
+      sha256: createHash("sha256").update(bytes).digest("hex"),
+      bytes: bytes.length,
+      ...(artifactId ? { artifactId } : {}),
+    };
+  } catch {
+    // Account for the bytes this optional copy may have touched even when the
+    // upload fails, instead of releasing the whole reservation with undefined.
+    await settle?.(bytes.length, true).catch(() => undefined);
+    return undefined;
   }
 }
 

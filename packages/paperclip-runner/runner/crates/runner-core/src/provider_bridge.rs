@@ -38,6 +38,10 @@ const MIN_STORED_RESULT_BYTES: usize = 1024;
 // below) of one full inline API page each fit. Past it, or when a file cannot
 // be written, a body stays in memory under the unchanged budgets above.
 const MAX_RESULT_STORE_BYTES: usize = 128 * 1024 * 1024;
+// Unacknowledged bodies are never pruned. Warn once when they pass this bound
+// so operators can see the retained storage; the bodies stay available.
+pub const RESULT_STORE_UNACKNOWLEDGED_WARNING_BYTES: usize = 512 * 1024 * 1024;
+pub const RESULT_STORE_UNACKNOWLEDGED_WARNING_CODE: &str = "tool_result_store_unacknowledged";
 pub const RESULT_STORE_DIRECTORY: &str = "tool-result-bodies";
 const RESULT_BODY_UNAVAILABLE_MESSAGE: &str =
     "durable provider tool result body is missing or does not match its receipt";
@@ -153,6 +157,18 @@ impl CheckedCatalog {
 struct StoredResultBody {
     sha256: String,
     bytes: usize,
+}
+
+/// The server's acknowledgement that a result body was saved durably. The
+/// runner prunes a body file only when this digest matches the file's bytes.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResultStoreAcknowledgement {
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
 }
 
 /// Where this bridge keeps result bodies. It is runtime wiring, not durable
@@ -292,6 +308,11 @@ pub struct ProviderToolBridge {
     settled_call_ids: SettledCallIds,
     #[serde(default)]
     settled_call_filter: DurableReplayFilter,
+    // Server acknowledgements for stored result bodies, keyed by call ID.
+    // Kept after receipts are released so an acknowledged orphan can be
+    // pruned on a later save, while an unacknowledged body is never deleted.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    result_store_acknowledgements: BTreeMap<String, ResultStoreAcknowledgement>,
     // Resource exhaustion stops the active turn. prepare_turn releases bulky
     // result payloads and recomputes this marker, but replay ambiguity remains
     // fail-closed until attach_run or a verified idle provider-process restart
@@ -530,6 +551,22 @@ impl ProviderToolBridge {
         }
         self.validate_retained_value_bytes()?;
         self.settled_call_filter.validate()?;
+        for (call_id, acknowledgement) in &self.result_store_acknowledgements {
+            validate_stable_id(call_id, "acknowledged result body call id")?;
+            if !is_sha256_digest(&acknowledgement.sha256) {
+                return Err(ProviderBridgeError::invalid(
+                    "acknowledged provider tool result body digest is invalid",
+                ));
+            }
+            if acknowledgement
+                .bytes
+                .is_some_and(|bytes| bytes > MAX_TOOL_VALUE_BYTES)
+            {
+                return Err(ProviderBridgeError::invalid(
+                    "acknowledged provider tool result body size is invalid",
+                ));
+            }
+        }
         if self.settled_call_ids.len() > MAX_SETTLED_CALL_IDS {
             return Err(ProviderBridgeError::invalid(
                 "recovered provider tool bridge exceeds its settled call identity limit",
@@ -773,15 +810,16 @@ impl ProviderToolBridge {
         self.result_store = ResultStore(Some(directory.into()));
     }
 
-    /// Remove every stored file this bridge no longer references. Call it only
-    /// after the state that dropped the references is durable: until then the
-    /// saved state may still need those bodies for replay.
-    pub fn prune_result_store(&self) {
+    /// Remove every unreferenced stored file whose body the server has
+    /// acknowledged with the same SHA-256 digest, and retire those
+    /// acknowledgements once their file is gone. Call it only after the state
+    /// that dropped the references is durable: until then the saved state may
+    /// still need those bodies for replay. Unacknowledged or changed bodies
+    /// deliberately stay on disk as the only full copy. Returns whether any
+    /// acknowledgement was retired, so callers can persist the compacted state.
+    pub fn prune_result_store(&mut self) -> bool {
         let Some(directory) = self.result_store.0.as_deref() else {
-            return;
-        };
-        let Ok(entries) = fs::read_dir(directory) else {
-            return;
+            return false;
         };
         let referenced = self
             .completed
@@ -790,14 +828,142 @@ impl ProviderToolBridge {
             .filter(|entry| entry.stored_result.is_some())
             .map(|entry| stored_result_file_name(&entry.call.call_id))
             .collect::<BTreeSet<_>>();
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_str().is_none_or(|name| !referenced.contains(name))
-                && entry.file_type().is_ok_and(|kind| !kind.is_dir())
-            {
-                let _ = fs::remove_file(entry.path());
+        let mut retired = Vec::new();
+        for (call_id, acknowledgement) in &self.result_store_acknowledgements {
+            let name = stored_result_file_name(call_id);
+            if referenced.contains(&name) {
+                continue;
+            }
+            let path = directory.join(&name);
+            match fs::read(&path) {
+                Ok(bytes) if sha256_digest(&bytes) == acknowledgement.sha256 => {
+                    match fs::remove_file(&path) {
+                        Ok(()) => retired.push(call_id.clone()),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            retired.push(call_id.clone());
+                        }
+                        Err(_) => {}
+                    }
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    retired.push(call_id.clone());
+                }
+                Err(_) => {}
             }
         }
+        let retired_any = !retired.is_empty();
+        for call_id in retired {
+            self.result_store_acknowledgements.remove(&call_id);
+        }
+        retired_any
+    }
+
+    /// Record the server's acknowledgement for a stored body only when its
+    /// digest matches the body this bridge stored (or the body file it still
+    /// has). Returns whether the durable state changed.
+    pub(crate) fn acknowledge_result_store_body(
+        &mut self,
+        call_id: &str,
+        mut acknowledgement: ResultStoreAcknowledgement,
+    ) -> bool {
+        if validate_stable_id(call_id, "acknowledged result body call id").is_err()
+            || !is_sha256_digest(&acknowledgement.sha256)
+        {
+            return false;
+        }
+        let stored = self
+            .completed
+            .get(call_id)
+            .or_else(|| self.settled_results.get(call_id))
+            .and_then(|entry| entry.stored_result.as_ref())
+            .map(|stored| (stored.sha256.clone(), stored.bytes));
+        if let Some((sha256, bytes)) = stored {
+            if sha256 != acknowledgement.sha256 {
+                return false;
+            }
+            acknowledgement.bytes = Some(bytes);
+        } else {
+            let Some(directory) = self.result_store.0.as_deref() else {
+                return false;
+            };
+            let Ok(bytes) = fs::read(directory.join(stored_result_file_name(call_id))) else {
+                return false;
+            };
+            if sha256_digest(&bytes) != acknowledgement.sha256 {
+                return false;
+            }
+            acknowledgement.bytes = Some(bytes.len());
+        }
+        if self.result_store_acknowledgements.get(call_id) == Some(&acknowledgement) {
+            return false;
+        }
+        self.result_store_acknowledgements
+            .insert(call_id.to_owned(), acknowledgement);
+        true
+    }
+
+    /// Count and byte total of result-store files whose bytes are not
+    /// acknowledged by the server. Active bodies the server has acknowledged
+    /// are excluded even while they remain referenced for replay.
+    pub(crate) fn unacknowledged_result_store(&self) -> (usize, usize) {
+        let Some(directory) = self.result_store.0.as_deref() else {
+            return (0, 0);
+        };
+        let Ok(entries) = fs::read_dir(directory) else {
+            return (0, 0);
+        };
+        let acknowledged_referenced = self
+            .completed
+            .values()
+            .chain(self.settled_results.values())
+            .filter_map(|entry| {
+                let stored = entry.stored_result.as_ref()?;
+                let acknowledgement = self
+                    .result_store_acknowledgements
+                    .get(&entry.call.call_id)?;
+                (acknowledgement.sha256 == stored.sha256)
+                    .then(|| stored_result_file_name(&entry.call.call_id))
+            })
+            .collect::<BTreeSet<_>>();
+        let acknowledged_by_name = self
+            .result_store_acknowledgements
+            .iter()
+            .map(|(call_id, acknowledgement)| {
+                (
+                    stored_result_file_name(call_id),
+                    acknowledgement.sha256.as_str(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut count = 0usize;
+        let mut bytes = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() || acknowledged_referenced.contains(name) {
+                continue;
+            }
+            if let Some(expected) = acknowledged_by_name.get(name) {
+                if fs::read(entry.path())
+                    .ok()
+                    .is_some_and(|body| sha256_digest(&body) == *expected)
+                {
+                    continue;
+                }
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            count = count.saturating_add(1);
+            bytes = bytes.saturating_add(usize::try_from(metadata.len()).unwrap_or(usize::MAX));
+        }
+        (count, bytes)
     }
 
     /// The exact retained result: the inline value, or the stored body after
@@ -1369,7 +1535,7 @@ fn validate_retained_result(entry: &CompletedToolCall) -> Result<(), ProviderBri
     )
 }
 
-fn sha256_digest(bytes: &[u8]) -> String {
+pub(crate) fn sha256_digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
 
@@ -1917,6 +2083,124 @@ fn is_sha256_digest(value: &str) -> bool {
         && hex
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn normalize_sha256_digest(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let hex = trimmed.strip_prefix("sha256:").unwrap_or(trimmed);
+    if hex.len() != 64 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(format!("sha256:{}", hex.to_ascii_lowercase()))
+}
+
+/// Read the server's custody acknowledgement from a semantic_tool.result
+/// command payload. Unknown or malformed fields mean no acknowledgement, so
+/// the runner keeps the body instead of pruning it.
+pub(crate) fn result_store_acknowledgement_from_payload(
+    payload: &Value,
+) -> Option<ResultStoreAcknowledgement> {
+    let object = payload.as_object()?;
+    let from_value = |value: &Value| -> Option<ResultStoreAcknowledgement> {
+        match value {
+            Value::String(sha256) => Some(ResultStoreAcknowledgement {
+                sha256: normalize_sha256_digest(sha256)?,
+                bytes: None,
+                artifact_id: None,
+            }),
+            Value::Object(fields) => {
+                let sha256 = fields
+                    .get("sha256")
+                    .or_else(|| fields.get("digest"))
+                    .and_then(Value::as_str)?;
+                let bytes = fields
+                    .get("bytes")
+                    .or_else(|| fields.get("byteSize"))
+                    .and_then(Value::as_u64)
+                    .and_then(|value| usize::try_from(value).ok());
+                let artifact_id = fields
+                    .get("artifactId")
+                    .or_else(|| fields.get("id"))
+                    .and_then(Value::as_str)
+                    .map(|value| value.to_owned());
+                Some(ResultStoreAcknowledgement {
+                    sha256: normalize_sha256_digest(sha256)?,
+                    bytes,
+                    artifact_id,
+                })
+            }
+            _ => None,
+        }
+    };
+    for field in [
+        "resultStoreAcknowledgement",
+        "storedResultAcknowledgement",
+        "savedResultAcknowledgement",
+        "resultBodyAcknowledgement",
+        "bodyAcknowledgement",
+        "resultStoreAck",
+        "storedResult",
+        "savedResult",
+        "acknowledgement",
+    ] {
+        if let Some(value) = object.get(field) {
+            if let Some(acknowledgement) = from_value(value) {
+                return Some(acknowledgement);
+            }
+        }
+    }
+    // Also accept an object under any non-result top-level key that carries a
+    // result-store digest, so the ack field name is not a brittle coupling.
+    for (field, value) in object {
+        if matches!(field.as_str(), "result" | "input" | "correlation") {
+            continue;
+        }
+        if value.is_object() {
+            if let Some(acknowledgement) = from_value(value) {
+                return Some(acknowledgement);
+            }
+        }
+    }
+    for (sha_field, bytes_field, artifact_field) in [
+        (
+            "resultStoreSha256",
+            "resultStoreBytes",
+            "resultStoreArtifactId",
+        ),
+        (
+            "storedResultSha256",
+            "storedResultBytes",
+            "storedResultArtifactId",
+        ),
+        (
+            "resultBodySha256",
+            "resultBodyBytes",
+            "resultBodyArtifactId",
+        ),
+        ("bodySha256", "bodyBytes", "bodyArtifactId"),
+        ("resultSha256", "resultBytes", "resultArtifactId"),
+    ] {
+        let Some(sha256) = object.get(sha_field).and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(sha256) = normalize_sha256_digest(sha256) else {
+            continue;
+        };
+        let bytes = object
+            .get(bytes_field)
+            .and_then(Value::as_u64)
+            .and_then(|value| usize::try_from(value).ok());
+        let artifact_id = object
+            .get(artifact_field)
+            .and_then(Value::as_str)
+            .map(|value| value.to_owned());
+        return Some(ResultStoreAcknowledgement {
+            sha256,
+            bytes,
+            artifact_id,
+        });
+    }
+    None
 }
 
 fn bounded_json(
@@ -3305,8 +3589,25 @@ mod tests {
         bridge
     }
 
+    fn acknowledgement(bridge: &ProviderToolBridge, call_id: &str) -> ResultStoreAcknowledgement {
+        ResultStoreAcknowledgement {
+            sha256: bridge
+                .completed
+                .get(call_id)
+                .or_else(|| bridge.settled_results.get(call_id))
+                .unwrap()
+                .stored_result
+                .as_ref()
+                .unwrap()
+                .sha256
+                .clone(),
+            bytes: None,
+            artifact_id: Some("asset-1".to_owned()),
+        }
+    }
+
     #[test]
-    fn pruning_removes_only_unreferenced_stored_results() {
+    fn pruning_removes_only_acknowledged_stored_results_with_matching_bodies() {
         let directory = result_store_directory("prune");
         let mut bridge = get_task_bridge_with_store(&directory);
         for call_id in ["call-1", "call-2"] {
@@ -3319,21 +3620,29 @@ mod tests {
         }
         fs::write(directory.join("orphan.json"), b"{}").unwrap();
         bridge.prune_result_store();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        // No body is acknowledged yet, so all of them stay on disk.
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
 
-        // Bodies outlive the turn until the next turn is prepared and saved.
+        // Bodies outlive the turn and stay until the server acknowledges them.
         bridge.settle_turn("provider_turn_terminated").unwrap();
         bridge.prune_result_store();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
         assert!(bridge
             .replay_result("call-2", "get_task", &json!({}))
             .unwrap()
             .is_some());
+        let first = acknowledgement(&bridge, "call-1");
+        assert!(bridge.acknowledge_result_store_body("call-1", first));
+        let second = acknowledgement(&bridge, "call-2");
+        assert!(bridge.acknowledge_result_store_body("call-2", second));
         bridge.prepare_turn().unwrap();
         assert_eq!(bridge.stored_result_bytes(), 0);
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 3);
         bridge.prune_result_store();
-        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+        // Only the two acknowledged receipts' matching files are removed; the
+        // unacknowledged orphan remains as the runner's only copy.
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert!(directory.join("orphan.json").exists());
         fs::remove_dir_all(directory.parent().unwrap()).unwrap();
     }
 
