@@ -485,38 +485,18 @@ export async function pendingFailedWriterCapture(db: Pick<Db, "select">, run: Pi
 }
 
 /**
- * One attempt at the save a failed native writer still owes for the files of its task's dirty epoch: the same
- * system-owned save the failure path records. The durable preservation work and the fresh continuation both make it.
- * A live owner fence (controller or coordinator lease) is waited out; a result's files stay with their finalizer
- * (`not_ours`). A coordinator still `observed` ends here only for a run whose record proves it did no provider work.
- * Nothing is released and no file is dropped.
+ * Whether the save a failed native writer owes is the system's to record (read only, the durable preservation
+ * work's own rule): the coordinator holds no result whose finalizer keeps the files, and it has ended, or the run's
+ * record proves it did no provider work. Otherwise the files stay with their own owner.
  */
-export async function attemptFailedWriterSave(db: Db, run: typeof heartbeatRuns.$inferSelect):
-  Promise<{ outcome: "attempted"; contended: boolean } | { outcome: "wait"; dueAt: number } | { outcome: "not_ours" }> {
-  const now = Date.now();
-  const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
-  if (controllerDeadline && controllerDeadline > now) return { outcome: "wait", dueAt: controllerDeadline };
-  if (adapterExecutionControls.has(run.id)) return { outcome: "wait", dueAt: now + 30_000 };
+export async function failedWriterSaveIsSystems(db: Db, run: typeof heartbeatRuns.$inferSelect): Promise<boolean> {
+  const issueId = run.nativeIssueId;
+  if (!issueId) return false;
   const [finalization] = await db.select().from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
-    eq(nativeRunFinalizations.issueId, run.nativeIssueId!),
-  ));
-  if (!finalization || finalization.resultId) return { outcome: "not_ours" };
-  const ownerDeadline = finalization.leaseOwner ? finalization.leaseExpiresAt?.getTime() ?? null : null;
-  if (finalization.leaseOwner && (ownerDeadline === null || ownerDeadline > now)) return { outcome: "wait", dueAt: ownerDeadline ?? now + 30_000 };
-  if (finalization.phase !== "terminal_failure") {
-    if (!await failedBeforeProviderWork(db, run)) return { outcome: "not_ours" };
-    if (!await endUnstartedNativeCoordinator(db, run, { expected: { issueId: run.nativeIssueId!,
-      leaseOwner: finalization.leaseOwner, attempt: finalization.attempt } })) return { outcome: "wait", dueAt: now + 30_000 };
-  }
-  try {
-    await preserveNativeFailedWorkspace(db, run);
-    return { outcome: "attempted", contended: false };
-  } catch (error) {
-    if (!(error instanceof NativeWorkspaceFinalizationBusyError) && !retentionContentionCode(error)) throw error;
-    logger.warn({ runId: run.id }, "Failed writer workspace save is waiting for its current owner");
-    return { outcome: "attempted", contended: true };
-  }
+    eq(nativeRunFinalizations.issueId, issueId)));
+  if (!finalization || finalization.resultId) return false;
+  return finalization.phase === "terminal_failure" || await failedBeforeProviderWork(db, run);
 }
 
 function pendingCancelledWorkspace() {
@@ -567,10 +547,30 @@ export function registerCancelledWorkspacePreservationWork(db: Db,
    * here only for a run whose record proves it did no provider work.
    */
   async function checkFailedWriter(entry: Entry, run: typeof heartbeatRuns.$inferSelect): Promise<Entry | null> {
-    const attempt = await attemptFailedWriterSave(db, run);
-    if (attempt.outcome === "not_ours") return null;
-    if (attempt.outcome === "wait") return { ...entry, dueAt: attempt.dueAt };
-    const contended = attempt.contended;
+    const now = Date.now();
+    const controllerDeadline = run.controllerLeaseExpiresAt?.getTime();
+    if (controllerDeadline && controllerDeadline > now) return { ...entry, dueAt: controllerDeadline };
+    if (adapterExecutionControls.has(run.id)) return { ...entry, dueAt: now + 30_000 };
+    const [finalization] = await db.select().from(nativeRunFinalizations).where(and(
+      eq(nativeRunFinalizations.runId, run.id), eq(nativeRunFinalizations.companyId, run.companyId),
+      eq(nativeRunFinalizations.issueId, run.nativeIssueId!),
+    ));
+    if (!finalization || finalization.resultId) return null;
+    const ownerDeadline = finalization.leaseOwner ? finalization.leaseExpiresAt?.getTime() ?? null : null;
+    if (finalization.leaseOwner && (ownerDeadline === null || ownerDeadline > now)) return { ...entry, dueAt: ownerDeadline ?? now + 30_000 };
+    if (finalization.phase !== "terminal_failure") {
+      if (!await failedBeforeProviderWork(db, run)) return null;
+      if (!await endUnstartedNativeCoordinator(db, run, { expected: { issueId: run.nativeIssueId!,
+        leaseOwner: finalization.leaseOwner, attempt: finalization.attempt } })) return { ...entry, dueAt: now + 30_000 };
+    }
+    let contended = false;
+    try {
+      await preserveNativeFailedWorkspace(db, run);
+    } catch (error) {
+      if (!(error instanceof NativeWorkspaceFinalizationBusyError) && !retentionContentionCode(error)) throw error;
+      contended = true;
+      logger.warn({ runId: run.id }, "Failed writer workspace save is waiting for its current owner");
+    }
     const [current] = await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
       .where(and(pendingFailedWriterWorkspace(), scopeCondition({ companyId: entry.companyId, runId: entry.id })));
     // A source the save cannot read yet (a sandbox still stopping) is read again later.

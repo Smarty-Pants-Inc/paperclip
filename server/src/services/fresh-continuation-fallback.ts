@@ -40,7 +40,7 @@ import { readWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { readProviderAttemptOutcome } from "./native-runtime/provider-attempt-outcome.js";
 import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import { refuseCapRetry } from "./native-runtime/cap-start.fork.js";
-import { attemptFailedWriterSave, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
+import { failedWriterSaveIsSystems, failedWriterWorkspaceSave, pendingFailedWriterCapture } from "./native-runtime/native-failed-workspace-recovery.js";
 import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-preservation-notifications.js";
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
@@ -439,40 +439,23 @@ export const FAILED_WRITER_SAVE_PENDING = "failed_writer_save_pending" as const;
 /**
  * Ours (fork). A failed native writer that still holds its task's dirty epoch has files on that workspace only.
  * Abandoning the epoch would hand the workspace on at its last save without them, so the continuation never does
- * that before their save. With no save recorded it records it now (the same attempt as the durable preservation
- * work), or waits for it; past this fallback's bound a save that still cannot be recorded goes to a person, with
- * the files held. A recorded save is waited for until its capture settles (complete, or exhausted by its own
- * window), whatever this fallback's bound. `null`: nothing of the run's files is pending here.
+ * that before their save. It writes nothing itself: with no save recorded it tells the durable preservation work
+ * and waits, and past this fallback's bound a save still not recorded goes to a person, with the files held. A
+ * recorded save is waited for until its capture settles (complete, or exhausted by its own window), whatever this
+ * fallback's bound. `null`: nothing of the run's files is pending here, or they are another owner's.
  */
 async function failedWriterFilesWait(tx: Db, input: { run: typeof heartbeatRuns.$inferSelect; now: Date; recheck: Date; step: number; waitBounded: boolean;
   progressAt: number; savedWorkSignature: string }): Promise<FreshContinuationResult | null> {
   const { run, now, recheck, progressAt, savedWorkSignature } = input;
   const waiting = (reason: string, retryAt: Date): FreshContinuationResult => ({ kind: "exact_recovery_pending", reason,
     progressAt, savedWorkSignature, retryAt: new Date(Math.max(now.getTime() + 1_000, Math.min(retryAt.getTime(), now.getTime() + input.step))) });
-  let save = await failedWriterWorkspaceSave(tx, run);
+  const save = await failedWriterWorkspaceSave(tx, run);
   if (save === "none") return null;
   if (save === "owed") {
-    // The save runs in this transaction (a savepoint) under the locks taken above. Its own lock and statement
-    // timeouts are transaction-local, so the caller's are put back after it.
-    const [settings] = await tx.execute<{ statementTimeout: string; lockTimeout: string }>(sql`select
-      current_setting('statement_timeout') as "statementTimeout", current_setting('lock_timeout') as "lockTimeout"`);
-    let attempt: Awaited<ReturnType<typeof attemptFailedWriterSave>>;
-    try { attempt = await attemptFailedWriterSave(tx, run); }
-    finally {
-      await tx.execute(sql`select set_config('statement_timeout', ${settings!.statementTimeout}, true),
-        set_config('lock_timeout', ${settings!.lockTimeout}, true)`);
-    }
     // A result's files stay with their finalizer, and a run that may have done provider work with its own recovery.
-    if (attempt.outcome === "not_ours") return null;
-    save = await failedWriterWorkspaceSave(tx, run);
-    if (save === "none") return null;
-    if (save === "owed") {
-      // The durable preservation work tries again; so does the next check.
-      await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
-      return input.waitBounded ? { kind: "person_owned", reason: FAILED_WRITER_SAVE_PENDING }
-        : waiting(FAILED_WRITER_SAVE_PENDING, attempt.outcome === "wait" ? new Date(attempt.dueAt) : recheck);
-    }
-    return waiting("saved_work_recovery_running", recheck);
+    if (!await failedWriterSaveIsSystems(tx, run)) return null;
+    await notifyCancelledWorkspacePreservation(tx, { companyId: run.companyId, runId: run.id });
+    return input.waitBounded ? { kind: "person_owned", reason: FAILED_WRITER_SAVE_PENDING } : waiting(FAILED_WRITER_SAVE_PENDING, recheck);
   }
   const capture = await pendingFailedWriterCapture(tx, run);
   return capture ? waiting("saved_work_recovery_running", new Date(Math.max(recheck.getTime(), capture.nextAttemptAt ?? 0))) : null;

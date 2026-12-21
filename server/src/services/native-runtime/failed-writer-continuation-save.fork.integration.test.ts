@@ -2,7 +2,7 @@
 // there could not be retired, and its files must be saved by the system. When the failure path's own save is not
 // recorded (its lock is taken), the run's fresh continuation can come before the durable preservation work. That
 // continuation must never hand the task's workspace on at its last save while the failed writer still holds files
-// that no save recorded: it records the save itself, or waits for it. Nothing is dropped.
+// that no save recorded: it waits for the save, and for its capture, and writes nothing itself. Nothing is dropped.
 // Real PostgreSQL. The entries are the ones the failure path, the run's release, the fresh continuation (every
 // carrier decides through it) and the durable preservation work call, in the order a test server showed.
 import { randomUUID } from "node:crypto";
@@ -21,7 +21,6 @@ import { remoteTerminationReceipt } from "../remote-execution-termination.js";
 import { proveRemoteWorkspaceUnchanged, UNCHANGED_BASELINE_KEY, UNCHANGED_BASELINE_SCHEMA } from "../remote-workspace-unchanged-proof.js";
 import { failSystemRecovery, readSystemRecovery, SystemRecoveryFailure } from "../system-recovery-state.js";
 import { requestTaskRetry } from "../task-retry.js";
-import { LEGACY_WORKSPACE_RECOVERY_SCHEMA } from "../workspace-restore-recovery-state.js";
 import * as failedWorkspaceRecovery from "./native-failed-workspace-recovery.js";
 import { NativePredecessorRetirementUnprovenError } from "./predecessor-retirement.js";
 
@@ -173,33 +172,31 @@ describe("a fresh continuation never hands on a failed native writer's workspace
     return { kept: false as const, recovery };
   }
 
-  it("a continuation that comes before the save records it, and hands nothing on", async () => {
+  it("a continuation that comes before the save waits for it, writes nothing to the run, and hands nothing on", async () => {
     const f = await resumedWriter(20_000);
     await failWithoutInlineSave(f);
     await release(f);
+    const before = await readRun(f);
 
     // 8 to 30 s after the failure, before the durable work's next attempt: the continuation decides.
     const decided = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "recovery_refused" });
 
-    expect(decided.kind).not.toBe("continued");
-    const kept = await expectFilesKeptOrSaved(f);
-    expect(kept.kept).toBe(true);
-    // The save is recorded, as the failure path would have: a system-owned hold with its recovery scheduled.
-    expect((await readRun(f)).resultJson).toMatchObject({ workspaceRestoreFailure: "restore_failed",
-      workspaceRestoreRecovery: { schema: LEGACY_WORKSPACE_RECOVERY_SCHEMA, leaseIds: [f.leaseId] } });
-    expect(await holdsOf(f, "native-workspace")).toEqual([expect.objectContaining({ ownerType: "system" })]);
-    expect(kept.recovery).toMatchObject({ sourceRunId: f.runId, state: "scheduled" });
+    expect(decided).toMatchObject({ kind: "exact_recovery_pending", reason: "failed_writer_save_pending" });
+    expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
+    // The continuation records nothing itself: the run's stored result is as the failure path wrote it, and no save hold exists.
+    expect(JSON.stringify((await readRun(f)).resultJson)).toBe(JSON.stringify(before.resultJson));
+    expect(await holdsOf(f, "native-workspace")).toEqual([]);
 
-    // Later checks wait for the capture the save scheduled (its own bound is saved-work recovery's, not this change's).
+    // The durable preservation work records the save; the continuation then waits for its capture.
+    await preservationPass();
+    expect(await holdsOf(f, "native-workspace")).toEqual([expect.objectContaining({ ownerType: "system" })]);
     for (const minutes of [1, 5]) {
       const later = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "recovery_refused",
         now: new Date(f.finishedAt.getTime() + minutes * 60_000) });
-      expect(later.kind).not.toBe("continued");
-      expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
+      expect(later).toMatchObject({ kind: "exact_recovery_pending", reason: "saved_work_recovery_running" });
+      const kept = await expectFilesKeptOrSaved(f);
+      expect(kept).toMatchObject({ kept: true, recovery: { sourceRunId: f.runId, state: "scheduled" } });
     }
-    // The durable work then finds nothing more to record.
-    await preservationPass();
-    expect(await holdsOf(f, "native-workspace")).toHaveLength(1);
   });
 
   it("a person's Retry that records the save waits for its capture instead of continuing in a fresh, empty workspace", async () => {
@@ -242,15 +239,21 @@ describe("a fresh continuation never hands on a failed native writer's workspace
     const f = await resumedWriter(2 * 60_000);
     await failWithoutInlineSave(f, { coordinatorEnd: "missed" });
     await release(f);
+    const before = await readRun(f);
+    const decide = (minutes: number) => ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId,
+      trigger: "recovery_refused", now: new Date(f.finishedAt.getTime() + minutes * 60_000) });
 
-    for (const minutes of [2, 11, 31]) {
-      const decided = await ensureFreshContinuation(db, { companyId: f.companyId, runId: f.runId, trigger: "recovery_refused",
-        now: new Date(f.finishedAt.getTime() + minutes * 60_000) });
-      expect(decided.kind).not.toBe("continued");
-      expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
-    }
+    expect(await decide(2)).toMatchObject({ kind: "exact_recovery_pending", reason: "failed_writer_save_pending" });
+    expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
+    // Past the fallback's bound, a save still not recorded goes to a person, with the files held.
+    expect(await decide(11)).toEqual({ kind: "person_owned", reason: "failed_writer_save_pending" });
+    expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
+    expect(JSON.stringify((await readRun(f)).resultJson)).toBe(JSON.stringify(before.resultJson));
+
+    // The durable preservation work ends the spent claim and records the save; the capture is then waited for.
     await preservationPass();
     expect(await holdsOf(f, "native-workspace")).toEqual([expect.objectContaining({ ownerType: "system" })]);
+    expect(await decide(31)).toMatchObject({ kind: "exact_recovery_pending", reason: "saved_work_recovery_running" });
     expect((await expectFilesKeptOrSaved(f)).kept).toBe(true);
   });
 });
