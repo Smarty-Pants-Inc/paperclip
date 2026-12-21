@@ -176,10 +176,9 @@ export function providerExcerpt(input: ProviderExcerptInput, source: string, lim
 /** Thrown when an identifier, which is never rewritten, holds a registered value: the input is not sent. */
 export const PROVIDER_INPUT_ID_HOLDS_VALUE = "provider_input_id_holds_registered_value";
 
-/** Whether a protocol value or receipt that is never rewritten (a kind, a status, a revision) holds a registered value of
- * eight or more characters. A shorter value is not looked for here: a receipt (a digest) can hold one by chance. */
-function holdsRegisteredValue(text: string, values: string[]) {
-  return text.length >= 8 && redactionForms(values).some(form => form.length >= 8 && text.includes(form));
+/** Match a complete registered form inside the field. A receipt or minted UUID can contain a short value by chance. */
+function holdsRegisteredValue(text: string, values: string[], minimumLength = 8) {
+  return text.length >= minimumLength && redactionForms(values).some(form => form.length >= minimumLength && text.includes(form));
 }
 
 /** Keys whose string values are ids. An id can carry data (a question or option id is free text), so it is checked for
@@ -194,8 +193,7 @@ const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * may include nested provider-specific maps. An array of option records, by contrast, has fixed record fields. */
 const DATA_KEYED = new Set(["answers", "options", "optionsById", "optionMap", "kvLabels", "previousGenerations"]);
 
-/** Whether an id or a data key that is never rewritten holds a registered value the ordinary masker would mask in text,
- * whatever its length. */
+/** Data keys retain the ordinary text masker's protection for fragments. */
 function dataHoldsRegisteredValue(text: string, values: string[]) {
   if (MINTED_ID.test(text)) return holdsRegisteredValue(text, values);
   return redactRegisteredSecretValues(text, values) !== text;
@@ -216,8 +214,10 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
 function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
-    // An id is kept as it is, so one that holds a registered value (a free-text question id, say) is refused instead.
-    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    // An ID is not a clipped excerpt: a protected note can mention a task's identifier.
+    // Still refuse a data-bearing ID that contains even a short registered value.
+    const minimumLength = ID_KEY.test(key) && !MINTED_ID.test(value) ? 1 : 8;
+    if (holdsRegisteredValue(value, values, minimumLength)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
   // Only schema fields can open a data map. Its keys (including a question named "metadata"
