@@ -143,6 +143,7 @@ import {
 } from "../lib/issue-chat-bootstrap";
 import { hasFreshIssueChatFirstFrame, ISSUE_CHAT_BOOTSTRAP_FRESH_MS } from "../lib/issueChatBootstrapCache";
 import { recordTaskOpen } from "../lib/persisted-query-cache";
+import { hasUnverifiedSession } from "../lib/cached-session";
 import {
   heartbeatsApi,
   type ActiveRunForIssue,
@@ -4085,18 +4086,21 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       "inbox",
     [location.state],
   );
+  // A restored session isn't proof of who's at the browser. Keep the task reads
+  // parallel, but don't feed saved data to breadcrumbs, editors or the thread
+  // until the session query below confirms the owner or clears the old account.
+  const waitingForTaskOwner = !isAgentChatRoute && hasUnverifiedSession(queryClient);
   const issueHeaderSeed = useMemo(
-    () =>
+    () => waitingForTaskOwner ? null :
       readIssueDetailHeaderSeed(location.state) ??
       readIssueDetailHeaderSeed(resolvedIssueDetailState),
-    [location.state, resolvedIssueDetailState],
+    [waitingForTaskOwner, location.state, resolvedIssueDetailState],
   );
 
   // A cold open sends one bootstrap request for everything the chat's first
   // frame needs; the reads below wait for its answer instead of fanning out.
   // A task preloaded by the list is already cached, so this is a no-op. A task
-  // restored from the saved read cache shows its header at once but has no
-  // chat history saved, so it opens like a cold one.
+  // restored from disk can start refreshing before its owner is confirmed.
   const bootstrapCompanyId = companies.find((company) => company.issuePrefix === companyPrefix?.toUpperCase())?.id ?? selectedCompanyId;
   const coreIssueKey = issueId ? [...queryKeys.issues.detail(issueId), "core"] : null;
   const earlyConversationBootstrapInFlight = Boolean(
@@ -4259,7 +4263,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const accessError = [error, coreIssueQuery.error].find((value) =>
     value instanceof ApiError && [401, 403, 404].includes(value.status),
   );
-  const issue = accessError ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
+  const issue = accessError || waitingForTaskOwner ? undefined : queriedIssue ?? coreIssueQuery.data ?? conversation?.issue ?? draftIssue;
   const chatViewer = useAgentChatViewer(agentChatOwnerId(issue));
   const isConversationMode = Boolean(conversation || issue?.conversationAgentId);
   const loadingTitleOwner = issue?.id;
@@ -8895,6 +8899,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   // banner explains the outage); the skeleton covers an outage before the
   // first load; only a real failure replaces the pane.
   if (
+    waitingForTaskOwner ||
     (!issue && !accessError && (isLoading || coreIssueQuery.isPending || coreIssueView.kind === "reconnecting")) ||
     (issueView.kind === "reconnecting" && (!issue || (isPlaceholderData && !coreIssueQuery.data)))
   )
