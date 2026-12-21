@@ -1,0 +1,2 @@
+-- paperclip:migration-compat online_compatible: one concurrent partial index build on agent_wakeup_requests keyed by company and task for deferred passive input; no table or column change, so the previous release reads and writes as before and no long lock is held.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "agent_wakeup_requests_company_passive_task_input_idx" ON agent_wakeup_requests (company_id, (payload ->> 'issueId')) WHERE status = 'deferred_issue_execution' AND run_id IS NULL AND payload -> 'preDispatchInputOnly' = 'true'::jsonb;

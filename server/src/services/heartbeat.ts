@@ -2548,7 +2548,9 @@ export function heartbeatService(
         await finalizeAgentStatus(agent.id, "succeeded");
         return;
       }
-      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity);
+      const skipNonConversationPrepare = conversationIdentity !== null && !isConversation(conversationIdentity)
+        && !(conversationIdentity.hasParkedPassiveInput
+          && agent.adapterType === "paperclip_runner" && agent.adapterConfig?.provider === "pi_rpc");
       const preparedConversation = skipNonConversationPrepare
         ? { context: { ...(run.contextSnapshot ?? {}) }, reset: false, conversation: false }
         : await timePreparation("conversation", () => prepareConversationTurn(db, run));

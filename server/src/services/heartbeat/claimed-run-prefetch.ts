@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, chatActions, heartbeatRuns, issues } from "@paperclipai/db";
 import { CHAT_COMPLETION_WAKE_REASON } from "../chat-completion-delivery.js";
@@ -13,6 +13,7 @@ export type ClaimedAgentRow = typeof agents.$inferSelect;
 export type ConversationIdentityRow = {
   conversationAgentId: string | null;
   conversationUserId: string | null;
+  hasParkedPassiveInput: boolean;
 };
 
 export interface ClaimedRunPrefetchEntry {
@@ -89,6 +90,14 @@ export async function readIssueConversationIdentity(
     .select({
       conversationAgentId: issues.conversationAgentId,
       conversationUserId: issues.conversationUserId,
+      hasParkedPassiveInput: sql<boolean>`exists (
+        select 1 from "agent_wakeup_requests" parked_input
+        where parked_input.company_id = "issues"."company_id"
+          and parked_input.status = 'deferred_issue_execution'
+          and parked_input.run_id is null
+          and parked_input.payload->>'issueId' = "issues"."id"::text
+          and parked_input.payload->'preDispatchInputOnly' = 'true'::jsonb
+      )`,
     })
     .from(issues)
     .where(and(eq(issues.companyId, companyId), eq(issues.id, issueId)))

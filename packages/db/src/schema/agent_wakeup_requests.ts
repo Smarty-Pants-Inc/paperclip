@@ -124,6 +124,10 @@ export const agentWakeupRequests = pgTable(
       .on(table.companyId, sql`(${table.payload} ->> 'issueId')`)
       .where(sql`${table.status} IN ('queued', 'deferred_issue_execution', 'claimed')`)
       .concurrently(),
+    companyPassiveTaskInputIdx: index("agent_wakeup_requests_company_passive_task_input_idx")
+      .on(table.companyId, sql`(${table.payload} ->> 'issueId')`)
+      .where(sql`${table.status} = 'deferred_issue_execution' AND ${table.runId} IS NULL AND ${table.payload} -> 'preDispatchInputOnly' = 'true'::jsonb`)
+      .concurrently(),
     companyActiveNullIssueIdx: index("agent_wakeup_requests_company_active_null_issue_idx")
       .on(table.companyId, table.status)
       .where(
