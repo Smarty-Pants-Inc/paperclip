@@ -54,11 +54,13 @@ import type {
   AgentEnvConfig,
   PermissionKey,
   RoutineVariable,
+  SourceTrustMetadata,
 } from "@paperclipai/shared";
 import {
   AGENT_DEFAULT_MAX_CONCURRENT_RUNS,
   ISSUE_PRIORITIES,
   ISSUE_STATUSES,
+  LOW_TRUST_REVIEW_PRESET,
   PROJECT_ICON_NAMES,
   PROJECT_STATUSES,
   ROUTINE_CATCH_UP_POLICIES,
@@ -75,6 +77,7 @@ import {
   normalizeAgentUrlKey,
   normalizeLabelNameToKvKey,
   PERMISSION_KEYS,
+  sourceTrustMetadataSchema,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
 import {
@@ -902,6 +905,23 @@ function derivePortableCommentAuthorType(value: Record<string, unknown>) {
   return asString(value.authorAgentSlug) ? "agent" : asString(value.authorUserId) ? "user" : "system";
 }
 
+/**
+ * Fork: a row's low-trust mark travels with it, so an import never raises trust. The mark's ids (task, run, agent, promoting user) belong to
+ * the source server and stay there.
+ */
+function toPortableSourceTrust(value: SourceTrustMetadata | null | undefined): SourceTrustMetadata | undefined {
+  return value ? { preset: value.preset, disposition: value.disposition } : undefined;
+}
+
+/** Fork: undefined without a mark (the manifest entry then reads as before); a mark that is there but cannot be read counts as quarantined. */
+function readPortableSourceTrust(value: unknown): SourceTrustMetadata | undefined {
+  if (value === undefined || value === null) return undefined;
+  const parsed = sourceTrustMetadataSchema.safeParse(value);
+  return parsed.success
+    ? { preset: parsed.data.preset, disposition: parsed.data.disposition }
+    : { preset: LOW_TRUST_REVIEW_PRESET, disposition: "quarantined" };
+}
+
 function readPortableIssueComments(
   value: unknown,
   warnings: string[],
@@ -943,6 +963,7 @@ function readPortableIssueComments(
       presentation: presentation ? presentation.data : null,
       metadata: metadata ? metadata.data : null,
       createdAt: createdAt && Number.isNaN(Date.parse(createdAt)) ? null : createdAt,
+      sourceTrust: readPortableSourceTrust(entry.sourceTrust),
     });
   }
   return comments;
@@ -1059,6 +1080,7 @@ function normalizePortableIssueDocuments(
       title: asString(entry.title),
       format: asString(entry.format) ?? "markdown",
       path: normalizePortablePath(documentPath),
+      sourceTrust: readPortableSourceTrust(entry.sourceTrust),
     });
   }
   return documents;
@@ -1085,6 +1107,7 @@ function normalizePortableIssueWorkProducts(value: unknown): CompanyPortabilityI
       healthStatus: asString(entry.healthStatus) ?? "unknown",
       summary: asString(entry.summary),
       metadata: isPlainRecord(entry.metadata) ? entry.metadata : null,
+      sourceTrust: readPortableSourceTrust(entry.sourceTrust),
     });
   }
   return workProducts;
@@ -1200,6 +1223,7 @@ function normalizePortableIssueAttachments(
       originalFilename: asString(entry.originalFilename),
       byteSize: byteSize !== null && byteSize >= 0 ? byteSize : 0,
       commentIndex: commentIndex !== null && commentIndex >= 0 ? commentIndex : null,
+      sourceTrust: readPortableSourceTrust(entry.sourceTrust),
     });
   }
   return attachments;
@@ -3479,6 +3503,7 @@ function buildManifestFromPackageFiles(
       projectWorkspaceKey: asString(extension.projectWorkspaceKey),
       assigneeAgentSlug: asString(frontmatter.assignee),
       description: taskDoc.body || asString(frontmatter.description),
+      sourceTrust: readPortableSourceTrust(extension.sourceTrust),
       recurring,
       routine: routineExtension,
       legacyRecurrence,
@@ -4543,6 +4568,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           title: document.title ?? null,
           format: document.format,
           path: documentPath,
+          sourceTrust: toPortableSourceTrust(document.sourceTrust),
         };
       });
       const workProductRows = details.workProductRows;
@@ -4562,6 +4588,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
           healthStatus: workProduct.healthStatus !== "unknown" ? workProduct.healthStatus : undefined,
           summary: workProduct.summary ?? null,
           metadata: workProduct.metadata ?? null,
+          sourceTrust: toPortableSourceTrust(workProduct.sourceTrust),
         });
       });
       // Attachment bytes travel as content-addressed blobs/<sha256> entries,
@@ -4600,6 +4627,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             commentIndex: attachment.issueCommentId != null
               ? commentIndexById.get(attachment.issueCommentId) ?? null
               : null,
+            sourceTrust: toPortableSourceTrust(attachment.sourceTrust),
           });
         }
       }
@@ -4615,6 +4643,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
         identifier: issue.identifier,
         status: issue.status,
         priority: issue.priority,
+        sourceTrust: toPortableSourceTrust(issue.sourceTrust),
         parent: parentTaskSlug ?? undefined,
         createdAt: toPortableTimestamp(issue.createdAt),
         updatedAt: toPortableTimestamp(issue.updatedAt),
@@ -4642,6 +4671,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               createdAt: comment.createdAt instanceof Date
                 ? comment.createdAt.toISOString()
                 : new Date(comment.createdAt).toISOString(),
+              sourceTrust: toPortableSourceTrust(comment.sourceTrust),
             }))
           : undefined,
         blockedBy: blockedBySlugs,
@@ -6429,6 +6459,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               presentation: comment.presentation ?? null,
               metadata: comment.metadata ?? null,
               createdAt: comment.createdAt ?? null,
+              sourceTrust: comment.sourceTrust ?? null,
             });
             createdCommentIds.push(commentId);
           }
@@ -6455,7 +6486,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               createdByAgentId: null,
               createdByUserId: actorUserId ?? null,
               createdByRunId: null,
-              sourceTrust: null,
+              sourceTrust: documentEntry.sourceTrust ?? null,
             });
           }
           for (const workProductEntry of manifestIssue.workProducts ?? []) {
@@ -6478,7 +6509,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
               executionWorkspaceId: null,
               runtimeServiceId: null,
               createdByRunId: null,
-              sourceTrust: null,
+              sourceTrust: workProductEntry.sourceTrust ?? null,
             });
           }
           // Monitors land un-armed: notes and provenance are restored on the
@@ -6542,6 +6573,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
                 originalFilename: stored.originalFilename,
                 createdByAgentId: null,
                 createdByUserId: actorUserId ?? null,
+                sourceTrust: attachmentEntry.sourceTrust ?? null,
               });
             } catch (error) {
               warnings.push(`Task ${manifestIssue.slug} attachment ${attachmentLabel} could not be imported: ${error instanceof Error ? error.message : String(error)}`);
@@ -6554,6 +6586,7 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
             projectWorkspaceId: projectWorkspaceId ?? null,
             title: manifestIssue.title,
             description,
+            sourceTrust: manifestIssue.sourceTrust ?? null,
             assigneeAgentId,
             status: issueStatus,
             priority: manifestIssue.priority && ISSUE_PRIORITIES.includes(manifestIssue.priority as any)

@@ -11698,6 +11698,7 @@ export function issueService(db: Db) {
             identifier,
             title: row.title,
             description: row.description ?? null,
+            sourceTrust: row.sourceTrust ?? null,
             assigneeAgentId: row.assigneeAgentId ?? null,
             status: row.status,
             priority: row.priority,
@@ -11776,7 +11777,7 @@ export function issueService(db: Db) {
             }),
             presentation: row.presentation ?? null,
             metadata: row.metadata ?? null,
-            sourceTrust: null,
+            sourceTrust: row.sourceTrust ?? null,
             createdAt:
               createdAt && !Number.isNaN(createdAt.getTime())
                 ? createdAt
@@ -11851,6 +11852,7 @@ export function issueService(db: Db) {
             issueId: row.issueId,
             assetId,
             issueCommentId: row.issueCommentId ?? null,
+            sourceTrust: row.sourceTrust ?? null,
           });
         }
         await insertRowsInChunks(tx, assets, assetRows);

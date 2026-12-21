@@ -4,6 +4,7 @@ import type { AgentEnvConfig } from "./secrets.js";
 import type { RoutineVariable } from "./routine.js";
 import type { IssueCommentAuthorType, PermissionKey } from "../constants.js";
 import type { IssueCommentMetadata, IssueCommentPresentation } from "./issue.js";
+import type { SourceTrustMetadata } from "../trust-policy.js";
 
 export interface CompanyPortabilityInclude {
   company: boolean;
@@ -138,6 +139,8 @@ export interface CompanyPortabilityIssueCommentManifestEntry {
   presentation: IssueCommentPresentation | null;
   metadata: IssueCommentMetadata | null;
   createdAt: string | null;
+  /** Fork: the row's low-trust mark (preset and disposition only); absent when the row has none. */
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 export interface CompanyPortabilityIssueDocumentManifestEntry {
@@ -145,6 +148,8 @@ export interface CompanyPortabilityIssueDocumentManifestEntry {
   title: string | null;
   format: string;
   path: string;
+  /** Fork: the row's low-trust mark (preset and disposition only); absent when the row has none. */
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 export interface CompanyPortabilityIssueWorkProductManifestEntry {
@@ -159,6 +164,8 @@ export interface CompanyPortabilityIssueWorkProductManifestEntry {
   healthStatus: string;
   summary: string | null;
   metadata: Record<string, unknown> | null;
+  /** Fork: the row's low-trust mark (preset and disposition only); absent when the row has none. */
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 export interface CompanyPortabilityIssueMonitorManifestEntry {
@@ -173,6 +180,8 @@ export interface CompanyPortabilityIssueAttachmentManifestEntry {
   originalFilename: string | null;
   byteSize: number;
   commentIndex: number | null;
+  /** Fork: the row's low-trust mark (preset and disposition only); absent when the row has none. */
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 export interface CompanyPortabilityIssueManifestEntry {
@@ -184,6 +193,8 @@ export interface CompanyPortabilityIssueManifestEntry {
   projectWorkspaceKey: string | null;
   assigneeAgentSlug: string | null;
   description: string | null;
+  /** Fork: the row's low-trust mark (preset and disposition only); absent when the row has none. */
+  sourceTrust?: SourceTrustMetadata | null;
   recurring: boolean;
   routine: CompanyPortabilityIssueRoutineManifestEntry | null;
   legacyRecurrence: Record<string, unknown> | null;

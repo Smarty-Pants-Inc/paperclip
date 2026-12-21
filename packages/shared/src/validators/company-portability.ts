@@ -7,6 +7,7 @@ import {
   issueCommentPresentationSchema,
 } from "./issue.js";
 import { routineVariableSchema } from "./routine.js";
+import { sourceTrustMetadataSchema } from "./trust-policy.js";
 
 export const portabilityIncludeSchema = z
   .object({
@@ -164,6 +165,7 @@ export const portabilityIssueCommentManifestEntrySchema = z.object({
   presentation: issueCommentPresentationSchema.nullable(),
   metadata: issueCommentMetadataSchema.nullable(),
   createdAt: z.string().datetime().nullable(),
+  sourceTrust: sourceTrustMetadataSchema.nullable().optional(),
 });
 
 export const portabilityIssueDocumentManifestEntrySchema = z.object({
@@ -171,6 +173,7 @@ export const portabilityIssueDocumentManifestEntrySchema = z.object({
   title: z.string().nullable(),
   format: z.string().min(1),
   path: z.string().min(1),
+  sourceTrust: sourceTrustMetadataSchema.nullable().optional(),
 });
 
 export const portabilityIssueWorkProductManifestEntrySchema = z.object({
@@ -185,6 +188,7 @@ export const portabilityIssueWorkProductManifestEntrySchema = z.object({
   healthStatus: z.string().min(1),
   summary: z.string().nullable(),
   metadata: z.record(z.string(), z.unknown()).nullable(),
+  sourceTrust: sourceTrustMetadataSchema.nullable().optional(),
 });
 
 export const portabilityIssueMonitorManifestEntrySchema = z.object({
@@ -199,6 +203,7 @@ export const portabilityIssueAttachmentManifestEntrySchema = z.object({
   originalFilename: z.string().nullable(),
   byteSize: z.number().int().nonnegative(),
   commentIndex: z.number().int().nonnegative().nullable().default(null),
+  sourceTrust: sourceTrustMetadataSchema.nullable().optional(),
 });
 
 export const portabilityIssueManifestEntrySchema = z.object({
@@ -210,6 +215,7 @@ export const portabilityIssueManifestEntrySchema = z.object({
   projectWorkspaceKey: z.string().min(1).nullable(),
   assigneeAgentSlug: z.string().min(1).nullable(),
   description: z.string().nullable(),
+  sourceTrust: sourceTrustMetadataSchema.nullable().optional(),
   recurring: z.boolean().default(false),
   routine: portabilityIssueRoutineManifestEntrySchema.nullable(),
   legacyRecurrence: z.record(z.string(), z.unknown()).nullable(),

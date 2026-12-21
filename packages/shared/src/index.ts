@@ -2050,6 +2050,7 @@ export {
   lowTrustReviewPresetPolicySchema,
   assignmentAuthorizationPolicySchema,
   protectedAgentAuthorizationPolicySchema,
+  sourceTrustMetadataSchema,
   trustAuthorizationPolicySchema,
   type PatchInstanceExperimentalSettings,
   type PatchInstanceSettings,

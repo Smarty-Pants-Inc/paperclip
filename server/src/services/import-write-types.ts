@@ -25,6 +25,8 @@ export interface ImportIssueRow {
   projectWorkspaceId: string | null;
   title: string;
   description: string | null;
+  /** Fork: the low-trust mark the source row carried; absent = none. */
+  sourceTrust?: SourceTrustMetadata | null;
   assigneeAgentId: string | null;
   status: IssueStatus;
   priority: IssuePriority;
@@ -61,6 +63,7 @@ export interface ImportIssueCommentRow {
   presentation: IssueCommentPresentation | null;
   metadata: IssueCommentMetadata | null;
   createdAt: Date | string | null;
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 /** A resolved attachment (asset + link) row, ready for batch insert. */
@@ -76,6 +79,7 @@ export interface ImportIssueAttachmentRow {
   originalFilename: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  sourceTrust?: SourceTrustMetadata | null;
 }
 
 /** A resolved issue-document row, ready for batch insert. */
