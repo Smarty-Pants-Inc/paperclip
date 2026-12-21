@@ -1,4 +1,4 @@
-import { and, eq, gt, isNull, sql } from "drizzle-orm";
+import { and, eq, gt, isNull } from "drizzle-orm";
 import { agentMemberships, agents, invites, userCompanyPreferences, type Db } from "@paperclipai/db";
 import { conflict, unprocessable } from "../errors.js";
 import { agentHasActivePrimaryOwner } from "../lib/primary-owner.js";
@@ -10,10 +10,11 @@ import { LOCAL_BOARD_USER_ID, retireOtherBindings } from "./primary-agent.js";
  * An invite may name the agent that becomes the invited person's primary agent when they accept it.
  *
  * The invite is the record of whom the agent is for: an invite is used by one person, and an agent is named by at most
- * one live invite. The name is kept in the invite's defaults under this key, which only the server writes (from the
- * create call's `primaryAgentId`, after the checks below); a caller's own `defaultsPayload` may not carry it.
+ * one open invite. The name is kept in the invite's own columns `primary_agent_id` and `primary_agent_named_by_user_id`.
+ * Only the invite create route writes them, for an instance admin and after the checks below; no other writer of
+ * invites (a plugin, a chat identity link, the bootstrap script) sets them, and nothing reads a name from an invite's
+ * defaults.
  */
-export const INVITE_PRIMARY_AGENT_KEY = "primaryAgentId";
 
 /** Why an invite may not name an agent, or why accepting it bound nothing. Each is returned as `details.code`. */
 export type InvitePrimaryAgentCode =
@@ -21,12 +22,14 @@ export type InvitePrimaryAgentCode =
   | "primary_agent_not_in_company"
   /** The agent is terminated, waits for approval, or is still held in setup. */
   | "primary_agent_unavailable"
-  /** Another live invite names the agent: it is for another person. */
+  /** Another open invite names the agent: it is for another person. */
   | "primary_agent_for_another_person"
   /** A person who is not an instance admin made the agent (their own hire), or an agent did. */
   | "primary_agent_not_an_admin_hire"
   /** A member of the company already has the agent as their primary agent. */
   | "primary_agent_taken"
+  /** At acceptance: the person who named the agent is no longer an instance admin. */
+  | "primary_agent_namer_not_admin"
   /** The person accepting already has a primary agent in the company: it is never replaced. */
   | "person_has_primary_agent";
 
@@ -40,23 +43,22 @@ const MESSAGES: Record<InvitePrimaryAgentCode, string> = {
   primary_agent_for_another_person: "Another open invite already names this agent: it is for another person.",
   primary_agent_not_an_admin_hire: "Only an agent that an instance admin hired can be named in an invite.",
   primary_agent_taken: "That agent is already another person's primary agent.",
+  primary_agent_namer_not_admin: "The person who named this agent is no longer an instance admin, so it was not set.",
   person_has_primary_agent: "You already have a primary agent in this company. It was not changed.",
 };
 
-/** The agent an invite names for its person, or null. Read only from a human invite. */
-export function invitePrimaryAgentId(invite: { allowedJoinTypes: string; defaultsPayload: unknown }): string | null {
-  if (invite.allowedJoinTypes !== "human") return null;
-  const defaults = invite.defaultsPayload;
-  if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) return null;
-  const value = (defaults as Record<string, unknown>)[INVITE_PRIMARY_AGENT_KEY];
-  return typeof value === "string" && value.length > 0 ? value : null;
+/** The agent an invite names for its person, and who named it, or null. Only a human invite names one. */
+export function invitePrimaryAgent(invite: {
+  allowedJoinTypes: string; primaryAgentId: string | null; primaryAgentNamedByUserId: string | null;
+}): { agentId: string; namedByUserId: string | null } | null {
+  if (invite.allowedJoinTypes !== "human" || !invite.primaryAgentId) return null;
+  return { agentId: invite.primaryAgentId, namedByUserId: invite.primaryAgentNamedByUserId };
 }
 
-/** A caller's own defaults may not carry the key: the agent is named only through `primaryAgentId`, which is checked. */
-export function assertDefaultsDoNotNamePrimaryAgent(defaultsPayload: Record<string, unknown> | null | undefined) {
-  if (defaultsPayload && Object.prototype.hasOwnProperty.call(defaultsPayload, INVITE_PRIMARY_AGENT_KEY)) {
-    throw unprocessable(`Name the agent with primaryAgentId, not inside defaultsPayload.`, { code: "primary_agent_in_defaults" });
-  }
+/** An instance admin now, read from this server's own records (the local board counts as one). */
+async function isInstanceAdminNow(db: Db, userId: string | null): Promise<boolean> {
+  if (!userId) return false;
+  return userId === LOCAL_BOARD_USER_ID || readInstanceAdmin(db, userId);
 }
 
 type AgentRow = typeof agents.$inferSelect;
@@ -74,7 +76,7 @@ async function lockAgent(tx: Db, companyId: string, agentId: string): Promise<Ag
 
 /**
  * The checks for naming an agent in a new invite, in the transaction that inserts the invite, under the agent's row lock:
- * so two invites cannot name one agent, and an agent cannot become someone's primary agent between the check and the insert.
+ * so two open invites cannot name one agent, and an agent cannot become someone's primary agent between the check and the insert.
  * Throws the refusal; returns nothing when the agent may be named.
  */
 export async function assertInviteMayNamePrimaryAgent(tx: Db, companyId: string, agentId: string) {
@@ -88,14 +90,10 @@ export async function assertInviteMayNamePrimaryAgent(tx: Db, companyId: string,
   if (await agentHasActivePrimaryOwner(tx, companyId, agentId, undefined, { includeInactive: true })) {
     return refuse("primary_agent_taken", 409);
   }
-  const maker = agent.createdByUserId;
-  if (!maker || (maker !== LOCAL_BOARD_USER_ID && !(await readInstanceAdmin(tx, maker)))) {
-    return refuse("primary_agent_not_an_admin_hire", 409);
-  }
+  if (!(await isInstanceAdminNow(tx, agent.createdByUserId))) return refuse("primary_agent_not_an_admin_hire", 409);
   const [named] = await tx.select({ id: invites.id }).from(invites).where(and(
-    eq(invites.companyId, companyId), eq(invites.allowedJoinTypes, "human"),
+    eq(invites.companyId, companyId), eq(invites.primaryAgentId, agentId),
     isNull(invites.acceptedAt), isNull(invites.revokedAt), gt(invites.expiresAt, new Date()),
-    sql`${invites.defaultsPayload} ->> ${INVITE_PRIMARY_AGENT_KEY} = ${agentId}`,
   )).limit(1);
   if (named) return refuse("primary_agent_for_another_person", 409);
 }
@@ -119,6 +117,8 @@ export async function bindInvitedPrimaryAgent(db: Db, input: {
       eq(userCompanyPreferences.companyId, companyId), eq(userCompanyPreferences.userId, userId))).for("update");
     const current = preference?.primaryAgentId ?? null;
     const code: InvitePrimaryAgentCode | null = current && current !== agentId ? "person_has_primary_agent"
+      // Decided again now: the naming counts only while its namer is still an instance admin.
+      : !(await isInstanceAdminNow(txDb, input.namedByUserId)) ? "primary_agent_namer_not_admin"
       : !agent ? "primary_agent_not_in_company"
       : unavailable(agent) ? "primary_agent_unavailable"
       : await agentHasActivePrimaryOwner(txDb, companyId, agentId, userId, { includeInactive: true }) ? "primary_agent_taken"

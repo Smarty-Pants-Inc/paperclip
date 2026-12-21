@@ -111,11 +111,9 @@ import {
 import { agentJoinGrantsFromDefaults as standardAgentJoinGrantsFromDefaults, assertNoDuplicateInviteGrantKeys, humanJoinGrantsFromDefaults } from "../services/invite-grants.js";
 import { INBOX_READ_DROPPED_WARNING, stripInboxReadFromDefaults } from "../services/inbox-read-grant-scope.js";
 import {
-  INVITE_PRIMARY_AGENT_KEY,
-  assertDefaultsDoNotNamePrimaryAgent,
   assertInviteMayNamePrimaryAgent,
   bindInvitedPrimaryAgent,
-  invitePrimaryAgentId,
+  invitePrimaryAgent,
   invitePrimaryAgentMessage,
 } from "../services/invite-primary-agent.js";
 import { authorizationDeniedDetails, authorizationService } from "../services/authorization.js";
@@ -3225,8 +3223,6 @@ export function accessRoutes(
     /** Checked by the caller (an instance admin, a human invite); the agent is checked here, in the insert's transaction. */
     primaryAgentId?: string | null;
   }) {
-    // Only primaryAgentId names an agent, after its checks: a caller's own defaults never carry the key.
-    assertDefaultsDoNotNamePrimaryAgent(input.defaultsPayload);
     const normalizedAgentMessage =
       typeof input.agentMessage === "string"
         ? input.agentMessage.trim() || null
@@ -3260,20 +3256,22 @@ export function accessRoutes(
       });
     }
     const primaryAgentId = input.primaryAgentId ?? null;
-    const mergedDefaults = mergeInviteDefaults(
-      stripped.defaults,
-      normalizedAgentMessage,
-      effectiveHumanRole,
-    );
     const insertValues = {
       companyId: input.companyId,
       inviteType: "company_join" as const,
       allowedJoinTypes: input.allowedJoinTypes,
-      defaultsPayload: primaryAgentId
-        ? { ...(mergedDefaults ?? {}), [INVITE_PRIMARY_AGENT_KEY]: primaryAgentId }
-        : mergedDefaults,
+      defaultsPayload: mergeInviteDefaults(
+        stripped.defaults,
+        normalizedAgentMessage,
+        effectiveHumanRole,
+      ),
       expiresAt: companyInviteExpiresAt(),
-      invitedByUserId: input.req.actor.userId ?? null
+      invitedByUserId: input.req.actor.userId ?? null,
+      // The only writer of these two columns: the caller is an instance admin (or the local board).
+      primaryAgentId,
+      primaryAgentNamedByUserId: primaryAgentId
+        ? input.req.actor.userId ?? (isLocalImplicit(input.req) ? "local-board" : null)
+        : null,
     };
 
     let token: string | null = null;
@@ -3570,7 +3568,6 @@ export function accessRoutes(
       );
       res.status(201).json({
         ...created,
-        primaryAgentId: invitePrimaryAgentId(created),
         token,
         invitePath: inviteSummary.invitePath,
         inviteUrl: inviteSummary.inviteUrl,
@@ -4316,14 +4313,14 @@ export function accessRoutes(
           companyId,
         });
         // The invite names the person's primary agent: bound now, with no one else's step, unless they have one.
-        const namedAgentId = invitePrimaryAgentId(invite);
-        if (namedAgentId && created.requestingUserId) {
+        const named = invitePrimaryAgent(invite);
+        if (named && created.requestingUserId) {
           const outcome = await bindInvitedPrimaryAgent(db, {
             companyId,
             userId: created.requestingUserId,
             inviteId: invite.id,
-            agentId: namedAgentId,
-            namedByUserId: invite.invitedByUserId ?? null,
+            agentId: named.agentId,
+            namedByUserId: named.namedByUserId,
           });
           primaryAgent = {
             ...outcome,

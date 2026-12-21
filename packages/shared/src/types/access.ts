@@ -77,6 +77,10 @@ export interface Invite {
   defaultsPayload: Record<string, unknown> | null;
   expiresAt: Date;
   invitedByUserId: string | null;
+  /** A human invite made by an instance admin may name the agent that becomes the person's primary agent on acceptance. */
+  primaryAgentId?: string | null;
+  /** The instance admin who named primaryAgentId. */
+  primaryAgentNamedByUserId?: string | null;
   revokedAt: Date | null;
   acceptedAt: Date | null;
   createdAt: Date;
