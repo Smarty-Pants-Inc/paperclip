@@ -359,6 +359,16 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
       const { prior, next } = await exercise(opaque, { chat: true });
       expect(next.run.nativeSessionId).not.toBe(prior.run.nativeSessionId);
     }, 120_000);
+    it("can carry a readable summary off the route", async () => {
+      const { prior, next } = await exercise({ state: "readable" });
+      expect(next.run.nativeSessionId).toBe(prior.run.nativeSessionId);
+    }, 120_000);
+    it("keeps the same model only on its original connection", async () => {
+      const kept = await exercise(opaque, { sameModel: true, sameRoute: true });
+      expect(kept.next.run.nativeSessionId).toBe(kept.prior.run.nativeSessionId);
+      const moved = await exercise(opaque, { sameModel: true });
+      expect(moved.next.run.nativeSessionId).not.toBe(moved.prior.run.nativeSessionId);
+    }, 120_000);
   } else {
     it("does not treat a truncated readable report as permission to carry", async () => {
       const { prior, next } = await exercise({ state: "readable" }, { damaged: true, sameRoute: true });
@@ -373,6 +383,10 @@ const lines = require("node:readline").createInterface({ input: process.stdin })
       expect(next.run.nativeSessionId).not.toBe(prior.run.nativeSessionId);
       expect(input.split("\n")[0]).toContain(prior.run.id);
       expect(reads).toEqual(["events", "log"]);
+    }, 120_000);
+    it("does not resend a refused message and starts fresh on the next send", async () => {
+      const { prior, next } = await exercise({ state: "none" }, { refuse: true, chat: true });
+      expect(next.run.nativeSessionId).not.toBe(prior.run.nativeSessionId);
     }, 120_000);
   }
 });
