@@ -151,7 +151,8 @@ export function aiConnectionService(db: Db) {
           method: metadata.data.method,
           ...(metadata.data.routing ? { routing: metadata.data.routing } : {}),
           ...(metadata.data.provider === "google" && metadata.data.method === "subscription" && !metadata.data.routing
-            ? { usePaidCredits: metadata.data.usePaidCredits !== false }
+            // Off unless explicitly on, as the runtime runs it: a sign-in saved without a choice is off.
+            ? { usePaidCredits: metadata.data.usePaidCredits === true }
             : {}),
           usageProbeSupported: accountUsageSupported(metadata.data, companyId),
           name: connection.name,
@@ -709,10 +710,12 @@ export function aiConnectionService(db: Db) {
     const existingUsePaidCredits = reconnect
       ? (reconnect.connection.config.ai as AiConnectionMetadata).usePaidCredits
       : undefined;
+    // A Google sign-in always saves an explicit choice: paid credits stay off unless the person turned them on. An
+    // unset choice would read as paid to the billing guard once the company chooses Subscription only.
     const effectiveUsePaidCredits = isGoogleSubscription
       ? agy || (await getCompanyAiBillingPolicy(db, companyId)) === "subscription_only"
         ? false
-        : existingUsePaidCredits
+        : existingUsePaidCredits ?? false
       : "usePaidCredits" in input
         ? (input as { usePaidCredits?: boolean }).usePaidCredits
         : undefined;
