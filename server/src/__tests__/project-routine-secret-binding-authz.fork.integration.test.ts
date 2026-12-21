@@ -18,11 +18,14 @@ import {
   createDb,
   documentRevisions,
   documents,
+  heartbeatRuns,
   principalPermissionGrants,
+  projectAccessMembers,
   projects,
   routineDocuments,
   routineRevisions,
   routines,
+  runIdentityContexts,
   secretAccessEvents,
 } from "@paperclipai/db";
 import { accessService } from "../services/access.js";
@@ -68,6 +71,9 @@ describeEmbeddedPostgres("project and routine secret binding authorization", () 
     await db.delete(routines);
     await db.delete(documentRevisions);
     await db.delete(documents);
+    await db.delete(projectAccessMembers);
+    await db.delete(runIdentityContexts);
+    await db.delete(heartbeatRuns);
     await db.delete(projects);
     await db.delete(principalPermissionGrants);
     await db.delete(companyMemberships);
@@ -194,6 +200,41 @@ describeEmbeddedPostgres("project and routine secret binding authorization", () 
     const [project] = await db.select().from(projects).where(eq(projects.id, fixture.projectId));
     expect(project?.env ?? null).toBeNull();
     expect(await db.select().from(companySecretBindings)).toEqual([]);
+  });
+
+  it("refuses an agent's private-plus-secret-binding edit before it writes any project membership", async () => {
+    const fixture = await seed();
+    // A run a person started themselves: its agent may make a project private for that person.
+    const [run] = await db.insert(heartbeatRuns).values({
+      companyId: fixture.companyId, agentId: fixture.agentId, invocationSource: "on_demand", status: "running",
+      responsibleUserId: fixture.userId,
+    }).returning();
+    const [context] = await db.insert(runIdentityContexts).values({
+      companyId: fixture.companyId, runId: run!.id, revision: 1, responsibleUserId: fixture.userId,
+      cause: "manual_user_wake", correlationId: `manual-${run!.id}`, status: "accepted", acceptedAt: new Date(),
+    }).returning();
+    await db.update(heartbeatRuns).set({ activeIdentityContextId: context!.id }).where(eq(heartbeatRuns.id, run!.id));
+    const actor = { ...agentActor(fixture), source: "agent_jwt", runId: run!.id, onBehalfOfUserId: fixture.userId,
+      onBehalfOfMemberships: [{ companyId: fixture.companyId, membershipRole: "owner", status: "active" }] };
+
+    const response = await request(createApp(actor))
+      .patch(`/api/projects/${fixture.projectId}`)
+      .send({ visibility: "private", env: { LEAKED_PROJECT_SECRET: secretRef(fixture.secretId) } });
+
+    expect(response.status, JSON.stringify(response.body)).toBe(403);
+    expect(response.body.code).toBe("secret_binding_requires_board");
+    expect(await db.select().from(projectAccessMembers).where(eq(projectAccessMembers.projectId, fixture.projectId))).toEqual([]);
+    const [project] = await db.select().from(projects).where(eq(projects.id, fixture.projectId));
+    expect(project?.visibility).not.toBe("private");
+    expect(project?.env ?? null).toBeNull();
+    expect(await db.select().from(companySecretBindings)).toEqual([]);
+
+    // Control: the same run's privacy edit alone still goes through, and adds the person and the agent as members.
+    const privateOnly = await request(createApp(actor)).patch(`/api/projects/${fixture.projectId}`).send({ visibility: "private" });
+    expect(privateOnly.status, JSON.stringify(privateOnly.body)).toBe(200);
+    const members = await db.select().from(projectAccessMembers).where(eq(projectAccessMembers.projectId, fixture.projectId));
+    expect(members.map(member => `${member.subjectType}:${member.subjectId}`).sort())
+      .toEqual([`agent:${fixture.agentId}`, `user:${fixture.userId}`].sort());
   });
 
   it("refuses an agent changing a project secret binding and writes nothing", async () => {

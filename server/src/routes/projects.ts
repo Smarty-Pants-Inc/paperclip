@@ -618,7 +618,6 @@ export function projectRoutes(db: Db) {
       if (!(await assertCanManageProjectPrivacy(req, res, existing, privacyActor))) return;
       if (body.visibility === "private" && !existing.privacyOwnerUserId) body.privacyOwnerUserId = privacyActor.userId ?? null;
     }
-    if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
     assertNoAgentHostWorkspaceCommandMutation(
       req,
       collectProjectExecutionWorkspaceCommandPaths(body.executionWorkspacePolicy),
@@ -636,6 +635,8 @@ export function projectRoutes(db: Db) {
         assertAgentEnvBindingChangesAllowed(existing.env, body.env);
       }
     }
+    // Memberships are written only after every check above passed: a refused edit writes nothing.
+    if (body.visibility === "private") await addActorAsPrivateProjectPrincipal(req, { ...existing, privacyOwnerUserId: body.privacyOwnerUserId ?? existing.privacyOwnerUserId });
     const configurationWarnings = body.env !== undefined
       ? protectedEnvironmentKeyWarnings(await listProtectedEnvironmentKeyHolders(db), body.env, "env") : [];
     const project = body.env === undefined
