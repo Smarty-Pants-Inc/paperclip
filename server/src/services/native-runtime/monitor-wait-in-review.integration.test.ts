@@ -136,7 +136,7 @@ describeEmbeddedPostgres("native monitor wait on an in_review task without pendi
       runTerminalState: "succeeded",
       reportedWorkDisposition: "yielded",
     };
-    const finish = async (id = runId) => {
+    const finish = async (id: string = runId) => {
       await nativeCompletionFeedback(db, id, result);
       const port = new PaperclipControlPlanePort(db, {
         companyId, issueId, runId: id, agentId, sessionId: id,
