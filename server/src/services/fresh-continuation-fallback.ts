@@ -301,8 +301,8 @@ const OWN_CARD_TEXT = "The server restarted after this run had asked its questio
   + "and the answer wakes the agent.";
 
 /**
- * The cut-off run's system holds, settled into the card that run itself raised on the task. Only a pending card whose
- * source run is this run counts: it shows that the turn reached its wait before the cut. Holds a person owns are not
+ * The cut-off run's system holds, settled into the card that run itself raised on the task. Only a pending question whose
+ * source run is this run and whose answer wakes the agent counts: it shows that the turn reached its wait before the cut. Holds a person owns are not
  * in `holds` (isOwnedReconciliationHold), and an approval or a card from another run leaves the task as it was.
  */
 async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: typeof issues.$inferSelect;
@@ -316,6 +316,8 @@ async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: type
     .from(issueThreadInteractions).where(and(
       eq(issueThreadInteractions.companyId, companyId), eq(issueThreadInteractions.issueId, issue.id),
       eq(issueThreadInteractions.status, "pending"), eq(issueThreadInteractions.sourceRunId, run.id),
+      // Only a question whose answer wakes the agent continues the task; a confirmation with no wake would leave it idle.
+      eq(issueThreadInteractions.kind, "ask_user_questions"), eq(issueThreadInteractions.continuationPolicy, "wake_assignee"),
       activeIssueInteractionCondition())).orderBy(desc(issueThreadInteractions.createdAt)).limit(1);
   if (!card) return null;
   const unverified = await unverifiedActions(tx, run);
@@ -331,8 +333,10 @@ async function settleIntoOwnCard(tx: Db, input: { companyId: string; issue: type
     }).where(and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, hold.id)));
   }
   // A Blocked status that only this failure set is released: the task waits on its card as it did before the cut,
-  // and the answer wakes the agent. A block the agent or a person set stays.
-  const releaseBlock = issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run);
+  // and the answer wakes the agent. A block the agent or a person set before the run ended stays.
+  const releaseBlock = issue.status === "blocked" && failureOwnsBlock(input.allHolds, issue, run)
+    && issue.blockedTransitionAt !== null && run.finishedAt !== null
+    && issue.blockedTransitionAt.getTime() >= run.finishedAt.getTime() - 1_000;
   if (releaseBlock) await tx.update(issues).set({ status: "in_progress", unblockDescriptor: null, blockedTransitionAt: null,
     blockedOwnerNotifiedAt: null, updatedAt: now }).where(and(eq(issues.companyId, companyId), eq(issues.id, issue.id)));
   await notifyStatusCardIssueChange(tx, companyId);
