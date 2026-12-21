@@ -1216,12 +1216,34 @@ function checkpointState(records: ReadonlyMap<string, string>) {
   if (hasAttachTemplatePart && (!v2 || header.state.runAttachTemplate !== undefined)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  // Fork: accept the split completed-warm-transition command part flag, only as boolean true, with its receipt and no inline command.
+  if (header.hasCompletedWarmTransitionCommandPart !== undefined && header.hasCompletedWarmTransitionCommandPart !== true) {
+    throw new Error("native_runner_checkpoint_invalid");
+  }
+  const hasCompletedWarmTransitionCommandPart = header.hasCompletedWarmTransitionCommandPart === true;
+  if (hasCompletedWarmTransitionCommandPart) {
+    if (!v2 || !isRecord(header.state.completedWarmTransition)
+      || !isRecord(header.state.completedWarmTransition.receipt)
+      || Object.hasOwn(header.state.completedWarmTransition, "command")) {
+      throw new Error("native_runner_checkpoint_invalid");
+    }
+  }
   const hasStagedTemplatePart = isRecord(header.state.stagedRunAttachment) && header.state.stagedRunAttachment.commandId === null;
   const cursor = v2 ? read("cursor") : header.state;
+  // Fork: the split completed-warm-transition command part is one more record in the size rule.
   if (!isRecord(cursor) || (v2 && (cursor.commandCount !== commandKeys.length || cursor.eventCount !== eventKeys.length
-    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
+    || records.size !== commandKeys.length + eventKeys.length + 2 + (hasStagedTemplatePart ? 1 : 0) + (hasAttachTemplatePart ? 1 : 0)
+      + (hasCompletedWarmTransitionCommandPart ? 1 : 0)))) throw new Error("native_runner_checkpoint_incomplete");
   const state = { ...header.state, ackedSourceSeq: cursor.ackedSourceSeq, replayDeliveries: cursor.replayDeliveries,
     commands: commandKeys.map(read), committedEvents: eventKeys.map(read) } as unknown as StoredCoreState;
+  // Fork: restore the split completed-warm-transition command from its own checkpoint record.
+  if (hasCompletedWarmTransitionCommandPart) {
+    const completed = header.state.completedWarmTransition as { receipt: Record<string, unknown> };
+    const command = read("completed-warm-transition-command");
+    if (!isRecord(command)) throw new Error("native_runner_checkpoint_invalid");
+    state.completedWarmTransition = { receipt: completed.receipt as unknown as DurableWarmRunTransition,
+      command: command as unknown as DurableRecoveryCoreCommand };
+  }
   if (hasAttachTemplatePart) {
     const template = read("run-attach-template");
     if (!isRecord(template)) throw new Error("native_runner_checkpoint_invalid");
