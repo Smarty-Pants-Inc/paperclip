@@ -1,0 +1,514 @@
+// Fork: recovery chooses a conversation independently of the execution workspace.
+// PostgreSQL, queue, Runner, session publication and PRP are real; only the model is local.
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { and, asc, eq, sql } from "drizzle-orm";
+import { afterEach, beforeEach, expect } from "vitest";
+import {
+  activityLog, agentTaskSessions, agentWakeupRequests, agents, authUsers, companies,
+  companyMemberships, createDb, heartbeatRunEvents, heartbeatRuns, issueComments,
+  issueRecoveryActions, issues, nativeRunFinalizations,
+} from "@paperclipai/db";
+import { describeEmbeddedPostgres, fakeCodexAppServer, nativeRestartFixture, realProcessIt } from "../../__tests__/helpers/native-restart.js";
+import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
+import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabilityRunnerdBinary } from "../../vendor/paperclip-runner/index.js";
+import { aiConnectionService } from "../ai-connections.js";
+import { requestInterruptedNativeTurnRetry } from "./restart-interrupted-turn.js";
+import { deliverReconciledExecutions } from "../execution-recovery-resolution.js";
+import { ensureFreshContinuation, resetBacklogContinuationPacingForTests } from "../fresh-continuation-fallback.js";
+import { heartbeatService } from "../heartbeat.js";
+
+import { issueService } from "../issues.js";
+import { executionWorkspaceService } from "../execution-workspaces.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { requestTaskRetry } from "../task-retry.js";
+import { taskInterruptionPresentation } from "../task-interruption-presentation.js";
+
+describeEmbeddedPostgres("restart recovery of a task with a kept native conversation", () => {
+  const fixture = nativeRestartFixture();
+  let db: ReturnType<typeof createDb>;
+  let companyId: string, agentId: string, owner: string, commenter: string, grantId: string, calls: string;
+  let heartbeat: ReturnType<typeof heartbeatService>;
+  const transports: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+
+  beforeEach(async () => {
+    const { temporary, runtimeRoot } = fixture.current;
+    db = createDb(temporary.connectionString);
+    resetBacklogContinuationPacingForTests(db);
+    // The sweep also visits previous companies. Keep their queued work out of this case.
+    if (companyId) await db.update(agents).set({ status: "paused" }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    companyId = randomUUID(); agentId = randomUUID(); owner = randomUUID(); commenter = randomUUID();
+    const root = join(runtimeRoot, agentId), proxy = join(root, "local-provider"), reply = join(root, "result.json");
+    calls = join(root, "opens");
+    await mkdir(root);
+    await db.insert(authUsers).values([
+      { id: owner, name: "Owner", email: `${randomUUID()}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+      { id: commenter, name: "Commenter", email: `${randomUUID()}@example.test`, emailVerified: true, createdAt: new Date(), updatedAt: new Date() },
+    ]);
+    await db.insert(companies).values({ id: companyId, name: "Restart recovery", issuePrefix: `RR${agentId.slice(0, 8).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false, defaultResponsibleUserId: owner });
+    await db.insert(companyMemberships).values([
+      { companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "owner" },
+      { companyId, principalId: commenter, principalType: "user", status: "active", membershipRole: "member" },
+    ]);
+    const grant = await aiConnectionService(db).save(companyId, owner, { provider: "openai", method: "api_key", ownership: "shared",
+      name: "Company key", apiKey: "fixture-shared", agentIds: [], allAgents: true }, `shared-${agentId}`);
+    grantId = grant.grantId;
+    await db.insert(agents).values({ id: agentId, companyId, name: "Worker", role: "engineer", status: "active", adapterType: "paperclip_runner",
+      adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn" }, permissions: {},
+      runtimeConfig: { heartbeat: { maxConcurrentRuns: 1 }, aiConnection: { provider: "openai", method: "api_key", mode: "shared", ...grant } } });
+    // Keep the test peer's generated IDs clear of the registered mask for the managed provider home.
+    await writeFile(proxy, `#!${process.execPath}
+const thread = process.argv[2];
+const child = require('node:child_process').spawn(${JSON.stringify(fakeCodexAppServer)},
+  ['--state-file', ${JSON.stringify(root)}+'/'+thread+'.json', '--terminal-result-file', ${JSON.stringify(reply)}, '--durable-turn-ids'],
+  {stdio:['pipe','pipe','inherit']});
+const {createInterface} = require('node:readline');
+createInterface({input:child.stdout}).on('line', line => process.stdout.write(line.replaceAll('codex-thread-1', thread).replaceAll('provider-', 'prv1-')+'\\n'));
+createInterface({input:process.stdin}).on('line', line => {
+  const {method} = JSON.parse(line);
+  if (method === 'thread/start' || method === 'thread/resume') require('node:fs').appendFileSync(${JSON.stringify(calls)}, method+':'+(JSON.parse(line).params.threadId ?? thread)+'\\n');
+  child.stdin.write(line.replaceAll(thread, 'codex-thread-1').replaceAll('prv1-', 'provider-')+'\\n');
+});
+process.stdin.on('end', () => child.stdin.end());
+child.on('exit', code => process.exit(code ?? 0));\n`, { mode: 0o700 });
+    heartbeat = heartbeatService(db, { nativeSessionBackendFactory: execution => {
+      const { runId } = execution.binding;
+      const opened = (async () => {
+        const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+        const { revision, criteria } = execution.completionContract.contract;
+        await writeFile(reply, JSON.stringify({ schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Checked.",
+          completionClaim: { contractRevision: revision, objectiveSatisfied: true,
+            criteria: criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })), remainingWork: [] },
+          evidence: [], verification: [], artifacts: [], attentionRequests: [] }));
+        return createNativeSessionBackend(execution, { runnerInstanceId: run!.runnerInstanceId!, codexTransportFactory: recovery => {
+          const normalizedSessionId = execution.session.normalizedSessionId!;
+          const bundle = createRunnerdCodexTransport({ runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: proxy, codexArgs: [`thread-${normalizedSessionId}`],
+            stateDirectory: join(root, normalizedSessionId), lifecyclePolicy: execution.session.lifecyclePolicy,
+            resumeProviderSession: recovery?.persistedSession, providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+            prpIdentity: { runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: execution.binding.executionWorkspaceId!, runId,
+              normalizedSessionId, turnId: `turn-${runId}`, itemId: `item-${runId}` },
+            controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId, authority }) });
+          transports.push(bundle);
+          return bundle.transport;
+        } });
+      })();
+      return { descriptor: async () => (await opened).descriptor(), recoverSession: async (saved, options) => (await opened).recoverSession!(saved, options),
+        openSession: async input => (await opened).openSession(input) };
+    } });
+  }, 60_000);
+
+  afterEach(async () => {
+    await heartbeat.drainActiveRunExecutions();
+    for (const bundle of transports.splice(0)) await bundle.transport.close();
+  });
+
+  async function drain() {
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    for (const bundle of transports.splice(0)) await bundle.transport.close();
+  }
+  const opens = async () => (await readFile(calls, "utf8")).trim().split("\n");
+  const runs = (issueId: string) => db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+    eq(heartbeatRuns.agentId, agentId), eq(heartbeatRuns.issueId, issueId))).orderBy(asc(heartbeatRuns.createdAt));
+  const pointer = async (issueId: string) => (await db.select().from(agentTaskSessions).where(and(eq(agentTaskSessions.companyId, companyId),
+    eq(agentTaskSessions.agentId, agentId), eq(agentTaskSessions.taskKey, issueId))))[0]!;
+  const wakeWhere = (id: string) => and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, id));
+  const holdWhere = (id: string) => and(eq(issueRecoveryActions.companyId, companyId), eq(issueRecoveryActions.id, id));
+  const taskWhere = (issueId: string) => and(eq(issues.companyId, companyId), eq(issues.id, issueId));
+  async function reopen(issueId: string) {
+    await issueService(db).update(issueId, { companyGuard: companyId, actorUserId: owner, status: "in_progress" });
+  }
+  async function manual(issueId: string, resumeFromRunId?: string) {
+    const queued = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", manualUserWake: true,
+      reason: resumeFromRunId ? "resume_process_lost_run" : "manual",
+      requestedByActorType: "user", requestedByActorId: owner,
+      payload: { issueId, taskId: issueId, ...(resumeFromRunId ? { resumeFromRunId } : {}) } });
+    await drain();
+    const run = (await runs(issueId)).at(-1)!;
+    expect(run.id).toBe(queued?.id);
+    return run;
+  }
+  async function start() {
+    const issueId = randomUUID();
+    await instanceSettingsService(db).updateExperimental({ enableIsolatedWorkspaces: true });
+    // Keep the adapter's strategy fixed so that only the workspace category changes across Retry.
+    await db.update(agents).set({ adapterConfig: { provider: "codex", model: "test-model", lifecycleMode: "per_turn",
+      workspaceStrategy: { type: "project_primary" } } }).where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
+    await db.insert(issues).values({ id: issueId, companyId, title: "Check the draft", status: "in_progress", assigneeAgentId: agentId,
+      responsibleUserId: owner, createdByUserId: owner });
+    const first = await manual(issueId);
+    expect(first.status).toBe("succeeded");
+    expect(first.nativeSessionId).toBeTruthy();
+    await reopen(issueId);
+    return { first, issueId };
+  }
+
+  /**
+   * A task with a kept native conversation (saved session pointer + saved
+   * checkpoint). A non-owner person commented last and the failed run's
+   * responsible user is that commenter.
+   */
+  async function keptConversationTask(input: {
+    /** The failed run failed after it started a provider turn, not only on a controller lease. */
+    failedAfterTurn: boolean;
+    errorCode?: string;
+    error?: string;
+    wake?: { actorType: "user" | "system"; actorId?: string; reason: string; commentId?: string };
+    realPrior?: boolean;
+    checkpointSessionId?: string;
+    lastRunId?: "prior" | "failed";
+    failedRunOwnSession?: boolean;
+    workspaceFinalizationPending?: boolean;
+    issueStatus?: string;
+  }) {
+    const issueId = randomUUID(), runId = randomUUID();
+    const errorCode = input.errorCode ?? "native_session_interrupted";
+    const error = input.error ?? "runner_remote_process_identity_unavailable";
+    await db.insert(issues).values({ id: issueId, companyId, title: "Long conversation task", status: input.issueStatus ?? "in_progress",
+      priority: "medium", assigneeAgentId: agentId, responsibleUserId: owner, statusVersion: 4 });
+    const prior = input.realPrior ? await manual(issueId) : null;
+    if (prior) {
+      expect(prior.status).toBe("succeeded");
+      await reopen(issueId);
+    }
+    const priorRunId = prior?.id ?? randomUUID(), sessionId = prior?.nativeSessionId ?? randomUUID();
+    const now = Date.now();
+    const [comment] = await db.insert(issueComments).values({ companyId, issueId, authorType: "user", authorUserId: commenter,
+      body: "The latest person input on this task." }).returning();
+    const checkpoint = {
+      backendKind: "runner", driverKind: "pi_rpc", sessionId: "provider-thread-1",
+      providerSessionId: "provider-thread-1", activeTurnId: null,
+      identity: { runId: input.failedRunOwnSession ? runId : priorRunId, companyId, agentId, issueId,
+        sessionId: input.checkpointSessionId ?? sessionId },
+      terminal: { turnTerminalState: "completed" },
+    };
+    if (!prior) await db.insert(heartbeatRuns).values([
+      { id: priorRunId, companyId, agentId, status: "succeeded", runtimeMode: "native", nativeIssueId: issueId,
+        invocationSource: "assignment", triggerDetail: "system", contextSnapshot: { issueId }, responsibleUserId: owner,
+        sessionIdAfter: sessionId, nativeSessionId: sessionId, driverKind: "pi_rpc",
+        runnerProfileJson: { sessionCheckpoint: checkpoint },
+        createdAt: new Date(now - 400_000), startedAt: new Date(now - 399_000), finishedAt: new Date(now - 340_000) },
+    ]);
+    const wakeCommentId = input.wake?.commentId ?? (input.wake?.reason === "issue_commented" ? comment!.id : undefined);
+    let wakeId: string | undefined;
+    if (input.wake) {
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "automation", triggerDetail: "system",
+        reason: input.wake.reason, status: "finished", requestedByActorType: input.wake.actorType,
+        requestedByActorId: input.wake.actorId ?? null,
+        payload: { issueId, ...(wakeCommentId ? { commentId: wakeCommentId } : {}) } }).returning();
+      wakeId = wake!.id;
+    }
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "failed", runtimeMode: "native", nativeIssueId: issueId,
+      issueId, wakeupRequestId: wakeId, invocationSource: input.wake?.actorType === "system" ? "assignment" : "automation",
+      triggerDetail: input.wake?.actorType === "system" ? "system" : "manual",
+      responsibleUserId: input.wake?.actorType === "system" ? commenter : (input.wake?.actorId ?? commenter),
+      contextSnapshot: { issueId, taskId: issueId,
+        wakeReason: input.wake?.reason ?? "issue_assigned",
+        ...(wakeCommentId ? { wakeCommentId, commentId: wakeCommentId } : {}) },
+      sessionIdBefore: sessionId, errorCode, nativePhase: "terminal_failure", error,
+      nextEventSeq: input.failedAfterTurn ? 3 : 2,
+      driverKind: input.failedRunOwnSession ? "pi_rpc" : null,
+      nativeSessionId: input.failedRunOwnSession ? sessionId : null,
+      runnerProfileJson: { ...(!prior ? { sessionCheckpoint: checkpoint } : {}),
+        ...(input.workspaceFinalizationPending ? { nativeWorkspaceFinalizationOwner: "cleanup-pending" } : {}) },
+      createdAt: new Date(now), startedAt: new Date(now), finishedAt: new Date(now) });
+    if (wakeId) await db.update(agentWakeupRequests).set({ runId }).where(wakeWhere(wakeId));
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "terminal_failure", failureCode: errorCode,
+      recoveryState: "blocked" });
+    if (!prior) await db.insert(agentTaskSessions).values({ companyId, agentId, adapterType: "paperclip_runner", taskKey: issueId,
+      sessionParamsJson: { sessionId }, sessionDisplayId: sessionId,
+      lastRunId: input.lastRunId === "failed" ? runId : priorRunId });
+    if (input.failedAfterTurn) {
+      await db.insert(heartbeatRunEvents).values([
+        { companyId, runId, agentId, eventType: "turn.started", stream: "provider", level: "info", message: "turn started",
+          payload: { turnId: "turn-1" }, seq: 1 },
+        { companyId, runId, agentId, eventType: "native.remote_runner_recovery_failed", stream: "system", level: "warn",
+          message: "runner process is not running", seq: 2,
+          payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", providerTurnIssued: true } } },
+      ]);
+    } else {
+      await db.insert(heartbeatRunEvents).values({ companyId, runId, agentId, eventType: "native.remote_runner_recovery_failed",
+        stream: "system", level: "warn", message: "runner process is not running", seq: 1,
+        payload: { remoteRunnerRecovery: { stage: "process_verification", reason: "process_not_running", providerTurnIssued: false } } });
+    }
+    const [action] = await db.insert(issueRecoveryActions).values({ companyId, sourceIssueId: issueId, kind: "active_run_watchdog",
+      status: "active", ownerType: "board", returnOwnerAgentId: agentId, cause: "native_continuation_requires_reconciliation",
+      fingerprint: `native-continuation:${runId}`, nextAction: "Waiting for execution recovery.",
+      maxAttempts: 3, evidence: { runId, originalFailureCode: errorCode, nativeFailureBlock: { runId, statusVersion: 4 } } }).returning();
+    return { issueId, priorRunId, runId, sessionId, actionId: action!.id, commentId: comment!.id };
+  }
+
+  async function occupySlot() {
+    const [other] = await db.insert(issues).values({ companyId, title: "Other work", status: "in_progress", assigneeAgentId: agentId }).returning();
+    await db.insert(heartbeatRuns).values({ companyId, agentId, issueId: other!.id, status: "running", contextSnapshot: { issueId: other!.id } });
+  }
+
+  async function deliver() {
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+    await deliverReconciledExecutions(db, heartbeat.wakeup);
+  }
+
+  // (a) + (b) A system wake after a non-owner person's comment, failing before provider work and before any workspace
+  // export. Today the automatic Retry is requested under the newest commenter's user id and starts a fresh session.
+  realProcessIt("retries a system wake's pre-provider failure under the task owner, never the newest commenter, and resumes the kept conversation", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: false,
+      wake: { actorType: "system", reason: "issue_assigned" } });
+    await db.delete(issueRecoveryActions).where(holdWhere(f.actionId));
+    const retry = await requestInterruptedNativeTurnRetry(db, f.runId);
+    expect(retry).toMatchObject({ requested: true });
+    const requestId = (retry as { requestId: string }).requestId;
+    const [receipt] = await db.select().from(agentWakeupRequests).where(wakeWhere(requestId));
+    expect.soft(receipt?.requestedByActorId, "the retry's acting user is the task owner, not the newest commenter").toBe(owner);
+    const [activity] = await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+      eq(activityLog.entityId, f.issueId), eq(activityLog.action, "issue.retry_requested")));
+    expect.soft(activity?.details).toMatchObject({ initiatedBy: "restart_recovery", onBehalfOfUserId: owner });
+    expect.soft(JSON.stringify(activity?.details)).not.toContain(commenter);
+    await occupySlot();
+    await heartbeat.resumeTaskRetry(companyId, requestId);
+    const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'taskRetryRequestId' = ${requestId}`));
+    await heartbeat.drainActiveRunExecutions();
+    expect.soft(next, "the automatic retry run").toBeDefined();
+    expect.soft(next!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect.soft(next!.sessionIdBefore).toBe(f.sessionId);
+  }, 60_000);
+
+  // (c) + (b) A kept conversation whose run failed after a provider turn ran (not only on a controller lease) and
+  // exported no workspace. The recovery continuation must name the session kept, keep the isolation (fresh workspace)
+  // apart from the session, and deliver a retry run that resumes the conversation in a fresh isolated workspace.
+  realProcessIt("keeps the conversation, not starts a fresh session, for a recovery continuation after a turn ran with no workspace export", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed",
+      workspaceFinalizationPending: true, issueStatus: "blocked" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "fresh_isolated_workspace" });
+    const [hold] = await db.select().from(issueRecoveryActions).where(holdWhere(f.actionId));
+    expect(hold!.evidence.freshContinuation).toMatchObject({ isolation: "fresh_isolated_workspace", session: "kept" });
+    await occupySlot();
+    await deliver();
+    const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${f.runId}`));
+    await heartbeat.drainActiveRunExecutions();
+    expect(next, "the continuation run").toBeDefined();
+    expect(next!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(next!.sessionIdBefore).toBe(f.sessionId);
+    expect(next!.contextSnapshot?.freshContinuationIsolation).toBe(f.actionId);
+    expect(next!.responsibleUserId).toBe(owner);
+  }, 60_000);
+
+  // A run that failed with native_continuation_requires_reconciliation and a kept conversation continues that same
+  // conversation from its last saved point: recovery must not call it fresh while a saved checkpoint can be accepted.
+  realProcessIt("continues the saved conversation when recovery resolves a native_continuation_requires_reconciliation failure", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: true, errorCode: "native_continuation_requires_reconciliation",
+      error: "native session requires reconciliation", failedRunOwnSession: true, lastRunId: "failed",
+      workspaceFinalizationPending: true, issueStatus: "blocked" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded", isolation: "fresh_isolated_workspace" });
+    const [hold] = await db.select().from(issueRecoveryActions).where(holdWhere(f.actionId));
+    expect(hold!.resolutionNote).toBe("continued_kept_from_last_saved");
+    await occupySlot();
+    await deliver();
+    const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'previousRunId' = ${f.runId}`));
+    await heartbeat.drainActiveRunExecutions();
+    expect(next, "the continuation run").toBeDefined();
+    expect(next!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(next!.sessionIdBefore).toBe(f.sessionId);
+  }, 60_000);
+
+  // (d) The saved person wake (the newest commenter's own deferred message) is the continuation carrier. It must not
+  // be rewritten to force a fresh session when the task's conversation is kept; it continues the kept conversation.
+  realProcessIt("does not rewrite a saved person wake to force a fresh session when the task has a kept conversation", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed" });
+    const context = await saveAndRecoverComment(f);
+    expect(context.forceFreshSession).not.toBe(true);
+    expect(context.previousRunId).toBe(f.runId);
+    expect(context.savedInputFreshContinuation).toMatchObject({ sourceRunId: f.runId });
+    await occupySlot();
+    await deliver();
+    await heartbeat.resumeQueuedRuns();
+    await heartbeat.drainActiveRunExecutions();
+    const [next] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId),
+      sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${f.issueId}`, sql`${heartbeatRuns.id} <> ${f.runId}`,
+      sql`${heartbeatRuns.id} <> ${f.priorRunId}`));
+    expect(next, "the saved-input continuation run").toBeDefined();
+    expect(next!.contextSnapshot?.forceFreshSession).not.toBe(true);
+    expect(next!.sessionIdBefore).toBe(f.sessionId);
+    expect(next!.responsibleUserId, "the saved-input continuation acts for the task owner, not the commenter").toBe(owner);
+  }, 60_000);
+
+  // A checkpoint that cannot be accepted (it names another session) must not silently be called kept: the task records
+  // a named reason for starting fresh.
+  realProcessIt("names why the kept conversation cannot continue when the saved checkpoint cannot be accepted", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed",
+      checkpointSessionId: randomUUID(), issueStatus: "blocked" });
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "recorded" });
+    const [hold] = await db.select().from(issueRecoveryActions).where(holdWhere(f.actionId));
+    const fresh = hold!.evidence.freshContinuation as Record<string, unknown>;
+    expect(fresh.session).not.toBe("kept");
+    expect(fresh.sessionKeepRefusal).toMatchObject({ code: "native_session_checkpoint_mismatch" });
+    expect(String(hold!.nextAction)).toContain("native_session_checkpoint_mismatch");
+  }, 60_000);
+
+  async function saveAndRecoverComment(f: Awaited<ReturnType<typeof keptConversationTask>>) {
+    const [savedWake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+      reason: "issue_commented", status: "deferred_issue_execution", requestedByActorType: "user", requestedByActorId: commenter,
+      payload: { issueId: f.issueId, commentId: f.commentId, _paperclipWakeContext: { issueId: f.issueId, taskId: f.issueId,
+        wakeCommentId: f.commentId, commentId: f.commentId, wakeCommentIds: [f.commentId], wakeReason: "issue_commented",
+        source: "issue.comment" } } }).returning();
+    expect(await ensureFreshContinuation(db, { companyId, runId: f.runId, trigger: "held_recovery" }))
+      .toMatchObject({ kind: "continued", delivery: "saved_input" });
+    const [wake] = await db.select().from(agentWakeupRequests).where(wakeWhere(savedWake!.id));
+    return (wake!.payload as { _paperclipWakeContext?: Record<string, unknown> })._paperclipWakeContext ?? {};
+  }
+
+  realProcessIt("a restart before provider work resumes the prior writer's unrevoked checkpoint", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: false, realPrior: true });
+    const context = await saveAndRecoverComment(f);
+    expect.soft(context.forceFreshSession).not.toBe(true);
+    await deliver();
+    await drain();
+    const all = await runs(f.issueId);
+    expect(all).toHaveLength(3);
+    expect(all.at(-1)).toMatchObject({ status: "succeeded", nativeSessionId: f.sessionId, responsibleUserId: owner });
+    expect(await opens()).toEqual([`thread/start:thread-${f.sessionId}`, `thread/resume:thread-${f.sessionId}`]);
+  }, 60_000);
+
+  realProcessIt("acts for the task owner after a forced start-over and resumes that conversation on the next ordinary run", async () => {
+    const f = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed",
+      checkpointSessionId: randomUUID(), issueStatus: "blocked" });
+    const context = await saveAndRecoverComment(f);
+    expect(context.forceFreshSession).toBe(true);
+    expect.soft(context.responsibleUserId).toBe(owner);
+    await deliver();
+    await drain();
+    const [startOver] = (await runs(f.issueId)).filter(run => run.id !== f.runId && run.id !== f.priorRunId);
+    expect(startOver?.status).toBe("succeeded");
+    expect.soft(startOver!.responsibleUserId).toBe(owner);
+    const saved = await pointer(f.issueId);
+    expect(saved.lastRunId).toBe(startOver!.id);
+    expect(saved.sessionParamsJson?.sessionId).toBe(startOver!.nativeSessionId);
+    expect.soft(String(saved.sessionParamsJson?.paperclipAiCredentialIdentity).split(":").slice(0, 2)).toEqual([grantId, owner]);
+    await reopen(f.issueId);
+    await heartbeat.wakeup(agentId, { source: "automation", triggerDetail: "system", reason: "issue_monitor_due",
+      payload: { issueId: f.issueId }, contextSnapshot: { issueId: f.issueId, taskId: f.issueId,
+        wakeReason: "issue_monitor_due", source: "issue.monitor" } });
+    await drain();
+    const ordinary = (await runs(f.issueId)).at(-1)!;
+    expect(ordinary.id).not.toBe(startOver!.id);
+    expect(ordinary).toMatchObject({ status: "succeeded", responsibleUserId: owner, nativeSessionId: startOver!.nativeSessionId });
+    expect(ordinary.resultJson?.configFreshness).toMatchObject({ session: { reset: false, taskSessionReused: true } });
+    expect((await pointer(f.issueId)).lastRunId).toBe(ordinary.id);
+    expect(await opens()).toEqual([`thread/start:thread-${startOver!.nativeSessionId}`, `thread/resume:thread-${startOver!.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt("an explicit pending workspace choice still resets the conversation at admission", async () => {
+    const { first, issueId } = await start();
+    const [task] = await db.select().from(issues).where(taskWhere(issueId));
+    const requested = await executionWorkspaceService(db).selectTaskWorkspace({ companyId, issueId,
+      actor: { type: "board", source: "local_implicit", isInstanceAdmin: true }, selection: { kind: "task_directory" },
+      expectedBindingRevision: task!.workspaceBindingRevision, requestKey: randomUUID() });
+    expect(requested.kind).toBe("scheduled");
+    const next = await manual(issueId);
+    expect(next.status).toBe("succeeded");
+    expect(next.resultJson?.configFreshness).toMatchObject({ session: { reset: true,
+      resetReasons: expect.arrayContaining(["the task workspace selection changed"]) } });
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${first.nativeSessionId}`, `thread/start:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt.each(["explicit", "ordinary", "incompatible", "different workspace"] as const)("after a forced-fresh Retry, workspace selection: %s", async choice => {
+    const { first, issueId } = await start();
+    const [initial] = await db.select().from(issues).where(taskWhere(issueId));
+    expect(initial!.executionWorkspaceId).toBeTruthy();
+    const editor = { actorUserId: owner, companyGuard: companyId,
+      workspaceSelectionActor: { type: "board" as const, source: "session" as const, userId: owner, companyIds: [companyId] } };
+    await issueService(db).update(issueId, { ...editor, executionWorkspaceSettings: { sharedWorkspaceConcurrency: "serialize" } });
+    const receipt = await requestTaskRetry({ db, companyId, issueId, observedRunId: first.id, actorId: owner,
+      actorSource: "session", idempotencyKey: randomUUID() });
+    expect(receipt.requestId).toBeTruthy();
+    await heartbeat.resumeTaskRetry(companyId, receipt.requestId!);
+    await drain();
+    const retry = (await runs(issueId)).at(-1)!;
+    expect(retry).toMatchObject({ status: "succeeded", contextSnapshot: { forceFreshSession: true } });
+    expect(retry.nativeSessionId).not.toBe(first.nativeSessionId);
+    await reopen(issueId);
+    // The Retry gets an isolated workspace. The same update as a board PATCH returns the task to
+    // its original workspace, except in the control that exercises native workspace refusal.
+    const restored = await issueService(db).update(issueId, { ...editor,
+      executionWorkspaceSettings: choice === "incompatible" ? { sharedWorkspaceConcurrency: "allow" } : null,
+      ...(choice !== "different workspace" ? { executionWorkspaceId: initial!.executionWorkspaceId,
+        executionWorkspacePreference: initial!.executionWorkspacePreference } : {}),
+    });
+    expect(restored!.executionWorkspaceId === initial!.executionWorkspaceId).toBe(choice !== "different workspace");
+    const explicit = choice !== "ordinary";
+    const next = await manual(issueId, explicit ? first.id : undefined);
+    if (choice === "incompatible" || choice === "different workspace") {
+      const reason = choice === "incompatible" ? "configuration" : "checkpoint";
+      expect(next).toMatchObject({ status: "failed", errorCode: "native_checkpoint_resume_refused" });
+      expect(next.error).toContain(reason);
+      const [task] = await db.select().from(issues).where(taskWhere(issueId));
+      expect(await taskInterruptionPresentation(db, task!)).toMatchObject({ state: "failed", canRetry: false,
+        retryWait: { reason: "native_checkpoint_resume_refused", message: expect.stringContaining(reason) } });
+      expect(await pointer(issueId)).toMatchObject({ lastRunId: retry.id, sessionParamsJson: { sessionId: retry.nativeSessionId } });
+      expect(await runs(issueId)).toHaveLength(3);
+      expect(await opens()).toHaveLength(2);
+      return;
+    }
+    expect(next.status).toBe("succeeded");
+    if (explicit) {
+      expect(next.contextSnapshot?.resumeFromRunId).toBe(first.id);
+      expect.soft(next.contextSnapshot?.resumeSessionParams).toMatchObject({ sessionId: first.nativeSessionId });
+      expect.soft((await pointer(issueId)).sessionParamsJson?.sessionId).toBe(first.nativeSessionId);
+    }
+    expect(next.id).not.toBe(retry.id);
+    expect.soft(next.resultJson?.configFreshness).toMatchObject({ session: { reset: !explicit,
+      changedCategories: ["workspaceConfig"] } });
+    expect.soft(next.nativeSessionId === first.nativeSessionId).toBe(explicit);
+    expect(next.nativeSessionId).not.toBe(retry.nativeSessionId);
+    expect(await opens()).toEqual([`thread/start:thread-${first.nativeSessionId}`, `thread/start:thread-${retry.nativeSessionId}`,
+      `${explicit ? "thread/resume" : "thread/start"}:thread-${next.nativeSessionId}`]);
+  }, 60_000);
+
+  realProcessIt("names a reset rather than resuming a different task's conversation", async () => {
+    const another = await start();
+    const { first, issueId } = await start();
+    const next = await manual(issueId, another.first.id);
+    expect.soft(next.contextSnapshot?.resumeSessionParams).toBeUndefined();
+    expect(next.id).not.toBe(first.id);
+    expect(next.status).toBe("succeeded");
+    expect(next.resultJson?.configFreshness).toMatchObject({ session: { reset: true,
+      resetReasons: expect.arrayContaining(["the selected run does not belong to this task or conversation"]) } });
+    expect(next.nativeSessionId).not.toBe(another.first.nativeSessionId);
+    expect(next.nativeSessionId).not.toBe(first.nativeSessionId);
+    expect((await opens()).at(-1)).toBe(`thread/start:thread-${next.nativeSessionId}`);
+  }, 60_000);
+
+  // Controls: an explicit person reset still starts fresh, and a person's own comment retry keeps its actor.
+  realProcessIt("keeps an explicit person reset fresh and a person's own retry actor", async () => {
+    const reset = await keptConversationTask({ failedAfterTurn: true, failedRunOwnSession: true, lastRunId: "failed" });
+    await db.delete(issueRecoveryActions).where(holdWhere(reset.actionId));
+    await occupySlot();
+    const personWake = await heartbeat.wakeup(agentId, { source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+      requestedByActorType: "user", requestedByActorId: commenter,
+      payload: { issueId: reset.issueId, commentId: reset.commentId },
+      contextSnapshot: { issueId: reset.issueId, taskId: reset.issueId, wakeReason: "issue_commented",
+        commentId: reset.commentId, wakeCommentId: reset.commentId, forceFreshSession: true } });
+    await heartbeat.drainActiveRunExecutions();
+    expect(personWake, "the person's explicit fresh run").toBeDefined();
+    if (personWake) {
+      const [run] = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, personWake.id)));
+      expect(run!.contextSnapshot?.forceFreshSession).toBe(true);
+      expect(run!.responsibleUserId).toBe(commenter);
+    }
+    // The person's own comment retry (non-system wake) is still requested on their behalf.
+    const own = await keptConversationTask({ failedAfterTurn: false,
+      wake: { actorType: "user", actorId: commenter, reason: "issue_commented" } });
+    const ownRetry = await requestInterruptedNativeTurnRetry(db, own.runId);
+    expect(ownRetry).toMatchObject({ requested: true });
+    const [ownReceipt] = await db.select().from(agentWakeupRequests).where(wakeWhere((ownRetry as { requestId: string }).requestId));
+    expect(ownReceipt?.requestedByActorId).toBe(commenter);
+  }, 60_000);
+});
