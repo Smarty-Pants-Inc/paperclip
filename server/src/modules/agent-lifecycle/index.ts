@@ -13,7 +13,7 @@ import { agentRecords } from "./adapters/records.js";
 import { assertRootDatabase, createLifecycleStore, pendingLifecycleWork, lifecycleSignalWait, requestAgentLifecycleRecheckInTransaction } from "./adapters/postgres.js";
 import { hasCompanyHoldMismatch, projectCompanyHolds } from "./adapters/company-policy.js";
 import { createLifecycleWorker } from "./application/worker.js";
-import type { LifecycleDriver } from "./application/ports.js";
+import type { LifecycleDriver, LifecycleAgent, LifecycleFailure } from "./application/ports.js";
 
 export { applyAgentPolicyHoldsInTransaction, releaseAgentLifecycleLeaseOfHolderInTransaction, requestAgentLifecycleRecheckInTransaction, wakeStoppingAgentLifecycleInTransaction } from "./adapters/postgres.js";
 export { companyHoldMismatch, fenceActiveCompanyAgentStopsInTransaction } from "./adapters/company-policy.js";
@@ -28,7 +28,12 @@ const wakes = new WeakMap<Db, () => void>();
 const workers = new WeakMap<Db, ReturnType<typeof createLifecycleWorker>>();
 export function configureAgentLifecycle(db: Db, effects: LifecycleEffects, driver: LifecycleDriver, canRun = () => true, onSettled?: () => void) {
   assertRootDatabase(db);
-  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun, onSettled);
+  // Fork: wire the durable lifecycle failure record into the worker.
+  const recordFailure = effects.recordLifecycleFailure
+    ? (agent: LifecycleAgent, context: LifecycleFailure, error: unknown) =>
+      effects.recordLifecycleFailure!(db, agent, context, error)
+    : undefined;
+  const worker = createLifecycleWorker(createLifecycleStore(db, effects), driver, effects.reportFailure, canRun, onSettled, recordFailure);
   workers.set(db, worker);
   return worker;
 }

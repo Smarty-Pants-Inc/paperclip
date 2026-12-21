@@ -255,7 +255,29 @@ async function getPiGatewaySelection(
     const credential = await service.runtimeCredential(selection);
     return route.auth === "api_key" ? { "x-api-key": credential } : { Authorization: `Bearer ${credential}` };
   };
-  return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id, headers, protocol: route.protocol };
+  return { config, model: config.model, url: aiRoutingBaseUrl(route, "pi_rpc"), connectionId: selection.connection.id,
+    connectionName: selection.connection.name, headers, protocol: route.protocol };
+}
+
+/** The shared gateway catalog read used by a settings write and by the held-run blocker. An unknown (down) catalog allows the model. */
+async function readPiGatewayCatalog(db: Db, agent: PiSelectionAgent, responsibleUserId: string | null, overrides: unknown, send: boolean) {
+  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, overrides);
+  if (!selection) return null;
+  const { config, model, protocol, connectionId, connectionName, headers } = selection;
+  // A Send makes no network call: it reads only a fresh cached gateway list.
+  const models = send ? peekGatewayModels(selection.url, connectionId) : await listGatewayModels(selection.url, headers, connectionId);
+  // Strip only the managed provider prefix. A namespaced gateway ID retains
+  // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
+  const id = model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
+  return { config, model, protocol, connectionId, connectionName, models, id };
+}
+
+/** The agent PATCH catalog check's refusal, as data for a read-only held-run blocker. */
+export async function readPiGatewayModelMismatch(db: Db, agent: PiSelectionAgent, responsibleUserId: string | null, overrides?: unknown) {
+  const state = await readPiGatewayCatalog(db, agent, responsibleUserId, overrides, false);
+  if (!state || !state.models || state.models.has(state.id)) return null;
+  return { model: state.model, connectionId: state.connectionId, connectionName: state.connectionName,
+    message: `Pi cannot use model ${JSON.stringify(state.model)}: not offered by the gateway` };
 }
 
 /** Start a refresh on chat open without holding up the response. */
@@ -283,15 +305,11 @@ export async function validatePiGatewayModelSelection(
 ): Promise<void> {
   const send = managedChat?.send;
   const effectiveOverrides = send ? normalizePiIssueModelSelection(agent, overrides) : overrides;
-  const selection = await getPiGatewaySelection(db, agent, responsibleUserId, effectiveOverrides);
-  if (!selection) return;
-  const { config, model, protocol, url, connectionId, headers } = selection;
   // A settings write keeps the bounded gateway preflight before persistence. An unknown gateway list allows the
   // model; the pinned levels below are local and are checked either way.
-  const models = send ? peekGatewayModels(url, connectionId) : await listGatewayModels(url, headers, connectionId);
-  // Strip only the managed provider prefix. A namespaced gateway ID retains
-  // all subsequent slashes (for example paperclip/qwen/qwen3 -> qwen/qwen3).
-  const id = model.startsWith("paperclip/") ? model.slice("paperclip/".length) : model;
+  const state = await readPiGatewayCatalog(db, agent, responsibleUserId, effectiveOverrides, Boolean(send));
+  if (!state) return;
+  const { config, model, protocol, connectionId, models, id } = state;
   if (models && !models.has(id)) {
     throw unprocessable(`Pi cannot use model ${JSON.stringify(model)}: not offered by the gateway`);
   }

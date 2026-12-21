@@ -10,6 +10,9 @@ export interface LifecycleAgent {
   lifecycleRequiredPluginIds: string[] | null;
   lifecycleError: string | null;
   lifecycleOperation: AgentLifecycleOperation | null;
+  // Fork: the failure record reads the agent's model and connection.
+  adapterConfig?: unknown;
+  runtimeConfig?: unknown;
 }
 
 export interface LifecycleStore {
