@@ -1,5 +1,5 @@
 import fs from "node:fs/promises";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
 
 test.setTimeout(90_000);
 
@@ -10,6 +10,7 @@ let issue: { id: string; identifier: string };
 let other: { id: string; identifier: string };
 let draftIssue: { id: string; identifier: string };
 let oldestCommentId: string;
+let newestCommentId: string;
 
 test.beforeAll(async ({ request }) => {
   const company = await (await request.post("/api/companies", { data: { name: `Layout acceptance ${Date.now()}` } })).json();
@@ -30,6 +31,7 @@ test.beforeAll(async ({ request }) => {
     });
     expect(response.ok()).toBeTruthy();
     if (i === 0) oldestCommentId = (await response.json()).id;
+    if (i === 159) newestCommentId = (await response.json()).id;
   }
   const interaction = await (await request.post(`/api/issues/${issue.id}/interactions`, {
     data: { kind: "request_confirmation", title: "Geometry review", payload: { version: 1, prompt: "Inspect the conversation." }, continuationPolicy: "none" },
@@ -41,25 +43,67 @@ async function ready(page: Page) {
   await expect(page.getByTestId("task-chat-thread").locator(':scope > [aria-busy="false"]')).toBeVisible({ timeout: 90_000 });
 }
 
-async function installMeasurements(page: Page) {
-  await page.addInitScript(() => {
+/** A linked row lands below the pinned task header, at the top of the reading area. */
+async function linkedTargetError(target: Locator) {
+  return target.evaluate((el) => {
+    const scroller = document.querySelector('[data-testid="task-chat-scroller"]')!;
+    const pinned = scroller.querySelector('[data-pinned-thread-header]')?.getBoundingClientRect().height ?? 0;
+    return Math.abs(el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - pinned);
+  });
+}
+
+type LayoutFrame = {
+  busy: string | null | undefined;
+  anchor?: string;
+  offset: number | null;
+  newestVisible: boolean;
+  dockVisible: boolean;
+};
+
+async function installMeasurements(page: Page, newestId?: string) {
+  await page.addInitScript((latest) => {
     const evidence = { frames: [] as unknown[], shifts: [] as unknown[] };
     Object.assign(window, { taskLayoutEvidence: evidence });
     new PerformanceObserver((list) => {
       evidence.shifts.push(...list.getEntries().map((e) => e.toJSON()));
     }).observe({ type: "layout-shift", buffered: true });
-    const sample = () => {
-      const scroller = document.querySelector('[data-testid="task-chat-scroller"]');
-      const busy = document.querySelector('[data-testid="task-chat-thread"] > [aria-busy]');
-      if (scroller) {
-        const viewport = scroller.getBoundingClientRect();
-        const row = [...scroller.querySelectorAll<HTMLElement>("[data-thread-anchor]")].find((el) => el.getBoundingClientRect().bottom > viewport.top);
-        evidence.frames.push({ time: performance.now(), busy: busy?.getAttribute("aria-busy"), top: scroller.scrollTop, width: viewport.width, fonts: document.fonts.status, rows: scroller.querySelectorAll("[data-thread-anchor]").length, height: scroller.scrollHeight, anchor: row?.dataset.threadAnchor, offset: row ? row.getBoundingClientRect().top - viewport.top : null });
-      }
-      requestAnimationFrame(sample);
+    const visible = (node: Element | null, top: number, bottom: number) => {
+      if (!node?.checkVisibility({ visibilityProperty: true, opacityProperty: true })) return false;
+      const rect = node.getBoundingClientRect();
+      return rect.height > 0 && rect.width > 0 && rect.bottom > top && rect.top < bottom;
     };
-    requestAnimationFrame(sample);
-  });
+    const sample = (scroller: Element) => {
+      const viewport = scroller.getBoundingClientRect();
+      const busy = document.querySelector('[data-testid="task-chat-thread"] > [aria-busy]');
+      const row = [...scroller.querySelectorAll<HTMLElement>("[data-thread-anchor]")].find((el) => el.getBoundingClientRect().bottom > viewport.top);
+      const newestVisible = !!latest && visible(document.getElementById(`comment-${latest}`), viewport.top, viewport.bottom);
+      const dockVisible = !!latest && visible(document.querySelector('[data-testid="task-chat-composer-dock"]'), 0, innerHeight);
+      evidence.frames.push({ time: performance.now(), busy: busy?.getAttribute("aria-busy"), newestVisible, dockVisible, top: scroller.scrollTop, width: viewport.width, fonts: document.fonts.status, rows: scroller.querySelectorAll("[data-thread-anchor]").length, height: scroller.scrollHeight, anchor: row?.dataset.threadAnchor, offset: row ? row.getBoundingClientRect().top - viewport.top : null });
+    };
+    const tick = () => {
+      // Capture the element in this frame: a task posted by the previous
+      // page can otherwise measure the new scroller before its first layout.
+      const scroller = document.querySelector('[data-testid="task-chat-scroller"]');
+      if (scroller) {
+        if (latest) setTimeout(() => sample(scroller), 0); // after layout and ResizeObserver
+        else sample(scroller);
+      }
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  }, newestId);
+}
+
+async function expectStableReveal(page: Page) {
+  const frames = await page.evaluate(() => (window as unknown as { taskLayoutEvidence: { frames: LayoutFrame[] } }).taskLayoutEvidence.frames);
+  const firstNewest = frames.find((frame) => frame.newestVisible);
+  expect(firstNewest, "the newest message must enter the viewport").toBeDefined();
+  expect(firstNewest?.dockVisible, "the dock must be visible on the first painted frame with the newest message").toBe(true);
+  const visibleFrames = frames.filter((frame) => frame.busy === "false");
+  expect(visibleFrames.length).toBeGreaterThan(2);
+  expect(new Set(visibleFrames.map((frame) => frame.anchor)).size).toBe(1);
+  const offsets = visibleFrames.map((frame) => frame.offset ?? Number.NaN);
+  expect(Math.max(...offsets) - Math.min(...offsets)).toBeLessThanOrEqual(2);
 }
 
 test.afterEach(async ({ page }, info) => {
@@ -72,7 +116,7 @@ test.afterEach(async ({ page }, info) => {
 });
 
 test("Inbox click reveals once after reordered initial responses; refresh retains rows", async ({ page }) => {
-  await installMeasurements(page);
+  await installMeasurements(page, newestCommentId);
   // Exercise the separate reads: a failed chat bootstrap (the list's preload
   // and the open's own) falls back to them.
   await page.route(/\/chat-bootstrap(?:\?|$)/, (route) => route.abort());
@@ -92,39 +136,38 @@ test("Inbox click reveals once after reordered initial responses; refresh retain
   const scroller = page.getByTestId("task-chat-scroller");
   await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
   await page.waitForTimeout(1200);
-  const frames = await page.evaluate(() => (window as unknown as { taskLayoutEvidence: { frames: { busy: string; top: number; anchor: string; offset: number }[] } }).taskLayoutEvidence.frames);
-  const visibleFrames = frames.filter((frame) => frame.busy === "false");
-  expect(visibleFrames.length).toBeGreaterThan(2);
-  expect(new Set(visibleFrames.map((f) => f.anchor)).size).toBe(1);
-  expect(Math.max(...visibleFrames.map((f) => f.offset)) - Math.min(...visibleFrames.map((f) => f.offset))).toBeLessThanOrEqual(2);
+  await expectStableReveal(page);
 });
 
 test("a task the list preloaded reveals once at the latest message, without its own chat reads", async ({ page }) => {
-  await installMeasurements(page);
+  await installMeasurements(page, newestCommentId);
   const preloaded = page.waitForResponse(response => /\/chat-bootstrap\?/.test(response.url()) && response.ok(), { timeout: 90_000 });
   await page.goto(`/${prefix}/inbox/all`);
   const link = page.getByRole("link", { name: new RegExp(`Open ${issue.identifier}:`) });
   await expect(link).toBeVisible({ timeout: 90_000 });
   await preloaded;
-  const chatReads: string[] = [];
-  let opening = true;
+  const chatReads: Request[] = [];
   page.on("request", request => {
-    if (opening && /\/api\/issues\/[^/]+\/(recent-comments|activity|runs|interactions|attachments)(\?|$)/.test(request.url())) chatReads.push(request.url());
+    if (/\/api\/issues\/[^/]+\/(recent-comments|activity|runs|interactions|attachments)(\?|$)/.test(request.url())) chatReads.push(request);
+  });
+  // Mark the actual reveal in the browser, not when Playwright later observes it.
+  await page.evaluate(() => {
+    const observer = new MutationObserver(() => {
+      if (!document.querySelector('[data-testid="task-chat-thread"] > [aria-busy="false"]')) return;
+      performance.mark("chat-revealed");
+      observer.disconnect();
+    });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-busy"] });
   });
   await link.click();
   await ready(page);
-  // Later refreshes (such as after the task is marked read) are not part of the open.
-  opening = false;
   const scroller = page.getByTestId("task-chat-scroller");
   await expect.poll(() => scroller.evaluate((el) => el.scrollHeight - el.scrollTop - el.clientHeight)).toBeLessThan(2);
   await page.waitForTimeout(1200);
-  const frames = await page.evaluate(() => (window as unknown as { taskLayoutEvidence: { frames: { busy: string; anchor: string; offset: number }[] } }).taskLayoutEvidence.frames);
-  const visibleFrames = frames.filter((frame) => frame.busy === "false");
-  expect(visibleFrames.length).toBeGreaterThan(2);
-  expect(new Set(visibleFrames.map((f) => f.anchor)).size).toBe(1);
-  expect(Math.max(...visibleFrames.map((f) => f.offset)) - Math.min(...visibleFrames.map((f) => f.offset))).toBeLessThanOrEqual(2);
-  // The open rendered from the preloaded cache instead of reading the chat again.
-  expect(chatReads).toEqual([]);
+  await expectStableReveal(page);
+  const revealedAt = await page.evaluate(() => performance.timeOrigin + performance.getEntriesByName("chat-revealed", "mark")[0]!.startTime);
+  // Include reads started before reveal even when they finish after it.
+  expect(chatReads.filter(request => request.timing().startTime <= revealedAt).map(request => request.url())).toEqual([]);
 });
 
 test("reading anchor survives late media, composer resizing, older history and browser Back", async ({ page }) => {
@@ -188,11 +231,7 @@ test("explicit comment links resolve older pages before revealing at the target"
   await ready(page);
   const target = page.locator(`[id="comment-${oldestCommentId}"]`);
   await expect(target).toBeVisible();
-  await expect.poll(async () => {
-    const row = await target.boundingBox();
-    const viewport = await page.getByTestId("task-chat-scroller").boundingBox();
-    return Math.abs(row!.y - viewport!.y);
-  }).toBeLessThanOrEqual(2);
+  await expect.poll(() => linkedTargetError(target)).toBeLessThanOrEqual(2);
 });
 
 test("a loaded comment target positions after the reveal deadline when live-run metadata stalls", async ({ page }) => {
@@ -209,8 +248,7 @@ test("a loaded comment target positions after the reveal deadline when live-run 
     await expect(page.getByText("Some task history is still loading.", { exact: true })).toBeVisible();
     const target = page.locator(`[id="comment-${oldestCommentId}"]`);
     await expect(target).toBeVisible();
-    await expect.poll(() => target.evaluate(el => Math.abs(el.getBoundingClientRect().top - document.querySelector('[data-testid="task-chat-scroller"]')!.getBoundingClientRect().top)))
-      .toBeLessThanOrEqual(2);
+    await expect.poll(() => linkedTargetError(target)).toBeLessThanOrEqual(2);
     await expect(page.getByTestId("task-chat-composer-stack").locator('[contenteditable="true"]')).toBeVisible();
   } finally { release(); }
 });
@@ -229,8 +267,7 @@ test("a late linked comment positions after the reveal deadline without losing t
     const originalEditor = await editor.elementHandle();
     release();
     await expect(target).toBeVisible();
-    await expect.poll(() => target.evaluate(el => Math.abs(el.getBoundingClientRect().top - document.querySelector('[data-testid="task-chat-scroller"]')!.getBoundingClientRect().top)))
-      .toBeLessThanOrEqual(2);
+    await expect.poll(() => linkedTargetError(target)).toBeLessThanOrEqual(2);
     await expect(editor).toHaveText("Keep this draft while the linked comment loads.");
     expect(await originalEditor!.evaluate(element => element.isConnected)).toBe(true);
   } finally { release(); }
@@ -301,7 +338,12 @@ test("mobile reduced-motion cold open and rapid task switching", async ({ page }
   const scroller = page.getByTestId("task-chat-scroller");
   const distanceToLatest = () => scroller.evaluate(el => el.scrollHeight - el.scrollTop - el.clientHeight);
   await expect.poll(distanceToLatest).toBeLessThan(2);
-  await scroller.evaluate(el => { el.scrollTop = 1200; });
+  const latestTop = await scroller.evaluate(el => el.scrollHeight - el.clientHeight);
+  // Scroll away with a real reader input: programmatic scrollTop changes are
+  // treated as layout clamps, not the person leaving the latest message.
+  await scroller.hover();
+  await page.mouse.wheel(0, -800);
+  await expect.poll(() => scroller.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop)).toBeGreaterThan(100);
   await page.waitForTimeout(100);
   const saved = await scroller.evaluate(el => el.scrollTop);
   await page.reload();
@@ -311,7 +353,8 @@ test("mobile reduced-motion cold open and rapid task switching", async ({ page }
   await page.goto(`/${prefix}/issues/${other.identifier}`);
   await ready(page);
   await expect(page.getByText("Historical message 159", { exact: true })).not.toBeAttached();
-  expect(saved).toBe(1200);
+  expect(saved).toBeGreaterThan(0);
+  expect(saved).toBeLessThan(latestTop - 100);
 });
 
 for (const mobile of [false, true]) {
@@ -331,8 +374,7 @@ for (const mobile of [false, true]) {
     await page.getByRole("link", { name: "Read the oldest message", exact: true }).click();
     const target = page.locator(`[id="comment-${oldestCommentId}"]`);
     await expect(target).toBeAttached();
-    const targetOffset = () => target.evaluate(el => el.getBoundingClientRect().top - document.querySelector('[data-testid="task-chat-scroller"]')!.getBoundingClientRect().top);
-    await expect.poll(async () => Math.abs(await targetOffset())).toBeLessThanOrEqual(2);
+    await expect.poll(() => linkedTargetError(target)).toBeLessThanOrEqual(2);
     expect(await originalThread!.evaluate((el) => el === document.querySelector('[data-testid="task-chat-thread"]'))).toBe(true);
     await page.goBack();
     await expect.poll(async () => Math.abs(await page.evaluate(before => {

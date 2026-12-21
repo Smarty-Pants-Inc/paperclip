@@ -227,11 +227,15 @@ test("late provider metadata keeps saved PR card geometry stable", async ({ page
   try {
     await page.goto(`/${fixture.prefix}/issues/${fixture.identifier}`);
     await ready(page);
-    const cards = page.getByTestId("task-chat-rich-work-product-pull_request");
+    // Artifacts V1 renders saved work products as resource rows in every instance.
+    const cards = page.getByTestId("task-chat-resource-deliverable");
     await expect(cards).toHaveCount(3);
+    await expect(cards.first()).toContainText("Investigation fix 1");
     const before = await cards.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().height));
+    const refreshed = page.waitForResponse(response => response.url().includes("/work-products?refreshPullRequests=true") && response.ok());
     release();
-    await expect(cards.first()).toContainText("+78");
+    await (await refreshed).finished();
+    await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => setTimeout(resolve, 0))));
     const after = await cards.evaluateAll(elements => elements.map(element => element.getBoundingClientRect().height));
     expect(after).toEqual(before);
   } finally { release(); }
@@ -260,9 +264,12 @@ test("the selected responder stays mounted through comment acknowledgement and l
     let first: Element | null = null;
     Object.assign(window, { responderFrames: frames });
     const sample = () => {
-      const identity = document.querySelector('[data-testid="task-chat-live-transcript"] [data-testid="task-chat-agent-identity"]');
-      first ??= identity;
-      if (first) frames.push({ visible: !!identity && identity.getBoundingClientRect().height > 0, same: first === identity });
+      // Standalone startup shows the responder in the status line, not a
+      // transcript header; the avatar must stay one mounted visible node.
+      const avatar = document.querySelector('[data-testid="task-chat-status-avatar"] [role="img"]')
+        ?? document.querySelector('[data-testid="task-chat-status-avatar"]');
+      first ??= avatar;
+      if (first) frames.push({ visible: !!avatar && avatar.getBoundingClientRect().height > 0, same: first === avatar });
       requestAnimationFrame(sample);
     };
     requestAnimationFrame(sample);
@@ -285,12 +292,15 @@ test("the selected responder stays mounted through comment acknowledgement and l
       [issue.id, issue.identifier].some(ref => new URL(response.url()).pathname === `/api/issues/${ref}`));
     await page.getByTestId("task-chat-composer-send").click();
     expect((await saved).ok()).toBeTruthy();
-    const identity = page.getByTestId("task-chat-live-transcript").getByTestId("task-chat-agent-identity");
-    await expect(identity).toHaveText(agent.name);
+    // Standalone startup feedback is one status with the selected responder's
+    // avatar, not a transcript identity header until content exists.
+    const startupAvatar = page.getByTestId("task-chat-status-avatar").locator('[role="img"]');
+    await expect(startupAvatar).toHaveAttribute("aria-label", agent.name);
+    await expect(page.getByTestId("task-chat-live-transcript").getByTestId("task-chat-agent-identity")).toHaveCount(0);
     await page.screenshot({ path: info.outputPath("startup.png") });
     release();
-    await expect(page.getByTestId("task-chat-live-run-pill")).toBeVisible();
-    await expect(identity).toHaveText(agent.name);
+    await expect(page.getByTestId("task-chat-status-line")).toBeVisible();
+    await expect(startupAvatar).toHaveAttribute("aria-label", agent.name);
     await page.screenshot({ path: info.outputPath("running.png") });
     const frames = await page.evaluate(() => (window as unknown as { responderFrames: { visible: boolean; same: boolean }[] }).responderFrames);
     await fs.writeFile(info.outputPath("avatar-frames.json"), JSON.stringify(frames, null, 2));
