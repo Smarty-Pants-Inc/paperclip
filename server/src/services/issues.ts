@@ -4457,6 +4457,7 @@ export type PreloadedBlockerAttentionFacts = {
     ownerAgentId: string | null;
     ownerUserId: string | null;
     systemHeld: boolean;
+    fileHold: boolean;
     makerHeld: boolean;
     providerRunId: string | null;
   }[];
@@ -5869,7 +5870,7 @@ async function readIssueBlockerAttentionBatch(
           preloaded.activeRecoveryActions.filter(
             (row) =>
               row.companyId === companyId &&
-              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.systemHeld)) &&
+              (row.status === "active" || row.status === "escalated" || (row.status === "resolved" && row.fileHold)) &&
               nodeIdSet.has(row.sourceIssueId),
           ),
         )
@@ -5882,6 +5883,7 @@ async function readIssueBlockerAttentionBatch(
             ownerAgentId: string | null;
             ownerUserId: string | null;
             systemHeld: boolean;
+            fileHold: boolean;
             makerHeld: boolean;
             providerRunId: string | null;
           }> = [];
@@ -6044,7 +6046,8 @@ async function readIssueBlockerAttentionBatch(
     ));
     // A save covers the task itself, not its dependencies. Do not let it
     // short-circuit traversal or make an independently blocked path live.
-    const fileHolds = recoveryActionRows.filter(row => row.status === "resolved" && row.systemHeld).map(row => row.id);
+    // Fork: adopted exports, like resolved restore holds, need bounded, same-assignee coverage.
+    const fileHolds = recoveryActionRows.filter(row => row.fileHold).map(row => row.id);
     for (const chunk of chunkList(fileHolds, ISSUE_LIST_RELATED_QUERY_CHUNK_SIZE)) {
       for (const id of await pendingFileSaveIssueIds(dbOrTx, companyId, chunk)) savingFilesIssueIds.add(id);
     }
