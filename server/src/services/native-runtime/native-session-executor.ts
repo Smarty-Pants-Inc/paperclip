@@ -2259,19 +2259,32 @@ async function warmSandboxTerminated(db: Db, entry: WarmNativeSession): Promise<
   ));
   const resolved = await Promise.all(leases.map(lease => resolveRemoteTerminationLease(db, lease)));
   const ownerIdleSince = Date.parse(entry.lastActivityAt);
-  return resolved.some(lease => {
-    if (!hasRemoteTerminationReceipt(lease)) return false;
+  let laterRunStop = false;
+  for (const lease of resolved) {
+    if (!hasRemoteTerminationReceipt(lease)) continue;
     const termination = lease.metadata?.remoteExecutionTermination as { state?: unknown; confirmedAt?: unknown } | undefined;
     if (termination?.state === "destroyed") return true;
-    if (termination?.state !== "stopped") return false;
+    if (termination?.state !== "stopped") continue;
     if (lease.heartbeatRunId === entry.runId) return true;
     // A later run's lease of this sandbox, taken after this owner's last turn (a borrower that was
     // stopped, whose release stopped and kept the sandbox): its stop, confirmed after that turn,
     // stopped this owner's idle Runner too. An earlier run's lease or stop proves nothing.
     const acquiredAt = lease.acquiredAt instanceof Date ? lease.acquiredAt.getTime() : Number.NaN;
     const confirmedAt = typeof termination.confirmedAt === "string" ? Date.parse(termination.confirmedAt) : Number.NaN;
-    return Number.isFinite(ownerIdleSince) && Number.isFinite(acquiredAt) && Number.isFinite(confirmedAt)
-      && acquiredAt > ownerIdleSince && confirmedAt > ownerIdleSince;
+    if (Number.isFinite(ownerIdleSince) && Number.isFinite(acquiredAt) && Number.isFinite(confirmedAt)
+      && acquiredAt > ownerIdleSince && confirmedAt > ownerIdleSince) laterRunStop = true;
+  }
+  if (!laterRunStop) return false;
+  // That stop proves only that the owner's Runner stopped. Its last turn must also be saved: a backup
+  // stamp on a lease of this sandbox, completed after the owner's run started (the rule that keeps a
+  // warm sandbox from being destroyed). Without it the owner stays registered, as before.
+  const [owner] = await db.select({ startedAt: heartbeatRuns.startedAt }).from(heartbeatRuns)
+    .where(and(eq(heartbeatRuns.id, entry.runId), eq(heartbeatRuns.companyId, entry.companyId)));
+  const ownerStartedAt = owner?.startedAt instanceof Date ? owner.startedAt.getTime() : Number.NaN;
+  return Number.isFinite(ownerStartedAt) && leases.some(lease => {
+    const stamp = lease.metadata?.nativeHarnessBackup as { completedAt?: unknown } | undefined;
+    const completedAt = stamp && typeof stamp.completedAt === "string" ? Date.parse(stamp.completedAt) : Number.NaN;
+    return Number.isFinite(completedAt) && completedAt >= ownerStartedAt;
   });
 }
 

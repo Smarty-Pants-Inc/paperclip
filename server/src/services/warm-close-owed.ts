@@ -29,7 +29,7 @@ const WARM_CLOSE_HOLD_END_MARGIN_MS = 1_000;
 
 /**
  * The retry time for a deferred release of this lease: the backoff's own time, or the end of
- * the warm close hold the lease owes when that comes first. The release that finds the hold
+ * the warm close hold the lease owes when that is still ahead and comes first. The release that finds the hold
  * over stops and keeps the sandbox, so the task's next run waits the hold and no longer.
  */
 export function warmCloseHoldRetryAt(lease: { id: string; metadata: Record<string, unknown> | null }, retryAt: string,
@@ -38,8 +38,9 @@ export function warmCloseHoldRetryAt(lease: { id: string; metadata: Record<strin
   if (!owed) return retryAt;
   const holdEndsAt = Date.parse(owed.since) + WARM_CLOSE_HOLD_MS + WARM_CLOSE_HOLD_END_MARGIN_MS;
   const scheduled = Date.parse(retryAt);
-  if (!Number.isFinite(scheduled) || scheduled <= holdEndsAt) return retryAt;
-  return new Date(Math.max(now, holdEndsAt)).toISOString();
+  // Once the hold has ended, the release no longer waits for the close: its own backoff stands.
+  if (!Number.isFinite(scheduled) || scheduled <= holdEndsAt || holdEndsAt <= now) return retryAt;
+  return new Date(holdEndsAt).toISOString();
 }
 
 /**
