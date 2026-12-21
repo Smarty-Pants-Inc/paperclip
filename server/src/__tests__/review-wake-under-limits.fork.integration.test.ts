@@ -19,10 +19,11 @@ import {
 import { errorHandler } from "../middleware/index.js";
 import { costRoutes } from "../routes/costs.js";
 import { issueRoutes } from "../routes/issues.js";
-import { budgetService, flushBudgetEvaluationWork } from "../services/budgets.js";
+import { configureAgentLifecycle } from "../services/agent-lifecycle.js";
+import { createLifecycleDriver } from "../services/agent-lifecycle-driver.js";
+import { budgetService, deliverBudgetEnforcement, flushBudgetEvaluationWork } from "../services/budgets.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { heartbeatService } from "../services/heartbeat.js";
-import { issueService } from "../services/issues.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
 
@@ -96,11 +97,11 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await temporary?.cleanup();
   });
 
-  function appFor(actor: Record<string, unknown>) {
+  function appFor(actor: Request["actor"]) {
     const app = express();
     app.use(express.json());
     app.use((req, _res, next) => {
-      (req as Request & { actor: unknown }).actor = actor;
+      req.actor = actor;
       next();
     });
     app.use("/api", issueRoutes(db, {} as never, {}));
@@ -109,7 +110,7 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     return app;
   }
 
-  function boardActor(companyId: string) {
+  function boardActor(companyId: string): Request["actor"] {
     return {
       type: "board",
       userId: "local-board",
@@ -245,7 +246,9 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     await waitFor("the provider-limit wait to be scheduled", async () =>
       (await reviewerRunsOnIssue(f.reviewerId, f.issueId)).some((run) =>
         run.status === "scheduled_retry" && run.scheduledRetryReason === "provider_limit_wait"));
-    await new Promise((resolve) => setTimeout(resolve, 1200));
+    await waitFor("the original review wake to settle", async () =>
+      (await reviewerWakes(f.reviewerId, f.issueId)).some(wake =>
+        wake.reason === "execution_review_requested" && wake.status === "cancelled"));
 
     const runs = await reviewerRunsOnIssue(f.reviewerId, f.issueId);
     expect(executedReviewRuns(runs)).toHaveLength(0);
@@ -308,12 +311,13 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
     expect(workerErrors).toEqual([]);
   }, 60_000);
 
-  it("a review woken during a budget hard stop runs exactly once after the budget is raised and resumed", async () => {
-    const f = await seed();
+  type Fixture = Awaited<ReturnType<typeof seed>>;
+
+  async function exhaustBudget(f: Fixture, amount = 100) {
     const boardApp = request(appFor(boardActor(f.companyId)));
     const policyRes = await boardApp.post(`/api/companies/${f.companyId}/budgets/policies`).send({
       scopeType: "agent", scopeId: f.reviewerId, metric: "billed_cents", windowKind: "lifetime",
-      amount: 100, hardStopEnabled: true, notifyEnabled: false,
+      amount, hardStopEnabled: true, notifyEnabled: false,
     });
     expect(policyRes.status, JSON.stringify(policyRes.body)).toBe(200);
     const [cost] = await db.insert(costEvents).values({
@@ -329,32 +333,151 @@ describe.skipIf(!support.supported)("a review woken while the reviewer is under 
       eq(budgetIncidents.companyId, f.companyId), eq(budgetIncidents.thresholdType, "hard"), eq(budgetIncidents.status, "open"),
     ));
     expect(incident).toBeTruthy();
+    return incident!.id;
+  }
 
+  async function liftBudget(f: Fixture, incidentId: string, amount = 200) {
+    const resolve = await request(appFor(boardActor(f.companyId)))
+      .post(`/api/companies/${f.companyId}/budget-incidents/${incidentId}/resolve`).send({
+        action: "raise_budget_and_resume", amount, decisionNote: "Raised so the waiting review can start.",
+      });
+    expect(resolve.status, JSON.stringify(resolve.body)).toBe(200);
+    expect(await budgetService(db).getInvocationBlock(f.companyId, f.reviewerId)).toBeNull();
+  }
+
+  async function finishLifecycle(f: Fixture) {
+    const lifecycle = configureAgentLifecycle(db, createLifecycleDriver(db, {} as never));
+    try {
+      await lifecycle.process(f.reviewerId);
+      const [agent] = await db.select().from(agents).where(eq(agents.id, f.reviewerId));
+      expect(agent?.lifecycleState).toBe("ready");
+    } finally {
+      await lifecycle.stop();
+    }
+  }
+
+  async function expectOneReview(f: Fixture) {
+    await waitFor("the reviewer to finish", async () =>
+      (await reviewerRunsOnIssue(f.reviewerId, f.issueId)).some(run => run.status === "succeeded"));
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    await heartbeat.drainActiveRunExecutions();
+    const runs = await reviewerRunsOnIssue(f.reviewerId, f.issueId);
+    expect(runs).toHaveLength(1);
+    expect(runs[0]!.status).toBe("succeeded");
+    expect(runs[0]!.stdoutExcerpt).toContain("review-proof");
+    expect(workerErrors).toEqual([]);
+  }
+
+  it("a review woken during a budget hard stop runs exactly once after the budget is raised and resumed", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
     await startProductWorkers();
     await workerFinishes(f);
     await waitFor("the review wake to meet the budget hard stop", async () =>
       (await reviewerWakes(f.reviewerId, f.issueId)).some((wake) => wake.payload?.executionWait));
-    await new Promise((resolve) => setTimeout(resolve, 1000));
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
 
     expect(executedReviewRuns(await reviewerRunsOnIssue(f.reviewerId, f.issueId))).toHaveLength(0);
     const beforeLift = await reviewerWakes(f.reviewerId, f.issueId);
     expect(beforeLift.filter((wake) => wake.payload?.executionWait)).toHaveLength(1);
-    expect(beforeLift[0]).toMatchObject({ status: "skipped", reason: "budget.blocked" });
+    expect(beforeLift[0]).toMatchObject({ status: "deferred_issue_execution", reason: "budget.blocked", runId: null,
+      payload: { executionWait: { deferredWake: "budget_hard_stop_review", trigger: "pause_lifted" } } });
 
-    const resolve = await boardApp.post(`/api/companies/${f.companyId}/budget-incidents/${incident!.id}/resolve`).send({
-      action: "raise_budget_and_resume", amount: 200, decisionNote: "Raised so the waiting review can start.",
-    });
-    expect(resolve.status, JSON.stringify(resolve.body)).toBe(200);
-    expect(await budgetService(db).getInvocationBlock(f.companyId, f.reviewerId)).toBeNull();
+    await liftBudget(f, incident);
+    await finishLifecycle(f);
+    await expectOneReview(f);
+  }, 60_000);
 
-    await new Promise((resolve) => setTimeout(resolve, 2500));
+  it("a second budget Stop enforces the new cap without cancelling the unadopted review", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
+    await workerFinishes(f);
+    await waitFor("the review refusal", async () => (await reviewerWakes(f.reviewerId, f.issueId)).length === 1);
+    await liftBudget(f, incident);
+    await finishLifecycle(f);
+    const [saved] = await reviewerWakes(f.reviewerId, f.issueId);
+    expect(saved).toMatchObject({ status: "deferred_issue_execution", runId: null });
+    const second = await exhaustBudget(f, 200);
+    const [ordinary] = await db.insert(agentWakeupRequests).values({
+      companyId: f.companyId, agentId: f.reviewerId, source: "assignment", status: "queued",
+    }).returning();
+    await deliverBudgetEnforcement(db, { cancelWorkForScope: heartbeat.cancelBudgetScopeWork }, f.companyId);
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, ordinary!.id)))
+      .toMatchObject([{ status: "cancelled" }]);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await reviewerRunsOnIssue(f.reviewerId, f.issueId)).toHaveLength(0);
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).toMatchObject([
+      { id: saved!.id, status: "deferred_issue_execution", runId: null },
+    ]);
+    await liftBudget(f, second, 300);
+    await finishLifecycle(f);
+    await startProductWorkers();
+    await expectOneReview(f);
+  }, 60_000);
+
+  it("rechecking a busy task keeps the same review receipt until the holder leaves", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
+    await workerFinishes(f);
+    await waitFor("the saved review", async () => (await reviewerWakes(f.reviewerId, f.issueId)).length === 1);
+    await liftBudget(f, incident);
+    await finishLifecycle(f);
+    const [receipt] = await reviewerWakes(f.reviewerId, f.issueId);
+    const [holder] = await db.insert(heartbeatRuns).values({
+      companyId: f.companyId, agentId: f.reviewerId, scopeKind: "issue", issueId: f.issueId,
+      status: "queued", runtimeMode: "legacy", contextSnapshot: { issueId: f.issueId },
+    }).returning();
+    await db.update(issues).set({ executionRunId: holder!.id }).where(eq(issues.id, f.issueId));
+    const pass = () => heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId, requestId: receipt!.id });
+    await pass();
+    await pass();
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).toMatchObject([
+      { id: receipt!.id, status: "deferred_issue_execution", runId: null },
+    ]);
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, holder!.id));
+    await db.update(issues).set({ executionRunId: null }).where(eq(issues.id, f.issueId));
+    await Promise.all([pass(), pass()]);
+    await startProductWorkers();
+    await waitFor("the one review after release", async () =>
+      (await reviewerRunsOnIssue(f.reviewerId, f.issueId)).some(run => run.status === "succeeded"));
     await heartbeat.drainActiveRunExecutions();
-    const executedAfterLift = executedReviewRuns(await reviewerRunsOnIssue(f.reviewerId, f.issueId));
-    expect(executedAfterLift, JSON.stringify((await reviewerWakes(f.reviewerId, f.issueId)).map((wake) => ({
-      status: wake.status, reason: wake.reason, error: wake.error, runId: wake.runId,
-    })))).toHaveLength(1);
-    expect(executedAfterLift[0]!.status).toBe("succeeded");
-    expect(executedAfterLift[0]!.stdoutExcerpt).toContain("review-proof");
-    expect(workerErrors).toEqual([]);
+    const runs = (await reviewerRunsOnIssue(f.reviewerId, f.issueId)).filter(run => run.id !== holder!.id);
+    expect(runs).toHaveLength(1);
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).toContainEqual(expect.objectContaining({
+      id: receipt!.id, status: "coalesced", runId: runs[0]!.id,
+    }));
+  }, 60_000);
+
+  it("recovers a refusal committed after the budget lift's snapshot", async () => {
+    const f = await seed();
+    const incident = await exhaustBudget(f);
+    // Suspend the real insert after the admission read. The lift must finish
+    // before the receipt can commit, so its scan cannot see that receipt.
+    await db.execute(sql`create function hold_refusal() returns trigger language plpgsql as $$
+      begin perform pg_advisory_xact_lock(329803); return new; end $$`);
+    await db.execute(sql`create trigger hold_refusal before insert on agent_wakeup_requests
+      for each row when (new.payload #>> '{executionWait,deferredWake}' = 'budget_hard_stop_review')
+      execute function hold_refusal()`);
+    let finishing: ReturnType<typeof workerFinishes> | undefined;
+    try {
+      await db.transaction(async tx => {
+        await tx.execute(sql`select pg_advisory_xact_lock(329803)`);
+        finishing = workerFinishes(f);
+        await waitFor("the blocked receipt insert", async () => (await tx.execute(sql`
+          select pid from pg_locks where locktype = 'advisory' and objid = 329803 and not granted
+          and pg_backend_pid() = any(pg_blocking_pids(pid))`)).length > 0);
+        await liftBudget(f, incident);
+      });
+    } finally {
+      await finishing;
+      await db.execute(sql`drop trigger hold_refusal on agent_wakeup_requests`);
+      await db.execute(sql`drop function hold_refusal()`);
+    }
+    await waitFor("the late receipt to commit", async () => (await reviewerWakes(f.reviewerId, f.issueId)).length === 1);
+    await finishLifecycle(f);
+    await heartbeat.resumeDeferredExecutionReceipts({ companyId: f.companyId });
+    expect(await reviewerWakes(f.reviewerId, f.issueId)).not.toContainEqual(expect.objectContaining({ status: "skipped" }));
+    await startProductWorkers();
+    await expectOneReview(f);
   }, 60_000);
 });

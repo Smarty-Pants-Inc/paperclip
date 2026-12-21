@@ -8,8 +8,8 @@ type WakeRequest = typeof agentWakeupRequests.$inferInsert;
  * Record a known gate without inventing an execution attempt. The caller holds
  * the company-scoped issue row lock. Only replaceable automatic signals may
  * coalesce; messages and authorized interaction receipts keep their identity.
- * These receipts are diagnostics, never authority to suppress a future wake:
- * admission must read the current gate again before calling this function.
+ * A deferred intent goes back through ordinary admission. Neither that receipt
+ * nor a skipped diagnostic is proof that the original gate still holds.
  */
 export async function recordExecutionWait(
   tx: Db,
@@ -18,9 +18,11 @@ export async function recordExecutionWait(
     request: WakeRequest;
     condition: Record<string, unknown>;
     coalesce: boolean;
+    defer?: boolean;
   },
 ): Promise<{ created: boolean }> {
   const { request, issueId, condition } = input;
+  const status = input.defer ? "deferred_issue_execution" : "skipped";
   const digest = createHash("sha256")
     .update(JSON.stringify([request.companyId, request.agentId, issueId, request.reason, condition]))
     .digest("hex");
@@ -31,7 +33,7 @@ export async function recordExecutionWait(
       .where(and(
         eq(agentWakeupRequests.companyId, request.companyId),
         eq(agentWakeupRequests.agentId, request.agentId),
-        eq(agentWakeupRequests.status, "skipped"),
+        eq(agentWakeupRequests.status, status),
         eq(agentWakeupRequests.idempotencyKey, key),
         sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
       )).limit(1);
@@ -48,9 +50,9 @@ export async function recordExecutionWait(
   }
   await tx.insert(agentWakeupRequests).values({
     ...request,
-    status: "skipped",
+    status,
     runId: null,
-    finishedAt: new Date(),
+    finishedAt: input.defer ? null : new Date(),
     idempotencyKey: input.coalesce ? key : request.idempotencyKey,
     payload: {
       ...request.payload,

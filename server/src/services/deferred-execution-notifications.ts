@@ -10,6 +10,15 @@ export type DeferredReceiptRecoveryOptions = {
   onDeferredDeadline?: (at: number) => void;
 };
 
+// Only the deferred-receipt worker may retry a budget-held review: run
+// release must not admit it without rechecking the live budget and pause.
+export const deferredBudgetReviewSql = sql<boolean>`(
+  ${agentWakeupRequests.status} = 'deferred_issue_execution' and ${agentWakeupRequests.runId} is null
+  and coalesce(${agentWakeupRequests.reason} = 'budget.blocked'
+    and ${agentWakeupRequests.payload}#>>'{executionWait,deferredWake}' = 'budget_hard_stop_review'
+    and ${agentWakeupRequests.payload}#>>'{executionWait,trigger}' = 'pause_lifted'
+    and ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeReason}' = 'execution_review_requested', false))`;
+
 const ASSIGNMENT_WAKE_REASON = "issue_assigned";
 
 export const assignmentWakePayloadSql =

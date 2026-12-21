@@ -1,6 +1,6 @@
 import { markBudgetCancelledWorkForResume } from "./budget-resume-continuation.js";
 import { notifyMuseContactVerification } from "../modules/external-agents/index.js";
-import { promoteDeferredWorkIntents, resumeDeferredBudgetReviewWakes } from "./work-intent-outbox.js";
+import { promoteDeferredWorkIntents } from "./work-intent-outbox.js";
 import { notifyDeferredExecutionEligibility } from "./deferred-execution-notifications.js";
 import { notifyRunDispatch } from "./run-dispatch-notifications.js";
 import { notifyStatusCardIssueChange } from "./status-card-notifications.js";
@@ -605,10 +605,6 @@ export function budgetServiceInTransaction(db: Db, publications: ActivityPublica
     const observations = await computeObservedSpends(db, policies, now);
     if (policies.some((candidate, index) => hardStopReached(candidate, observations[index]))) return;
     // Lifting a budget pause is a hold-release event for deferred work intents.
-    // Review wakes refused by this hard stop wait on the budget, not on a person.
-    await resumeDeferredBudgetReviewWakes(db, {
-      companyId: policy.companyId, scopeType: policy.scopeType as BudgetScopeType, scopeId: policy.scopeId,
-    });
     await promoteDeferredWorkIntents(db, { companyId: policy.companyId, trigger: "pause_lifted" });
     if (policy.scopeType === "agent") {
       const { applyAgentBudgetHoldInTransaction } = await import("./agent-lifecycle.js");
