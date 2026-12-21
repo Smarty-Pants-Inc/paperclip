@@ -5508,6 +5508,17 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
               { replace: true, publications: issueActivityPublications });
             return { kind: "deferred" as const };
           }
+          const dependencyStop = enrichedContextSnapshot.dependencyStop === true;
+          if (dependencyStop) {
+            const { canReceiveDependencyStop } = await import("../recovery/dependency-stop.fork.js");
+            if (!await canReceiveDependencyStop(tx as unknown as Db, issue, agentId)) {
+              await tx.insert(agentWakeupRequests).values({ companyId: issue.companyId, agentId, source, triggerDetail,
+                reason: "issue_state_guard_mismatch", status: "skipped", payload: { issueId: issue.id },
+                requestedByActorType: opts.requestedByActorType, requestedByActorId: opts.requestedByActorId,
+                idempotencyKey: opts.idempotencyKey, finishedAt: new Date() });
+              return { kind: "skipped" as const };
+            }
+          }
           const issueStateGuard = opts.issueStateGuard;
           const workspaceWait = issueStateGuard?.workspaceWait;
           if (workspaceWait && (workspaceWait.issueId !== issue.id || !await workspaceWait.stillNeeded(tx as unknown as Db))) {
@@ -6315,7 +6326,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
           if (blockedInteractionWake) {
             enrichedContextSnapshot.dependencyBlockedInteraction = true;
             enrichedContextSnapshot.unresolvedBlockerIssueIds =
-              dependencyReadiness.unresolvedBlockerIssueIds;
+              dependencyStop ? [] : dependencyReadiness.unresolvedBlockerIssueIds;
             enrichedContextSnapshot.unresolvedBlockerCount =
               dependencyReadiness.unresolvedBlockerCount;
             // A stop notice carries the server's identifier-only text, not

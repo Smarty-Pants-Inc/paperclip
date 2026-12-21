@@ -17871,6 +17871,7 @@ export function issueRoutes(
           checkoutRunId: existing.checkoutRunId,
           executionRunId: existing.executionRunId,
         }));
+      let stopDependentParentId: string | null = null;
       const stopRelayResult: {
         value: Awaited<ReturnType<typeof svc.addStopRelayCommentIfNeeded>>;
       } = { value: null };
@@ -18146,6 +18147,7 @@ export function issueRoutes(
             postCommitIssueActions.length = 0;
             transactionalComment = null;
             stopRelayResult.value = null;
+            stopDependentParentId = null;
             if (agentCommentUpdate && existing.conversationAgentId && existing.conversationAgentId !== actor.agentId) {
               // Acquire the company privacy-tree lock before assertAgentInteraction
               // locks the destination conversation row so concurrent peer PATCH and
@@ -18221,13 +18223,9 @@ export function issueRoutes(
             if (updated.changes?.status && (updated.status === "blocked" || updated.status === "cancelled")) {
               const { lockStopDependents, relayDependentStops } = await import("../services/recovery/continuation-refusal-relay.js");
               const recipients = await lockStopDependents(tx as unknown as Db, updated);
-              if (shouldRelayStop) {
-                const dual = recipients.some(row => row.issueId === updated.parentId);
-                stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(
-                  updated, tx, undefined, updated.parentId, dual ? updated.statusVersion : undefined,
-                );
-              }
-              await relayDependentStops(tx as unknown as Db, updated, undefined, recipients);
+              if (recipients.some(row => row.id === updated.parentId)) stopDependentParentId = updated.parentId;
+              else if (shouldRelayStop) stopRelayResult.value = await svc.addStopRelayCommentIfNeeded(updated, tx);
+              await relayDependentStops(tx as unknown as Db, updated, recipients);
             }
 
             await persistTransitionActivity(tx, updated);
@@ -19386,7 +19384,9 @@ export function issueRoutes(
           });
           await destroyReusableSandboxLeasesForTerminalIssue(issue);
         }
-        if (becameTerminal && issue.parentId) {
+        // A cancelled prerequisite stays unresolved. Its dependent already
+        // owns the transactional comment wake, not a completion report.
+        if (becameTerminal && issue.parentId && issue.parentId !== stopDependentParentId) {
           const parent = await svc.getWakeableParentAfterChildCompletion(
             issue.parentId,
           );
