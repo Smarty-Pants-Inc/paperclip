@@ -298,6 +298,7 @@ function buildActivityPublication(
     // The row's origin (its server-only `acted_via` column), when it has one.
     ...(actedVia ? { actedVia } : {}),
   };
+  // Plugin subscribers need not have access to the task. Never forward the row's origin to them.
   const pluginEventType = eventTypeForActivityAction(input.action);
   const pluginEvent: PluginEvent | null = pluginEventType
     ? {
@@ -314,7 +315,6 @@ function buildActivityPublication(
           agentId: input.agentId ?? null,
           runId: input.runId ?? null,
           responsibleUserId,
-          ...(actedVia ? { actedVia } : {}),
         },
       }
     : null;

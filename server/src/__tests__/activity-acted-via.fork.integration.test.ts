@@ -8,7 +8,7 @@
 // origin is each row's top-level `actedVia`, which only the server writes; a `details.actedVia` is never an origin.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -17,7 +17,7 @@ import { eq, sql } from "drizzle-orm";
 import request from "supertest";
 import { WebSocket } from "ws";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
+import { agents, authUsers, companies, companyMemberships, createDb, heartbeatRuns, instanceUserRoles, issues, principalPermissionGrants, type Db } from "@paperclipai/db";
 import { createApp } from "../app.js";
 import { setupLiveEventsWebSocketServer } from "../realtime/live-events-ws.js";
 import { createLocalDiskStorageProvider } from "../storage/local-disk-provider.js";
@@ -75,7 +75,9 @@ const support = await getEmbeddedPostgresTestSupport();
     app = await createApp(db, {
       uiMode: "none", serverPort: port, bindHost: "127.0.0.1", allowedHostnames: ["127.0.0.1"],
       deploymentMode: "authenticated", deploymentExposure: "private", authReady: true, companyDeletionEnabled: false,
-      authPublicBaseUrl: origin, managedPluginAutoInstall: [], serverMetricsEnabled: false,
+      authPublicBaseUrl: origin, serverMetricsEnabled: false,
+      // Self-hosted, with empty test-only plugin directories so the subscriber can be installed locally.
+      localPluginDir: join(directory, "plugins"), bundledPluginCatalogRoot: join(directory, "catalog"),
       storageService: createStorageService(createLocalDiskStorageProvider(directory)),
       decisionServiceOptions: { wakeOriginAgent: async () => null },
       resolveSession: async (req) => {
@@ -514,4 +516,81 @@ const support = await getEmbeddedPostgresTestSupport();
       expect({ read, actedVia: actedVia(row), details: row?.details }).toStrictEqual({ read, actedVia: null, details: { note: "kept" } });
     }
   });
+
+  it("keeps both self-revoke rows but names a scoped key only in its own company", async () => {
+    const { userId, companyId } = await setup();
+    const { keyId, token } = await makeKey(userId, companyId);
+    const otherId = randomUUID();
+    await db.insert(companies).values({ id: otherId, name: "Birch Example", issuePrefix: "BIRCH" });
+    await db.insert(companyMemberships).values({ companyId: otherId, principalType: "user", principalId: userId, membershipRole: "owner", status: "active" });
+
+    const revoked = await request(origin).post("/api/cli-auth/revoke-current").set(withKey(token)).send({});
+    expect(revoked.status, failure(revoked)).toBe(200);
+    const revokeRow = async (id: string) => (await companyActivity(userId, id)).find((row) =>
+      row.action === "board_api_key.revoked" && row.actorId === userId && row.details?.boardApiKeyId === keyId);
+    expect((await revokeRow(companyId))?.actedVia).toEqual({ kind: "user_key", keyId, keyName: KEY_NAME });
+    expect((await revokeRow(otherId))?.actedVia).toBeNull();
+  });
+
+  it("omits the origin from a private task's plugin event and plugin audit search", async () => {
+    const { userId, companyId } = await setup();
+    await db.insert(instanceUserRoles).values({ userId, role: "instance_admin" });
+    // A local SDK worker subscribes without a filter. Its board route waits for the delivery itself.
+    const plugin = await mkdtemp(join(directory, "subscriber-"));
+    const manifest = {
+      id: "example.subscriber", apiVersion: 1, version: "1.0.0", displayName: "Example subscriber",
+      description: "Reports the first task creation.", author: "Example", categories: ["automation"],
+      capabilities: ["events.subscribe", "authorization.audit.read", "api.routes.register"],
+      entrypoints: { worker: "./worker.js" },
+      apiRoutes: [{ routeKey: "receipt", method: "GET", path: "/receipt", auth: "board",
+        capability: "api.routes.register", companyResolution: { from: "query", key: "companyId" } }],
+    };
+    await writeFile(join(plugin, "package.json"), JSON.stringify({
+      name: "example-subscriber", type: "module", version: manifest.version, paperclipPlugin: { manifest: "./manifest.js" },
+    }));
+    await writeFile(join(plugin, "manifest.js"), `export default ${JSON.stringify(manifest)};`);
+    await writeFile(join(plugin, "worker.js"), `
+      import { definePlugin, runWorker } from ${JSON.stringify(import.meta.resolve("@paperclipai/plugin-sdk"))};
+      let context;
+      const { promise, resolve } = Promise.withResolvers();
+      const plugin = definePlugin({
+        async setup(ctx) {
+          context = ctx;
+          ctx.events.on("issue.created", resolve);
+        },
+        async onApiRequest({ companyId }) {
+          const event = await promise;
+          const rows = await context.authorization.audit.search({ companyId, entityId: event.entityId, action: event.eventType });
+          return { body: { event, rows } };
+        },
+      });
+      export default plugin;
+      runWorker(plugin, import.meta.url);
+    `);
+    const installed = await request(origin).post("/api/plugins/install").set(asPerson(userId)).send({ packageName: plugin, isLocalPath: true });
+    expect(installed.status, failure(installed)).toBe(200);
+    expect(installed.body.status).toBe("ready");
+
+    try {
+      const { keyId, token } = await makeKey(userId, companyId);
+      const created = await request(origin).post(`/api/companies/${companyId}/issues`).set(withKey(token))
+        .send({ title: "Private example", visibility: "private", status: "todo" });
+      expect(created.status, failure(created)).toBe(201);
+      expect(created.body.visibility).toBe("private");
+      const issueId = created.body.id;
+      const row = (await taskActivity(userId, issueId)).find((entry) => entry.action === "issue.created");
+      expect(row?.actedVia).toEqual({ kind: "user_key", keyId, keyName: KEY_NAME });
+
+      const receipt = await request(origin).get(`/api/plugins/${installed.body.id}/api/receipt`).query({ companyId }).set(asPerson(userId));
+      expect(receipt.status, failure(receipt)).toBe(200);
+      const { event, rows } = receipt.body;
+      expect(event).toMatchObject({ companyId, eventType: "issue.created", entityId: issueId, payload: expect.any(Object) });
+      expect(rows.map((entry: ActivityRow) => entry.id)).toEqual([row!.id]);
+      expect({ event: "actedVia" in event.payload, audit: "actedVia" in rows[0] }).toEqual({ event: false, audit: false });
+      for (const value of [keyId, KEY_NAME, "actedVia"]) expect(JSON.stringify(receipt.body)).not.toContain(value);
+    } finally {
+      const removed = await request(origin).delete(`/api/plugins/${installed.body.id}`).set(asPerson(userId));
+      expect(removed.status, failure(removed)).toBe(200);
+    }
+  }, 60_000);
 });

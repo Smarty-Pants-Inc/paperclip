@@ -30,6 +30,8 @@ export type ActedVia =
 export type ActivityOrigin = {
   actorType: "user" | "agent";
   actorId: string;
+  /** Snapshot of the request's verified companies. Never part of the stored label. */
+  companyIds: ReadonlySet<string>;
   actedVia: ActedVia;
 };
 
@@ -60,16 +62,17 @@ export function currentActivityOrigin(): ActivityOrigin | null {
 }
 
 /**
- * What an activity row written now by this actor carries in its `acted_via` column; null when it is not the origin's
- * actor. `madeUnder` is the origin captured where the row's input was made (null: made with none); when it is not
+ * What a row carries in its `acted_via` column; null unless both actor and company match the verified request.
+ * `madeUnder` is the origin captured where the row's input was made (null: made with none); when it is not
  * given, the origin is the request running now.
  */
 export function activityOriginFor(
-  actor: { actorType: string; actorId: string },
+  row: { companyId: string; actorType: string; actorId: string },
   madeUnder?: ActivityOrigin | null,
 ): ActedVia | null {
   const origin = madeUnder === undefined ? currentActivityOrigin() : madeUnder;
-  if (!origin || actor.actorType !== origin.actorType || actor.actorId !== origin.actorId) return null;
+  if (!origin || row.actorType !== origin.actorType || row.actorId !== origin.actorId) return null;
+  if (!origin.companyIds.has(row.companyId)) return null;
   return origin.actedVia;
 }
 
@@ -82,14 +85,14 @@ export function withoutActedVia<T extends Record<string, unknown> | null>(detail
 
 /**
  * An activity row that a service inserts directly (not through `logActivity`), with its `acted_via` column set under
- * the same rule: only when the row's actor is the origin's own. The label passes the same credential redaction as
+ * the same actor and company checks. The label passes the same credential redaction as
  * activity details. The row's `details` are left as the service built them.
  */
-export function withActedVia<T extends { actorType?: string | null; actorId?: string | null }>(
+export function withActedVia<T extends { companyId: string; actorType?: string | null; actorId?: string | null }>(
   row: T,
 ): T & { actedVia?: Record<string, unknown> } {
   if (!row.actorType || !row.actorId) return row;
-  const actedVia = activityOriginFor({ actorType: row.actorType, actorId: row.actorId });
+  const actedVia = activityOriginFor({ companyId: row.companyId, actorType: row.actorType, actorId: row.actorId });
   if (!actedVia) return row;
   return { ...row, [ACTED_VIA_FIELD]: sanitizeRecord(actedVia) };
 }
@@ -98,12 +101,23 @@ export function withActedVia<T extends { actorType?: string | null; actorId?: st
 export function activityOriginOfActor(actor: Request["actor"] | undefined): ActivityOrigin | null {
   if (actor?.type !== "board" || !actor.userId) return null;
   if (actor.source === "board_key" && actor.keyId) {
-    return { actorType: "user", actorId: actor.userId, actedVia: { kind: "user_key", keyId: actor.keyId, keyName: actor.keyName ?? null } };
-  }
-  if (actor.source === "mcp_oauth" && actor.grantId) {
+    // A key without a company limit still proves only the active memberships seen at authentication.
+    // Never infer scope from the destination of a fan-out write or from instance admin status.
+    const memberships = actor.companyIds ?? [];
+    const companyIds = actor.keyCompanyId === null ? memberships : memberships.filter((id) => id === actor.keyCompanyId);
     return {
       actorType: "user",
       actorId: actor.userId,
+      companyIds: new Set(companyIds),
+      actedVia: { kind: "user_key", keyId: actor.keyId, keyName: actor.keyName ?? null },
+    };
+  }
+  if (actor.source === "mcp_oauth" && actor.grantId) {
+    // Personal grants authorize only the one company the person approved.
+    return {
+      actorType: "user",
+      actorId: actor.userId,
+      companyIds: new Set(actor.companyIds?.length === 1 ? actor.companyIds : []),
       actedVia: { kind: "assistant_grant", grantId: actor.grantId, clientId: actor.clientId ?? null, clientName: actor.clientName ?? null },
     };
   }
