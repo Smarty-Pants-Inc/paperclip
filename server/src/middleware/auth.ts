@@ -154,7 +154,7 @@ const responsibleUserMembershipsStatement = preparedStatement(db => responsibleU
   userId: sql.placeholder("userId"),
 }).prepare("responsible_user_memberships"));
 
-async function loadResponsibleUserMemberships(
+export async function loadResponsibleUserMemberships(
   db: Db,
   input: { companyId: string; userId: string | null },
 ) {

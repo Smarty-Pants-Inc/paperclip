@@ -1,4 +1,5 @@
 import { isDashboardActivity } from "./responsibility-privacy.js";
+import { primaryAgentLinkActOriginFor } from "./primary-agent-link-act-origin.js";
 import { notifyActiveRunSilence } from "./live-run-recovery-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { beginRunPhase } from "./execution-preparation-timing.js";
@@ -194,13 +195,16 @@ export function publishActivity(publication: ActivityPublication) {
 }
 
 function buildRawActivityDetails(input: LogActivityInput): Record<string, unknown> | null {
-  return input.authorization
+  const details = input.authorization
     ? {
         ...input.details,
         permissionDecision: input.authorization,
         ...(input.agentApiKeyId ? { agentApiKeyId: input.agentApiKeyId } : {}),
       }
     : (input.details ?? null);
+  // A call an act over a primary agent link ran: the row says where it came from, as the receiving half names it.
+  const viaLink = primaryAgentLinkActOriginFor(input);
+  return viaLink ? { ...details, viaPrimaryAgentLink: viaLink } : details;
 }
 
 async function prepareActivityRows(

@@ -201,6 +201,8 @@ import {
 import { costRoutes } from "./routes/costs.js";
 import { agentCommentaryRoutes } from "./routes/agent-commentary.js";
 import { agentChatMessageRoutes } from "./routes/agent-chat-messages.js";
+import { agentPrimaryAgentLinkRoutes } from "./routes/agent-primary-agent-links.js";
+import { configurePrimaryAgentLinkActDispatch, createPrimaryAgentLinkActDispatch } from "./services/primary-agent-link-acts.js";
 import { activityRoutes } from "./routes/activity.js";
 import { dashboardRoutes } from "./routes/dashboard.js";
 import { attentionRoutes } from "./routes/attention.js";
@@ -863,6 +865,8 @@ export async function createApp(
 
   // Mount API routes
   const api = Router();
+  // An act over a primary agent link runs its one call through these same routes, as the acting primary agent.
+  configurePrimaryAgentLinkActDispatch(db, createPrimaryAgentLinkActDispatch(api, app.locals));
   api.use(apiDefaultSecurityHeadersMiddleware());
   api.use(boardMutationGuard());
   // Before every router that serves an /issues/:id path: a person's conversation with their primary agent.
@@ -890,6 +894,7 @@ export async function createApp(
   api.use(inboxAgentPolicyRoutes(db));
   api.use(agentCommentaryRoutes(db));
   api.use(agentChatMessageRoutes(db));
+  api.use(agentPrimaryAgentLinkRoutes(db));
   api.use(builtInAgentRoutes(db));
   api.use(summarySlotRoutes(db, connectionIntentHeartbeat));
   api.use(statusCardRoutes(db, { heartbeat: connectionIntentHeartbeat }));

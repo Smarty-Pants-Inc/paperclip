@@ -77,6 +77,7 @@ import {
   // Agent
   submitAgentCommentarySchema,
   sendChatMessageSchema,
+  sendPrimaryAgentLinkActSchema,
   markIssueReadSchema,
   agentCommentaryQuerySchema,
   AGENT_PALETTE_IDS,
@@ -1875,6 +1876,7 @@ function resolveOperationAuthLevel(
   if (AGENT_SETUP_TOKEN_OPERATIONS.has(key)) return "agent_setup_token";
   if (key === "POST /api/companies/{companyId}/agent-commentary") return "agent_heartbeat";
   if (key === "POST /api/agents/me/chat/messages") return "agent_heartbeat";
+  if (key === "GET /api/agents/me/primary-agent-links" || key === "POST /api/agents/me/primary-agent-links/{linkId}/acts") return "agent_heartbeat";
   if (key === "POST /api/companies/{companyId}/primary-agents/{userId}/messages") return "agent_heartbeat";
   // An approved connected-app skill's file: an agent in an active run only.
   if (key === "GET /api/agents/me/mcp-skills/{skillId}/files") return "agent_heartbeat";
@@ -6755,6 +6757,25 @@ registry.registerPath({
   request: { body: jsonBody(sendChatMessageSchema) },
   responses: { 200: r.ok(), 201: { ...r.ok(), description: "Message saved" }, 400: r.badRequest,
     401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 429: r.tooManyRequests },
+});
+
+registry.registerPath({
+  method: "get", path: "/api/agents/me/primary-agent-links", tags: ["agents"],
+  summary: "List your links to your person's primary agents in other companies",
+  description: "Requires the calling primary agent's live, task-bound run, with standard credentials issued for the run's one responsible person, whose current primary agent the caller is. Returns { links }: that person's links in this company, each with its linkId, the label the instance admin gave the other company, its state (open, waiting_for_peer, stopped, paused, needs_reissue) and the person's thread here. Workers and other people's primary agents are refused 403.",
+  responses: { 200: r.ok(), 401: r.unauthorized, 403: r.forbidden },
+});
+
+registry.registerPath({
+  method: "post", path: "/api/agents/me/primary-agent-links/{linkId}/acts", tags: ["agents"],
+  summary: "Act as your person's primary agent in another company: read an agent, change its model, or read its last run",
+  description: "Runs one listed operation on the other company's server, as the same person's primary agent there, through that server's own routes and permission checks, and returns a projection only. Operations: agent.read { agentId? } answers the agent's id, model, configuration revision and the revision's time; agent.model.update { agentId?, model, expectedConfigurationRevision } changes the model only, on the same harness, provider and AI connection (a competing edit is refused by the revision check); agent.last_run.read { agentId? } answers the last run's id, status, model, and start and end times. agentId defaults to that primary agent itself. Anything else is refused 422 act_operation_not_allowed before it runs. Allowed only from a run the person's own message in their own chat with you started (403 act_origin_not_chat, act_origin_missing, act_origin_not_person, act_origin_scheduled, act_origin_continuation, act_origin_retry, act_origin_mixed_inputs otherwise), with the same live-run, person and credential checks as the list. The receipt's state is settled (with the other server's status and the projection, or a refusal's code and reason), or outcome_unknown when no usable answer came back: send the same idempotencyKey again to read the other server's receipt. The same idempotencyKey from the same task never runs twice; with another request it is refused 409 act_conflict. A stopped or paused link answers 409 link_stopped or link_paused; 429 act_rate_limited past the hourly cap. A model change ends the agent's task sessions and runtime session state there, as a change by hand does. Each act is recorded on both servers.",
+  request: {
+    params: z.object({ linkId: z.string().uuid() }),
+    body: jsonBody(sendPrimaryAgentLinkActSchema),
+  },
+  responses: { 200: r.ok(), 201: { ...r.ok(), description: "Act sent" }, 400: r.badRequest,
+    401: r.unauthorized, 403: r.forbidden, 404: r.notFound, 409: r.conflict, 422: r.unprocessable, 429: r.tooManyRequests },
 });
 
 const agentCommentaryAcknowledgementSchema = z.object({

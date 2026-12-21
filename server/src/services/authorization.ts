@@ -106,6 +106,8 @@ export type AuthorizationActor =
       | "mcp_oauth"
       | "cloud_tenant"
       | "cloud_control"
+      /** An act over a primary agent link: the local primary agent, for the half's person, with no run. */
+      | "primary_agent_link"
       | "none";
   };
 
