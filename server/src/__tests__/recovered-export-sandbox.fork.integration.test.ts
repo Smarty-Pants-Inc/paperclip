@@ -132,10 +132,12 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     await runtime.releaseRunLeases(runId, "released", undefined, "stop_and_retain");
     const repair = { db, companyId, issueId, runId, actionId: action.id, environmentRuntime: runtime };
     await adoptSystemRecovery(db, repair);
-    if (phase !== "pending") await recoverRetainedWorkspace(repair);
+    // A committed snapshot alone does not complete the adopted repair.
+    if (phase === "receipt pending") await save();
+    else if (phase !== "pending") await recoverRetainedWorkspace(repair);
     const [saved] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
     const [settled] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, action.id));
-    if (phase === "pending" || phase === "without files") {
+    if (phase === "pending" || phase === "without files" || phase === "receipt pending") {
       expect(await verifiedWorkspaceRepairReceipt(db, saved)).toBeNull();
       return;
     }
@@ -155,7 +157,7 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
     }
   }
 
-  it.each(["pending", "without files", "other snapshot", "committed", "terminal_failure", "retryable_failure", "monitor after direct save"])(
+  it.each(["pending", "without files", "receipt pending", "other snapshot", "committed", "terminal_failure", "retryable_failure", "monitor after direct save"])(
     "uses the saved files and only binds a committed Runner: %s", async phase => {
     const f = await setup(phase === "retryable_failure" || phase === "monitor after direct save");
     await finishSource(f, phase);
@@ -183,7 +185,7 @@ describeEmbeddedPostgres("the first message after a sandbox file save recovers",
       completionContract: { id: contract.id, sha256: contract.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
         contract: buildNativeCompletionContract(issue, { revision: contract.revision }) } });
     const restore = () => restoreRemoteSuspendedRunnerCheckpoint({ db, execution, runnerExecutionTarget: successor.target }, root);
-    if (phase === "other snapshot") {
+    if (phase === "other snapshot" || phase === "receipt pending") {
       await expect(restore()).rejects.toThrow("native_controller_recovery_missing_evidence:retained_sandbox_binding");
       return;
     }
