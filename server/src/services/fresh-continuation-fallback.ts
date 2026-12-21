@@ -45,7 +45,7 @@ import { notifyCancelledWorkspacePreservation } from "./cancelled-workspace-pres
 import { CAP_START_MESSAGE, CAP_START_REFUSED } from "./native-runtime/native-tool-call-limit.js";
 import { isSystemHeldProviderCrash, NATIVE_PROVIDER_CRASH_HOLD_CAUSE } from "./native-runtime/native-terminal-hold.js";
 import { retrySessionDecision } from "./native-runtime/retry-keeps-session.js";
-import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode }
+import { RESTART_CLASS_FAILURE_CODES, continuationCauseIsSystemOwned, failedOnlyOnControllerLease, isLegacyLaunchUnpreparedFailure, isPersonOwnedFailureCode, isRecoveryRun }
   from "./continuation-cause.js";
 import { isPersonOwnWakeSql } from "./person-own-wake.js";
 import {
@@ -56,7 +56,7 @@ import {
 import { isPreDispatchResourceWait } from "./pre-dispatch-execution-evidence.js";
 import { BACKLOG_CONTINUATION_MAX_AGE_MS, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, endedBeforeStartingWorkSql,
   failureOwnsBlock, freshContinuationCheckDue, heldExecutionWhere, heldRunIdSql, interruptionEligibility,
-  liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey } from "./fresh-continuation-eligibility.js";
+  liveDispositionHoldSql, recentInterruptionSourceSql, sourceRunKey, supersedingReviewWakeSql } from "./fresh-continuation-eligibility.js";
 
 export { BACKLOG_CONTINUATION_MAX_AGE_MS, BACKLOG_CONTINUATION_SOURCE_CODES, FRESH_CONTINUATION_CHECK_KEY,
   FRESH_CONTINUATION_LIMIT_REACHED_REASON, freshContinuationCheckDue, heldExecutionWhere,
@@ -226,12 +226,13 @@ export async function nativeSessionUntouchedBySourceRun(db: Pick<Db, "select">, 
 }
 
 async function markSavedInputContinuation(tx: Db, input: { companyId: string; issueId: string; agentId: string; sourceRunId: string;
-  sessionKept: boolean }) {
+  sessionKept: boolean; reviewWakeId?: string }) {
   // Wake-queue loads recovery adapters that import this module during startup.
   const { wakeDispatchOrder } = await import("../modules/wake-queue/index.js");
   const saved = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload })
     .from(agentWakeupRequests).where(and(
       eq(agentWakeupRequests.companyId, input.companyId), eq(agentWakeupRequests.agentId, input.agentId),
+      input.reviewWakeId ? eq(agentWakeupRequests.id, input.reviewWakeId) : undefined,
       eq(agentWakeupRequests.status, "deferred_issue_execution"), isNull(agentWakeupRequests.runId),
       eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${input.issueId}`,
       sql`coalesce(${agentWakeupRequests.payload}->'preDispatchInputOnly', 'false'::jsonb) <> 'true'::jsonb`,
@@ -697,7 +698,9 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Every hold shape counts, including resolved no-replay obligations that copy the rest.
   if (!gitStateRetry && holds.some(hold => gitStateSaveRest(readSystemRecovery(hold.evidence))))
     return { kind: "person_owned", reason: "retry_needed" };
-  if (refused) {
+  const supersededReview = input.trigger === "held_recovery" && run.status === "cancelled"
+    && run.errorCode === "github_review_superseded" && !isRecoveryRun(run);
+  if (refused || supersededReview) {
     if (!holds.length) return { kind: "successor_exists" };
     const rule = interruptionEligibility({ now, companyId: sql`${companyId}`, issueId: sql`${issue.id}`, sourceRunId: sql`${run.id}` });
     const [decision] = await tx.execute<{ recent: boolean; person: boolean }>(sql`select ${rule.recent} as recent, ${rule.personAsked} as person`);
@@ -854,9 +857,16 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Saved user input (a message or a Retry the person pressed) continues the
   // task through normal admission once nothing blocks it; a second, automatic
   // continuation would run after it.
+  // Fork: recheck and lock the independent head's receipt under the task lock.
+  // Losing that receipt never grants a replay of the superseded review.
+  const [review] = supersededReview ? await tx.execute<{ id: string }>(sql`select replacement.id from ${heartbeatRuns} source
+    cross join lateral (${supersedingReviewWakeSql(sql`${issue.id}`)} for update of wake) replacement
+    where source.company_id = ${companyId} and source.id = ${run.id}`) : [];
+  if (supersededReview && !review && !personAsked) return { kind: "person_owned", reason: "retry_needed" };
   const savedWakes = await tx.select({ id: agentWakeupRequests.id, payload: agentWakeupRequests.payload,
     personOwn: sql<boolean>`${personOwnWake()}` }).from(agentWakeupRequests).where(and(
     eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
+    review ? eq(agentWakeupRequests.id, review.id) : undefined,
     eq(agentWakeupRequests.requestedByActorType, "user"), sql`${agentWakeupRequests.payload}->>'issueId' = ${issue.id}`))
     // Read past receipts whose input was already delivered: those are skipped below, not counted against a limit.
     .orderBy(asc(agentWakeupRequests.requestedAt), asc(agentWakeupRequests.id)).limit(50);
@@ -912,6 +922,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   // Count every continuation when deciding whether the next system run is due.
   let delivery: "recorded" | "caller_owns" | "saved_input" | "restore_only" = input.delivery === "caller_owns" ? "caller_owns"
     : restoreBesideWait ? "restore_only" : savedInput ? "saved_input" : gitStateRetry ? "restore_only" : "recorded";
+  if (review && delivery !== "saved_input") return { kind: "not_applicable", reason: "review_already_delivered" };
   const attempts = await sharedContinuationAttempts(tx, companyId, issue.id, now);
   const hourlyBackoff = attempts.length >= FRESH_CONTINUATIONS_PER_HOUR
     ? { kind: "backoff" as const, retryAt: new Date(attempts[0]!.getTime() + FRESH_CONTINUATION_WINDOW_MS) } : null;
@@ -939,6 +950,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   const canKeepWriter = writer === "ended" && !pastBound() && !refused && !workspaceBindingInvalidated;
   const fenced = remoteSource ? await fenceSourceWorkspace(tx, run)
     : canKeepWriter ? null : await fenceUnpublishedReplacement(tx, run, issue);
+  if (review && !fenced) return { kind: "not_applicable", reason: "review_workspace_not_fenced" };
   // Never claim a stop that was not proven: record what isolates the successor.
   // Only a workspace binding mismatch forces a fresh isolated workspace; other
   // non-retryable operator/provider errors (e.g. credential_unavailable,
@@ -1004,7 +1016,7 @@ export async function continueFreshInTransaction(tx: Db, input: Input): Promise<
   await notifyStatusCardIssueChange(tx, companyId);
   await notifyRoutineExecutionStatus(tx, issue.id, companyId);
   if (delivery === "saved_input") await markSavedInputContinuation(tx, { companyId, issueId: issue.id, agentId: run.agentId,
-    sourceRunId: run.id, sessionKept });
+    sourceRunId: run.id, sessionKept, reviewWakeId: review?.id });
   if (delivery === "saved_input") {
     // The recovery hold these saved wakes waited on is settled here. The wait
     // stays as it was; it is marked due now, so the person's input resumes at

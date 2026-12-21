@@ -1,5 +1,5 @@
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
-import { agentWakeupRequests, approvals, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
+import { agentWakeupRequests, approvals, chatActions, chatConversations, chatDeliveries, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions, issueThreadInteractions, issues,
   type Db } from "@paperclipai/db";
 import { preDispatchResourceWaitSql, type HeartbeatRunSqlAlias } from "./pre-dispatch-execution-evidence.js";
 import { EXECUTION_RECONCILIATION_CAUSES } from "@paperclipai/shared";
@@ -57,6 +57,41 @@ export const runOfTask = (alias: "newer" | "held", issueId: SQL) => sql`(${sql.r
 
 const sqlList = (values: readonly string[]) => sql.join(values.map(value => sql`${value}`), sql`, `);
 
+// Fork: the push that stopped the review necessarily arrived BEFORE its finish.
+// Select the independent inbound receipt, not just any later message on the task.
+// The inbound owner still checks live permissions before admitting the new run.
+export function supersedingReviewWakeSql(issueId: SQL) {
+  return sql`select wake.id from ${agentWakeupRequests} wake
+    join ${chatActions} replacement on replacement.company_id = wake.company_id and replacement.id = wake.id
+    join ${chatConversations} conversation on conversation.company_id = wake.company_id and conversation.id = replacement.conversation_id
+    join ${chatActions} original on original.company_id = wake.company_id and original.conversation_id = conversation.id
+      and original.endpoint_id = replacement.endpoint_id
+    join ${chatDeliveries} newer on newer.company_id = wake.company_id and newer.id = replacement.delivery_id
+      and newer.conversation_id = conversation.id and newer.endpoint_id = conversation.endpoint_id
+    join ${chatDeliveries} prior on prior.company_id = wake.company_id and prior.id = original.delivery_id
+      and prior.conversation_id = conversation.id and prior.endpoint_id = conversation.endpoint_id
+    where source.status = 'cancelled' and source.error_code = 'github_review_superseded'
+      and source.runtime_mode = 'native' and source.native_issue_id = ${issueId}::uuid
+      and source.runner_profile_json#>>'{remoteWorkspace,state}' = 'prepared'
+      and source.result_json->'cancellation' @> '{"expected":true,"source":"control_plane","initiator":{"type":"system"}}'::jsonb
+      and original.id = source.wakeup_request_id and original.kind = 'inbound_wakeup' and original.status = 'processed'
+      and wake.company_id = source.company_id and wake.agent_id = source.agent_id and wake.run_id is null
+      and wake.status = 'deferred_issue_execution' and wake.requested_by_actor_type = 'user'
+      and wake.requested_at <= source.finished_at and wake.requested_by_actor_id = replacement.payload->>'requestedByActorId'
+      and wake.payload->>'issueId' = ${issueId}::text and not (wake.payload ? 'githubSteering')
+      and replacement.kind = 'inbound_wakeup' and replacement.status = 'processed'
+      and replacement.payload->>'agentId' = source.agent_id::text and replacement.payload->>'issueId' = ${issueId}::text
+      and replacement.payload->>'commentId' = wake.payload->>'wakeCommentId'
+      and conversation.issue_id = ${issueId}::uuid and conversation.endpoint_id = replacement.endpoint_id
+      and replacement.payload->>'sessionGeneration' = conversation.session_generation::text
+      and original.payload->>'sessionGeneration' = conversation.session_generation::text
+      and newer.state = 'processed' and newer.created_at > prior.created_at
+      and newer.normalized_event#>>'{githubAutomatic,context,repositoryId}' = prior.normalized_event#>>'{githubAutomatic,context,repositoryId}'
+      and newer.normalized_event#>>'{githubAutomatic,context,pullNumber}' = prior.normalized_event#>>'{githubAutomatic,context,pullNumber}'
+      and newer.normalized_event#>>'{githubAutomatic,context,headSha}' <> prior.normalized_event#>>'{githubAutomatic,context,headSha}'
+    order by newer.created_at desc, wake.id desc limit 1`;
+}
+
 export function interruptionEligibility(input: { now: Date; companyId: SQL; issueId: SQL; sourceRunId: SQL }) {
   const since = sql`${new Date(input.now.getTime() - BACKLOG_CONTINUATION_MAX_AGE_MS).toISOString()}::timestamptz`;
   const source = (condition: SQL) => sql`exists (select 1 from ${heartbeatRuns} source where source.company_id = ${input.companyId}
@@ -96,7 +131,8 @@ export function interruptionEligibility(input: { now: Date; companyId: SQL; issu
       and saved.evidence ?| array['workspaceRestoreRecovery', 'workspaceRestoreFailure', 'systemRecovery']
       and coalesce(saved.evidence#>>'{systemRecovery,state}', '') <> 'exhausted'))`;
   const recent = source(sql`(${continuesAutomaticallySql("source")} or ${systemRetriedSource}
-      or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork})))
+      or (${continuationCauseIsSystemOwnedSql("source")} and (${savedFilesLost} or ${setupFailedAfterWork}
+        or (source.error_code = 'github_review_superseded' and exists (${supersedingReviewWakeSql(input.issueId)})))))
     and greatest(source.finished_at, (select max(held.finished_at) from ${heartbeatRuns} held where ${refusedLater})) > ${since}`);
   return { recent, personAsked };
 }

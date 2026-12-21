@@ -1,0 +1,160 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, sql } from "drizzle-orm";
+import { expect, it, onTestFinished, vi } from "vitest";
+import { agents, agentWakeupRequests, companies, environmentLeases, environments, executionWorkspaces,
+  heartbeatRuns, issueRecoveryActions, issues, nativeRunFinalizations } from "@paperclipai/db";
+import { githubChatReviewService } from "../../services/chat-github-reviews.js";
+import { heartbeatService } from "../../services/heartbeat.js";
+import { environmentRuntimeService } from "../../services/environment-runtime.js";
+import { recordRequiredWorkspaceRestoreFailure } from "../../services/legacy-execution-recovery.js";
+import { recoverRetainedWorkspace } from "../../services/workspace-recovery.js";
+import { readSystemRecovery } from "../../services/system-recovery-state.js";
+import { settleUnrecoverableExecutions } from "../../services/execution-recovery-resolution.js";
+import { continueHeldExecutions, ensureFreshContinuation, heldExecutionsAwaitingFreshContinuation } from "../../services/fresh-continuation-fallback.js";
+import { describeEmbeddedPostgres } from "./providers.js";
+import { createChatChannelHarness } from "./harness.js";
+import { createGitHubHarness } from "./github-harness.js";
+import { createGitHubReviewHarness } from "./github-review-harness.js";
+
+describeEmbeddedPostgres("a branch moved while the pull request was closed", () => {
+  const h = createChatChannelHarness();
+  const github = createGitHubHarness(h);
+  const reviews = createGitHubReviewHarness(h, github);
+
+  it.each(["superseded", "person stopped", "replacement withdrawn"])(
+    "starts only the independently queued head after six unconfirmed stop checks: %s", async scenario => {
+    const db = h.db;
+    const f = await reviews.reviewBotFixture();
+    const { companyId, assignedAgentId: agentId } = f;
+    const heartbeat = heartbeatService(db);
+    vi.stubEnv("PAPERCLIP_API_URL", "https://paperclip.example.test");
+    onTestFinished(async () => { await heartbeat.drainActiveRunExecutions(); vi.unstubAllEnvs(); });
+    await db.update(companies).set({ defaultResponsibleUserId: "owner-user" }).where(eq(companies.id, companyId));
+    await db.update(agents).set({ runtimeConfig: { heartbeat: { wakeOnDemand: true, maxConcurrentRuns: 1 } } }).where(eq(agents.id, agentId));
+    // Hold capacity until we can observe the independently admitted replacement.
+    const [busy] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "running", startedAt: new Date() }).returning();
+    // Replace the transport harness's receipt stub with the real queue.
+    f.wakeup.mockImplementation((id, options) => heartbeat.wakeup(id, { ...options, allowRunCoalescing: false }));
+    const oldHead = "e".repeat(40), newHead = "f".repeat(40);
+    let head = oldHead;
+    const pull = () => ({ number: 418, title: "Review", body: "", state: "open", draft: false,
+      base: { sha: "a".repeat(40), ref: "master" }, head: { sha: head }, user: { id: 42, login: "octocat", type: "User" }, labels: [] });
+    f.setSupplementalProviderFetch(async input => String(input).endsWith("/pulls/418") ? Response.json(pull()) : undefined);
+    const deliver = async (action: "reopened" | "synchronize") => {
+      const request = github.signedGitHubWebhookRequest({ event: "pull_request", delivery: randomUUID(), webhookSecret: f.webhookSecret,
+        payload: { action, installation: { id: 2468 }, sender: { id: 42, login: "octocat" }, pull_request: pull(),
+          repository: { id: 97531, full_name: "paperclipai/paperclip", name: "paperclip", owner: { id: 1357, login: "paperclipai" } } } });
+      expect((await f.service.handleWebhook(f.endpoint.publicId, "github", request)).status).toBe(202);
+    };
+    const wakes = () => db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId)).orderBy(agentWakeupRequests.requestedAt);
+    await deliver("reopened");
+    await expect.poll(async () => (await wakes()).length, { timeout: 10_000 }).toBe(1);
+    const [first] = await wakes();
+    const [conversation] = await h.readChatConversationsByEndpointId(f.endpoint.id);
+    const issueId = conversation.issueId, runId = first.runId!;
+    const [source] = await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, issueId,
+      startedAt: new Date(), runtimeModeResolvedAt: new Date() }).where(eq(heartbeatRuns.id, runId)).returning();
+    expect(source).toMatchObject({ retryOfRunId: null, scheduledRetryReason: null,
+      contextSnapshot: { source: "chat:github", chatConversationId: conversation.id } });
+    await db.update(agentWakeupRequests).set({ status: "claimed" }).where(eq(agentWakeupRequests.id, first.id));
+    await db.insert(nativeRunFinalizations).values({ companyId, issueId, runId, phase: "observed" });
+    const workspaceId = randomUUID(), leaseId = randomUUID(), environmentId = randomUUID();
+    const location = { environmentId, leaseId, providerLeaseId: randomUUID(), remoteCwd: `/sandbox/.paperclip-workspaces/${workspaceId}` };
+    await db.insert(environments).values({ id: environmentId, name: `Review ${environmentId}`, driver: "sandbox" });
+    await db.insert(executionWorkspaces).values({ id: workspaceId, companyId, sourceIssueId: issueId, mode: "isolated_workspace",
+      strategyType: "remote", name: "Review", providerType: "remote", providerRef: location.remoteCwd,
+      metadata: { remoteWorkspace: { schema: "paperclip.remote-workspace.v1", epoch: 1, snapshotId: null,
+        source: { kind: "empty" }, location, writerRunId: runId, dirty: true } } });
+    await db.update(issues).set({ executionWorkspaceId: workspaceId, status: "in_progress", executionRunId: runId,
+      executionAgentNameKey: "maya", executionLockedAt: new Date() }).where(eq(issues.id, issueId));
+    const [lease] = await db.insert(environmentLeases).values({ id: leaseId, companyId, issueId, heartbeatRunId: runId,
+      environmentId, executionWorkspaceId: workspaceId, provider: "fake", providerLeaseId: location.providerLeaseId,
+      status: "active", leasePolicy: "retain_on_failure", metadata: { remoteCwd: location.remoteCwd, driver: "sandbox" } }).returning();
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...source.runnerProfileJson, remoteWorkspace: {
+      schema: "paperclip.remote-workspace-run.v1", workspaceId, leaseId, providerLeaseId: location.providerLeaseId,
+      remoteCwd: location.remoteCwd, epoch: 1, state: "prepared", snapshotId: null } } }).where(eq(heartbeatRuns.id, runId));
+    head = newHead;
+    await deliver("synchronize");
+    await expect.poll(async () => (await wakes()).find(w => w.status === "deferred_issue_execution")?.id, { timeout: 10_000 }).toBeTruthy();
+    const [, replacement] = await wakes();
+    expect(replacement).toMatchObject({ source: "assignment", requestedByActorType: "user", runId: null });
+    expect(replacement.payload).not.toHaveProperty("chatConversationId");
+    const review = githubChatReviewService(db, f.providerFetch, id => heartbeat.cancelRun(id,
+      "A replacement GitHub review is queued for the current head",
+      { expectedStatus: "running", errorCode: "github_review_superseded", suppressImmediateRecovery: true }));
+    if (scenario === "person stopped") {
+      await heartbeat.cancelRun(runId, "Stop this review", { expectedStatus: "running",
+        resultJson: { cancelledByActorType: "user", cancelledByUserId: "owner-user" } });
+    } else {
+      const refused = await review.execute({ companyId, issueId, agentId, runId }, "begin_review", { reviewedCommit: oldHead })
+        .catch((error: { details?: unknown }) => error.details);
+      expect(refused).toMatchObject({ reasonCode: "github_review_superseded", newerReviewQueued: true });
+    }
+    const [stopped] = await h.readHeartbeatRunsById(runId);
+    expect(stopped.status).toBe("cancelled");
+    expect(replacement.requestedAt.getTime()).toBeLessThan(stopped.finishedAt!.getTime());
+    await recordRequiredWorkspaceRestoreFailure(db, stopped, { workspaceRestoreFailure: "restore_failed" }, lease, { ownedBySystem: true });
+    const [held] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      eq(issueRecoveryActions.fingerprint, `native-workspace:${runId}`)));
+    expect(held).toMatchObject({ status: "resolved", outcome: "blocked", evidence: { automaticRecovery: { replay: "blocked" } } });
+    await db.update(heartbeatRuns).set({ controllerLeaseExpiresAt: new Date(Date.now() + 3_600_000) }).where(eq(heartbeatRuns.id, runId));
+    const runtime = environmentRuntimeService(db);
+    const hold = async () => (await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, held.id)))[0];
+    for (let i = 1; i <= 6; i++) {
+      if (i > 1) await db.update(issueRecoveryActions).set({ evidence: sql`jsonb_set(${issueRecoveryActions.evidence}, '{systemRecovery,nextAttemptAt}', '0'::jsonb)` })
+        .where(eq(issueRecoveryActions.id, held.id));
+      await recoverRetainedWorkspace({ db, companyId, issueId, runId, actionId: held.id, environmentRuntime: runtime });
+      expect(readSystemRecovery((await hold()).evidence)).toMatchObject({ attempts: i, state: i === 6 ? "exhausted" : "awaiting_evidence",
+        failure: { code: "agent_stop_unconfirmed" } });
+    }
+    await settleUnrecoverableExecutions(db);
+    const now = new Date(Date.now() + 21 * 60_000);
+    const candidates = await heldExecutionsAwaitingFreshContinuation(db, now, 10);
+    if (scenario === "replacement withdrawn") {
+      // A worker can already have the run id when a receipt is withdrawn.
+      await db.update(agentWakeupRequests).set({ status: "cancelled", finishedAt: new Date() })
+        .where(eq(agentWakeupRequests.id, replacement.id));
+      expect((await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery", now })).kind).not.toBe("continued");
+    }
+    const outcome = await continueHeldExecutions(db, now);
+    const workspace = async () => (await db.select().from(executionWorkspaces).where(eq(executionWorkspaces.id, workspaceId)))[0];
+    for (let i = 0; i < 2; i++) await heartbeat.resumeDeferredExecutionReceipts({ companyId, requestId: replacement.id });
+    const [, promoted] = await wakes();
+    if (scenario !== "superseded") {
+      expect(outcome.continued).toBe(0);
+      expect(promoted.runId).toBeNull();
+      expect((await workspace()).metadata?.remoteWorkspace).toMatchObject({ epoch: 1, writerRunId: runId, dirty: true });
+      return;
+    }
+    expect.soft(candidates.some(row => row.runId === runId)).toBe(true);
+    expect.soft(outcome.continued).toBe(1);
+    expect.soft((await hold()).outcome).toBe("restored");
+    const [settled] = await db.select().from(issueRecoveryActions).where(and(eq(issueRecoveryActions.sourceIssueId, issueId),
+      sql`${issueRecoveryActions.evidence}#>>'{freshContinuation,sourceRunId}' = ${runId}`));
+    expect.soft(settled?.evidence).toMatchObject({ continuationDelivery: "not_requested",
+      freshContinuation: { delivery: "saved_input", isolation: "remote_epoch", stopProof: "unproven_epoch_abandoned" } });
+    expect.soft((await workspace()).metadata).toMatchObject({ remoteWorkspace: { epoch: 2, writerRunId: null, dirty: false, location: null },
+      remoteWorkspaceAbandonedEpochs: [{ runId, epoch: 1, location }] });
+    expect(promoted.runId).toBeTruthy();
+    const [next] = await h.readHeartbeatRunsById(promoted.runId!);
+    expect(next).toMatchObject({ status: "queued", retryOfRunId: null, wakeupRequestId: replacement.id,
+      contextSnapshot: { source: "chat:github", wakeCommentId: replacement.payload!.wakeCommentId } });
+    const starts: string[] = [];
+    const results: unknown[] = [];
+    // Observe actual execution and the first review command, then stop before a model call.
+    const worker = heartbeatService(db, { beforeRunAttempt: async id => {
+      const [claimed] = await h.readHeartbeatRunsById(id);
+      if (claimed.status === "running" && claimed.startedAt) starts.push(id);
+      try {
+        results.push(await review.execute({ companyId, issueId, agentId, runId: id }, "begin_review", { reviewedCommit: newHead }));
+      } finally {
+        await heartbeat.cancelRun(id, "End test after the new review begins", { resultJson: { cancelledByActorType: "user", cancelledByUserId: "owner-user" } });
+      }
+    } });
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, busy.id));
+    await worker.resumeQueuedRunsForAgent(companyId, agentId);
+    await worker.drainActiveRunExecutions();
+    expect(starts).toEqual([next.id]);
+    expect(results).toMatchObject([{ reviewedCommit: newHead }]);
+  }, 60_000);
+});
