@@ -230,7 +230,7 @@ export function createSandboxRunLogTailFactory(
     function buildTickScript(): string {
       const stdoutState = streamState("stdout");
       const stderrState = streamState("stderr");
-      // Keep the legacy two-stream tick as a fallback for callers that have
+      // Fork: keep the legacy two-stream tick as a fallback for callers that have
       // no event journal yet, such as mocked runners in upstream tests. When
       // the journal exists, the ordered event path always wins.
       return [
