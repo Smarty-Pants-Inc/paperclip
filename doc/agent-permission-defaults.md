@@ -140,6 +140,13 @@ resolutions, chat deliveries and any write to a chat count wherever they land.
 The server records each counted attempt with its source issue, target issue,
 run, count, and rollout mode, and fails closed with the cap in the error once
 enforcement is active. Writes to the run's own source issue are not counted.
+When a refused native run ends with its own task unfinished and in progress,
+Paperclip continues that task in a new run on the same task session, as for
+the tool-call limit (`cross_issue_cap_reached`); the new run starts a new count.
+After three such continuations in a row the task is blocked for a person
+(`cross_issue_cap_continuation_exhausted`). A run that finished or cancelled its
+task, a run a person stopped, a blocked task and a run with no task are not
+continued.
 Assignee self-comments do not wake the assignee, and a non-assignee comment
 cannot mint a mention grant.
 

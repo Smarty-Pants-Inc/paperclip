@@ -268,7 +268,8 @@ export function describeIssueWriteDenial(
           `Stop writing to other tasks in this run: every route shares this budget, so each ` +
           `further try is refused. Write what is left, each target and the change it needs, ` +
           `on your own task, where writes are free. Then end the turn: the next heartbeat ` +
-          `run starts with a new budget.`,
+          `run starts with a new budget. Paperclip continues this task in a new run, so ` +
+          `there is no need to block it on this limit.`,
       };
     }
 
