@@ -12,6 +12,7 @@ import { createNativeSessionBackend, createRunnerdCodexTransport, defaultCapabil
 import { registerRunnerPrpAuthority } from "../../realtime/runner-prp-ws.js";
 import { heartbeatService } from "../heartbeat.js";
 import { aiConnectionService } from "../ai-connections.js";
+import { requestTaskRetry } from "../task-retry.js";
 
 const SCHEMA_VERSION = 1;
 
@@ -205,7 +206,12 @@ child.on('exit', code => process.exit(code ?? 0));
         contextSnapshot: { issueId, taskId: issueId } });
       return drain();
     }
-    return { db, heartbeat, companyId, agentId, issueId, owner, nextPerson, drain, runs, pointer, probes, coordinator, wakeAsNextPerson,
+    /** The provider's behaviour from now on: its next turn, and each resume. */
+    async function faults(turn: "ok" | "crash", resume: "ok" | "exit") {
+      await writeFile(mode, turn);
+      await writeFile(resumeMode, resume);
+    }
+    return { db, heartbeat, companyId, agentId, issueId, owner, nextPerson, drain, runs, pointer, probes, coordinator, wakeAsNextPerson, faults,
 
       opens: async () => (await readFile(calls, "utf8")).trim().split("\n") };
   }
@@ -325,4 +331,41 @@ child.on('exit', code => process.exit(code ?? 0));
         expect((await t.opens()).at(-1)).toBe("thread/resume:codex-thread-1");
       }
     }, 120_000);
+
+  // Failure completion's own save (run-completion.ts failRun): the first run's provider dies after its turn and every resume dies
+  // too, so the executor ends the run and nothing saves the session before it. The task then waits on the board (a plain wake
+  // is refused), and another person continues it with Retry. A Retry after the resumes were used up starts a fresh provider
+  // thread whoever asks; whether that run may continue the saved conversation is still decided on the row failure completion
+  // saved, by its audience record.
+  realProcessIt.each([
+    ["may continue", false],
+    ["may not continue", true],
+  ] as const)("on an organization AI key, another person's Retry %s the conversation failure completion saved after a first run's resumes were used up (read as its person: %s)",
+    async (_outcome, readAsPerson) => {
+      const t = await firstRun("crash", "exit", { readAsPerson });
+      const [first] = await t.drain();
+      expect(first).toMatchObject({ status: "failed", responsibleUserId: t.owner });
+      await exhaustResumes(t, first!.id);
+      expect(await t.pointer()).toMatchObject({ lastRunId: first!.id, sessionParamsJson: expect.objectContaining({
+        sessionId: first!.nativeSessionId, paperclipSharedAudience: expect.objectContaining({ runId: first!.id, persons: [t.owner],
+          historyKnown: true, personScopedReads: readAsPerson }) }) });
+      // The task is handed to the other person, who presses Retry: the product's own request (POST /issues/:id/retry) and admission.
+      await t.faults("ok", "ok");
+      await t.db.update(issues).set({ responsibleUserId: t.nextPerson, status: "in_progress", completedAt: null }).where(eq(issues.id, t.issueId));
+      const receipt = await requestTaskRetry({ db: t.db, companyId: t.companyId, issueId: t.issueId, actorId: t.nextPerson,
+        actorSource: "session", idempotencyKey: randomUUID(), observedRunId: first!.id });
+      expect(receipt).toMatchObject({ accepted: true });
+      await t.heartbeat.resumeTaskRetry(t.companyId, (receipt as { requestId: string }).requestId);
+      const runs = await t.drain();
+      const next = runs.at(-1)!;
+      expect(runs).toHaveLength(2);
+      expect(next).toMatchObject({ status: "succeeded", responsibleUserId: t.nextPerson });
+      expect(next.contextSnapshot).toMatchObject({ wakeReason: "task_retry" });
+      const session = (next.resultJson as { configFreshness: { session: Record<string, unknown> } }).configFreshness.session;
+      expect(session.resetReasons).toContain("forceFreshSession was requested");
+      expect((await t.opens()).at(-1)).toBe("thread/start:-");
+      // The saved row is offered to the other person's run; its audience record refuses it only after a read as the first person.
+      expect(session).toMatchObject({ taskSessionAvailable: true, storedFingerprintPresent: true,
+        credentialIdentityResetRunId: readAsPerson ? next.id : null });
+    }, 180_000);
 });
