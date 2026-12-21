@@ -160,7 +160,8 @@ function summarizedResultBundle(viewerUserId: string | null) {
                 'commentId', r."presentationDecision"->'commentId',
                 'sourceEventId', r."presentationHeldFinal"->'sourceEventId',
                 'sourceEventIds', case when jsonb_typeof(r."presentationHeldFinal"->'sourceEventIds') = 'array'
-                  then r."presentationHeldFinal"->'sourceEventIds' end) end,
+                  then r."presentationHeldFinal"->'sourceEventIds' end,
+                'reused', true) end,
             'cancellation', case when ${heartbeatRuns.errorCode} = 'cancelled'
               and r.cancellation->>'source' = 'operator' and r.cancellation#>>'{initiator,type}' = 'user'
               then '{"source":"operator","initiator":{"type":"user"}}'::jsonb end,

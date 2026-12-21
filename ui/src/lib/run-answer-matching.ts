@@ -13,6 +13,8 @@ export interface RunFinalOccurrence {
   sourceEventId?: string | null;
   itemId?: string | null;
   text: string;
+  /** Steering slot (segment after the last steer before it) when known. */
+  steeringSlot?: number;
 }
 
 /** A comment the run wrote on the task, deleted ones included. */
@@ -23,6 +25,8 @@ export interface RunSavedComment {
   sourceEventIds?: readonly string[];
   /** Native item ids the comment's reply key or receipt names. */
   itemIds?: readonly string[];
+  /** Steering slot (segment after the last steer before it) when known. */
+  steeringSlot?: number;
   /** The server's separate read says this carrier was deleted. */
   deleted?: boolean;
   /** The server's separate read says this carrier row was masked or quarantined. */
@@ -103,6 +107,28 @@ function holdsWholeLines(text: string, part: string, companyPrefix?: string | nu
   return false;
 }
 
+function wholeLineSpans(text: string, part: string): Array<{ start: number; end: number }> {
+  const normalizeLine = (line: string) => line.trim().replace(/\s+/g, " ");
+  const partLines = part.split(/\r?\n/).map(normalizeLine).filter(Boolean);
+  if (partLines.length === 0) return [];
+  const textLines = text.split(/\r?\n/).filter(line => line.trim());
+  const spans: Array<{ start: number; end: number }> = [];
+  for (let start = 0; start + partLines.length <= textLines.length; start += 1) {
+    if (partLines.every((line, index) => normalizeLine(textLines[start + index]!) === line))
+      spans.push({ start, end: start + partLines.length });
+  }
+  return spans;
+}
+
+function spansOverlap(a: { start: number; end: number }, b: { start: number; end: number }): boolean {
+  return a.start < b.end && b.start < a.end;
+}
+
+function sameSteeringSlot(comment: RunSavedComment, final: RunFinalOccurrence): boolean {
+  return comment.steeringSlot === undefined || final.steeringSlot === undefined
+    || comment.steeringSlot === final.steeringSlot;
+}
+
 /**
  * Pairs the comments and finals of ONE run, each at most once. A comment's
  * recorded identity is used first (a source event before a native item id);
@@ -147,7 +173,8 @@ export function matchRunAnswers(
       // A comment is already in saved form.
       const body = form(comment.body);
       if (!body) continue;
-      const final = finals.find(candidate => open(candidate) && text(candidate.key) === body);
+      const final = finals.find(candidate => open(candidate) && sameSteeringSlot(comment, candidate) &&
+        text(candidate.key) === body);
       if (final) {
         pair(final.key, comment.id);
         textOwned.add(comment.id);
@@ -161,11 +188,33 @@ export function matchRunAnswers(
   const heldByComment = new Map<string, string[]>();
   for (const comment of comments) {
     if (textOwned.has(comment.id) || !exactText(comment.body)) continue;
-    const lineHeld = finals.filter(final =>
+    const lineHeld = finals.filter(final => sameSteeringSlot(comment, final) &&
       holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix, "span"));
     const scope = lineHeld.length > 1 ? "span" : "whole";
-    const held = lineHeld.filter(final => open(final) &&
-      holdsWholeLines(comment.body, savedFormText(final.text, companyPrefix), companyPrefix, scope));
+    // A comment already owns its recorded finals. It may only own another final
+    // by text when that final occupies a separate whole-line span, not a line
+    // inside a final it already carries.
+    const occupied: Array<{ start: number; end: number }> = [];
+    for (const key of ownedByComment.get(comment.id) ?? []) {
+      const owned = finals.find(final => final.key === key);
+      if (!owned) continue;
+      const form = savedFormText(owned.text, companyPrefix);
+      if (!holdsWholeLines(comment.body, form, companyPrefix, "span")) continue;
+      const spans = wholeLineSpans(comment.body, form);
+      if (spans.length === 1) occupied.push(spans[0]!);
+      else if (spans.length > 1) occupied.push(...spans);
+    }
+    const held: RunFinalOccurrence[] = [];
+    for (const final of finals) {
+      if (!open(final) || !sameSteeringSlot(comment, final)) continue;
+      const form = savedFormText(final.text, companyPrefix);
+      if (!holdsWholeLines(comment.body, form, companyPrefix, scope)) continue;
+      const span = wholeLineSpans(comment.body, form).find(candidate =>
+        !occupied.some(taken => spansOverlap(candidate, taken)));
+      if (!span) continue;
+      occupied.push(span);
+      held.push(final);
+    }
     if (held.length) heldByComment.set(comment.id, held.map(final => final.key));
   }
   for (const final of finals) {
