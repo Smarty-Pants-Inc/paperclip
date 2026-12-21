@@ -151,6 +151,7 @@ export async function resolvePaperclipRunnerTransport(input: {
     leaseId: string;
     port: number;
     path: string;
+    runId: string;
   }) => Promise<RunnerIngressEndpoint>;
   acquireSshRunnerIngress?: (input: {
     spec: SshRemoteExecutionSpec;
@@ -199,6 +200,7 @@ export async function resolvePaperclipRunnerTransport(input: {
       leaseId: input.target.leaseId,
       port: PAPERCLIP_RUNNER_INGRESS_PORT,
       path,
+      runId: input.runId,
     });
     return {
       mode: "provider_ingress",
