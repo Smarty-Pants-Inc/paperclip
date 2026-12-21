@@ -55,6 +55,8 @@ export interface QuestionFormProps {
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
   implicitCustomAnswer?: boolean;
+  /** Ours: a card in the older format is never drawn as a one-button acknowledgement. */
+  noAcknowledgement?: boolean;
   inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
   draftView?: QuestionView;
@@ -269,6 +271,7 @@ function QuestionFormForRequest({
   questionSet,
   initialResponse,
   implicitCustomAnswer = false,
+  noAcknowledgement = false,
   inlineTextOption,
   draftKey,
   draftView,
@@ -358,7 +361,7 @@ function QuestionFormForRequest({
   const answer = answers[question.id] ?? {};
   const selected = answer.selectedOptionIds ?? [];
   // Ours: an acknowledgement (one option, no custom answer) is its prompt and one button.
-  const acknowledgement = inlineTextOption ? null : acknowledgementOption(questionSet);
+  const acknowledgement = inlineTextOption || noAcknowledgement ? null : acknowledgementOption(questionSet);
   const multiple = question.answerMode === "multi_select";
   const allowsCustom =
     question.answerMode !== "text" &&

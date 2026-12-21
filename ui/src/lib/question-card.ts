@@ -86,6 +86,12 @@ export function acknowledgementOption(questionSet: PaperclipQuestionSet) {
   return single && question.customAnswer?.enabled !== true ? option : null;
 }
 
+// Ours: only a card that has a stored question set is an acknowledgement. A card in the older format (a questions list) is
+// drawn as plain Paperclip draws it, in the chat and in the Inbox alike, so a Seen line never opens a different card.
+export function acknowledgementOfCard(interaction: AskUserQuestionsInteraction) {
+  return interaction.payload.questionSet ? acknowledgementOption(interaction.payload.questionSet) : null;
+}
+
 export function hasTextConstraints(question: PaperclipQuestionSet["questions"][number]): boolean {
   const rules = question.textValidation;
   return Boolean(rules && (rules.pattern || rules.minLength != null || rules.maxLength != null

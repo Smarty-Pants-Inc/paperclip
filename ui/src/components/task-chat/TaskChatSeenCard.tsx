@@ -2,7 +2,7 @@ import { createContext, useContext, useRef, useState } from "react";
 import type { AskUserQuestionsAnswer, AskUserQuestionsInteraction } from "@paperclipai/shared";
 import { Inbox } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { acknowledgementOption, questionSetForInteraction } from "@/lib/question-card";
+import { acknowledgementOfCard, questionSetForInteraction } from "@/lib/question-card";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
 import { Link } from "@/lib/router";
 import { describeInteractionResolutionFailure } from "@/lib/interaction-resolution-error";
@@ -50,7 +50,7 @@ export function taskChatSeenCards(interactions: readonly { kind: string }[] | un
     byRun.set(runId, list);
   }
   for (const card of (interactions ?? []) as AskUserQuestionsInteraction[]) {
-    if (card.kind !== "ask_user_questions" || !card.sourceRunId || !acknowledgementOption(questionSetForInteraction(card))) continue;
+    if (card.kind !== "ask_user_questions" || !card.sourceRunId || !acknowledgementOfCard(card)) continue;
     const cardAt = at(card.createdAt);
     let message: { id: string; at: number } | undefined;
     for (const candidate of byRun.get(card.sourceRunId) ?? []) if (candidate.at <= cardAt && (!message || candidate.at >= message.at)) message = candidate;
@@ -74,7 +74,7 @@ function TaskChatSeenLine({ card }: { card: AskUserQuestionsInteraction }) {
   const [error, setError] = useState<string | null>(null);
   const lineRef = useRef<HTMLDivElement>(null);
   const question = questionSetForInteraction(card).questions[0];
-  const option = acknowledgementOption(questionSetForInteraction(card));
+  const option = acknowledgementOfCard(card);
   if (!seen || !question || !option) return null;
   const title = markdownToPlainText(card.title ?? question.prompt);
   const answer = async () => {

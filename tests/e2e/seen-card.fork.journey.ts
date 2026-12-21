@@ -158,6 +158,32 @@ test("two Seen cards raised by one run hang under its message, each with its own
   } finally { await f.restore(); }
 });
 
+test("a card in the legacy format is drawn as plain Paperclip draws it, in the chat and in the Inbox, with no thin line and no one button", async ({ page, request }) => {
+  const f = await setup(request);
+  try {
+    await page.goto(f.route);
+    await say(page, "A legacy card please");
+    // The run's card has a run id but no questionSet: the Inbox draws it with its older form, so the chat must not offer a line that opens a different card.
+    await expect(page.getByText("The weekly report is ready")).toBeVisible({ timeout: 60_000 });
+    await expect.poll(async () => (await f.pending()).length).toBe(1);
+    const [card] = await f.pending();
+    expect(card.sourceRunId, "the card carries its run").toBeTruthy();
+    expect(card.payload.questionSet, "the card has no question set").toBeUndefined();
+    // Drawn as a card (the composer takeover) first, so that "no line" is read after the chat has drawn the card.
+    const takeover = page.getByTestId("task-chat-composer-takeover");
+    await expect(takeover).toBeVisible();
+    await expect(page.getByRole("group", { name: /^Seen card:/ })).toHaveCount(0);
+    // The chat's own card is drawn as plain Paperclip draws it: the option and "Submit answers", not one button.
+    await expect(takeover.getByRole("radio")).toHaveCount(1);
+    await expect(takeover.getByRole("button", { name: "Submit answers" })).toBeVisible();
+    await expect(takeover.getByRole("button", { name: "Seen", exact: true })).toHaveCount(0);
+    await page.goto(`/${f.company.issuePrefix}/decisions`);
+    await expect(page.getByText("Mark the weekly report as seen")).toBeVisible({ timeout: 30_000 });
+    await expect(page.getByRole("radio")).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "Submit answers" })).toHaveCount(1);
+  } finally { await f.restore(); }
+});
+
 test.describe("on a phone, 390 by 844 with touch", () => {
   test.use({ viewport: { width: 390, height: 844 }, hasTouch: true });
 

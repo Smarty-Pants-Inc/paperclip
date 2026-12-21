@@ -23,11 +23,14 @@ for (const [index, title] of titles.entries()) await api(`/issues/${ctx.issueId}
   title,
   idempotencyKey: `seen:${process.env.PAPERCLIP_RUN_ID}:${index}`,
   continuationPolicy: "none",
-  payload: {
-    version: 1,
-    questionSet: {
-      schema: "paperclip.question_set.v1",
-      questions: [{ id: "seen", prompt: "Mark the weekly report as seen", required: true, answerMode: "single_select", options: [{ id: "seen", label: "Seen" }] }],
+  // "legacy" in the person's message: the card is sent in the older format, a `questions` list with no `questionSet`.
+  payload: /legacy/i.test(wake?.body ?? "")
+    ? { version: 1, questions: [{ id: "seen", prompt: "Mark the weekly report as seen", required: true, selectionMode: "single", allowOther: false, options: [{ id: "seen", label: "Seen" }] }] }
+    : {
+      version: 1,
+      questionSet: {
+        schema: "paperclip.question_set.v1",
+        questions: [{ id: "seen", prompt: "Mark the weekly report as seen", required: true, answerMode: "single_select", options: [{ id: "seen", label: "Seen" }] }],
+      },
     },
-  },
 });

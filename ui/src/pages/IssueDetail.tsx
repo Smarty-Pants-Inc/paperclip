@@ -121,7 +121,7 @@ import { classifySendFailure } from "../lib/pending-send";
 import { startConfirmedIssueTextRead, useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
 import { SubtaskCancellationError, TaskCancellationDismissedError, useTaskCancellation } from "../hooks/useTaskCancellation";
 import { describeInteractionResolutionFailure, interactionResolutionErrorMessage } from "../lib/interaction-resolution-error";
-import { acknowledgementOption, questionSetForInteraction } from "../lib/question-card";
+import { acknowledgementOfCard } from "../lib/question-card";
 import { approvalsApi } from "../api/approvals";
 import { activityApi, type RunForIssue } from "../api/activity";
 import {
@@ -6644,7 +6644,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       // Ours: a settled card refetches and goes; a Seen card's thin line then shows no error at all.
       const settled = describeInteractionResolutionFailure(err).kind === "settled";
       if (settled) invalidateIssueDetail();
-      if (settled && interaction.kind === "ask_user_questions" && acknowledgementOption(questionSetForInteraction(interaction))) return;
+      if (settled && interaction.kind === "ask_user_questions" && acknowledgementOfCard(interaction)) return;
       pushToast({
         title: "Submit failed",
         body: interactionResolutionErrorMessage(err),
