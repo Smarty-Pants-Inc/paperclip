@@ -6751,10 +6751,10 @@ impl CodexCommandExecutor {
                         .provider
                         .as_ref()
                         .and_then(|provider| provider.last_output_age_ms());
-                    let stderr_tail = self
+                    let streams = self
                         .provider
                         .as_mut()
-                        .map(|provider| provider.recent_stderr_tail());
+                        .map(|provider| provider.exit_stream_reason());
                     self.provider = None;
                     if !success {
                         let state = self
@@ -6773,7 +6773,9 @@ impl CodexCommandExecutor {
                                 "exitCode": exit_code,
                                 "signal": signal,
                                 "lastOutputAgeMs": last_output_age_ms,
-                                "stderrTail": stderr_tail,
+                                // Ours: counts and end-of-stream facts only;
+                                // the provider's stderr text is withheld.
+                                "streams": streams,
                                 "processGeneration": process_generation,
                             }),
                         });

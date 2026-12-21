@@ -15,7 +15,7 @@ use crate::durable::QualifiedLaunchArtifact;
 use crate::durable::{redact_text, CursorCloudLaunchProfile, OpenCodeLaunchProfile};
 use crate::local_runner::LocalRunnerError;
 use crate::process_supervisor::{
-    is_node_interpreter, BoundedLogBuffer, ProcessExitFact, ProcessOutput, SupervisedProcess,
+    is_node_interpreter, ProcessExitFact, ProcessOutput, SupervisedProcess,
     VerifiedProcessArgument, VerifiedProcessLaunch,
 };
 use crate::provider_bridge::{AuthorizedTool, DurableReplayFilter, PendingToolCall, ToolResult};
@@ -213,8 +213,6 @@ const CURSOR_CLOUD_PROVIDER_ENVIRONMENT_KEYS: &[&str] = &[
     "PAPERCLIP_NATIVE_RUNTIME_CONTEXT_PATH",
 ];
 const TRUSTED_OPENCODE_EXECUTABLE_ARG: &str = "--paperclip-trusted-opencode-executable";
-const MAX_PROVIDER_STDERR_LINES: usize = 32;
-const MAX_PROVIDER_STDERR_BYTES: usize = 8 * 1024;
 const MAX_INSTRUCTIONS_BYTES: usize = 1024 * 1024;
 const MAX_PENDING_TOOL_REQUESTS: usize = 4_096;
 const MAX_DEFERRED_TOOL_REQUESTS: usize = 8;
@@ -955,7 +953,6 @@ enum AmbiguousTurnMessage {
 pub struct CodexProvider {
     process: SupervisedProcess,
     _stdio_mcp: Option<crate::stdio_mcp::StdioMcpSession>,
-    stderr_tail: BoundedLogBuffer,
     config: CodexProviderConfig,
     authorized_tools: Vec<AuthorizedTool>,
     next_request_id: u64,
@@ -1418,10 +1415,6 @@ impl CodexProvider {
         let mut provider = Self {
             process,
             _stdio_mcp: stdio_mcp,
-            stderr_tail: BoundedLogBuffer::new(
-                MAX_PROVIDER_STDERR_LINES,
-                MAX_PROVIDER_STDERR_BYTES,
-            ),
             config: config.clone(),
             authorized_tools,
             next_request_id: 1,
@@ -1749,6 +1742,8 @@ impl CodexProvider {
         self.expected_shutdown = false;
         self.unauthorized_tool_diagnostics = 0;
         self.completion_contract = completion_contract;
+        // Ours: the new run's exit diagnostic reports only its own stderr.
+        self.process.begin_run_stderr_record();
         Ok(true)
     }
 
@@ -2376,6 +2371,8 @@ impl CodexProvider {
         if let Some(collaboration_mode) = collaboration_mode {
             turn_params_object.insert("collaborationMode".to_owned(), collaboration_mode);
         }
+        // Ours: the exit diagnostic's stderr record covers this turn only.
+        self.process.begin_turn_stderr_record();
         let result = match self.request_classified("turn/start", turn_params) {
             Ok(result) => result,
             Err(ProviderRequestError::Rejected(error)) => {
@@ -2533,6 +2530,8 @@ impl CodexProvider {
         let prior_buffered_message_count = self.pending_messages.len();
         self.ambiguous_turn_start_pending = true;
         let runtime_request_scope = new_runtime_request_scope()?;
+        // Ours: the exit diagnostic's stderr record covers this turn only.
+        self.process.begin_turn_stderr_record();
         match self.request_classified("thread/compact/start", json!({"threadId": self.thread_id})) {
             Ok(_) => {}
             Err(ProviderRequestError::Rejected(error)) => {
@@ -3011,17 +3010,21 @@ impl CodexProvider {
         }))
     }
 
-    /// Diagnostic only: the provider's recent stderr, redacted, at most ~4 KiB.
-    /// The provider's own stderr buffer is the one this provider fills; after an
-    /// exit, read the lines still queued (bounded wait, ends at stderr close).
-    pub(crate) fn recent_stderr_tail(&mut self) -> String {
+    /// Diagnostic only: the provider's exit as its streams show it, with no
+    /// stderr text. After an exit, first take the lines still queued (bounded
+    /// wait, ends at stderr close). Ours: then report how many stderr lines and
+    /// bytes any reader took for this turn, and which readers reached the end
+    /// of their stream. Stderr text is withheld: it can carry credentials no
+    /// redaction in the Runner can recognise, and this record is saved.
+    pub(crate) fn exit_stream_reason(&mut self) -> Value {
         self.drain_provider_diagnostics(Duration::from_millis(200));
-        let joined = self.stderr_tail.snapshot().lines.join("\n");
-        let mut start = joined.len().saturating_sub(4096);
-        while !joined.is_char_boundary(start) {
-            start += 1;
-        }
-        joined[start..].to_owned()
+        let (lines, bytes, stdout_eof, stderr_eof) = self.process.exit_stream_facts();
+        json!({
+            "stderrLines": lines,
+            "stderrBytes": bytes,
+            "stdoutEof": stdout_eof,
+            "stderrEof": stderr_eof,
+        })
     }
 
     /// Diagnostic only: milliseconds since the provider last wrote a stdout line.
@@ -4404,9 +4407,8 @@ impl CodexProvider {
             }
             match self.process.recv_timeout(remaining) {
                 Ok(ProcessOutput::Stdout(line)) => return Ok(Some(line)),
-                Ok(ProcessOutput::Stderr(line)) => {
-                    self.stderr_tail.push(redact_text(&line));
-                }
+                // Ours: counted by the supervisor; the text is not kept.
+                Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StdoutError(message)) => {
                     return Err(LocalRunnerError::invalid(message));
                 }
@@ -4429,9 +4431,8 @@ impl CodexProvider {
                 break;
             }
             match self.process.recv_timeout(remaining) {
-                Ok(ProcessOutput::Stderr(line)) => {
-                    self.stderr_tail.push(redact_text(&line));
-                }
+                // Ours: counted by the supervisor; the text is not kept.
+                Ok(ProcessOutput::Stderr(_)) => {}
                 Ok(ProcessOutput::StderrClosed)
                 | Err(mpsc::RecvTimeoutError::Timeout)
                 | Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -4442,12 +4443,15 @@ impl CodexProvider {
         }
     }
 
+    /// Ours: an error names how much the provider wrote on stderr for this
+    /// turn, never what. Stderr can carry credentials no redaction in the
+    /// Runner can recognise, and these errors are saved and reported.
     fn provider_diagnostic_suffix(&self) -> String {
-        let diagnostics = self.stderr_tail.snapshot().lines.join("\n");
-        if diagnostics.is_empty() {
+        let (lines, bytes, _, _) = self.process.exit_stream_facts();
+        if lines == 0 {
             String::new()
         } else {
-            format!(" stderrTail={diagnostics:?}")
+            format!(" stderrLines={lines} stderrBytes={bytes}")
         }
     }
 }
