@@ -180,18 +180,17 @@ A retired run is left to checkpoint expiration.
 Before deleting a run, the sweep writes all of its rows, as stored and still
 encrypted, to the durable object store as one object:
 `<companyId>/native-runner-checkpoint-archive/v1/<nativeSessionId>/<runId>/<attemptId>.json`. Each
-export attempt has its own key, so a failed upload's clean-up never removes a copy another attempt verified.
+export attempt has its own key. The sweep never deletes from this archive, and it asks the storage service to
+leave the key alone when an upload fails (`keepKeyOnFailure`), so an object a lost response hid also stays.
 The object holds a manifest with the part names and the byte size and SHA-256 of
 each part. The sweep then locks the run's finalization row and checkpoint rows with
 `FOR UPDATE SKIP LOCKED` and re-checks every keep condition. It reads the object
 back and compares the part count, the total bytes and every part's SHA-256 with
 the locked rows. It deletes the rows only after that check, in the same
 transaction. A run that is locked, kept, or not verified is not deleted, and the
-reason is counted. When a run is not deleted after a good upload, the sweep removes
-that attempt's object if the run's rows are still there. If the rows are gone, or the
-check cannot be made, the object stays, and the log line names its key. If the delete
-transaction fails only at its commit, the delete may have applied, so the object stays
-and the run is counted as `delete_commit_unknown`. With `on`, the settled-checkpoint compaction then runs over what
+reason is counted. When a run is not deleted after a good upload, its object stays and a
+warning (`export_attempt_kept_unused`) names its key. If the delete transaction fails only
+at its commit, the delete may have applied: the run is counted as `delete_commit_unknown`. With `on`, the settled-checkpoint compaction then runs over what
 remains, and its before and after bytes are logged separately.
 
 The sweep runs once after each server start, in pages of 100 runs with a

@@ -476,26 +476,12 @@ function storageSignal(signal: AbortSignal) {
 }
 
 /**
- * After a failure that follows a good upload, removes that attempt's object, best effort. The delete of a run's
- * rows is all or nothing, so rows still present mean it did not commit and the object copies nothing that is gone.
- * With no rows (a commit that failed after it applied, or another writer's delete) or no answer, the object stays.
- * It has its own time limit, so a page that ran out of time still cleans up.
+ * After a failure that follows a good upload, the attempt's object stays where it is and a warning names its key.
+ * The sweep never deletes from the archive: an unused copy costs little, and its key is this attempt's alone.
  */
-async function removeUnusedExport(db: Db, storage: StorageService, candidate: Candidate, objectKey: string) {
-  try {
-    const [present] = await db.execute<{ rows: number }>(sql`
-      select count(*)::int as rows from native_runner_checkpoints
-      where company_id = ${candidate.companyId}::uuid and issue_id = ${candidate.issueId}::uuid and run_id = ${candidate.runId}::uuid`);
-    if ((present?.rows ?? 0) === 0) {
-      logger.warn({ code: "export_attempt_kept_rows_absent", runId: candidate.runId, objectKey },
-        "native checkpoint keep sweep kept an unused export because the run's rows are gone");
-      return;
-    }
-    await storage.deleteObject(candidate.companyId, objectKey, { signal: AbortSignal.timeout(STORAGE_TIMEOUT_MS) });
-  } catch (error) {
-    logger.warn({ code: "export_attempt_cleanup_failed", cause: safeCode(error), runId: candidate.runId, objectKey },
-      "native checkpoint keep sweep could not remove an unused export");
-  }
+function reportUnusedExport(candidate: Candidate, objectKey: string) {
+  logger.warn({ code: "export_attempt_kept_unused", runId: candidate.runId, objectKey },
+    "native checkpoint keep sweep left an unused export in place");
 }
 
 async function sweepOneRun(db: Db, candidate: Candidate, options: {
@@ -537,12 +523,12 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
   let put: { byteSize: number; sha256: string };
   try {
     const written = await options.storage.putFile({
-      companyId: candidate.companyId, namespace: NATIVE_CHECKPOINT_ARCHIVE_PREFIX, objectKey,
+      companyId: candidate.companyId, namespace: NATIVE_CHECKPOINT_ARCHIVE_PREFIX, objectKey, keepKeyOnFailure: true,
       originalFilename: `${candidate.runId}.json`, contentType: "application/json", body, signal: storageSignal(options.signal),
     });
     if (written.objectKey !== objectKey || written.byteSize !== body.length || written.sha256 !== sha256(body)) {
       count(result.notDeleted, "export_put_receipt_mismatch");
-      await removeUnusedExport(db, options.storage, candidate, objectKey);
+      reportUnusedExport(candidate, objectKey);
       return;
     }
     put = { byteSize: written.byteSize, sha256: written.sha256 };
@@ -589,7 +575,7 @@ async function sweepOneRun(db: Db, candidate: Candidate, options: {
       count(result.notDeleted, reason);
       logger.warn({ code: safeCode(error), runId: candidate.runId }, "native checkpoint keep sweep did not verify a run's export; it is kept");
     }
-    await removeUnusedExport(db, options.storage, candidate, objectKey);
+    reportUnusedExport(candidate, objectKey);
   }
 }
 

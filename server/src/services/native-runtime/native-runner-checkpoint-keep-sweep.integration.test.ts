@@ -158,6 +158,14 @@ type StoredRow = { part: string; material: string };
       archive: JSON.parse(readFileSync(join(dir, runId, name), "utf8")) as NativeCheckpointArchive,
     }))]));
   };
+  /** Runs `act` and returns the warn lines it logged with the given code. */
+  const warningsWith = async <T,>(code: string, act: () => Promise<T>): Promise<[T, Record<string, unknown>[]]> => {
+    const warn = vi.spyOn(logger, "warn");
+    try {
+      const value = await act();
+      return [value, warn.mock.calls.map(call => call[0] as unknown as Record<string, unknown>).filter(line => line?.code === code)];
+    } finally { warn.mockRestore(); }
+  };
   const sweep = (mode: NativeCheckpointKeepSweepMode, storage: StorageService | null) =>
     sweepNativeRunnerCheckpointsKeepNewest(db, { mode, storage, maxRuns: 200 });
 
@@ -313,14 +321,16 @@ type StoredRow = { part: string; material: string };
         return written;
       },
     };
-    const mismatched = await sweep("on", changed);
+    const [mismatched, unused] = await warningsWith("export_attempt_kept_unused", () => sweep("on", changed));
     expect(mismatched.notDeleted).toEqual({ export_verification_mismatch: 2 });
     expect(mismatched.deletedRuns).toBe(0);
     expect(await snapshot(unwritable)).toEqual(before);
-    // The rows stay, so each failed attempt's object is removed: the store keeps no copy the sweep did not use.
+    // The sweep never deletes from the archive: each failed attempt's object stays, and a warning names its key.
     expect(mismatched.exportedRuns).toBe(2);
     const sessionDir = join(root, unwritable[0]!.companyId, ...NATIVE_CHECKPOINT_ARCHIVE_PREFIX.split("/"), unwritable[0]!.sessionId);
-    expect(readdirSync(sessionDir).flatMap(runId => readdirSync(join(sessionDir, runId)))).toEqual([]);
+    const left = readdirSync(sessionDir).flatMap(runId => readdirSync(join(sessionDir, runId)).map(name => `${runId}/${name}`));
+    expect(left).toHaveLength(2);
+    expect(unused.map(line => String(line.objectKey).split("/").slice(-2).join("/")).sort()).toEqual(left.sort());
   });
 
   it("keeps the export when the delete's COMMIT fails after the transaction body finished", async () => {
@@ -338,8 +348,9 @@ type StoredRow = { part: string; material: string };
       create constraint trigger keep_sweep_test_fail_commit after delete on native_runner_checkpoints
         deferrable initially deferred for each row execute function keep_sweep_test_fail_commit();`));
     let result: Awaited<ReturnType<typeof sweep>>;
+    let unknown: Record<string, unknown>[];
     try {
-      result = await sweep("on", storage);
+      [result, unknown] = await warningsWith("export_attempt_kept_commit_unknown", () => sweep("on", storage));
     } finally {
       await db.execute(sql.raw(`drop trigger keep_sweep_test_fail_commit on native_runner_checkpoints;
         drop function keep_sweep_test_fail_commit();`));
@@ -350,6 +361,7 @@ type StoredRow = { part: string; material: string };
     expect(await rows(oldest.runId)).toEqual(before[oldest.runId]);
     expect(result.notDeleted).toEqual({ delete_commit_unknown: 1 });
     expect(result.deletedRuns).toBe(1);
+    expect(unknown).toEqual([expect.objectContaining({ runId: oldest.runId, objectKey: kept[0]!.objectKey })]);
   });
 
   it("keeps an unused export when the run's rows are gone by the time the sweep would delete them", async () => {
@@ -368,12 +380,72 @@ type StoredRow = { part: string; material: string };
         return written;
       },
     };
-    const result = await sweep("on", racing);
+    const [result, unused] = await warningsWith("export_attempt_kept_unused", () => sweep("on", racing));
     expect(result.deletedRuns).toBe(1);
     expect(result.kept).toMatchObject({ header_missing: 1 });
     const kept = archives(root, oldest)[oldest.runId]!;
     expect(kept).toHaveLength(1);
     expect(kept[0]!.archive.parts.map(part => ({ part: part.part, material: part.material }))).toEqual(before);
+    expect(unused).toEqual([expect.objectContaining({ runId: oldest.runId, objectKey: kept[0]!.objectKey })]);
+  });
+
+  it("keeps an export whose upload reported a failure after the store wrote it, and deletes nothing", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const { root } = localStore();
+    const provider = createLocalDiskStorageProvider(root);
+    // The store writes the whole object, then the response is lost. The storage service must not delete the key.
+    const lost = createStorageService({ ...provider, async putObject(input) {
+      await provider.putObject(input);
+      throw new Error("response_lost");
+    } });
+
+    const result = await sweep("on", lost);
+
+    expect(result.notDeleted).toEqual({ export_put_failed: 2 });
+    expect(result.deletedRuns).toBe(0);
+    expect(await snapshot(runs)).toEqual(before);
+    const exported = archives(root, runs[0]!);
+    for (const run of runs.slice(0, 2)) {
+      expect(exported[run.runId]).toHaveLength(1);
+      expect(exported[run.runId]![0]!.archive.parts.map(part => ({ part: part.part, material: part.material })))
+        .toEqual(before[run.runId]);
+    }
+  });
+
+  it("keeps the export when the backup expiration retires the session between the upload and the delete", async () => {
+    const runs = await fourSettledRuns();
+    const before = await snapshot(runs);
+    const { root, storage } = localStore();
+    // The expiration's own retirement write (native-harness-backup-expiration.ts): every header of the session
+    // becomes a retirement marker. It lands right after the first upload, whichever run that is. The rows stay;
+    // that run's original header now exists only in its export.
+    let first: Run | undefined;
+    const retiring: StorageService = {
+      ...storage,
+      async putFile(input) {
+        const written = await storage.putFile(input);
+        if (!first) {
+          first = runs.find(run => input.objectKey?.includes(`/${run.runId}/`));
+          await db.update(nativeRunnerCheckpoints).set({ material: nativeCheckpointRetirement({ companyId: runs[0]!.companyId,
+            agentId: runs[0]!.agentId, sessionId: runs[0]!.sessionId, runIds: runs.map(run => run.runId) }), updatedAt: new Date() })
+            .where(sql`${nativeRunnerCheckpoints.runId} in (${sql.join(runs.map(run => sql`${run.runId}::uuid`), sql`, `)})
+              and ${nativeRunnerCheckpoints.part} = 'header'`);
+        }
+        return written;
+      },
+    };
+
+    const [result, unused] = await warningsWith("export_attempt_kept_unused", () => sweep("on", retiring));
+
+    expect(first).toBeDefined();
+    expect(result.deletedRuns).toBe(0);
+    expect(result.exportedRuns).toBe(1);
+    const kept = archives(root, first!)[first!.runId]!;
+    expect(kept).toHaveLength(1);
+    expect(kept[0]!.archive.parts.map(part => ({ part: part.part, material: part.material }))).toEqual(before[first!.runId]);
+    expect((await rows(first!.runId)).map(row => row.part)).toEqual(before[first!.runId]!.map(row => row.part));
+    expect(unused).toEqual([expect.objectContaining({ runId: first!.runId, objectKey: kept[0]!.objectKey })]);
   });
 
   it("skips a run whose finalization row another transaction holds, as the compaction does", async () => {
@@ -469,7 +541,10 @@ type StoredRow = { part: string; material: string };
     const chain = await warmChain(5);
     const unsettled = await warmChain(4, index => index === 1 ? { status: "failed", phase: "retryable_failure" } : {});
     const before = await snapshot([...chain, ...unsettled]);
-    const { storage } = localStore();
+    const [newest, swept] = [chain[4]!, chain[1]!];
+    const newestRecords = (await loadNativeRunnerCheckpoint(db, newest))!.records;
+    const sweptRecords = (await loadNativeRunnerCheckpoint(db, swept))!.records;
+    const { root, storage } = localStore();
 
     const result = await sweep("on", storage);
 
@@ -480,6 +555,21 @@ type StoredRow = { part: string; material: string };
     // chain[2] is held by chain[3], one of the newest two; unsettled[0] by unsettled[1], whose finalization is open.
     expect(result.kept).toMatchObject({ inherited_process_identity: 2 });
     expect(result.deletedRuns).toBe(2);
+
+    // A new turn resumes from the newest kept run.
+    const next = await addRun(newest, newest.sessionId, new Date(), { status: "running", storeCheckpoint: false, inheritsFrom: newest.runId });
+    const source = await findNativeSessionResumeRun(db, { ...newest, normalizedSessionId: newest.sessionId,
+      currentRunId: next.runId, beforeCreatedAt: new Date(), includeProgressBarrier: true });
+    expect(source?.id).toBe(newest.runId);
+    const resumed = await restoreNativeRunnerCheckpoint(db, newest, tempDir(), newest.sessionId);
+    expect([...resumed!.records].sort()).toEqual([...newestRecords].sort());
+    // A swept link comes back from its export byte for byte, and the restore path decodes it.
+    const exported = archives(root, swept)[swept.runId]!;
+    expect(exported).toHaveLength(1);
+    await restoreNativeRunnerCheckpointArchive(db, storage, { companyId: swept.companyId, objectKey: exported[0]!.objectKey });
+    expect(await rows(swept.runId)).toEqual(before[swept.runId]);
+    const restored = await restoreNativeRunnerCheckpoint(db, swept, tempDir(), swept.sessionId);
+    expect([...restored!.records].sort()).toEqual([...sweptRecords].sort());
   });
 
   it("keeps every run of a session with a live run, and a task session's last run", async () => {
@@ -593,10 +683,11 @@ type StoredRow = { part: string; material: string };
     let release!: () => void, waiting = false;
     const firstDone = new Promise<void>(done => { release = done; });
     const provider = createLocalDiskStorageProvider(root);
-    const late = createStorageService({ ...provider, async putObject() {
+    // The late upload fails inside the real provider: its file write is cut off.
+    const late = createStorageService({ ...provider, async putObject(input) {
       waiting = true;
       await firstDone;
-      throw new Error("upload_cut");
+      return provider.putObject({ ...input, signal: AbortSignal.abort() });
     } });
     const overlapping = sweepNativeRunnerCheckpointsKeepNewest(db, { mode: "on", storage: late, maxRuns: 200 });
     await vi.waitFor(() => expect(waiting).toBe(true), { timeout: 10_000, interval: 10 });
