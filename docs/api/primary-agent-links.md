@@ -267,6 +267,10 @@ there. Each operation answers these fields and nothing else:
 `adapterConfig.provider`, `acpxAgent` and `runtimeConfig.aiConnection` before
 and after the change.
 
+Every model name in a projection, `previousModel` included, is redacted as the
+agent routes redact an agent's configuration when they answer it, and each
+server redacts a projection before it writes the receipt.
+
 A model change sends the model alone, on the same harness, provider and AI
 connection, with the configuration revision the caller read; the route's own
 revision check refuses a competing edit. Any other argument is refused

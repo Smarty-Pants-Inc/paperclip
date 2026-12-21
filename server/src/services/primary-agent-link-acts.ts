@@ -38,6 +38,7 @@ import { DEFAULT_JSON_BODY_LIMIT } from "../http/body-limits.js";
 import { errorHandler } from "../middleware/error-handler.js";
 import { loadResponsibleUserMemberships } from "../middleware/auth.js";
 import { logger } from "../middleware/logger.js";
+import { redactAgentAdapterConfig } from "../redaction.js";
 import { runWithPrimaryAgentLinkActOrigin } from "./primary-agent-link-act-origin.js";
 import {
   blockedRefusal,
@@ -178,6 +179,23 @@ const asIso = (value: unknown) => {
   return Number.isNaN(date.getTime()) ? null : date.toISOString();
 };
 
+/**
+ * A model name as the agent routes answer it: through the same redaction the configuration read applies to an agent's
+ * adapter configuration (`redactAgentAdapterConfig`, which `routes/agents.ts` calls), never a copy of it.
+ */
+function shownModel(config: Record<string, unknown>) {
+  return asString(redactAgentAdapterConfig(config).model);
+}
+
+/** A projection as it is stored and answered, on either server: its model names redacted before anything is written. */
+function redactedProjection(projection: PrimaryAgentLinkActProjection | null): PrimaryAgentLinkActProjection | null {
+  if (!projection) return null;
+  const name = (value: unknown) => typeof value === "string" ? shownModel({ model: value }) : null;
+  return "previousModel" in projection
+    ? { ...projection, model: name(projection.model), previousModel: name(projection.previousModel) }
+    : { ...projection, model: name(projection.model) };
+}
+
 /** A route's refusal, as codes only: its machine code and reason, each a short token, never its text. */
 function refusalOf(json: unknown): PrimaryAgentLinkActRefusal {
   const body = asRecord(json);
@@ -252,7 +270,8 @@ const OPERATIONS: Record<PrimaryAgentLinkActOperation, OperationEntry> = {
       return { status: changed.status, refusal: null, projection: {
         agentId: asString(after.id) ?? target,
         model: asString(nextConfig.model),
-        previousModel: asString(priorConfig.model),
+        // The value before the change, redacted as the agent routes redact it: the reply never carries it raw.
+        previousModel: shownModel(priorConfig),
         unchanged: {
           provider: !!before && priorConfig.provider === nextConfig.provider,
           harness: !!before && before.adapterType === after.adapterType && priorConfig.acpxAgent === nextConfig.acpxAgent,
@@ -383,7 +402,8 @@ function statusQueryDue(row: ActRow, now: Date) {
 /** Settles a receipt (and its one audit row with it). A settled receipt never changes again. */
 async function settle(tx: Db, row: ActRow, outcome: Settlement) {
   const now = new Date();
-  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: outcome.projection }) : null;
+  // No client body is kept beyond the projection, and the projection is redacted before it is written.
+  const stored = outcome.state === "settled" ? (outcome.refusal ? { refusal: outcome.refusal } : { result: redactedProjection(outcome.projection) }) : null;
   const [updated] = await tx.update(primaryAgentLinkActs).set({
     state: outcome.state, httpStatus: outcome.status, projection: stored as Record<string, unknown> | null,
     answerBytes: outcome.answerBytes, settledAt: outcome.state === "settled" ? now : null, updatedAt: now,

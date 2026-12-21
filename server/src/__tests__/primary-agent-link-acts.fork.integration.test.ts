@@ -1237,6 +1237,61 @@ const support = await getEmbeddedPostgresTestSupport();
     }).toEqual({ dropped: true, foundByStartReader: 1, dueWithinFirstStep: true, settled: ["settled", 200, M3], changes: 1 });
   }, 120_000);
 
+  /** Every table of the server's database, every row read as text: how many rows of each hold the text. */
+  async function heldIn(s: TestServer, text: string) {
+    const tables = await s.db.execute(sql`select table_schema, table_name from information_schema.tables
+      where table_type = 'BASE TABLE' and table_schema not in ('pg_catalog', 'information_schema')`) as unknown as
+      Array<{ table_schema: string; table_name: string }>;
+    expect(tables.length).toBeGreaterThan(100);
+    const holding: Record<string, number> = {};
+    for (const table of tables) {
+      const rows = await s.db.execute(sql`select count(*)::int as n from ${sql.identifier(table.table_schema)}.${sql.identifier(table.table_name)} t
+        where strpos(t::text, ${text}) > 0`) as unknown as Array<{ n: number }>;
+      if ((rows[0]?.n ?? 0) > 0) holding[`${table.table_schema}.${table.table_name}`] = rows[0]!.n;
+    }
+    return holding;
+  }
+
+  it("redacts the model an act changed from, in its answer and before any receipt is written, as the agent routes do", async () => {
+    await quietLink(4);
+    // A made-up secret-shaped value in SB-P's model, set by an instance admin through B's own route.
+    const marker = `sk-proj-R3${randomUUID().replaceAll("-", "")}`;
+    const planted = await request(b.origin).patch(`/api/agents/${w.sbP}`).set(asPerson(w.adminB)).send({ adapterConfig: { model: marker } });
+    expect(planted.status, JSON.stringify(planted.body)).toBe(200);
+    const before = await configuration(b, w.adminB, w.sbP);
+    const heldBefore = [await heldIn(a, marker), await heldIn(b, marker)];
+    const pat = await personMessageRun(a, w.oa, w.saP, w.pA);
+    const args = { model: M2, expectedConfigurationRevision: before.configurationRevision };
+    const changed = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "marker-change", arguments: args });
+    const repeat = await act(a, pat, w.pLinkA, { operation: "agent.model.update", idempotencyKey: "marker-change", arguments: args });
+    const read = await readAct(pat, w.pLinkA, changed.body.actId);
+    const receipts = [...await receiptsOf(a, changed.body.actId), ...await receiptsOf(b, changed.body.actId)];
+    const heldAfter = [await heldIn(a, marker), await heldIn(b, marker)];
+    expect({
+      routeRead: before.adapterConfig.model,
+      changed: [changed.status, changed.body.state, changed.body.status, changed.body.result?.previousModel, changed.body.result?.model],
+      repeat: [repeat.body.replayed, repeat.body.result?.previousModel],
+      read: [read.status, read.body.result?.previousModel],
+      stored: receipts.map((row) => [row.direction, (row.projection as any)?.result?.previousModel]).sort(),
+      answersHold: [changed.text, repeat.text, read.text].some((text) => text.includes(marker)),
+      heldBefore,
+      heldAfter,
+      nowSaved: (await configuration(b, w.adminB, w.sbP)).adapterConfig.model,
+    }).toEqual({
+      routeRead: "***REDACTED***",
+      changed: [201, "settled", 200, "***REDACTED***", M2],
+      repeat: [true, "***REDACTED***"],
+      read: [200, "***REDACTED***"],
+      stored: [["inbound", "***REDACTED***"], ["outbound", "***REDACTED***"]],
+      answersHold: false,
+      // Before the act only the agent's own saved configuration on B holds it; after the change no table on either
+      // server does.
+      heldBefore: [{}, { "public.agents": 1 }],
+      heldAfter: [{}, {}],
+      nowSaved: M2,
+    });
+  }, 120_000);
+
   it("ends the half when SB-P is replaced as Pat's primary agent, and refuses an act after", async () => {
     await quietLink(3);
     const next = await agent(b, w.ob, "Pat's next primary agent", undefined, true);
