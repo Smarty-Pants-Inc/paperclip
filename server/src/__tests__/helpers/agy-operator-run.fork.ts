@@ -90,7 +90,7 @@ export interface AgyOperatorRun {
   credentialMarker: string;
   /** Each launch artifact the Runner checks, as `stat -c '%a %n'` prints it: the Node it was given, then the sidecar. */
   launchArtifacts: string[];
-  /** Everything the server stack wrote to stderr, the Runner's and sidecar's output included. */
+  /** Worker stderr. The Runner consumes the sidecar's private stderr pipe; check that directly in its own test. */
   stderr(): string;
   /** Everything the server stack wrote to stdout (its logs). */
   stdout(): string;
@@ -202,13 +202,15 @@ export async function startAgyOperatorRun(options: { executableName?: string; ti
     started.stderr.setEncoding("utf8").on("data", (chunk: string) => { stderr += chunk; });
     exited = new Promise<number | null>(resolveExit => started.once("exit", code => resolveExit(code)));
     const result = await new Promise<Record<string, unknown>>((resolveStart, rejectStart) => {
-      const timer = setTimeout(() => rejectStart(new Error(`The agy operator run did not finish; stderr=${stderr.slice(-4000)}`)), options.timeoutMs ?? 240_000);
+      // Raw output is under test for leaks. Even early failures must not print it.
+      const outputCounts = () => `stdout_bytes=${Buffer.byteLength(stdout)} stderr_bytes=${Buffer.byteLength(stderr)}`;
+      const timer = setTimeout(() => rejectStart(new Error(`The agy operator run did not finish; ${outputCounts()}`)), options.timeoutMs ?? 240_000);
       const check = () => {
         const line = stdout.split("\n").find(entry => entry.startsWith("AGY_OPERATOR_RUN {") && entry.endsWith("}"));
         if (line) { clearTimeout(timer); resolveStart(JSON.parse(line.slice("AGY_OPERATOR_RUN ".length)) as Record<string, unknown>); }
       };
       started.stdout.on("data", check);
-      void exited.then(code => { clearTimeout(timer); rejectStart(new Error(`The agy operator run worker exited (${code}); stderr=${stderr.slice(-4000)}`)); });
+      void exited.then(code => { clearTimeout(timer); rejectStart(new Error(`The agy operator run worker exited (${code}); ${outputCounts()}`)); });
     });
     const baseUrl = result.baseUrl as string;
     return {

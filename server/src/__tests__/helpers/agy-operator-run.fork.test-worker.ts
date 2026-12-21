@@ -9,7 +9,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import express from "express";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, heartbeatRuns } from "@paperclipai/db";
 import { ANTIGRAVITY_API_KEY_DEFAULT_MODEL, createAiConnectionSchema } from "@paperclipai/shared";
 import { actorMiddleware } from "../../middleware/auth.js";
@@ -77,7 +77,7 @@ async function main() {
   // The agent runs on that account, as hiring it with the account selected leaves it.
   await db.update(agents).set({ runtimeConfig: { heartbeat: { enabled: false, wakeOnDemand: true, maxConcurrentRuns: 1 },
     aiConnection: { provider: "google", method: "subscription", mode: "shared", connectionId: saved.connectionId, grantId: saved.grantId } } })
-    .where(eq(agents.id, agentId));
+    .where(and(eq(agents.companyId, companyId), eq(agents.id, agentId)));
 
   // The app's tool gateway, wired as app.ts wires it.
   registerAssignedMcpGateway(db, createToolGatewayService(db));
@@ -105,7 +105,8 @@ async function main() {
     payload: { issueId: task.id, mutation: "assignment" },
     contextSnapshot: { issueId: task.id, taskId: task.id, source: "issue.create", wakeReason: "issue_assigned" } });
   if (!woken) {
-    const requests = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.agentId, agentId));
+    const requests = await db.select().from(agentWakeupRequests)
+      .where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId)));
     throw new Error(`The wake did not create a run: ${JSON.stringify(requests.map(row => ({ status: row.status, reason: row.reason, error: row.error })))}`);
   }
   const deadline = Date.now() + 150_000;
@@ -114,7 +115,8 @@ async function main() {
     if (Date.now() > deadline) throw new Error(`The run did not finish: ${run.status}`);
     await new Promise(resolve => setTimeout(resolve, 250));
     await heartbeat.resumeQueuedRuns();
-    [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, woken.id));
+    [run] = await db.select().from(heartbeatRuns)
+      .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, woken.id)));
   }
   process.stdout.write(`\nAGY_OPERATOR_RUN ${JSON.stringify({ baseUrl, companyId, agentId, runId: run.id, status: run.status, errorCode: run.errorCode ?? null })}\n`);
   process.stdin.resume();

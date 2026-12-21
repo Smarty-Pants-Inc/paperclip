@@ -6,8 +6,7 @@
 // (helpers/agy-operator-run.fork.ts). The harness uses the machine's own account, so this runs only on a
 // disposable hosted CI machine.
 //
-// Before this change (the pull request's base) no launch record exists: each case fails at its first
-// expectation, one stored acpx_agy_launch event, with none found.
+// On the base, report the launch count and leak checks before asserting the missing record.
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -16,15 +15,15 @@ import {
   onDisposableCiMachine, STAND_IN_AGY_REPLY, standInAgy, startAgyOperatorRun, type AgyOperatorRun,
 } from "./helpers/agy-operator-run.fork.js";
 
-interface StoredRunEvent { eventType: string; payload?: { prpEvent?: { eventType?: string; payload?: Record<string, unknown> } } | null }
+interface StoredRunEvent { seq: number; eventType: string; payload?: { prpEvent?: { eventType?: string; payload?: Record<string, unknown> } } | null }
 
 /**
  * The launch records among a run's events as GET /api/heartbeat-runs/{runId}/events returns them. The control
  * plane stores each Runner event whole under payload.prpEvent, so the diagnostic's code and message are in
  * payload.prpEvent.payload.
  */
-function launchRecords(body: unknown): Array<{ code: string; message: string }> {
-  return ((Array.isArray(body) ? body : []) as StoredRunEvent[])
+function launchRecords(events: StoredRunEvent[]): Array<{ code: string; message: string }> {
+  return events
     .filter(event => event.eventType === "harness.diagnostic" && event.payload?.prpEvent?.eventType === "harness.diagnostic")
     .map(event => event.payload!.prpEvent!.payload ?? {})
     .filter((payload): payload is { code: string; message: string } => payload.code === "acpx_agy_launch" && typeof payload.message === "string");
@@ -47,8 +46,7 @@ async function acpLaunches(run: AgyOperatorRun) {
  * the stack printed and the modes of the launch artifacts the Runner checks. It holds no secret, and the account
  * home is shown as ~.
  */
-async function runState(run: AgyOperatorRun, events: unknown) {
-  const stored = (Array.isArray(events) ? events : []) as StoredRunEvent[];
+async function runState(run: AgyOperatorRun, stored: StoredRunEvent[]) {
   const eventTypes: Record<string, number> = {};
   for (const event of stored) eventTypes[event.eventType] = (eventTypes[event.eventType] ?? 0) + 1;
   const diagnostics = stored.filter(event => event.eventType === "harness.diagnostic")
@@ -77,28 +75,65 @@ function accountSecretsIn(run: AgyOperatorRun, texts: Record<string, string>) {
   ].filter((found): found is string => found !== null));
 }
 
-/** The run's events and log over HTTP, both answered and not empty. */
-async function readBack(run: AgyOperatorRun) {
-  const events = await run.get(`/api/heartbeat-runs/${run.runId}/events?limit=1000`);
-  const log = await run.get(`/api/heartbeat-runs/${run.runId}/log`);
-  expect(events.status).toBe(200);
-  expect(Array.isArray(events.body) && events.body.length > 0).toBe(true);
-  expect(log.status).toBe(200);
-  expect(log.text.length > 0).toBe(true);
-  return { events, log };
+/** Small pages exercise the cursors even on a short wake. Reject a stuck cursor instead of reading forever. */
+async function readBack(run: AgyOperatorRun, scenario: "ordinary" | "sensitive-name") {
+  const base = `/api/heartbeat-runs/${run.runId}`;
+  const events: StoredRunEvent[] = [];
+  let afterSeq = 0;
+  for (;;) {
+    const page = await run.get(`${base}/events?afterSeq=${afterSeq}&limit=32`);
+    expect(page.status).toBe(200);
+    if (!Array.isArray(page.body)) throw new Error("Missing run events");
+    if (!page.body.length) break;
+    for (const event of page.body as StoredRunEvent[]) {
+      expect(Number.isSafeInteger(event.seq) && event.seq > afterSeq).toBe(true);
+      afterSeq = event.seq;
+      events.push(event);
+    }
+  }
+  expect(events.length).toBeGreaterThan(0);
+
+  const chunks: string[] = [];
+  const responses: string[] = [];
+  let offset = 0;
+  for (;;) {
+    const page = await run.get(`${base}/log?offset=${offset}&limitBytes=16384`);
+    expect(page.status).toBe(200);
+    const log = page.body as { content?: string; nextOffset?: number } | null;
+    if (typeof log?.content !== "string") throw new Error("Missing run log");
+    chunks.push(log.content);
+    responses.push(page.text);
+    if (log.nextOffset == null) break;
+    expect(Number.isSafeInteger(log.nextOffset) && log.nextOffset > offset).toBe(true);
+    offset = log.nextOffset;
+  }
+  // Also scan the joined content: a marker can straddle two HTTP responses.
+  const content = chunks.join("");
+  expect(content.length).toBeGreaterThan(0);
+  const records = launchRecords(events);
+  const texts = { events: JSON.stringify(events), log: content, logResponses: responses.join("\n"),
+    record: records.map(record => record.message).join("\n"), stderr: run.stderr(), stdout: run.stdout() };
+  const leaks = accountSecretsIn(run, texts);
+  const launches = await acpLaunches(run);
+  // Emit counts only, including on the base where the record assertion below fails. The direct sidecar test
+  // checks its own stderr; these streams are the server worker's, not the sidecar's private pipe to runnerd.
+  console.log(`AGY_HTTP ${scenario} acp=${launches.length} stored_acpx_agy_launch=${records.length} ` +
+    `events=${events.length} log_pages=${chunks.length} scanned=record,events,log,worker_stdout,worker_stderr ` +
+    `account_home=${leaks.filter(hit => hit.endsWith(": account home")).length} ` +
+    `token_filename=${leaks.filter(hit => hit.endsWith(": credential file name")).length} ` +
+    `planted_secret=${leaks.filter(hit => hit.endsWith(": credential secret")).length}`);
+  expect(leaks).toEqual([]);
+  const state = await runState(run, events);
+  expect(launches.length, state).toBe(1);
+  expect(records.length, state).toBe(1);
+  return { launches, records, texts };
 }
 
 describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, read back over HTTP", () => {
   it("stores exactly one record for the one launch, with the fixed label, the update switch and the binary digest", async () => {
     const run = await startAgyOperatorRun();
     try {
-      const { events, log } = await readBack(run);
-      // The stand-in's own launch first, so a failure says whether agy started at all or its record was lost.
-      const state = await runState(run, events.body);
-      const launches = await acpLaunches(run);
-      expect(launches, state).toHaveLength(1);
-      const records = launchRecords(events.body);
-      expect(records, state).toHaveLength(1);
+      const { launches, records } = await readBack(run, "ordinary");
       expect(launches[0]![0]).toBe("true");
       const facts = JSON.parse(records[0]!.message) as { argv: string[]; updateSwitch: unknown; binarySha256: string };
       expect(Object.keys(facts).sort()).toEqual(["argv", "binarySha256", "updateSwitch"]);
@@ -108,7 +143,6 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
       expect(facts.updateSwitch).toEqual({ AGY_CLI_DISABLE_AUTO_UPDATE: "true" });
       expect(facts.binarySha256).toBe(createHash("sha256").update(standInAgy()).digest("hex"));
       expect(records[0]!.message.includes(`${run.home}/`)).toBe(false);
-      expect(accountSecretsIn(run, { record: records[0]!.message, events: events.text, log: log.text, stderr: run.stderr() })).toEqual([]);
     } finally { await run.close(); }
   }, 300_000);
 
@@ -116,27 +150,21 @@ describe.skipIf(!onDisposableCiMachine)("operator-managed agy launch record, rea
     const marker = "PCMARKER5b8e21f04c7d";
     const run = await startAgyOperatorRun({ executableName: `agy token=${marker}` });
     try {
-      const { events, log } = await readBack(run);
-      // The launch and its record are there first, so the absence checks below look at a run that has them.
-      const state = await runState(run, events.body);
-      expect(await acpLaunches(run), state).toHaveLength(1);
-      const records = launchRecords(events.body);
-      expect(records, state).toHaveLength(1);
+      const { records, texts } = await readBack(run, "sensitive-name");
       expect((JSON.parse(records[0]!.message) as { argv: string[] }).argv[0]).toBe("agy");
       // Positive controls: the same searches find the stand-in's reply in the events and the log, and the record
       // in the log.
-      expect(events.text.includes(STAND_IN_AGY_REPLY)).toBe(true);
-      expect(log.text.includes(STAND_IN_AGY_REPLY)).toBe(true);
-      expect(log.text.includes("acpx_agy_launch")).toBe(true);
+      expect(texts.events.includes(STAND_IN_AGY_REPLY)).toBe(true);
+      expect(texts.log.includes(STAND_IN_AGY_REPLY)).toBe(true);
+      expect(texts.log.includes("acpx_agy_launch")).toBe(true);
       // Booleans only. The marker (in the executable's file name) and the account's agy directory reach neither
       // the stored events, the run log nor the stack's own output (the Runner keeps a sidecar's stderr lines for
       // its failure reports, which reach these).
       const agyDirectory = join(run.home, ".gemini");
-      for (const text of [events.text, log.text, run.stderr(), run.stdout()]) {
+      for (const text of Object.values(texts)) {
         expect(text.includes(marker)).toBe(false);
         expect(text.includes(agyDirectory)).toBe(false);
       }
-      expect(accountSecretsIn(run, { record: records[0]!.message, events: events.text, log: log.text, stderr: run.stderr() })).toEqual([]);
     } finally { await run.close(); }
   }, 300_000);
 });

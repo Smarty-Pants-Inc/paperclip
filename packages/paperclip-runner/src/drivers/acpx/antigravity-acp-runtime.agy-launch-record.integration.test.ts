@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { basename, join } from "node:path";
@@ -52,8 +52,9 @@ afterEach(() => {
 });
 
 const waitFor = (sidecar: SidecarProcess, predicate: (frame: Record<string, unknown>) => boolean) =>
-  sidecar.next(predicate).catch((error: unknown) => {
-    throw new Error(`${error instanceof Error ? error.message : String(error)}; stderr=${sidecar.stderr()}`);
+  sidecar.next(predicate).catch(() => {
+    // The transport error can include raw stderr. Never echo the stream we are checking for leaks.
+    throw new Error("Missing sidecar frame");
   });
 const isLaunchRecord = (frame: Record<string, unknown>) =>
   frame.eventType === "runtime.diagnostic" && (frame.payload as { code?: string }).code === "acpx_agy_launch";
@@ -62,7 +63,7 @@ const isLaunchRecord = (frame: Record<string, unknown>) =>
 async function stderrUntil(sidecar: SidecarProcess, predicate: (text: string) => boolean) {
   const deadline = Date.now() + 5_000;
   while (!predicate(sidecar.stderr())) {
-    if (Date.now() > deadline) throw new Error(`stderr never matched; stderr=${sidecar.stderr()}`);
+    if (Date.now() > deadline) throw new Error("Missing sidecar stderr diagnostic");
     await new Promise(resolve => setImmediate(resolve));
   }
   return sidecar.stderr();
@@ -74,8 +75,8 @@ async function answerWithin(sidecar: SidecarProcess, id: number, timeoutMs: numb
   for (;;) {
     try {
       return await sidecar.next(frame => frame.id === id);
-    } catch (error) {
-      if (Date.now() > deadline) throw new Error(`${error instanceof Error ? error.message : String(error)}; stderr=${sidecar.stderr()}`);
+    } catch {
+      if (Date.now() > deadline) throw new Error("Missing sidecar response");
     }
   }
 }
@@ -87,11 +88,14 @@ async function launch(input: { executable?: string; refuseSession?: boolean; rep
   const home = join(root, "account"), store = join(home, ".gemini"), path = join(home, input.executable ?? "agy.cjs");
   const runtimeDirectory = join(root, "runner"), workingDirectory = join(root, "workspace");
   const sessionId = "agy-launch-record-session";
+  const credentialFile = "antigravity-oauth-token";
+  const credentialMarker = randomBytes(24).toString("hex");
   mkdirSync(join(store, "antigravity-cli"), { recursive: true });
   mkdirSync(join(store, "config"), { recursive: true });
   mkdirSync(runtimeDirectory);
   mkdirSync(workingDirectory);
   writeFileSync(join(store, "antigravity-cli", "settings.json"), '{"useG1Credits":false}');
+  writeFileSync(join(store, "antigravity-cli", credentialFile), JSON.stringify({ refresh_token: credentialMarker }), { mode: 0o600 });
   writeFileSync(join(store, "config", "config.json"), '{"userSettings":{"useAiCredits":false}}');
   if (input.refuseSession) writeFileSync(join(store, "refuse-session"), "fixture only");
   if (input.replaceAfterStatus) writeFileSync(join(store, "replace-after-status"), path);
@@ -130,7 +134,21 @@ syncBuiltinESMExports();
     // Every frame the sidecar emitted for this open precedes its answer on stdout, so this counts the open's records.
     const records = sidecar.pending(isLaunchRecord);
     const diagnostic = records > 0 ? await waitFor(sidecar, isLaunchRecord) : null;
-    const stderr = records > 0 ? await stderrUntil(sidecar, text => text.includes("acpx_agy_launch:")) : sidecar.stderr();
+    if (records > 0) await stderrUntil(sidecar, text => text.includes("acpx_agy_launch:"));
+    // On the base there is no launch diagnostic. Require a real stderr line on both builds before scanning.
+    if (opened.ok) await stderrUntil(sidecar, text => text.includes("acpx_bootstrap_timing:"));
+    await sidecar.close();
+    const stderr = sidecar.stderr();
+    const homeHits = Number(stderr.includes(home));
+    const fileHits = Number(stderr.includes(credentialFile));
+    const secretHits = Number(stderr.includes(credentialMarker));
+    if (opened.ok && !input.executable) {
+      const acp = launches.filter(entry => entry[1] === "--settings").length;
+      console.log(`AGY_SIDECAR ordinary acp=${acp} wire_acpx_agy_launch=${records} scanned=sidecar_stderr ` +
+        `account_home=${homeHits} token_filename=${fileHits} planted_secret=${secretHits}`);
+      expect(acp).toBe(1);
+    }
+    expect({ homeHits, fileHits, secretHits }).toEqual({ homeHits: 0, fileHits: 0, secretHits: 0 });
     return { opened, diagnostic, records, launches, home, store, path, stderr };
   } finally {
     await sidecar.close();
@@ -139,8 +157,7 @@ syncBuiltinESMExports();
 
 it("records the sealed agy launch argv, update switch and binary sha256 on the run event once per launch", async () => {
   const { opened, diagnostic, records, launches, home, store, stderr } = await launch();
-  if (!opened.ok) throw new Error(JSON.stringify(opened));
-  expect(opened).toMatchObject({ ok: true });
+  expect(opened.ok).toBe(true);
   // One record for this launch.
   expect(records).toBe(1);
   const payload = diagnostic!.payload as { code: string; message: string };
@@ -185,7 +202,7 @@ it("records the launch once when agy starts but refuses to create the session", 
 it("never puts the operator's executable name in the record or on stderr, even one that holds a token", async () => {
   const marker = "PCMARKER7c1e4b0d93a2";
   const { opened, diagnostic, records, home, stderr } = await launch({ executable: `agy "two" token=${marker}` });
-  if (!opened.ok) throw new Error(JSON.stringify(opened));
+  expect(opened.ok).toBe(true);
   expect(records).toBe(1);
   const message = (diagnostic!.payload as { message: string }).message;
   const facts = JSON.parse(message) as Record<string, unknown>;
