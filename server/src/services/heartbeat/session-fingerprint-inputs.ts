@@ -19,7 +19,7 @@ const NATIVE_LIFECYCLE =
   "Becomes part of session.lifecyclePolicy. The native session digest compares that policy before a follow-up turn attaches to its warm Runner, so a change needs a new session.";
 
 const PI_REATTACH =
-  "Not for a Pi session: there it only re-attaches the saved session through a new Runner (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS).";
+  "Not for a Pi session: there it only re-attaches the saved session through a new Runner (PI_REATTACH_ENVIRONMENT_CONFIG_KEYS, PI_REATTACH_DRIVER_CONFIG_KEYS).";
 
 export const AGENT_REVISION_FIELD_SESSION_INPUTS = {
   adapterType: kept("Hashed as adapter.adapterType."),
@@ -79,7 +79,7 @@ export const ENVIRONMENT_CONFIG_SESSION_INPUTS = {
   image: kept("Sandbox image."),
   pluginKey: kept("Environment plugin."),
   driverKey: kept("Environment plugin driver."),
-  driverConfig: kept("Plugin-owned driver configuration; every key under it is kept."),
+  driverConfig: kept("Plugin-owned driver configuration; every key under it is kept, except the box-size key (type, PI_REATTACH_DRIVER_CONFIG_KEYS): a Pi session re-attaches across it on the same saved conversation."),
   runnerLifecycleMode: kept(`${NATIVE_LIFECYCLE} An explicit switch to warm also deliberately starts a new session. ${PI_REATTACH}`),
   runnerIdleTimeoutMs: kept(`${NATIVE_LIFECYCLE} ${PI_REATTACH}`),
   reuseLease: kept(`Decides whether a remote sandbox run defaults to warm. ${NATIVE_LIFECYCLE} ${PI_REATTACH}`),
@@ -148,6 +148,22 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function omitKeys(value: Record<string, unknown>, keys: Iterable<string>): Record<string, unknown> {
   const result = { ...value };
   for (const key of keys) delete result[key];
+  return result;
+}
+
+/** Omit top-level keys and dotted paths such as `driverConfig.type`. */
+function omitConfigPaths(value: Record<string, unknown>, paths: Iterable<string>): Record<string, unknown> {
+  const result = { ...value };
+  for (const configPath of paths) {
+    const [key, ...nested] = configPath.split(".");
+    if (!key || !(key in result)) continue;
+    if (nested.length === 0) {
+      delete result[key];
+      continue;
+    }
+    if (!isRecord(result[key])) continue;
+    result[key] = omitConfigPaths(result[key] as Record<string, unknown>, [nested.join(".")]);
+  }
   return result;
 }
 
@@ -342,12 +358,25 @@ export function sessionAgentRuntimeConfig(runtimeConfig: unknown): unknown {
 export const PI_REATTACH_ENVIRONMENT_CONFIG_KEYS = ["runnerLifecycleMode", "runnerIdleTimeoutMs", "reuseLease", "from"] as const;
 
 /**
- * Environment config keys that sessions saved before the pool-key exclusion still hashed: the sandbox pool keys now excluded, and
- * `from`, which a Pi session now re-attaches across. A saved session matches one more compatible candidate built
- * with these keys put back, so this change itself does not start new sessions.
+ * Plugin `driverConfig` keys that only choose the box the sandbox plugin runs a Pi
+ * session's Runner on. The Pi conversation history lives on our side, and the saved
+ * workspace and provider pack restore the same way on the new box; the provider's
+ * lease fingerprint still includes this key, so a size change selects a new lease
+ * and a new Runner. Like `from`, the saved Pi session re-attaches across it. Every
+ * other driverConfig key stays hashed, because it may change what the driver provides.
+ */
+export const PI_REATTACH_DRIVER_CONFIG_KEYS = ["type"] as const;
+
+/**
+ * Environment config paths that sessions saved before the pool-key exclusion (or,
+ * for the plugin driver's box-size key, before a Pi session re-attached across it)
+ * still hashed: the sandbox pool keys now excluded, `from`, and `driverConfig.type`,
+ * all of which a Pi session now re-attaches across. A saved session matches one
+ * more compatible candidate built with these keys put back, so this change itself
+ * does not start new sessions.
  */
 export const ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION =
-  ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from"] as const;
+  ["spares", "spareCreateCapPerHour", "skipFreshCreateHydration", "ttlSeconds", "apiKey", "from", "driverConfig.type"] as const;
 
 export function sessionEnvironment(environment: unknown, options: {
   piReattach?: boolean;
@@ -360,8 +389,12 @@ export function sessionEnvironment(environment: unknown, options: {
   const selected = omitKeys(result.selectedEnvironment, SELECTED_ENVIRONMENT_EXCLUDED_KEYS);
   if (isRecord(selected.config)) {
     const retained = new Set(options.retainConfigKeys ?? []);
-    const omitted = [...ENVIRONMENT_CONFIG_EXCLUDED_KEYS, ...(options.piReattach ? PI_REATTACH_ENVIRONMENT_CONFIG_KEYS : [])];
-    selected.config = omitKeys(selected.config, omitted.filter(key => !retained.has(key)));
+    const piReattachPaths = [
+      ...PI_REATTACH_ENVIRONMENT_CONFIG_KEYS,
+      ...PI_REATTACH_DRIVER_CONFIG_KEYS.map(key => `driverConfig.${key}`),
+    ];
+    const omitted = [...ENVIRONMENT_CONFIG_EXCLUDED_KEYS, ...(options.piReattach ? piReattachPaths : [])];
+    selected.config = omitConfigPaths(selected.config, omitted.filter(key => !retained.has(key)));
   }
   return { ...result, selectedEnvironment: selected };
 }
