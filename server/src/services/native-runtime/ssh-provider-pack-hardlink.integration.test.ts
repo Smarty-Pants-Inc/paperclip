@@ -1,5 +1,4 @@
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -12,87 +11,16 @@ import {
   stopSshEnvLabFixture,
   type SshConnectionConfig,
 } from "@paperclipai/adapter-utils/ssh";
-import { QUALIFIED_ACPX_PROFILES, QUALIFIED_ACPX_VERSION } from "../../vendor/paperclip-runner/index.js";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
-import {
-  prepareRemoteProviderPackOnTarget,
-  resolveRemoteProviderPackSource,
-  sha256DirectoryTree,
-} from "./native-session-executor.js";
+import { prepareRemoteProviderPackOnTarget, resolveRemoteProviderPackSource } from "./native-session-executor.js";
 import { canonicalProviderPackJson } from "./remote-provider-pack-verification.js";
+import { sha, walkTree, writeSyntheticPack, type TreeEntry } from "./ssh-provider-pack.test-fixture.js";
 
 const sshd = "/usr/sbin/sshd";
 const runtimePath = `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`;
-// Larger than the 50 MB budget for a reused workspace, so a copy cannot pass by accident.
-const LARGE_ARTIFACT_BYTES = 64 * 1024 * 1024;
+// The synthetic pack is larger than the 50 MB budget for a reused workspace, so a copy cannot pass by accident.
 const REUSE_BUDGET_BYTES = 50 * 1024 * 1024;
 const sshSupport = await getSshEnvLabSupport();
-const sha = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
-
-async function writeSyntheticPack(root: string, revision = "b") {
-  const large = Buffer.alloc(LARGE_ARTIFACT_BYTES, 0x5a);
-  const files: Record<string, string | Buffer> = {
-    "node_modules/node/bin/node": `#!/bin/sh\nexec '${process.execPath}' "$@"\n`,
-    "node_modules/.bin/opencode": "#!/bin/sh\necho 1.18.34\n",
-    "node_modules/opencode-ai/bin/opencode.exe": large,
-    "node_modules/opencode-ai/package.json": JSON.stringify({ version: "1.18.34" }),
-    "node_modules/acpx/package.json": JSON.stringify({ version: QUALIFIED_ACPX_VERSION }),
-    "node_modules/@agentclientprotocol/claude-agent-acp/package.json": JSON.stringify({ version: QUALIFIED_ACPX_PROFILES.claude.agentServerVersion }),
-    "node_modules/@agentclientprotocol/codex-acp/package.json": JSON.stringify({ version: QUALIFIED_ACPX_PROFILES.codex.agentServerVersion }),
-    "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
-    "dist/cli/opencode-app-server-proxy.cjs": "module.exports = 'proxy';\n",
-    "dist/cli/acpx-runtime-sidecar.cjs": "module.exports = 'sidecar';\n",
-    "dist/providers/grok/launcher.cjs": "module.exports = 'grok';\n",
-  };
-  for (const [path, content] of Object.entries(files)) {
-    await mkdir(dirname(join(root, path)), { recursive: true });
-    await writeFile(join(root, path), content);
-  }
-  await chmod(join(root, "node_modules/node/bin/node"), 0o755);
-  await chmod(join(root, "node_modules/.bin/opencode"), 0o755);
-  const artifact = (path: string) => ({ path, sha256: sha(files[path]!) });
-  const proxy = artifact("dist/cli/opencode-app-server-proxy.cjs");
-  const sidecar = artifact("dist/cli/acpx-runtime-sidecar.cjs");
-  const distDigest = sha256DirectoryTree(join(root, "dist"));
-  const payload = {
-    pins: {
-      nodeMinimum: "24.11.0",
-      codex: QUALIFIED_ACPX_PROFILES.codex.agentRuntimeVersion,
-      opencode: "1.18.34",
-      acpx: QUALIFIED_ACPX_VERSION,
-      claudeAcp: QUALIFIED_ACPX_PROFILES.claude.agentServerVersion,
-      codexAcp: QUALIFIED_ACPX_PROFILES.codex.agentServerVersion,
-      grok: QUALIFIED_ACPX_PROFILES.grok.agentRuntimeVersion,
-    },
-    target: { platform: process.platform, architecture: process.arch },
-    runnerSourceRevision: revision.repeat(40),
-    distDigest,
-    bridgeDigest: `sha256:${createHash("sha256").update(proxy.sha256).update("\n").update(sidecar.sha256).update("\n").update(distDigest).digest("hex")}`,
-    acpxProfileDigests: {
-      grok: QUALIFIED_ACPX_PROFILES.grok.commandDigest,
-      claude: QUALIFIED_ACPX_PROFILES.claude.commandDigest,
-      codex: QUALIFIED_ACPX_PROFILES.codex.commandDigest,
-    },
-    artifacts: {
-      grokLauncher: artifact("dist/providers/grok/launcher.cjs"),
-      nodeCommand: artifact("node_modules/node/bin/node"),
-      productionLock: artifact("pnpm-lock.yaml"),
-      opencodeCommand: artifact("node_modules/.bin/opencode"),
-      opencodeExecutable: artifact("node_modules/opencode-ai/bin/opencode.exe"),
-      opencodeProxy: proxy,
-      acpxSidecar: sidecar,
-    },
-  };
-  await writeFile(
-    join(root, "provider-pack.json"),
-    JSON.stringify({
-      schema: "paperclip-runner/remote-provider-pack/v1",
-      digest: sha(canonicalProviderPackJson(payload)),
-      payload,
-    }),
-  );
-}
-
 async function startHost(root: string, options: { prependTargetPath?: string } = {}) {
   const home = join(root, "ssh-home");
   const bin = join(root, "bin");
@@ -121,26 +49,6 @@ async function makeTreeWritable(root: string) {
   } else if (info.isFile() && (info.mode & 0o200) === 0) {
     await chmod(root, (info.mode & 0o777) | 0o200);
   }
-}
-
-type TreeEntry = { kind: "file" | "directory"; dev: number; ino: number; blocks: number; nlink: number; writable: boolean };
-
-async function walkTree(root: string, relative = "", entries = new Map<string, TreeEntry>()) {
-  const info = await lstat(root);
-  entries.set(relative, {
-    kind: info.isDirectory() ? "directory" : "file",
-    dev: info.dev,
-    ino: info.ino,
-    blocks: info.blocks,
-    nlink: info.nlink,
-    writable: info.isSymbolicLink() ? false : (info.mode & 0o222) !== 0,
-  });
-  if (info.isDirectory()) {
-    for (const name of await readdir(root)) {
-      await walkTree(join(root, name), relative ? `${relative}/${name}` : name, entries);
-    }
-  }
-  return entries;
 }
 
 function uniqueAddedBytes(target: Map<string, TreeEntry>, baseline: Map<string, TreeEntry>) {
@@ -314,7 +222,7 @@ describe.skipIf(!sshSupport.supported)("SSH cached provider pack reuse", () => {
     }
   }, 180_000);
 
-  it("falls back to a read-only full copy when cp -al is unavailable and keeps shared files read-only on removal", async () => {
+  it("falls back to a read-only full copy when neither cp -al nor cp -cRp works and keeps shared files read-only on removal", async () => {
     const root = await mkdtemp(join(tmpdir(), "paperclip-ssh-pack-cp-fallback-"));
     const shimDir = join(root, "target-shim");
     const shimLog = join(root, "cp-shim.log");
@@ -323,8 +231,9 @@ describe.skipIf(!sshSupport.supported)("SSH cached provider pack reuse", () => {
     await writeFile(join(shimDir, "cp"), [
       "#!/bin/sh",
       `printf '%s\\n' "cp $*" >> ${shellQuote(shimLog)}`,
+      // Refuse the hard link and the clone, so the plain copy runs on every host. GNU cp can clone (-c).
       'for arg in "$@"; do',
-      '  if [ "$arg" = "-al" ]; then exit 1; fi',
+      '  if [ "$arg" = "-al" ] || [ "$arg" = "-cRp" ]; then exit 1; fi',
       "done",
       `exec ${shellQuote(realCp)} "$@"`,
       "",
@@ -397,7 +306,7 @@ describe.skipIf(!sshSupport.supported)("SSH cached provider pack reuse", () => {
       expect.soft([...(await walkTree(taskTwoPack)).entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
       expect.soft([...(await walkTree(oldCache)).entries()].filter(([, entry]) => entry.writable).map(([path]) => path)).toEqual([]);
 
-      // The target PATH shim refused every cp -al, and the copy fallbacks ran instead.
+      // The target PATH shim refused every cp -al and cp -cRp, and the final cp -Rp made the copy.
       const shimCalls = await readFile(shimLog, "utf8");
       expect(shimCalls).toMatch(/^cp -al /m);
       expect(shimCalls).toMatch(/^cp -cRp /m);

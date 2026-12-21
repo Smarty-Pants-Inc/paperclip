@@ -4624,8 +4624,7 @@ describe("remote provider pack manifest", () => {
       });
       const execute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
         expect(command.timeoutMs).toBeGreaterThan(0);
-        if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- ")) || command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
-        else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+        expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
         const verification = command.args?.[0] === "-e";
         const packRoot = command.args?.[2];
         const valid = mode === "staged" || mode === "preinstalled" && packRoot === "/opt/paperclip-runner/provider-pack"
@@ -4660,8 +4659,7 @@ describe("remote provider pack manifest", () => {
       try {
         const sshExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
-          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- ")) || command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
-          else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+          expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           const verification = command.args?.[0] === "-e";
           return {
             pid: null,
@@ -4709,8 +4707,7 @@ describe("remote provider pack manifest", () => {
         const cachedPackRoot = `/Users/runner/.local/share/paperclip-runner/cache/provider-pack/${expectedDigestHex}`;
         const secondWorkspaceExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
-          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- ")) || command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
-          else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+          expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           if (command.args?.[2] === "paperclip-ssh-provider-pack-discover") {
             return { pid: null, startedAt: null, exitCode: 0, timedOut: false, signal: null, stdout: `${cachedPackRoot}\n`, stderr: "" };
           }
@@ -4752,8 +4749,7 @@ describe("remote provider pack manifest", () => {
         let repairedUpload = false;
         const repairExecute = vi.fn(async (command: { command: string; args?: string[]; timeoutMs?: number }) => {
           expect(command.timeoutMs).toBeGreaterThan(0);
-          if ((command.args?.[1]?.startsWith("find ") && command.args[1].includes(" -type d -exec chmod u+w -- {} + 2>/dev/null || true; rm -rf -- ")) || command.args?.[1]?.startsWith("rm -rf -- ")) expect(command.timeoutMs).toBe(120_000);
-          else expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
+          expect(command.timeoutMs).toBeLessThanOrEqual(30_000);
           if (command.args?.[2] === "paperclip-ssh-provider-pack-discover") {
             return { pid: null, startedAt: null, exitCode: 0, timedOut: false, signal: null, stdout: `${cachedPackRoot}\n`, stderr: "" };
           }
