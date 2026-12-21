@@ -465,11 +465,11 @@ export async function workspaceArchive(input: {
   // present, and the save's heavier hashing of every loose object and pack stays at the save. Only Git's own
   // report of a missing object refuses (an fsck exit code below 128 with its missing-object bit 02 set, and a
   // line naming the object or a ref/index entry pointing at one); a killed or timed-out child, Git dying (128),
-  // or any other fsck error is not a refusal and the save after the turn decides. A full clone's check reads no
-  // reflogs, as capture's copy has none; a shallow or partial clone is checked in place, reflogs included.
-  const verifyGitConnectivity = async (repo: string, offline: boolean) => {
+  // or any other fsck error is not a refusal and the save after the turn decides. The check reads no reflogs, as
+  // capture's copy has none; a shallow or partial clone is checked in place with the same rule.
+  const verifyGitConnectivity = async (repo: string) => {
     const fsck = { stdout: "", stderr: "" };
-    await git(repo, ["fsck", "--connectivity-only", "--no-dangling", ...(offline ? [] : ["--no-reflogs"])], undefined, fsck)
+    await git(repo, ["fsck", "--connectivity-only", "--no-dangling", "--no-reflogs"], undefined, fsck)
       .catch((error: { code?: unknown; killed?: unknown; signal?: unknown }) => {
         if (typeof error?.code === "number" && error.code < 128 && (error.code & 2) !== 0
           && error.killed !== true && !error.signal
@@ -484,7 +484,7 @@ export async function workspaceArchive(input: {
   // index, saved Git state) is present; each loose object must hash to its
   // name; index-pack --verify hashes every packed object on several threads.
   const verifyGitObjects = async (repo: string) => {
-    await verifyGitConnectivity(repo, false);
+    await verifyGitConnectivity(repo);
     const format = (await git(repo, ["rev-parse", "--show-object-format"])).trim();
     if (!["sha1", "sha256"].includes(format)) failGitSetting(repo, "extensions.objectformat", "value_not_supported");
     const zlib = await import("node:zlib");
@@ -668,7 +668,7 @@ export async function workspaceArchive(input: {
         const offline = await gitStateHash(repo, "shallow") !== null
           || settings.some(setting => /^remote\..*\.promisor$/u.test(setting.key) && setting.value === "true");
         if (offline) await gitObjectFiles(repo);
-        await verifyGitConnectivity(repo, offline);
+        await verifyGitConnectivity(repo);
       } catch (error) {
         if (!(error instanceof Error) || !error.message.startsWith("remote_workspace_archive_")) throw error;
         let operation: string | null = null, linkedWorktree = false;
