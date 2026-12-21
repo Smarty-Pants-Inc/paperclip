@@ -3340,11 +3340,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
               activityPending ||
               linkedRunsPending ||
               (includeCommentRuns && !conversationMode && !preferImmediateReveal && missingObservedRunIds.length > 0 && commentRuns.isPending) ||
-              // An answered turn can skip the runs read, but its dock still needs
-              // the initial send-permission result or it moves the reply after paint.
-              (conversationMode && requestCommentIds.length > 0 && (newestRequestCommentHasVisibleReply
-                ? canReadConversationDetails && composerAvailabilityPending
-                : requestRuns.isPending)) ||
+              // A visible reply can skip the runs read. Either way, the owner's
+              // first frame needs the send-permission result to place the dock.
+              (conversationMode && requestCommentIds.length > 0 && (
+                (!newestRequestCommentHasVisibleReply && requestRuns.isPending) ||
+                (canReadConversationDetails && composerAvailabilityPending)
+              )) ||
               (steeredRunIds.length > 0 && (steeredRuns.isPending || steeredRuns.isPlaceholderData)) ||
               inputFacts.isLoading ||
               !runtimeSelectionKnown)
