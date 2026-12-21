@@ -358,10 +358,11 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(instructionsOnly.session.sessionConfigMetadata.noticeOwed).toBeUndefined();
   }, 90_000);
 
-  it.each(["existing", "empty"])("adding a skill to an %s selection keeps the Pi session and stages the new files", async starting => {
+  it.each(["existing", "empty", "automatic-only"])("adding a skill to an %s selection keeps the Pi session and stages the new files", async starting => {
     const f = await seed();
+    const automaticKey = starting === "automatic-only" ? await addConnectedAppSkill(f) : null;
     const [initial] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    const keys = starting === "empty" ? [] : [f.skill.key, f.other.key];
+    const keys = starting === "existing" ? [f.skill.key, f.other.key] : [];
     await db.update(agents).set({ adapterConfig: { ...initial!.adapterConfig, lifecycleMode: "warm",
       paperclipSkillSync: { desiredSkills: keys } } }).where(eq(agents.id, f.agentId));
     await prepareRun(f);
@@ -382,6 +383,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       taskKey: f.issueId, sessionParamsJson: attachPaperclipSessionMetadataToSessionParams({ sessionId: f.sessionId },
         saved.session.configuredModel, saved.session.sessionConfigMetadata), sessionDisplayId: f.sessionId, lastRunId: saved.run.id, lastError: null });
     expect(savedExecution.runtimeContext.skills.map(skill => skill.key)).not.toContain(f.extra.key);
+    if (automaticKey) expect(savedExecution.runtimeContext.skills).toContainEqual(expect.objectContaining({ key: automaticKey, versionId: null }));
     const [savedRow] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, saved.run.id));
     await db.update(heartbeatRuns).set({ status: "succeeded", driverKind: "pi_rpc", nativeSessionId: f.sessionId,
       runnerProfileJson: { ...savedRow!.runnerProfileJson, nativeExecutionInput: savedExecution, sessionCheckpoint: {
@@ -416,6 +418,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     expect(selected.allowPiSkillVersionChange).toBe(true);
     const execution = selected.nativeExecution;
     expect(execution.runtimeContext.skills.map(skill => skill.key)).toContain(f.extra.key);
+    if (automaticKey) expect(execution.runtimeContext.skills.map(skill => skill.key)).toContain(automaticKey);
     const source = await prepareRuntimeContextSource(db, execution.binding, execution.runtimeContext, { deferUntilStaged: true });
     const mounted = (await source.forStaging()).skills.find(skill => skill.key === f.extra.key)!;
     expect(mounted.versionId).toBe(extraVersion);
@@ -432,8 +435,7 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
       .toMatchObject({ providerSessionId: "retained-thread" });
   }, 180_000);
 
-  it("an unchanged connected-app skill stays in the fingerprint when a selected version changes", async () => {
-    const f = await seed();
+  async function addConnectedAppSkill(f: Fixture) {
     const { connection, catalogEntry } = await createRemoteMcpToolFixture(db, f.companyId);
     await toolAccessService(db).finishGalleryAppConnection(f.companyId, connection.id, {
       enabledCatalogEntryIds: [catalogEntry.id], askFirstCatalogEntryIds: [], access: { agentIds: [f.agentId] },
@@ -446,8 +448,14 @@ describePostgres("a saved Pi task session, a skill version bump and an instructi
     await skills.approve(f.companyId, skill!.id, { manifestDigest: skill!.manifestDigest! }, f.editorId);
     await skills.cacheFile(skill!, file, bytes);
     registerAssignedMcpGateway(db, createTestToolGatewayService(db));
+    return `mcp-skill/${skill!.id}`;
+  }
+
+  it("an unchanged connected-app skill stays in the fingerprint when a selected version changes", async () => {
+    const f = await seed();
+    const automaticKey = await addConnectedAppSkill(f);
     const first = await prepareRun(f);
-    expect(first.configured.runtimeSkillEntries.map(entry => entry.key)).toContain(`mcp-skill/${skill!.id}`);
+    expect(first.configured.runtimeSkillEntries.map(entry => entry.key)).toContain(automaticKey);
     await bumpSkill(f);
     const next = await prepareRun(f);
     expect(next.session.resetTaskSession, String(next.session.sessionResetReason)).toBe(false);
