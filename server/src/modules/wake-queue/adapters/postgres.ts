@@ -10,6 +10,7 @@ import { savedReceiptCurrent as handedBackReceiptCurrent } from "../../../servic
 import { refuseCapRetry } from "../../../services/native-runtime/cap-start.fork.js";
 import { isLastBlockerRemoval, settleRemovalReadiness } from "../../../services/last-blocker-removal.fork.js";
 import { notifyDeferredExecutionWork } from "../../../services/deferred-execution-notifications.js";
+import { carriesPersonMessageSql } from "../../../services/pausing-new-messages.js";
 import { upsertParkedAgentMessageNotice, writeDeferredExecutionWait } from "../../../services/deferred-execution-wait.js";
 import { preserveWakeDispatchSlot, wakeDispatchOrder } from "../dispatch-order.js";
 import { canonicalExecutionUuid } from "../../../services/execution-identity.js";
@@ -42,7 +43,7 @@ import { hasActiveAcceptedNativeSuccessResult } from "../../../services/native-r
 import { hasObsoleteStallReceipt } from "../../../services/native-runtime/native-blocker-stall-resume.fork.js";
 import { hasRefusedWaiterEndReceipt } from "../../../services/native-runtime/refused-waiter-end-receipt.js";
 import { runOnlyCancellationCondition } from "../../../services/native-runtime/native-terminal-hold.js";
-import { and, asc, eq, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, getTableColumns, inArray, isNotNull, isNull, ne, notInArray, or, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
@@ -236,7 +237,7 @@ function toRunSummary(row: HeartbeatRunRow): RunSummary {
   };
 }
 
-function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): DeferredWakeCandidate {
+function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect & { carriesPersonMessage?: unknown }): DeferredWakeCandidate {
   const payload = parseObject(row.payload);
   const queuedCommentIds = queuedCommentIdsFromWakePayload(payload);
   const deferredContextSeed = parseObject(payload[DEFERRED_WAKE_CONTEXT_KEY]);
@@ -268,6 +269,7 @@ function toDeferredWakeCandidate(row: typeof agentWakeupRequests.$inferSelect): 
     requestedByActorId: row.requestedByActorId,
     payload,
     queuedCommentIds,
+    carriesPersonMessage: row.carriesPersonMessage === true,
     preservesIndependentContinuation,
     deferredContextSeed,
     deferredCommentIds,
@@ -368,7 +370,7 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     async findNextDeferredWake({ companyId, issueId, excludedWakeIds }) {
       while (true) {
         const row = await tx
-          .select()
+          .select({ ...getTableColumns(agentWakeupRequests), carriesPersonMessage: carriesPersonMessageSql })
           .from(agentWakeupRequests)
           .where(
             and(
@@ -580,7 +582,13 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         )
         .returning();
       const row = rows[0];
-      return row ? toDeferredWakeCandidate(row) : null;
+      if (!row) return null;
+      const [carried] = await tx
+        .select({ carriesPersonMessage: carriesPersonMessageSql })
+        .from(agentWakeupRequests)
+        .where(and(eq(agentWakeupRequests.id, row.id), eq(agentWakeupRequests.companyId, companyId)))
+        .limit(1);
+      return toDeferredWakeCandidate({ ...row, carriesPersonMessage: carried?.carriesPersonMessage === true });
     },
 
     async failDeferredWake({ companyId, wakeId, agentId, now }) {

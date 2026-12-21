@@ -11,6 +11,8 @@ import {
   ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
 } from "./issue-dependency-wakeups.js";
 import { NATIVE_STATUS_COMMITTER_ACTOR_ID } from "./issue-rewake-throttle.js";
+import { carriesPersonMessageSql } from "./pausing-new-messages.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../lib/queued-comment-context.js";
 
 type BlockedTask = Pick<typeof issues.$inferSelect, "id" | "companyId" | "status" | "assigneeAgentId" |
   "conversationAgentId" | "blockedTransitionAt" | "lastStatusDecisionId" | "unblockDescriptor">;
@@ -168,15 +170,55 @@ export async function releaseAfterLastBlockerRemoval(
   ));
   if (blockers.length !== removedIds.length) return;
 
+  // A person's message held while this dependency gate was closed stays owed
+  // to the resolution wake that carries the task forward.
+  const personMessageWakes = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+    eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.agentId, agentId),
+    inArray(agentWakeupRequests.status, ["queued", "deferred_issue_execution", "claimed"]),
+    sql`${agentWakeupRequests.payload}->>'issueId' = ${issueId}`,
+    carriesPersonMessageSql,
+  ));
+  const carriedCommentIds: string[] = [];
+  for (const { payload } of personMessageWakes) {
+    const context = payload?._paperclipWakeContext && typeof payload._paperclipWakeContext === "object" && !Array.isArray(payload._paperclipWakeContext)
+      ? payload._paperclipWakeContext as Record<string, unknown> : {};
+    const candidates = [
+      ...queuedCommentIdsFromWakePayload(payload), payload?.commentId, payload?.wakeCommentId,
+      context.wakeCommentId, context.commentId,
+    ];
+    for (const id of candidates) {
+      if (typeof id === "string" && id && !carriedCommentIds.includes(id)) carriedCommentIds.push(id);
+    }
+  }
+  const latestCarriedCommentId = carriedCommentIds[carriedCommentIds.length - 1];
+
   // Match the key a completion of this set would have used, not a generic empty set.
   const ready = { companyId, dependentIssueId: issueId, blockerIssueIds: removedIds, blockedTransitionAt: issue.blockedTransitionAt };
-  if (!await findExistingIssueBlockersResolvedWakeForReadyState(tx, ready)) {
+  const existingResolutionWake = await findExistingIssueBlockersResolvedWakeForReadyState(tx, ready);
+  if (!existingResolutionWake) {
     // A real edit resets the failed-wake backoff, just like issue.blockers_updated.
     const { enqueueWake } = await import("./native-runtime/status-decision-committer.js");
     await enqueueWake({ tx, companyId, issueId, agentId, reason: ISSUE_BLOCKERS_RESOLVED_WAKE_REASON,
       idempotencyKey: buildIssueBlockersResolvedWakeStateKey(ready),
-      payload: { resolvedBlockerIssueId: removedIds[0], blockerIssueIds: removedIds, mutation: "blocker_removed", blockActivityId },
+      payload: { resolvedBlockerIssueId: removedIds[0], blockerIssueIds: removedIds, mutation: "blocker_removed", blockActivityId,
+        ...(latestCarriedCommentId ? { commentId: latestCarriedCommentId } : {}) },
+      ...(carriedCommentIds.length ? { contextSnapshot: {
+        wakeCommentIds: carriedCommentIds, wakeCommentId: latestCarriedCommentId, commentId: latestCarriedCommentId,
+      } } : {}),
     });
+  } else if (carriedCommentIds.length && ["queued", "deferred_issue_execution", "claimed"].includes(existingResolutionWake.status)) {
+    const [existingWake] = await tx.select({ payload: agentWakeupRequests.payload }).from(agentWakeupRequests).where(and(
+      eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, existingResolutionWake.id),
+    )).for("update");
+    const existingPayload = existingWake?.payload ?? {};
+    const existingIds = queuedCommentIdsFromWakePayload(existingPayload);
+    const mergedIds = [...existingIds];
+    for (const id of carriedCommentIds) if (!mergedIds.includes(id)) mergedIds.push(id);
+    if (mergedIds.length > existingIds.length) {
+      await tx.update(agentWakeupRequests).set({
+        payload: withQueuedCommentIdsInWakePayload(existingPayload, mergedIds), updatedAt: new Date(),
+      }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, existingResolutionWake.id)));
+    }
   }
   // Release only the wait. The source run still owns checkout and execution.
   return { status: "todo", unblockDescriptor: null, blockedTransitionAt: null, blockedOwnerNotifiedAt: null } as const;
