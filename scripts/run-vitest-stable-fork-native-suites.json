@@ -13,7 +13,10 @@
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-lost-lease.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-unreachable.fork.integration.test.ts",
   "server/src/__tests__/heartbeat-stopped-ssh-workspace-writers.fork.integration.test.ts",
+  "server/src/__tests__/startup-stop-server-path.fork.integration.test.ts",
+  "server/src/services/native-runtime/startup-stop-keeps-conversation.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-owner-handover.fork.integration.test.ts",
+  "server/src/__tests__/stop-during-warm-attach-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-handover-capture.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-lost-owner.fork.integration.test.ts",
   "server/src/services/native-runtime/native-warm-idle-close-retry.fork.integration.test.ts",
@@ -21,6 +24,7 @@
   "server/src/services/native-runtime/pi-crash-handoff.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-ownership.fork.integration.test.ts",
   "server/src/__tests__/settled-dependency-native.fork.integration.test.ts",
+  "server/src/__tests__/policy-refusal-comment.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-retry.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-crash-session.fork.integration.test.ts",
   "server/src/services/native-runtime/native-failed-first-run-session-continuity.fork.integration.test.ts",
@@ -36,5 +40,6 @@
   "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
   "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
   "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts",
-  "server/src/services/native-runtime/previous-session-runner.fork.integration.test.ts"
+  "server/src/services/native-runtime/previous-session-runner.fork.integration.test.ts",
+  "server/src/__tests__/pi-live-app-upgrade.fork.integration.test.ts"
 ]
