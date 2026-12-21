@@ -19115,6 +19115,13 @@ async function executePaperclipNativeSessionAttempt(
                 recoveryEvidence.providerSessionEstablished,
               providerEventsExist: recoveryEvidence.providerEventsExist,
               checkpointExists: recoveryEvidence.checkpointExists,
+              // A recovery run can fail while reopening a saved session, before any journal of
+              // its own exists. Record the actual startup boundary, not a guess from its error.
+              ...(attempt === 1 && startupAtFailure && !startupAtFailure.sessionPublished && !startupAtFailure.providerWorkMayPrecede
+                && !input.restartRecovery && !scheduledResumeContinuation && !activeAtFailure && !startupUnsettled
+                && !existingWarmSession && !remoteWarmRecovery && turnStartedAtMs === null
+                && !updatedRun.resultJson?.firstTurnDispatchCommitted && !recoveryEvidence.providerEventsExist
+                ? { beforeFirstTurn: true } : {}),
               // Restart recovery relaunches a remote runner for this retry only
               // with this proof that the failed runner is gone.
               ...(recoveryEvidence.recoveryMode === "bootstrap_retry" && nativeRunnerExitConfirmed(error)
