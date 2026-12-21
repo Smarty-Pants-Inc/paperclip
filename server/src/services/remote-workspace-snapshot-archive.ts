@@ -563,6 +563,22 @@ export async function workspaceArchive(input: {
     }
     return false;
   };
+  const containsNestedRepository = async (target: string): Promise<boolean> => {
+    const pending = [target];
+    while (pending.length) {
+      const current = pending.pop()!;
+      const names = await fs.readdir(current).catch(() => null);
+      if (!names) continue;
+      for (const name of names) {
+        const child = path.join(current, name);
+        const stat = await fs.lstat(child).catch(() => null);
+        if (!stat || stat.isSymbolicLink()) continue;
+        if (name === ".git" && (stat.isFile() || stat.isDirectory())) return true;
+        if (stat.isDirectory()) pending.push(child);
+      }
+    }
+    return false;
+  };
   const gitIgnored = async (directory: string, name: string) => git(directory, ["check-ignore", "--quiet", "--", name]).then(
     () => true,
     (error: { code?: unknown; killed?: unknown; signal?: unknown }) => {
@@ -631,7 +647,8 @@ export async function workspaceArchive(input: {
           // output directory name, and a regular build manifest beside it.
           // Never apply this rule inside .git metadata.
           if (!relative.split("/").includes(".git") && buildOutputDirNames.has(name)
-            && await hasBuildManifest(directory, names) && await gitIgnored(directory, name)) {
+            && await hasBuildManifest(directory, names) && await gitIgnored(directory, name)
+            && !await containsNestedRepository(source)) {
             await recordExcluded(next, source, stat); continue;
           }
         }
