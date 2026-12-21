@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import express from "express";
 import { and, eq, inArray } from "drizzle-orm";
 import request from "supertest";
@@ -8,6 +9,7 @@ import {
   agents,
   companies,
   companyMemberships,
+  companySecretBindings,
   companySecrets,
   connectionGrants,
   createDb,
@@ -21,6 +23,7 @@ import {
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { environmentRoutes } from "../routes/environments.js";
+import { managedAgentProfileRoutes } from "../routes/managed-agent-profiles.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
@@ -340,6 +343,31 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     return { companyId: company.id, connectionId, tokens, port: await closedPort() };
   }
 
+  // The connection's two lists, every grant of it and its bindings, as one
+  // comparable value: what a refused write must leave as it was.
+  async function storedState(connectionId: string) {
+    const row = await connectionRow(connectionId);
+    const grants = (await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId)))
+      .map((grant) => ({ id: grant.id, kind: grant.kind, status: grant.status, isDefault: grant.isDefault, credentialSecretRefs: grant.credentialSecretRefs }))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    const bindings = (await db.select().from(companySecretBindings).where(and(
+      eq(companySecretBindings.targetType, "tool_connection"), eq(companySecretBindings.targetId, connectionId))))
+      .map((binding) => `${binding.configPath}=${binding.secretId}@${binding.versionSelector}:${binding.label ?? ""}`).sort();
+    return { credentialRefs: row.credentialRefs, credentialSecretRefs: row.credentialSecretRefs, grants, bindings };
+  }
+
+  // Remove, the counts it reports, and which of the given secrets are still stored.
+  async function removeAndCount(connectionId: string, tokenIds: string[]) {
+    const removed = await removeThroughRoute(connectionId);
+    return {
+      secretsRevoked: removed.removal.secretsRevoked,
+      secretsRetainedShared: removed.removal.secretsRetainedShared,
+      left: await storedSecretIds(tokenIds),
+    };
+  }
+
+  const NOTHING_LEFT = { secretsRevoked: 2, secretsRetainedShared: 0, left: [] };
+
   async function agentCall(companyId: string, connectionId: string) {
     const [agent] = await db.insert(agents).values({
       companyId, name: `Agent ${randomUUID()}`, role: "engineer", adapterType: "process",
@@ -433,6 +461,9 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
     });
   });
 
+  // The rename would name the access token at a second path. A new sign-in's
+  // token is named only at its own path, so that edit is refused and changes
+  // nothing; an older sign-in's unmarked token can still be renamed.
   describe("3: an edit that renames the sign-in's header", () => {
     it.each(["new", "older"] as const)("(shared, %s sign-in) the agent call still sends the access token, and neither token can be bound or read without a binding", async (made) => {
       const service = await startSignInService();
@@ -441,10 +472,16 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         const read = await readConnection(connectionId);
         const header = read.credentialRefs.find((ref) => ref.name === "oauth.access_token");
         expect(header).toBeTruthy();
+        const before = await storedState(connectionId);
         const patch = await patchConnection(connectionId, {
           credentialRefs: [...read.credentialRefs.filter((ref) => ref !== header), { ...header, name: "authorization" }],
         });
-        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        if (made === "new") {
+          expect([patch.status, patch.body?.details?.code], JSON.stringify(patch.body?.error ?? null)).toEqual([422, "sign_in_token_named_elsewhere"]);
+          expect(await storedState(connectionId)).toEqual(before);
+        } else {
+          expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        }
         await expectAgentCallReachesService(companyId, connectionId, service);
         expect(await uses(companyId, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
       } finally {
@@ -592,17 +629,6 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
   // mark, so Remove cannot tell them from a hand-made secret: it keeps them,
   // restricted.
   describe("7: Remove after each such path, and what the vault keeps", () => {
-    async function removeAndCount(connectionId: string, tokenIds: string[]) {
-      const removed = await removeThroughRoute(connectionId);
-      return {
-        secretsRevoked: removed.removal.secretsRevoked,
-        secretsRetainedShared: removed.removal.secretsRetainedShared,
-        left: await storedSecretIds(tokenIds),
-      };
-    }
-
-    const NOTHING_LEFT = { secretsRevoked: 2, secretsRetainedShared: 0, left: [] };
-
     it.each(combinations)("(%s, %s sign-in) an edit whose credentialSecretRefs leave out the token paths, then Remove: a new sign-in's two tokens are deleted", async (policy, made) => {
       const service = await startSignInService();
       try {
@@ -652,7 +678,7 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
         const patch = await patchConnection(connectionId, {
           credentialRefs: [...read.credentialRefs.filter((ref) => ref !== header), { ...header, name: "authorization" }],
         });
-        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(made === "new" ? 422 : 200);
         const after = await removeAndCount(connectionId, Object.values(tokens));
         if (made === "new") {
           expect(after).toEqual(NOTHING_LEFT);
@@ -804,6 +830,240 @@ describeEmbeddedPostgres("a connection's sign-in tokens stay restricted whatever
       const after = await removeAndCount(connection!.id, Object.values(tokens));
       expect(after).toEqual({ secretsRevoked: 0, secretsRetainedShared: 2, left: Object.values(tokens).sort() });
       expect(await uses(company.id, port, tokens)).toEqual({ "oauth.access_token": RESTRICTED, "oauth.refresh_token": RESTRICTED });
+    });
+  });
+
+  // A connection's own sign-in token is named only at its own path: the access
+  // token at oauth.access_token (its secret ref and the header there), the
+  // refresh token at oauth.refresh_token. A write that would name it anywhere
+  // else (another header or secret ref of the connection, another connection,
+  // an installation grant, a Managed Agent profile) is refused before it
+  // stores anything, and so is an edit whose lists name another secret at a
+  // path where the connection's own token is named. Otherwise a reconnect finds
+  // the token held at that second place, writes a new one beside it, and the
+  // old one is left where Remove does not find it as the connection's own.
+  // Each case ends with Remove and a count of the vault.
+  describe("8: a sign-in's token is named only at its own path", () => {
+    function secondHeader(secretId: string, name = "headers.x-extra-key", key = "X-Extra-Key") {
+      return { name, secretId, version: "latest", placement: "header", key, prefix: null };
+    }
+
+    async function reconnectAccessToken(connectionId: string) {
+      const reconnected = await request(toolAccessApp()).post(`/api/tool-connections/${connectionId}/reconnect`)
+        .send({ credentialValues: { "oauth.access_token": synthetic() } });
+      expect(reconnected.status, JSON.stringify(reconnected.body?.details ?? reconnected.body?.error ?? null)).toBe(200);
+      return (await connectionRow(connectionId)).credentialSecretRefs.find((ref) => ref.configPath === "oauth.access_token")!.secretId;
+    }
+
+    // A write's answer, its code, and whether the connection, its grants and
+    // its bindings are as they were before it.
+    async function answer(response: { status: number; body?: { details?: { code?: string } } }, connectionId: string, before: Awaited<ReturnType<typeof storedState>>) {
+      return { status: response.status, code: response.body?.details?.code ?? null, unchanged: isDeepStrictEqual(await storedState(connectionId), before) };
+    }
+
+    const REFUSED_ELSEWHERE = { status: 422, code: "sign_in_token_named_elsewhere", unchanged: true };
+
+    it.each(["shared", "per_user_with_fallback"] as const)("(%s, new sign-in) an edit that adds a second header naming the access token is refused and stores nothing; a reconnect then rotates the token in place, and Remove deletes both tokens", async (policy) => {
+      const service = await startSignInService();
+      try {
+        const { connectionId, tokens } = await signIn(policy, "new", service);
+        const read = await readConnection(connectionId);
+        const before = await storedState(connectionId);
+        const added = await answer(await patchConnection(connectionId, {
+          credentialRefs: [...read.credentialRefs, secondHeader(tokens["oauth.access_token"]!)],
+        }), connectionId, before);
+        const written = await reconnectAccessToken(connectionId);
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ added, rotatedInPlace: written === tokens["oauth.access_token"], after })
+          .toEqual({ added: REFUSED_ELSEWHERE, rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+
+    it.each(["shared", "per_user_with_fallback"] as const)("(%s, new sign-in) one edit that names another secret on the oauth.access_token header and sends an empty credentialSecretRefs is refused and stores nothing; the agent call still sends the access token, and Remove deletes both tokens and keeps the other secret", async (policy) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn(policy, "new", service);
+        const other = await createSecretThroughRoute(companyId, synthetic());
+        const read = await readConnection(connectionId);
+        const before = await storedState(connectionId);
+        const edit = await answer(await patchConnection(connectionId, {
+          credentialRefs: read.credentialRefs.map((ref) => ref.name === "oauth.access_token" ? { ...ref, secretId: other.id } : ref),
+          credentialSecretRefs: [],
+        }), connectionId, before);
+        expect(edit).toEqual({ status: 422, code: "sign_in_token_replaced", unchanged: true });
+        await expectAgentCallReachesService(companyId, connectionId, service);
+        expect(await removeAndCount(connectionId, [...Object.values(tokens), other.id])).toEqual({ ...NOTHING_LEFT, left: [other.id] });
+      } finally {
+        await service.close();
+      }
+    });
+
+    type Read = Awaited<ReturnType<typeof readConnection>>;
+    type Tokens = Record<string, string>;
+    const namingsElsewhere: Record<string, (read: Read, tokens: Tokens) => Record<string, unknown>> = {
+      "a second header naming the refresh token": (read, tokens) => ({
+        credentialRefs: [...read.credentialRefs, secondHeader(tokens["oauth.refresh_token"]!, "headers.x-refresh", "X-Refresh")],
+      }),
+      "a credentialSecretRefs entry naming the refresh token at another path": (read, tokens) => ({
+        credentialSecretRefs: [...read.credentialSecretRefs, { secretId: tokens["oauth.refresh_token"]!, versionSelector: "latest", configPath: "custom.copy", required: false }],
+      }),
+      "a credentialSecretRefs entry naming the access token at another path": (read, tokens) => ({
+        credentialSecretRefs: [...read.credentialSecretRefs, { secretId: tokens["oauth.access_token"]!, versionSelector: "latest", configPath: "custom.copy", required: false }],
+      }),
+      "both lists, the headers with a second one naming the access token": (read, tokens) => ({
+        credentialRefs: [...read.credentialRefs, secondHeader(tokens["oauth.access_token"]!)],
+        credentialSecretRefs: read.credentialSecretRefs,
+      }),
+    };
+
+    it.each(Object.keys(namingsElsewhere))("(shared, new sign-in) an edit that sends %s is refused and stores nothing; after a reconnect, Remove deletes both tokens", async (form) => {
+      const service = await startSignInService();
+      try {
+        const { connectionId, tokens } = await signIn("shared", "new", service);
+        const before = await storedState(connectionId);
+        const edit = await answer(await patchConnection(connectionId, namingsElsewhere[form]!(await readConnection(connectionId), tokens)), connectionId, before);
+        const written = await reconnectAccessToken(connectionId);
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ edit, rotatedInPlace: written === tokens["oauth.access_token"], after })
+          .toEqual({ edit: REFUSED_ELSEWHERE, rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+
+    it.each(["create", "edit"] as const)("(shared, new sign-in) another connection that names this sign-in's access token, by %s, is refused and stores nothing; a reconnect then rotates the token in place, and Remove deletes both tokens", async (route) => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn("shared", "new", service);
+        const accessToken = tokens["oauth.access_token"]!;
+        const own = await createSecretThroughRoute(companyId, synthetic());
+        const header = (secretId: string) => ({ name: "credentials.authorization", secretId, version: "latest", placement: "header", key: "Authorization", prefix: "Bearer " });
+        const create = (secretId: string) => request(toolAccessApp()).post(`/api/companies/${companyId}/tools/connections`).send({
+          name: `Other connection ${randomUUID()}`, transport: "mcp_remote", authKind: "api_key", status: "active", enabled: true,
+          config: { url: "http://127.0.0.1:9/mcp" }, credentialRefs: [header(secretId)],
+        });
+        const connectionCount = async () => (await db.select({ id: toolConnections.id }).from(toolConnections)
+          .where(eq(toolConnections.companyId, companyId))).length;
+        let named: { status: number; code: string | null; unchanged: boolean };
+        let other: string | null = null;
+        if (route === "create") {
+          const count = await connectionCount();
+          const created = await create(accessToken);
+          if (created.status === 201) other = created.body.id as string;
+          named = { status: created.status, code: created.body?.details?.code ?? null, unchanged: await connectionCount() === count };
+        } else {
+          const created = await create(own.id);
+          expect(created.status, JSON.stringify(created.body?.error ?? null)).toBe(201);
+          other = created.body.id as string;
+          const before = await storedState(other);
+          named = await answer(await patchConnection(other, { credentialRefs: [header(accessToken)] }), other, before);
+        }
+        const written = await reconnectAccessToken(connectionId);
+        // The other connection lets go of the token, where it named it.
+        if (other && (await connectionRow(other)).credentialRefs.some((ref) => ref.secretId === accessToken)) {
+          const letGo = await patchConnection(other, { credentialRefs: [header(own.id)] });
+          expect(letGo.status, JSON.stringify(letGo.body?.error ?? null)).toBe(200);
+        }
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ named, rotatedInPlace: written === accessToken, after })
+          .toEqual({ named: REFUSED_ELSEWHERE, rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+
+    it("(shared, new sign-in) an installation grant that names this sign-in's access token is refused and stores nothing; a reconnect then rotates the token in place, and Remove deletes both tokens", async () => {
+      const service = await startSignInService();
+      try {
+        const { connectionId, tokens } = await signIn("shared", "new", service);
+        const before = await storedState(connectionId);
+        const installation = await answer(await request(toolAccessApp()).post(`/api/tool-connections/${connectionId}/grants/installations`).send({
+          credentialSecretRefs: [{ secretId: tokens["oauth.access_token"]!, versionSelector: "latest", configPath: "credentials.installation", required: true }],
+        }), connectionId, before);
+        const written = await reconnectAccessToken(connectionId);
+        // The installation grant is revoked, where one was added.
+        for (const grant of await db.select().from(connectionGrants).where(and(
+          eq(connectionGrants.connectionId, connectionId), eq(connectionGrants.isDefault, false), eq(connectionGrants.status, "active")))) {
+          const revoked = await request(toolAccessApp()).delete(`/api/tool-connections/${connectionId}/grants/${grant.id}`);
+          expect(revoked.status, JSON.stringify(revoked.body?.error ?? null)).toBe(200);
+        }
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ installation, rotatedInPlace: written === tokens["oauth.access_token"], after })
+          .toEqual({ installation: REFUSED_ELSEWHERE, rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+
+    it("(shared, new sign-in) a Managed Agent profile that names this sign-in's access token as its key is refused; a reconnect then rotates the token in place, and Remove deletes both tokens", async () => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn("shared", "new", service);
+        const own = await createSecretThroughRoute(companyId, synthetic());
+        const profileKey = `synthetic_profile_${randomUUID().slice(0, 8)}`;
+        const saveProfile = (apiKeySecretId: string) => request(boardApp(managedAgentProfileRoutes(db)))
+          .post(`/api/companies/${companyId}/managed-agent-profiles`).send({
+            profileKey, displayName: "Synthetic profile", anthropicAgentId: "agent_synthetic", agentVersion: "1",
+            environmentId: "env_synthetic", apiKeySecretId, enabled: false,
+          });
+        const named = await saveProfile(tokens["oauth.access_token"]!);
+        const written = await reconnectAccessToken(connectionId);
+        // The profile moves to another key, where it named the token.
+        if (named.status === 201) {
+          const moved = await saveProfile(own.id);
+          expect(moved.status, JSON.stringify(moved.body?.error ?? null)).toBe(201);
+        }
+        const after = await removeAndCount(connectionId, [...new Set([...Object.values(tokens), written])]);
+        expect({ named: named.status, rotatedInPlace: written === tokens["oauth.access_token"], after })
+          .toEqual({ named: 422, rotatedInPlace: true, after: NOTHING_LEFT });
+      } finally {
+        await service.close();
+      }
+    });
+
+    // A row written before this rule (by an earlier build of this change) can
+    // already name the access token on a second header. An edit that leaves
+    // that naming as it was is not refused for it: the rule reads what the
+    // edit sends against what the row holds.
+    it("(guard, shared, new sign-in) on a row that already names the access token on a second header, edits that send its lists back, or change only another path, answer 200 and store what they send", async () => {
+      const service = await startSignInService();
+      try {
+        const { companyId, connectionId, tokens } = await signIn("shared", "new", service);
+        const accessToken = tokens["oauth.access_token"]!;
+        const second = { secretId: accessToken, versionSelector: "latest" as const, configPath: "headers.x-extra-key", required: true };
+        const row = await connectionRow(connectionId);
+        await db.update(toolConnections).set({
+          credentialRefs: [...row.credentialRefs, secondHeader(accessToken) as (typeof row.credentialRefs)[number]],
+          credentialSecretRefs: [...row.credentialSecretRefs, second],
+        }).where(eq(toolConnections.id, connectionId));
+        for (const grant of await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId))) {
+          await db.update(connectionGrants).set({ credentialSecretRefs: [...grant.credentialSecretRefs, second] }).where(eq(connectionGrants.id, grant.id));
+        }
+        // The binding that build's edit wrote for the second path.
+        await db.insert(companySecretBindings).values({
+          companyId, secretId: accessToken, targetType: "tool_connection", targetId: connectionId, configPath: second.configPath,
+          versionSelector: "latest", required: true, label: null, projectionClass: "unclassified", projectionAllowlistKey: null,
+        });
+        const read = await readConnection(connectionId);
+        for (const body of [
+          { credentialRefs: read.credentialRefs, credentialSecretRefs: read.credentialSecretRefs },
+          { credentialRefs: read.credentialRefs },
+          { credentialSecretRefs: read.credentialSecretRefs },
+        ]) {
+          const before = await storedState(connectionId);
+          expect(await answer(await patchConnection(connectionId, body), connectionId, before)).toEqual({ status: 200, code: null, unchanged: true });
+        }
+        const other = await createSecretThroughRoute(companyId, synthetic());
+        const added = await patchConnection(connectionId, { credentialRefs: [...read.credentialRefs, secondHeader(other.id, "headers.x-other-key", "X-Other-Key")] });
+        expect(added.status, JSON.stringify(added.body?.error ?? null)).toBe(200);
+        const stored = await connectionRow(connectionId);
+        expect(stored.credentialRefs.map((ref) => `${ref.name}=${ref.secretId}`).sort())
+          .toEqual([`headers.x-extra-key=${accessToken}`, `headers.x-other-key=${other.id}`, `oauth.access_token=${accessToken}`].sort());
+      } finally {
+        await service.close();
+      }
     });
   });
 });
