@@ -20,9 +20,9 @@ import {
 import {
   buildEffectiveRunSessionConfigMetadata, readConfigFingerprintFromSessionParams, readSessionNoticeOwed, type SessionNoticeOwedCategory,
   readConfiguredModelFromAdapterConfig, readConfiguredModelFromSessionParams, resolveTaskSessionConfigFreshness,
-  stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
+  sessionCatalogDigest, SESSION_OMITTED_CATALOG_KEY, stripPaperclipSessionMetadataFromSessionParams, type EffectiveRunSessionConfigMetadata,
 } from "./workspaces.js";
-import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel, sessionStableManagedAiRouting } from "./session-fingerprint-inputs.js";
+import { canSwitchPiSessionModel, ENVIRONMENT_CONFIG_KEYS_HASHED_BEFORE_POOL_EXCLUSION, isQualifiedPiSessionModel, sessionRoutingCatalog } from "./session-fingerprint-inputs.js";
 import type { HeartbeatWorkspacePreparationInput, prepareHeartbeatWorkspace } from "./workspace-preparation.js";
 import type { prepareHeartbeatTaskContext } from "./task-context.js";
 import { runContentDeleted } from "../tool-access/connections/run-session-reset.js";
@@ -233,21 +233,29 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           }
         : null,
     };
-  const currentRouting = (candidate: SessionMetadataInput) => {
-    if (agent.adapterType !== "paperclip_runner") return candidate;
-    const effectiveAdapterConfig = sessionStableManagedAiRouting(candidate.effectiveAdapterConfig, agent.adapterConfig.model);
-    return effectiveAdapterConfig === candidate.effectiveAdapterConfig ? candidate : { ...candidate, effectiveAdapterConfig };
+  const catalog = agent.adapterType === "paperclip_runner" ? sessionRoutingCatalog(runtimeConfig, agent.adapterConfig.model) : null;
+  const digest = catalog && sessionCatalogDigest(catalog.models);
+  const withoutCatalog = (candidate: SessionMetadataInput) => {
+    const config = candidate.effectiveAdapterConfig;
+    if (!catalog || config.managedAiRouting !== runtimeConfig.managedAiRouting) return candidate;
+    return { ...candidate, effectiveAdapterConfig: { ...config, managedAiRouting: catalog.withoutModels } };
   };
-  const primary = currentRouting(sessionConfigMetadataInput);
+  const primary = catalog?.listed ? withoutCatalog(sessionConfigMetadataInput) : sessionConfigMetadataInput;
   const sessionConfigMetadata = await buildEffectiveRunSessionConfigMetadata(primary);
+  if (catalog?.listed && digest) sessionConfigMetadata.omittedCatalogDigest = digest;
   const storedConfig = readConfigFingerprintFromSessionParams(taskSession?.sessionParamsJson);
   const storedModel = readConfiguredModelFromSessionParams(taskSession?.sessionParamsJson);
   const differsFromPrimary = Boolean(taskSession) && storedConfig?.fingerprint !== sessionConfigMetadata.fingerprint;
   // A change of writer alone is not a change of settings. In particular a
   // failed run can republish an older checkpoint with its own skill versions.
   // On an exact match, authorize against the run that owns the checkpoint.
-  const priorRouting = differsFromPrimary && primary !== sessionConfigMetadataInput && storedConfig?.version === sessionConfigMetadata.version
-    ? await buildEffectiveRunSessionConfigMetadata(sessionConfigMetadataInput) : null;
+  // A default selected outside the hints does not mean the catalog changed.
+  // Only replay a list-free writer for that default if its omitted list is
+  // provably unchanged. The next save includes the full list in that case.
+  const alternate = catalog?.listed ? sessionConfigMetadataInput
+    : digest && taskSession?.sessionParamsJson?.[SESSION_OMITTED_CATALOG_KEY] === digest ? withoutCatalog(sessionConfigMetadataInput) : null;
+  const priorRouting = differsFromPrimary && alternate && storedConfig?.version === sessionConfigMetadata.version
+    ? await buildEffectiveRunSessionConfigMetadata(alternate) : null;
   const storedFingerprintDiffers = differsFromPrimary && (!priorRouting || priorRouting.fingerprint !== storedConfig?.fingerprint);
   const compatibleInputs: SessionMetadataInput[] = [];
   const taskSessionId = readNonEmptyString(taskSessionDecodedParams?.sessionId);
@@ -329,15 +337,14 @@ export async function prepareHeartbeatSession(db: Db, input: HeartbeatSessionPre
           configuredModel: piModelSelection ? storedModel : null,
         },
       })) : [];
-  // The previous writer hashed the full catalog but already omitted Pi turn
-  // settings. Keep that exact input and its skill/connection replays above.
-  // Only the current writer and its replays can omit the catalog.
-  if (priorRouting) {
-    compatibleInputs.push(sessionConfigMetadataInput, ...compatibleInputs.map(currentRouting));
+  // Keep the full-catalog candidates above; compare their list-free forms
+  // only when the same catalog rule also allows it for the primary input.
+  if (priorRouting && alternate) {
+    compatibleInputs.push(alternate, ...compatibleInputs.map(withoutCatalog));
   }
   const compatibleCandidateInputs: SessionMetadataInput[] = [...compatibleInputs, ...legacyInputs, ...previousPiInputs];
   const compatibleConfigMetadata: EffectiveRunSessionConfigMetadata[] = await Promise.all(
-    compatibleCandidateInputs.map(candidate => candidate === sessionConfigMetadataInput && priorRouting
+    compatibleCandidateInputs.map(candidate => candidate === alternate && priorRouting
       ? priorRouting : buildEffectiveRunSessionConfigMetadata(candidate)),
   );
   const keptByExactSkillVersionReplay = Boolean(skillVersionChanges && storedConfig && compatibleCandidateInputs.some((candidate, index) =>
