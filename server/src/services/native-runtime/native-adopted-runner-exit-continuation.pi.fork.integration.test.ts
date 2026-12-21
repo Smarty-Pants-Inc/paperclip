@@ -111,7 +111,7 @@ describeEmbeddedPostgres("native Pi run adopted after a server restart then lose
 
   /** A created Pi conversation that survives until its adopted Runner is stopped. */
   const refused = ["absent", "rejected", "missing_identity", "missing_group", "wrong_turn", "unrecoverable", "newer_rejection"] as const;
-  async function runPiAdoption(label: string, restoredTurn: "lost" | typeof refused[number]) {
+  async function runPiAdoption(label: string, restoredTurn: "lost" | "live_provider" | typeof refused[number]) {
     const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
     const fixture = await environment.seedRun(label, undefined);
     const { db, issueId, runId, native } = fixture;
@@ -207,7 +207,7 @@ createInterface({ input: process.stdin }).on('line', line => {
   if (method === 'turn/start') { continuationStarted = true; appendFileSync(${JSON.stringify(turnLog)}, 'turn\\n'); }
   child.stdin.write(line+'\\n');
 });
-process.stdin.on('end', () => child.stdin.end());
+if (${JSON.stringify(restoredTurn)} !== 'live_provider') process.stdin.on('end', () => child.stdin.end());
 child.on('exit', code => process.exit(code ?? 0));
 `, { mode: 0o700 });
     const firstOptions = {
@@ -319,7 +319,14 @@ child.on('exit', code => process.exit(code ?? 0));
         await db.update(heartbeatRuns).set({ processPid: null, processGroupId: null, processStartedAt: null })
           .where(eq(heartbeatRuns.id, runId));
       }
-      await stopOwnedProcessGroup(runnerPid, stateDirectory);
+      if (restoredTurn === "live_provider") {
+        expect(providerPid).toBeGreaterThan(1);
+        process.kill(runnerPid, "SIGKILL");
+        await waitForCondition("Runner alone exits", () => !processAlive(runnerPid));
+        expect(processAlive(providerPid)).toBe(true);
+      } else {
+        await stopOwnedProcessGroup(runnerPid, stateDirectory);
+      }
       await heartbeat.drainActiveRunExecutions();
 
       const [failedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
@@ -361,6 +368,17 @@ child.on('exit', code => process.exit(code ?? 0));
       const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
       const calls = (await readFile(callsLog, "utf8")).split("\n");
       const [decision] = await db.select().from(issues).where(eq(issues.id, issueId));
+      if (restoredTurn === "live_provider") {
+        expect(processAlive(providerPid)).toBe(true);
+        expect.soft(failedRun?.runnerProfileJson?.sessionCheckpoint).toMatchObject({ process: { providerPid } });
+        expect.soft(next?.errorCode).toBe("native_restart_recovery_blocked");
+        expect.soft(settled).toMatchObject({ phase: "terminal_failure", recoveryState: "blocked",
+          failureDetail: { reason: "live_provider_process_without_runner_authority" } });
+        expect(continuationTransports).toEqual([]);
+        expect(await readFile(turnLog, "utf8")).toBe("turn\n");
+        expect(decision?.status).not.toBe("done");
+        return;
+      }
       const expectedCalls = restoredTurn === "lost"
         ? ["thread/start", "turn/start", "thread/resume", "turn/start", "terminal-result:accepted"]
         : ["thread/start", "turn/start", "thread/resume"];
@@ -392,10 +410,17 @@ child.on('exit', code => process.exit(code ?? 0));
       return { fixture, callsLog, turnLog, continuationTransports };
     } finally {
       await stopOwnedProcessGroup(runnerPid, stateDirectory).catch(() => undefined);
+      if (restoredTurn === "live_provider" && providerPid && processAlive(providerPid)) {
+        await stopOwnedProcessGroup(providerPid, proxy);
+      }
       for (const bundle of launched) await bundle.transport.close().catch(() => undefined);
       await first.transport.close().catch(() => undefined);
     }
   }
+
+  realProcessIt("adoption: verified Pi runner exit with the provider process left running", async () => {
+    await runPiAdoption(`ADOPTED-PI-LIVE-${randomUUID()}`, "live_provider");
+  }, 120_000);
 
   realProcessIt("adoption: verified Pi runner exit resumes once", async () => {
     await runPiAdoption(`ADOPTED-PI-EXIT-${randomUUID()}`, "lost");

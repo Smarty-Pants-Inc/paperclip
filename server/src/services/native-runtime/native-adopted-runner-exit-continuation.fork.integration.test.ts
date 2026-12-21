@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { expect, it } from "vitest";
 import { codexSemanticToolSpecs, type NativeExecutionInputV1 } from "@paperclipai/paperclip-runner";
 import {
@@ -40,6 +40,7 @@ import { deliverReconciledExecutions } from "../execution-recovery-resolution.js
 import { ensureFreshContinuation } from "../fresh-continuation-fallback.js";
 import { buildNativeCompletionContract } from "./completion-contracts.js";
 import { buildNativeExecutionInput } from "./native-execution-input.js";
+import { nativeProviderProcessIdentities, NATIVE_PROVIDER_PROCESS_EVENT_TYPES } from "./native-restart-recovery.js";
 import { nativeToolContractFingerprintForTarget } from "./native-session-resume.js";
 import { materializeAsset } from "./runtime-context.js";
 import { nativeRuntimeContextFixture } from "./runtime-context.test-fixture.js";
@@ -368,6 +369,220 @@ exec '${fakeCodexAppServer}' "$@" ${failure === "provider failure" ? "--fail-tur
     expect(run.errorCode).toBe("native_provider_terminal_failed");
     expect(coordinator).toMatchObject({ phase: "terminal_failure", failureCode: "native_provider_terminal_failed", nextAttemptAt: null });
   }, 120_000);
+
+  realProcessIt("adoption: verified runner exit with the provider process left running", async () => {
+    const { companyId, agentId: runAgentId, runtimeRoot } = environment.current;
+    const fixture = await environment.seedRun(`ADOPTED-EXIT-LIVE-PROVIDER-${randomUUID()}`, undefined);
+    const { db, issueId, runId, native } = fixture;
+    await seedOwner(db, companyId, issueId);
+    const root = join(runtimeRoot, `session-${native.normalizedSessionId}`),
+      home = join(runtimeRoot, `home-${native.normalizedSessionId}`);
+    await mkdir(home, { recursive: true });
+    await mkdir(root, { recursive: true });
+    await db.insert(agentTaskSessions).values({ companyId, agentId: runAgentId, adapterType: "paperclip_runner",
+      taskKey: issueId, sessionParamsJson: { sessionId: native.normalizedSessionId },
+      sessionDisplayId: native.normalizedSessionId, lastRunId: runId });
+    const runtimeContext = nativeRuntimeContextFixture();
+    runtimeContext.instructions.bundle = await materializeAsset([{ path: "AGENTS.md", mode: 0o444,
+      content: Buffer.from("Complete only the controlled fixture task.\n") }]);
+    runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+    const [issue] = await db.select().from(issues).where(eq(issues.id, issueId));
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.issueId, issueId));
+    const execution = buildNativeExecutionInput({ companyId, agentId: runAgentId, runId, provider: "codex",
+      issue: { id: issueId, identifier: issue!.identifier!, title: issue!.title, description: null, workMode: "standard" },
+      taskPrompt: "Complete the saved task.",
+      workspace: { id: runId, cwd: root, repoUrl: null, repoRef: null, branchName: null },
+      normalizedSessionId: native.normalizedSessionId, runtimeContext,
+      lifecyclePolicy: { mode: "warm", idleTimeoutMs: 60_000 },
+      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256, schemaVersion: "paperclip.completion-contract.v1",
+        contract: buildNativeCompletionContract(issue!, { revision: contract!.revision }) } });
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { ...fixture.preparedProfile,
+      nativeExecutionInput: execution,
+      nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", execution.provider.kind) } })
+      .where(eq(heartbeatRuns.id, runId));
+    const result = { schema: "paperclip.run_result.v1", reportedWorkDisposition: "done", summary: "Completed.",
+      completionClaim: { contractRevision: execution.completionContract.contract.revision, objectiveSatisfied: true,
+        criteria: execution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "satisfied", evidenceRefs: [] })),
+        remainingWork: [] }, evidence: [], verification: [], artifacts: [], attentionRequests: [] };
+    const environmentVars = { CODEX_HOME: home, PATH: process.env.PATH };
+    const stateDirectory = scopedRunnerdStateRoot(execution);
+    const base = environment.transportOptions(fixture, stateDirectory);
+    const firstIdentity = { ...base.prpIdentity, turnId: `turn-${runId}`, itemId: `item-${runId}` };
+    const report = join(root, "result.json");
+    await writeFile(report, JSON.stringify(result));
+    // The first provider holds a FIFO open for stdin so it survives the Runner's
+    // death instead of exiting on pipe EOF. A resumed provider uses the restored-turn path.
+    const command = join(root, "fixture-codex");
+    await writeFile(command, `#!/bin/sh
+if test -f '${stateDirectory}/fake-codex-state.json'; then
+  exec '${fakeCodexAppServer}' "$@" --interrupt-restored-turn-after-history --terminal-result-file '${report}'
+fi
+fifo='${stateDirectory}/provider-stdin-fifo'
+rm -f "$fifo"
+mkfifo "$fifo"
+exec 3<>"$fifo"
+exec 4<&0
+cat <&4 > "$fifo" &
+exec 4<&-
+exec '${fakeCodexAppServer}' "$@" --linger-after-turn-start <&3
+`, { mode: 0o700 });
+    const firstOptions = {
+      ...base,
+      prpIdentity: firstIdentity,
+      codexCommand: command,
+      codexArgs: [...base.codexArgs, "--durable-turn-ids"],
+      environment: environmentVars, sourceCodexHome: home, runtimeContext, runnerRuntimeContext: runtimeContext,
+    };
+    const first = createRunnerdCodexTransport(firstOptions);
+    let runnerPid: number | null = null;
+    let providerPid: number | null = null;
+    const launched: ReturnType<typeof createRunnerdCodexTransport>[] = [];
+    const continuationTransports: Array<{ runId: string; normalizedSessionId: string | null; resumed: boolean;
+      driverSessionId: string | null; providerSessionId: string | null }> = [];
+    try {
+      const started = await first.transport.request("thread/start", { cwd: root, dynamicTools: codexSemanticToolSpecs(),
+        baseInstructions: runtimeContext.prompt.text });
+      const thread = started.thread as { id: string; sessionId?: string; providerIdentity?: Record<string, unknown> };
+      const driverSessionId = String(thread.id);
+      const providerSessionId = String(thread.sessionId ?? thread.id);
+      runnerPid = first.evidence().runnerPid;
+      providerPid = first.evidence().providerPid;
+      if (!runnerPid) throw new Error("Real runner PID was not observed");
+      if (!providerPid) throw new Error("Real provider PID was not observed");
+      const startedAt = await readProcessStartedAt(runnerPid);
+      if (!startedAt) throw new Error("Runner start fingerprint unavailable");
+      await persistHeartbeatRunProcessMetadata(db, runId, { pid: runnerPid, processGroupId: first.evidence().runnerProcessGroupId,
+        startedAt, targetKind: "local" });
+      await db.update(heartbeatRuns).set({
+        runnerProfileJson: { ...fixture.preparedProfile,
+          nativeExecutionInput: execution,
+          nativeToolContractFingerprint: nativeToolContractFingerprintForTarget("local", execution.provider.kind),
+          sessionCheckpoint: { sessionId: driverSessionId,
+            identity: { companyId, issueId, runId, agentId: runAgentId, sessionId: native.normalizedSessionId },
+            providerSessionId, ...(thread.providerIdentity === undefined ? {} : { providerIdentity: thread.providerIdentity }),
+            process: { runnerPid, runnerProcessGroupId: first.evidence().runnerProcessGroupId,
+              providerPid, providerProcessStartedAt: null, codexPid: providerPid, codexProcessStartedAt: null } } },
+      }).where(eq(heartbeatRuns.id, runId));
+      await first.detachControllerForRestart();
+
+      let adopted = false;
+      const heartbeat = heartbeatService(db, {
+        nativeSessionBackendFactory: next => {
+          if (!("runtimeContext" in next)) throw new Error("Expected the admitted runtime context");
+          const adoptedRun = next.binding.runId === runId && !adopted;
+          const ready = (async () => {
+            const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, next.binding.runId));
+            const session = next.session.normalizedSessionId!;
+            const directory = scopedRunnerdStateRoot(next);
+            expect(next.binding.runId).toBe(runId);
+            expect(session).toBe(native.normalizedSessionId);
+            const recover = adoptedRun && run?.processPid === runnerPid && runnerPid !== null;
+            if (recover) adopted = true;
+            return createNativeSessionBackend(next, { runnerInstanceId: run!.runnerInstanceId!, environment: environmentVars,
+              codexTransportFactory: recovery => {
+                if (!adoptedRun) continuationTransports.push({ runId: next.binding.runId,
+                  normalizedSessionId: next.session.normalizedSessionId, resumed: Boolean(recovery?.persistedSession),
+                  driverSessionId: recovery?.persistedSession?.driverSessionId ?? null,
+                  providerSessionId: recovery?.persistedSession?.providerSessionId ?? null });
+                const bundle = createRunnerdCodexTransport({
+                  runnerBinary: defaultCapabilityRunnerdBinary(), codexCommand: command,
+                  codexArgs: firstOptions.codexArgs, resumeActiveTurnId: recovery?.persistedSession?.activeTurnId ?? null,
+                  resumeDynamicTools: [],
+                  stateDirectory: directory, environment: environmentVars, sourceCodexHome: home,
+                  runtimeContext: next.runtimeContext, runnerRuntimeContext: next.runtimeContext,
+                  lifecyclePolicy: next.session.lifecyclePolicy,
+                  resumeProviderSession: recovery?.persistedSession,
+                  providerRecoveryPolicy: recovery?.providerRecoveryPolicy,
+                  ...(recover ? {
+                    runnerProcessLauncher: () => { throw new Error("adopted runner must not spawn"); },
+                    adoptExistingRunner: { pid: runnerPid!, processGroupId: first.evidence().runnerProcessGroupId,
+                      startedAt, isAlive: () => processAlive(runnerPid) },
+                  } : {}),
+                  prpIdentity: recover ? firstIdentity : {
+                    runnerInstanceId: run!.runnerInstanceId!, environmentLeaseId: run!.runnerProfileJson?.environmentLeaseId
+                      ? String(run!.runnerProfileJson.environmentLeaseId) : `lease-${next.binding.runId}`,
+                    normalizedSessionId: session, runId: next.binding.runId,
+                    turnId: `turn-${next.binding.runId}`, itemId: `item-${next.binding.runId}` },
+                  controlPlaneRegistration: authority => registerRunnerPrpAuthority({ companyId, runId: next.binding.runId, authority }),
+                });
+                launched.push(bundle);
+                return bundle.transport;
+              } });
+          })();
+          return { descriptor: async () => (await ready).descriptor(), openSession: async input => (await ready).openSession(input),
+            recoverSession: async (snapshot, options) => (await ready).recoverSession!(snapshot, options) };
+        },
+      });
+      await heartbeat.recoverNativeRunsAfterRestart(new Date(), [runId]);
+      await waitForCondition("adopted provider turn starts", async () => {
+        if (!adopted) return false;
+        const started = await db.select({ seq: heartbeatRunEvents.seq }).from(heartbeatRunEvents)
+          .where(and(eq(heartbeatRunEvents.runId, runId), eq(heartbeatRunEvents.eventType, "turn.started"))).limit(1);
+        return started.length > 0;
+      }, 20_000);
+      const callsBeforeRunnerExit = (await readFile(join(stateDirectory, "fake-codex-calls.log"), "utf8")).split("\n").filter(Boolean);
+      // Kill ONLY the Runner PID. Its provider runs in its own process group and keeps its stdin
+      // open through the FIFO, so it must still be alive after the Runner exits.
+      process.kill(runnerPid, "SIGKILL");
+      await waitForCondition("runner process exits", () => !processAlive(runnerPid), 10_000);
+      const providerAliveAfterRunnerExit = processAlive(providerPid);
+      expect(providerAliveAfterRunnerExit).toBe(true);
+      expect(callsBeforeRunnerExit).toEqual(expect.arrayContaining(["thread/start", "turn/start"]));
+      await heartbeat.drainActiveRunExecutions();
+
+      const [failedRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [failedCoordinator] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      expect.soft(failedRun?.error).toContain("native_adopted_runner_exited: the verified runner exited while its durable authority was active");
+      expect.soft(failedCoordinator?.phase).toBe("retryable_failure");
+      expect.soft(failedRun?.errorCode).toBe("native_runner_process_exited");
+      const failedCheckpoint = (failedRun?.runnerProfileJson as { sessionCheckpoint?: Record<string, unknown> } | null)
+        ?.sessionCheckpoint ?? {};
+      const providerEvents = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+        .where(and(eq(heartbeatRunEvents.runId, runId),
+          inArray(heartbeatRunEvents.eventType, [...NATIVE_PROVIDER_PROCESS_EVENT_TYPES])));
+      const providerIdentities = nativeProviderProcessIdentities(failedCheckpoint, providerEvents);
+      expect.soft(providerIdentities.map(identity => identity.pid)).toContain(providerPid!);
+      const continuation = await ensureFreshContinuation(db, { companyId, runId, trigger: "held_recovery" });
+      expect.soft(continuation).toMatchObject({ kind: "exact_recovery_pending" });
+      expect.soft(continuationTransports).toEqual([]);
+      // Advance the durable deadline only; the reaper must verify the old writer before resuming.
+      await db.update(nativeRunFinalizations).set({ nextAttemptAt: new Date(0) }).where(eq(nativeRunFinalizations.runId, runId));
+      await heartbeat.reapOrphanedRuns();
+      await heartbeat.drainActiveRunExecutions();
+      const [next] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
+      const [settled] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, runId));
+      const calls = (await readFile(join(stateDirectory, "fake-codex-calls.log"), "utf8")).split("\n")
+        .filter(call => ["thread/start", "thread/resume", "turn/start", "terminal-result:accepted"].includes(call));
+      const [decision] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const recoveryHistory = (settled?.recoveryHistory ?? []) as Array<Record<string, unknown>>;
+      expect(processAlive(providerPid)).toBe(true);
+      expect(continuationTransports).toEqual([]);
+      expect(calls).toEqual(["thread/start", "turn/start"]);
+      expect(next?.status).toBe("failed");
+      expect(next?.errorCode).toBe("native_restart_recovery_blocked");
+      expect(settled).toMatchObject({ phase: "terminal_failure",
+        failureCode: "native_restart_recovery_blocked", recoveryState: "blocked",
+        failureDetail: { reason: "live_provider_process_without_runner_authority" } });
+      expect(recoveryHistory.at(-1)).toMatchObject({ disposition: "blocked",
+        reason: "live_provider_process_without_runner_authority",
+        liveProviderPids: expect.arrayContaining([providerPid]) });
+      expect(`${next?.errorCode}:${next?.error}`).not.toContain("native_session_cleanup_quarantined");
+      expect(decision?.status).not.toBe("done");
+    } finally {
+      await stopOwnedProcessGroup(runnerPid, stateDirectory).catch(() => undefined);
+      for (const bundle of launched) {
+        const launchedProviderPid = bundle.evidence().providerPid;
+        if (launchedProviderPid && processAlive(launchedProviderPid)) {
+          try { process.kill(-launchedProviderPid, "SIGKILL"); } catch { try { process.kill(launchedProviderPid, "SIGKILL"); } catch {} }
+        }
+        await bundle.transport.close().catch(() => undefined);
+      }
+      if (providerPid && processAlive(providerPid)) {
+        try { process.kill(-providerPid, "SIGKILL"); } catch { try { process.kill(providerPid, "SIGKILL"); } catch {} }
+      }
+      await first.transport.close().catch(() => undefined);
+    }
+  }, 180_000);
 
   it("keeps the existing native_runner_process_exited runner-loss classification", async () => {
     const failure = new NativeProviderTerminalFailure("notification_transport_failed", false,
