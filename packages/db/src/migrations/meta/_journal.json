@@ -4131,6 +4131,13 @@
       "when": 1797876182514,
       "tag": "0598_company_service_accounts",
       "breakpoints": true
+    },
+    {
+      "idx": 599,
+      "version": "7",
+      "when": 1797882606058,
+      "tag": "0599_invite_primary_agent",
+      "breakpoints": true
     }
   ]
 }
