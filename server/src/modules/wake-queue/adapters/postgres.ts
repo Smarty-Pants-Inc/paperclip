@@ -815,11 +815,20 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
     },
 
     async claimDeferredWakeForPromotion({ companyId, wakeId, now }) {
+      // A comment still waiting at Stop has no provider handback receipt. Bind this promotion
+      // to the releasing run, not a guessed predecessor or a caller-supplied context field.
+      const stop = parseObject(run.resultJson?.personStop);
+      const afterStop = run.runtimeMode === "native" && typeof stop.requestedAt === "string" && typeof stop.userId === "string";
       const claimed = await tx
         .update(agentWakeupRequests)
         .set({
           status: "queued",
           reason: "issue_execution_promoted",
+          payload: sql`case when ${afterStop} and ${agentWakeupRequests.requestedByActorType} = 'user'
+            and ${agentWakeupRequests.requestedByActorId} <> ${afterStop ? stop.userId : null}::text
+            then ${agentWakeupRequests.payload} || jsonb_build_object('promotedAfterPersonStopRunId', ${run.id}::text)
+            when ${agentWakeupRequests.payload} ? 'promotedAfterPersonStopRunId'
+            then ${agentWakeupRequests.payload} - 'promotedAfterPersonStopRunId' else ${agentWakeupRequests.payload} end`,
           claimedAt: null,
           finishedAt: null,
           error: null,

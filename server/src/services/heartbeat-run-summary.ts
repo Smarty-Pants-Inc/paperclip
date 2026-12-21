@@ -818,8 +818,13 @@ function chooseHeartbeatRunResponse(input: {
   // only when that comment already holds the final text; otherwise the final answer is saved as its own reply.
   // (Upstream lets any earlier explicit comment win, which drops a later, different final answer.)
   const savedFinalText = finalAgentText ? savedCommentText(finalAgentText, input) : null;
-  const finalOutsideExisting = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!savedFinalText &&
-    !isStructuredSemanticResultText(finalAgentText!) && !holdsWholeLines(existingText, savedFinalText) &&
+  const comparableFinal = input.nativeFinalAnswer === true && !!existingText && explicitProviderFinal && !!savedFinalText &&
+    !isStructuredSemanticResultText(finalAgentText!);
+  // Only this resolver proves that a saved comment holds the final. Keep the exact event
+  // on reuse so a later input handback need not repeat that comparison on stored text.
+  // The comparison uses the saved form of the final (links rewritten as storage rewrites them).
+  const existingHoldsFinal = comparableFinal && holdsWholeLines(existingText, savedFinalText!);
+  const finalOutsideExisting = comparableFinal && !existingHoldsFinal &&
     !(hasYieldedSemanticResult(resultJson) && !input.conversationTurnFinished);
   // An earlier comment of the same run may already hold the final answer, with a later note after it.
   const answerComment = finalOutsideExisting ? findHeartbeatRunCompletionComment((input.runComments ?? [])
@@ -850,6 +855,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: answerComment.id,
+        sourceEventId: input.finalAgentMessage?.sourceEventId,
         reasonCodes: ["explicit_non_progress_comment_precedence", "run_comment_holds_final_answer"],
       }),
       ...heldFinal(answerComment.id, answerText),
@@ -861,6 +867,7 @@ function chooseHeartbeatRunResponse(input: {
       decision: decision("existing_issue_comment", {
         commentAction: "reuse",
         commentId: input.existingComment.id,
+        sourceEventId: existingHoldsFinal ? input.finalAgentMessage?.sourceEventId : null,
         reasonCodes: ["explicit_non_progress_comment_precedence"],
       }),
       ...heldFinal(input.existingComment.id, existingText),

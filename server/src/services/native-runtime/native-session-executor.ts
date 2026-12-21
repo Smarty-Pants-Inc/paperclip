@@ -75,6 +75,7 @@ import { notifyNativeFinalizationWork } from "../native-finalization-notificatio
 import { notifyUnsafeWorkspaceExportRecovery } from "../unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../instruction-collection-notifications.js";
+import { readColdPiLaunch } from "./pi-pack-successor.fork.js";
 import { providerPackWorkspaceId, recordAdmittedRemoteProviderPack, resolveRemoteProviderPackAuthority } from "./remote-provider-pack-authority.js";
 import { nativeProviderPackAdmissionFailureCode, prepareNativeProviderPackAdmission, rememberAdmittedNativeProviderPack, rememberRecoveredNativeProviderPack, recordNativeProviderPackAdmission, type NativeProviderPackAdmissionSource } from "./native-provider-pack-admission.js";
 import { type AdmittedProviderPackReceipt, type PackProvider, type ProviderPackIdentity, type ProviderPackInstallation, providerPackIncompatible, verifyRemoteProviderPack as verifyRemoteProviderPackIdentity } from "./remote-provider-pack-verification.js";
@@ -149,6 +150,7 @@ import {
   describePriorSandboxLeaseStatuses, describeUnansweredToolInputs, isToolInputEvent, toolInputCallId,
 } from "./native-unanswered-tool-inputs.js";
 import { createRunPreparationTiming, drainRunControllerPhases, measureRunPhase } from "../execution-preparation-timing.js";
+import { measureNativeCloseWait } from "./native-close-timing.js";
 import { recordUnscopedControllerTimings } from "./native-controller-unscoped-timings.js";
 import { endRunStartup, noteRunStartupSessionResumed } from "../run-startup-stage.js";
 import { CONFIGURED_ENVIRONMENT_KEYS, configuredEnvironment, PROVIDER_CREDENTIAL_ENVIRONMENT_KEYS } from "../../vendor/paperclip-runner/index.js";
@@ -181,7 +183,7 @@ import { attachRunOutputRedactor } from "../run-protected-text.js";
 import { redactNativeFailureError } from "./native-failure-redaction.js";
 import { parseCodexCliVersion } from "./codex-runtime-compatibility.js";
 import { createNativeToolTrace, type NativeToolTrace } from "./native-tool-trace.js";
-import { createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
+import { antigravityAccountRefusalCode, createNativeProviderFailureObservation, nativeAttemptProviderFailure, nativeProviderUsageLimitFromEvent, withAntigravityAccountRefusal, type NativeTurnFailureDiagnostic } from "./native-provider-failure.js";
 import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { nativeToolCatalogFallbackMode, openWithNativeToolCatalog, type NativeToolCatalogStartup } from "./native-tool-catalog-fallback.js";
@@ -425,7 +427,7 @@ import {
   resolveValidLockedToolContractFingerprint,
   type NativeToolExecutionTargetKind,
 } from "./native-session-resume.js";
-import type { ConnectionInstructionOmission } from "../connection-instructions.js";
+import type { ConnectionReplay } from "../connection-instructions.js";
 import { deterministicRunAttachFailure, runAttachRefusedSavedSession } from "./native-run-attach-failure.js";
 import { clearRunProviderStateUnsaved, markAcceptedRunProviderStateUnsaved } from "./native-provider-state-unsaved.js";
 import { verifyRetainedMaintenanceNoLaunch } from "./native-maintenance-no-launch.js";
@@ -10104,8 +10106,8 @@ type NativeSessionContinuationMatchOptions = {
   codeModeEnabled: boolean;
   recordedPreviousToolContractFingerprint?: string;
   recordedCurrentToolContractFingerprint?: string;
-  /** The checkpoint selection's own authorization (runtime-selection allowPiConnectionNotice): this run's verified omissions. */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  /** The checkpoint selection's verified notice or change in available connections. */
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   /** The checkpoint selection's own authorizations for replay at the next launch. */
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
@@ -10162,9 +10164,7 @@ function matchesNativeSessionContinuation(
   if (previous.binding.runId !== current.binding.runId && previous.binding.issueId === current.binding.issueId &&
     piRuntimePromptRefreshMatches(previous, current, originalContext ? options : undefined) && "runtimeContext" in current &&
     nativeSessionConfigDigest({ ...previous, runtimeContext: current.runtimeContext } as NativeExecutionInput, previousOptions) === currentDigest) return true;
-  // Fork (pi_rpc): the checkpoint selection's connection-notice rule, under the selection's own authorization only (this run's
-  // verified omissions, carried here): the saved block is exactly this run's standing block plus this run's notice. Every other
-  // rule above then applies to the rest. Without the authorization nothing is accepted. The process is still not reused.
+  // Use the same verified connection change as the checkpoint selector. Recheck everything else; this does not allow process reuse.
   if (allowPiConnectionNotice?.length && "runtimeContext" in saved && "runtimeContext" in current && saved.provider.kind === "pi_rpc" &&
     current.provider.kind === "pi_rpc" && previous.binding.runId !== current.binding.runId &&
     previous.binding.issueId === current.binding.issueId) {
@@ -10189,13 +10189,13 @@ export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   toolRefreshOnResume?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
 ): boolean;
 export function matchesRemoteWarmExecution(
   previous: NativeExecutionInput,
   current: NativeExecutionInput,
   optionsOrToolRefresh?: RemoteWarmExecutionMatchOptions | boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
 ): boolean {
   const options: NativeSessionContinuationMatchOptions = typeof optionsOrToolRefresh === "object"
     ? { ...optionsOrToolRefresh, executionTargetKind: "remote" }
@@ -10220,7 +10220,7 @@ export function piPackPredecessorMatches(
   execution: NativeExecutionInput,
   predecessorRunId: string,
   toolRefreshOnResume?: boolean,
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>,
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>,
   codeModeEnabled = false,
   allowPiInstructionChange?: boolean,
 ): boolean {
@@ -10238,8 +10238,7 @@ async function recordedPiPredecessorProviderDigest(input: {
   /** Already authenticated by inspectRemoteWarmSessionRecovery, for this identity only. */
   warmPreviousExecution?: NativeExecutionInput;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   /** Upstream's Code Mode for this run (instance enableCodeMode under the fork's switch). */
   codeModeEnabled?: boolean;
@@ -12149,9 +12148,12 @@ export { nativeProviderUsageLimitFromEvent };
 export function nativeStartupFailureMessage(
   sourceFailureCode: string,
   originalMessage: string,
-  providerFailure: { message: string } | null,
+  providerFailure: { message: string; providerCode?: string } | null,
 ): string {
-  if (sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE && providerFailure?.message.trim()) return providerFailure.message.trim();
+  const accountRefusal = sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED
+    && (providerFailure?.providerCode === "AGY_CREDITS_NOT_OFF" || providerFailure?.providerCode === "AGY_SIGN_IN_REQUIRED");
+  if ((sourceFailureCode === ANTIGRAVITY_SWARM_UNAVAILABLE || accountRefusal) && providerFailure?.message.trim())
+    return providerFailure.message.trim();
   return runFailureMessage({ errorCode: sourceFailureCode, error: originalMessage })!;
 }
 
@@ -12739,6 +12741,10 @@ function classifyNativeSessionFailure(
   // before any prompt, so provider work cannot have started. An indeterminate
   // outcome stays generic.
   if (/\bPRP command session\.open (?:failed|rejected): /.test(message)) {
+    // A deterministic account refusal (Antigravity's credits-off or sign-in
+    // checks) names its closed code in the Runner's structured result; the
+    // same run cannot open a provider session until the person repairs it.
+    if (antigravityAccountRefusalCode(error)) return NATIVE_PROVIDER_STARTUP_REJECTED;
     // The sidecar's closed classification says the provider cannot run the
     // selected model. A same-run bootstrap retry would open the same session
     // and fail the same way, so this needs a model choice, not a retry.
@@ -14145,8 +14151,7 @@ export async function executePaperclipNativeSession({ clippedChatWakeComment, ..
   /** Retire a retained transport so recovery can replace provider tool declarations. */
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   db: Db;
@@ -18800,9 +18805,18 @@ async function executePaperclipNativeSessionAttempt(
       // A later error (a busy agent-directory checkpoint, say) can end an
       // attempt whose turn already failed with a typed usage limit. Keep that
       // limit as the run's failure so its hold, report filter and message hold.
+      // The failure the Runner sent is kept as received. When the server types an
+      // Antigravity account refusal from its closed code, the typed failure is the
+      // run's providerFailure and the received one is stored beside it, never lost.
+      const receivedFailure = providerFailureFromError(error);
+      const typedErrorFailure = withAntigravityAccountRefusal(error, receivedFailure);
+      // Kept for operators as the Runner sent it, with any credential-shaped text in it masked, as the run's other
+      // provider text is; both records then also mask the run's registered secrets.
+      const receivedProviderFailure = receivedFailure && typedErrorFailure !== receivedFailure
+        ? redactNativeResultText(receivedFailure) : null;
       const attemptFailure = nativeAttemptProviderFailure({
         sourceFailureCode,
-        errorFailure: providerFailureFromError(error),
+        errorFailure: typedErrorFailure,
         observedUsageLimit: providerFailureObservation.usageLimitFailure(),
         errorMessage: error instanceof Error ? error.message : String(error),
       });
@@ -18817,8 +18831,12 @@ async function executePaperclipNativeSessionAttempt(
       const providerRefusal = nativeProviderRefusalEvidence({ providerFailure: providerFailure ?? recoveryProviderFailure, providerFailedStage });
       const startupFailureSignature = recoveryEvidence.recoveryMode === "bootstrap_retry" || remoteStartupRejection
         ? nativeStartupFailureSignature(providerFailure) : null;
+      const accountRefusalCode = antigravityAccountRefusalCode(error);
       const startupRejectedAction = repeatedRemoteStartupFailure && providerFailure
-        ? nativeRepeatedStartupFailureAction(providerFailure.message) : NATIVE_PROVIDER_STARTUP_REJECTED_ACTION;
+        ? nativeRepeatedStartupFailureAction(providerFailure.message)
+        : accountRefusalCode && providerFailure
+          ? `${providerFailure.message.trim()} Automatic retries are stopped; Retry after fixing the account setting.`
+          : NATIVE_PROVIDER_STARTUP_REJECTED_ACTION;
       // Pre-provider startup retries back off and wait out a known provider
       // limit; their exhaustion explains the startup failure.
       const startupRetryExhausted =
@@ -19009,6 +19027,7 @@ async function executePaperclipNativeSessionAttempt(
               })}::jsonb
               || ${JSON.stringify(providerCrash ? { providerCrash } : {})}::jsonb
               || ${providerFailure ? sql`jsonb_build_object('providerFailure', coalesce(${heartbeatRuns.resultJson}->'providerFailure', ${JSON.stringify(providerFailure)}::jsonb))` : sql`'{}'::jsonb`}
+              || ${receivedProviderFailure ? sql`jsonb_build_object('receivedProviderFailure', coalesce(${heartbeatRuns.resultJson}->'receivedProviderFailure', ${JSON.stringify(outputRedactor.redact(receivedProviderFailure))}::jsonb))` : sql`'{}'::jsonb`}
               || ${startupProviderLimit && phase === "terminal_failure"
                 // providerFailure keeps an earlier attempt's failure; this names the limit that ended the run.
                 ? sql`jsonb_build_object('providerLimitStartup', ${JSON.stringify({
@@ -19076,6 +19095,7 @@ async function executePaperclipNativeSessionAttempt(
             failureDetail: outputRedactor.redact({
               message,
               ...(providerFailure ? { providerFailure } : {}),
+              ...(receivedProviderFailure ? { receivedProviderFailure } : {}),
               ...(recoveryProviderFailure ? { recoveryProviderFailure } : {}),
               ...(providerFailedStage ? { providerFailedStage } : {}),
               ...(providerCrash ? { providerCrash } : {}),
@@ -21182,13 +21202,13 @@ export function remoteProviderStateUnreadable(readFailure: unknown): Error {
  * Any other failure, and the last transient one, is thrown unchanged.
  */
 export async function retryTransientRemoteCheckpointRead<T>(
-  read: () => Promise<T>,
+  read: (attempt: number) => Promise<T>,
   onRetry: (attempt: number, attempts: number) => Promise<void> | void,
   retryDelayMs = REMOTE_CHECKPOINT_CAPTURE_RETRY_MS,
 ): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await read();
+      return await read(attempt);
     } catch (error) {
       if (attempt >= REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS || !isTransientRemoteCheckpointReadFailure(error)) throw error;
       await onRetry(attempt, REMOTE_CHECKPOINT_CAPTURE_ATTEMPTS);
@@ -21471,6 +21491,19 @@ const REMOTE_RUNNER_PROVIDER_STATE_MAX_BYTES = 16 * 1024 * 1024;
 const REMOTE_RUNNER_PROVIDER_STATE_SYNC_MINIMUM_TIMEOUT_MS = 300_000;
 const REMOTE_RUNNER_PROVIDER_STATE_READ_TIMEOUT_MS = 60_000;
 
+/** Parses the text of a provider-state file read out of a runner, by either read. */
+function parseRemoteRunnerProviderState(text: string): Record<string, unknown> {
+  let state: unknown;
+  try {
+    state = JSON.parse(text);
+  } catch {
+    // V8's parse error quotes a fragment of the bytes, and this file can hold a provider's
+    // credentials. Refuse with one fixed reason, as the same class, and keep no cause.
+    throw new SyntaxError("runner_remote_provider_state_unavailable: invalid_json");
+  }
+  return record(state);
+}
+
 export async function readRemoteRunnerProviderState(input: {
   runner: CommandManagedRuntimeRunner;
   stateDirectory: string;
@@ -21516,7 +21549,7 @@ export async function readRemoteRunnerProviderState(input: {
         ? error.message : "bounded_read_failed";
       throw new Error(`runner_remote_provider_state_unavailable: ${reason}`, { cause: error });
     }
-    return record(JSON.parse(bytes.toString("utf8")));
+    return parseRemoteRunnerProviderState(bytes.toString("utf8"));
   } finally {
     clearTimeout(readTimeout);
     if (timedOut && syncOut) {
@@ -21552,6 +21585,7 @@ export async function readRemoteRunnerProviderState(input: {
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
 const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS = 60_000;
 const REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS = 2_000;
+const DISCONNECTED_MONITOR_GRACE_MS = 120_000;
 const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS = 15_000;
 export const REMOTE_RUNNER_PROCESS_POLL_MS = (() => {
   const value = Number(process.env.PAPERCLIP_REMOTE_RUNNER_PROCESS_POLL_MS);
@@ -22445,6 +22479,19 @@ async function injectRunnerBindConflictForTest(runner: CommandManagedRuntimeRunn
   await onLog?.("stderr", `[paperclip-runner] test bind fault ${armed ? "armed" : "failed"} on port ${port}\n`).catch(() => undefined);
 }
 
+/** Neither an unavailable provider nor a slow host read can extend the disconnect deadline. */
+async function monitorLeaseRead<T>(deadline: number, read: () => Promise<T>): Promise<T | undefined> {
+  const remaining = Math.min(10_000, deadline - Date.now());
+  if (remaining <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([read(), new Promise<undefined>(resolve => {
+      timer = setTimeout(() => resolve(undefined), remaining);
+    })]);
+  } catch { return undefined; }
+  finally { clearTimeout(timer); }
+}
+
 export function createRemoteRunnerProcessLauncher(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -22482,7 +22529,13 @@ export function createRemoteRunnerProcessLauncher(input: {
     // The Runner committed its exit result: verify until the process is gone.
     let exitCommitted = false;
     let wakeVerification: (() => void) | null = null;
-    const requestExitVerification = (committed?: boolean) => {
+    let disconnected: { deadline: number; resultsIntact: () => boolean } | undefined;
+    const sandbox = input.target.transport === "sandbox" ? input.target : null;
+    const providerLeaseId = sandbox?.sandboxLeaseAcquisition?.providerLeaseId;
+    let checkReconnect: RunnerProcessHandle["beforeMonitorReconnect"];
+    const requestExitVerification = (committed?: boolean, resultsIntact?: () => boolean) => {
+      // Only the loss of an authenticated connection to this handle supplies the result check.
+      if (resultsIntact) disconnected = { deadline: Date.now() + DISCONNECTED_MONITOR_GRACE_MS, resultsIntact };
       verificationRequested = true;
       if (committed === true) exitCommitted = true;
       wakeVerification?.();
@@ -22749,19 +22802,33 @@ export function createRemoteRunnerProcessLauncher(input: {
       if (!relaunch) reserve?.hold();
 
       let supervisionUnknownSince: number | null = null;
-      // A socket close alone is never permission to replace a possibly live PID.
+      let grace: { deadline: number; error: unknown; refused: boolean; reconnected: Promise<null> } | undefined;
+      const endGrace = (outcome: "reconnected" | "expired") => {
+        if (!grace) return;
+        if (outcome === "reconnected") checkReconnect = undefined;
+        else grace.refused = true;
+        logger.info({ runnerInstanceId: input.runnerInstanceId, outcome }, "remote runner monitor grace ended");
+        grace = undefined;
+      };
+      // A socket close alone is never permission to replace a possibly live PID. Charge the
+      // initial probe and all later probes against one deadline, even if the PID still answers.
       while (true) {
-        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>>;
+        if (grace) {
+          if (grace.refused || !disconnected?.resultsIntact() || Date.now() >= grace.deadline) {
+            const { error } = grace;
+            endGrace("expired");
+            throw error;
+          }
+          if (spec.isRunnerConnected?.()) endGrace("reconnected");
+        }
+        let observed: Awaited<ReturnType<typeof readRemoteRunnerRecoveryProbe>> | null;
         verificationRequested = false;
         try {
-          observed = await readRemoteRunnerRecoveryProbe({
+          const budget = input.target.transport === "ssh" ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS;
+          const probe = readRemoteRunnerRecoveryProbe({
             runner,
             stage: "process_verification",
-            deadline: Date.now() + (
-              input.target.transport === "ssh"
-                ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
-                : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS
-            ),
+            deadline: Math.min(Date.now() + budget, grace?.deadline ?? Infinity),
             ...(input.target.transport === "ssh"
               ? { attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS }
               : {}),
@@ -22781,19 +22848,105 @@ export function createRemoteRunnerProcessLauncher(input: {
               bypassSession: true,
             },
           });
+          if (grace) {
+            // The sandbox can still be looking up the command after timeoutMs. Bound our
+            // wait independently. The read-only probe cannot retry past the same deadline.
+            const { deadline, error } = grace;
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            try {
+              // A timely authenticated reconnect supersedes this read. A late monitor
+              // reply cannot cancel a live turn or hold up its next verification.
+              observed = await Promise.race([probe, grace.reconnected, new Promise<never>((_, reject) => {
+                timer = setTimeout(() => reject(error), deadline - Date.now());
+              })]);
+            } finally {
+              clearTimeout(timer);
+            }
+          } else observed = await probe;
         } catch (error) {
-          supervisionUnknownSince ??= Date.now();
-          if (
-            spec.isRunnerConnected?.() !== true ||
-            Date.now() - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS
-          ) throw error;
+          const now = Date.now();
+          supervisionUnknownSince ??= now;
+          if (grace && (grace.refused || now >= grace.deadline)) {
+            const original = grace.error;
+            endGrace("expired");
+            throw original;
+          }
+          if (spec.isRunnerConnected?.() === true) {
+            endGrace("reconnected");
+            if (now - supervisionUnknownSince >= REMOTE_RUNNER_RECONNECT_GRACE_MS) throw error;
+          } else {
+            // Only an unconfirmed read of the same sandbox process qualifies. This is not
+            // evidence of exit and grants no authority to resend a tool or relaunch a Runner.
+            if (input.target.transport !== "sandbox" || exitCommitted || pendingSignal || !disconnected?.resultsIntact() ||
+                !(error instanceof Error) || error.message !== "Boat command result_unconfirmed, evidence=unknown (possibly ran)." ||
+                now >= (grace?.deadline ?? disconnected.deadline)) {
+              endGrace("expired");
+              throw error;
+            }
+            if (!grace) {
+              if (!sandbox || !providerLeaseId || !sandbox.readRunnerProviderLeaseId) throw error;
+              let wakeMonitor!: (value: null) => void;
+              const reconnected = new Promise<null>(resolve => { wakeMonitor = resolve; });
+              const window = { deadline: disconnected.deadline, error, refused: false, reconnected };
+              const inspect = monitorLeaseRead(window.deadline, async () => sandbox.inspectRunnerAllocation?.()).then(box => {
+                if (!box) return "unknown";
+                if (box.providerLeaseId !== providerLeaseId) return "different";
+                if (["stopped", "archived", "destroyed"].includes(box.state)) return "stopped";
+                return box.state === "active" ? "active" : "unknown";
+              });
+              // Install the check before awaiting inspection. An unavailable provider permits
+              // observation, never adoption without the original physical binding in the host DB.
+              checkReconnect = async () => {
+                const state = await inspect;
+                if (window.refused || state === "stopped" || state === "different" ||
+                    await monitorLeaseRead(window.deadline, sandbox.readRunnerProviderLeaseId!) !== providerLeaseId ||
+                    window.refused || Date.now() >= window.deadline || !disconnected?.resultsIntact()) {
+                  window.refused = true;
+                  requestExitVerification();
+                  throw error;
+                }
+                return {
+                  // Another admission check may have awaited durable ownership since the lease read.
+                  isCurrent: () => grace === window && !window.refused && Date.now() < window.deadline
+                    && disconnected?.resultsIntact() === true,
+                  authenticated: () => {
+                    endGrace("reconnected");
+                    wakeMonitor(null);
+                  },
+                };
+              };
+              const state = await inspect;
+              if (state === "stopped" || state === "different" || Date.now() >= window.deadline || !disconnected.resultsIntact()) {
+                window.refused = true;
+                logger.info({ runnerInstanceId: input.runnerInstanceId, inspect: state }, "remote runner monitor grace refused");
+                throw error;
+              }
+              grace = window;
+              logger.info({ runnerInstanceId: input.runnerInstanceId, inspect: state, remainingMs: grace.deadline - Date.now() }, "remote runner monitor grace started");
+            }
+          }
           await new Promise<void>((resolve) =>
-            setTimeout(resolve, REMOTE_RUNNER_PROCESS_POLL_MS),
+            setTimeout(resolve, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - Date.now())),
           );
           continue;
         }
+        if (grace && observed?.exitCode === 45) {
+          // A negative PID read is exit proof only on the original allocation. It may
+          // arrive after a refused reconnect, or before the first reconnect attempt.
+          const window = grace;
+          const bound = !window.refused && !observed.timedOut && providerLeaseId && sandbox?.readRunnerProviderLeaseId &&
+            await monitorLeaseRead(window.deadline, sandbox.readRunnerProviderLeaseId) === providerLeaseId;
+          if (grace !== window) {
+            // Authentication superseded this probe while we checked the lease.
+            observed = null;
+          } else if (!bound || window.refused || !disconnected?.resultsIntact() || Date.now() >= window.deadline) {
+            endGrace("expired");
+            throw new RemoteRunnerRecoveryError({ stage: "process_verification", reason: "probe_failed" });
+          }
+        }
         supervisionUnknownSince = null;
-        if (observed.exitCode === 0 && !observed.timedOut) {
+        if (grace && spec.isRunnerConnected?.()) endGrace("reconnected");
+        if (observed === null || (observed.exitCode === 0 && !observed.timedOut)) {
           // A connected Runner reports its own end, so it is not probed again
           // until its last connection closes, its exit result is committed or
           // it is signalled. While it cannot report, each interval ends in the
@@ -22805,13 +22958,15 @@ export function createRemoteRunnerProcessLauncher(input: {
                 wakeVerification = null;
                 resolve();
               };
-              const timer = setTimeout(wake, REMOTE_RUNNER_PROCESS_POLL_MS);
+              const timer = setTimeout(wake, Math.min(REMOTE_RUNNER_PROCESS_POLL_MS, (grace?.deadline ?? Infinity) - Date.now()));
               wakeVerification = wake;
             });
             if (spec.isRunnerConnected?.() !== true || exitCommitted || pendingSignal !== null) break;
+            endGrace("reconnected");
           }
           continue;
         }
+        endGrace("expired");
         if (observed.exitCode !== 45) {
           throw new RemoteRunnerRecoveryError({
             stage: "process_verification",
@@ -22880,6 +23035,7 @@ export function createRemoteRunnerProcessLauncher(input: {
       get startedAt() { return launchedIdentity?.startedAt; },
       isExitConfirmed: () => exitConfirmed,
       requestExitVerification,
+      beforeMonitorReconnect: () => checkReconnect?.(),
     };
   };
 }
@@ -22910,8 +23066,7 @@ export async function createRunnerdBackend(input: {
   codeModeEnabled?: boolean;
   refreshTools?: boolean;
   toolRefreshOnResume?: boolean;
-  /** The checkpoint selection's authorization for a session saved with this run's availability notice (verified omissions). */
-  allowPiConnectionNotice?: ReadonlyArray<ConnectionInstructionOmission>;
+  allowPiConnectionNotice?: ReadonlyArray<ConnectionReplay>;
   allowPiInstructionChange?: boolean;
   allowPiSkillVersionChange?: boolean;
   db: Db;
@@ -24047,6 +24202,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
+        onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         ...owner.driver, get authorityRunId() { return owner.driver.authorityRunId; }, runnerArtifact: input.controllerPersistence?.runnerArtifact ?? description.runner,
         onCredentialsUpdated: event => owner.credentialsUpdated(event),
         controlPlaneRegistration: async (authority, identity, signal) => {
@@ -24322,6 +24478,12 @@ async function createRunnerdBackendWithinSessionClaim(
     runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
     remoteCwd: remoteTarget!.remoteCwd, providerDigest: nativeSha256(input.execution.provider),
   });
+  const coldPi = remoteTarget && piPackPredecessor && !reattachProviderPack && !input.retainedWarmAttachment &&
+    !input.providerPackAdmissionSource?.receipt && input.recoveryPurpose !== "stop_cleanup"
+    ? await readColdPiLaunch({ db: input.db, binding: providerPackAuthorityBinding(), runId: input.execution.binding.runId,
+        sourceRunId: piPackPredecessor.runId, issueId: input.execution.binding.issueId, environmentId: remoteTarget.environmentId,
+        configuredRoot: input.runnerRemoteProviderPackPath?.trim(), current: resolveCurrentProviderPackManifest,
+        verify: verifyRemoteProviderPackManifest }) : undefined;
   const selectProviderPackAuthority = (reattach: boolean) => {
     providerPackAuthorityFromFallback = false;
     return requiresRemoteProviderPack ? resolveRemoteProviderPackAuthority({
@@ -24333,6 +24495,7 @@ async function createRunnerdBackendWithinSessionClaim(
         matchesNativeSessionProviderLevelVariant(input.execution.provider, provider => nativeSha256(provider) === digest),
       reattach,
       retainProviderPack: !providerArtifacts && (reattach || retainProviderPack),
+      coldPi,
       runnerArtifact: () => readRunnerdArtifactBinding(controllerRunnerBinary),
       current: () => {
         if (providerArtifacts?.manifest) return providerArtifacts.manifest as RemoteProviderPackManifest;
@@ -24896,7 +25059,7 @@ async function createRunnerdBackendWithinSessionClaim(
     let providerState: Record<string, unknown>;
     let transientReadRefused = false;
     const providerBytes = warmBytes ? Buffer.from(warmBytes[1] ?? "", "base64").toString("utf8") : undefined;
-    const readProviderState = async () => providerBytes !== undefined ? record(JSON.parse(providerBytes)) : readRemoteRunnerProviderState({
+    const readProviderState = async () => providerBytes !== undefined ? parseRemoteRunnerProviderState(providerBytes) : readRemoteRunnerProviderState({
       // SSH sync supports files only. Keep it off the runner used for directory staging and backups.
       runner: remoteTarget?.transport === "ssh"
         ? createSshCommandManagedRuntimeRunner({ spec: remoteTarget.spec, fileSync: true })
@@ -26073,7 +26236,7 @@ async function createRunnerdBackendWithinSessionClaim(
               // provider session when the per-turn sandbox is released.
               let completedAt: string | undefined;
               let handedOver = false;
-              const captureSettledState = async () => {
+              const captureSettledState = async (attempt = 1) => {
                 let publishMode: number | undefined;
                 const mapsFileModes = warm?.custody && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat";
                 failedTransfer = undefined;
@@ -26108,7 +26271,9 @@ async function createRunnerdBackendWithinSessionClaim(
                     await removeNativeHarnessBackup(handover.staging.root);
                     delete handover.staging;
                   }
-                  await syncRemoteRunnerDirectoryOut({
+                  await measureNativeCloseWait("warm_close.checkpoint.sync_out", {
+                    directory: directory.name, location: directory.location, attempt,
+                  }, () => syncRemoteRunnerDirectoryOut({
                     // Boat maps every regular file to 0700. Preserve the original modes until we
                     // know whether this private transfer must match the suspended source.
                     onDeferredMode: mapsFileModes && directory.location === "runner" ? mode => { publishMode = mode; } : undefined,
@@ -26126,7 +26291,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     // The live and copied journal comparisons below still fence the save.
                     providerSnapshot: warm?.custody === false && input.execution.provider.kind === "pi_rpc"
                       && remoteTarget?.transport === "sandbox" && remoteTarget.providerKey === "boat",
-                  });
+                  }));
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
                   }
@@ -26786,6 +26951,7 @@ async function createRunnerdBackendWithinSessionClaim(
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: measureAttachOperation,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,
+        onCloseWait: wait => logger.debug({ runId: input.execution.binding.runId, phase: wait.phase, ms: wait.ms }, "Native session close wait"),
         // Remote launchers record their own stage and launch spans.
         onStartupStep: (step: Parameters<typeof recordNativeRunnerStartupStep>[1]) =>
           recordNativeRunnerStartupStep(input.trace, step, remoteTarget ? "remote" : "local"),
@@ -27171,7 +27337,8 @@ async function createRunnerdBackendWithinSessionClaim(
       }
     } else if (providerPackVerified && providerPackAuthority && expectedProviderPackManifest) {
       rememberAdmittedNativeProviderPack(session, { identity, manifest: expectedProviderPackManifest,
-        runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId });
+        runnerInstanceId: effectiveRunnerInstanceId, environmentLeaseId: effectiveEnvironmentLeaseId,
+        predecessor: providerPackAuthority.predecessor });
     }
     if (providerPackVerified && providerPackAuthority) {
       await recordAdmittedRemoteProviderPack(providerPackAuthority, message => input.onLog?.("stderr", message));

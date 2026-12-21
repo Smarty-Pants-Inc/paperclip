@@ -830,6 +830,7 @@ describeEmbedded("WarmTurnPrepareCache observability modes, store telemetry, and
       accountName: "Account A",
       identity: "acct-a",
       sessionIdentity: "sess-a",
+      isCurrentForHandoff: async () => true,
       cleanup: handoffCleanup,
     };
     aiSpy.mockResolvedValueOnce(handoffRuntime as never);

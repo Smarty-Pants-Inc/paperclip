@@ -10,6 +10,7 @@ import { redactCurrentUserValue } from "../../log-redaction.js";
 import { redactEventPayload } from "../../redaction.js";
 import { logger } from "../../middleware/logger.js";
 import { productWouldRedact } from "./trace-search-redaction.js";
+import { encodedValueForms, hasUnsafeView, holdsEncodedValue, type EncodedForms } from "./trace-search-encoded-forms.js";
 
 type TraceSearch = typeof TraceSearchPackage;
 
@@ -70,6 +71,17 @@ export function traceSearchDefinition(companyId: string): Record<string, unknown
   if (!allowed.includes(companyId.toLowerCase())) return null;
   return traceSearch.SEARCH_TRACES_DEFINITION;
 }
+
+/** What the failure log may say of an error: a name from this fixed set (else "other"), and a code from this fixed set. */
+const LOGGED_ERROR_NAMES = new Set(["Error", "TypeError", "RangeError", "AbortError", "TimeoutError", "AccessDeniedException",
+  "ValidationException", "ThrottlingException", "ServiceUnavailableException", "InternalServerException",
+  "ResourceNotFoundException", "NotFoundException", "ConflictException", "ServiceQuotaExceededException",
+  "TooManyRequestsException", "KmsDisabledException", "CredentialsProviderError"]);
+const LOGGED_ERROR_CODES = new Set(["trace_search_assume_role_empty", "trace_search_client_required",
+  "trace_search_company_id_invalid", "trace_search_embedder_required", "trace_search_exclude_run_ids_too_many",
+  "trace_search_mode_invalid", "trace_search_queries_invalid", "trace_search_top_k_invalid",
+  "trace_search_secret_tool_catalog_invalid", "trace_search_secret_tool_catalog_unavailable",
+  "search_traces_unavailable", "run_secret_registry_unreadable"]);
 
 const UNAVAILABLE = { outcome: "failed", code: "search_traces_unavailable", message: "Trace search failed. Try again later." } as const;
 
@@ -163,15 +175,26 @@ async function redactHitTexts(db: Db, companyId: string, hits: Array<{ runId: st
  * Only values with an output form of at least MIN_SECRET_OUTPUT_VALUE_LENGTH
  * (8) characters are used, that is, secretOutputForms([value]) is not empty.
  * This is the product's own floor for masking a value in output. A shorter
- * value is not screened company-wide; it is still masked in its own run's hits
- * by redactHitTexts.
+ * value is not screened company-wide, including in encoded or projected fields.
+ * Only its own run's plain text gets the shorter-value mask in redactHitTexts.
  *
  * The values are read once per search call into ONE array, so the product
  * memoizes its forms, and they are not kept. A failed or unreadable read
  * throws, and the call fails closed with no hits.
  */
-async function companyScreenValues(db: Db, companyId: string): Promise<string[]> {
-  return (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+async function companyScreenValues(db: Db, companyId: string): Promise<ScreenValues> {
+  const values = (await companyRegisteredSecretValues(db, companyId)).filter(value => secretOutputForms([value]).length > 0);
+  return { values, encoded: encodedValueForms(values) };
+}
+
+/** The company's registered values, and their base64 and percent-encoded forms (withheld for, never masked in place). */
+type ScreenValues = { values: string[]; encoded: EncodedForms };
+
+function unsafeField(field: string | null, screen: ScreenValues | null) {
+  if (typeof field !== "string" || !screen) return false;
+  // Apply the decoding bound even when the registry has no eligible values.
+  return hasUnsafeView(field, view =>
+    redactRegisteredSecretValues(view, screen.values) !== view || holdsEncodedValue(view, screen.encoded));
 }
 
 /**
@@ -183,10 +206,9 @@ async function companyScreenValues(db: Db, companyId: string): Promise<string[]>
  * string, so without this a body that begins inside a value (a value split
  * across two pieces) would not be found.
  */
-function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, values: string[]) {
-  if (!values.length) return false;
+function holdsRegisteredValue(hit: { text: string; role: string | null; ts: string | null }, screen: ScreenValues | null) {
   const body = hit.text.startsWith("[seq ") && hit.text.includes("\n") ? hit.text.slice(hit.text.indexOf("\n") + 1) : null;
-  return [hit.text, body, hit.role, hit.ts].some(field => typeof field === "string" && redactRegisteredSecretValues(field, values) !== field);
+  return [hit.text, body, hit.role, hit.ts].some(field => unsafeField(field, screen));
 }
 
 /**
@@ -203,7 +225,7 @@ function holdsRegisteredValue(hit: { text: string; role: string | null; ts: stri
  * registered for ANY run of the company (both registries, read once per call;
  * a failed read fails the call). Every failure is a failed tool outcome with a fixed
  * message: an argument the agent can fix gets its own fixed message; anything
- * else, including the search service's error (its name and message, logged on
+ * else, including the search service's error (its name, logged on
  * the server only), is "Trace search failed. Try again later."
  */
 export async function callSearchTraces(db: Db, binding: { companyId: string; runId: string }, actor: AuthorizationActor, input: unknown) {
@@ -217,7 +239,7 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
     const denied = new Set<string>();
     const seen = new Set<string>();
     let withheld = 0, packageWithheld = 0, returned = 0, pages = 0;
-    let registered: string[] | null = null;
+    let registered: ScreenValues | null = null;
     let next: Awaited<ReturnType<TraceSearch["searchTracesPage"]>>["next"] = null;
     const results: Array<{ text: string; link: string | null; run_id: string | null; agent: string; role: string | null; ts: string | null; entry_id: string }> = [];
     do {
@@ -258,9 +280,13 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
         if (results.length >= args.limit) return;
         // A hit whose stored text the product's own redaction would change is withheld whole too.
         // So is a hit whose stored fields hold a secret value registered for any run of the company.
-        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered ?? []) || !search.hitIsShowable(final)) { withheld++; return; }
-        results.push({ text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
-          role: hit.role, ts: hit.ts, entry_id: hit.key });
+        if (productWouldRedact(hit.text) || holdsRegisteredValue(hit, registered) || !search.hitIsShowable(final)) { withheld++; return; }
+        // Screen the exact returned shape too. The resolved agent name and link
+        // come from the database, not from the stored passage.
+        const result = { text: final.text, link: final.link, run_id: hit.run_id, agent: final.agent,
+          role: hit.role, ts: hit.ts, entry_id: hit.key };
+        if (Object.values(result).some(field => unsafeField(field, registered))) { withheld++; return; }
+        results.push(result);
       });
     } while (next && results.length < args.limit && pages < MAX_PAGES);
     // Short of the limit, the search covered every candidate only if the index ran out before the budget (or the
@@ -272,7 +298,10 @@ export async function callSearchTraces(db: Db, binding: { companyId: string; run
   } catch (error) {
     const code = (error instanceof Error ? error.message : "").split(":")[0]!;
     if (Object.hasOwn(AGENT_REFUSALS, code)) return { outcome: "failed", code, message: AGENT_REFUSALS[code] };
-    logger.warn({ err: error, runId: binding.runId }, "search_traces failed");
+    // Bounded: the error's name and, only for this package's own codes, its code. Never its message, stack or fields:
+    // the service's error text can quote the request, and a query may hold a registered secret value.
+    const errorName = error instanceof Error && LOGGED_ERROR_NAMES.has(error.name) ? error.name : "other";
+    logger.warn({ runId: binding.runId, errorName, ...(LOGGED_ERROR_CODES.has(code) ? { code } : {}) }, "search_traces failed");
     return UNAVAILABLE;
   }
 }

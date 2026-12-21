@@ -165,7 +165,17 @@ export async function accountCommand(agy: InstalledAgy, command: "status" | "usa
     } finally { abort.removeEventListener("abort", cancel); }
     if (failed || abort.aborted || child.exitCode !== 0 || size > maxOutput) {
       if (command === "version") throw refusal("AGY_VERSION_UNAVAILABLE", "Could not verify the installed agy version.");
-      if (command === "status") throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+      if (command === "status") {
+        // Google documents `agy login --status` as exiting 0 when signed in and 1 otherwise. Only that definite 1,
+        // from a check that started and ended by itself, says the account is signed out. A cancelled run stops here;
+        // a timeout, a spawn failure or any other ending says nothing about the account and stays retryable.
+        signal?.throwIfAborted();
+        if (!failed && !deadline.aborted && child.exitCode === 1) {
+          throw refusal("AGY_SIGN_IN_REQUIRED", "Antigravity sign-in is required on this host.");
+        }
+        throw Object.assign(new Error("AGY_SIGN_IN_STATUS_UNKNOWN: Could not confirm the Antigravity sign-in on this host."),
+          { code: "AGY_SIGN_IN_STATUS_UNKNOWN", retryable: true });
+      }
       throw new Error("Antigravity usage is unavailable.");
     }
     return Buffer.concat(chunks).toString("utf8");

@@ -4110,6 +4110,13 @@
       "when": 1797776031797,
       "tag": "0595_coordinator_sidebar_pins",
       "breakpoints": true
+    },
+    {
+      "idx": 596,
+      "version": "7",
+      "when": 1797793488468,
+      "tag": "0596_primary_agent_listed",
+      "breakpoints": true
     }
   ]
 }

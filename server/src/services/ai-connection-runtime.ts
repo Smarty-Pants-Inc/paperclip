@@ -5,6 +5,7 @@ import { environmentTaskResultSchema } from "@paperclipai/plugin-sdk";
 import type { ManagedAiCredentialWritebackBinding } from "./managed-ai-credential-writeback.js";
 import { OPENROUTER_ATTRIBUTION_HEADERS, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { HttpError, unprocessable } from "../errors.js";
 import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import os from "node:os";
@@ -754,6 +755,16 @@ export async function prepareManagedAiRuntime(
       }
     })().finally(() => { cleanupRunning = undefined; });
     return {
+      // A speculative acquisition can outlive authorization. Re-select for the
+      // consuming turn, including the current default, membership and install.
+      async isCurrentForHandoff(turn: Parameters<typeof service.select>[0]): Promise<boolean> {
+        const current = await service.select(turn);
+        if (!isDeepStrictEqual(current, selection)) return false;
+        // A rotation need not change the grant, reference or session epoch.
+        if (!freshness) return true; // Plugin-managed or no stored credential.
+        const live = await readFreshness();
+        return !!live && live.epoch === freshness.epoch && live.version === freshness.version;
+      },
       sessionIdentity,
       ...(agySignIn ? { agySignIn } : {}),
       ...(retainedCleanupScope ? { retainedCleanupScope } : {}),
