@@ -111,7 +111,7 @@ const items: TaskChatItem[] = variants.map((variant, index) => ({
   questionReceipt: receiptFor(index, variant),
 }));
 
-const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+const client = new QueryClient();
 
 createRoot(document.getElementById("root")!).render(
   <QueryClientProvider client={client}>
