@@ -502,6 +502,7 @@ describe("Round 33 Chats sub-endpoints performance", () => {
             censorUsernameInLogs: false,
             feedbackDataSharingPreference: "prompt",
             backupRetention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 3 },
+            serverMaxRunningRuns: null, // Fork design difference (Ruling C, signed): the stored server-wide run limit is part of general settings.
           }),
         },
       });

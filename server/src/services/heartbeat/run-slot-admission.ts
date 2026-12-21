@@ -46,8 +46,12 @@ export function serverRunHasRoomSql(limit: number) {
   ) as server_running)`;
 }
 
-export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<boolean> {
-  const limit = serverRunLimit();
+// Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
+export async function serverRunAtCapacity(
+  db: Pick<Db, "execute"> & Partial<Pick<Db, "select">>,
+  knownLimit?: number | null,
+): Promise<boolean> {
+  const limit = knownLimit === undefined ? await serverRunLimit(db) : knownLimit;
   if (limit === null) return false;
   const [row] = await db.execute<{ at_capacity: boolean }>(sql`select not ${serverRunHasRoomSql(limit)} as at_capacity`);
   return row.at_capacity;
@@ -59,8 +63,8 @@ export async function serverRunAtCapacity(db: Pick<Db, "execute">): Promise<bool
  * finish (or to its return to queued or retry); a run that ends as another
  * starts does not overlap it. Not contended means there was room the whole
  * time. A release that stamps neither time, or clears `started_at`, is not seen. */
-export async function readServerRunSlots(db: Pick<Db, "execute">, since: Date) {
-  const limit = serverRunLimit();
+export async function readServerRunSlots(db: Pick<Db, "execute"> & Partial<Pick<Db, "select">>, since: Date) {
+  const limit = await serverRunLimit(db);
   if (limit === null) return null;
   const r = heartbeatRuns, at = sql`${since.toISOString()}::timestamptz`;
   // A member's own agent's runs do not count toward the limit (memberOwnAgentSql).
@@ -195,10 +199,11 @@ export async function assertAgentRunSlotFree(tx: Pick<Db, "select" | "execute">,
 }
 
 export async function assertServerRunSlotFree(tx: Pick<Db, "select" | "execute">, run: Pick<ClaimingRun, "id">) {
-  if (serverRunLimit() === null) return;
+  const limit = await serverRunLimit(tx);
+  if (limit === null) return;
   // A reserved run passes whether or not there is room, so it does not wait for the admission lock.
   if ((await readReservedRunIds(tx, [run.id])).has(run.id)) return;
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended('paperclip:heartbeat:server-run-slot-admission', 0))`);
   // A separate READ COMMITTED statement sees claims committed while we waited.
-  if (await serverRunAtCapacity(tx)) throw new ServerRunSlotsFull("The server has no free run slots.");
+  if (await serverRunAtCapacity(tx, limit)) throw new ServerRunSlotsFull("The server has no free run slots.");
 }

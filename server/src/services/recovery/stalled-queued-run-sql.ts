@@ -26,9 +26,10 @@ function personWaitingRunSql(alias: string) {
       and person_task.created_by_user_id is not null))`;
 }
 
-export function queuedRunStalledSql(run: StalledRunColumns, at: Date) {
+// Fork: the server-wide running-runs limit is read at runtime from instance settings (server-run-limit.ts), with the environment value as its default.
+export function queuedRunStalledSql(run: StalledRunColumns, at: Date, serverLimited: boolean) {
   const agedBefore = new Date(at.getTime() - QUEUED_RUN_AGING_MS).toISOString();
-  return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz${stalledRunServerLimitClause(run.id)}
+  return sql<boolean>`(${run.status} = 'queued' and ${run.createdAt} <= ${agedBefore}::timestamptz${stalledRunServerLimitClause(run.id, serverLimited)}
     and not exists (select 1 from heartbeat_runs older where older.company_id = ${run.companyId}
       and older.agent_id = ${run.agentId} and older.status = 'queued' and older.created_at < ${run.createdAt})
     and (select count(*) from (select 1 from heartbeat_runs started where started.company_id = ${run.companyId}
