@@ -43,7 +43,7 @@ function publishStatus(agent: typeof agents.$inferSelect, outcome: string) {
 export function settledAgentWorkCondition(liveRunIds: ReadonlySet<string>, now: Date) {
   const localRuns = liveRunIds.size > 0
     ? sql`AND NOT EXISTS (SELECT 1 FROM heartbeat_runs r
-        WHERE r.id IN (${sql.join([...liveRunIds].map(id => sql`${id}::uuid`), sql`, `)})
+        WHERE r.id = any(${sql.param([...liveRunIds])}::uuid[])
           AND r.company_id = ${agents.companyId} AND r.agent_id = ${agents.id})`
     : sql``;
   return sql`NOT EXISTS (SELECT 1 FROM heartbeat_runs r

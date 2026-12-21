@@ -241,7 +241,7 @@ export function issueRecoveryActionService(db: DbOrTransaction) {
     )).where(and(
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.runtimeMode, "native"),
-      inArray(heartbeatRuns.id, runIds),
+      sql`${heartbeatRuns.id} = any(${sql.param(runIds)}::uuid[])`,
       or(
         and(inArray(heartbeatRuns.status, ["queued", "running"]), isNull(heartbeatRuns.finishedAt)),
         isNotNull(workspaceOperations.id),
