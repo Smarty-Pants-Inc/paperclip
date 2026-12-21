@@ -427,53 +427,8 @@ pub(crate) fn goal_is_dormant(projection: &Value) -> bool {
             ))
 }
 
-/// A provider start that failed, with the diagnostics the sidecar emitted
-/// before the failure (the record of an operator-owned agy launch, say).
-#[derive(Debug)]
-pub struct AcpxProviderStartFailure {
-    pub error: LocalRunnerError,
-    /// Decoded and bounded as polled diagnostics are. No other buffered event
-    /// of the failed start is kept.
-    pub diagnostics: Vec<AcpxProviderStateEvent>,
-}
-
-impl From<LocalRunnerError> for AcpxProviderStartFailure {
-    fn from(error: LocalRunnerError) -> Self {
-        Self {
-            error,
-            diagnostics: Vec::new(),
-        }
-    }
-}
-
-/// The diagnostics a sidecar emitted before its start failed. They are only
-/// buffered in the transport, which the failed start shuts down.
-fn start_diagnostics(
-    transport: &AcpxSidecarTransport,
-    run_id: &str,
-) -> Vec<AcpxProviderStateEvent> {
-    let Ok(mut state) = AcpxProviderState::new(run_id) else {
-        return Vec::new();
-    };
-    transport
-        .buffered_events()
-        .filter(|event| event.event_type == GeneratedAcpxSidecarEventType::RuntimeDiagnostic)
-        .filter_map(|event| state.accept_event(event).ok())
-        .flatten()
-        .filter(|event| matches!(event, AcpxProviderStateEvent::Diagnostic { .. }))
-        .collect()
-}
-
 impl AcpxProviderSession {
     pub fn start(config: &AcpxProviderSessionConfig) -> Result<Self, LocalRunnerError> {
-        Self::start_keeping_diagnostics(config).map_err(|failure| failure.error)
-    }
-
-    /// Like [`Self::start`], but a failed start also returns the diagnostics
-    /// the sidecar emitted before it failed, so they can still reach the run.
-    pub fn start_keeping_diagnostics(
-        config: &AcpxProviderSessionConfig,
-    ) -> Result<Self, AcpxProviderStartFailure> {
         config.validate()?;
         let mut tool_bridge = ProviderToolBridge::default();
         tool_bridge
@@ -488,12 +443,8 @@ impl AcpxProviderSession {
         let (identity, state, turn_controls) = match bootstrap {
             Ok(value) => value,
             Err(error) => {
-                let diagnostics = start_diagnostics(&transport, &config.run_id);
                 let cleanup = transport.shutdown();
-                return Err(AcpxProviderStartFailure {
-                    error: with_cleanup_error(error, cleanup),
-                    diagnostics,
-                });
+                return Err(with_cleanup_error(error, cleanup));
             }
         };
         Ok(Self {

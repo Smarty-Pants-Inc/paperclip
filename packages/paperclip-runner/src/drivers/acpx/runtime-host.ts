@@ -930,7 +930,7 @@ export class AcpxRuntimeHost {
       const agyLaunchRecord = agy
         ? createAcpxAgyLaunchRecord(agy, command, launchEnvironment)
         : null;
-      // One record per launch, once agy answers: a launch whose session is then refused is recorded too.
+      // One record per launch, once agy answers and before its session is created.
       let agyLaunchRecorded = false;
       const recordAgyLaunch = agyLaunchRecord && options.onAgyLaunch
         ? () => {

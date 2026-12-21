@@ -22,7 +22,6 @@ use crate::acpx_provider_session::{
     AcpxProviderSessionIdentity, AcpxSessionOpenFrameParams, AcpxTurnControlCapabilities,
     PiThinkingLevel,
 };
-use crate::acpx_provider_state::AcpxProviderStateEvent;
 use crate::acpx_sidecar_transport::AcpxSidecarTransportConfig;
 use crate::acpx_turn_dispatch::{read_turn_dispatch_journal, TurnDispatchEvidence};
 #[cfg(test)]
@@ -1664,46 +1663,12 @@ impl AcpxCommandExecutor {
         Ok(true)
     }
 
-    fn start_session(
-        &mut self,
-        recovering: bool,
-    ) -> Result<AcpxProviderSession, DurableRunnerError> {
+    fn start_session(&self, recovering: bool) -> Result<AcpxProviderSession, DurableRunnerError> {
         let state = self
             .state
             .as_ref()
             .ok_or_else(|| DurableRunnerError::invalid("ACPX provider has not been prepared"))?;
-        match self.start_session_keeping_diagnostics(state, recovering) {
-            Ok(session) => Ok(session),
-            Err((error, diagnostics)) => {
-                self.retain_start_diagnostics(&diagnostics);
-                Err(error)
-            }
-        }
-    }
-
-    /// Keeps the diagnostics a failed provider start emitted (the record of an
-    /// operator-owned agy launch, say) as run events. The start failure stays
-    /// the command's failure: a diagnostic the backlog cannot take is dropped,
-    /// and a failed save is recorded as the persistence error.
-    fn retain_start_diagnostics(&mut self, diagnostics: &[AcpxProviderStateEvent]) {
-        if diagnostics.is_empty() || self.persistence_error.is_some() {
-            return;
-        }
-        let Some(state) = self.state.as_mut() else {
-            return;
-        };
-        let mut retained = false;
-        for diagnostic in diagnostics {
-            let Ok(events) = project_acpx_state_event(&self.context, diagnostic) else {
-                continue;
-            };
-            for event in events {
-                retained |= state.push(event).is_ok();
-            }
-        }
-        if retained {
-            let _ = self.save_state();
-        }
+        self.start_session_from(state, recovering)
     }
 
     fn start_session_from(
@@ -1711,47 +1676,28 @@ impl AcpxCommandExecutor {
         state: &AcpxDurableState,
         recovering: bool,
     ) -> Result<AcpxProviderSession, DurableRunnerError> {
-        self.start_session_keeping_diagnostics(state, recovering)
-            .map_err(|(error, _)| error)
-    }
-
-    fn start_session_keeping_diagnostics(
-        &self,
-        state: &AcpxDurableState,
-        recovering: bool,
-    ) -> Result<AcpxProviderSession, (DurableRunnerError, Vec<AcpxProviderStateEvent>)> {
         let expected = recovering.then(|| state.identity.clone()).flatten();
-        let config = state
-            .descriptor
-            .session_config(
-                state.tool_set.clone(),
-                expected,
-                self.launch_profile.as_ref(),
-            )
-            .map_err(|error| (error, Vec::new()))?;
-        let mut session =
-            AcpxProviderSession::start_keeping_diagnostics(&config).map_err(|failure| {
-                let diagnostics = failure.diagnostics;
-                let error = failure.error;
-                let incompatible = recovering && saved_state_reload_refused(&error);
-                let failure =
-                    DurableRunnerError::invalid(format!("failed to start ACPX provider: {error}"))
-                        .with_provider_failure(error.provider_failure())
-                        .with_sidecar_rejection(error.sidecar_rejection());
-                let failure = if incompatible {
-                    failure.with_classification(crate::durable::PROVIDER_STATE_INCOMPATIBLE)
-                } else {
-                    failure
-                };
-                (failure, diagnostics)
-            })?;
+        let config = state.descriptor.session_config(
+            state.tool_set.clone(),
+            expected,
+            self.launch_profile.as_ref(),
+        )?;
+        let mut session = AcpxProviderSession::start(&config).map_err(|error| {
+            let incompatible = recovering && saved_state_reload_refused(&error);
+            let failure =
+                DurableRunnerError::invalid(format!("failed to start ACPX provider: {error}"))
+                    .with_provider_failure(error.provider_failure())
+                    .with_sidecar_rejection(error.sidecar_rejection());
+            if incompatible {
+                failure.with_classification(crate::durable::PROVIDER_STATE_INCOMPATIBLE)
+            } else {
+                failure
+            }
+        })?;
         if session.identity().profile_digest != state.descriptor.command_digest {
             let _ = session.shutdown("qualified ACPX profile digest mismatch");
-            return Err((
-                DurableRunnerError::invalid(
-                    "ACPX provider identity did not attest the qualified command digest",
-                ),
-                Vec::new(),
+            return Err(DurableRunnerError::invalid(
+                "ACPX provider identity did not attest the qualified command digest",
             ));
         }
         let expected_dormant = recovering
@@ -1767,7 +1713,7 @@ impl AcpxCommandExecutor {
         if expected_dormant {
             session
                 .verify_dormant_session()
-                .map_err(|error| (DurableRunnerError::invalid(error.to_string()), Vec::new()))?;
+                .map_err(|error| DurableRunnerError::invalid(error.to_string()))?;
         }
         Ok(session)
     }

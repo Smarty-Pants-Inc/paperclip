@@ -226,26 +226,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         }
-        // `--open-diagnostic <file>`: while the file exists, `session.open`
-        // first emits one `runtime.diagnostic` with code `acpx_agy_launch` and
-        // the file's text as its message, as the real sidecar records an
-        // operator-owned agy launch when its process starts.
-        if command == "session.open" {
-            if let Some(message) = args
-                .windows(2)
-                .find(|pair| pair[0] == "--open-diagnostic")
-                .and_then(|pair| std::fs::read_to_string(&pair[1]).ok())
-            {
-                write_json(
-                    &mut stdout,
-                    &json!({"protocolVersion":GENERATED_ACPX_SIDECAR_PROTOCOL_VERSION,
-                        "sequence":next_sequence,"eventType":"runtime.diagnostic",
-                        "runId":request["params"]["runId"],"turnId":null,
-                        "payload":{"code":"acpx_agy_launch","message":message.trim_end()}}),
-                )?;
-                next_sequence += 1;
-            }
-        }
         // `--open-rejection <file>`: while the file holds `<scope> <code>`,
         // reject `session.open` with that sidecar error code. Scope `any`
         // rejects every open; `recovering` only an open that reloads a saved
