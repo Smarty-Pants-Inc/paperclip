@@ -103,7 +103,7 @@ import { TaskChatComposerBar } from "./TaskChatComposerBar";
 import { ComposerAddMenu, ComposerModeChip, ComposerPrivacyChip, ComposerSandboxChip, type ComposerSandboxSize } from "./ComposerAddMenu";
 import { composerCatalogProvider, supportsComposerModel, type ComposerRunSettings } from "./composer-run-settings";
 import { useCoordinatorPresentation } from "@/components/coordinator/CoordinatorPresentation";
-import type { Agent, IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
+import { issueChatSelection, type IssueChatSelection, type Agent, type IssueAssigneeAdapterOverrides } from "@paperclipai/shared";
 
 /** Structurally identical to IssueChatThread's module-private CommentReassignment. */
 export interface CommentReassignment {
@@ -152,6 +152,7 @@ interface TaskChatComposerProps {
     /** A native command the user started with a leading `/name`; only "swarm" exists. */
     nativeCommand?: "swarm",
     chatDelivery?: ChatSendDelivery,
+    chatSelection?: IssueChatSelection,
   ) => Promise<IssueComment | void> | void;
   /** New tasks share the editor and controls, but retain their draft until creation succeeds. */
   creation?: {
@@ -473,6 +474,8 @@ export function TaskChatComposer({
   const coordinator = useCoordinatorPresentation();
   const [localRunSettings, setLocalRunSettings] = useState<ComposerRunSettings | null>(null);
   const localRunSettingsRef = useRef(localRunSettings);
+  // A background refresh must not silently change the choice for text already typed.
+  const draftSelection = useRef<{ key: typeof draftKey; value: IssueChatSelection } | null>(null);
   const runSettings = creation ? creation.runSettings : localRunSettings;
   const [actionError, setActionError] = useState<string | null>(null);
   const [interruptNoticeDraftKey, setInterruptNoticeDraftKey] = useState<string | undefined | null>(null);
@@ -574,6 +577,12 @@ export function TaskChatComposer({
     draftKey, owner: draftOwner, uncertainSubmission, setUncertainSubmission, pendingDraftRef,
   });
   function changeBody(value: string) {
+    if (conversationMode && !queuedEdit) {
+      if (!value) draftSelection.current = null;
+      else if (!draftSelection.current || draftSelection.current.key !== draftKey) {
+        draftSelection.current = { key: draftKey, value: issueChatSelection(assigneeAdapterOverrides) };
+      }
+    }
     if (heldSendRef.current && value !== heldSendRef.current.body) heldSendRef.current = null;
     bodyRef.current = value;
     if (creation) {
@@ -1341,6 +1350,9 @@ export function TaskChatComposer({
     // The thread renders the outgoing comment optimistically, so remove its
     // text from the composer at the same time. The editor remains writable for
     // the next draft while the request is pending.
+    const composedUnder = draftSelection.current && draftSelection.current.key === draftKey
+      ? draftSelection.current.value : issueChatSelection(assigneeAdapterOverrides);
+    draftSelection.current = null;
     bodyRef.current = "";
     if (draftTimer.current) {
       clearTimeout(draftTimer.current);
@@ -1428,6 +1440,11 @@ export function TaskChatComposer({
         ...(attachmentIds.length ? { attachmentIds } : {}),
         ...(submittedRunSettings ? { runSettings: submittedRunSettings as unknown as Record<string, unknown> } : {}),
         ...(swarmCommand ? { nativeCommand: "swarm" as const } : {}),
+        // A missing issue prop is not a saved default. Keep the earlier callback
+        // for composers without settings; the page supplies the issue snapshot.
+        ...(conversationMode && fullBody.trim() !== "/new" &&
+          (assigneeAdapterOverrides !== undefined || composerCatalogProvider(conversationAgent) === "pi_rpc")
+          ? { chatSelection: composedUnder } : {}),
         ...(offerDelivery && !swarmCommand && deliveryMode ? { chatDelivery: { mode: deliveryMode, runId: offerDelivery.id, posted } } : {}),
       };
       if (draftKey) {
@@ -1441,6 +1458,9 @@ export function TaskChatComposer({
       try {
         if (swarmCommand) {
           savedComment = await onAdd(fullBody, reopen, reassignment, attachmentIds.length ? attachmentIds : undefined, attemptId, undefined, "swarm");
+        } else if (request.chatSelection !== undefined) {
+          savedComment = await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId,
+            submittedRunSettings ?? undefined, undefined, request.chatDelivery, request.chatSelection);
         } else if (request.chatDelivery) {
           savedComment = await onAdd(fullBody, reopen, reassignment, request.attachmentIds, attemptId, submittedRunSettings ?? undefined, undefined, request.chatDelivery);
         } else if (submittedRunSettings) {
@@ -1599,7 +1619,9 @@ export function TaskChatComposer({
       : request.chatDelivery;
     let savedComment: IssueComment | void;
     try {
-      if (chatDelivery) savedComment = await onAdd(...args, request.runSettings as ComposerRunSettings | undefined, undefined, chatDelivery);
+      if (request.chatSelection !== undefined) {
+        savedComment = await onAdd(...args, undefined, undefined, chatDelivery, request.chatSelection);
+      } else if (chatDelivery) savedComment = await onAdd(...args, request.runSettings as ComposerRunSettings | undefined, undefined, chatDelivery);
       else if (request.nativeCommand === "swarm") savedComment = await onAdd(...args, undefined, "swarm");
       else if (request.runSettings) savedComment = await onAdd(...args, request.runSettings as unknown as ComposerRunSettings);
       else savedComment = await onAdd(...args);

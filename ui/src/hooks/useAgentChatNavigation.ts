@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryClient } from "@tanstack/react-query";
-import type { Agent, Issue } from "@paperclipai/shared";
+import { issueChatSelection, type Agent, type Issue } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
 import { agentChatsApi } from "@/api/agentChats";
 import { accountSessionQueryOptions, useAccountIdentity } from "@/api/companies-query";
@@ -93,6 +93,7 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     const current = scope.current;
     const chat = await agentChatsApi.ensure(companyId, agent.id);
     rememberChat(client, companyId, userId, agent.id, chat);
+    let expected = issueChatSelection(chat.assigneeAdapterOverrides);
     if (runSettings) {
       // Read the complete overrides first so unrelated options survive.
       const [{ mergeComposerRunSettings }, fresh] = await Promise.all([
@@ -100,8 +101,10 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
         issuesApi.getCore(chat.id, { cache: "no-store", fresh: true }),
       ]);
       const updated = await issuesApi.update(chat.id, {
+        expectedChatSelection: expected,
         assigneeAdapterOverrides: mergeComposerRunSettings(fresh.assigneeAdapterOverrides, agent.adapterType, runSettings, false, agent.adapterConfig),
       });
+      expected = issueChatSelection(updated.assigneeAdapterOverrides);
       client.setQueryData(queryKeys.issues.detail(chat.id), updated);
     }
     const uploadKey = `${chat.id}\n${clientRequestId}`;
@@ -120,7 +123,8 @@ export function useStartAgentChat(companyId: string | null, userId: string | nul
     const fullBody = [body.trim(), refLines].filter(Boolean).join("\n\n");
     // A finished or blocked conversation picks up again with a new message, as in the chat itself.
     const reopen = chat.status === "done" || chat.status === "cancelled" || chat.status === "blocked" ? true : undefined;
-    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId);
+    await issuesApi.addComment(chat.id, fullBody, reopen, undefined, uploaded.map((attachment) => attachment.id), clientRequestId,
+      undefined, undefined, undefined, undefined, undefined, expected);
     uploads.current.delete(uploadKey);
     void client.invalidateQueries({ queryKey: queryKeys.issues.comments(chat.id) });
     void client.invalidateQueries({ queryKey: queryKeys.agentChats.list(companyId, userId) });

@@ -1,3 +1,4 @@
+export { issueChatSelection, type IssueChatSelection } from "./issue-chat-selection.js";
 export {
   COMPUTER_FILE_UPLOAD_CONTENT_ENCODINGS,
   DEFAULT_COMPUTER_FILE_UPLOAD_MAX_BYTES,

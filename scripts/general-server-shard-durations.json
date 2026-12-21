@@ -893,6 +893,7 @@
     "server/src/__tests__/pausing-keeps-new-messages.integration.test.ts": 18781,
     "server/src/__tests__/pending-cleanup-sweep-concurrency.test.ts": 12608,
     "server/src/__tests__/persisted-workspace-source.test.ts": 14900,
+    "server/src/__tests__/person-pick.fork.integration.test.ts": 15000,
     "server/src/__tests__/personal-credential-holder-tables.test.ts": 2467,
     "server/src/__tests__/photon/channel.integration.test.ts": 151068,
     "server/src/__tests__/photon/dynamic-link-cards.test.ts": 8670,

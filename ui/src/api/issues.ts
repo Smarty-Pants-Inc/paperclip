@@ -812,6 +812,7 @@ export const issuesApi = {
     literalBody?: boolean,
     resubmittedCommentIds?: readonly string[],
     bodyFormat?: "plain",
+    chatSelection?: import("@paperclipai/shared").IssueChatSelection,
   ) =>
     confirmedCommentResponse(
       api.post<IssueComment | { comment: IssueComment }>(`/issues/${id}/comments`, {
@@ -820,6 +821,7 @@ export const issuesApi = {
         ...(bodyFormat ? { bodyFormat } : {}),
         ...(nativeCommand ? { nativeCommand } : {}),
         ...(chatDelivery ? { chatDelivery } : {}),
+        ...(chatSelection !== undefined ? { chatSelection } : {}),
         ...(resubmittedCommentIds?.length ? { resubmittedCommentIds } : {}),
         ...(clientRequestId ? { clientRequestId } : {}),
         ...(reopen === undefined ? {} : { reopen }),

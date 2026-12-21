@@ -113,7 +113,8 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     const path = `/api/issues/${issueId}`;
     const save = (assigneeAdapterOverrides: object | null) => request(app).patch(path).send({ assigneeAdapterOverrides });
     const read = () => request(app).get(path);
-    const send = () => request(app).post(`${path}/comments`).send({ body: "Continue", clientRequestId: randomUUID() });
+    const send = (chatSelection: object | null = null) => request(app).post(`${path}/comments`)
+      .send({ body: "Continue", clientRequestId: randomUUID(), chatSelection });
     const remove = (id: string) => ctx.db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, id));
     return { own, responses, deep, save, send, read, remove, install, companyId, issueId, agentId };
   }
@@ -191,7 +192,7 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     expect((await f.read()).body.assigneeAdapterOverrides).toMatchObject(chosen);
     await f.install("Alternate", "chat", ["deepseek-sample"]);
     await f.remove(f.deep.connectionId);
-    await refused(f.send(), "pi_selection_connection_unavailable", /not available/i);
+    await refused(f.send(chosen), "pi_selection_connection_unavailable", /not available/i);
     expect((await f.read()).body.assigneeAdapterOverrides).toMatchObject(chosen);
     expect(await ctx.db.select().from(issueComments).where(eq(issueComments.issueId, f.issueId))).toHaveLength(0);
   });
@@ -200,7 +201,7 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     const f = await fixture({ noChat: true });
     const stored = pick(f.deep, chat.id, "high");
     await ctx.db.update(issues).set({ assigneeAdapterOverrides: stored }).where(eq(issues.id, f.issueId));
-    await refused(f.send(), "pi_selection_model_unavailable", /does not serve/);
+    await refused(f.send(stored), "pi_selection_model_unavailable", /does not serve/);
     // A paused agent accepts the message into its outbox without starting a provider turn.
     await ctx.db.update(agents).set({
       status: "paused", runtimeConfig: { aiConnection: f.deep },
@@ -217,7 +218,7 @@ describeEmbeddedPostgres("Pi selections on a managed environment", () => {
     const chosen = pick(f.responses, open.id, "high");
     await refused(f.save(chosen), "pi_selection_gateway_unavailable", /not offered by the gateway/);
     await ctx.db.update(issues).set({ assigneeAdapterOverrides: chosen }).where(eq(issues.id, f.issueId));
-    await refused(f.send(), "pi_selection_gateway_unavailable", /not offered by the gateway/);
+    await refused(f.send(chosen), "pi_selection_gateway_unavailable", /not offered by the gateway/);
     const runId = randomUUID();
     await ctx.db.insert(heartbeatRuns).values({ id: runId, companyId: f.companyId, agentId: f.agentId,
       issueId: f.issueId, status: "succeeded", invocationSource: "on_demand" });

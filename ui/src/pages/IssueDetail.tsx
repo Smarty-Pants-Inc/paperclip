@@ -17,7 +17,7 @@ import { ownerLabel, useReadOnlyPrimaryConversation } from "@/components/Sidebar
 import { useAccountBoundMutation } from "@/hooks/useAccountBoundMutation";
 import { bindAccount } from "@/lib/account-scope";
 import { mergeWindowComments, useIssueHistoryWindow } from "../hooks/useIssueHistoryWindow";
-import type { ExecutionBlocker, IssueQueuedCommentQueue } from "@paperclipai/shared";
+import { issueChatSelection, type IssueChatSelection, type ExecutionBlocker, type IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { useCompanyLiveEvent, useTaskRunLiveUpdates } from "../context/LiveUpdatesProvider";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import { useRetryDrawn, useVerifiedTaskRetry } from "../hooks/useVerifiedTaskRetry";
@@ -6311,8 +6311,8 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
   const conversationAgent = conversation?.agent ?? agents?.find(agent => agent.id === issue?.conversationAgentId);
   const chatDraftKey = conversationAgent && issue ? `paperclip:agent-chat-draft:${issue.companyId}:${currentUserId}:${conversationAgent.id}` : null;
   const addComment = useAccountBoundMutation({
-    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, bodyFormat }: {
-      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery;
+    mutationFn: async ({ body, reopen, interrupt, attachmentIds, clientRequestId, runSettings, nativeCommand, chatDelivery, chatSelection, bodyFormat }: {
+      body: string; reopen?: boolean; interrupt?: boolean; attachmentIds?: string[]; clientRequestId?: string; runSettings?: ComposerRunSettings; nativeCommand?: "swarm"; chatDelivery?: ChatSendDelivery; chatSelection?: IssueChatSelection;
       bodyFormat?: "plain";
     }, { assertCurrentAccount }) => {
       const draft = chatDraftKey && clientRequestId ? loadDraftSubmission(chatDraftKey) : null;
@@ -6322,13 +6322,17 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       pendingCommentIssueIdRef.current = writableIssueId;
       assertCurrentAccount();
       // Conversation messages use the ordered, idempotent comments endpoint.
-      // Save the conversation's run preferences before admitting the next message.
+      // Guard both requests: the settings write against the draft, then the
+      // new comment against the canonical choice returned by that write.
+      let expected = issue?.conversationAgentId && chatSelection === undefined
+        ? issueChatSelection(issue.assigneeAdapterOverrides) : chatSelection;
       if (runSettings && issue?.conversationAgentId) {
         // Persisted task data contains display fields only. Read the complete
         // overrides before replacing them so unrelated options survive a send.
         const freshIssue = await issuesApi.getCore(writableIssueId, { cache: "no-store", fresh: true });
         assertCurrentAccount();
         const updated = await issuesApi.update(writableIssueId, {
+          expectedChatSelection: expected,
           assigneeAdapterOverrides: mergeComposerRunSettings(
             freshIssue.assigneeAdapterOverrides,
             (conversation?.agent ?? agentMap.get(issue.conversationAgentId))?.adapterType,
@@ -6338,13 +6342,14 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
           ),
         });
         assertCurrentAccount();
+        expected = issueChatSelection(updated.assigneeAdapterOverrides);
         queryClient.setQueryData(queryKeys.issues.detail(writableIssueId), updated);
       }
       // Only a person's pick is posted; with none, the server applies the agent's own default.
       const explicitDelivery = postedChatDelivery(chatDelivery);
       // The composer sends the person's exact text; the server must not decode a
       // literal `\n` in it (a single-line command or a Windows path).
-      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted, bodyFormat);
+      return issuesApi.addComment(writableIssueId, body, reopen, interrupt, attachmentIds, clientRequestId ?? createUuid(), nativeCommand, explicitDelivery, true, resubmitted, bodyFormat, expected);
     },
     onMutate: async ({ body, reopen, interrupt, clientRequestId, chatDelivery, bodyFormat }) => {
       // Start cache cancellation immediately but do not put it in front of the
@@ -6521,6 +6526,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
         current.filter(entry => entry.clientId !== context.optimisticCommentId));
     },
     onSettled: (result, _error, variables) => {
+      if (_error instanceof ApiError && _error.status === 409 && issue?.conversationAgentId) invalidateIssueDetail();
       if (result && !issueId) void queryClient.invalidateQueries({ queryKey: queryKeys.issues.comments(result.issueId) });
       if (_error) void queryClient.invalidateQueries({ queryKey: ["issues", "tree-control-state"] });
       invalidateIssueThreadLazily();
@@ -8416,6 +8422,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
       runSettings?: ComposerRunSettings,
       nativeCommand?: "swarm",
       delivery?: ChatSendDelivery,
+      chatSelection?: IssueChatSelection,
     ) => {
       if (!nativeCommand && !body.trim() && !attachmentIds?.length) {
         throw new Error("Write a message or attach a file before sending.");
@@ -8434,7 +8441,7 @@ export function TaskDetailSurface({ conversation, tasksTab }: { tasksTab?: TaskS
               bodyFormat,
             }).then(result => result.comment ?? undefined)
           : addComment.mutateAsync({ body, reopen, attachmentIds, clientRequestId, runSettings,
-              chatDelivery: issue?.conversationAgentId ? delivery : undefined, bodyFormat });
+              chatDelivery: issue?.conversationAgentId ? delivery : undefined, chatSelection, bodyFormat });
       pendingCommentSubmissionRef.current = submission;
       try {
         return await submission;

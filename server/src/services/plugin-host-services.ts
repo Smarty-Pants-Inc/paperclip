@@ -49,6 +49,7 @@ import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { notFound } from "../errors.js";
 import { issueService } from "./issues.js";
+import { assertPickWrite, handoffOverrides } from "./person-pick.js";
 import { assertAgentTaskModelPolicy, hasPiTaskModelChoice } from "../adapters/pi-model-selection.js";
 import { HttpError } from "../errors.js";
 import { isModelPolicyConfigured, type ModelPolicyPoint } from "./model-policy.js";
@@ -2243,11 +2244,14 @@ export function buildHostServices(
         if (assigneeAgentId !== existing.assigneeAgentId && typeof assigneeAgentId === "string") {
           await assertPluginOriginMayControlAgent(companyId, assigneeAgentId, "tasks:assign", actorUserId);
         }
-        if (patch.assigneeAdapterOverrides !== undefined || assigneeAgentId !== existing.assigneeAgentId) {
-          // Omission carries the saved override to a new assignee; an explicit clear does not.
-          const overrides = patch.assigneeAdapterOverrides !== undefined
-            ? patch.assigneeAdapterOverrides : existing.assigneeAdapterOverrides;
-          await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
+        if (patch.assigneeAdapterOverrides !== undefined) {
+          const overrides = patch.assigneeAdapterOverrides as Record<string, unknown> | null;
+          if (assigneeAgentId !== existing.assigneeAgentId) {
+            await assertPluginTaskModelPolicy(companyId, assigneeAgentId,
+              handoffOverrides(existing.assigneeAdapterOverrides, overrides), "task_reassign");
+          } else if (assertPickWrite(existing, overrides, null)) {
+            await assertPluginTaskModelPolicy(companyId, assigneeAgentId, overrides, "task_reassign");
+          }
         }
         const updated = (await issues.update(params.issueId, {
           ...(patch as any),

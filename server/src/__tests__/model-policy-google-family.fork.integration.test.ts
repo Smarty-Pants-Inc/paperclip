@@ -1,14 +1,16 @@
 // Fork-only suite: a pinned model policy may admit a Google (Gemini) connection's picks, and an
 // Antigravity hire carries its effort in its model ID. Real routes and real PostgreSQL; the pinned
 // policy files are made up in a temporary directory and set only for the test.
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import request from "supertest";
 import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, expect, it } from "vitest";
-import { agents, issues } from "@paperclipai/db";
+import { agents, authUsers, environments, instanceSettings, issues } from "@paperclipai/db";
+import { aiConnectionService } from "../services/ai-connections.js";
+import { writeSelectionCatalog } from "./helpers/selection-catalog.js";
 import { agentRoutes } from "../routes/agents.js";
 import { issueRoutes } from "../routes/issues.js";
 import {
@@ -107,10 +109,12 @@ describeEmbeddedPostgres("model policy: a Google pick through the real hire and 
     return agent!;
   }
 
-  function assignTask(companyId: string, callerId: string, assigneeId: string, pick: Pick) {
+  function assignTask(companyId: string, callerId: string, assigneeId: string, pick: Pick, owner?: Awaited<ReturnType<typeof seed>>["actor"]) {
     const app = routeApp(ctx.db, {
       type: "agent",
       agentId: callerId,
+      onBehalfOfUserId: owner?.userId,
+      onBehalfOfMemberships: owner?.memberships,
       companyId,
       source: "agent_jwt",
     } as never, issueRoutes);
@@ -145,11 +149,32 @@ describeEmbeddedPostgres("model policy: a Google pick through the real hire and 
   }, 60_000);
 
   it("(b) a Pi agent on a Google connection gets the Google pick and is refused the Anthropic pick", async () => {
+    // The policy permits this pick. Admission also needs an installed account
+    // and the exact model under its protocol in the environment's catalog.
+    const id = "gemini-made-up-pro";
+    const googlePick = { model: "paperclip/" + id, thinking: "xhigh", provider_family: "google" };
     pinPolicy("google-and-anthropic.json", [googlePick, anthropicPick]);
-    const { companyId, caller } = await seed();
+    const { companyId, caller, userId, actor } = await seed();
     const assignee = await piAgent(companyId, "google");
-
-    const admitted = await assignTask(companyId, caller.id, assignee.id, googlePick);
+    await ctx.db.insert(instanceSettings).values({}).onConflictDoNothing();
+    await ctx.db.insert(authUsers).values({ id: userId, name: "Operator", email: userId + "@example.test",
+      createdAt: new Date(), updatedAt: new Date() });
+    const [environment] = await ctx.db.insert(environments).values({ name: "Design", driver: "sandbox" }).returning();
+    await writeSelectionCatalog(root, [id]);
+    const connection = await aiConnectionService(ctx.db).save(companyId, userId, {
+      name: "Design", method: "api_key", provider: "google", ownership: "shared", agentIds: [assignee.id], allAgents: false,
+      routing: { kind: "gateway", baseUrl: "http://127.0.0.1:1", protocol: "responses", auth: "none", models: [{ id }] },
+    }, randomUUID());
+    await ctx.db.update(agents).set({ defaultEnvironmentId: environment!.id,
+      adapterConfig: { provider: "pi_rpc", model: googlePick.model, piRpcThinkingLevel: googlePick.thinking },
+      runtimeConfig: { aiConnection: { ...connection, provider: "google", method: "api_key", mode: "shared" } },
+    }).where(eq(agents.id, assignee.id));
+    const previous = process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT;
+    process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = JSON.stringify({ [environment!.id]: root });
+    const admitted = await Promise.resolve(assignTask(companyId, caller.id, assignee.id, googlePick, actor)).finally(() => {
+      if (previous === undefined) delete process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT;
+      else process.env.PAPERCLIP_RUNNER_REMOTE_PROVIDER_PACK_PATH_BY_ENVIRONMENT = previous;
+    });
     expect(admitted.status, JSON.stringify(admitted.body)).toBe(201);
     const [task] = await ctx.db.select().from(issues).where(eq(issues.id, admitted.body.id));
     expect(task?.assigneeAgentId).toBe(assignee.id);
@@ -166,7 +191,7 @@ describeEmbeddedPostgres("model policy: a Google pick through the real hire and 
       allowed: [{ model: googlePick.model, thinking: googlePick.thinking }],
     });
     expect(refused.body.error).toContain(googlePick.model);
-    expect(refused.body.error).toContain("Allowed for role designer (row designer) on its google connection: google/gemini-made-up-pro at xhigh.");
+    expect(refused.body.error).toContain("Allowed for role designer (row designer) on its google connection: paperclip/gemini-made-up-pro at xhigh.");
     expect(refused.body.details.allowed).toEqual([{ model: googlePick.model, thinking: googlePick.thinking }]);
     expect(await ctx.db.select().from(issues).where(eq(issues.companyId, companyId))).toHaveLength(1);
   }, 60_000);

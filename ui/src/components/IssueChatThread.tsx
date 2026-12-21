@@ -665,6 +665,7 @@ interface IssueChatThreadProps {
     runSettings?: ComposerRunSettings,
     nativeCommand?: "swarm",
     chatDelivery?: import("@/lib/composer-draft").ChatSendDelivery,
+    chatSelection?: import("@paperclipai/shared").IssueChatSelection,
   ) => Promise<IssueComment | void>;
   onCancelRun?: () => Promise<void>;
   stopPending?: boolean;

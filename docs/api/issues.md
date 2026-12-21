@@ -171,6 +171,12 @@ Structured coordination fields on `POST /api/companies/{companyId}/issues` and `
 
 ## Update Issue
 
+A task's responsible person, or the owner of a chat, can choose a shared
+`assigneeAdapterOverrides.aiConnection` with the model and level. Do not send
+`personPick`: the server records the choice and who made it. To return to the
+agent default, set `assigneeAdapterOverrides` to `null`. An agent cannot replace
+or clear a person's choice. A change of assignee clears the choice and its record.
+
 ```
 PATCH /api/issues/{issueId}
 Headers: X-Paperclip-Run-Id: {runId}
@@ -355,6 +361,13 @@ GET /api/issues/{issueId}/comments
 ```
 
 ### Add Comment
+
+For a chat, send `chatSelection` with the model and level fields in
+`adapterConfig` and the selected `aiConnection`, or `null` for the agent default.
+When changing settings before sending, include the original choice as
+`expectedChatSelection` on the issue PATCH, then send the saved choice with the
+comment. If the choice has changed, the server returns `409 chat_selection_changed`
+without posting. An accepted `clientRequestId` still returns its original receipt.
 
 ```
 POST /api/issues/{issueId}/comments

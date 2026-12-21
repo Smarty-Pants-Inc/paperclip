@@ -2,6 +2,7 @@ import { assertAgentInteraction } from "./agent-interaction-policy.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
 import { recordTaskContentWithdrawn } from "./managed-ai-session-personal-use.js";
 import { instancePublicOrigin, mayContainInventedHostLink, relativizeInventedHostLinks } from "./agent-invented-host-links.js";
+import { personPickUser, preparePickWrite, rejectClientPickRecord } from "./person-pick.js";
 import { currentPluginInteractionOrigin } from "./plugin-interaction-context.js";
 import type { IssueDisplayStatus, IssueInboxArchiveFilter } from "@paperclipai/shared";
 import { issueDisplayStatusSql, issueStatusProjectionFields } from "./issue-display-status.js";
@@ -2216,6 +2217,7 @@ async function assertExecutionTaskParent(db: Db, companyId: string, parentId?: s
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 // `originIssueId` is server-derived provenance; callers cannot supply it.
 type IssueCreateInput = Omit<typeof issues.$inferInsert, "companyId" | "title" | "titleNeedsGeneration" | "workspaceSelection" | "originIssueId"> & {
+  [personPickUser]?: string | null;
   /** Defaults to `flatten` (agent/automation limit). Board-user routes pass `allow_nested`. */
   parentDepthPolicy?: IssueParentDepthPolicy;
   /**
@@ -12192,10 +12194,12 @@ export function issueService(db: Db) {
       data: IssueCreateInput,
       dbOrTx: Db | DbTransaction = db,
     ) => {
+      rejectClientPickRecord(data.assigneeAdapterOverrides);
       const pluginOrigin = currentPluginInteractionOrigin();
       if (pluginOrigin) data = { ...data, createdByAgentId: pluginOrigin.agentId,
         createdByUserId: null, actorRunId: pluginOrigin.runId ?? data.actorRunId };
       const {
+        [personPickUser]: picker,
         workspaceSelection: rawWorkspaceSelection,
         workspaceSelectionSource: rawWorkspaceSelectionSource = "explicit",
         workspaceSelectionActor,
@@ -12874,6 +12878,13 @@ export function issueService(db: Db) {
           originKind: issueData.originKind ?? "manual",
           isExplicitBoardHandoff: trustedBoardHandoff,
         });
+        if (issueData.assigneeAdapterOverrides) {
+          issueData.assigneeAdapterOverrides = await preparePickWrite(tx as unknown as Db, {
+            companyId, responsibleUserId, projectId: issueData.projectId, executionPolicy: issueData.executionPolicy,
+            executionWorkspaceSettings, assigneeAgentId: issueData.assigneeAgentId,
+            conversationAgentId: issueData.conversationAgentId, conversationUserId: issueData.conversationUserId,
+          }, issueData.assigneeAdapterOverrides, pluginOrigin ? null : picker, false);
+        }
         const values = {
           ...issueData,
           scope: derivedScope,
@@ -13379,6 +13390,7 @@ export function issueService(db: Db) {
       data: Partial<typeof issues.$inferInsert> & {
         labelIds?: string[];
         kvLabelsPatch?: Record<string, string | null>;
+        [personPickUser]?: string | null;
         beforeLockedUpdate?: (
           tx: any,
           lockedIssue: typeof issues.$inferSelect,
@@ -13492,6 +13504,7 @@ export function issueService(db: Db) {
       const {
         labelIds: nextLabelIds,
         kvLabelsPatch,
+        [personPickUser]: picker,
         beforeLockedUpdate,
         blockedByIssueIds,
         actorAgentId,
@@ -14091,6 +14104,15 @@ export function issueService(db: Db) {
         }
         const assigneeChanged = (patch.assigneeAgentId !== undefined && patch.assigneeAgentId !== receiptExisting.assigneeAgentId)
           || (patch.assigneeUserId !== undefined && patch.assigneeUserId !== receiptExisting.assigneeUserId);
+        if (assigneeChanged || patch.assigneeAdapterOverrides !== undefined) {
+          patch.assigneeAdapterOverrides = await preparePickWrite(tx as Db, {
+            ...receiptExisting, assigneeAgentId: lockedNextAssigneeAgentId,
+            projectId: patch.projectId === undefined ? receiptExisting.projectId : patch.projectId,
+            executionPolicy: patch.executionPolicy === undefined ? receiptExisting.executionPolicy : patch.executionPolicy,
+            executionWorkspaceSettings: patch.executionWorkspaceSettings === undefined
+              ? receiptExisting.executionWorkspaceSettings : patch.executionWorkspaceSettings,
+          }, patch.assigneeAdapterOverrides, currentPluginInteractionOrigin() ? null : picker, assigneeChanged);
+        }
         if (assigneeChanged) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
           if (receiptExisting.assigneeAgentId) {
@@ -14956,6 +14978,7 @@ export function issueService(db: Db) {
           .set({
             assigneeAgentId: agentId,
             assigneeUserId: null,
+            assigneeAdapterOverrides: sql`case when ${issues.assigneeAgentId} = ${agentId} then ${issues.assigneeAdapterOverrides} end`,
             checkoutRunId,
             executionRunId: checkoutRunId,
             status: "in_progress",
@@ -15126,6 +15149,7 @@ export function issueService(db: Db) {
           const now = new Date();
           const adoptionSet: Record<string, unknown> = {
             assigneeAgentId: agentId,
+            assigneeAdapterOverrides: sql`case when ${issues.assigneeAgentId} = ${agentId} then ${issues.assigneeAdapterOverrides} end`,
             checkoutRunId,
             executionRunId: checkoutRunId,
             executionAgentNameKey: null,
@@ -15416,6 +15440,7 @@ export function issueService(db: Db) {
           .set({
             status: releaseStatus,
             assigneeAgentId: isTerminal ? existing.assigneeAgentId : null,
+            ...(!isTerminal ? { assigneeAdapterOverrides: null } : {}),
             checkoutRunId: null,
             executionRunId: null,
             executionAgentNameKey: null,
@@ -15481,6 +15506,7 @@ export function issueService(db: Db) {
         };
         if (options.clearAssignee) {
           patch.assigneeAgentId = null;
+          patch.assigneeAdapterOverrides = null;
         }
 
         await notifyStatusCardIssueChange(tx, existing.companyId);

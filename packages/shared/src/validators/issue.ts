@@ -440,6 +440,11 @@ export const issueAssigneeAdapterOverridesSchema = z
   })
   .strict();
 
+const chatSelectionSchema = issueAssigneeAdapterOverridesSchema.pick({
+  adapterConfig: true,
+  aiConnection: true,
+}).nullable();
+
 const issueExecutionStagePrincipalBaseSchema = z.object({
   type: z.enum(["agent", "user"]),
   agentId: z.string().guid().optional().nullable(),
@@ -1163,6 +1168,8 @@ export const updateIssueSchema = objectWithoutDefaults(
   .partial()
   .extend({
     expectedStatusVersion: z.number().int().nonnegative().optional(),
+    /** The saved choice the chat composer saw before applying new settings. */
+    expectedChatSelection: chatSelectionSchema.optional(),
     /** Reject a policy write if the policy changed after the caller read it. */
     expectedExecutionPolicy: z.record(z.string(), z.unknown()).optional().nullable(),
     /** Reject a stage decision unless this stage is still pending with the caller as its active participant. */
@@ -1418,6 +1425,7 @@ export const addIssueCommentSchema = z.object({
    */
   nativeCommand: z.literal("swarm").optional(),
   chatDelivery: chatDeliveryChoiceSchema.optional(),
+  chatSelection: chatSelectionSchema.optional(),
   /**
    * The body is exactly what the person entered in the board composer. The
    * route stores it as sent, without the legacy recovery that turns a literal
