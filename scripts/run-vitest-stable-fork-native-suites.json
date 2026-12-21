@@ -33,5 +33,7 @@
   "server/src/services/native-runtime/native-adopted-runner-exit-continuation.pi.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
+  "server/src/__tests__/new-session-reason-server-path.fork.integration.test.ts",
+  "server/src/services/native-runtime/native-new-session-reason.fork.integration.test.ts"
 ]
