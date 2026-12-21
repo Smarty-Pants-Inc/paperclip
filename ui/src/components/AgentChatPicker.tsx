@@ -16,7 +16,8 @@ export interface AgentChatPickerProps {
   loading?: boolean;
   error?: Error | null;
   onRetry?: () => void;
-  existingChatAgentIds?: readonly string[];
+  /** Agents with a saved conversation; null while the chat list is still loading (no label). */
+  existingChatAgentIds?: readonly string[] | null;
   unreadMessageCounts?: ReadonlyMap<string, number>;
   renderAgentIcon?: (agent: Agent) => ReactNode;
   trigger?: ReactNode;
@@ -39,7 +40,7 @@ export function AgentChatPicker({ open, onOpenChange, trigger, ...props }: Agent
 }
 
 function AgentChatPickerResults({ agents, onSelect, onComplete, loading, error, onRetry, existingChatAgentIds, unreadMessageCounts, renderAgentIcon }: Omit<AgentChatPickerProps, "open" | "onOpenChange"> & { onComplete: () => void }) {
-  const existingIds = useMemo(() => new Set(existingChatAgentIds), [existingChatAgentIds]);
+  const existingIds = useMemo(() => new Set(existingChatAgentIds ?? undefined), [existingChatAgentIds]);
   const mounted = useRef(false);
   const selection = useRef<AbortController | null>(null);
   useEffect(() => {

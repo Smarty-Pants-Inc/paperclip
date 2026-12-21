@@ -39,7 +39,7 @@ export function CoordinatorAgentSwitcher({ agent }: { agent: Agent }) {
       loading={agents.isPending}
       error={agents.error}
       onRetry={() => { void agents.refetch(); }}
-      existingChatAgentIds={chatAgentIds.existing}
+      existingChatAgentIds={chats.data === undefined ? null : chatAgentIds.existing}
       unreadMessageCounts={chatAgentIds.unread}
       onSelect={next => { navigate(`/chats/${encodeURIComponent(agentRouteRef(next))}`); }}
     />
