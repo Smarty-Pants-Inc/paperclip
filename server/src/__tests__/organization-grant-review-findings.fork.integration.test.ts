@@ -23,6 +23,7 @@ import {
   toolProfiles,
 } from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
+import { environmentRoutes } from "../routes/environments.js";
 import { secretRoutes } from "../routes/secrets.js";
 import { toolAccessRoutes } from "../routes/tool-access.js";
 import { toolGatewayRoutes } from "../routes/tool-gateway.js";
@@ -1785,6 +1786,168 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         expect(removed.removal.secretsRetainedShared).toBe(1);
       } finally {
         await provider.close();
+      }
+    });
+  });
+
+  // A local port nothing listens on, so an SSH probe fails at once.
+  async function closedPort() {
+    const server = createServer();
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("Expected a TCP address");
+    await new Promise<void>((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
+    return address.port;
+  }
+
+  function environmentsApp() {
+    return boardApp(environmentRoutes(db));
+  }
+
+  function sshConfig(port: number, privateKeySecretId: string) {
+    return {
+      host: "127.0.0.1", port, username: "synthetic", remoteWorkspacePath: "/synthetic", strictHostKeyChecking: false,
+      privateKeySecretRef: { type: "secret_ref", secretId: privateKeySecretId, version: "latest" },
+    };
+  }
+
+  // Binds a secret to a new SSH environment as its private key.
+  function bindToEnvironment(companyId: string, port: number, secretId: string) {
+    return request(environmentsApp()).post(`/api/companies/${companyId}/environments`)
+      .send({ name: `Environment ${randomUUID()}`, driver: "ssh", config: sshConfig(port, secretId) });
+  }
+
+  // Reads a secret with no binding: a draft SSH probe resolves its private key directly.
+  function readInDraftProbe(companyId: string, port: number, secretId: string) {
+    return request(environmentsApp()).post(`/api/companies/${companyId}/environments/probe-config`)
+      .send({ driver: "ssh", config: sshConfig(port, secretId) });
+  }
+
+  // The refs an older sign-in wrote: the same refs, without the mark.
+  async function asAnOlderSignInLeftIt(connectionId: string) {
+    const unmark = <T extends { madeByConnection?: true }>(refs: T[]) => refs.map(({ madeByConnection: _mark, ...ref }) => ref);
+    const row = await connectionRow(db, connectionId);
+    await db.update(toolConnections).set({ credentialSecretRefs: unmark(row.credentialSecretRefs) })
+      .where(eq(toolConnections.id, connectionId));
+    for (const grant of await db.select().from(connectionGrants).where(eq(connectionGrants.connectionId, connectionId))) {
+      await db.update(connectionGrants).set({ credentialSecretRefs: unmark(grant.credentialSecretRefs) })
+        .where(eq(connectionGrants.id, grant.id));
+    }
+  }
+
+  describe("25: an older sign-in's tokens, which carry no mark, then Remove", () => {
+    it("(s) the kept tokens can be neither bound to an environment nor read by a draft probe; the hand-made secret an edit placed at oauth.client_secret can be both", async () => {
+      const company = await createCompany(db);
+      await db.insert(companyMemberships).values({
+        companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
+      });
+      const port = await closedPort();
+      const handMadeValue = synthetic();
+      const handMade = await createSecretThroughRoute(db, company.id, handMadeValue, `tool_app.${randomUUID()}.oauth_client_secret`);
+      const provider = await startOAuthMcpServer();
+      try {
+        const app = toolAccessApp(db);
+        const connected = await request(app).post(`/api/companies/${company.id}/tools/apps/connect`)
+          .send({ link: `${provider.origin}/mcp`, name: `Signed in ${randomUUID()}`, grantKind: "organization" });
+        expect(connected.status, JSON.stringify(connected.body?.error ?? null)).toBe(201);
+        const connectionId = connected.body.connectionId as string;
+        const state = new URL(connected.body.auth.startUrl).searchParams.get("state");
+        expect(state).toBeTruthy();
+        const completed = await request(app).get("/api/tools/oauth/callback")
+          .query({ state, code: "synthetic-code", iss: provider.origin });
+        expect(completed.status, JSON.stringify(completed.body?.error ?? null)).toBe(200);
+        const finished = await request(app).post(`/api/companies/${company.id}/tools/apps/${connectionId}/finish`)
+          .send({ enabledCatalogEntryIds: completed.body.catalog.map((entry: { id: string }) => entry.id), askFirstCatalogEntryIds: [], access: "all_agents" });
+        expect(finished.status, JSON.stringify(finished.body?.error ?? null)).toBe(200);
+
+        await asAnOlderSignInLeftIt(connectionId);
+        const tokenRefs = (await connectionRow(db, connectionId)).credentialSecretRefs.filter((ref) => ref.configPath.startsWith("oauth."));
+        expect(tokenRefs.map((ref) => ref.configPath).sort()).toEqual(["oauth.access_token", "oauth.refresh_token"]);
+        const grantRefs = (await allGrants(connectionId)).flatMap((grant) => grant.credentialSecretRefs);
+        expect([...tokenRefs, ...grantRefs].some((ref) => ref.madeByConnection === true)).toBe(false);
+        const tokens = Object.fromEntries(tokenRefs.map((ref) => [ref.configPath, ref.secretId]));
+        expect((await companyScopedIds(Object.values(tokens))).sort()).toEqual(Object.values(tokens).sort());
+
+        // While the connection holds them, neither token can be bound or read without a binding.
+        for (const secretId of Object.values(tokens)) {
+          expect((await bindToEnvironment(company.id, port, secretId)).status).toBe(403);
+          expect((await readInDraftProbe(company.id, port, secretId)).status).toBe(403);
+        }
+
+        const read = await request(app).get(`/api/tool-connections/${connectionId}`);
+        expect(read.status).toBe(200);
+        const patch = await patchConnection(db, connectionId, {
+          credentialSecretRefs: [...read.body.credentialSecretRefs, oauthClientSecretRef(handMade.id)],
+        });
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+
+        const removed = await removeThroughRoute(connectionId);
+        expect(removed.removal.secretsRevoked).toBe(0);
+        expect(removed.removal.secretsRetainedShared).toBe(3);
+
+        // Removal keeps the tokens; the bind and the read stay refused.
+        const after: Record<string, { bind: number; read: number }> = {};
+        for (const [path, secretId] of Object.entries(tokens)) {
+          expect(await db.select({ id: companySecrets.id }).from(companySecrets).where(eq(companySecrets.id, secretId))).toHaveLength(1);
+          after[path] = {
+            bind: (await bindToEnvironment(company.id, port, secretId)).status,
+            read: (await readInDraftProbe(company.id, port, secretId)).status,
+          };
+        }
+        expect(after).toEqual({
+          "oauth.access_token": { bind: 403, read: 403 },
+          "oauth.refresh_token": { bind: 403, read: 403 },
+        });
+
+        // The hand-made secret at oauth.client_secret is not a sign-in token: it stays usable.
+        await expectSecretKept(company.id, handMade.id, handMadeValue);
+        const bound = await bindToEnvironment(company.id, port, handMade.id);
+        expect(bound.status, JSON.stringify(bound.body?.error ?? null)).toBe(201);
+        const probed = await readInDraftProbe(company.id, port, handMade.id);
+        expect(probed.status, JSON.stringify(probed.body?.error ?? null)).toBe(200);
+        expect(probed.body.ok).toBe(false);
+      } finally {
+        await provider.close();
+      }
+    });
+
+    it("(s) guard: a hand-made secret an environment already holds, which an edit then placed at oauth.access_token, still reaches that environment after Remove", async () => {
+      const company = await createCompany(db);
+      await db.insert(companyMemberships).values({
+        companyId: company.id, principalType: "user", principalId: BOARD_USER, status: "active", membershipRole: "admin",
+      });
+      const port = await closedPort();
+      const heldValue = synthetic();
+      const held = await createSecretThroughRoute(db, company.id, heldValue, `tool_app.${randomUUID()}.oauth_access_token`);
+      const environment = await bindToEnvironment(company.id, port, held.id);
+      expect(environment.status, JSON.stringify(environment.body?.error ?? null)).toBe(201);
+      const probeSaved = () => request(environmentsApp()).post(`/api/environments/${environment.body.id}/probe`)
+        .query({ companyId: company.id }).send({});
+      const before = await probeSaved();
+      expect(before.status, JSON.stringify(before.body?.error ?? null)).toBe(200);
+
+      const first = await createSecretThroughRoute(db, company.id, synthetic());
+      const remote = await startRecordingMcpServer();
+      try {
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialRefs: [headerRef(first.id)],
+        });
+        const patch = await patchConnection(db, connection.id, {
+          credentialSecretRefs: [secretRef(first.id), { ...secretRef(held.id, "oauth.access_token"), required: false, label: "OAuth access token" }],
+        });
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        expect((await bindToEnvironment(company.id, port, held.id)).status).toBe(403);
+
+        const removed = await removeThroughRoute(connection.id);
+        expect(removed.removal.secretsRevoked).toBe(0);
+
+        await expectSecretKept(company.id, held.id, heldValue);
+        const after = await probeSaved();
+        expect(after.status, JSON.stringify(after.body?.error ?? null)).toBe(200);
+        expect(after.body).toMatchObject({ ok: before.body.ok, driver: "ssh" });
+      } finally {
+        await remote.close();
       }
     });
   });
