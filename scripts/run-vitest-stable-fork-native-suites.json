@@ -31,5 +31,6 @@
   "server/src/services/native-runtime/sandbox-runner-boot-proof.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-declared-pack-successor.fork.integration.test.ts",
   "server/src/services/native-runtime/pi-pack-successor-cold-resume.fork.integration.test.ts",
-  "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts"
+  "server/src/services/native-runtime/native-provider-state-inspection-log.fork.integration.test.ts",
+  "server/src/__tests__/native-github-launchers-grant-gating.fork.integration.test.ts"
 ]
