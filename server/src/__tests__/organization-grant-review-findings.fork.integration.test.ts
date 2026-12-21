@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import express from "express";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import request from "supertest";
@@ -8,6 +9,7 @@ import {
   agents,
   companies,
   companyMemberships,
+  companySecretBindings,
   companySecretProposals,
   companySecrets,
   connectionGrants,
@@ -1950,6 +1952,165 @@ describeEmbeddedPostgres("a shared connection's organization grant stays correct
         const after = await probeSaved();
         expect(after.status, JSON.stringify(after.body?.error ?? null)).toBe(200);
         expect(after.body).toMatchObject({ ok: before.body.ok, driver: "ssh" });
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  // An edit that sends both lists asks for both. Where the headers name a
+  // credential and the secret refs leave its path out, the header's secret and
+  // version as sent are what the edit asks for, and the stored ref and the
+  // organization grant take them. Where both lists name one path with another
+  // secret or version, the edit asks for two things that cannot both be
+  // stored: it is refused before anything is written. Lists that name what
+  // the row already holds there, sent back as they are, are not refused.
+  describe("26: an edit of both lists at a header's path", () => {
+    // A shared or fallback connection whose header is pinned to version 1 of a
+    // secret that has a version 2, in both lists, with a second header.
+    async function pinnedConnection(companyId: string, url: string, policy: "shared" | "per_user_with_fallback") {
+      const values = { first: synthetic(), second: synthetic(), extra: synthetic() };
+      const pinned = await createSecretThroughRoute(db, companyId, values.first);
+      await rotateThroughRoute(pinned.id, values.second);
+      const extra = await createSecretThroughRoute(db, companyId, values.extra);
+      const connection = await createConnectionThroughRoute(db, companyId, {
+        config: { url },
+        credentialPolicy: policy,
+        credentialRefs: [{ ...headerRef(pinned.id), version: 1 }, headerRef(extra.id, EXTRA_HEADER_PATH, "X-Extra-Key", null)],
+        credentialSecretRefs: [{ ...secretRef(pinned.id), versionSelector: 1 }, secretRef(extra.id, EXTRA_HEADER_PATH)],
+      });
+      return { connection, pinned, extra, values };
+    }
+
+    // What each list and the default organization grant name at the header's path.
+    async function atHeaderPath(connectionId: string) {
+      const row = await connectionRow(db, connectionId);
+      const grant = await defaultOrganizationGrant(db, connectionId);
+      const header = row.credentialRefs.find((ref) => ref.name === HEADER_PATH);
+      const secret = (refs: Array<{ configPath: string; secretId: string; versionSelector?: unknown }>) => refs
+        .filter((ref) => ref.configPath === HEADER_PATH).map((ref) => `${ref.secretId}@${ref.versionSelector ?? "latest"}`);
+      return {
+        header: header ? `${header.secretId}@${header.version ?? "latest"}` : null,
+        connection: secret(row.credentialSecretRefs),
+        grant: secret(grant.credentialSecretRefs),
+      };
+    }
+
+    it.each(["shared", "per_user_with_fallback"] as const)("(%s) headers that move the pinned header to latest, with secret refs that leave its path out, store latest in both lists and on the grant, and the agent call sends version 2", async (policy) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, pinned, extra, values } = await pinnedConnection(company.id, remote.url, policy);
+        const patch = await patchConnection(db, connection.id, {
+          credentialRefs: [headerRef(pinned.id), headerRef(extra.id, EXTRA_HEADER_PATH, "X-Extra-Key", null)],
+          credentialSecretRefs: [secretRef(extra.id, EXTRA_HEADER_PATH)],
+        });
+        expect({ status: patch.status, stored: await atHeaderPath(connection.id) }).toEqual({
+          status: 200,
+          stored: { header: `${pinned.id}@latest`, connection: [`${pinned.id}@latest`], grant: [`${pinned.id}@latest`] },
+        });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: values.second, extra: values.extra });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: values.second, extra: values.extra });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(["version", "secret"] as const)("(shared) headers and secret refs that name another %s at the header's path are refused, and nothing is stored", async (difference) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const { connection, pinned, extra, values } = await pinnedConnection(company.id, remote.url, "shared");
+        const other = await createSecretThroughRoute(db, company.id, synthetic());
+        const tracked = [pinned.id, extra.id, other.id];
+        const before = await wholeState(connection.id, tracked);
+        const patch = await patchConnection(db, connection.id, {
+          credentialRefs: [
+            difference === "version" ? headerRef(pinned.id) : { ...headerRef(other.id), version: 1 },
+            headerRef(extra.id, EXTRA_HEADER_PATH, "X-Extra-Key", null),
+          ],
+          credentialSecretRefs: [{ ...secretRef(pinned.id), versionSelector: 1 }, secretRef(extra.id, EXTRA_HEADER_PATH)],
+        });
+        expect({ status: patch.status, code: patch.body?.details?.code ?? null, unchanged: isDeepStrictEqual(await wholeState(connection.id, tracked), before) })
+          .toEqual({ status: 422, code: "credential_lists_disagree", unchanged: true });
+        await expectRefreshSendsWith(db, connection.id, remote, { authorization: values.first, extra: values.extra });
+        await expectCallSucceedsWith(db, company.id, connection.id, remote, { authorization: values.first, extra: values.extra });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it("(guard) a row whose lists disagree, left so by a policy change with no credential edit, answers 200 when both lists are sent back as read", async () => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const pinned = await createSecretThroughRoute(db, company.id, synthetic());
+        await rotateThroughRoute(pinned.id, synthetic());
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url },
+          credentialPolicy: "per_user",
+          credentialRefs: [headerRef(pinned.id)],
+          credentialSecretRefs: [{ ...secretRef(pinned.id), versionSelector: 1 }],
+        });
+        const switched = await patchConnection(db, connection.id, { credentialPolicy: "shared" });
+        expect(switched.status, JSON.stringify(switched.body?.error ?? null)).toBe(200);
+        const read = await request(toolAccessApp(db)).get(`/api/tool-connections/${connection.id}`);
+        expect(read.status).toBe(200);
+        expect(read.body.credentialRefs[0].version ?? "latest").toBe("latest");
+        const patch = await patchConnection(db, connection.id, {
+          credentialRefs: read.body.credentialRefs, credentialSecretRefs: read.body.credentialSecretRefs,
+        });
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+      } finally {
+        await remote.close();
+      }
+    });
+  });
+
+  describe("27: what an edit stores, read back", () => {
+    it("(shared) a rename that commits while a pin edit of the credentials waits for the row keeps its name, and the pin is stored", async () => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const pinned = await createSecretThroughRoute(db, company.id, synthetic());
+        await rotateThroughRoute(pinned.id, synthetic());
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialRefs: [headerRef(pinned.id)], credentialSecretRefs: [secretRef(pinned.id)],
+        });
+        const renamed = `Renamed ${randomUUID()}`;
+        const [rename, pin] = await inLockOrder(connection.id, [
+          () => patchConnection(db, connection.id, { name: renamed }),
+          () => patchConnection(db, connection.id, { credentialSecretRefs: [{ ...secretRef(pinned.id), versionSelector: 1 }] }),
+        ]);
+        const row = await connectionRow(db, connection.id);
+        expect({
+          answers: [rename!.status, pin!.status],
+          name: row.name,
+          pin: row.credentialSecretRefs.map((ref) => `${ref.configPath}=${ref.secretId}@${ref.versionSelector ?? "latest"}`),
+        }).toEqual({ answers: [200, 200], name: renamed, pin: [`${HEADER_PATH}=${pinned.id}@1`] });
+      } finally {
+        await remote.close();
+      }
+    });
+
+    it.each(["shared", "per_user_with_fallback"] as const)("(%s) an edit that changes only a secret ref's label stores it on the connection, on the organization grant and on the binding", async (policy) => {
+      const company = await createCompany(db);
+      const remote = await startRecordingMcpServer();
+      try {
+        const secret = await createSecretThroughRoute(db, company.id, synthetic());
+        const connection = await createConnectionThroughRoute(db, company.id, {
+          config: { url: remote.url }, credentialPolicy: policy, credentialRefs: [headerRef(secret.id)], credentialSecretRefs: [secretRef(secret.id)],
+        });
+        const patch = await patchConnection(db, connection.id, { credentialSecretRefs: [{ ...secretRef(secret.id), label: "Relabelled key" }] });
+        expect(patch.status, JSON.stringify(patch.body?.error ?? null)).toBe(200);
+        const labelAt = (refs: Array<{ configPath: string; label?: string | null }>) => refs.filter((ref) => ref.configPath === HEADER_PATH).map((ref) => ref.label ?? null);
+        const bindings = await db.select().from(companySecretBindings).where(and(
+          eq(companySecretBindings.targetType, "tool_connection"), eq(companySecretBindings.targetId, connection.id), eq(companySecretBindings.configPath, HEADER_PATH)));
+        expect({
+          connection: labelAt((await connectionRow(db, connection.id)).credentialSecretRefs),
+          grant: labelAt((await defaultOrganizationGrant(db, connection.id)).credentialSecretRefs),
+          binding: bindings.map((binding) => binding.label),
+        }).toEqual({ connection: ["Relabelled key"], grant: ["Relabelled key"], binding: ["Relabelled key"] });
       } finally {
         await remote.close();
       }
