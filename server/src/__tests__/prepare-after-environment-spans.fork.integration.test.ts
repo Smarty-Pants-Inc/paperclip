@@ -14,6 +14,7 @@ import {
   sha256DirectoryTree,
 } from "../services/native-runtime/native-session-executor.js";
 import { canonicalProviderPackJson } from "../services/native-runtime/remote-provider-pack-verification.js";
+import { redactEventPayload } from "../redaction.js";
 
 const sha = (value: string | Buffer) => `sha256:${createHash("sha256").update(value).digest("hex")}`;
 
@@ -217,4 +218,20 @@ describe("prepare_after_environment child spans", () => {
     expect(serialized).not.toContain(workspace);
     expect(serialized).not.toContain(root);
   }, 60_000);
+});
+
+describe("prepare_after_environment child span names survive redaction (fork)", () => {
+  it("keeps the new span names and an ordinary provider hostname", () => {
+    for (const span of ["provider_pack.transfer", "workspace.bind_execution_workspace", "workspace.recovered_files", "runner.start"]) {
+      const input = {
+        schema: "paperclip.run-performance-span.v1",
+        span,
+        parentSpan: "heartbeat.prepare_after_environment",
+        providerHostname: "api.openai.com",
+      };
+      const sanitized = redactEventPayload(input);
+      expect(sanitized).toMatchObject({ schema: input.schema, span, parentSpan: input.parentSpan, providerHostname: "api.openai.com" });
+      expect(redactEventPayload(sanitized)).toEqual(sanitized);
+    }
+  });
 });
