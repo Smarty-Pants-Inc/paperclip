@@ -146,14 +146,33 @@ export async function releaseParkedChatCompletionReportsForAgent(db: Db, input: 
   });
 }
 
-/** An expired park is never retried again: it becomes exhausted like a spent report and shows the notice. */
+/** An expired park is never retried again: it becomes exhausted like a spent report and shows the notice.
+ * The expiry and its notice commit together, and a report no longer owned by the conversation's
+ * current generation is superseded instead of warning in a new conversation. */
 async function expireParkedDelivery(db: Db, id: string): Promise<void> {
-  const updated = await db.update(deliveries).set({ status: "exhausted", targetRunId: null })
-    .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
-      eq(deliveries.error, PARKED_AFTER_CANCEL))).returning({ id: deliveries.id });
-  if (!updated.length) return;
-  await ensureChatCompletionExhaustedNotice(db, id)
-    .catch(err => logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed"));
+  try {
+    const publications = await db.transaction(async tx => {
+      const audience = await lockDeliveryAudience(tx, id);
+      const [claimed] = await tx.select({ id: deliveries.id }).from(deliveries)
+        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+          eq(deliveries.error, PARKED_AFTER_CANCEL))).for("update");
+      if (!claimed) return [];
+      if (!audience || !audienceCurrent(audience)) {
+        await tx.update(deliveries).set({ status: "superseded", targetRunId: null })
+          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+            eq(deliveries.error, PARKED_AFTER_CANCEL)));
+        return [];
+      }
+      const updated = await tx.update(deliveries).set({ status: "exhausted", targetRunId: null })
+        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]), isNull(deliveries.targetRunId),
+          eq(deliveries.error, PARKED_AFTER_CANCEL))).returning({ id: deliveries.id });
+      if (!updated.length) return [];
+      return insertChatCompletionExhaustedNotice(tx, id);
+    });
+    await publishChatCompletionActivity(publications);
+  } catch (err) {
+    logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed; expiry will retry");
+  }
 }
 
 /** Human-confirmed suggestions use the same durable audience as native create_task.
@@ -218,48 +237,69 @@ async function loadAudience(tx: Connection, deliveryId: string) {
   const [source] = await tx.select().from(issues).where(and(eq(issues.id, row.handoff.conversationId), eq(issues.companyId, row.handoff.companyId)));
   return { ...row, source };
 }
-function current(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
-  return row.task.status === "done" && !["superseded", "exhausted"].includes(row.delivery.status) &&
+/** The handoff task and the conversation still own this report's audience. */
+function audienceCurrent(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
+  return row.task.status === "done" &&
     row.source?.conversationAgentId === row.handoff.agentId &&
     row.source.conversationSessionGeneration === row.handoff.sessionGeneration;
 }
+function current(row: NonNullable<Awaited<ReturnType<typeof loadAudience>>>) {
+  return audienceCurrent(row) && !["superseded", "exhausted"].includes(row.delivery.status);
+}
 
-/** An exhausted report is never dropped silently: tell the person in the chat, once per delivery. */
-async function ensureChatCompletionExhaustedNotice(db: Db, deliveryId: string): Promise<void> {
-  const row = await loadAudience(db, deliveryId);
-  if (!row) return;
+/** Lock the handoff task first (the status writer's lock order), then the conversation row,
+ * and reload the outbox under both locks so a reset or reopen committed while waiting is seen. */
+async function lockDeliveryAudience(tx: Connection, deliveryId: string) {
+  const initial = await loadAudience(tx, deliveryId);
+  if (!initial) return null;
+  const companyId = initial.handoff.companyId;
+  await tx.select({ id: issues.id }).from(issues)
+    .where(and(eq(issues.id, initial.task.id), eq(issues.companyId, companyId))).for("update");
+  if (initial.handoff.conversationId !== initial.task.id) {
+    await tx.select({ id: issues.id }).from(issues)
+      .where(and(eq(issues.id, initial.handoff.conversationId), eq(issues.companyId, companyId))).for("update");
+  }
+  return loadAudience(tx, deliveryId);
+}
+
+async function publishChatCompletionActivity(publications: ActivityPublication[]) {
+  if (!publications.length) return;
+  const { publishActivity } = await import("./activity-log.js");
+  for (const publication of publications) publishActivity(publication);
+}
+
+/** An exhausted report is never dropped silently: tell the person in the chat, once per delivery.
+ * Runs inside the transaction that commits the exhaustion, under its audience locks. */
+async function insertChatCompletionExhaustedNotice(tx: Connection, deliveryId: string): Promise<ActivityPublication[]> {
+  const row = await loadAudience(tx, deliveryId);
+  if (!row || !audienceCurrent(row)) return [];
   const { issueService } = await import("./issues.js");
-  const { logActivity, publishActivity } = await import("./activity-log.js");
+  const { logActivity } = await import("./activity-log.js");
   const publications: ActivityPublication[] = [];
   const key = `chat-completion-exhausted:${deliveryId}`;
   const label = row.task.identifier
     ? `[${row.task.identifier}](/issues/${row.task.identifier})`
     : "the completed task";
   const body = `The completion report for ${label} was not delivered after five attempts. Open the task to read the result.`;
-  await db.transaction(async tx => {
-    const [issue] = await tx.select({ id: issues.id }).from(issues)
-      .where(and(eq(issues.id, row.handoff.conversationId), eq(issues.companyId, row.handoff.companyId))).for("update");
-    if (!issue) return;
-    const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
-      eq(issueComments.companyId, row.handoff.companyId), eq(issueComments.issueId, row.handoff.conversationId),
-      eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, key),
-      isNull(issueComments.deletedAt))).limit(1);
-    if (existing) return;
-    const notice = await issueService(tx as unknown as Db).addComment(row.handoff.conversationId, body, {}, {
-      authorType: "system",
-      clientRequestId: key,
-      presentation: {
-        ...systemNoticePresentation({ tone: "warning", title: "Completion report not delivered" }),
-        detailsDefaultOpen: true,
-      },
-    }, tx);
-    await logActivity(tx as unknown as Db, {
-      companyId: row.handoff.companyId, actorType: "system", actorId: "chat_completion_delivery",
-      action: "issue.comment_added", entityType: "issue", entityId: row.handoff.conversationId,
-      details: { commentId: notice.id, source: "chat_completion_exhausted", taskId: row.task.id },
-    }, publications);
-  });
-  for (const publication of publications) publishActivity(publication);
+  const [existing] = await tx.select({ id: issueComments.id }).from(issueComments).where(and(
+    eq(issueComments.companyId, row.handoff.companyId), eq(issueComments.issueId, row.handoff.conversationId),
+    eq(issueComments.authorType, "system"), eq(issueComments.clientRequestId, key),
+    isNull(issueComments.deletedAt))).limit(1);
+  if (existing) return publications;
+  const notice = await issueService(tx as unknown as Db).addComment(row.handoff.conversationId, body, {}, {
+    authorType: "system",
+    clientRequestId: key,
+    presentation: {
+      ...systemNoticePresentation({ tone: "warning", title: "Completion report not delivered" }),
+      detailsDefaultOpen: true,
+    },
+  }, tx);
+  await logActivity(tx as unknown as Db, {
+    companyId: row.handoff.companyId, actorType: "system", actorId: "chat_completion_delivery",
+    action: "issue.comment_added", entityType: "issue", entityId: row.handoff.conversationId,
+    details: { commentId: notice.id, source: "chat_completion_exhausted", taskId: row.task.id },
+  }, publications);
+  return publications;
 }
 
 async function taskResult(tx: Connection, task: Issue) {
@@ -585,7 +625,9 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         const outcome = await db.transaction(async tx => {
           const [task] = await tx.select({ status: issues.status }).from(issues)
             .where(and(eq(issues.id, claimed.taskId), eq(issues.companyId, claimed.companyId))).for("update");
-          if (task?.status !== "done") return { advanced: false, requeue: false, exhausted: false };
+          if (task?.status !== "done") return { advanced: false, requeue: false, exhausted: false, publications: [] as ActivityPublication[] };
+          await tx.select({ id: issues.id }).from(issues)
+            .where(and(eq(issues.id, row.handoff.conversationId), eq(issues.companyId, claimed.companyId))).for("update");
           const sameClaim = and(eq(deliveries.id, id), eq(deliveries.companyId, claimed.companyId),
             inArray(deliveries.status, [...pending]), eq(deliveries.statusVersion, claimed.statusVersion),
             eq(deliveries.attempts, claimed.attempts),
@@ -593,7 +635,7 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
             eq(deliveries.nextAttemptAt, claimed.nextAttemptAt),
             claimed.targetRunId ? eq(deliveries.targetRunId, claimed.targetRunId) : isNull(deliveries.targetRunId));
           const [latest] = await tx.select({ id: deliveries.id }).from(deliveries).where(sameClaim).for("update");
-          if (!latest) return { advanced: false, requeue: false, exhausted: false };
+          if (!latest) return { advanced: false, requeue: false, exhausted: false, publications: [] as ActivityPublication[] };
           const [latestRun] = await tx.select().from(heartbeatRuns).where(and(
             eq(heartbeatRuns.id, runId), eq(heartbeatRuns.companyId, claimed.companyId)));
           if (latestRun && isNonAgentCancelledRun(latestRun)) {
@@ -605,21 +647,27 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
               error: parked ? PARKED_AFTER_CANCEL : null,
             }).where(sameClaim).returning({ id: deliveries.id });
             if (updated.length && !parked) await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
-            return { advanced: updated.length > 0, requeue: updated.length > 0 && !parked, exhausted: false };
+            return { advanced: updated.length > 0, requeue: updated.length > 0 && !parked, exhausted: false, publications: [] as ActivityPublication[] };
           }
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.chatCompletion);
           const exhausted = claimed.attempts + 1 >= MAX_ATTEMPTS;
+          if (exhausted) {
+            const audience = await loadAudience(tx, id);
+            if (!audience || !audienceCurrent(audience)) {
+              const superseded = await tx.update(deliveries).set({ status: "superseded", targetRunId: null })
+                .where(sameClaim).returning({ id: deliveries.id });
+              return { advanced: superseded.length > 0, requeue: false, exhausted: false, publications: [] as ActivityPublication[] };
+            }
+          }
           const updated = await tx.update(deliveries).set({
             status: exhausted ? "exhausted" : "pending",
             attempts: claimed.attempts + 1, targetRunId: null, nextAttemptAt: new Date(),
             error: run?.error ?? "Completion turn ended without a reply",
           }).where(sameClaim).returning({ id: deliveries.id });
-          return { advanced: updated.length > 0, requeue: updated.length > 0 && !exhausted, exhausted: updated.length > 0 && exhausted };
+          const publications = updated.length && exhausted ? await insertChatCompletionExhaustedNotice(tx, id) : [];
+          return { advanced: updated.length > 0, requeue: updated.length > 0 && !exhausted, exhausted: updated.length > 0 && exhausted, publications };
         });
-        if (outcome.exhausted) {
-          await ensureChatCompletionExhaustedNotice(db, id)
-            .catch(err => logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed"));
-        }
+        await publishChatCompletionActivity(outcome.publications);
         if (outcome.requeue) await deliver(id);
         return;
       }
@@ -641,15 +689,24 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
         const next = new Date(Date.now() + LEASE_MS);
         if (dailyCap) next.setUTCHours(24, 0, 0, 0);
         const exhausted = !dailyCap && claimed.attempts + 1 >= MAX_ATTEMPTS;
-        const updated = await db.update(deliveries).set({ attempts: claimed.attempts + 1, targetRunId: null,
-          status: exhausted ? "exhausted" : "pending",
-          nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
-          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])))
-          .returning({ id: deliveries.id });
-        if (updated.length && exhausted) {
-          await ensureChatCompletionExhaustedNotice(db, id)
-            .catch(err => logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed"));
-        }
+        const publications = await db.transaction(async tx => {
+          const audience = await lockDeliveryAudience(tx, id);
+          const [latest] = await tx.select({ id: deliveries.id }).from(deliveries)
+            .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]))).for("update");
+          if (!latest) return [];
+          if (!audience || !audienceCurrent(audience)) {
+            await tx.update(deliveries).set({ status: "superseded", targetRunId: null })
+              .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+            return [];
+          }
+          const updated = await tx.update(deliveries).set({ attempts: claimed.attempts + 1, targetRunId: null,
+            status: exhausted ? "exhausted" : "pending",
+            nextAttemptAt: next, error: wakes[0].reason ?? "Completion wake did not start" })
+            .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])))
+            .returning({ id: deliveries.id });
+          return updated.length && exhausted ? insertChatCompletionExhaustedNotice(tx, id) : [];
+        });
+        await publishChatCompletionActivity(publications);
         return;
       }
       // One undispatched head per conversation. Its turn absorbs the remaining
@@ -693,15 +750,24 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       const receipts = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
         .where(and(eq(agentWakeupRequests.companyId, claimed.companyId), eq(agentWakeupRequests.idempotencyKey, key)));
       const exhausted = receipts.length === 0 && claimed.attempts + 1 >= MAX_ATTEMPTS;
-      const updated = await db.update(deliveries).set({ error: error instanceof Error ? error.message : String(error),
-        ...(receipts.length ? {} : { attempts: claimed.attempts + 1,
-          status: exhausted ? "exhausted" as const : "pending" as const }) })
-        .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])))
-        .returning({ id: deliveries.id });
-      if (updated.length && exhausted) {
-        await ensureChatCompletionExhaustedNotice(db, id)
-          .catch(err => logger.warn({ err, deliveryId: id }, "chat completion exhausted notice failed"));
-      }
+      const publications = await db.transaction(async tx => {
+        const audience = await lockDeliveryAudience(tx, id);
+        const [latest] = await tx.select({ id: deliveries.id }).from(deliveries)
+          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending]))).for("update");
+        if (!latest) return [];
+        if (!audience || !audienceCurrent(audience)) {
+          await tx.update(deliveries).set({ status: "superseded", targetRunId: null })
+            .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])));
+          return [];
+        }
+        const updated = await tx.update(deliveries).set({ error: error instanceof Error ? error.message : String(error),
+          ...(receipts.length ? {} : { attempts: claimed.attempts + 1,
+            status: exhausted ? "exhausted" as const : "pending" as const }) })
+          .where(and(eq(deliveries.id, id), inArray(deliveries.status, [...pending])))
+          .returning({ id: deliveries.id });
+        return updated.length && exhausted ? insertChatCompletionExhaustedNotice(tx, id) : [];
+      });
+      await publishChatCompletionActivity(publications);
     }
   }
   async function sweepPending(scope?: { companyId: string; taskId: string }) {
@@ -719,17 +785,17 @@ export function chatCompletionDeliveryService(db: Db, heartbeat: { wakeup(agentI
       .orderBy(asc(deliveries.nextAttemptAt)).limit(100);
     for (const row of due) await deliver(row.id);
   }
+  let parkedDeadline: number | null = null;
   async function hasPending() {
-    return (await db.select({ id: deliveries.id }).from(deliveries)
-      .where(and(inArray(deliveries.status, [...pending]),
-        or(notParked(), lte(deliveries.nextAttemptAt, new Date())))).limit(1)).length > 0;
-  }
-  async function nextRunAt() {
     const [parked] = await db.select({ at: deliveries.nextAttemptAt }).from(deliveries)
       .where(and(inArray(deliveries.status, [...pending]), eq(deliveries.error, PARKED_AFTER_CANCEL),
         isNull(deliveries.targetRunId)))
       .orderBy(asc(deliveries.nextAttemptAt)).limit(1);
-    return parked ? parked.at.getTime() : null;
+    parkedDeadline = parked ? parked.at.getTime() : null;
+    return (await db.select({ id: deliveries.id }).from(deliveries)
+      .where(and(inArray(deliveries.status, [...pending]),
+        or(notParked(), lte(deliveries.nextAttemptAt, new Date())))).limit(1)).length > 0;
   }
+  const nextRunAt = () => parkedDeadline;
   return { deliver, sweepPending, hasPending, nextRunAt };
 }
