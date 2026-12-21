@@ -1,5 +1,5 @@
 import { and, eq, or, sql } from "drizzle-orm";
-import { heartbeatRuns, issueComments, type Db } from "@paperclipai/db";
+import { heartbeatRuns, issueComments, issues, type Db } from "@paperclipai/db";
 import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { isSecretProviderClientError } from "../secrets/types.js";
 import { logActivity, type ActivityPublication } from "./activity-log.js";
@@ -41,7 +41,12 @@ export async function providerInputRedactor(db: Db, input: {
   if (!input.runId && !issueId) throw new Error("provider_input_scope_unavailable");
   // The issue's runs (as the issue redaction reads them, run-secret-redaction.ts valuesForIssue, plus runs that name the
   // issue only as their native issue or task), and the live run.
-  const issueRuns = issueId ? await executor.select({ id: heartbeatRuns.id }).from(heartbeatRuns).where(and(
+  const issueRuns = issueId ? await executor.select({
+    id: heartbeatRuns.id,
+    // Read the server's own identifier once in the existing scope query. A
+    // caller-supplied field name or task-shaped object is not proof of it.
+    identifier: sql<string | null>`(select i.identifier from ${issues} i where i.company_id = ${input.companyId} and i.id = ${issueId})`,
+  }).from(heartbeatRuns).where(and(
     eq(heartbeatRuns.companyId, input.companyId),
     or(eq(heartbeatRuns.issueId, issueId), eq(heartbeatRuns.nativeIssueId, issueId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`, sql`${heartbeatRuns.contextSnapshot} ->> 'taskId' = ${issueId}`,
@@ -57,7 +62,9 @@ export async function providerInputRedactor(db: Db, input: {
     .sort((left, right) => right.length - left.length);
   // Nothing registered: nothing to mask (the text is returned as it is).
   if (values.length === 0) return Object.assign(<T>(value: T): T => value, { values });
-  return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts), { values });
+  const identifier = issueRuns[0]?.identifier;
+  const task = issueId && identifier ? { id: issueId, identifier } : undefined;
+  return Object.assign(<T>(value: T): T => maskProviderText(value, values, input.providerExcerpts, undefined, false, task), { values });
 }
 
 type SourceRange = { start: number; end: number };
@@ -193,7 +200,7 @@ const FIELD_NAME = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
  * may include nested provider-specific maps. An array of option records, by contrast, has fixed record fields. */
 const DATA_KEYED = new Set(["answers", "options", "optionsById", "optionMap", "kvLabels", "previousGenerations"]);
 
-/** Data keys retain the ordinary text masker's protection for fragments. */
+/** Free-form IDs and data keys retain the ordinary text masker's protection for fragments. */
 function dataHoldsRegisteredValue(text: string, values: string[]) {
   if (MINTED_ID.test(text)) return holdsRegisteredValue(text, values);
   return redactRegisteredSecretValues(text, values) !== text;
@@ -211,13 +218,11 @@ const PROTOCOL_KEY = /^(?:id|ids|identifier|kind|type|schema|status|mode|role|so
  * shape are kept exactly (an answer keyed by its question's id keeps that key and its answer). The registry redaction's
  * own object handling (dropped registry keys, a reset credentialAccess) is for stored run data, not for provider input.
  */
-function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false): T {
+function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcerpts, key?: string, inMetadata = false,
+  task?: { id: string; identifier: string }): T {
   if (typeof value === "string") {
     if (key === undefined || !PROTOCOL_KEY.test(key)) return maskRegisteredProviderText(value, values) as T;
-    // An ID is not a clipped excerpt: a protected note can mention a task's identifier.
-    // Still refuse a data-bearing ID that contains even a short registered value.
-    const minimumLength = ID_KEY.test(key) && !MINTED_ID.test(value) ? 1 : 8;
-    if (holdsRegisteredValue(value, values, minimumLength)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
+    if (ID_KEY.test(key) ? dataHoldsRegisteredValue(value, values) : holdsRegisteredValue(value, values)) throw new Error(PROVIDER_INPUT_ID_HOLDS_VALUE);
     return value;
   }
   // Only schema fields can open a data map. Its keys (including a question named "metadata"
@@ -233,8 +238,17 @@ function maskProviderText<T>(value: T, values: string[], sources?: ProviderExcer
     // Never treat a cut edge as the end of the source. Refresh even when this object is already a projection.
     const project = fields?.get(entryKey);
     const field = dataMap ? undefined : entryKey;
+    // The task copy in the wake or the context is a complete identifier, not
+    // clipped text. Still refuse if it carries a whole registered form.
+    if (task && (key === "issue" || key === "paperclipIssue") && field === "identifier" &&
+        (value as Record<string, unknown>).id === task.id && entry === task.identifier &&
+        !holdsRegisteredValue(task.identifier, values, 1)) return [entryKey, entry];
+    // Do not propagate this exception to comments, arrays, choices or metadata.
+    const taskChild = key === undefined
+      ? field === "issue" || field === "paperclipIssue" || field === "paperclipWake" || field === "paperclipWakePayload"
+      : (key === "paperclipWake" || key === "paperclipWakePayload") && field === "issue";
     return [entryKey, project ? project(raw => maskProviderText(raw, values))
-      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata")];
+      : maskProviderText(entry, values, sources, field, inMetadata || field === "metadata", taskChild ? task : undefined)];
   }));
   if (fields) sources!.set(copy, fields);
   return copy as T;
