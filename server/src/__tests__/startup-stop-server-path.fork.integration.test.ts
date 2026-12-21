@@ -10,7 +10,7 @@ import { createDb, heartbeatRuns, nativeRunFinalizations } from "@paperclipai/db
 import { defaultCapabilityRunnerdBinary } from "../vendor/paperclip-runner/index.js";
 import { fakeCodexAppServer, realProcessIt } from "./helpers/native-restart.js";
 
-// Fork. The real server, started as its own process from this checkout (authenticated mode, embedded PostgreSQL), with
+// Fork. The real server, started as its own process from this checkout (authenticated mode, its own disposable database), with
 // the real runner daemon and the repository's deterministic Codex protocol fixture as the provider. Made-up people sign
 // in and drive everything through the server's HTTP routes, as people would:
 // - a task's first run ends (the agent keeps a warm Runner, as by default); Avery comments, and presses Stop while the
@@ -167,10 +167,12 @@ async function startServer() {
   let db: ReturnType<typeof createDb> | undefined;
   try {
     await until("the server's health route", async () => (await fetch(`${base}/api/health`)).ok, 300_000);
-    // The server's own embedded database, read only: its data directory is under this server's temporary directory.
-    const pid = readdirSync(tmp).filter(name => name.startsWith("paperclip-e2e-pg-")).map(name => path.join(tmp, name, "postmaster.pid"))
-      .find(file => existsSync(file));
-    db = createDb(`postgres://paperclip:paperclip@127.0.0.1:${readFileSync(pid!, "utf8").split("\n")[3]!.trim()}/paperclip`);
+    // The server's own database, read only. The start script writes its address into the server's config file before
+    // the server starts, in every mode: its embedded database, or a disposable database on PAPERCLIP_TEST_POSTGRES_ADMIN_URL.
+    const connectionString = (JSON.parse(readFileSync(config, "utf8")) as { database?: { connectionString?: unknown } })
+      .database?.connectionString;
+    if (typeof connectionString !== "string") throw new Error("the server's config file names no database");
+    db = createDb(connectionString);
 
     const avery = client(base, "avery"), blake = client(base, "blake");
     await avery("sign up", "POST", "/api/auth/sign-up/email", { name: "Avery Example", email: "avery@example.test",
