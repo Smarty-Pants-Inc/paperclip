@@ -19,13 +19,13 @@ import {
 } from "@paperclipai/shared";
 import { queryKeys } from "@/lib/queryKeys";
 import { AgentMailIntentSetup } from "./AgentMailIntentSetup";
+import { AiProviderSetup, ConnectionSetupFlow } from "./DeferredConnectionSetup";
 import { connectionIntentsApi } from "@/api/connection-intents";
 import { aiConnectionsApi } from "@/api/ai-connections";
 import { agentsApi } from "@/api/agents";
 import { describeError } from "@/api/errors";
 import { QueryErrorState, useQueryView } from "@/components/QueryView";
 import { AiConnectionCredentialStep } from "@/components/ai-connections/AiConnectionCredentialStep";
-import { AiProviderSetup } from "@/components/ai-connections/AiProviderSetup";
 import { defaultAiConnectionName } from "@/components/ai-connections/model";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import { AgentAvatar } from "@/components/AgentAvatar";
@@ -38,11 +38,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import {
-  ConnectionSetupFlow,
-  type ConnectionSetupCompletion,
-  type ConnectionSetupFlowProps,
-} from "./ConnectionSetupFlow";
+import type { ConnectionSetupCompletion, ConnectionSetupFlowProps } from "./ConnectionSetupFlow";
 
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
 import { NeedsYouPanel, NeedsYouPanelNote, NeedsYouPanelRow } from "@/components/coordinator/NeedsYouCardKit";
@@ -648,7 +644,7 @@ export function ConnectionIntentInteractionBody({
                 </Button>
               </DialogTrigger>
               <DialogContent
-                className={cn("max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
+                className={cn("min-h-(--sz-intent-setup) md:min-h-(--sz-intent-setup-wide) max-h-(--sz-85vh) overflow-y-auto sm:max-w-3xl", ANALYTICS_MASK_CLASS)}
                 showCloseButton={false}
                 onCloseAutoFocus={(event) => {
                   event.preventDefault();

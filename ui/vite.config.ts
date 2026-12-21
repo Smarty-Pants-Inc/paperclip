@@ -6,11 +6,13 @@ import { createUiDevWatchOptions } from "./src/lib/vite-watch";
 import { createApiProxy } from "./src/lib/vite-api-proxy";
 import { serviceWorkerBuildIdPlugin } from "./src/lib/vite-sw-build-id";
 import { preloadIssueDetail } from "./src/lib/vite-issue-detail-preload";
+import { projectCatalog } from "./src/lib/vite-catalog-summary";
 
 const apiProxy = createApiProxy();
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss(), serviceWorkerBuildIdPlugin(), preloadIssueDetail()],
+  define: { __PAPERCLIP_CATALOG_SUMMARY__: JSON.stringify(projectCatalog()) },
   build: {
     minify: "esbuild",
     rolldownOptions: {

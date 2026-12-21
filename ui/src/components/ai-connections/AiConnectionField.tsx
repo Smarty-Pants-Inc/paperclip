@@ -17,7 +17,7 @@ import { queryKeys } from "@/lib/queryKeys";
 import { describeError } from "@/api/errors";
 import { useQueryView } from "@/components/QueryView";
 import { AiConnectionSelect } from "./AiConnectionSelect";
-import { AiProviderSetup } from "./AiProviderSetup";
+import { AiProviderSetup } from "@/features/connections/DeferredConnectionSetup";
 import { AiConnectionCredentialStep } from "./AiConnectionCredentialStep";
 import { AiConnectionLegacyNotice } from "./AiConnectionManagement";
 import { aiConnectionDisplayLabel, isAiConnectionCompatibleForSelection } from "./model";
@@ -277,7 +277,7 @@ export function AiConnectionField({
         </DialogContent>
       </Dialog>
       <Dialog open={connecting} onOpenChange={(open) => { if (!open && !selectDefault.isPending) closeConnection(); }}>
-        <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto scrollbar-none connect-account-dialog gap-6 p-6 sm:max-w-2xl sm:p-10", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
+        <DialogContent className={cn("max-h-(--sz-85vh) overflow-y-auto scrollbar-none connect-account-dialog gap-6 p-6 sm:max-w-2xl sm:p-10", advancedSetup && "h-(--sz-85vh) content-start", ANALYTICS_MASK_CLASS)} onCloseAutoFocus={restoreFocus}>
           <DialogHeader className="items-center gap-1 text-center sm:text-center">
             <DialogTitle className="text-2xl font-normal text-foreground">{reconnecting ? "Reconnect account" : "Connect account"}</DialogTitle>
             <DialogDescription className="text-base leading-relaxed">

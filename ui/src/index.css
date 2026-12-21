@@ -4035,6 +4035,13 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
      as its contents landed would push the footer twice for one event. 108px is
      16 padding + a 16 line + a 16 gap + a 44 field + 16 padding. */
   --sz-108px: 108px;
+  /* First setup panels (GitHub authorization and service sign-in). Reserve
+     their measured resting sizes through chunk and option loading, capped
+     by each dialog's viewport limit. Taller setup steps can still grow. */
+  --sz-git-setup: min(var(--sz-calc-18), 35.625rem);
+  --sz-git-setup-wide: min(var(--sz-calc-18), 25.75rem);
+  --sz-intent-setup: min(var(--sz-85vh), 31.25rem);
+  --sz-intent-setup-wide: min(var(--sz-85vh), 22.5rem);
   --sz-88px: 88px; /* Extracted from ui/src/components/AgentConfigForm.tsx (min-h-[88px]). */
   --sz-240px: 240px; /* Extracted from ui/src/components/AgentConfigForm.tsx (max-h-[240px]). */
   --sz-10_5rem: 10.5rem; /* Extracted from ui/src/components/BlockedInboxView.tsx (w-[10.5rem]). */

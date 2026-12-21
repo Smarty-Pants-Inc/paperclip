@@ -1,6 +1,6 @@
 import { Dialog, DialogContent, DialogTitle } from "./ui/dialog";
 import { useQueryClient } from "@tanstack/react-query";
-import { ConnectionSetupFlow } from "@/features/connections/ConnectionSetupFlow";
+import { ConnectionSetupFlow } from "@/features/connections/DeferredConnectionSetup";
 import { useState, type ReactNode } from "react";
 import type { RequestConfirmationInteraction } from "@paperclipai/shared";
 import { describeError } from "@/api/errors";
@@ -44,7 +44,7 @@ export function ProjectGitAuthorizationRequestCard({ interaction, onAccept, onRe
       </div>
     </div>
     <Dialog open={connecting} onOpenChange={setConnecting}>
-      <DialogContent showCloseButton={false} aria-describedby={undefined} className="max-h-(--sz-calc-18) overflow-y-auto sm:max-w-2xl">
+      <DialogContent showCloseButton={false} aria-describedby={undefined} className="min-h-(--sz-git-setup) md:min-h-(--sz-git-setup-wide) max-h-(--sz-calc-18) overflow-y-auto sm:max-w-2xl">
         <DialogTitle className="sr-only">Connect GitHub</DialogTitle>
         {connecting && <ConnectionSetupFlow host="dialog" serviceSlug="github" forceNewConnection
           onCancel={() => setConnecting(false)} onComplete={() => {
